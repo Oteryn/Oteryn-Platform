@@ -7,7 +7,7 @@ use axum::{
 };
 use tower::ServiceExt;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
-fn request(
+pub(crate) fn request(
     method: &str,
     path: &str,
     cookie: &str,
@@ -23,7 +23,7 @@ fn request(
         .insert(ConnectInfo("192.0.2.44:1234".parse::<SocketAddr>()?));
     Ok(req)
 }
-fn cookie(response: &Response) -> Result<String, Box<dyn std::error::Error>> {
+pub(crate) fn cookie(response: &Response) -> Result<String, Box<dyn std::error::Error>> {
     Ok(response
         .headers()
         .get(header::SET_COOKIE)
@@ -34,12 +34,12 @@ fn cookie(response: &Response) -> Result<String, Box<dyn std::error::Error>> {
         .ok_or("empty cookie")?
         .to_owned())
 }
-async fn body(response: Response) -> Result<String, Box<dyn std::error::Error>> {
+pub(crate) async fn body(response: Response) -> Result<String, Box<dyn std::error::Error>> {
     Ok(String::from_utf8(
         to_bytes(response.into_body(), 100_000).await?.to_vec(),
     )?)
 }
-fn csrf(html: &str) -> Result<&str, Box<dyn std::error::Error>> {
+pub(crate) fn csrf(html: &str) -> Result<&str, Box<dyn std::error::Error>> {
     html.split("name=\"_csrf\" value=\"")
         .nth(1)
         .and_then(|v| v.split('"').next())
@@ -319,6 +319,200 @@ pub(crate) const OAUTH_RETURN_TARGET: &str = concat!(
 
 pub(crate) const OAUTH_RETURN_TEST_CHILD: &str = "OTERYN_OAUTH_RETURN_TEST_CHILD";
 
+pub(crate) fn checkout_app(app: Router, pool: &PgPool, enabled: bool) -> Router {
+    let (routes, availability) = crate::coin_purchases::checkout_router(pool.clone(), |key| {
+        match key {
+            "PORTAL_COIN_PURCHASES_ENABLED" if enabled => Some("true"),
+            "OTERYN_ENV" => Some("testing"),
+            "OTERYN_PUBLIC_ORIGIN" => Some("https://example.test"),
+            _ => None,
+        }
+        .map(str::to_owned)
+    });
+    app.merge(routes).layer(Extension(availability))
+}
+
+pub(crate) async fn checkout_target(pool: &PgPool, payer: uuid::Uuid) -> sqlx::Result<String> {
+    // Existing native order, with its original quote and return path.
+    let order = uuid::Uuid::now_v7();
+    let path = oteryn_payments::coin::checkout_path(order);
+    sqlx::query(
+        "WITH quote AS (
+             INSERT INTO coin_purchase_quotes
+                 (id,payer_account_id,package_id,coins,minor_units,currency,exponent,
+                  environment,expires_at,consumed_at)
+             VALUES ($3,$1,$4,10,500,'PLN',2,'testing',now()+interval '1 minute',now())
+             RETURNING *
+         )
+         INSERT INTO coin_purchase_orders
+             (id,payer_account_id,request_id,quote_id,package_id,coins,minor_units,currency,
+              exponent,environment,payment_intent_id,state,checkout_url,code)
+         SELECT $2,payer_account_id,$5,id,package_id,coins,minor_units,currency,
+                exponent,environment,$6,'awaiting_payment',$7,'COIN_ORDER_AWAITING_PAYMENT'
+         FROM quote",
+    )
+    .bind(payer)
+    .bind(order)
+    .bind(uuid::Uuid::now_v7())
+    .bind(uuid::Uuid::now_v7())
+    .bind(uuid::Uuid::now_v7())
+    .bind(uuid::Uuid::now_v7())
+    .bind(format!("https://example.test{path}"))
+    .execute(pool)
+    .await?;
+    Ok(path)
+}
+
+pub(crate) async fn open_checkout(
+    app: &Router,
+    target: &str,
+    lang: &str,
+    guest: &str,
+) -> Result<Response, Box<dyn std::error::Error>> {
+    let opened = app
+        .clone()
+        .oneshot(request("GET", &format!("{target}?lang={lang}"), guest, "")?)
+        .await?;
+    assert_eq!(opened.status(), StatusCode::SEE_OTHER);
+    assert_eq!(opened.headers()[header::LOCATION], format!("/{lang}/login"));
+    Ok(opened)
+}
+
+#[tokio::test]
+async fn postgres_password_login_rechecks_checkout_on_the_serving_instance() -> TestResult {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let login = router(db.pool.clone(), true, SessionLayer::new(db.pool.clone()));
+    checkout_password_flow(&db.pool, &login).await?;
+    db.close().await
+}
+
+pub(crate) async fn checkout_password_flow(pool: &PgPool, login: &Router) -> TestResult {
+    let account: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('checkout@example.test',$1,'active','en',now()) RETURNING id",
+    )
+    .bind(oteryn_identity::password::hash("test password")?)
+    .fetch_one(pool)
+    .await?;
+    let target = checkout_target(pool, account).await?;
+    for ((lang, enabled, malformed), source) in [
+        ("en", false, false),
+        ("pl", false, false),
+        ("en", true, false),
+        ("pl", true, false),
+        ("en", true, true),
+    ]
+    .into_iter()
+    .zip(44_u8..)
+    {
+        let on = checkout_app(login.clone(), pool, true);
+        let guest = cookie(&open_checkout(&on, &target, lang, "").await?)?;
+        let path = format!("/{lang}/login");
+        let form = on
+            .clone()
+            .oneshot(request("GET", &path, &guest, "")?)
+            .await?;
+        let html = body(form).await?;
+        let token = csrf(&html)?;
+        let pending = || {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT data->>'oauth_return' FROM web_sessions WHERE account_id IS NULL",
+            )
+            .fetch_one(pool)
+        };
+        assert_eq!(pending().await?.as_deref(), Some(target.as_str()));
+        if malformed {
+            sqlx::query("UPDATE web_sessions SET data=jsonb_set(data,'{oauth_return}',to_jsonb($1::text)) WHERE account_id IS NULL")
+                .bind(format!("//example.test{target}"))
+                .execute(pool).await?;
+        }
+        // Finish on a separate router sharing the durable session.
+        let app = checkout_app(login.clone(), pool, enabled);
+        let post = |cookie, token, password| {
+            request(
+                "POST",
+                &path,
+                cookie,
+                &format!("_csrf={token}&email=checkout%40example.test&password={password}"),
+            )
+            .map(|mut request| {
+                request
+                    .extensions_mut()
+                    .insert(ConnectInfo(SocketAddr::from(([192, 0, 2, source], 1234))));
+                request
+            })
+        };
+        if !enabled && lang == "en" {
+            let disabled = app
+                .clone()
+                .oneshot(request("GET", &target, "", "")?)
+                .await?;
+            assert_eq!(disabled.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!disabled.headers().contains_key(header::LOCATION));
+            assert_eq!(
+                app.clone()
+                    .oneshot(post(&guest, "bad", "test+password")?)
+                    .await?
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+            let refused = app.clone().oneshot(post(&guest, token, "wrong")?).await?;
+            assert_eq!(refused.headers()[header::LOCATION], path);
+            assert_eq!(pending().await?.as_deref(), Some(target.as_str()));
+        }
+        let signed_in = app
+            .clone()
+            .oneshot(post(&guest, token, "test+password")?)
+            .await?;
+        assert_eq!(signed_in.status(), StatusCode::FOUND);
+        let home = format!("/{lang}/");
+        let expected = if enabled && !malformed {
+            &target
+        } else {
+            &home
+        };
+        assert_eq!(signed_in.headers()[header::LOCATION], expected.as_str());
+        let authenticated = cookie(&signed_in)?;
+        assert_ne!(authenticated, guest);
+        let (stored, authenticated_csrf): (Option<String>, String) = sqlx::query_as(
+            "SELECT data->>'oauth_return',csrf_token FROM web_sessions WHERE account_id=$1",
+        )
+        .bind(account)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(stored, None);
+        if enabled && !malformed {
+            let page = app
+                .clone()
+                .oneshot(request("GET", &target, &authenticated, "")?)
+                .await?;
+            assert_eq!(page.status(), StatusCode::OK);
+        }
+        let replay = on
+            .clone()
+            .oneshot(post(&guest, token, "test+password")?)
+            .await?;
+        assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+        let after_restore = on
+            .oneshot(post(&authenticated, &authenticated_csrf, "test+password")?)
+            .await?;
+        assert_eq!(after_restore.headers()[header::LOCATION], home);
+        sqlx::query("DELETE FROM web_sessions WHERE account_id=$1")
+            .bind(account)
+            .execute(pool)
+            .await?;
+    }
+    let order: (i64, String) =
+        sqlx::query_as("SELECT revision,state FROM coin_purchase_orders WHERE payer_account_id=$1")
+            .bind(account)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(order, (1, "awaiting_payment".to_owned()));
+    Ok(())
+}
+
 // Supply deployment configuration to a child without touching other tests' environment.
 pub(crate) fn run_oauth_return_test(test: &str, mode: &str) -> TestResult {
     let config = serde_json::json!({
@@ -584,7 +778,15 @@ async fn audit02_paused_password_completion_refuses_reset_even_after_anonymous_g
                 let pool = pool.clone();
                 async move {
                     let proof = proof.lock().await.take().ok_or(StatusCode::UNAUTHORIZED)?;
-                    establish(&pool, Language::En, &session, proof, false).await
+                    establish(
+                        &pool,
+                        Language::En,
+                        &session,
+                        proof,
+                        false,
+                        CheckoutAvailability::default(),
+                    )
+                    .await
                 }
             }),
         )

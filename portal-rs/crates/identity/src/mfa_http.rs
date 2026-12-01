@@ -1,4 +1,5 @@
 //! Composition adapter, compiled by the binary to keep identity independent of web.
+use crate::coin_purchases::CheckoutAvailability;
 use crate::login_http::{
     TurnstileAdmission, TurnstileForm, record_password_submission, submission_source,
 };
@@ -218,8 +219,9 @@ fn redirect(language: Language, path: &str) -> Response {
 async fn home_or_return(
     language: Language,
     session: &BrowserSession,
+    checkout: CheckoutAvailability,
 ) -> Result<Response, StatusCode> {
-    match crate::login_http::take_return(session)
+    match crate::login_http::take_return(session, checkout)
         .await
         .map_err(unavailable)?
     {
@@ -551,6 +553,7 @@ async fn establish(
     session: &BrowserSession,
     auth: Authenticated,
     staff: bool,
+    checkout: CheckoutAvailability,
 ) -> Result<Response, StatusCode> {
     let authorization = context
         .mfa
@@ -579,7 +582,7 @@ async fn establish(
     let mut response = if staff {
         staff_host::return_after_login(session).await?
     } else {
-        home_or_return(language, session).await?
+        home_or_return(language, session, checkout).await?
     };
     if let Some(device) = auth.trusted {
         let value = HeaderValue::from_str(&format!(
@@ -592,7 +595,7 @@ async fn establish(
 }
 async fn login(
     State(context): State<Context>,
-    Extension(language): Extension<Language>,
+    (Extension(language), checkout): (Extension<Language>, CheckoutAvailability),
     Extension(session): Extension<BrowserSession>,
     (supplied, peer): (
         Option<Extension<RateLimiter>>,
@@ -662,7 +665,7 @@ async fn login(
         let target = if staff.is_some() {
             staff_host::pending_return(&session).await
         } else {
-            crate::login_http::pending_return(&session).await
+            crate::login_http::pending_return(&session, checkout).await
         }
         .map_err(unavailable)?;
         let referral = if session.account_id().await.is_none() {
@@ -697,7 +700,15 @@ async fn login(
                 .await
                 .map_err(unavailable)?
         {
-            return establish(&context, language, &session, auth, staff.is_some()).await;
+            return establish(
+                &context,
+                language,
+                &session,
+                auth,
+                staff.is_some(),
+                checkout,
+            )
+            .await;
         }
         return Ok(redirect(language, CHALLENGE_PATH));
     }
@@ -728,7 +739,7 @@ async fn login(
         if staff.is_some() {
             return staff_host::return_after_login(&session).await;
         }
-        return home_or_return(language, &session).await;
+        return home_or_return(language, &session, checkout).await;
     }
     refusal(language, &session, "/login").await
 }
@@ -743,7 +754,7 @@ struct Input {
 async fn challenge(
     State(context): State<Context>,
     supplied: Option<Extension<RateLimiter>>,
-    Extension(language): Extension<Language>,
+    (Extension(language), checkout): (Extension<Language>, CheckoutAvailability),
     Extension(session): Extension<BrowserSession>,
     (staff, peer): (
         Option<Extension<StaffHost>>,
@@ -805,7 +816,15 @@ async fn challenge(
         .await
         .map_err(unavailable)?
     {
-        return establish(&context, language, &session, auth, staff.is_some()).await;
+        return establish(
+            &context,
+            language,
+            &session,
+            auth,
+            staff.is_some(),
+            checkout,
+        )
+        .await;
     }
     crate::login_http::record_failure(&context.mfa.pool()).await;
     refusal(language, &session, CHALLENGE_PATH).await

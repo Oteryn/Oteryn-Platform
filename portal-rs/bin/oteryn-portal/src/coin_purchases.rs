@@ -27,8 +27,30 @@ use uuid::Uuid;
 
 use crate::wallet_topup::Policy;
 
-pub fn configured_router(pool: PgPool) -> Router {
-    let settings = CoinSettings::from_lookup(|key| std::env::var(key).ok());
+/// Whether this portal instance serves hosted checkout.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CheckoutAvailability(pub bool);
+
+impl<S: Sync> axum::extract::FromRequestParts<S> for CheckoutAvailability {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(parts.extensions.get::<Self>().copied().unwrap_or_default())
+    }
+}
+
+pub(crate) fn configured_router(pool: PgPool) -> (Router, CheckoutAvailability) {
+    checkout_router(pool, |key| std::env::var(key).ok())
+}
+
+pub(crate) fn checkout_router(
+    pool: PgPool,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> (Router, CheckoutAvailability) {
+    let settings = CoinSettings::from_lookup(&lookup);
     let host = Host {
         pool: pool.clone(),
         oauth: oauth::Config::from_env(),
@@ -44,9 +66,7 @@ pub fn configured_router(pool: PgPool) -> Router {
             ));
             (coins, provider)
         })
-    } else if let Some((settings, provider)) =
-        StripeProvider::configured(pool.clone(), |key| std::env::var(key).ok())
-    {
+    } else if let Some((settings, provider)) = StripeProvider::configured(pool.clone(), &lookup) {
         let coins = Arc::new(CoinPurchases::with_stripe(
             pool.clone(),
             settings,
@@ -54,12 +74,19 @@ pub fn configured_router(pool: PgPool) -> Router {
             Arc::new(host),
         ));
         let webhook = provider_webhook::stripe_router(coins.clone(), provider);
-        return coin_http::router(pool, Some(coins)).merge(webhook);
+        return (
+            coin_http::router(pool, Some(coins)).merge(webhook),
+            CheckoutAvailability(true),
+        );
     } else {
         None
     };
     let webhook = provider_webhook::configured_router(pool.clone(), service.clone());
-    coin_http::router(pool, service.map(|(coins, _)| coins)).merge(webhook)
+    let availability = CheckoutAvailability(service.is_some());
+    (
+        coin_http::router(pool, service.map(|(coins, _)| coins)).merge(webhook),
+        availability,
+    )
 }
 
 /// A fresh random signing key; only this process can sign sandbox events.

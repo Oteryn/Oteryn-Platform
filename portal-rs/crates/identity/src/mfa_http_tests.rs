@@ -1,6 +1,199 @@
 use super::{test_db as database, *};
 use tower::ServiceExt;
 
+#[tokio::test]
+async fn postgres_mfa_password_login_rechecks_checkout() -> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let login = compose(
+        Router::new(),
+        db.pool.clone(),
+        Mfa::new(db.pool.clone(), [7; 32]),
+        SessionLayer::new(db.pool.clone()),
+    );
+    crate::login_http::tests::checkout_password_flow(&db.pool, &login).await?;
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_mfa_challenge_rechecks_checkout_after_rotation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    mfa_checkout_flow(&db.pool, false).await?;
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_mfa_trusted_device_login_rechecks_checkout()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    mfa_checkout_flow(&db.pool, true).await?;
+    db.close().await
+}
+
+async fn mfa_checkout_flow(pool: &PgPool, trusted: bool) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::login_http::tests::{
+        body, checkout_app, checkout_target, cookie, csrf, open_checkout, request,
+    };
+
+    let email = "checkout@example.test";
+    let password = "test password";
+    let mfa = Mfa::new(pool.clone(), [7; 32]);
+    let account: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES($1,$2,'active','pl',now()) RETURNING id",
+    )
+    .bind(email)
+    .bind(oteryn_identity::password::hash(password)?)
+    .fetch_one(pool)
+    .await?;
+    let enrollment = mfa.enroll(account, password).await?.ok_or("enrollment")?;
+    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
+    let code =
+        totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?.generate_current()?;
+    let codes = mfa
+        .confirm(account, password, &code)
+        .await?
+        .ok_or("confirm")?;
+    let mut device = if trusted {
+        let challenge = mfa
+            .begin_login(&Credentials {
+                email: email.into(),
+                password: password.into(),
+            })
+            .await?
+            .ok_or("challenge")?;
+        mfa.complete(&challenge.token, &codes[0], true)
+            .await?
+            .ok_or("authentication")?
+            .trusted
+            .ok_or("remembered device")?
+    } else {
+        String::new()
+    };
+    let target = checkout_target(pool, account).await?;
+    let login = compose(
+        Router::new(),
+        pool.clone(),
+        mfa,
+        SessionLayer::new(pool.clone()),
+    );
+    let on = checkout_app(login.clone(), pool, true);
+    let off = checkout_app(login, pool, false);
+    let cases = if trusted {
+        vec![("en", false, false), ("pl", true, true)]
+    } else {
+        vec![("en", true, false), ("pl", true, true), ("pl", false, true)]
+    };
+    for (index, (lang, password_enabled, finish_enabled)) in cases.into_iter().enumerate() {
+        let for_password = if password_enabled { &on } else { &off };
+        let for_finish = if finish_enabled { &on } else { &off };
+        let guest = cookie(&open_checkout(&on, &target, lang, "").await?)?;
+        let path = format!("/{lang}/login");
+        let form = body(
+            for_password
+                .clone()
+                .oneshot(request("GET", &path, &guest, "")?)
+                .await?,
+        )
+        .await?;
+        let token = csrf(&form)?;
+        let cookies = if trusted {
+            format!("{guest}; {TRUSTED}={device}")
+        } else {
+            guest
+        };
+        let password_response = for_password
+            .clone()
+            .oneshot(request(
+                "POST",
+                &path,
+                &cookies,
+                &format!("_csrf={token}&email=checkout%40example.test&password=test+password"),
+            )?)
+            .await?;
+        let response = if trusted {
+            let rotated = password_response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .find_map(|value| value.strip_prefix(&format!("{TRUSTED}=")))
+                .and_then(|value| value.split(';').next())
+                .ok_or("rotated trusted device")?;
+            assert_ne!(device, rotated);
+            device = rotated.to_owned();
+            password_response
+        } else {
+            let challenge = format!("/{lang}/mfa/challenge");
+            assert_eq!(password_response.headers()[header::LOCATION], challenge);
+            let pending_cookie = cookie(&password_response)?;
+            let stored: Option<String> = sqlx::query_scalar(
+                "SELECT data->>'oauth_return' FROM web_sessions WHERE account_id IS NULL",
+            )
+            .fetch_one(pool)
+            .await?;
+            assert_eq!(
+                stored.as_deref(),
+                password_enabled.then_some(target.as_str())
+            );
+            let form = body(
+                for_finish
+                    .clone()
+                    .oneshot(request("GET", &challenge, &pending_cookie, "")?)
+                    .await?,
+            )
+            .await?;
+            let token = csrf(&form)?;
+            let submit = |code| {
+                request(
+                    "POST",
+                    &challenge,
+                    &pending_cookie,
+                    &format!("_csrf={token}&code={code}"),
+                )
+            };
+            if index == 0 {
+                let refused = for_finish.clone().oneshot(submit("bad")?).await?;
+                assert_eq!(refused.headers()[header::LOCATION], challenge);
+                let authenticated: i64 =
+                    sqlx::query_scalar("SELECT count(*) FROM web_sessions WHERE account_id=$1")
+                        .bind(account)
+                        .fetch_one(pool)
+                        .await?;
+                assert_eq!(authenticated, 0);
+            }
+            for_finish.clone().oneshot(submit(&codes[index])?).await?
+        };
+        let home = format!("/{lang}/");
+        let expected = if password_enabled && finish_enabled {
+            &target
+        } else {
+            &home
+        };
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(response.headers()[header::LOCATION], expected.as_str());
+        let (stored, grant): (Option<String>, String) = sqlx::query_as(
+            "SELECT data->>'oauth_return',data->>'mfa_grant' FROM web_sessions WHERE account_id=$1",
+        )
+        .bind(account)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(stored, None);
+        assert!(!grant.is_empty());
+        sqlx::query("DELETE FROM web_sessions WHERE account_id=$1")
+            .bind(account)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
 #[test]
 fn challenge_links_localized_retry_guidance_to_the_code_field() -> Result<(), askama::Error> {
     for (language, message) in [

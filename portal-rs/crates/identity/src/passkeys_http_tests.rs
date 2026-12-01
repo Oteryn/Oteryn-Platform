@@ -314,7 +314,11 @@ async fn postgres_passkey_navigation_matches_route_eligibility() {
     db.close().await.unwrap();
 }
 
-async fn finish_browser_login(db: &database::Database) -> (Uuid, serde_json::Value) {
+async fn finish_browser_login(
+    db: &database::Database,
+    lang: &str,
+    checkout: Option<bool>,
+) -> (Uuid, serde_json::Value) {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as b64};
     use serde_json::json;
     use sha2::{Digest, Sha256};
@@ -346,12 +350,32 @@ async fn finish_browser_login(db: &database::Database) -> (Uuid, serde_json::Val
     .execute(&db.pool)
     .await
     .unwrap();
-    let app = app(db, None).await;
-    sqlx::query("UPDATE web_sessions SET data=jsonb_build_object('oauth_return',$1::text,'mfa_pending','previous challenge','mfa_grant','previous grant')")
-        .bind(RETURN_TARGET).execute(&db.pool).await.unwrap();
-    let start = app
-        .clone()
-        .oneshot(request("authenticate/start", "{}", CSRF, true))
+    let login = app(db, None).await;
+    let (start_app, finish_app) = if let Some(enabled) = checkout {
+        use crate::login_http::tests::{checkout_app, checkout_target, open_checkout};
+        let on = checkout_app(login.clone(), &db.pool, true);
+        let path = checkout_target(&db.pool, account).await.unwrap();
+        open_checkout(
+            &on,
+            &path,
+            lang,
+            &format!("{}={COOKIE}", session::COOKIE_NAME),
+        )
+        .await
+        .unwrap();
+        (on, checkout_app(login, &db.pool, enabled))
+    } else {
+        sqlx::query("UPDATE web_sessions SET data=jsonb_build_object('oauth_return',$1::text,'mfa_pending','previous challenge','mfa_grant','previous grant')")
+            .bind(RETURN_TARGET).execute(&db.pool).await.unwrap();
+        (login.clone(), login)
+    };
+    let post = |path, body: &str, csrf| {
+        let mut req = request(path, body, csrf, true);
+        *req.uri_mut() = format!("/{lang}/account/passkeys/{path}").parse().unwrap();
+        req
+    };
+    let start = start_app
+        .oneshot(post("authenticate/start", "{}", CSRF))
         .await
         .unwrap();
     assert_eq!(start.status(), StatusCode::OK);
@@ -369,16 +393,45 @@ async fn finish_browser_login(db: &database::Database) -> (Uuid, serde_json::Val
         "response":{"userHandle":b64.encode(id),"authenticatorData":b64.encode(data),
         "clientDataJSON":b64.encode(client),"signature":b64.encode(signing.sign(&signed).unwrap())}
     }});
-    let response = app
-        .oneshot(request(
-            "authenticate/finish",
-            &finish.to_string(),
-            CSRF,
-            true,
-        ))
+    let finish = finish.to_string();
+    if checkout.is_some() {
+        let refused = finish_app
+            .clone()
+            .oneshot(post("authenticate/finish", &finish, "bad"))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    }
+    let response = finish_app
+        .clone()
+        .oneshot(post("authenticate/finish", &finish, CSRF))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    if let Some(enabled) = checkout {
+        let replay = finish_app
+            .clone()
+            .oneshot(post("authenticate/finish", &finish, CSRF))
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+        if !enabled {
+            let authenticated = crate::login_http::tests::cookie(&response).unwrap();
+            let reloaded = finish_app
+                .oneshot(
+                    Request::get(format!("/{lang}/account/passkeys"))
+                        .header(header::COOKIE, authenticated)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(reloaded.status(), StatusCode::OK);
+            let page = crate::login_http::tests::body(reloaded).await.unwrap();
+            assert!(page.contains("data-passkey=\"register\""));
+            assert!(!page.contains(oteryn_payments::coin::CHECKOUT_PATH));
+        }
+    }
     (
         account,
         serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap(),
@@ -393,7 +446,7 @@ async fn passkey_login_discards_pending_mfa_and_grant() {
         .await
         .unwrap()
         .expect("PostgreSQL required");
-    let (account, _) = finish_browser_login(&db).await;
+    let (account, _) = finish_browser_login(&db, "en", None).await;
     let data: serde_json::Value =
         sqlx::query_scalar("SELECT data FROM web_sessions WHERE account_id=$1")
             .bind(account)
@@ -422,7 +475,7 @@ async fn passkey_login_consumes_oauth_return() -> Result<(), Box<dyn std::error:
         .await
         .unwrap()
         .expect("PostgreSQL required");
-    let (account, result) = finish_browser_login(&db).await;
+    let (account, result) = finish_browser_login(&db, "en", None).await;
     assert_eq!(result["location"], RETURN_TARGET);
     let stored: Option<String> =
         sqlx::query_scalar("SELECT data->>'oauth_return' FROM web_sessions WHERE account_id=$1")
@@ -432,6 +485,41 @@ async fn passkey_login_consumes_oauth_return() -> Result<(), Box<dyn std::error:
             .unwrap();
     assert_eq!(stored, None);
     db.close().await
+}
+
+#[tokio::test]
+async fn postgres_passkey_login_rechecks_checkout_at_ceremony_finish()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (lang, enabled) in [("en", false), ("pl", true)] {
+        let db = database::Database::open()
+            .await?
+            .ok_or("PostgreSQL required")?;
+        let (account, result) = finish_browser_login(&db, lang, Some(enabled)).await;
+        if enabled {
+            let order: Uuid =
+                sqlx::query_scalar("SELECT id FROM coin_purchase_orders WHERE payer_account_id=$1")
+                    .bind(account)
+                    .fetch_one(&db.pool)
+                    .await?;
+            assert_eq!(
+                result["location"],
+                oteryn_payments::coin::checkout_path(order)
+            );
+        } else {
+            // No location tells the existing browser client to reload the
+            // localized passkeys page with its new authenticated session.
+            assert!(result.get("location").is_none());
+        }
+        let stored: Option<String> = sqlx::query_scalar(
+            "SELECT data->>'oauth_return' FROM web_sessions WHERE account_id=$1",
+        )
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(stored, None);
+        db.close().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]

@@ -321,7 +321,8 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 db.clone(),
             )?);
             let app = app.merge(oteryn_payments::account::configured_router(db.clone()));
-            let app = app.merge(coin_purchases::configured_router(db.clone()));
+            let (checkout, checkout_availability) = coin_purchases::configured_router(db.clone());
+            let app = app.merge(checkout);
             let app = app.merge(oteryn_atlas::web::configured_router(db.clone()));
             let app = app.merge(login_http::configured_router(db.clone()));
             let app = app.merge(oteryn_content::pages::configured_router(db.clone())?);
@@ -439,6 +440,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_playerdata::progress::web::router(db.clone()));
             let app = owner_surfaces::mount(app, db.clone());
             let app = mfa_http::configured(app, db.clone())?;
+            let app = app.layer(axum::Extension(checkout_availability));
             let app = app.merge(oteryn_web::search::routes(
                 oteryn_web::search::SearchState {
                     pool: db.clone(),

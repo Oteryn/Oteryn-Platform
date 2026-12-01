@@ -1,5 +1,8 @@
 //! Binary composition adapter: keeps identity independent of the web crate.
-use crate::staff_host::{self, StaffHost};
+use crate::{
+    coin_purchases::CheckoutAvailability,
+    staff_host::{self, StaffHost},
+};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
@@ -223,7 +226,7 @@ pub(crate) struct TurnstileAdmission;
 
 async fn submit(
     State(pool): State<PgPool>,
-    Extension(language): Extension<Language>,
+    (Extension(language), checkout): (Extension<Language>, CheckoutAvailability),
     Extension(session): Extension<BrowserSession>,
     (Extension(limiter), peer, headers, uri): (
         Extension<RateLimiter>,
@@ -288,7 +291,7 @@ async fn submit(
     .await?;
     let account = account.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if let Some(proof) = account {
-        establish(&pool, language, &session, proof, staff.is_some()).await
+        establish(&pool, language, &session, proof, staff.is_some(), checkout).await
     } else {
         record_failure(&pool).await;
         refuse(language, &session).await
@@ -414,6 +417,7 @@ async fn establish(
     session: &BrowserSession,
     proof: login::Authorization,
     staff: bool,
+    checkout: CheckoutAvailability,
 ) -> Result<Response, StatusCode> {
     let id = proof.account;
     session
@@ -440,7 +444,7 @@ async fn establish(
     if staff {
         return staff_host::return_after_login(session).await;
     }
-    let target = take_return(session)
+    let target = take_return(session, checkout)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(redirect(
@@ -472,7 +476,10 @@ const LOGIN_FAILED: SessionKey<bool> = SessionKey::new("login_failed");
 const RETURN: SessionKey<serde_json::Value> = SessionKey::new(login::RETURN_KEY);
 /// The stored post-login target, read and cleared once a login has succeeded.
 /// A usable OAuth browser return or the exact coin checkout path may be replayed.
-pub(crate) async fn take_return(session: &BrowserSession) -> Result<Option<String>, sqlx::Error> {
+pub(crate) async fn take_return(
+    session: &BrowserSession,
+    checkout: CheckoutAvailability,
+) -> Result<Option<String>, sqlx::Error> {
     let Some(target) = session
         .get(RETURN)
         .await?
@@ -481,13 +488,13 @@ pub(crate) async fn take_return(session: &BrowserSession) -> Result<Option<Strin
         return Ok(None);
     };
     session.set(RETURN, &serde_json::Value::Null).await?;
-    Ok(accepted(target))
+    Ok(accepted(target, checkout))
 }
-fn accepted(target: serde_json::Value) -> Option<String> {
+fn accepted(target: serde_json::Value, checkout: CheckoutAvailability) -> Option<String> {
     let serde_json::Value::String(target) = target else {
         return None;
     };
-    (oteryn_payments::coin::is_checkout_return(&target)
+    ((checkout.0 && oteryn_payments::coin::is_checkout_return(&target))
         || OAuthReturnPolicy::configured().allows(&target))
     .then_some(target)
 }
@@ -495,8 +502,12 @@ fn accepted(target: serde_json::Value) -> Option<String> {
 /// the new session can still return to it.
 pub(crate) async fn pending_return(
     session: &BrowserSession,
+    checkout: CheckoutAvailability,
 ) -> Result<Option<String>, sqlx::Error> {
-    Ok(session.get(RETURN).await?.and_then(accepted))
+    Ok(session
+        .get(RETURN)
+        .await?
+        .and_then(|target| accepted(target, checkout)))
 }
 /// Stores a target kept by [`pending_return`] on the current session.
 pub(crate) async fn keep_return(

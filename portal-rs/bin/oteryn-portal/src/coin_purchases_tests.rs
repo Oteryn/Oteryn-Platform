@@ -31,6 +31,38 @@ fn packages() -> String {
     )
 }
 
+#[tokio::test]
+async fn checkout_availability_follows_the_mounted_provider() -> TestResult {
+    let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+    let (_, sandbox) = checkout_router(pool.clone(), |key| {
+        match key {
+            "PORTAL_COIN_PURCHASES_ENABLED" => Some("true"),
+            "OTERYN_ENV" => Some("testing"),
+            "OTERYN_PUBLIC_ORIGIN" => Some(ORIGIN),
+            _ => None,
+        }
+        .map(str::to_owned)
+    });
+    assert!(sandbox.0);
+
+    let (app, unconfigured_stripe) = checkout_router(pool, |key| match key {
+        "OTERYN_STRIPE_ENABLED" => Some("true".to_owned()),
+        "OTERYN_STRIPE_MERCHANT_ACCOUNT" => Some("acct_example".to_owned()),
+        "OTERYN_ENV" => Some("testing".to_owned()),
+        "OTERYN_PUBLIC_ORIGIN" => Some(ORIGIN.to_owned()),
+        "PORTAL_COIN_PACKAGES" => Some(packages().replace("EUR", "PLN")),
+        _ => None,
+    });
+    assert!(!unconfigured_stripe.0);
+    let checkout = oteryn_payments::coin::checkout_path(Uuid::now_v7());
+    let disabled = app
+        .oneshot(Request::get(checkout).body(Body::empty())?)
+        .await?;
+    assert_eq!(disabled.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!disabled.headers().contains_key(header::LOCATION));
+    Ok(())
+}
+
 /// The real host with a fixed set of owned characters.
 #[derive(Debug)]
 struct TestHost {
