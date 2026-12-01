@@ -15,7 +15,7 @@ use oteryn_identity::{
     login::{self, Credentials},
 };
 use oteryn_web::{
-    CspNonce, Language,
+    CspNonce, Language, OAuthReturnPolicy,
     chrome::TurnstileCsp,
     ratelimit::{Denial, Keys, NamedPolicy, RateLimiter},
     session::{self, BrowserSession, PrivilegeChange, SessionKey, SessionLayer},
@@ -466,29 +466,37 @@ async fn logout(
 
 #[cfg(test)]
 #[path = "login_http_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 const LOGIN_FAILED: SessionKey<bool> = SessionKey::new("login_failed");
-const RETURN: SessionKey<Option<String>> = SessionKey::new(login::RETURN_KEY);
+const RETURN: SessionKey<serde_json::Value> = SessionKey::new(login::RETURN_KEY);
 /// The stored post-login target, read and cleared once a login has succeeded.
-/// Only the native OAuth authorize route and the exact coin checkout path are
-/// accepted; anything else (absent, malformed, another origin) yields `None`.
+/// A usable OAuth browser return or the exact coin checkout path may be replayed.
 pub(crate) async fn take_return(session: &BrowserSession) -> Result<Option<String>, sqlx::Error> {
-    let Some(target) = session.get(RETURN).await?.flatten() else {
+    let Some(target) = session
+        .get(RETURN)
+        .await?
+        .filter(|target| !target.is_null())
+    else {
         return Ok(None);
     };
-    session.set(RETURN, &None).await?;
-    Ok(Some(target).filter(|t| accepted(t)))
+    session.set(RETURN, &serde_json::Value::Null).await?;
+    Ok(accepted(target))
 }
-fn accepted(target: &str) -> bool {
-    login::authorize_return(target) || oteryn_payments::coin::is_checkout_return(target)
+fn accepted(target: serde_json::Value) -> Option<String> {
+    let serde_json::Value::String(target) = target else {
+        return None;
+    };
+    (oteryn_payments::coin::is_checkout_return(&target)
+        || OAuthReturnPolicy::configured().allows(&target))
+    .then_some(target)
 }
 /// Reads the stored target before a session is replaced, so a challenge on
 /// the new session can still return to it.
 pub(crate) async fn pending_return(
     session: &BrowserSession,
 ) -> Result<Option<String>, sqlx::Error> {
-    Ok(session.get(RETURN).await?.flatten().filter(|t| accepted(t)))
+    Ok(session.get(RETURN).await?.and_then(accepted))
 }
 /// Stores a target kept by [`pending_return`] on the current session.
 pub(crate) async fn keep_return(
@@ -496,7 +504,11 @@ pub(crate) async fn keep_return(
     target: Option<String>,
 ) -> Result<(), sqlx::Error> {
     match target {
-        Some(target) => session.set(RETURN, &Some(target)).await,
+        Some(target) => {
+            session
+                .set(RETURN, &serde_json::Value::String(target))
+                .await
+        }
         None => Ok(()),
     }
 }

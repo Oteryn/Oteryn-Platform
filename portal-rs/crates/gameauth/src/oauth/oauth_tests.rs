@@ -737,6 +737,28 @@ fn authorize_query() -> String {
     query_fields(authorization())
 }
 
+#[test]
+fn browser_return_requires_a_valid_enabled_authorize_request() -> TestResult {
+    let config = config();
+    let challenge = super::challenge::ChallengeConfig::default();
+    let valid = format!("/oauth/authorize?{}", authorize_query());
+    assert!(config.accepts_browser_return(&valid.parse()?, &challenge));
+    for invalid in [
+        "/oauth/authorize?state=s".to_owned(),
+        format!("{valid}&state=duplicate"),
+        valid.replace("client_id=native-test", "client_id=unregistered"),
+        format!("https://elsewhere.example{valid}"),
+    ] {
+        assert!(!config.accepts_browser_return(&invalid.parse()?, &challenge));
+    }
+    let disabled = Config {
+        enabled: false,
+        ..config
+    };
+    assert!(!disabled.accepts_browser_return(&valid.parse()?, &challenge));
+    Ok(())
+}
+
 fn query_fields(a: Authorization) -> String {
     let mut query = url::form_urlencoded::Serializer::new(String::new());
     for (k, v) in [

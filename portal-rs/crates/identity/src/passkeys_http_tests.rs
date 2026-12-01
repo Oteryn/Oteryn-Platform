@@ -385,7 +385,7 @@ async fn finish_browser_login(db: &database::Database) -> (Uuid, serde_json::Val
     )
 }
 
-const RETURN_TARGET: &str = "/oauth/authorize?response_type=code&client_id=c&state=s";
+use crate::login_http::tests::OAUTH_RETURN_TARGET as RETURN_TARGET;
 
 #[tokio::test]
 async fn passkey_login_discards_pending_mfa_and_grant() {
@@ -410,7 +410,14 @@ async fn passkey_login_discards_pending_mfa_and_grant() {
 }
 
 #[tokio::test]
-async fn passkey_login_consumes_oauth_return() {
+async fn passkey_login_consumes_oauth_return() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::login_http::tests::{OAUTH_RETURN_TEST_CHILD, run_oauth_return_test};
+    if std::env::var_os(OAUTH_RETURN_TEST_CHILD).is_none() {
+        return run_oauth_return_test(
+            "passkeys_http::tests::passkey_login_consumes_oauth_return",
+            "enabled",
+        );
+    }
     let db = database::Database::open()
         .await
         .unwrap()
@@ -424,7 +431,7 @@ async fn passkey_login_consumes_oauth_return() {
             .await
             .unwrap();
     assert_eq!(stored, None);
-    db.close().await.unwrap();
+    db.close().await
 }
 
 #[tokio::test]

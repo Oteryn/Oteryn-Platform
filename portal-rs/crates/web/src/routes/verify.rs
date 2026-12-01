@@ -16,7 +16,7 @@ use oteryn_identity::{
     AccountId,
     accounts::{address_available, claim_lock, normalize_email},
     consents::FeatureFlags,
-    login::{RETURN_KEY, authorize_return},
+    login::RETURN_KEY,
     password, reset, verify,
 };
 use serde::Deserialize;
@@ -125,7 +125,10 @@ async fn verification(
     Extension(limiter): Extension<crate::ratelimit::RateLimiter>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
-    Extension(query): Extension<Token>,
+    (Extension(query), Extension(oauth_return_policy)): (
+        Extension<Token>,
+        Extension<crate::OAuthReturnPolicy>,
+    ),
     peer: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     (method, headers): (axum::http::Method, axum::http::HeaderMap),
 ) -> Result<Response, StatusCode> {
@@ -187,7 +190,11 @@ async fn verification(
                 .get(OAUTH_RETURN)
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-                .filter(|target| target.as_str().is_some_and(authorize_return))
+                .filter(|target| {
+                    target
+                        .as_str()
+                        .is_some_and(|target| oauth_return_policy.allows(target))
+                })
         } else {
             None
         };

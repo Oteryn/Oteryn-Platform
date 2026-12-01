@@ -38,6 +38,13 @@ fn challenge_links_localized_retry_guidance_to_the_code_field() -> Result<(), as
 #[tokio::test]
 async fn postgres_mfa_browser_csrf_limiter_and_login_challenge()
 -> Result<(), Box<dyn std::error::Error>> {
+    use crate::login_http::tests::{OAUTH_RETURN_TEST_CHILD, run_oauth_return_test};
+    if std::env::var_os(OAUTH_RETURN_TEST_CHILD).is_none() {
+        return run_oauth_return_test(
+            "mfa_http::tests::postgres_mfa_browser_csrf_limiter_and_login_challenge",
+            "enabled",
+        );
+    }
     // Schema creation and migrations are setup, not the guarded flow; in a full
     // parallel test binary they contend with every other migrating test.
     let Some(db) = database::Database::open().await? else {
@@ -49,6 +56,13 @@ async fn postgres_mfa_browser_csrf_limiter_and_login_challenge()
 }
 #[tokio::test]
 async fn grant_write_failure_withholds_login() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::login_http::tests::{OAUTH_RETURN_TEST_CHILD, run_oauth_return_test};
+    if std::env::var_os(OAUTH_RETURN_TEST_CHILD).is_none() {
+        return run_oauth_return_test(
+            "mfa_http::tests::grant_write_failure_withholds_login",
+            "enabled",
+        );
+    }
     let db = database::Database::open()
         .await?
         .ok_or("PostgreSQL required")?;
@@ -114,7 +128,7 @@ async fn browser_flow(
     };
     // A stored authorize target survives the challenge rotation and is the
     // post-MFA destination, consumed once.
-    let target = "/oauth/authorize?response_type=code&client_id=c&state=s";
+    let target = crate::login_http::tests::OAUTH_RETURN_TARGET;
     sqlx::query("UPDATE web_sessions SET data=data||jsonb_build_object('oauth_return',$1::text,'referral.code','invite-code') WHERE account_id IS NULL")
         .bind(target)
         .execute(&db.pool)

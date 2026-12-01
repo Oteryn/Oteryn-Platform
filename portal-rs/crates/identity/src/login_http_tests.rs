@@ -310,8 +310,51 @@ async fn postgres_source_limit_bad_input_and_missing_transport() -> TestResult {
     database.close().await?;
     Ok(())
 }
+pub(crate) const OAUTH_RETURN_TARGET: &str = concat!(
+    "/oauth/authorize?response_type=code&client_id=native-test",
+    "&redirect_uri=http%3A%2F%2F127.0.0.1%3A50123%2Fcallback&scope=game%3Aticket",
+    "&state=random-state-for-test&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+    "&code_challenge_method=S256",
+);
+
+pub(crate) const OAUTH_RETURN_TEST_CHILD: &str = "OTERYN_OAUTH_RETURN_TEST_CHILD";
+
+// Supply deployment configuration to a child without touching other tests' environment.
+pub(crate) fn run_oauth_return_test(test: &str, mode: &str) -> TestResult {
+    let config = serde_json::json!({
+        "enabled": mode != "disabled",
+        "clients": [{"client_id": "native-test", "redirect_uris": ["http://127.0.0.1/callback"]}],
+    });
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", test, "--nocapture"])
+        .env(OAUTH_RETURN_TEST_CHILD, mode)
+        .env("PORTAL_OAUTH_CONFIG", config.to_string())
+        .env(
+            "PORTAL_NATIVE_LOGIN_CHALLENGE",
+            serde_json::json!({"enabled": mode == "challenge"}).to_string(),
+        )
+        .env(
+            "PORTAL_NATIVE_LOGIN_CHALLENGE_KEYS",
+            "test=BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+        )
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    Ok(())
+}
+
 #[tokio::test]
 async fn postgres_login_returns_to_stored_authorize_target_once() -> TestResult {
+    let Ok(mode) = std::env::var(OAUTH_RETURN_TEST_CHILD) else {
+        let test = "login_http::tests::postgres_login_returns_to_stored_authorize_target_once";
+        run_oauth_return_test(test, "enabled")?;
+        return run_oauth_return_test(test, "disabled");
+    };
     let Some(database) = database::Database::open().await? else {
         return Ok(());
     };
@@ -320,11 +363,15 @@ async fn postgres_login_returns_to_stored_authorize_target_once() -> TestResult 
     let hash = oteryn_identity::password::hash("test password")?;
     let id: uuid::Uuid = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'active','en',now()) RETURNING id").bind(&email).bind(hash).fetch_one(&pool).await?;
     let app = router(pool.clone(), true, SessionLayer::new(pool.clone()));
-    let target = "/oauth/authorize?response_type=code&client_id=c&state=s";
+    let target = OAUTH_RETURN_TARGET;
     let store = "UPDATE web_sessions SET data=data||jsonb_build_object('oauth_return',$1::text) WHERE account_id IS NULL";
     let stored = "SELECT data->>'oauth_return' FROM web_sessions WHERE account_id=$1";
     // An unacceptable target is consumed and ignored: home, never elsewhere.
-    for bad in ["//evil.example/oauth/authorize?a=1", "/oauth/authorize?"] {
+    for bad in [
+        "//evil.example/oauth/authorize?a=1",
+        "/oauth/authorize?",
+        "/oauth/authorize?state=s",
+    ] {
         let response = app
             .clone()
             .oneshot(request("GET", "/en/login", "", "")?)
@@ -384,7 +431,8 @@ async fn postgres_login_returns_to_stored_authorize_target_once() -> TestResult 
         )?)
         .await?;
     assert_eq!(response.status(), StatusCode::FOUND);
-    assert_eq!(response.headers()[header::LOCATION], target);
+    let expected = if mode == "enabled" { target } else { "/en/" };
+    assert_eq!(response.headers()[header::LOCATION], expected);
     let left: Option<String> = sqlx::query_scalar(stored).bind(id).fetch_one(&pool).await?;
     assert_eq!(left, None);
     sqlx::query("DELETE FROM web_sessions WHERE account_id=$1")
@@ -420,6 +468,12 @@ async fn postgres_login_returns_to_stored_authorize_target_once() -> TestResult 
 /// (`oauth_mfa_web_tests` stores it through the full router).
 #[tokio::test]
 async fn postgres_login_returns_to_the_stored_challenge_page() -> TestResult {
+    if std::env::var_os(OAUTH_RETURN_TEST_CHILD).is_none() {
+        return run_oauth_return_test(
+            "login_http::tests::postgres_login_returns_to_the_stored_challenge_page",
+            "challenge",
+        );
+    }
     let Some(database) = database::Database::open().await? else {
         return Ok(());
     };
@@ -917,4 +971,241 @@ async fn login_displays_recovery_confirmation_once() -> TestResult {
         assert!(html.contains("name=\"password\""));
     }
     db.close().await
+}
+
+#[tokio::test]
+async fn postgres_signup_verification_oauth_return_reaches_consent_or_local_home() -> TestResult {
+    let Ok(mode) = std::env::var(OAUTH_RETURN_TEST_CHILD) else {
+        let test = "login_http::tests::postgres_signup_verification_oauth_return_reaches_consent_or_local_home";
+        for mode in ["enabled", "disabled", "malformed"] {
+            run_oauth_return_test(test, mode)?;
+        }
+        return Ok(());
+    };
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let version = oteryn_identity::consents::DEFAULT_LEGAL_VERSION;
+    oteryn_db::test_support::seed_final_signup_editions(&db.pool, version).await?;
+    sqlx::query("UPDATE registration_abuse_policy SET enabled=true")
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("INSERT INTO registration_password_ranges(prefix,suffixes,expires_at,complete,complete_xact) VALUES('AE9F0',ARRAY[]::text[],now()+interval '1 hour',true,pg_current_xact_id())")
+        .execute(&db.pool)
+        .await?;
+    let (target, status) = match mode.as_str() {
+        "enabled" => (OAUTH_RETURN_TARGET, StatusCode::SEE_OTHER),
+        "disabled" => (OAUTH_RETURN_TARGET, StatusCode::NOT_FOUND),
+        "malformed" => ("/oauth/authorize?state=s", StatusCode::BAD_REQUEST),
+        _ => return Err("unexpected OAuth test mode".into()),
+    };
+    for locale in ["pl", "en"] {
+        signup_oauth_return(&db.pool, locale, target, status).await?;
+    }
+    db.close().await
+}
+
+async fn signup_oauth_return(
+    pool: &PgPool,
+    locale: &'static str,
+    target: &str,
+    oauth_status: StatusCode,
+) -> TestResult {
+    use sha2::{Digest, Sha256};
+
+    let version = oteryn_identity::consents::DEFAULT_LEGAL_VERSION;
+    let app = || {
+        oteryn_web::router(oteryn_web::AppState { db: pool.clone() }, "static").merge(router(
+            pool.clone(),
+            true,
+            SessionLayer::new(pool.clone()),
+        ))
+    };
+    let send = |app: &Router, method: &str, path: &str, cookie: &str, form: &str| {
+        let source = if locale == "en" {
+            [192, 0, 2, 46]
+        } else {
+            [192, 0, 2, 47]
+        };
+        let req = request(method, path, cookie, form).map(|mut req| {
+            req.headers_mut().insert(
+                header::ACCEPT_LANGUAGE,
+                header::HeaderValue::from_static(locale),
+            );
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from((source, 1234))));
+            req
+        });
+        let app = app.clone();
+        async move { Ok::<_, Box<dyn std::error::Error>>(app.oneshot(req?).await?) }
+    };
+    let resume = oauth_status == StatusCode::SEE_OTHER;
+    let first = app();
+    let oauth = send(&first, "GET", target, "", "").await?;
+    assert_eq!(oauth.status(), oauth_status);
+    if resume {
+        assert_eq!(
+            oauth.headers()[header::LOCATION],
+            format!("/{locale}/login")
+        );
+    }
+
+    let register = format!("/{locale}/register");
+    let initial_cookie = if oauth_status == StatusCode::NOT_FOUND {
+        assert!(!oauth.headers().contains_key(header::LOCATION));
+        None
+    } else {
+        Some(cookie(&oauth)?)
+    };
+    let form = send(
+        &first,
+        "GET",
+        &register,
+        initial_cookie.as_deref().unwrap_or_default(),
+        "",
+    )
+    .await?;
+    assert_eq!(form.status(), StatusCode::OK);
+    let guest = match initial_cookie {
+        Some(guest) => guest,
+        None => cookie(&form)?,
+    };
+    let hash = |cookie: &str| {
+        Sha256::digest(cookie.split_once('=').map_or("", |(_, raw)| raw).as_bytes()).to_vec()
+    };
+    let pending = "SELECT data->>'oauth_return' FROM web_sessions WHERE id_hash=$1";
+    assert_eq!(
+        sqlx::query_scalar::<_, Option<String>>(pending)
+            .bind(hash(&guest))
+            .fetch_one(pool)
+            .await?
+            .as_deref(),
+        resume.then_some(target),
+    );
+    let html = body(form).await?;
+    let csrf_before = csrf(&html)?;
+    let work_token = oteryn_identity::abuse::issue(pool, csrf_before).await?;
+    let nonce = (0..5_000_000)
+        .map(|nonce| nonce.to_string())
+        .find(|nonce| oteryn_identity::abuse::valid_solution(&work_token, nonce))
+        .ok_or("could not solve test work challenge")?;
+    let email = format!("signup-oauth-{locale}@example.test");
+    let signup = serde_urlencoded::to_string([
+        ("_csrf", csrf_before),
+        ("work_token", &work_token),
+        ("work_nonce", &nonce),
+        ("email", &email),
+        ("password", "long-test-password99"),
+        ("password_confirmation", "long-test-password99"),
+        ("terms", version),
+        ("privacy", version),
+    ])?;
+    let response = send(&first, "POST", &register, &guest, &signup).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        format!("/{locale}/register/check-inbox")
+    );
+    let signed_up = cookie(&response)?;
+    assert_ne!(signed_up, guest);
+    if oauth_status == StatusCode::NOT_FOUND {
+        // Existing row from a worker that served OAuth before it was disabled.
+        sqlx::query("UPDATE web_sessions SET data=jsonb_build_object('oauth_return',$2::text) WHERE id_hash=$1")
+            .bind(hash(&signed_up)).bind(target).execute(pool).await?;
+    }
+    let (account, token): (uuid::Uuid, String) = sqlx::query_as(
+        "SELECT a.id,o.payload->>'token' FROM accounts a JOIN outbox o ON o.payload->>'account_id'=a.id::text WHERE a.email=$1 AND a.status='pending_verification' AND o.kind='email.verify'"
+    ).bind(&email).fetch_one(pool).await?;
+    let verify = format!("/{locale}/verify-email?token={token}");
+    let second = app();
+    let response = send(&second, "POST", &verify, &signed_up, "").await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let confirmation = send(&second, "GET", &verify, &signed_up, "").await?;
+    let html = body(confirmation).await?;
+    let verify_csrf = csrf(&html)?;
+    let response = send(
+        &second,
+        "POST",
+        &verify,
+        &signed_up,
+        &format!("_csrf={verify_csrf}"),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let verified = cookie(&response)?;
+    assert_ne!(verified, signed_up);
+    assert_eq!(
+        sqlx::query_scalar::<_, Option<String>>(pending)
+            .bind(hash(&verified))
+            .fetch_one(pool)
+            .await?
+            .as_deref(),
+        resume.then_some(target),
+    );
+    assert!(sqlx::query_scalar::<_, bool>(
+        "SELECT a.status='active' AND a.email_verified_at IS NOT NULL AND t.used_at IS NOT NULL FROM accounts a JOIN account_email_tokens t ON t.account_id=a.id WHERE a.id=$1 AND t.purpose='verify_email'"
+    ).bind(account).fetch_one(pool).await?);
+    let login = format!("/{locale}/login");
+    let response = send(&second, "GET", &login, &verified, "").await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body(response).await?;
+    assert!(!html.contains("href=\"/oauth/authorize"));
+    let csrf = csrf(&html)?;
+    let response = send(
+        &second,
+        "POST",
+        &login,
+        &verified,
+        &format!("email={email}&password=long-test-password99"),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = send(
+        &second,
+        "POST",
+        &verify,
+        &verified,
+        &format!("_csrf={csrf}"),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let response = send(
+        &second,
+        "POST",
+        &login,
+        &verified,
+        &format!("_csrf={csrf}&email={email}&password=wrong"),
+    )
+    .await?;
+    assert_eq!(response.headers()[header::LOCATION], login);
+    let response = send(
+        &second,
+        "POST",
+        &login,
+        &verified,
+        &format!("_csrf={csrf}&email={email}&password=long-test-password99"),
+    )
+    .await?;
+    let home = format!("/{locale}/");
+    let redirect = if resume { target } else { home.as_str() };
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()[header::LOCATION], redirect);
+    let authenticated = cookie(&response)?;
+    assert_ne!(authenticated, verified);
+    let (owner, remaining): (uuid::Uuid, Option<String>) = sqlx::query_as(
+        "SELECT account_id,data->>'oauth_return' FROM web_sessions WHERE id_hash=$1",
+    )
+    .bind(hash(&authenticated))
+    .fetch_one(pool)
+    .await?;
+    assert_eq!((owner, remaining), (account, None));
+    let destination = send(&second, "GET", redirect, &authenticated, "").await?;
+    assert_eq!(destination.status(), StatusCode::OK);
+    let html = body(destination).await?;
+    if resume {
+        assert!(html.contains("name=\"decision\" value=\"approve\""));
+    } else {
+        assert!(!html.contains("href=\"/oauth/authorize"));
+    }
+    Ok(())
 }

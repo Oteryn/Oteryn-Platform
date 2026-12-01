@@ -117,6 +117,43 @@ pub fn router_with_portal_entry_points(state: AppState, static_dir: &str) -> Rou
 }
 
 fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_pages: bool) -> Router {
+    router_with_oauth(
+        state,
+        static_dir,
+        module_entry_pages,
+        OAuthReturnPolicy::configured(),
+    )
+}
+
+/// Uses the same OAuth configuration for replaying browser returns as for serving them.
+#[derive(Debug, Clone)]
+pub struct OAuthReturnPolicy {
+    oauth: oteryn_gameauth::oauth::Config,
+    challenge: oteryn_gameauth::oauth::challenge::ChallengeConfig,
+}
+
+impl OAuthReturnPolicy {
+    pub fn configured() -> Self {
+        Self {
+            oauth: oteryn_gameauth::oauth::Config::from_env(),
+            challenge: oteryn_gameauth::oauth::challenge::ChallengeConfig::from_env(),
+        }
+    }
+
+    pub fn allows(&self, target: &str) -> bool {
+        oteryn_identity::login::authorize_return(target)
+            && target
+                .parse()
+                .is_ok_and(|uri| self.oauth.accepts_browser_return(&uri, &self.challenge))
+    }
+}
+
+fn router_with_oauth(
+    state: AppState,
+    static_dir: &str,
+    module_entry_pages: bool,
+    oauth_return: OAuthReturnPolicy,
+) -> Router {
     let device_routes = oteryn_gameauth::devices::routes(state.db.clone());
     let shared_limiter = ratelimit::RateLimiter::new(state.db.clone());
     let session_layer =
@@ -124,8 +161,9 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
     let oauth_sessions = session_layer.clone();
     // Web MFA proof for OAuth authorize: absent when MFA is not configured.
     let oauth_mfa = oteryn_identity::mfa::Mfa::configured(state.db.clone()).ok();
-    let oauth_config = oteryn_gameauth::oauth::Config::from_env();
-    let oauth_challenge = oteryn_gameauth::oauth::challenge::ChallengeConfig::from_env();
+    let oauth_config = oauth_return.oauth.clone();
+    let oauth_challenge = oauth_return.challenge.clone();
+    let oauth_browser_return = oauth_return.clone();
     let oauth_flags = (
         state.db.clone(),
         oauth_config.enabled,
@@ -139,6 +177,7 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
     .route_layer(axum::middleware::from_fn(
         move |mut request: axum::extract::Request, next: axum::middleware::Next| {
             let oauth_mfa = oauth_mfa.clone();
+            let oauth_return = oauth_browser_return.clone();
             async move {
                 use axum::response::IntoResponse;
                 let Some(session) = request
@@ -156,20 +195,16 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                     .filter(|v| v.trim().split(['-', ';']).next() == Some("en"))
                     .map_or("pl", |_| "en")
                     .to_owned();
-                let pending = session::SessionKey::<Option<String>>::new("oauth_return");
-                if request.method() == axum::http::Method::GET
-                    && request.uri().to_string().len() <= 8192
-                {
-                    // Origin-relative path and query only: the login accepts
-                    // nothing else as a return target.
-                    let target = if session.account_id().await.is_none() {
-                        request
-                            .uri()
-                            .path_and_query()
-                            .map(|p| p.as_str().to_owned())
-                    } else {
-                        None
-                    };
+                let account = session.account_id().await;
+                if request.method() == axum::http::Method::GET {
+                    let pending = session::SessionKey::<Option<&str>>::new(
+                        oteryn_identity::login::RETURN_KEY,
+                    );
+                    let target = request
+                        .uri()
+                        .path_and_query()
+                        .map(|path| path.as_str())
+                        .filter(|target| account.is_none() && oauth_return.allows(target));
                     if session.set(pending, &target).await.is_err() {
                         return StatusCode::SERVICE_UNAVAILABLE.into_response();
                     }
@@ -178,7 +213,6 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                     Ok(v) => v,
                     Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
                 };
-                let account = session.account_id().await;
                 let mut mfa_grant_hash = None;
                 if let (Some(account), Some(mfa)) = (account, &oauth_mfa) {
                     let key =
@@ -345,7 +379,7 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
             oteryn_identity::consents::http::submit(&state.db, &config, session.account_id().await, &lang, input, &csrf).await
         }))
         .merge(register::routes())
-        .merge(verify::routes())
+        .merge(verify::routes().layer(axum::Extension(oauth_return)))
         .merge(
             oteryn_identity::recovery_key_http::routes(state.db.clone()).route_layer(
                 axum::middleware::from_fn_with_state(

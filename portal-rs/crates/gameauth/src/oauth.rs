@@ -49,6 +49,29 @@ impl Config {
         })
     }
 
+    /// Checks query parameters for a local OAuth entry route under the current policy.
+    /// The handler still checks current account proof and any challenge state.
+    pub fn accepts_browser_return(
+        &self,
+        uri: &axum::http::Uri,
+        challenge: &challenge::ChallengeConfig,
+    ) -> bool {
+        use axum::extract::Query;
+        if !self.enabled || uri.scheme().is_some() || uri.authority().is_some() {
+            return false;
+        }
+        match uri.path() {
+            "/oauth/authorize" => Query::<Authorization>::try_from_uri(uri)
+                .is_ok_and(|Query(request)| request.valid(self)),
+            "/oauth/challenge" => {
+                challenge.usable()
+                    && Query::<challenge::Attempt>::try_from_uri(uri)
+                        .is_ok_and(|Query(attempt)| attempt.valid(self).is_some())
+            }
+            _ => false,
+        }
+    }
+
     fn client(&self, id: &str) -> bool {
         self.enabled
             && !id.is_empty()

@@ -67,10 +67,35 @@ async fn audit02_resend_locales_share_source_budget_and_cooldown()
     db.close().await
 }
 
+const VALID_OAUTH_RETURN: &str = concat!(
+    "/oauth/authorize?response_type=code&client_id=oteryn-client",
+    "&redirect_uri=http%3A%2F%2F127.0.0.1%3A50123%2Fcallback&scope=game%3Aticket",
+    "&state=random-state-for-test&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+    "&code_challenge_method=S256",
+);
+
+fn oauth_policy(enabled: bool) -> crate::OAuthReturnPolicy {
+    crate::OAuthReturnPolicy {
+        oauth: oteryn_gameauth::oauth::Config {
+            enabled,
+            clients: vec![oteryn_gameauth::oauth::Client {
+                client_id: "oteryn-client".into(),
+                redirect_uris: vec!["http://127.0.0.1/callback".into()],
+            }],
+        },
+        challenge: Default::default(),
+    }
+}
+
 #[tokio::test]
 async fn verification_preserves_legacy_oauth_return() -> Result<(), Box<dyn std::error::Error>> {
-    let target = "/oauth/authorize?response_type=code&client_id=oteryn-client&state=s%20t";
-    verify_legacy_oauth_return(serde_json::json!(target), Some(target)).await
+    verify_legacy_oauth_return(
+        serde_json::json!(VALID_OAUTH_RETURN),
+        Some(VALID_OAUTH_RETURN),
+        true,
+        "en",
+    )
+    .await
 }
 
 #[tokio::test]
@@ -79,15 +104,27 @@ async fn verification_discards_invalid_legacy_oauth_return()
     for stored in [
         serde_json::json!("//elsewhere.example.test/oauth/authorize?state=s"),
         serde_json::json!({"target": "/oauth/authorize?state=s"}),
+        serde_json::json!("/oauth/authorize?state=s"),
+        serde_json::json!(
+            VALID_OAUTH_RETURN.replace("client_id=oteryn-client", "client_id=unknown")
+        ),
     ] {
-        verify_legacy_oauth_return(stored, None).await?;
+        verify_legacy_oauth_return(stored, None, true, "en").await?;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn verification_discards_legacy_oauth_return_when_disabled()
+-> Result<(), Box<dyn std::error::Error>> {
+    verify_legacy_oauth_return(serde_json::json!(VALID_OAUTH_RETURN), None, false, "pl").await
 }
 
 async fn verify_legacy_oauth_return(
     stored: serde_json::Value,
     expected: Option<&str>,
+    enabled: bool,
+    locale: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let db = database::Database::open()
         .await?
@@ -122,18 +159,41 @@ async fn verify_legacy_oauth_return(
     .bind(verify::token_hash(&token))
     .execute(&db.pool)
     .await?;
-    let app = crate::router(
+    if !enabled {
+        let before_restart = crate::router_with_oauth(
+            AppState {
+                db: db.pool.clone(),
+            },
+            "static",
+            false,
+            oauth_policy(true),
+        )
+        .layer(Extension(ConnectInfo(
+            "192.0.2.81:1234".parse::<std::net::SocketAddr>()?,
+        )));
+        let response = before_restart
+            .oneshot(
+                Request::get(VALID_OAUTH_RETURN)
+                    .header("cookie", format!("{}={raw}", crate::session::COOKIE_NAME))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    }
+    let app = crate::router_with_oauth(
         AppState {
             db: db.pool.clone(),
         },
         "static",
+        false,
+        oauth_policy(enabled),
     )
     .layer(Extension(ConnectInfo(
         "192.0.2.81:1234".parse::<std::net::SocketAddr>()?,
     )));
     let response = app
         .oneshot(
-            Request::post(format!("/en/verify-email?token={token}"))
+            Request::post(format!("/{locale}/verify-email?token={token}"))
                 .header("x-csrf-token", &csrf)
                 .header("cookie", format!("{}={raw}", crate::session::COOKIE_NAME))
                 .body(Body::empty())?,
