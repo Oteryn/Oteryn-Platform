@@ -96,7 +96,7 @@ for(const row of rows)test(`route ${row.crate} ${row.route}`,async({page,context
        headers: {origin: new URL(page.url()).origin},
        maxRedirects: 0,
      });
-     const deliveryEnabled = process.env.OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY === 'smtp';
+     const deliveryEnabled = info.project.metadata.weeklyEmailDelivery === 'smtp';
      expect(await storedPreference(), 'fresh account has no stored preference').toBeUndefined();
      const optIn = await update({enabled: 'true'});
      expect(optIn.status()).toBe(deliveryEnabled ? 204 : 503);

@@ -64,7 +64,20 @@ to exhaust the IP quotas across distinct accounts.
 
 Use a native Node 22+ installation, so loopback services and Chromium run together.
 
-For an already running isolated portal, set `PORTAL_E2E_ORIGIN` and `PORTAL_E2E_DATABASE_URL` and run `npm test`. The Bazaar legacy spec also needs the matching
+For an already running isolated portal, set `PORTAL_E2E_ORIGIN` and
+`PORTAL_E2E_DATABASE_URL` in the test shell. Pass the portal's weekly journal
+email delivery mode explicitly when running `npm test`:
+
+```sh
+OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY=smtp npm test
+```
+
+Use `off` in the test command when delivery is disabled on the portal, including
+when the setting is unset on the portal. The main Playwright configuration
+requires one of these two values before running tests. Run
+`node --test standalone.test.mjs` to check this standalone command contract.
+
+The Bazaar legacy spec also needs the matching
 `OTERYN_DATABASE_URL`, the built `PORTAL_E2E_BINARY`, and the local administrator
 URL for the fallback harness. Fixtures refuse non-local connections and database names without the `portal_e2e_` prefix. Registration seeds the same synthetic password-breach corpus used by the identity crate's tests; browser proof of work, CSRF, quotas and verification mail remain active. Registration waits for the real quota window instead of changing limits or deleting quota rows. The mail sink is available only on local `/__mail`; it is a harness endpoint, never a portal route.
 
