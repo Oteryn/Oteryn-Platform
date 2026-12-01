@@ -176,16 +176,18 @@ impl Dispatch {
         }
     }
 
-    /// Stripe readback for existing obligations remains available when new
-    /// voluntary refunds are disabled.
+    /// Recover sandbox deliveries while refunds are enabled. Stripe readback
+    /// for existing obligations remains available when issuance is disabled.
     pub fn configured_recovery(
         pool: PgPool,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Option<impl outbox::Cleanup> {
-        if CoinSettings::from_lookup(&lookup).enabled {
-            return None;
-        }
         let allow_initial_post = lookup("OTERYN_REFUNDS_ENABLED").as_deref() == Some("true");
+        let sandbox = CoinSettings::from_lookup(&lookup);
+        if sandbox.enabled {
+            return allow_initial_post
+                .then(|| Self::for_checkout(pool, sandbox.environment, None).recovery(false));
+        }
         Self::configured_stripe(pool, lookup).map(|dispatch| dispatch.recovery(allow_initial_post))
     }
 
@@ -1206,9 +1208,42 @@ impl Dispatch {
         .await?)
     }
 
+    async fn recover_dead_sandbox(&self) -> Result<(), Error> {
+        // Reserve a bounded retry window for this row. Other workers can
+        // proceed with other jobs even if delivery rejects this payload.
+        let job: Option<(Uuid, String, String)> = sqlx::query_as(
+            "WITH due AS (
+                 SELECT j.id FROM outbox j
+                 JOIN coin_purchase_orders o ON o.id=CASE
+                     WHEN pg_input_is_valid(j.idempotency_key,'uuid') THEN j.idempotency_key::uuid END
+                 JOIN payment_intents i ON i.id=o.payment_intent_id
+                 WHERE j.kind=$1 AND j.state='dead' AND j.run_after<=clock_timestamp()
+                   AND o.environment=$2 AND i.provider='test'
+                 ORDER BY j.run_after,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
+             )
+             UPDATE outbox j SET run_after=clock_timestamp()+interval '5 minutes'
+             FROM due WHERE j.id=due.id RETURNING j.id,j.idempotency_key,j.payload::text",
+        )
+        .bind(JOB_KIND)
+        .bind(&self.environment)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((job, order_key, payload)) = job else {
+            return Ok(());
+        };
+        let refund = Refund::from_payload(&payload)?;
+        if refund.coins <= 0 || order_key != refund.order.to_string() {
+            return Err(Error::InvalidInput);
+        }
+        // Sandbox references are deterministic and settlement is guarded by
+        // the original booking and payout audit under the payment locks.
+        self.deliver_refund(&refund, StripePosting::Retry).await?;
+        self.complete_recovery(job).await
+    }
+
     async fn recover_dead(&self, allow_initial_post: bool) -> Result<(), Error> {
         let Some(stripe) = &self.stripe else {
-            return Ok(());
+            return self.recover_dead_sandbox().await;
         };
         // Claim a bounded read-only recovery attempt. Never reset the POST
         // budget or use a new provider key after an exhausted delivery.
@@ -1300,6 +1335,10 @@ impl Dispatch {
         } else {
             tx.commit().await?;
         }
+        self.complete_recovery(job).await
+    }
+
+    async fn complete_recovery(&self, job: Uuid) -> Result<(), Error> {
         sqlx::query("UPDATE outbox SET state='done',last_error=NULL,updated_at=now() WHERE id=$1 AND state='dead'")
             .bind(job).execute(&self.pool).await?;
         Ok(())
