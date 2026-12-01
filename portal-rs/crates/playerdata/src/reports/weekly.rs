@@ -157,7 +157,24 @@ impl WeeklyEmail {
             .await
         {
             Ok(_) => {}
-            Err(Error::Unavailable) => return Err(Error::Unavailable),
+            Err(Error::Unavailable) => {
+                // No SMTP send was attempted. Extend a live final claim's budget
+                // during the first 24 hours after enqueue. Normal acknowledgement
+                // retains the original Message-ID, attempt fence and backoff.
+                sqlx::query(
+                    "UPDATE outbox SET max_attempts=max_attempts+1
+                     WHERE id=$1 AND kind=$2 AND attempts=$3 AND state='running'
+                       AND attempts=max_attempts AND max_attempts<100
+                       AND leased_until>clock_timestamp()
+                       AND created_at>clock_timestamp()-interval '24 hours'",
+                )
+                .bind(job.id)
+                .bind(DELIVERY_JOB)
+                .bind(job.attempts)
+                .execute(&self.reports.pool)
+                .await?;
+                return Err(Error::Unavailable);
+            }
             Err(Error::Denied | Error::Invalid | Error::Disabled) => return Ok(()),
         }
         // Resolve the current verified address and both consents after the source
