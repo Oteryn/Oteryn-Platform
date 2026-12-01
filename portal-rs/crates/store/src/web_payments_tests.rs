@@ -343,7 +343,9 @@ async fn checkout_and_webhook_routes_absent_outside_testing_gate() -> TestResult
     use tower::ServiceExt;
     let pool = oteryn_db::lazy_pool("postgres://unused:unused@127.0.0.1:1/unused")?;
     for (testing, enabled) in [(false, false), (false, true), (true, false)] {
-        let app = router_for(pool.clone(), testing, enabled);
+        let app = router_for(pool.clone(), testing, enabled, Default::default(), |key| {
+            std::env::var(key).ok()
+        });
         for method in [axum::http::Method::GET, axum::http::Method::POST] {
             let response = app
                 .clone()

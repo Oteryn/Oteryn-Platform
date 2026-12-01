@@ -462,7 +462,7 @@ async fn postgres_configured_purchase_flag_controls_offer_form() -> TestResult {
         (Some("true"), "false"),
         (Some("true"), "true"),
     ] {
-        let app = configured_router_from_lookup(db.pool.clone(), None, |key| match key {
+        let get = |key: &str| match key {
             "OTERYN_SHOP_ENABLED" => Some("true".into()),
             "OTERYN_ENV" => Some("testing".into()),
             "PRODUCTS_ENTITLEMENTS_STORE_SOURCE_AUTHORITY" => Some("shop-test".into()),
@@ -470,7 +470,9 @@ async fn postgres_configured_purchase_flag_controls_offer_form() -> TestResult {
             "PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED" => Some(delivery_flag.into()),
             "PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED" => purchase_flag.map(str::to_owned),
             _ => None,
-        });
+        };
+        let settings = crate::purchase::Settings::from_lookup(get);
+        let app = configured_router_from_lookup(db.pool.clone(), None, settings, get);
         let response = app
             .oneshot(
                 HttpRequest::get("/en/shop")
@@ -1727,18 +1729,18 @@ async fn postgres_sandbox_topup_requires_payments_and_wallet_and_keeps_checkout_
     let intent = Uuid::now_v7();
     let adapter = Arc::new(QuotedCheckout(CheckoutTransferability::Immediate));
     for (payments, wallet) in [("false", "true"), ("true", "false"), ("true", "true")] {
-        let app =
-            configured_router_from_lookup(
-                db.pool.clone(),
-                Some(adapter.clone()),
-                |key| match key {
-                    "OTERYN_SHOP_ENABLED" | "OTERYN_SHOP_TOP_UPS_ENABLED" => Some("true".into()),
-                    "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.test".into()),
-                    "OTERYN_PAYMENTS_ENABLED" => Some(payments.into()),
-                    "OTERYN_WALLET_ENABLED" => Some(wallet.into()),
-                    _ => None,
-                },
-            );
+        let app = configured_router_from_lookup(
+            db.pool.clone(),
+            Some(adapter.clone()),
+            Default::default(),
+            |key| match key {
+                "OTERYN_SHOP_ENABLED" | "OTERYN_SHOP_TOP_UPS_ENABLED" => Some("true".into()),
+                "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.test".into()),
+                "OTERYN_PAYMENTS_ENABLED" => Some(payments.into()),
+                "OTERYN_WALLET_ENABLED" => Some(wallet.into()),
+                _ => None,
+            },
+        );
         let path = format!("/en/shop/test-checkout/{intent}");
         let read = app
             .clone()

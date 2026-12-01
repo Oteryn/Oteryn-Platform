@@ -772,6 +772,330 @@ async fn db_preprod_core_environment_accepts_purchase() {
 }
 
 #[tokio::test]
+async fn db_browser_store_checkout_requires_delivery_exchange() {
+    use oteryn_store::delivery::http::{PENDING_PATH, RECEIPT_PATH};
+
+    let mut db = Database::new().await.expect("PostgreSQL fixture required");
+    db.fund(100).await;
+    let buyer = Uuid::parse_str(ACCOUNT).unwrap();
+    let actor = Uuid::parse_str(MODERATOR).unwrap();
+    // The current storefront lists Premium only. Exercise its rendered form
+    // alongside the flagged item POST, which also produces a Game delivery.
+    let mut price_list = decode(PRICE_LIST.as_bytes());
+    let Some(Value::Array(offers)) = price_list.get("offers") else {
+        panic!("missing offers");
+    };
+    let mut offers = offers.clone();
+    offers.push(decode(
+        br#"{
+            "offer_key": "premium-time",
+            "currency": "COINS",
+            "unit_price": "25",
+            "max_quantity": 1,
+            "purchasable": true,
+            "units": [{
+                "product_id": "oteryn.premium_time",
+                "product_version": "1",
+                "unit_kind": "PREMIUM_TIME",
+                "grant_key": "premium_time",
+                "grant_revision": "1",
+                "quantity": 5
+            }]
+        }"#,
+    ));
+    set(&mut price_list, "offers", Value::Array(offers));
+    let catalog = CatalogStore::new(db.pool.clone(), CatalogFlags { enabled: true });
+    db.revision = catalog
+        .import(&canonical::encode(&price_list).unwrap(), actor, &Funding)
+        .await
+        .unwrap();
+    catalog
+        .activate(&db.revision, actor, &Funding)
+        .await
+        .unwrap();
+    let character = Uuid::now_v7();
+    let world = Uuid::now_v7();
+    sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,$2,'1','1',0,$3)")
+        .bind(buyer).bind(SOURCE).bind(vec![0u8; 32]).execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,'Store buyer','AVAILABLE')")
+        .bind(buyer).bind(character).bind(world).execute(&db.pool).await.unwrap();
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority=$1,complete_through=extract(epoch FROM statement_timestamp())::bigint,observed_at=extract(epoch FROM statement_timestamp())::bigint")
+        .bind(SOURCE).execute(&db.pool).await.unwrap();
+    let token = "a".repeat(64);
+    let csrf = "c".repeat(64);
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES($1,$2,$3,'test',now()+interval '1 hour',now()+interval '1 day')")
+        .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(buyer).bind(&csrf).execute(&db.pool).await.unwrap();
+    let cookie = format!("{}={token}", oteryn_web::session::COOKIE_NAME);
+    let pending = canonical::encode(&fixture("pending-request.valid.json")).unwrap();
+    let mut ready = values();
+    ready.extend(
+        [
+            ("OTERYN_SHOP_ENABLED", "true"),
+            ("OTERYN_PUBLIC_ORIGIN", "https://portal.test"),
+            ("OTERYN_LCFA_ENABLED", "true"),
+            ("OTERYN_LCFA_SOURCE_AUTHORITY", SOURCE),
+            ("OTERYN_PREMIUM_ENABLED", "true"),
+            (
+                "PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS",
+                r#"["ITEM","PREMIUM_TIME"]"#,
+            ),
+            ("OTERYN_INTERNAL_TLS_BIND", "127.0.0.1:0"),
+            ("OTERYN_INTERNAL_TLS_CERT_FILE", "test-cert.pem"),
+            ("OTERYN_INTERNAL_TLS_KEY_FILE", "test-key.pem"),
+            ("OTERYN_INTERNAL_TLS_CLIENT_CA_FILE", "test-ca.pem"),
+        ]
+        .map(|(key, value)| (key.into(), value.into())),
+    );
+    let browser = |config: &Values, environment| {
+        crate::shop_web::router(
+            db.pool.clone(),
+            &Configuration::new(config.clone()).unwrap(),
+            environment,
+        )
+    };
+    for (completed, lang, env) in [(0, "pl", "testing"), (1, "en", "preprod")] {
+        let environment = Environment::parse(env).unwrap();
+        ready.insert("OTERYN_ENV".into(), env.into());
+        let path = format!("/{lang}/shop");
+        let history = format!("{path}/history");
+        let key = Uuid::now_v7();
+        let fields = format!(
+            "operation={key}&character={character}&world={world}&revision={}&offer=test-supply&price=25&quantity=1",
+            db.revision
+        );
+        let post = |csrf: &str, fields: &str| {
+            axum::http::Request::post(&path)
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, "https://portal.test")
+                .header(header::HOST, "portal.test")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("_csrf={csrf}&{fields}")))
+                .unwrap()
+        };
+        let get = |path: &str| {
+            axum::http::Request::get(path)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap()
+        };
+        for (setting, value, poll_status) in [
+            (
+                STORE_IDENTITY,
+                "opaque:store",
+                Some(StatusCode::SERVICE_UNAVAILABLE),
+            ),
+            (
+                PREMIUM_IDENTITY,
+                STORE,
+                Some(StatusCode::SERVICE_UNAVAILABLE),
+            ),
+            ("OTERYN_INTERNAL_TLS_BIND", "", None),
+            (
+                "PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED",
+                "false",
+                Some(StatusCode::SERVICE_UNAVAILABLE),
+            ),
+            (
+                "PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED",
+                "false",
+                Some(StatusCode::OK),
+            ),
+            ("OTERYN_SHOP_ENABLED", "false", Some(StatusCode::OK)),
+        ] {
+            let mut config = ready.clone();
+            if poll_status.is_some() {
+                config.insert(setting.into(), value.into());
+            } else {
+                config.retain(|key, _| !key.starts_with("OTERYN_INTERNAL_TLS_"));
+            }
+            if let Some(status) = poll_status {
+                let game = db.app(&config).await;
+                assert_eq!(
+                    call(&game, STORE, PENDING_PATH, &pending).await.0,
+                    status,
+                    "{setting}"
+                );
+            }
+            let app = browser(&config, environment);
+            let response = app.clone().oneshot(post(&csrf, &fields)).await.unwrap();
+            let shop_off = setting == "OTERYN_SHOP_ENABLED";
+            assert_eq!(
+                (response.status(), db.available().await, db.written().await),
+                (
+                    if shop_off {
+                        StatusCode::NOT_FOUND
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    },
+                    100 - completed * 25,
+                    [completed, completed, 2 * completed, completed, completed],
+                ),
+                "{lang} {setting}={value}"
+            );
+            let response = app.clone().oneshot(get(&path)).await.unwrap();
+            assert_eq!(
+                response.status(),
+                if shop_off {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::OK
+                }
+            );
+            let html = axum::body::to_bytes(response.into_body(), 1_000_000)
+                .await
+                .unwrap();
+            assert!(
+                !std::str::from_utf8(&html)
+                    .unwrap()
+                    .contains("name=\"offer\"")
+            );
+            if !shop_off {
+                assert!(
+                    std::str::from_utf8(&html)
+                        .unwrap()
+                        .contains("<h2>premium-time</h2>")
+                );
+                assert_eq!(
+                    app.oneshot(get(&history)).await.unwrap().status(),
+                    StatusCode::OK
+                );
+            }
+        }
+        let app = browser(&ready, environment);
+        let response = app.clone().oneshot(get(&path)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = axum::body::to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        assert!(
+            std::str::from_utf8(&html)
+                .unwrap()
+                .contains("name=\"offer\" value=\"premium-time\"")
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(post("wrong", &fields))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let other_target = fields.replace(&character.to_string(), &Uuid::now_v7().to_string());
+        assert_eq!(
+            app.clone()
+                .oneshot(post(&csrf, &other_target))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            db.written().await,
+            [completed, completed, 2 * completed, completed, completed]
+        );
+        // Retry the same previously refused operation concurrently on separately built routers.
+        let restarted = browser(&ready, environment);
+        let (first, second) = tokio::join!(
+            app.oneshot(post(&csrf, &fields)),
+            restarted.clone().oneshot(post(&csrf, &fields)),
+        );
+        for response in [first.unwrap(), second.unwrap()] {
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            assert_eq!(response.headers()[header::LOCATION], history);
+        }
+        let mut unavailable = ready.clone();
+        unavailable.insert(STORE_IDENTITY.into(), "opaque:store".into());
+        let app = browser(&unavailable, environment);
+        let response = app.clone().oneshot(post(&csrf, &fields)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let response = app.oneshot(get(&history)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = axum::body::to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let pending_label = if lang == "pl" {
+            "Oczekuje na dostawę"
+        } else {
+            "Awaiting Game delivery"
+        };
+        assert!(std::str::from_utf8(&html).unwrap().contains(pending_label));
+        let game = db.app(&ready).await;
+        let (delivery_id, intent): (Uuid, Vec<u8>) = sqlx::query_as(
+            "SELECT operation_id,intent_bytes FROM store_operations
+             WHERE state='PENDING' AND operation_kind='DELIVER'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        let (status, body) = call(&game, STORE, PENDING_PATH, &pending).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            std::str::from_utf8(&body)
+                .unwrap()
+                .contains(&delivery_id.to_string())
+        );
+        let intent_value = decode(&intent);
+        let mut receipt = fixture("receipt.deliver-item.committed.json");
+        for field in [
+            "operation_id",
+            "entitlement_id",
+            "account_id",
+            "product_id",
+            "product_version",
+        ] {
+            set(
+                &mut receipt,
+                field,
+                intent_value.get(field).unwrap().clone(),
+            );
+        }
+        set(
+            &mut receipt,
+            "delivered_quantity",
+            intent_value.get("quantity").unwrap().clone(),
+        );
+        set(
+            &mut receipt,
+            "binding_digest",
+            text(format!("{:x}", Sha256::digest(&intent))),
+        );
+        let receipt = canonical::encode(&receipt).unwrap();
+        let delivered = call(&game, STORE, RECEIPT_PATH, &receipt).await;
+        assert_eq!(delivered.0, StatusCode::OK);
+        assert_eq!(call(&game, STORE, RECEIPT_PATH, &receipt).await, delivered);
+        assert_eq!(
+            db.count("SELECT count(*) FROM store_receipts WHERE outcome='COMMITTED'")
+                .await,
+            completed + 1
+        );
+        let response = restarted
+            .clone()
+            .oneshot(post(&csrf, &fields))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let response = restarted.oneshot(get(&history)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = axum::body::to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let claim_label = if lang == "pl" {
+            "Oczekuje na odbiór w grze"
+        } else {
+            "Awaiting Game claim"
+        };
+        assert!(std::str::from_utf8(&html).unwrap().contains(claim_label));
+        let purchased = completed + 1;
+        assert_eq!(
+            db.written().await,
+            [purchased, purchased, 2 * purchased, purchased, purchased]
+        );
+        assert_eq!(db.available().await, 100 - purchased * 25);
+    }
+    db.finish().await;
+}
+
+#[tokio::test]
 async fn db_binary_refuses_restore_with_committed_store_generation_seven() {
     let started = std::time::Instant::now();
     let db = Database::new()

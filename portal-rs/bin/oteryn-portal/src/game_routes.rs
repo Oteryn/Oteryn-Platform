@@ -183,6 +183,38 @@ impl Configuration {
         let registry = bindings(&values);
         Ok(Self { values, registry })
     }
+
+    pub(super) fn get(&self, key: &str) -> Option<String> {
+        self.values.get(key).cloned()
+    }
+
+    pub(super) fn browser_store_settings(&self, environment: Environment) -> purchase::Settings {
+        let mut settings =
+            store_exchange_settings(&self.values, environment, self.registry.is_ok());
+        settings.delivery_enabled &= crate::internal_tls::Config::from_lookup(|key| self.get(key))
+            .is_ok_and(|tls| tls.is_some());
+        settings
+    }
+}
+
+fn store_exchange_settings(
+    values: &Values,
+    environment: Environment,
+    identities_valid: bool,
+) -> purchase::Settings {
+    let mut settings = purchase::Settings::from_lookup(|key| values.get(key).cloned());
+    // Store's domain settings use the contract's legacy environment labels.
+    settings.environment = match environment {
+        Environment::Local => "local",
+        Environment::Testing => "testing",
+        Environment::Preprod => "preproduction",
+        Environment::Production => "production",
+    }
+    .into();
+    // The internal listener supplies only a verified DNS SAN for Store.
+    settings.delivery_enabled &=
+        identities_valid && Identity::dns_san(&settings.peer_identity).is_ok();
+    settings
 }
 
 pub async fn mount(
@@ -391,21 +423,7 @@ impl Routes {
                 .as_ref()
                 .is_some_and(|exchange| exchange.available);
         }
-        let mut store_settings = purchase::Settings::from_lookup(get);
-        // Store's domain settings use the contract's legacy environment labels.
-        // Adapt the parsed process environment here, never the raw OTERYN_ENV.
-        store_settings.environment = match environment {
-            oteryn_core::Environment::Local => "local",
-            oteryn_core::Environment::Testing => "testing",
-            oteryn_core::Environment::Preprod => "preproduction",
-            oteryn_core::Environment::Production => "production",
-        }
-        .into();
-        // Store delivery and restore share the identity the TLS listener can supply.
-        store_settings.delivery_enabled &= valid
-            && values
-                .get(STORE_IDENTITY)
-                .is_some_and(|san| Identity::dns_san(san).is_ok());
+        let store_settings = store_exchange_settings(values, environment, valid);
         let store_delivery = delivery::Delivery::new(pool.clone(), store_settings.clone());
         let store_reconciliation = store_delivery.enabled().then(|| {
             Arc::new(StoreRestore(store_delivery.clone())) as Arc<dyn restore::StoreReconciliation>

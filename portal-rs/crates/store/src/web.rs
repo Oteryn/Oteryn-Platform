@@ -241,18 +241,21 @@ pub fn configured_router(pool: PgPool) -> Router {
     configured_router_with_topups(pool, None)
 }
 
-/// The binary supplies T31 here, avoiding a store/payments dependency cycle.
+/// Compose Shop reads and optional top-ups without a Store delivery adapter.
 pub fn configured_router_with_topups(pool: PgPool, topups: Option<Arc<dyn TopUps>>) -> Router {
-    configured_router_from_lookup(pool, topups, |name| std::env::var(name).ok())
+    configured_router_from_lookup(pool, topups, Default::default(), |name| {
+        std::env::var(name).ok()
+    })
 }
 
-fn configured_router_from_lookup(
+/// Item checkout requires settings qualified by the internal Store delivery adapter.
+pub fn configured_router_from_lookup(
     pool: PgPool,
     topups: Option<Arc<dyn TopUps>>,
+    settings: crate::purchase::Settings,
     get: impl Fn(&str) -> Option<String>,
 ) -> Router {
     let enabled = |name| get(name).as_deref() == Some("true");
-    let settings = crate::purchase::Settings::from_lookup(&get);
     let roster_authority = get("OTERYN_LCFA_SOURCE_AUTHORITY")
         .filter(|authority| enabled("OTERYN_LCFA_ENABLED") && !authority.is_empty());
     let flags = Flags {
@@ -265,7 +268,7 @@ fn configured_router_from_lookup(
         transfers: enabled("OTERYN_SHOP_TRANSFERS_ENABLED"),
     };
     let origins = get("OTERYN_PUBLIC_ORIGIN").into_iter().collect();
-    let purchases = settings.valid().then(|| {
+    let purchases = flags.purchases.then(|| {
         Arc::new(crate::purchase::database(
             pool.clone(),
             settings,

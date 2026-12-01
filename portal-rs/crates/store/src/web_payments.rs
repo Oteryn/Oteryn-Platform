@@ -342,14 +342,30 @@ fn packages_for_creation(raw: Option<&str>) -> Vec<Package> {
         .filter(|packages| valid_packages(packages))
         .unwrap_or_default()
 }
-pub(super) fn router(pool: PgPool) -> axum::Router {
+pub(super) fn router(
+    pool: PgPool,
+    configuration: &crate::game_routes::Configuration,
+    environment: oteryn_core::Environment,
+) -> axum::Router {
     // T31 currently supplies a local test provider only. It is never selected in
     // production, and no payment or wallet effect is inferred from a return URL.
     let testing = std::env::var("OTERYN_ENV").as_deref() == Ok("testing");
     let enabled = std::env::var("OTERYN_SHOP_TEST_PAYMENTS_ENABLED").as_deref() == Ok("true");
-    router_for(pool, testing, enabled)
+    router_for(
+        pool,
+        testing,
+        enabled,
+        configuration.browser_store_settings(environment),
+        |key| configuration.get(key),
+    )
 }
-fn router_for(pool: PgPool, testing: bool, enabled: bool) -> axum::Router {
+fn router_for(
+    pool: PgPool,
+    testing: bool,
+    enabled: bool,
+    settings: oteryn_store::purchase::Settings,
+    get: impl Fn(&str) -> Option<String>,
+) -> axum::Router {
     let topups = if testing && enabled {
         // Missing/removed/invalid packages disable new creation, while durable
         // operations can still resume using their persisted commercial terms.
@@ -377,7 +393,8 @@ fn router_for(pool: PgPool, testing: bool, enabled: bool) -> axum::Router {
     } else {
         None
     };
-    let mut router = oteryn_store::web::configured_router_with_topups(pool.clone(), topups);
+    let mut router =
+        oteryn_store::web::configured_router_from_lookup(pool.clone(), topups, settings, get);
     // An explicit ephemeral test key enables signed local-provider ingress only
     // in testing. Production has no route, key or real-provider integration.
     if testing
