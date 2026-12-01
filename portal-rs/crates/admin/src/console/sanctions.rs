@@ -4,6 +4,7 @@ use crate::{
     audit::{self, AuditContext, Entry},
     control::catalog::StaffOperation,
     rbac::{self, AccountStateReader, Authorizer, CheckContext, Permission},
+    staff_quotas::SANCTION_REVIEW_SUBMIT,
 };
 use askama::Template;
 use axum::{
@@ -376,15 +377,34 @@ impl<A: AccountStateReader> Service<A> {
         self.authorize(&mut tx, actor, input.kind).await?;
         let now = clock(&mut tx).await?;
         let expires = expiry(input.kind, &input.expires, now)?;
+        let (policy, limit, seconds) = SANCTION_REVIEW_SUBMIT;
         let recent: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM admin_sanction_reviews
-             WHERE requested_by=$1 AND created_at>$2::timestamptz - interval '1 hour'",
+             WHERE requested_by=$1 AND created_at>$2::timestamptz - $3::bigint * interval '1 second'",
         )
         .bind(actor.account)
         .bind(now)
+        .bind(seconds)
         .fetch_one(&mut *tx)
         .await?;
-        if recent >= 20 {
+        if recent >= limit {
+            // Enforcement uses committed proposals in a rolling window. Bucket
+            // denials separately for the inventory's saturated-window metric.
+            sqlx::query(
+                "INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count,limit_threshold,denied)
+                 VALUES($1,sha256(uuid_send($2)),
+                        date_bin($4::bigint * interval '1 second',$5::timestamptz,timestamptz 'epoch'),
+                        $3::bigint+1,$3,true)
+                 ON CONFLICT(limiter_name,key_hash,window_start) DO NOTHING",
+            )
+            .bind(policy)
+            .bind(actor.account)
+            .bind(limit)
+            .bind(seconds)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
             return Err(Error::Limited);
         }
         let id = sqlx::query_scalar(

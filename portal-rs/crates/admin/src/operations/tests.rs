@@ -216,7 +216,7 @@ async fn reads_success_and_bad_input() -> TestResult {
             .ok_or("numeric counter for the policy")
     };
     let before = saturated(
-        rate_rows(&pool)
+        rate_rows(&pool, Flags::default())
             .await
             .map_err(|status| status.to_string())?,
     )?;
@@ -224,7 +224,7 @@ async fn reads_success_and_bad_input() -> TestResult {
         // Extra denied charges must still contribute only one saturated window.
         let _ = limiter.check(policy, std::slice::from_ref(&keys)).await;
     }
-    let rate = rate_rows(&pool)
+    let rate = rate_rows(&pool, Flags::default())
         .await
         .map_err(|status| status.to_string())?;
     assert_eq!(saturated(rate)?, before + 1);
@@ -235,7 +235,9 @@ async fn reads_success_and_bad_input() -> TestResult {
         ('identity-registration-attempt',decode(repeat('02',32),'hex'),now()-interval '3 minutes',3,3,false),
         ('identity-registration-attempt',decode(repeat('03',32),'hex'),now()-interval '2 minutes',3,2,false)")
         .execute(&pool).await?;
-    let registration_rows = rate_rows(&pool).await.map_err(|s| s.to_string())?;
+    let registration_rows = rate_rows(&pool, Flags::default())
+        .await
+        .map_err(|s| s.to_string())?;
     assert!(
         registration_rows.contains(
             &["identity-registration-attempt", "5", "120", "1"]
@@ -294,6 +296,7 @@ async fn reads_success_and_bad_input() -> TestResult {
         .route(ROUTES[4].0, get(system_health))
         .with_state(pool.clone())
         .layer(Extension(IngestAvailability(false)))
+        .layer(Extension(Flags::default()))
         .layer(Extension(StatisticsSlots::new()));
     for &(path, query, expected) in ROUTES {
         let response = send(app.clone(), path, query).await?;
@@ -658,5 +661,279 @@ async fn account_export_flag_requires_both_composed_routes() -> TestResult {
         );
         assert!(String::from_utf8_lossy(&body).contains(&expected));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sanction_review_submission_quota_reaches_html_and_csv() -> TestResult {
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let root = PgPool::connect(&url).await?;
+    let name = format!("sanction_quota_test_{}", uuid::Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&root)
+        .await?;
+    let options: sqlx::postgres::PgConnectOptions = url.parse()?;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_with(options.database(&name))
+        .await?;
+    let result = exercise_sanction_review_quota(&pool).await;
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
+        .execute(&root)
+        .await?;
+    result
+}
+
+async fn exercise_sanction_review_quota(pool: &PgPool) -> TestResult {
+    use crate::console::access::StoredMetadata;
+    use uuid::Uuid;
+
+    const SANCTIONS: &str = "/admin/console/sanctions";
+    const POLICY: &str = "staff-sanction-review-submit";
+    oteryn_db::migrate(pool).await?;
+    let (actor, subject): (Uuid, Uuid) = sqlx::query_as(
+        "WITH staff AS (
+             INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+             VALUES('staff@quota.test','unused','active','en',now()) RETURNING id
+         ), subject AS (
+             INSERT INTO accounts(email,password_hash,status,locale)
+             VALUES('subject@quota.test','unused','active','en') RETURNING id
+         )
+         SELECT staff.id,subject.id FROM staff,subject",
+    )
+    .fetch_one(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id)
+         SELECT $1,id FROM roles WHERE key IN ('platform_admin','game_master_senior')",
+    )
+    .bind(actor)
+    .execute(pool)
+    .await?;
+    let (_, cookie) = crate::test_staff::proof_with_cookie(pool, actor).await?;
+    crate::test_staff::recent_password(pool, &cookie).await?;
+    let target: Uuid = sqlx::query_scalar(
+        "WITH w AS (INSERT INTO world_status(id,name) VALUES(uuidv7(),'Review world') RETURNING id)
+         INSERT INTO admin_sanction_review_targets(world_id,account_id,character_id)
+         SELECT id,$1,uuidv7() FROM w RETURNING admin_sanction_review_targets.id",
+    )
+    .bind(subject)
+    .fetch_one(pool)
+    .await?;
+    sqlx::query("INSERT INTO admin_sanction_review_grants(staff_id,target_id) VALUES($1,$2)")
+        .bind(actor)
+        .bind(target)
+        .execute(pool)
+        .await?;
+    let reports: Vec<Uuid> = sqlx::query_scalar(
+        "INSERT INTO player_reports(reporter_account_id,request_key,report_type,category,target_reference)
+         SELECT $1,uuidv7(),'player','conduct',($1::uuid)::text
+         FROM generate_series(1,22) RETURNING id",
+    )
+    .bind(subject)
+    .fetch_all(pool)
+    .await?;
+    // Existing proposals populate the rolling quota without any limiter rows.
+    // Only 18 of these 19 proposals are inside the last hour.
+    sqlx::query(
+        "INSERT INTO admin_sanction_reviews(target_id,report_id,kind,reason,requested_by,created_at)
+         SELECT $1,report_id,'ban','conduct',$2,
+                now()-CASE WHEN ord=1 THEN interval '61 minutes' ELSE interval '5 minutes' END
+         FROM unnest($3::uuid[]) WITH ORDINALITY AS seed(report_id,ord)",
+    )
+    .bind(target)
+    .bind(actor)
+    .bind(&reports[..19])
+    .execute(pool)
+    .await?;
+
+    let compose = |pool: &PgPool, console: bool| -> TestResult<Router> {
+        let lookup = |key: &str| match key {
+            "OTERYN_ADMIN_PANEL" => Some("true".into()),
+            "OTERYN_ADMIN_CONSOLE" => Some(console.to_string()),
+            "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+            "OTERYN_MFA_KEY" => Some("19".repeat(32)),
+            _ => None,
+        };
+        let flags = Flags { console };
+        let identity = web::PortalIdentity::configured_from(pool.clone(), &lookup);
+        let config = web::config_from(&lookup)?;
+        let panel = web::router(
+            pool.clone(),
+            config.clone(),
+            identity.clone(),
+            identity.clone(),
+        );
+        let app = panel.merge(operations_router(
+            pool.clone(),
+            IngestAvailability(false),
+            &lookup,
+        )?);
+        let backend = StoredMetadata::new(
+            pool.clone(),
+            flags,
+            identity.clone(),
+            crate::control::Config::default(),
+        );
+        Ok(app.merge(crate::console::access::router(
+            pool.clone(),
+            flags,
+            config,
+            identity.clone(),
+            identity,
+            backend,
+        )))
+    };
+    let get = |app: Router, path: &str, lang: &str| {
+        let request = Request::get(path)
+            .header(header::HOST, "staff.test")
+            .header(header::COOKIE, &cookie)
+            .header(header::ACCEPT_LANGUAGE, lang)
+            .body(Body::empty());
+        async move {
+            let response = app.oneshot(request?).await?;
+            let status = response.status();
+            let body =
+                String::from_utf8(to_bytes(response.into_body(), 256 * 1024).await?.to_vec())?;
+            Ok::<_, Box<dyn std::error::Error>>((status, body))
+        }
+    };
+    let post = |app: Router, lang: &str, csrf: &str, report: Uuid, expiry: &str| {
+        let request = Request::post(SANCTIONS)
+            .header(header::HOST, "staff.test")
+            .header(header::ORIGIN, "https://staff.test")
+            .header(header::ACCEPT_LANGUAGE, lang)
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "_csrf={csrf}&lang={lang}&target={target}&report={report}&kind=ban&reason=conduct&expires={expiry}"
+            )));
+        async move { Ok::<_, Box<dyn std::error::Error>>(app.oneshot(request?).await?) }
+    };
+
+    for lang in ["en", "pl"] {
+        let disabled = compose(pool, false)?;
+        assert_eq!(
+            get(disabled.clone(), SANCTIONS, lang).await?.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            post(disabled.clone(), lang, "", reports[19], "")
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        let (status, home) = get(disabled.clone(), "/admin", lang).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!home.contains(SANCTIONS));
+        for path in [ROUTES[1].0, ROUTES[2].0] {
+            let (status, body) = get(disabled.clone(), path, lang).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert!(!body.contains(POLICY));
+            assert!(body.contains("identity-login"));
+        }
+    }
+
+    let app = compose(pool, true)?;
+    let (status, players) = get(app.clone(), "/admin/console/players?lang=en", "en").await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(players.contains("/admin/console/sanctions?lang=en"));
+    let (status, form) = get(app.clone(), SANCTIONS, "en").await?;
+    assert_eq!(status, StatusCode::OK);
+    let csrf = form
+        .split_once("name=\"_csrf\" value=\"")
+        .and_then(|(_, tail)| tail.split_once('"'))
+        .map(|(csrf, _)| csrf)
+        .ok_or("missing proposal CSRF token")?;
+    assert_eq!(
+        post(app.clone(), "en", "invalid", reports[19], "")
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(app.clone(), "en", csrf, reports[19], "invalid")
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    for (lang, report) in [("en", reports[19]), ("pl", reports[20])] {
+        let response = post(app.clone(), lang, csrf, report, "").await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let detail = response.headers()[header::LOCATION].to_str()?;
+        let (status, list) = get(app.clone(), &format!("{SANCTIONS}?lang={lang}"), lang).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(list.contains(&detail.replace('&', "&amp;")));
+        let (status, body) = get(app.clone(), detail, lang).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(&report.to_string()));
+        if lang == "en" {
+            assert_eq!(
+                post(app.clone(), lang, csrf, report, "").await?.status(),
+                StatusCode::CONFLICT
+            );
+        }
+    }
+    for (lang, message) in [
+        ("en", "Your hourly limit for new reviews has been reached."),
+        ("pl", "Osiągnięto godzinowy limit nowych weryfikacji."),
+    ] {
+        let response = post(app.clone(), lang, csrf, reports[21], "").await?;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[header::CONTENT_LANGUAGE], lang);
+        let body = to_bytes(response.into_body(), 256 * 1024).await?;
+        assert!(String::from_utf8_lossy(&body).contains(message));
+    }
+    let (proposals, audit_rows): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM admin_sanction_reviews),
+                (SELECT count(*) FROM audit_log WHERE action='sanctions.apply_review_requested')",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!((proposals, audit_rows), (21, 2));
+
+    drop(app);
+    let restarted_pool = PgPool::connect_with(pool.connect_options().as_ref().clone()).await?;
+    let app = compose(&restarted_pool, true)?;
+    for (lang, title) in [("en", "Rate limits"), ("pl", "Limity żądań")] {
+        let (status, home) = get(app.clone(), "/admin", lang).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(home.contains(ROUTES[1].0));
+        let (status, html) = get(app.clone(), ROUTES[1].0, lang).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(&format!("<h1>{title}</h1>")));
+        assert!(html.contains(ROUTES[2].0));
+        let row = format!("<th scope=\"row\">{POLICY}</th><td>20</td><td>3600</td><td>1</td>");
+        if !html.contains(&row) {
+            return Err(format!("{lang}: missing {row}").into());
+        }
+        let (status, csv) = get(app.clone(), ROUTES[2].0, lang).await?;
+        assert_eq!(status, StatusCode::OK);
+        let row = format!("{POLICY},20,3600,1");
+        assert_eq!(csv.lines().filter(|line| *line == row).count(), 1);
+    }
+    sqlx::query(
+        "INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count,limit_threshold,denied)
+         VALUES($1,sha256(uuid_send($2)),statement_timestamp()-interval '2 hours',21,20,true)",
+    )
+    .bind(POLICY)
+    .bind(actor)
+    .execute(pool)
+    .await?;
+    let worker_pool = PgPool::connect_with(pool.connect_options().as_ref().clone()).await?;
+    let cleaned = oteryn_web::ratelimit::RateLimitCleanup { pool: worker_pool }
+        .clean()
+        .await?;
+    assert!(cleaned >= 1);
+    let (count, threshold, denied): (i64, Option<i64>, bool) = sqlx::query_as(
+        "SELECT count,limit_threshold,denied FROM web_rate_limits
+         WHERE limiter_name=$1 AND key_hash=sha256(uuid_send($2))
+         ORDER BY window_start DESC LIMIT 1",
+    )
+    .bind(POLICY)
+    .bind(actor)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!((count, threshold, denied), (21, Some(20), true));
     Ok(())
 }

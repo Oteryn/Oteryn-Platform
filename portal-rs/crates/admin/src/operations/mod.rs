@@ -1,5 +1,5 @@
 use crate::{
-    analytics::IngestAvailability, audit_evidence::EXPORT_MINUTE_QUOTA,
+    analytics::IngestAvailability, audit_evidence::EXPORT_MINUTE_QUOTA, console::access::Flags,
     downloads::PUBLICATION_MINUTE_QUOTA, rbac::Permission, staff_quotas, web,
 };
 use askama::Template;
@@ -43,7 +43,10 @@ fn operations_router(
         .layer(Extension(StatisticsSlots::new()));
     let limits = Router::new()
         .route("/admin/operations/rate-limits", get(rate_limits))
-        .route("/admin/operations/rate-limits.csv", get(rate_export));
+        .route("/admin/operations/rate-limits.csv", get(rate_export))
+        .layer(Extension(Flags {
+            console: lookup("OTERYN_ADMIN_CONSOLE").as_deref() == Some("true"),
+        }));
     let flags = Router::new()
         .route("/admin/operations/flags", get(effective_flags))
         .layer(Extension(ingest));
@@ -306,7 +309,7 @@ async fn statistics(
     page.response()
 }
 
-async fn rate_rows(pool: &PgPool) -> Result<Rows, StatusCode> {
+async fn rate_rows(pool: &PgPool, flags: Flags) -> Result<Rows, StatusCode> {
     let registration = bounded(pool, |connection| {
         Box::pin(async {
             Ok(oteryn_identity::abuse::policy::read(connection)
@@ -348,6 +351,11 @@ async fn rate_rows(pool: &PgPool) -> Result<Rows, StatusCode> {
         .map(|policy| (policy.name(), policy.limit(), policy.window_seconds()))
         .chain(identity)
         .chain(staff)
+        .chain(
+            flags
+                .console
+                .then_some(staff_quotas::SANCTION_REVIEW_SUBMIT),
+        )
         .collect();
     policies.sort_unstable_by_key(|policy| policy.0);
     let names: Vec<_> = policies.iter().map(|policy| policy.0).collect();
@@ -387,6 +395,7 @@ async fn rate_rows(pool: &PgPool) -> Result<Rows, StatusCode> {
 
 async fn rate_limits(
     State(pool): State<PgPool>,
+    Extension(flags): Extension<Flags>,
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
     chrome: Option<Extension<oteryn_ui::Chrome>>,
@@ -396,17 +405,21 @@ async fn rate_limits(
         web::page_language(&headers, chrome.as_deref()),
         "ops-rate-limits",
         &["ops-policy", "ops-limit", "ops-window", "ops-saturated"],
-        rate_rows(&pool).await?,
+        rate_rows(&pool, flags).await?,
     );
     page.note = "ops-rate-note";
     page.export = true;
     page.response()
 }
 
-async fn rate_export(State(pool): State<PgPool>, RawQuery(raw): RawQuery) -> ReadResult {
+async fn rate_export(
+    State(pool): State<PgPool>,
+    Extension(flags): Extension<Flags>,
+    RawQuery(raw): RawQuery,
+) -> ReadResult {
     no_query(raw.as_deref())?;
     let mut csv = String::from("policy,limit,window_seconds,saturated_key_windows_last_hour\r\n");
-    for row in rate_rows(&pool).await? {
+    for row in rate_rows(&pool, flags).await? {
         // Policy names are static identifiers. All other columns are integers.
         csv.push_str(&row.join(","));
         csv.push_str("\r\n");
