@@ -65,8 +65,9 @@ async fn postgres_news_lifecycle() {
         .await
         .unwrap();
     sqlx::query(
-        "INSERT INTO news(slug,title,body,published_at)
-         VALUES ('undated-legacy-news','Legacy publication','Older content','0001-01-01 00:00:00+00 BC')",
+        "INSERT INTO news(slug,title,body,title_pl,body_pl,published_at)
+         VALUES ('undated-legacy-news','Legacy publication','Older content',
+                 'Starsza publikacja','Starsza treść','0001-01-01 00:00:00+00 BC')",
     )
     .execute(&pool)
     .await
@@ -605,6 +606,7 @@ async fn postgres_news_lifecycle() {
     crate::test_staff::browser(&pool, context.account, &cookie)
         .await
         .unwrap();
+    legacy_baseline_restore(&pool, context.account, &cookie, token).await;
     let mutation = |token: &str| {
         Request::builder()
             .method("POST")
@@ -809,6 +811,305 @@ async fn postgres_news_lifecycle() {
         .await
         .unwrap();
     eprintln!("postgres_news_lifecycle duration: {:?}", started.elapsed());
+}
+
+async fn legacy_baseline_restore(pool: &PgPool, actor: Uuid, cookie: &str, csrf: &str) {
+    let slug = "undated-legacy-news";
+    let (id, baseline): (Uuid, i64) = sqlx::query_as(
+        "SELECT n.id,r.id FROM news n JOIN editorial_revisions r ON r.object_key=n.id::text
+         WHERE n.slug=$1 AND r.kind='news' AND r.baseline
+           AND NOT (r.snapshot ?| ARRAY['is_changelog','tags'])",
+    )
+    .bind(slug)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let edit = format!("/admin/news/{id}");
+    let history = format!("{edit}/revisions");
+    let restore = format!("{history}/{baseline}/restore");
+    let reply: Uuid = sqlx::query_scalar(
+        "INSERT INTO news_discussion_replies(news_id,author_id,body)
+         VALUES ($1,$2,'Earlier reply') RETURNING id",
+    )
+    .bind(id)
+    .bind(actor)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let browser = |enabled, lang: &str| {
+        oteryn_admin::web::guarded(
+            admin_router(pool.clone()),
+            pool.clone(),
+            oteryn_admin::web::PanelConfig {
+                admin_panel: enabled,
+                host: "staff.test".into(),
+            },
+            Identity(actor),
+            oteryn_admin::web::PortalIdentity::configured(pool.clone()),
+            Permission::ManageNews,
+        )
+        .layer(Extension(oteryn_ui::Chrome {
+            lang: lang.into(),
+            ..Default::default()
+        }))
+    };
+    let get = async |app: &Router, path: &str| {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header("host", "staff.test")
+                    .header("cookie", cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let html = to_bytes(response.into_body(), 200_000).await.unwrap();
+        (status, String::from_utf8(html.to_vec()).unwrap())
+    };
+    let post = async |app: &Router, path: &str, token: &str, fields: &str| {
+        app.clone()
+            .oneshot(
+                Request::post(path)
+                    .header("host", "staff.test")
+                    .header("origin", "https://staff.test")
+                    .header("cookie", cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("_csrf={token}&{fields}")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    };
+    let hidden = |html: &str, name| {
+        html.split_once(&format!("name=\"{name}\" value=\""))
+            .unwrap()
+            .1
+            .split_once('"')
+            .unwrap()
+            .0
+            .replace('+', "%2B")
+            .replace(' ', "%20")
+    };
+    let counts = async || {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT (SELECT count(*) FROM editorial_revisions WHERE kind='news' AND object_key=$1),
+                    (SELECT count(*) FROM audit_log WHERE action='cms.news_restored' AND target=$1)",
+        )
+        .bind(id.to_string())
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+    let edit_form = format!("{edit}/edit");
+    for (lang, title, restore_label) in [
+        ("en", "Legacy publication", "Restore as draft"),
+        ("pl", "Starsza publikacja", "Przywróć jako szkic"),
+    ] {
+        let staff = browser(true, lang);
+        let (_, form) = get(&staff, &edit_form).await;
+        assert!(form.contains(&format!("href=\"{history}\"")));
+        assert_eq!(
+            post(
+                &staff,
+                &edit,
+                csrf,
+                &format!(
+                    "expected_revision={}&slug={slug}&title=Later+release&body=New+content&kind=changelog&tags=release-only&published_at=",
+                    hidden(&form, "expected_revision")
+                )
+            )
+            .await,
+            StatusCode::FOUND
+        );
+        let (before_revisions, before_audits) = counts().await;
+        let modern_revision = sqlx::query_scalar::<_, i64>(
+            "SELECT max(id) FROM editorial_revisions WHERE kind='news' AND object_key=$1",
+        )
+        .bind(id.to_string())
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let (status, page) = get(&staff, &history).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains(&format!("<html lang=\"{lang}\">")));
+        assert!(page.contains(restore_label));
+        let form_for = |path| {
+            let form = page.split_once(&format!("action=\"{path}\"")).unwrap().1;
+            format!(
+                "expected_revision={}&reviewed_source_revision={}",
+                hidden(form, "expected_revision"),
+                hidden(form, "reviewed_source_revision")
+            )
+        };
+        let baseline_form = form_for(&restore);
+        let off = browser(false, lang);
+        for path in ["/admin/news", &edit_form, &history] {
+            let (status, html) = get(&off, path).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert!(!html.contains(&restore));
+        }
+        assert_eq!(
+            post(&off, &restore, csrf, &baseline_form).await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            post(&staff, &restore, "bad", &baseline_form).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post(&staff, &restore, csrf, "expected_revision=").await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(counts().await, (before_revisions, before_audits));
+
+        assert_eq!(
+            post(&staff, &restore, csrf, &baseline_form).await,
+            StatusCode::FOUND
+        );
+        let live: (bool, Vec<String>, bool, String, String) = sqlx::query_as(
+            "SELECT is_changelog,tags,published_at IS NULL AND translation_published_at IS NULL,
+                    title,title_pl FROM news WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            live,
+            (
+                false,
+                vec![],
+                true,
+                "Legacy publication".into(),
+                "Starsza publikacja".into()
+            )
+        );
+
+        // Rebuild the router and replay the original submission against durable state.
+        let restarted = browser(true, lang);
+        assert_eq!(
+            post(&restarted, &restore, csrf, &baseline_form).await,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(counts().await, (before_revisions + 1, before_audits + 1));
+        let (revision, snapshot): (i64, serde_json::Value) = sqlx::query_as(
+            "SELECT id,snapshot FROM editorial_revisions
+             WHERE kind='news' AND object_key=$1 AND restored_from=$2 ORDER BY id DESC LIMIT 1",
+        )
+        .bind(id.to_string())
+        .bind(baseline)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let (before, after): (serde_json::Value, serde_json::Value) = sqlx::query_as(
+            "SELECT before,after FROM audit_log WHERE actor=$1 AND target=$2
+             AND action='cms.news_restored' ORDER BY id DESC LIMIT 1",
+        )
+        .bind(actor)
+        .bind(id.to_string())
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(before["is_changelog"], json!(true));
+        assert_eq!(before["tags"], json!(["release-only"]));
+        assert_eq!(after["restored_from"], json!(baseline));
+        for values in [&snapshot, &after] {
+            assert_eq!(values["is_changelog"], json!(false));
+            assert_eq!(values["tags"], json!([]));
+        }
+        let (_, queue) = get(&restarted, "/admin/news").await;
+        assert!(queue.contains(&format!(">{title}</a> · {}", label(lang, "news"))));
+        let (status, form) = get(&restarted, &edit_form).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(form.contains("<option value=\"news\" selected>"));
+        assert!(form.contains("name=\"tags\" value=\"\""));
+        let (status, comparison) = get(
+            &restarted,
+            &format!("{history}?from={modern_revision}&to={revision}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(comparison.contains(&format!("\n{}</textarea>", label(lang, "news"))));
+        assert!(comparison.contains("release-only"));
+    }
+
+    let staff = browser(true, "en");
+    let public = public_router_at(pool.clone(), "https://portal.example.test")
+        .merge(browser(false, "en"))
+        .layer(Extension(axum::extract::ConnectInfo(news_test_peer())));
+    for lang in ["en", "pl"] {
+        let path = format!("/{lang}/news/{slug}");
+        assert_eq!(get_public(&public, &path).await.0, StatusCode::NOT_FOUND);
+        assert!(
+            !get_public(&public, &format!("/{lang}/news"))
+                .await
+                .1
+                .contains(&path)
+        );
+        let (status, review) = get(
+            &staff,
+            &format!("/admin/news/discussions/{reply}?lang={lang}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!review.contains(&format!("/en/news/{slug}/discussion")));
+    }
+    let (_, form) = get(&staff, &edit_form).await;
+    assert_eq!(
+        post(
+            &staff,
+            &edit,
+            csrf,
+            &format!(
+                "expected_revision={}&slug={slug}&title=Legacy+publication&body=Older+content&title_pl=Starsza+publikacja&body_pl=Starsza+tre%C5%9B%C4%87&published_at=2020-01-01T00:00:00Z&translation_published_at=2020-01-01T00:00:00Z",
+                hidden(&form, "expected_revision")
+            )
+        )
+        .await,
+        StatusCode::FOUND
+    );
+    for lang in [oteryn_web::Language::En, oteryn_web::Language::Pl] {
+        let path = format!("/{}/news/{slug}", lang.code());
+        let (status, review) = get(
+            &staff,
+            &format!("/admin/news/discussions/{reply}?lang={}", lang.code()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(review.contains(&format!("/en/news/{slug}/discussion")));
+        for (archive, includes) in [
+            (format!("/{}/news", lang.code()), true),
+            (format!("/news?lang={}", lang.code()), true),
+            (format!("/{}/news?tag=release-only", lang.code()), false),
+            (format!("/{}/changelog", lang.code()), false),
+            (format!("/{}/news/rss.xml", lang.code()), true),
+        ] {
+            let (status, html) = get_public(&public, &archive).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(html.contains(&path), includes, "{archive}");
+            assert!(!html.contains("<category>release-only</category>"));
+        }
+        let discussion = format!("{path}/discussion");
+        let (status, article) = get_public(&public, &path).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(article.contains(&discussion));
+        assert_eq!(get_public(&public, &discussion).await.0, StatusCode::OK);
+        assert!(
+            headlines(pool, lang, 10)
+                .await
+                .unwrap()
+                .iter()
+                .any(|item| item.url == path)
+        );
+    }
+    assert_eq!(
+        get_public(&public, &format!("/news/{slug}")).await.0,
+        StatusCode::OK
+    );
 }
 
 #[derive(Clone)]

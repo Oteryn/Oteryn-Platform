@@ -1031,6 +1031,19 @@ async fn save_change(
                 .ok_or(StatusCode::BAD_REQUEST)?
                 .map_err(revisions::Error::status)?;
             let value = |field| revisions::value(&snapshot, field);
+            // Revisions captured before the archive migration have the original news defaults.
+            let kind = if snapshot["is_changelog"].as_bool().unwrap_or_default() {
+                Kind::Changelog
+            } else {
+                Kind::News
+            };
+            let tags = snapshot["tags"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
             (
                 Input {
                     slug: value("slug"),
@@ -1038,19 +1051,8 @@ async fn save_change(
                     body: value("body"),
                     title_pl: value("title_pl"),
                     body_pl: value("body_pl"),
-                    kind: snapshot["is_changelog"].as_bool().map(|is_changelog| {
-                        if is_changelog {
-                            Kind::Changelog
-                        } else {
-                            Kind::News
-                        }
-                    }),
-                    tags: snapshot["tags"].as_array().map(|tags| {
-                        tags.iter()
-                            .filter_map(serde_json::Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    }),
+                    kind: Some(kind),
+                    tags: Some(tags),
                     ..Input::default()
                 },
                 Some(source),
