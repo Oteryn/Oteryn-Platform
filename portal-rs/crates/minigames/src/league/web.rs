@@ -96,7 +96,12 @@ fn text(lang: &str, id: &str) -> String {
     bundle.format_pattern(value, None, &mut vec![]).into_owned()
 }
 impl Page {
-    fn new(lang: &str, overview: Option<Overview>, session: Option<SignedInSession>) -> Self {
+    fn new(
+        lang: &str,
+        overview: Option<Overview>,
+        session: Option<SignedInSession>,
+        login_available: bool,
+    ) -> Self {
         let mut p = Self {
             lang: lang.into(),
             title: oteryn_ui::text(lang, "shell-league"),
@@ -123,18 +128,19 @@ impl Page {
         let Some(overview) = overview else {
             return p;
         };
-        let signed_in = session.is_some();
+        let offer_sign_in = login_available && session.is_none();
         p.csrf = session.map(|session| session.csrf).unwrap_or_default();
         p.events.extend(
             overview
                 .active
                 .iter()
-                .filter_map(|s| Self::event(lang, &overview, s, signed_in)),
+                .filter_map(|s| Self::event(lang, &overview, s, offer_sign_in)),
         );
         for s in &overview.decisions {
             match s {
                 schema::Snapshot::Event(s) => {
-                    p.events.extend(Self::event(lang, &overview, s, signed_in));
+                    p.events
+                        .extend(Self::event(lang, &overview, s, offer_sign_in));
                 }
                 schema::Snapshot::Season(s) => {
                     for e in &s.season {
@@ -167,7 +173,7 @@ impl Page {
         lang: &str,
         overview: &Overview,
         snapshot: &schema::EventSnapshot,
-        signed_in: bool,
+        offer_sign_in: bool,
     ) -> Option<EventRow> {
         let record = snapshot.event.first()?;
         let key = (
@@ -208,7 +214,7 @@ impl Page {
                 revision: snapshot.projection_revision.clone(),
                 options: record.options.clone(),
             }),
-            sign_in: open && !signed_in,
+            sign_in: open && offer_sign_in,
         })
     }
 
@@ -225,6 +231,7 @@ struct Surface<A> {
     read_slots: Semaphore,
     clock: fn() -> i64,
     sample: bool,
+    login_available: bool,
 }
 pub fn router<A: Authority + 'static>(league: League<A>) -> Router {
     router_with_clock(league, || time::OffsetDateTime::now_utc().unix_timestamp())
@@ -276,6 +283,7 @@ fn public_router<A: Authority + 'static>(
             read_slots: Semaphore::new(MAX_CONCURRENT_READS),
             clock,
             sample,
+            login_available: oteryn_identity::login::enabled(),
         }))
 }
 pub fn configured_router(pool: PgPool) -> Router {
@@ -332,13 +340,13 @@ async fn page<A: Authority>(
         return StatusCode::NOT_FOUND.into_response();
     }
     if let Err(status) = limit(&limiter, source).await {
-        return Page::new(&lang, None, None).response(status);
+        return Page::new(&lang, None, None, false).response(status);
     }
     let Ok(now) = u64::try_from((state.clock)()) else {
-        return Page::new(&lang, None, None).response(StatusCode::SERVICE_UNAVAILABLE);
+        return Page::new(&lang, None, None, false).response(StatusCode::SERVICE_UNAVAILABLE);
     };
     let Ok(_slot) = state.read_slots.try_acquire() else {
-        return Page::new(&lang, None, None).response(StatusCode::SERVICE_UNAVAILABLE);
+        return Page::new(&lang, None, None, false).response(StatusCode::SERVICE_UNAVAILABLE);
     };
     let session = signed_in.map(|Extension(value)| value);
     let mut overview = state
@@ -364,13 +372,13 @@ async fn page<A: Authority>(
     }
     match overview {
         Ok(overview) => {
-            let mut page = Page::new(&lang, Some(overview), session);
+            let mut page = Page::new(&lang, Some(overview), session, state.login_available);
             if state.sample {
                 page.title = text(&lang, "title");
             }
             page.response(StatusCode::OK)
         }
-        Err(_) => Page::new(&lang, None, None).response(StatusCode::SERVICE_UNAVAILABLE),
+        Err(_) => Page::new(&lang, None, None, false).response(StatusCode::SERVICE_UNAVAILABLE),
     }
 }
 
@@ -386,7 +394,7 @@ async fn submit<A: Authority>(
         return StatusCode::NOT_FOUND.into_response();
     }
     if let Err(status) = limit(&limiter, source).await {
-        return Page::new(&lang, None, None).response(status);
+        return Page::new(&lang, None, None, false).response(status);
     }
     let result = match (session.account_id().await, form) {
         (None, _) => Err(Error::Denied),
@@ -400,7 +408,7 @@ async fn submit<A: Authority>(
         Err(Error::Invalid) => (StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
         Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
     };
-    let mut page = Page::new(&lang, None, None);
+    let mut page = Page::new(&lang, None, None, false);
     page.message = text(&lang, message);
     page.retry = true;
     page.response(status)
@@ -456,7 +464,8 @@ mod tests {
             s.season[0].state = "VOID".into();
         }
         for lang in ["pl", "en"] {
-            let html = Page::new(lang, Some(overview(vec![snapshot.clone()])), None).render()?;
+            let html =
+                Page::new(lang, Some(overview(vec![snapshot.clone()])), None, false).render()?;
             assert!(html.contains(&format!("<h2>{}</h2>", text(lang, "standings"))));
             assert!(!html.contains("Aldric Guild"));
             assert!(!html.contains("Second Guild"));
@@ -464,9 +473,41 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn anonymous_open_predictions_offer_sign_in_only_when_login_is_available()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let wire = super::super::tests::wire("advance_schedule")?;
+        let schema::Snapshot::Event(event) = schema::Snapshot::decode(&wire, false, 1790000200)?
+        else {
+            return Err("scheduled event fixture missing".into());
+        };
+        let deadline = schema::number(&event.event[0].lock_at, false)?;
+        for lang in ["en", "pl"] {
+            for (now, login_available, expected_link) in [
+                (deadline - 2, true, true),
+                (deadline - 2, false, false),
+                (deadline - 1, true, false),
+            ] {
+                let mut feed = overview(vec![]);
+                feed.now = now;
+                feed.active.push(event.clone());
+                let html = Page::new(lang, Some(feed), None, login_available).render()?;
+                assert!(html.contains(&format!("data-event=\"{}\"", event.event_id)));
+                let login = format!("href=\"/{lang}/login\"");
+                assert_eq!(
+                    html.contains(&login),
+                    expected_link,
+                    "{lang}: login availability {login_available}, time {now}"
+                );
+                assert!(!html.contains("<form"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn fresh_empty_feed_has_an_empty_state() {
         assert_eq!(
-            Page::new("en", Some(overview(vec![])), None).message,
+            Page::new("en", Some(overview(vec![])), None, false).message,
             "No world events or guild standings have been published."
         );
     }
@@ -488,7 +529,7 @@ mod tests {
     #[test]
     fn responsive_localized_pages() -> std::result::Result<(), askama::Error> {
         for lang in ["pl", "en"] {
-            let p = Page::new(lang, None, None);
+            let p = Page::new(lang, None, None, false);
             assert!(!p.title.is_empty());
             assert!(!p.message.is_empty());
             let html = p.render()?;
