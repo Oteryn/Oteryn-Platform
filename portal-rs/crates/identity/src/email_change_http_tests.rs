@@ -26,23 +26,79 @@ fn req(
 }
 #[tokio::test]
 async fn disabled_routes_are_absent() -> TestResult {
+    const CHILD: &str = "OTERYN_TEST_EMAIL_CHANGE_DISABLED_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "email_change_http::tests::disabled_routes_are_absent",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_ACCOUNT_EMAIL_CHANGE", "false")
+            .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.invalid")
+            .env("OTERYN_MFA_KEY", "19".repeat(32))
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
     let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
-    let service = Service {
-        pool: pool.clone(),
-        enabled: false,
-        origin: "https://portal.example.invalid".into(),
-        security: Arc::new(DenySecurity),
-    };
-    let app = router(service, SessionLayer::new(pool), false);
-    for path in ["/en/account/security/email", "/en/email-change/recover"] {
-        assert_eq!(
-            app.clone()
-                .oneshot(req("GET", path, "", "")?)
-                .await?
-                .status(),
-            StatusCode::NOT_FOUND
+    assert!(Worker::configured(pool.clone())?.is_none());
+    let app = configured_router(pool);
+    for prefix in ["", "/pl", "/en"] {
+        for path in [
+            "/account/security/email",
+            "/email-change/recover",
+            "/email-change/confirm/token",
+            "/email-change/revert/token",
+        ] {
+            let path = format!("{prefix}{path}");
+            for method in ["GET", "POST"] {
+                assert_eq!(
+                    app.clone()
+                        .oneshot(req(method, &path, "", "")?)
+                        .await?
+                        .status(),
+                    StatusCode::NOT_FOUND
+                );
+            }
+        }
+    }
+    let mut registry = oteryn_ui::Registry::default();
+    oteryn_identity::navigation::register(&mut registry);
+    for locale in ["pl", "en"] {
+        let chrome = registry.chrome(
+            locale,
+            "/account",
+            oteryn_ui::Account::SignedIn {
+                csrf: String::new(),
+                passkeys_eligible: true,
+            },
+        );
+        assert!(
+            chrome
+                .entries
+                .iter()
+                .any(|link| link.section == "account-notifications")
+        );
+        assert!(
+            !chrome
+                .entries
+                .iter()
+                .any(|link| link.section == "account-email-change")
+        );
+        let links = oteryn_identity::navigation::overview_actions(locale, true, false);
+        assert!(
+            !links
+                .iter()
+                .any(|link| link.section == "account-email-change")
         );
     }
+    assert!(
+        registry
+            .panels
+            .visible(oteryn_ui::panels::Panel::Player, |_| true)
+            .all(|entry| entry.route != "account/security/email")
+    );
     Ok(())
 }
 #[tokio::test]
@@ -131,6 +187,236 @@ impl Security for Authority {
         Box::pin(async { Ok(true) })
     }
 }
+
+#[tokio::test]
+async fn postgres_suspended_owner_cancels_confirmed_change() -> TestResult {
+    suspended_owner_link("pl", false).await
+}
+
+#[tokio::test]
+async fn postgres_suspended_owner_reverts_applied_change() -> TestResult {
+    suspended_owner_link("en", true).await
+}
+
+async fn suspended_owner_link(locale: &str, applied: bool) -> TestResult {
+    use oteryn_identity::{export, mfa::Mfa, password};
+
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let account: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('old@example.invalid',$1,'active',$2,now()) RETURNING id",
+    )
+    .bind(password::hash("test-password")?)
+    .bind(locale)
+    .fetch_one(&db.pool)
+    .await?;
+    let service = Service {
+        pool: db.pool.clone(),
+        enabled: true,
+        origin: "https://portal.example.invalid".into(),
+        security: Arc::new(Authority),
+    };
+    assert_eq!(
+        service
+            .request(
+                account,
+                Request {
+                    email: "new@example.invalid".into(),
+                    email_confirmation: "new@example.invalid".into(),
+                    current_password: "test-password".into(),
+                    proof: "verified-test-proof".into(),
+                    ..Request::default()
+                },
+            )
+            .await?,
+        Outcome::Requested
+    );
+    let set_status = async |status: &str| -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE accounts SET status=$2,updated_at=now() WHERE id=$1")
+            .bind(account)
+            .bind(status)
+            .execute(&db.pool)
+            .await?;
+        Ok(())
+    };
+    let build_service = || Service {
+        security: Arc::new(TransactionalSecurity(Mfa::new(db.pool.clone(), [9; 32]))),
+        ..service.clone()
+    };
+    let sender = Arc::new(oteryn_notify::CaptureSender::default());
+    let worker = Worker {
+        service: build_service(),
+        sender: sender.clone(),
+    };
+    worker.tick().await?;
+    let mailed_path = |recipient: &str| -> Result<String, Box<dyn std::error::Error>> {
+        let emails = sender
+            .emails
+            .lock()
+            .map_err(|_| "mail capture unavailable")?;
+        let email = emails
+            .iter()
+            .find(|email| email.recipient == recipient)
+            .ok_or("missing email")?;
+        let (_, url) = email.text.rsplit_once("\n\n").ok_or("missing email link")?;
+        let path = url
+            .strip_prefix(&service.origin)
+            .ok_or("wrong link origin")?;
+        Ok(format!("/{locale}{path}"))
+    };
+    let confirm = mailed_path("new@example.invalid")?;
+    let revert = mailed_path("old@example.invalid")?;
+    let build_router = || router(build_service(), SessionLayer::new(db.pool.clone()), false);
+    let app = build_router();
+    let page = app.clone().oneshot(req("GET", &revert, "", "")?).await?;
+    assert_eq!(page.status(), StatusCode::OK);
+    let cookie = page.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("missing session cookie")?
+        .to_owned();
+    let html = String::from_utf8(to_bytes(page.into_body(), 100_000).await?.to_vec())?;
+    assert!(html.contains(&format!("lang=\"{locale}\"")));
+    let csrf = html
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .and_then(|v| v.split('"').next())
+        .ok_or("missing CSRF")?;
+    let post = async |app: &Router, path: &str| -> Result<String, Box<dyn std::error::Error>> {
+        let response = app
+            .clone()
+            .oneshot(req("POST", path, &cookie, &format!("_csrf={csrf}"))?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        Ok(response.headers()[header::LOCATION].to_str()?.to_owned())
+    };
+    let flash = async |app: &Router, path: &str| -> Result<String, Box<dyn std::error::Error>> {
+        let page = app.clone().oneshot(req("GET", path, &cookie, "")?).await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        Ok(String::from_utf8(
+            to_bytes(page.into_body(), 100_000).await?.to_vec(),
+        )?)
+    };
+    if !applied {
+        set_status("suspended").await?;
+        assert_eq!(post(&app, &confirm).await?, confirm);
+        assert!(
+            flash(&app, &confirm)
+                .await?
+                .contains(&text(locale, "failed")?)
+        );
+        assert!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT confirmed_at IS NULL FROM account_email_changes WHERE account_id=$1",
+            )
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await?
+        );
+        set_status("active").await?;
+    }
+    assert_eq!(post(&app, &confirm).await?, confirm);
+    assert!(
+        flash(&app, &confirm)
+            .await?
+            .contains(&text(locale, "confirmed")?)
+    );
+    sqlx::query(
+        "UPDATE account_email_changes SET apply_after=now()-interval '1 day',
+            created_at=now()-interval '8 days' WHERE account_id=$1",
+    )
+    .bind(account)
+    .execute(&db.pool)
+    .await?;
+    if applied {
+        assert_eq!(build_service().apply_due().await?, 1);
+    }
+    set_status("suspended").await?;
+    assert_eq!(build_service().apply_due().await?, 0);
+    drop(app);
+    let app = build_router();
+    assert_eq!(
+        app.clone()
+            .oneshot(req("POST", &revert, &cookie, "")?)
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let wrong_token_path = confirm.replace("/confirm/", "/revert/");
+    assert_eq!(post(&app, &wrong_token_path).await?, wrong_token_path);
+    assert!(
+        flash(&app, &wrong_token_path)
+            .await?
+            .contains(&text(locale, "failed")?)
+    );
+    assert_eq!(
+        post(&app, &format!("/{locale}/email-change/revert/bad")).await?,
+        format!("/{locale}/email-change/revert/invalid")
+    );
+    let location = post(&app, &revert).await?;
+    if applied {
+        assert_eq!(location, format!("/{locale}/login"));
+    } else {
+        assert_eq!(location, revert);
+        assert!(
+            flash(&app, &revert)
+                .await?
+                .contains(&text(locale, "cancelled")?)
+        );
+    }
+    assert_eq!(post(&app, &revert).await?, revert);
+    assert!(
+        flash(&app, &revert)
+            .await?
+            .contains(&text(locale, "failed")?)
+    );
+    let stored: (String, String, bool, bool, bool) = sqlx::query_as(
+        "SELECT a.email,a.status,c.applied_at IS NOT NULL,c.cancelled_at IS NOT NULL,
+                c.reverted_at IS NOT NULL
+         FROM accounts a JOIN account_email_changes c ON c.account_id=a.id WHERE a.id=$1",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(
+        stored,
+        (
+            "old@example.invalid".into(),
+            "suspended".into(),
+            applied,
+            !applied,
+            applied
+        )
+    );
+
+    set_status("active").await?;
+    assert_eq!(build_service().apply_due().await?, 0);
+    let raw = "b".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,
+            idle_expires_at,absolute_expires_at,sudo_until)
+         VALUES(sha256($1::bytea),$2,$3,'test',now()+interval '1 hour',
+            now()+interval '2 hours',now()+interval '5 minutes')",
+    )
+    .bind(raw.as_bytes())
+    .bind(account)
+    .bind("c".repeat(64))
+    .execute(&db.pool)
+    .await?;
+    let body = export::stream_download(&db.pool, &export::ExportConfig { enabled: true }, &raw)
+        .await
+        .map_err(|status| format!("account export returned {status}"))?;
+    let data: serde_json::Value = serde_json::from_slice(&to_bytes(body, 100_000).await?)?;
+    assert_eq!(data["account"]["email"], "old@example.invalid");
+    let change = &data["account_email_changes"][0];
+    assert_eq!(change["cancelled_at"].is_string(), !applied);
+    assert_eq!(change["reverted_at"].is_string(), applied);
+    db.close().await
+}
+
 #[tokio::test]
 async fn postgres_browser_confirmation_changes_address_and_rejects_replay() -> TestResult {
     let Some(db) = database::Database::open().await? else {

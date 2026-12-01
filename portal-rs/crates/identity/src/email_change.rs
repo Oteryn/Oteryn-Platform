@@ -379,15 +379,18 @@ impl Service {
         // claims taken below reacquire this same lock.
         crate::accounts::claim_lock(&mut tx, &address).await?;
         // Every path locks account first, then the change, including the worker.
-        let active: Option<(String, OffsetDateTime, bool)> = sqlx::query_as(
+        // Keep the old-address safety link usable during staff suspension.
+        let eligible: Option<(String, OffsetDateTime, bool)> = sqlx::query_as(
             "SELECT email,email_verified_at,
                     email_change_blocked_until=email_verified_at+interval '72 hours'
-             FROM accounts WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL FOR UPDATE",
+             FROM accounts WHERE id=$1 AND email_verified_at IS NOT NULL
+               AND (status='active' OR ($2 AND status='suspended')) FOR UPDATE",
         )
         .bind(account)
+        .bind(revert)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((current, verified_at, installed_by_change)) = active else {
+        let Some((current, verified_at, installed_by_change)) = eligible else {
             return Ok(Outcome::Refused);
         };
         let change: Change = sqlx::query_as("SELECT * FROM account_email_changes WHERE (NOT $2 AND confirmation_hash=$1) OR ($2 AND revert_hash=$1) FOR UPDATE").bind(token_hash(token)).bind(revert).fetch_one(&mut *tx).await?;
