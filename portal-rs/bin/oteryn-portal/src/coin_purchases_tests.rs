@@ -2946,6 +2946,7 @@ async fn finalized_closure_read_survives_a_chargeback_waiting_on_the_account() -
     let boundary = runtime::Config::load(|name| match name {
         "PORTAL_ACCOUNT_CLOSURE_ENABLED" => Some("true".into()),
         "PORTAL_ACCOUNT_CLOSURE_RECOVERY_GENERATION" => Some("3".into()),
+        "OTERYN_LCFA_SOURCE_AUTHORITY" => Some(AUTHORITY.into()),
         "PORTAL_ACCOUNT_CLOSURE_PUBLIC_KEY_HEX" => Some(
             key.verifying_key()
                 .to_bytes()
