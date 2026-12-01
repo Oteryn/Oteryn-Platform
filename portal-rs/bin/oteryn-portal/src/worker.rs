@@ -624,15 +624,14 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
     {
         registry.register(oteryn_payments::refund_policy::JOB_KIND, Arc::new(refunds))?;
     }
-    if let Some(recovery) =
-        oteryn_payments::refund_policy::Dispatch::configured_recovery(pool.clone(), lookup)
-    {
-        registry.cleanup(
-            oteryn_payments::refund_policy::RECOVERY_JOB,
-            60,
-            Arc::new(recovery),
-        )?;
-    }
+    registry.cleanup(
+        oteryn_payments::refund_policy::RECOVERY_JOB,
+        60,
+        Arc::new(oteryn_payments::refund_policy::Recovery::configured(
+            pool.clone(),
+            lookup,
+        )),
+    )?;
     if let Some(scan) = oteryn_payments::stripe::Reconciliation::configured(pool.clone(), lookup) {
         registry.cleanup(
             oteryn_payments::stripe::Reconciliation::JOB,
@@ -877,7 +876,6 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         "commerce.refund",
         oteryn_payments::order_expiry::JOB_KIND,
         oteryn_payments::refund_policy::JOB_KIND,
-        oteryn_payments::refund_policy::RECOVERY_JOB,
         oteryn_payments::stripe::Recovery::JOB,
         oteryn_payments::stripe::Reconciliation::JOB,
         "wallet.top_up",

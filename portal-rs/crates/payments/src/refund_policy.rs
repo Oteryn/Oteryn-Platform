@@ -131,18 +131,6 @@ impl Dispatch {
         Self::configured_stripe(pool, lookup)
     }
 
-    /// Stripe readback for existing obligations remains available when new
-    /// voluntary refunds are disabled.
-    pub fn configured_recovery(
-        pool: PgPool,
-        lookup: impl Fn(&str) -> Option<String>,
-    ) -> Option<impl outbox::Cleanup> {
-        if CoinSettings::from_lookup(&lookup).enabled {
-            return None;
-        }
-        Self::configured_stripe(pool, lookup)
-    }
-
     fn configured_stripe(pool: PgPool, lookup: impl Fn(&str) -> Option<String>) -> Option<Self> {
         let (settings, stripe) = StripeProvider::configured(pool.clone(), lookup)?;
         Some(Self {
@@ -297,7 +285,7 @@ impl Dispatch {
         let refund: Refund = serde_json::from_str(&job.payload).map_err(|_| Error::InvalidInput)?;
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
-        let purchase = lock_delivery_in(&mut tx, &refund, &self.environment).await?;
+        let purchase = lock_delivery_in(&mut tx, &refund, Some(&self.environment)).await?;
         if payout_in(&mut tx, refund.request_id).await?.is_some() {
             return Ok(());
         }
@@ -414,7 +402,7 @@ impl Dispatch {
     async fn finish(&self, refund: &Refund, outcome: RefundOutcome) -> Result<(), Error> {
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
-        let purchase = lock_delivery_in(&mut tx, refund, &self.environment).await?;
+        let purchase = lock_delivery_in(&mut tx, refund, Some(&self.environment)).await?;
         if payout_in(&mut tx, refund.request_id).await?.is_none() {
             settle_in(&mut tx, &purchase, refund, outcome).await?;
         }
@@ -435,7 +423,7 @@ pub(crate) fn proportional_amount(
 async fn lock_delivery_in(
     tx: &mut PgConnection,
     refund: &Refund,
-    environment: &str,
+    environment: Option<&str>,
 ) -> Result<Purchase, Error> {
     let intent: Uuid = sqlx::query_scalar("SELECT id FROM payment_intents WHERE id=$1 FOR UPDATE")
         .bind(refund.intent)
@@ -443,8 +431,14 @@ async fn lock_delivery_in(
         .await?;
     let purchase: Purchase = sqlx::query_as(
         "SELECT id,payer_account_id,coins,minor_units,currency,state,review_required
-         FROM coin_purchase_orders WHERE id=$1 AND payment_intent_id=$2 AND environment=$3 FOR UPDATE",
-    ).bind(refund.order).bind(intent).bind(environment).fetch_one(&mut *tx).await?;
+         FROM coin_purchase_orders WHERE id=$1 AND payment_intent_id=$2
+           AND ($3::text IS NULL OR environment=$3) FOR UPDATE",
+    )
+    .bind(refund.order)
+    .bind(intent)
+    .bind(environment)
+    .fetch_one(&mut *tx)
+    .await?;
     if booked_in(tx, purchase.id).await? != Some((refund.request_id, refund.coins))
         || refund.amount.currency != purchase.currency
         || proportional_amount(purchase.coins, purchase.minor_units, refund.coins)
@@ -661,44 +655,53 @@ pub(crate) async fn resolve_reversal_refund_in(
         coins,
         amount,
     };
-    let purchase = lock_delivery_in(tx, &refund, &environment).await?;
+    let purchase = lock_delivery_in(tx, &refund, Some(&environment)).await?;
     settle_in(tx, &purchase, &refund, outcome).await?;
     Ok(true)
 }
 
-impl outbox::Cleanup for Dispatch {
-    fn clean(&self) -> outbox::CleanupFuture<'_> {
-        Box::pin(async {
-            self.recover_exhausted()
-                .await
-                .map_err(|error| error.to_string())
-        })
-    }
+#[derive(Debug)]
+pub struct Recovery {
+    pub(crate) pool: PgPool,
+    pub(crate) stripe: Option<Dispatch>,
 }
 
-impl Dispatch {
-    async fn recover_exhausted(&self) -> Result<(), Error> {
-        let Some(stripe) = &self.stripe else {
-            return Ok(());
+impl Recovery {
+    /// Local acknowledgement runs in every worker configuration. Stripe
+    /// readback for existing obligations still requires the qualified provider.
+    pub fn configured(pool: PgPool, lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let stripe = if CoinSettings::from_lookup(&lookup).enabled {
+            None
+        } else {
+            Dispatch::configured_stripe(pool.clone(), lookup)
         };
-        // The worker leaves disabled refund leases alone. Recover expired final
-        // leases with an existing disposition, and allow readback for dead jobs.
-        let job: Option<(Uuid, String, bool)> = sqlx::query_as(
+        Self { pool, stripe }
+    }
+
+    async fn recover_exhausted(&self) -> Result<(), Error> {
+        let stripe_config = self
+            .stripe
+            .as_ref()
+            .and_then(|dispatch| dispatch.stripe.as_ref().map(|stripe| (dispatch, stripe)));
+        // Expired final leases and dead jobs can both have a committed local
+        // disposition. Only dead jobs with a matching capture and reservation
+        // are eligible for provider readback.
+        let job: Option<(Uuid, String, String, bool)> = sqlx::query_as(
             "WITH due AS (
-                 SELECT j.id FROM outbox j
+                 SELECT j.id, c.order_id IS NOT NULL AS readback_allowed FROM outbox j
                  JOIN coin_purchase_orders o ON o.id::text=j.idempotency_key
-                 JOIN stripe_capture_evidence c ON c.order_id=o.id
+                 LEFT JOIN stripe_capture_evidence c ON c.order_id=o.id
+                   AND j.state='dead' AND o.environment=$2 AND c.environment=$2 AND c.merchant=$3
+                   AND EXISTS (
+                       SELECT FROM wallet_incoming_capacity w
+                       WHERE w.id::text=j.payload->>'request_id'
+                         AND w.account_id=o.payer_account_id
+                   )
                  WHERE j.kind=$1 AND j.run_after<=clock_timestamp()
                    AND (j.state='dead' OR (j.state='running' AND j.attempts>=j.max_attempts
                                            AND j.leased_until<=statement_timestamp()))
-                   AND o.environment=$2 AND c.environment=$2 AND c.merchant=$3
                    AND (
-                       (j.state='dead' AND EXISTS (
-                           SELECT FROM wallet_incoming_capacity w
-                           WHERE w.id::text=j.payload->>'request_id'
-                             AND w.account_id=o.payer_account_id
-                       ))
-                       OR EXISTS (
+                       c.order_id IS NOT NULL OR EXISTS (
                            SELECT FROM audit_log a
                            WHERE a.request_id=CASE
                                WHEN pg_input_is_valid(j.payload->>'request_id','uuid')
@@ -710,45 +713,69 @@ impl Dispatch {
                  ORDER BY j.run_after,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
              )
              UPDATE outbox j SET run_after=clock_timestamp()+interval '5 minutes'
-             FROM due WHERE j.id=due.id RETURNING j.id,j.payload::text,j.state='dead'",
+             FROM due WHERE j.id=due.id
+             RETURNING j.id,j.payload::text,j.idempotency_key,due.readback_allowed",
         )
         .bind(JOB_KIND)
-        .bind(&self.environment)
-        .bind(stripe.merchant())
+        .bind(stripe_config.map(|(dispatch, _)| dispatch.environment.as_str()))
+        .bind(stripe_config.map(|(_, stripe)| stripe.merchant()))
         .bind(DISPOSITION_ACTIONS)
         .fetch_optional(&self.pool)
         .await?;
-        let Some((job, payload, readback_allowed)) = job else {
+        let Some((job, payload, key, readback_allowed)) = job else {
             return Ok(());
         };
+        if payload.len() > 1024 {
+            return Err(Error::InvalidInput);
+        }
         let refund: Refund = serde_json::from_str(&payload).map_err(|_| Error::InvalidInput)?;
+        if refund.order.to_string() != key {
+            return Err(Error::InvalidInput);
+        }
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
-        lock_delivery_in(&mut tx, &refund, &self.environment).await?;
-        let tagged: bool = sqlx::query_scalar(
-            "SELECT NOT EXISTS (SELECT FROM audit_log WHERE request_id=$1
-                 AND action='coin_purchase.refund_attempted'
-                 AND after->>'tagged' IS DISTINCT FROM 'true')",
-        )
-        .bind(refund.request_id)
-        .fetch_one(&mut *tx)
-        .await?;
+        lock_delivery_in(&mut tx, &refund, None).await?;
         let settled = payout_in(&mut tx, refund.request_id).await?.is_some();
-        tx.commit().await?;
         if !settled {
-            if !readback_allowed {
+            let Some((dispatch, stripe)) = stripe_config.filter(|_| readback_allowed) else {
                 return Err(Error::Unavailable);
-            }
-            self.recover_stripe(stripe, &refund, tagged).await?;
+            };
+            let tagged: bool = sqlx::query_scalar(
+                "SELECT NOT EXISTS (SELECT FROM audit_log WHERE request_id=$1
+                     AND action='coin_purchase.refund_attempted'
+                     AND after->>'tagged' IS DISTINCT FROM 'true')",
+            )
+            .bind(refund.request_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            dispatch.recover_stripe(stripe, &refund, tagged).await?;
+            tx = self.pool.begin().await?;
+            oteryn_db::mutation_budget(&mut tx).await?;
         }
         sqlx::query(
             "UPDATE outbox SET state='done',leased_until=NULL,last_error=NULL,updated_at=now()
-             WHERE id=$1 AND (state='dead' OR (state='running' AND attempts>=max_attempts
-                                              AND leased_until<=statement_timestamp()))",
+             WHERE id=$1 AND kind=$2 AND idempotency_key=$3 AND payload=$4::text::jsonb
+               AND (state='dead' OR (state='running' AND attempts>=max_attempts
+                                     AND leased_until<=statement_timestamp()))",
         )
         .bind(job)
-        .execute(&self.pool)
+        .bind(JOB_KIND)
+        .bind(key)
+        .bind(payload)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
+    }
+}
+
+impl outbox::Cleanup for Recovery {
+    fn clean(&self) -> outbox::CleanupFuture<'_> {
+        Box::pin(async {
+            self.recover_exhausted()
+                .await
+                .map_err(|error| error.to_string())
+        })
     }
 }

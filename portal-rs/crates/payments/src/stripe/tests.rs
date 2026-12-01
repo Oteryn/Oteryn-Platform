@@ -262,7 +262,9 @@ async fn stripe_configuration_is_off_until_every_input_is_valid() -> TestResult 
             refunds_enabled
         );
         assert!(
-            crate::refund_policy::Dispatch::configured_recovery(pool.clone(), lookup).is_some()
+            crate::refund_policy::Recovery::configured(pool.clone(), lookup)
+                .stripe
+                .is_some()
         );
     }
     let (settings, stripe) =
@@ -2786,7 +2788,12 @@ async fn postgres_stripe_refund_conflict_and_exhausted_job_use_authoritative_rea
             sqlx::query("UPDATE outbox SET state='dead',attempts=max_attempts,leased_until=NULL WHERE id=$1")
                 .bind(job.id).execute(&h.pool).await?;
             remote.external_refunded.store(true, Ordering::SeqCst);
-            dispatch.clean().await?;
+            crate::refund_policy::Recovery {
+                pool: h.pool.clone(),
+                stripe: Some(dispatch.clone()),
+            }
+            .clean()
+            .await?;
             let state: String = sqlx::query_scalar("SELECT state FROM outbox WHERE id=$1")
                 .bind(job.id)
                 .fetch_one(&h.pool)
@@ -2829,7 +2836,14 @@ async fn postgres_stripe_refund_conflict_and_exhausted_job_use_authoritative_rea
 async fn postgres_settled_refund_recovers_after_final_lease_expires() -> TestResult {
     use oteryn_db::outbox::{self, Cleanup};
 
-    for (disabled, tampered) in [(true, false), (true, true), (false, false), (false, true)] {
+    for (disabled, tampered, stripe_disabled) in [
+        (true, false, true),
+        (true, true, true),
+        (true, false, false),
+        (true, true, false),
+        (false, false, false),
+        (false, true, false),
+    ] {
         let remote = Arc::new(QualifiedRemote::default());
         let (h, provider) = Harness::qualified(remote.clone()).await?;
         let order = h.new_order().await?;
@@ -2878,11 +2892,21 @@ async fn postgres_settled_refund_recovers_after_final_lease_expires() -> TestRes
             .clone()
             .connect_with((*h.pool.connect_options()).clone())
             .await?;
-        let recovery = crate::refund_policy::Dispatch::for_checkout(
-            restarted.clone(),
-            provider.environment.clone(),
-            Some(provider),
-        );
+        let recovery = if stripe_disabled {
+            crate::refund_policy::Recovery::configured(restarted.clone(), |key| {
+                matches!(key, "OTERYN_REFUNDS_ENABLED" | "OTERYN_STRIPE_ENABLED")
+                    .then(|| "false".into())
+            })
+        } else {
+            crate::refund_policy::Recovery {
+                pool: restarted.clone(),
+                stripe: Some(crate::refund_policy::Dispatch::for_checkout(
+                    restarted.clone(),
+                    provider.environment.clone(),
+                    Some(provider),
+                )),
+            }
+        };
         let status = async || -> TestResult<(String, i32, Option<String>, bool)> {
             Ok(sqlx::query_as(
                 "SELECT state,attempts,last_error,leased_until IS NULL FROM outbox WHERE id=$1",
@@ -3058,7 +3082,12 @@ async fn postgres_refund_readback_applies_independent_loss_with_tagged_payout() 
             sqlx::query("UPDATE outbox SET state='dead',attempts=max_attempts,leased_until=NULL WHERE id=$1")
                 .bind(job.id).execute(&h.pool).await?;
             remote.external_refunded.store(true, Ordering::SeqCst);
-            dispatch.clean().await?;
+            crate::refund_policy::Recovery {
+                pool: h.pool.clone(),
+                stripe: Some(dispatch.clone()),
+            }
+            .clean()
+            .await?;
             let state: String = sqlx::query_scalar("SELECT state FROM outbox WHERE id=$1")
                 .bind(job.id)
                 .fetch_one(&h.pool)

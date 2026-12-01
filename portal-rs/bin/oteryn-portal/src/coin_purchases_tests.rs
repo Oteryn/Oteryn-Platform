@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const REDIRECT: &str = "http://127.0.0.1:41000/callback";
 const PACKAGE: &str = "01934f10-7c02-7001-805b-3b1122334402";
 const ORIGIN: &str = "https://portal.example";
@@ -1178,6 +1178,201 @@ async fn reversal_debits(db: &Database, payer: Uuid) -> i64 {
         .fetch_one(&db.pool)
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn sandbox_worker_acknowledges_settled_refund_after_final_lease() -> TestResult {
+    use oteryn_db::outbox;
+    use oteryn_payments::refund_policy::{Dispatch, JOB_KIND, RECOVERY_JOB, Refusal};
+
+    const CHILD: &str = "PORTAL_TEST_SANDBOX_REFUND_RECOVERY";
+    const HOST: &str = "staff.test";
+    if std::env::var_os(CHILD).is_none() {
+        if std::env::var_os("PORTAL_TEST_DATABASE_URL").is_none() {
+            eprintln!("SKIPPED PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
+            return Ok(());
+        }
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "coin_purchases::tests::sandbox_worker_acknowledges_settled_refund_after_final_lease",
+                "--nocapture",
+            ])
+            .env(CHILD, "true")
+            .env("OTERYN_ENV", "testing")
+            .env("OTERYN_PUBLIC_ORIGIN", ORIGIN)
+            .env("PORTAL_COIN_PURCHASES_ENABLED", "true")
+            .env("OTERYN_STRIPE_ENABLED", "false")
+            .env("OTERYN_REFUNDS_ENABLED", "true")
+            .env("OTERYN_COIN_MATURITY_ENABLED", "true")
+            .env("OTERYN_ADMIN_PANEL", "true")
+            .env("OTERYN_ADMIN_HOST", HOST)
+            .env("OTERYN_PANEL_PAYMENTS_ENABLED", "true")
+            .env("OTERYN_ADMIN_COMMERCE", "true")
+            .env("OTERYN_PAYMENTS_ENABLED", "true")
+            .env("OTERYN_MFA_KEY", "19".repeat(32))
+            .output()?;
+        assert!(
+            result.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return Ok(());
+    }
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::open().await?.ok_or("PostgreSQL required")?;
+    let payer = db.account().await?;
+    let staff = db.account().await?;
+    let service = db.service(vec![]);
+    let (order, intent, _) = paid_order(&db, &service, payer).await?;
+    let request_id = Uuid::now_v7();
+    assert_eq!(
+        service.refund_order(staff, order, request_id, 500).await,
+        Err(Refusal::UnavailablePurchase)
+    );
+    service.refund_order(payer, order, request_id, 500).await?;
+    sqlx::query("UPDATE outbox SET max_attempts=1 WHERE kind=$1")
+        .bind(JOB_KIND)
+        .execute(&db.pool)
+        .await?;
+    let jobs = outbox::claim(&db.pool, 1, 60).await?;
+    let [job] = jobs.as_slice() else {
+        return Err("expected the final refund claim".into());
+    };
+    let dispatch = Dispatch::configured(db.pool.clone(), |key| std::env::var(key).ok())
+        .ok_or("sandbox refund consumer required")?;
+    dispatch.deliver(job).await?;
+    sqlx::query("UPDATE outbox SET leased_until=now()-interval '1 second' WHERE id=$1")
+        .bind(job.id)
+        .execute(&db.pool)
+        .await?;
+
+    let restarted = db
+        .pool
+        .options()
+        .clone()
+        .connect_with((*db.pool.connect_options()).clone())
+        .await?;
+    let worker = crate::worker::configured(restarted.clone()).await?;
+    let state = async || -> Result<(String, i32, Option<String>, bool), sqlx::Error> {
+        sqlx::query_as(
+            "SELECT state,attempts,last_error,leased_until IS NULL FROM outbox WHERE id=$1",
+        )
+        .bind(job.id)
+        .fetch_one(&restarted)
+        .await
+    };
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(staff).execute(&restarted).await?;
+    let (_, cookie) = crate::test_staff::proof_with_cookie(&restarted, staff).await?;
+    let panels = oteryn_admin::commerce::panels::configured(restarted.clone())?
+        .merge(oteryn_admin::commerce::configured_router(
+            restarted.clone(),
+        )?)
+        .merge(oteryn_admin::operations::configured_router(
+            restarted.clone(),
+        )?);
+    let read = async |app: Router, path: String, lang: &str| -> TestResult<String> {
+        let response = app
+            .oneshot(
+                Request::get(path)
+                    .header(header::HOST, HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header(header::ACCEPT_LANGUAGE, lang)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        Ok(String::from_utf8(
+            to_bytes(response.into_body(), 128 * 1024).await?.to_vec(),
+        )?)
+    };
+
+    let system = oteryn_admin::web::configured_router(restarted.clone())?;
+    let backlog = async |app: Router| -> TestResult<Value> {
+        let data = read(app, "/admin/system/data".into(), "en").await?;
+        Ok(serde_json::from_str::<Value>(&data)?["outbox"]["value"]["backlog"].clone())
+    };
+    assert_eq!(backlog(system).await?, 1);
+    assert_eq!(worker.batch(&restarted).await?, 0);
+    assert_eq!(state().await?.0, "dead");
+
+    for recovered in [false, true] {
+        if recovered {
+            outbox::schedule(&restarted, RECOVERY_JOB, 60).await?;
+            assert_eq!(worker.batch(&restarted).await?, 1);
+            assert_eq!(state().await?, ("done".into(), 1, None, true));
+            let system = oteryn_admin::web::configured_router(restarted.clone())?;
+            assert_eq!(backlog(system.clone()).await?, 0);
+            for (lang, outbox, label) in [
+                ("en", "Outbox", "Backlog"),
+                ("pl", "Kolejka zadań", "Liczba oczekujących"),
+            ] {
+                let page = read(system.clone(), "/admin/system".into(), lang).await?;
+                let section = page
+                    .split_once(&format!("<h3>{outbox}</h3>"))
+                    .ok_or("localized outbox section")?
+                    .1;
+                assert!(section.contains(&format!("<dt>{label}</dt><dd>0</dd>")));
+            }
+        }
+        for (lang, settlement, incident) in [
+            (
+                "en",
+                "Refund settlement verified",
+                "Worker job failed permanently",
+            ),
+            (
+                "pl",
+                "Rozliczenie zwrotu zweryfikowane",
+                "Zadanie zakończyło się trwałym błędem",
+            ),
+        ] {
+            let health = read(panels.clone(), "/admin/operations/health".into(), lang).await?;
+            assert_eq!(health.contains(incident), !recovered, "{lang} incidents");
+            for panel in ["/admin/payment-review", "/admin/commerce/reconcile"] {
+                let list = read(panels.clone(), format!("{panel}?lang={lang}"), lang).await?;
+                let queue = read(
+                    panels.clone(),
+                    format!("{panel}?lang={lang}&queue=true"),
+                    lang,
+                )
+                .await?;
+                let link = format!("?lang={lang}&amp;id={intent}");
+                assert!(list.contains(&link), "{panel} {lang} list");
+                assert_eq!(queue.contains(&link), !recovered, "{panel} {lang} queue");
+                let detail = read(
+                    panels.clone(),
+                    format!("{panel}?lang={lang}&id={intent}"),
+                    lang,
+                )
+                .await?;
+                assert!(detail.contains(settlement), "{panel} {lang} detail");
+            }
+        }
+    }
+    // Duplicate cleanup deliveries cannot repeat the settlement.
+    outbox::enqueue_on(
+        &mut *restarted.acquire().await?,
+        RECOVERY_JOB,
+        "{}",
+        "replay",
+        outbox::OffsetDateTime::now_utc(),
+        1,
+    )
+    .await?;
+    assert_eq!(worker.batch(&restarted).await?, 1);
+    assert_eq!(state().await?, ("done".into(), 1, None, true));
+    assert_eq!(audits(&db, "coin_purchase.refund_dispatched").await, 1);
+    assert_eq!(
+        service.checkout(payer, order).await?.state,
+        OrderState::Refunded
+    );
+    assert_eq!(wallet_of(&service, payer).await.total_coins, 0);
+    restarted.close().await;
+    db.close().await
 }
 
 #[tokio::test]
