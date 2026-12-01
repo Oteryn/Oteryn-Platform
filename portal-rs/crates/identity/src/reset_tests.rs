@@ -103,6 +103,67 @@ async fn resend_preserves_delivered_live_reset_after_cooldown()
 }
 
 #[tokio::test]
+async fn resend_replaces_cancelled_unattempted_reset_after_cooldown()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = open().await?.ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let id = account(pool).await?;
+    let email = "reset@example.test";
+    request_with_replacement(pool, email, &key()).await?;
+    let original = token(pool).await?;
+    let cancelled = sqlx::query(
+        "UPDATE outbox SET state='dead',mail_cancelled_at=now()
+         WHERE kind='email.password-reset' AND state='pending' AND attempts=0",
+    )
+    .execute(pool)
+    .await?;
+    assert_eq!(cancelled.rows_affected(), 1);
+
+    let backup = "backup@example.test";
+    sqlx::query("INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,$2,clock_timestamp())")
+        .bind(id).bind(backup).execute(pool).await?;
+    for address in [email, backup] {
+        request_with_replacement(pool, address, &key()).await?;
+        assert!(
+            token(pool).await? == original,
+            "resend bypassed the cooldown"
+        );
+    }
+
+    sqlx::query(
+        "WITH aged AS (
+            UPDATE account_password_resets SET created_at=clock_timestamp()-interval '61 seconds'
+            WHERE account_id=$1 RETURNING created_at
+         )
+         UPDATE outbox SET mail_reset_issued_at=aged.created_at
+         FROM aged WHERE kind='email.password-reset'",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    request_with_replacement(pool, email, &key()).await?;
+    let fresh = token(pool).await?;
+    assert!(fresh != original, "resend did not queue a fresh link");
+    let (pending, cancelled): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE state='pending'),
+                count(*) FILTER (WHERE state='dead' AND mail_cancelled_at IS NOT NULL)
+         FROM outbox WHERE kind='email.password-reset'",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!((pending, cancelled), (1, 1));
+    assert_eq!(
+        complete(pool, input(email, &original)).await?,
+        Completion::Refused
+    );
+    assert_eq!(
+        complete(pool, input(email, &fresh)).await?,
+        Completion::Completed
+    );
+    db.close().await
+}
+
+#[tokio::test]
 async fn success_revokes_and_replay_denied() -> Result<(), Box<dyn std::error::Error>> {
     let Some(db) = open().await? else {
         return Ok(());

@@ -3149,6 +3149,9 @@ async fn missing_reset_smtp_refuses_browser_admission_but_preserves_other_jobs()
                 .env("OTERYN_SMTP_PASSWORD", "fixture")
                 .env("OTERYN_MAIL_FROM", "fixture@example.test");
         }
+        if mode == "configured" {
+            cmd.env("OTERYN_SMTP_FROM", "fixture@example.test");
+        }
         match mode {
             "configured" => cmd.env("OTERYN_SMTP_FROM", "security@example.test"),
             "invalid_override" => cmd.env("OTERYN_SMTP_FROM", "invalid sender"),

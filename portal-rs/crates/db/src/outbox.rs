@@ -1,6 +1,6 @@
 //! Transactional, at-least-once job delivery. Handlers must make their effects idempotent.
 
-use sqlx::Connection;
+use sqlx::{Connection, QueryBuilder};
 pub use sqlx::types::{Uuid, time::OffsetDateTime};
 pub use sqlx::{Error, PgPool, Postgres, Transaction};
 use std::time::Duration;
@@ -77,7 +77,7 @@ pub async fn claim_excluding_with_deadline(
     budget: Duration,
     disabled: &[String],
 ) -> Result<Vec<Job>, Error> {
-    claim_with_coin_refund_scope(pool, batch, lease_seconds, budget, disabled, None).await
+    claim_filtered_with_deadline(pool, batch, lease_seconds, budget, disabled, |_| {}).await
 }
 
 #[derive(Debug)]
@@ -86,8 +86,27 @@ pub struct CoinRefundScope {
     pub merchant: Option<String>,
 }
 
-/// Resolve refund routing from the durable order and its qualified capture
-/// before consuming an attempt.
+impl CoinRefundScope {
+    /// Match the durable order and capture before consuming an attempt.
+    pub fn restrict_claim(&self, query: &mut QueryBuilder<Postgres>) {
+        query
+            .push(" AND (kind <> 'payments.coin_refund' OR EXISTS (
+                SELECT FROM coin_purchase_orders purchase
+                WHERE purchase.id=CASE WHEN pg_input_is_valid(outbox.idempotency_key,'uuid')
+                                       THEN outbox.idempotency_key::uuid END
+                  AND purchase.environment=")
+            .push_bind(&self.environment)
+            .push(" AND (")
+            .push_bind(self.merchant.as_deref())
+            .push("::text IS NULL OR EXISTS (
+                SELECT FROM stripe_capture_evidence capture
+                WHERE capture.order_id=purchase.id AND capture.environment=purchase.environment
+                    AND capture.merchant=")
+            .push_bind(self.merchant.as_deref())
+            .push("))))");
+    }
+}
+
 pub async fn claim_with_coin_refund_scope(
     pool: &PgPool,
     batch: i64,
@@ -95,6 +114,23 @@ pub async fn claim_with_coin_refund_scope(
     budget: Duration,
     disabled: &[String],
     refund_scope: Option<&CoinRefundScope>,
+) -> Result<Vec<Job>, Error> {
+    claim_filtered_with_deadline(pool, batch, lease_seconds, budget, disabled, |query| {
+        if let Some(scope) = refund_scope {
+            scope.restrict_claim(query);
+        }
+    }).await
+}
+
+/// Apply a trusted domain predicate to both claim and expired-lease eligibility.
+/// The predicate appends a conjunct against the outer `outbox` row.
+pub async fn claim_filtered_with_deadline(
+    pool: &PgPool,
+    batch: i64,
+    lease_seconds: i32,
+    budget: Duration,
+    disabled: &[String],
+    filter: impl Fn(&mut QueryBuilder<Postgres>),
 ) -> Result<Vec<Job>, Error> {
     if !(1..=1000).contains(&batch) || !(1..=86400).contains(&lease_seconds) {
         return Err(Error::Protocol(
@@ -112,61 +148,51 @@ pub async fn claim_with_coin_refund_scope(
             .execute(&mut *tx)
             .await?;
         // Exhausted jobs also become dead after a crash on their final attempt.
-        sqlx::query(
+        let mut exhausted = QueryBuilder::new(
             "WITH exhausted AS (
            SELECT id FROM outbox WHERE state = 'running' AND leased_until <= now()
-             AND attempts >= max_attempts AND NOT (kind = ANY($2))
-             AND ($3::text IS NULL OR kind <> 'payments.coin_refund' OR EXISTS (
-                 SELECT FROM coin_purchase_orders purchase
-                 WHERE purchase.id = CASE WHEN pg_input_is_valid(outbox.idempotency_key, 'uuid')
-                                          THEN outbox.idempotency_key::uuid END
-                   AND purchase.environment = $3
-                   AND ($4::text IS NULL OR EXISTS (
-                       SELECT FROM stripe_capture_evidence c WHERE c.order_id=purchase.id
-                         AND c.environment=$3 AND c.merchant=$4
-                   ))
-             )) ORDER BY leased_until
-           FOR UPDATE SKIP LOCKED LIMIT $1
-         )
+             AND attempts >= max_attempts AND NOT (kind = ANY(",
+        );
+        exhausted.push_bind(disabled).push("))");
+        filter(&mut exhausted);
+        exhausted
+            .push(" ORDER BY leased_until FOR UPDATE SKIP LOCKED LIMIT ")
+            .push_bind(batch)
+            .push(
+                ")
          UPDATE outbox o SET state = 'dead', leased_until = NULL,
            last_error = 'lease expired on final attempt', updated_at = now()
          FROM exhausted WHERE o.id = exhausted.id",
-        )
-        .bind(batch)
-        .bind(disabled)
-        .bind(refund_scope.map(|scope| scope.environment.as_str()))
-        .bind(refund_scope.and_then(|scope| scope.merchant.as_deref()))
-        .execute(&mut *tx)
-        .await?;
-        let rows: Vec<(Uuid, String, String, i32)> = sqlx::query_as(
+            )
+            .build()
+            .execute(&mut *tx)
+            .await?;
+
+        let mut due = QueryBuilder::new(
             "WITH due AS (
-           SELECT id FROM outbox WHERE state IN ('pending','running') AND NOT (kind = ANY($3)) AND (
-             (state = 'pending' AND run_after <= now()) OR
-             (state = 'running' AND leased_until <= now() AND attempts < max_attempts))
-           AND ($4::text IS NULL OR kind <> 'payments.coin_refund' OR EXISTS (
-             SELECT FROM coin_purchase_orders purchase
-             WHERE purchase.id = CASE WHEN pg_input_is_valid(outbox.idempotency_key, 'uuid')
-                                      THEN outbox.idempotency_key::uuid END
-               AND purchase.environment = $4
-               AND ($5::text IS NULL OR EXISTS (
-                 SELECT FROM stripe_capture_evidence capture
-                 WHERE capture.order_id = purchase.id AND capture.environment = purchase.environment
-                   AND capture.merchant = $5
-               ))
-           ))
-           ORDER BY run_after, id FOR UPDATE SKIP LOCKED LIMIT $1
-         )
+           SELECT id FROM outbox WHERE state IN ('pending','running') AND NOT (kind = ANY(",
+        );
+        due.push_bind(disabled).push(
+            ")) AND ((state = 'pending' AND run_after <= now()) OR
+             (state = 'running' AND leased_until <= now() AND attempts < max_attempts))",
+        );
+        filter(&mut due);
+        let rows: Vec<(Uuid, String, String, i32)> = due
+            .push(" ORDER BY run_after, id FOR UPDATE SKIP LOCKED LIMIT ")
+            .push_bind(batch)
+            .push(
+                ")
          UPDATE outbox o SET state = 'running', attempts = attempts + 1,
-           leased_until = now() + make_interval(secs => $2), updated_at = now()
+           leased_until = now() + make_interval(secs => ",
+            )
+            .push_bind(f64::from(lease_seconds))
+            .push(
+                "), updated_at = now()
          FROM due WHERE o.id = due.id RETURNING o.id, o.kind, o.payload::text, o.attempts",
-        )
-        .bind(batch)
-        .bind(f64::from(lease_seconds))
-        .bind(disabled)
-        .bind(refund_scope.map(|scope| scope.environment.as_str()))
-        .bind(refund_scope.and_then(|scope| scope.merchant.as_deref()))
-        .fetch_all(&mut *tx)
-        .await?;
+            )
+            .build_query_as()
+            .fetch_all(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(rows
             .into_iter()

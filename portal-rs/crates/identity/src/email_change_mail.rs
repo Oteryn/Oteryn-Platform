@@ -44,13 +44,22 @@ pub(super) async fn enqueue(
     Ok(())
 }
 
-fn delivery_link(link: &str) -> Option<(&str, bool)> {
+fn delivery_link(link: &str, awaiting_owner: bool) -> Option<(&str, bool)> {
     const HTTPS: &str = "https://";
     let (authority, route) = link.strip_prefix(HTTPS)?.split_once('/')?;
     if authority.contains('@') {
         return None;
     }
     authority.parse::<axum::http::uri::Authority>().ok()?;
+    let origin = &link[..HTTPS.len() + authority.len()];
+    url::Url::parse(origin).ok()?;
+    if awaiting_owner {
+        return matches!(
+            route,
+            "en/account/security/email" | "pl/account/security/email"
+        )
+        .then_some((origin, false));
+    }
     let (token, confirmation) = if let Some(token) = route.strip_prefix("email-change/confirm/") {
         (token, true)
     } else {
@@ -59,8 +68,6 @@ fn delivery_link(link: &str) -> Option<(&str, bool)> {
     if !valid_token(token) {
         return None;
     }
-    let origin = &link[..HTTPS.len() + authority.len()];
-    url::Url::parse(origin).ok()?;
     Some((origin, confirmation))
 }
 
@@ -137,28 +144,32 @@ impl Worker {
             .begin()
             .await
             .map_err(|_| "email delivery unavailable".to_owned())?;
-        // Leave pending staff proposals to a worker that supports owner notices.
-        // JSON field access also works before the staff proposal columns exist.
-        let row: Option<(Uuid, String, String, String, bool)> = sqlx::query_as(
-            "SELECT m.id,m.recipient,m.subject,m.body,c.expires_at>clock_timestamp()
+        // A rollback can see staff proposals written by a newer schema. Match
+        // their fields through the row so this also works before those columns exist.
+        let row: Option<(Uuid, String, String, String, bool, bool)> = sqlx::query_as(
+            r#"SELECT m.id,m.recipient,m.subject,m.body,c.expires_at>clock_timestamp(),
+                      staff.awaiting_owner
              FROM account_email_change_mail m JOIN account_email_changes c ON c.id=m.change_id
+             CROSS JOIN LATERAL (
+                 SELECT to_jsonb(c) @> '{"initiated_by_staff":true,"owner_approved_at":null}' AS awaiting_owner
+             ) staff
              WHERE m.delivered_at IS NULL AND m.next_attempt_at<=clock_timestamp()
                AND c.revert_until>clock_timestamp() AND c.cancelled_at IS NULL AND c.reverted_at IS NULL
-               AND (NOT COALESCE((to_jsonb(c)->>'initiated_by_staff')::boolean, false)
-                    OR to_jsonb(c)->>'owner_approved_at' IS NOT NULL)
-             ORDER BY m.created_at,m.id LIMIT 1 FOR UPDATE OF m SKIP LOCKED",
+               AND (NOT staff.awaiting_owner OR
+                    (c.expires_at>clock_timestamp() AND m.recipient=c.old_email))
+             ORDER BY m.created_at,m.id LIMIT 1 FOR UPDATE OF m SKIP LOCKED"#,
         )
         .fetch_optional(&mut *tx)
         .await
         .map_err(|_| "email delivery unavailable".to_owned())?;
-        let Some((id, recipient, subject, text, confirmation_live)) = row else {
+        let Some((id, recipient, subject, text, confirmation_live, awaiting_owner)) = row else {
             return Ok(false);
         };
         if Instant::now() >= last_send {
             return Ok(false);
         }
         let Some((message, url, origin)) = text.rsplit_once("\n\n").and_then(|(message, url)| {
-            let (origin, confirmation) = delivery_link(url)?;
+            let (origin, confirmation) = delivery_link(url, awaiting_owner)?;
             (!confirmation || confirmation_live).then_some((message, url, origin))
         }) else {
             // Erase unusable tokens and keep the row distinguishable from a successful send.
@@ -220,5 +231,29 @@ impl Worker {
 impl oteryn_db::outbox::Cleanup for Worker {
     fn clean(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
         Box::pin(self.tick())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::delivery_link;
+
+    #[test]
+    fn staff_notice_links_require_an_exact_localized_https_route() {
+        let origin = "https://portal.example.invalid";
+        for locale in ["en", "pl"] {
+            let link = format!("{origin}/{locale}/account/security/email");
+            assert_eq!(delivery_link(&link, true), Some((origin, false)));
+            assert_eq!(delivery_link(&link, false), None);
+        }
+        for link in [
+            "http://portal.example.invalid/en/account/security/email",
+            "https://user@portal.example.invalid/en/account/security/email",
+            "https://portal.example.invalid/en/account/security/email?extra=1",
+            "https://portal.example.invalid/en/account/security/email#extra",
+            "https://portal.example.invalid/de/account/security/email",
+        ] {
+            assert_eq!(delivery_link(link, true), None, "{link}");
+        }
     }
 }

@@ -748,6 +748,163 @@ async fn postgres_async_checkout_failures_expiry_and_refunds() -> TestResult {
 }
 
 #[tokio::test]
+async fn postgres_refund_claim_follows_stored_provider_and_environment() -> TestResult {
+    use crate::refund_policy::{Dispatch, JOB_KIND, Refund};
+    use oteryn_db::outbox;
+
+    let h = Harness::new(0).await?;
+    let stripe_order = h.new_order().await?;
+    h.start(&stripe_order).await?;
+    h.deliver(
+        &session(&stripe_order, "paid_switch_fixture", "completed", "paid"),
+        StatusCode::OK,
+    )
+    .await?;
+    h.coins
+        .refund_order(h.payer, stripe_order.order_id, Uuid::now_v7(), 40)
+        .await?;
+
+    let claim = |dispatch: Dispatch| {
+        let pool = &h.pool;
+        async move {
+            outbox::claim_filtered_with_deadline(
+                pool,
+                10,
+                60,
+                std::time::Duration::from_secs(30),
+                &[],
+                |query| dispatch.restrict_claim(query),
+            )
+            .await
+        }
+    };
+    let job_status = |order: Uuid| {
+        let pool = &h.pool;
+        async move {
+            sqlx::query_as::<_, (String, i32)>(
+                "SELECT state,attempts FROM outbox WHERE kind=$1 AND idempotency_key=$2",
+            )
+            .bind(JOB_KIND)
+            .bind(order.to_string())
+            .fetch_one(pool)
+            .await
+        }
+    };
+
+    let sandbox = Dispatch::configured(h.pool.clone(), |key| {
+        match key {
+            "PORTAL_COIN_PURCHASES_ENABLED" | "OTERYN_REFUNDS_ENABLED" => Some("true"),
+            "OTERYN_ENV" => Some("testing"),
+            "OTERYN_PUBLIC_ORIGIN" => Some(ORIGIN),
+            _ => None,
+        }
+        .map(str::to_owned)
+    })
+    .ok_or("sandbox fixture configuration")?;
+
+    assert!(claim(sandbox.clone()).await?.is_empty());
+    assert_eq!(
+        job_status(stripe_order.order_id).await?,
+        ("pending".into(), 0)
+    );
+    // Even if an environment is reused, the stored intent's provider must match.
+    let same_environment = Dispatch::for_checkout(h.pool.clone(), "stripe:production".into(), None);
+    assert!(claim(same_environment.clone()).await?.is_empty());
+
+    let sandbox_coins = CoinPurchases::new(
+        h.pool.clone(),
+        CoinSettings {
+            enabled: true,
+            packages: parse_packages(PACKAGE).ok_or("package fixture")?,
+            origin: ORIGIN.into(),
+            environment: "testing".into(),
+        },
+        crate::TestProvider::new(&[42; 32])?,
+        Arc::new(TestCoinHost(h.pool.clone())),
+    )
+    .with_test_maturity()
+    .with_test_refunds("testing");
+    let catalogue = sandbox_coins.catalogue(h.payer, None).await?;
+    let package = catalogue.packages.first().ok_or("sandbox package")?;
+    let sandbox_order = sandbox_coins
+        .create_order(
+            h.payer,
+            &CoinOrderRequest {
+                request_id: Uuid::now_v7(),
+                package_id: package.id,
+                quote_id: package.quote_id,
+                character_id: None,
+            },
+        )
+        .await?;
+    sandbox_coins
+        .sandbox_complete(h.payer, sandbox_order.order_id, true)
+        .await?;
+    sandbox_coins
+        .refund_order(h.payer, sandbox_order.order_id, Uuid::now_v7(), 100)
+        .await?;
+
+    let stripe = Dispatch::for_checkout(
+        h.pool.clone(),
+        "stripe:production".into(),
+        Some(provider(h.pool.clone(), h.mock.clone(), false)),
+    );
+    let jobs = claim(stripe.clone()).await?;
+    let [job] = jobs.as_slice() else {
+        return Err("Stripe must claim exactly its own refund".into());
+    };
+    let refund: Refund = serde_json::from_str(&job.payload)?;
+    assert_eq!(refund.order, stripe_order.order_id);
+    assert_eq!(job.attempts, 1);
+    assert_eq!(
+        job_status(sandbox_order.order_id).await?,
+        ("pending".into(), 0)
+    );
+    assert!(matches!(
+        same_environment.deliver(job).await,
+        Err(Error::InvalidInput)
+    ));
+
+    let mut forged = job.clone();
+    forged.payload = serde_json::to_string(&Refund {
+        request_id: Uuid::now_v7(),
+        ..refund
+    })?;
+    assert!(matches!(
+        stripe.deliver(&forged).await,
+        Err(Error::InvalidInput)
+    ));
+    assert!(
+        h.mock
+            .requests
+            .lock()
+            .map_err(|_| "mock poisoned")?
+            .iter()
+            .all(|request| request.uri().path() == "/v1/checkout/sessions")
+    );
+
+    stripe.deliver(job).await?;
+    assert!(outbox::finish(&h.pool, job, None, false).await?);
+    assert_eq!(job_status(stripe_order.order_id).await?, ("done".into(), 1));
+
+    let jobs = claim(sandbox.clone()).await?;
+    let [job] = jobs.as_slice() else {
+        return Err("sandbox must claim exactly its own refund".into());
+    };
+    assert_eq!(
+        serde_json::from_str::<Refund>(&job.payload)?.order,
+        sandbox_order.order_id
+    );
+    sandbox.deliver(job).await?;
+    assert!(outbox::finish(&h.pool, job, None, false).await?);
+    assert_eq!(
+        job_status(sandbox_order.order_id).await?,
+        ("done".into(), 1)
+    );
+    h.close().await
+}
+
+#[tokio::test]
 async fn player_checkout_dispatches_only_unspent_stripe_coins_once() -> TestResult {
     use axum::{Extension, middleware, routing::get};
     use oteryn_web::session::{BrowserSession, PrivilegeChange, SessionLayer};
@@ -3057,6 +3214,108 @@ async fn postgres_independent_full_refund_disposes_of_undispatched_partial_booki
 }
 
 #[tokio::test]
+async fn postgres_exhausted_undispatched_stripe_refund_recovers_original_booking() -> TestResult {
+    use oteryn_db::outbox::Cleanup;
+
+    let remote = Arc::new(QualifiedRemote::default());
+    let (h, provider) = Harness::qualified(remote.clone()).await?;
+    let order = h.new_order().await?;
+    let timestamp = webhook::now()?;
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, true).await?;
+    h.deliver(
+        &charge_capture(&order, "first_refund_post", timestamp, authenticated_card()),
+        StatusCode::OK,
+    )
+    .await?;
+    let booking = h
+        .coins
+        .refund_order(h.payer, order.order_id, Uuid::now_v7(), 40)
+        .await?;
+    h.assert_state(&order, OrderState::Paid, 60).await?;
+    let job: Uuid = sqlx::query_scalar(
+        "UPDATE outbox SET state='dead',attempts=max_attempts,
+             payload=jsonb_set(payload, '{amount,minor_units}', '1')
+         WHERE kind=$1 AND idempotency_key=$2 RETURNING id",
+    )
+    .bind(crate::refund_policy::JOB_KIND)
+    .bind(order.order_id.to_string())
+    .fetch_one(&h.pool)
+    .await?;
+    let dispatch = crate::refund_policy::Dispatch::for_checkout(
+        h.pool.clone(),
+        provider.environment.clone(),
+        Some(provider),
+    );
+    let recovery = dispatch.clone().recovery(true);
+    assert_eq!(recovery.clean().await, Err(Error::InvalidInput.to_string()));
+    assert!(
+        remote
+            .state
+            .lock()
+            .map_err(|_| "remote fixture lock")?
+            .refunds
+            .is_empty()
+    );
+
+    sqlx::query("UPDATE outbox SET payload=$2,run_after=clock_timestamp() WHERE id=$1")
+        .bind(job)
+        .bind(serde_json::to_value(&booking)?)
+        .execute(&h.pool)
+        .await?;
+    assert_eq!(
+        dispatch.recovery(false).clean().await,
+        Err(Error::Unavailable.to_string())
+    );
+    assert!(
+        remote
+            .state
+            .lock()
+            .map_err(|_| "remote fixture lock")?
+            .refunds
+            .is_empty()
+    );
+    sqlx::query("UPDATE outbox SET run_after=clock_timestamp() WHERE id=$1")
+        .bind(job)
+        .execute(&h.pool)
+        .await?;
+    let (first, second) = tokio::join!(recovery.clean(), recovery.clean());
+    first?;
+    second?;
+    let state: (String, bool, bool) = sqlx::query_as(
+        "SELECT state,attempts=max_attempts,
+            NOT EXISTS(SELECT FROM wallet_incoming_capacity WHERE id=$2)
+         FROM outbox WHERE id=$1",
+    )
+    .bind(job)
+    .bind(booking.request_id)
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(state, ("done".into(), true, true));
+    assert_eq!(
+        remote
+            .state
+            .lock()
+            .map_err(|_| "remote fixture lock")?
+            .refunds,
+        [(
+            format!("refund:{}", booking.intent),
+            booking.amount.minor_units
+        )]
+    );
+    let settled: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM audit_log WHERE request_id=$1
+                       AND action='coin_purchase.refund_dispatched')",
+    )
+    .bind(booking.request_id)
+    .fetch_one(&h.pool)
+    .await?;
+    assert!(settled);
+    h.assert_state(&order, OrderState::Paid, 60).await?;
+    h.close().await
+}
+
+#[tokio::test]
 async fn postgres_stripe_refund_conflict_and_exhausted_job_use_authoritative_readback() -> TestResult
 {
     use oteryn_db::outbox::Cleanup;
@@ -3102,7 +3361,7 @@ async fn postgres_stripe_refund_conflict_and_exhausted_job_use_authoritative_rea
             sqlx::query("UPDATE outbox SET state='dead',attempts=max_attempts,leased_until=NULL WHERE id=$1")
                 .bind(job.id).execute(&h.pool).await?;
             remote.external_refunded.store(true, Ordering::SeqCst);
-            dispatch.clean().await?;
+            dispatch.clone().recovery(true).clean().await?;
             let state: String = sqlx::query_scalar("SELECT state FROM outbox WHERE id=$1")
                 .bind(job.id)
                 .fetch_one(&h.pool)
@@ -3186,7 +3445,7 @@ async fn postgres_refund_readback_applies_independent_loss_with_tagged_payout() 
             sqlx::query("UPDATE outbox SET state='dead',attempts=max_attempts,leased_until=NULL WHERE id=$1")
                 .bind(job.id).execute(&h.pool).await?;
             remote.external_refunded.store(true, Ordering::SeqCst);
-            dispatch.clean().await?;
+            dispatch.clone().recovery(true).clean().await?;
             let state: String = sqlx::query_scalar("SELECT state FROM outbox WHERE id=$1")
                 .bind(job.id)
                 .fetch_one(&h.pool)

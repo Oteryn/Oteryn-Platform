@@ -54,6 +54,7 @@ pub(crate) async fn prepare_intent_account(
 
 impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
     pub fn new(pool: PgPool, provider: P, accounts: A, flags: PaymentFlags) -> Self {
+        let browser_topup_recovery = browser_topups_enabled();
         Self {
             pool,
             provider,
@@ -709,10 +710,12 @@ mod tests {
         }
     }
 
-    async fn browser_test_pool() -> Result<(PgPool, PgPool, String), Box<dyn std::error::Error>> {
+    async fn browser_test_pool(
+        prefix: &str,
+    ) -> Result<(PgPool, PgPool, String), Box<dyn std::error::Error>> {
         let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
         let admin = PgPool::connect(&url).await?;
-        let schema = format!("browser_payment_{}", Uuid::now_v7().simple());
+        let schema = format!("{prefix}_{}", Uuid::now_v7().simple());
         sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await?;
@@ -737,9 +740,121 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn signed_browser_capture_replay_revives_the_original_dead_topup()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (pool, admin, schema) = browser_test_pool("browser_topup_replay").await?;
+        let provider = TestProvider::new(&[42; 32])?;
+        let mut payments = Payments::new(
+            pool.clone(),
+            provider.clone(),
+            Active,
+            PaymentFlags { enabled: true },
+        );
+        payments.browser_top_up_recovery = false;
+        let payer = Uuid::now_v7();
+        let amount = Amount {
+            minor_units: 149,
+            currency: "EUR".to_owned(),
+        };
+        let intent = payments.create_intent(payer, amount.clone()).await?;
+        sqlx::query(
+            "INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,
+                 minor_units,currency,intended_payment_intent_id) VALUES($1,$2,'test-package',25,$3,$4,$1)",
+        )
+        .bind(intent.id)
+        .bind(payer)
+        .bind(amount.minor_units)
+        .bind(&amount.currency)
+        .execute(&pool)
+        .await?;
+        let mut event = PaymentEvent {
+            event_id: "test-capture".to_owned(),
+            intent_id: intent.id,
+            provider_reference: intent.provider_reference,
+            amount,
+            state: IntentState::Succeeded,
+        };
+        let body = serde_json::to_vec(&event)?;
+        let signature = provider.sign(&body)?;
+        assert_eq!(
+            payments.webhook(&body, &signature).await?,
+            WebhookOutcome::Applied
+        );
+
+        sqlx::query("UPDATE outbox SET attempts=max_attempts-1 WHERE kind='wallet.top_up'")
+            .execute(&pool)
+            .await?;
+        let original = outbox::claim(&pool, 1, 30).await?.remove(0);
+        assert!(outbox::finish(&pool, &original, Some("top-up checkout missing"), false).await?);
+        assert_eq!(
+            payments.webhook(&body, &signature).await?,
+            WebhookOutcome::Replay
+        );
+        assert!(outbox::claim(&pool, 1, 30).await?.is_empty());
+
+        payments.browser_top_up_recovery = true;
+        assert!(matches!(
+            payments.webhook(&body, &[0; 32]).await,
+            Err(Error::BadSignature)
+        ));
+        event.amount.minor_units += 1;
+        let wrong = serde_json::to_vec(&event)?;
+        assert!(matches!(
+            payments.webhook(&wrong, &provider.sign(&wrong)?).await,
+            Err(Error::InvalidInput)
+        ));
+        assert!(outbox::claim(&pool, 1, 30).await?.is_empty());
+        let link: Option<Uuid> = sqlx::query_scalar(
+            "SELECT payment_intent_id FROM store_web_topups WHERE operation_id=$1",
+        )
+        .bind(intent.id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(link, None);
+
+        let (first, second) = tokio::join!(
+            payments.webhook(&body, &signature),
+            payments.webhook(&body, &signature)
+        );
+        assert_eq!(first?, WebhookOutcome::Replay);
+        assert_eq!(second?, WebhookOutcome::Replay);
+        let link: Option<Uuid> = sqlx::query_scalar(
+            "SELECT payment_intent_id FROM store_web_topups WHERE operation_id=$1",
+        )
+        .bind(intent.id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(link, Some(intent.id));
+        let revived = outbox::claim(&pool, 1, 30).await?.remove(0);
+        assert_eq!(revived.id, original.id);
+        assert_eq!(revived.payload, original.payload);
+        assert_eq!(revived.attempts, original.attempts + 1);
+        assert!(!outbox::finish(&pool, &original, None, false).await?);
+        assert!(outbox::finish(&pool, &revived, None, false).await?);
+        assert_eq!(
+            payments.webhook(&body, &signature).await?,
+            WebhookOutcome::Replay
+        );
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM invoices), (SELECT count(*) FROM outbox),
+                    (SELECT count(*) FROM audit_log WHERE action='wallet.top_up.redriven')",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(counts, (1, 1, 1));
+        assert!(outbox::claim(&pool, 1, 30).await?.is_empty());
+
+        pool.close().await;
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&admin)
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn postgres_round_three_test_payment_replay_recovers_only_the_bound_dead_job()
     -> Result<(), Box<dyn std::error::Error>> {
-        let (pool, admin, schema) = browser_test_pool().await?;
+        let (pool, admin, schema) = browser_test_pool("browser_payment").await?;
         let provider = TestProvider::new(&[42; 32])?;
         let mut payments = Payments::new(
             pool.clone(),
@@ -834,7 +949,7 @@ mod tests {
     #[tokio::test]
     async fn verified_browser_refund_binds_receipt_and_recovers_spent_credit_as_debt()
     -> Result<(), Box<dyn std::error::Error>> {
-        let (pool, admin, schema) = browser_test_pool().await?;
+        let (pool, admin, schema) = browser_test_pool("browser_reversal").await?;
         let provider = TestProvider::new(&[42; 32])?;
         let mut payments = Payments::new(
             pool.clone(),
@@ -965,7 +1080,7 @@ mod tests {
     #[tokio::test]
     async fn signed_browser_success_recovers_original_dead_top_up_once()
     -> Result<(), Box<dyn std::error::Error>> {
-        let (pool, admin, schema) = browser_test_pool().await?;
+        let (pool, admin, schema) = browser_test_pool("browser_payment").await?;
         let provider = TestProvider::new(&[42; 32])?;
         let mut payments = Payments::new(
             pool.clone(),
