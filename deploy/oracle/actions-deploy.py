@@ -174,20 +174,24 @@ def inspect(name):
     return json.loads(run(['docker', 'inspect', name], output=True))[0]
 
 
-def status(component, *, allow_pending=False):
+def status(component, *, allow_pending=False, deadline=None):
     if not allow_pending and (STATE / (component + '-pending.json')).exists():
         raise ValueError('release requires reconciliation')
     if component == 'game':
         state = json.loads((ROOT / 'state/game-controller/current.json').read_text())
         if (ROOT / 'state/game-controller/reconciliation-required').exists() or state['phase'] != 'ready':
             raise ValueError('Game requires reconciliation')
-        run(['systemctl', 'is-active', '--quiet', 'oteryn-game.service'])
+        command = ['systemctl', 'is-active', '--quiet', 'oteryn-game.service']
+        if deadline is None:
+            run(command)
+        else:
+            run(command, timeout=remaining(deadline))
         names = ['oteryn-oracle-runtime-game-1', 'oteryn-oracle-game-postgres-1']
     else:
         platform_status(allow_pending)
         names = []
     for name in names:
-        info = inspect(name)
+        info = inspect(name) if deadline is None else inspect_with_deadline('container', name, deadline)
         if not info['State']['Running'] or info['State'].get('Health', {}).get('Status', 'healthy') != 'healthy':
             raise ValueError('component is not healthy: ' + name)
         if component == 'game' and name == 'oteryn-oracle-runtime-game-1':
@@ -295,7 +299,7 @@ def remaining(deadline):
     return min(budget, PROBE_TIMEOUT)
 
 
-def inspect_platform(kind, name, deadline):
+def inspect_with_deadline(kind, name, deadline):
     return json.loads(run(['docker', 'inspect', '--type', kind, name],
                           output=True, timeout=remaining(deadline)))[0]
 
@@ -304,7 +308,7 @@ def portal_containers(deadline, services=PORTAL_CONTAINERS):
     containers = {}
     for service in services:
         name = PORTAL_CONTAINERS[service]
-        info = inspect_platform('container', name, deadline)
+        info = inspect_with_deadline('container', name, deadline)
         state = info['State']
         health = state.get('Health')
         # Container state and an optional Docker healthcheck are liveness
@@ -392,7 +396,7 @@ def platform_status(allow_pending, deadline=None, *, image_id=None, with_worker=
     image = images.pop()
     if image_id is not None and image != image_id:
         raise ValueError('running image differs from qualified build')
-    labels = inspect_platform('image', image, deadline)['Config'].get('Labels') or {}
+    labels = inspect_with_deadline('image', image, deadline)['Config'].get('Labels') or {}
     if labels.get(REVISION) != sha:
         raise ValueError('running portal differs from the recorded release')
     release_probes(containers, deadline, with_worker=with_worker)
@@ -649,33 +653,101 @@ def game_migrate(override):
         game_schema_create('REVOKE')
 
 
+GAME_CONTAINER = 'oteryn-oracle-runtime-game-1'
+GAME_UNIT = 'oteryn-game.service'
+
+
+def prepared_game_release(sha):
+    pending = STATE / 'game-pending.json'
+    if not pending.exists():
+        return None
+    record = json.loads(pending.read_text())
+    if record['component'] != 'game' or record['sha'] != sha or record['phase'] != 'prepared':
+        raise ValueError('retained release requires explicit reconciliation')
+    return record
+
+
+def stop_game_for_migration(previous_cycle):
+    try:
+        run(['systemctl', 'stop', GAME_UNIT], timeout=95)
+    except subprocess.TimeoutExpired:
+        # The stop job may have completed after the client lost its response.
+        pass
+    deadline = time.monotonic() + RELEASE_TIMEOUT
+    while time.monotonic() < deadline:
+        try:
+            unit = run(['systemctl', 'show', '--property=ActiveState', '--value', GAME_UNIT],
+                       output=True, timeout=remaining(deadline)).strip()
+            current = inspect_with_deadline('container', GAME_CONTAINER, deadline)
+            stopped = current['State']['Running'] is False and not current['State'].get('Restarting')
+            cycle = current['Config']['Labels']['io.oteryn.launch-cycle']
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, IndexError):
+            pass
+        else:
+            if cycle != previous_cycle:
+                raise ValueError('stopped Game differs from prepared predecessor; migration refused')
+            if unit == 'inactive':
+                if not stopped:
+                    raise ValueError('old Game is still running; migration refused')
+                return
+        time.sleep(min(1, max(0, deadline - time.monotonic())))
+    raise ValueError('could not verify old Game stopped; migration refused')
+
+
 def game_deploy(sha, run_id, attempt, artifact_id, stream):
+    prepared = prepared_game_release(sha)
     image, info = load_image(sha, run_id, artifact_id, stream)
     reauthorize('game', sha, run_id, attempt)
-    status('game')
-    override = STATE / (sha + '-game-migrate.json')
-    atomic(override, json.dumps({'services': {'migrate': {'image': image}}}))
-    run(['systemctl', 'start', 'oteryn-game-backup.service'])
-    reauthorize('game', sha, run_id, attempt)
-    previous = json.loads((ROOT / 'state/game-controller/current.json').read_text())
-    journal('game', sha, 'prepared', image=info['Id'], previous_cycle=previous['cycle'])
-    run(['systemctl', 'stop', 'oteryn-game.service'])
-    if inspect('oteryn-oracle-runtime-game-1')['State']['Running']:
-        raise ValueError('old Game is still running; migration refused')
     # Existing configuration, content, custody and durable controller stay intact.
     path = ROOT / 'game-runtime.compose.yml'
     before = path.read_text()
-    atomic(STATE / (sha + '-game.compose.before'), before)
     changed, count = re.subn(r'(?m)^(    image:) oteryn-game:[^\n]+$', r'\1 ' + image, before)
     if count != 2:
         raise ValueError('expected exactly Game and ops image declarations')
+
+    controller = ROOT / 'state/game-controller'
+    pending = STATE / 'game-pending.json'
+    snapshot = STATE / (sha + '-game.compose.before')
+    override = STATE / (sha + '-game-migrate.json')
+    if prepared is None:
+        status('game')
+        run(['systemctl', 'start', 'oteryn-game-backup.service'])
+        reauthorize('game', sha, run_id, attempt)
+        previous = json.loads((controller / 'current.json').read_text())
+        if previous['phase'] != 'ready' or (controller / 'reconciliation-required').exists():
+            raise ValueError('Game predecessor changed during preparation')
+        pending.with_name(pending.name + '.actions-next').unlink(missing_ok=True)
+        journal('game', sha, 'prepared', image=info['Id'], previous_cycle=previous['cycle'])
+        previous_cycle = previous['cycle']
+    else:
+        previous_cycle = prepared['previous_cycle']
+        previous = json.loads((controller / 'current.json').read_text())
+        if (prepared['image'] != info['Id'] or previous['cycle'] != previous_cycle
+                or previous['phase'] != 'ready' or (controller / 'reconciliation-required').exists()):
+            raise ValueError('prepared Game image or predecessor differs; reconciliation required')
+
+    # The deployment lock excludes a live writer. The retained prepared phase
+    # proves an unfinished temp file could not have authorized migration.
+    for path_to_write in (pending, snapshot, override):
+        path_to_write.with_name(path_to_write.name + '.actions-next').unlink(missing_ok=True)
+    if snapshot.exists():
+        if snapshot.read_text() != before:
+            raise ValueError('Game Compose differs from prepared snapshot; reconciliation required')
+    else:
+        atomic(snapshot, before)
+    atomic(override, json.dumps({'services': {'migrate': {'image': image}}}))
+    stop_game_for_migration(previous_cycle)
     reauthorize('game', sha, run_id, attempt)
     journal('game', sha, 'schema_unknown')
     game_migrate(override)
     journal('game', sha, 'schema_known')
     atomic(path, changed)
-    run(['systemctl', 'start', 'oteryn-game.service'])
-    return {'oteryn-oracle-runtime-game-1': info['Id']}
+    try:
+        run(['systemctl', 'start', GAME_UNIT], timeout=30)
+    except subprocess.TimeoutExpired:
+        # The caller verifies the running image and new ready incarnation.
+        pass
+    return {GAME_CONTAINER: info['Id']}
 
 
 def main():
@@ -688,11 +760,14 @@ def main():
     with (STATE / 'deployment.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if action == 'deploy':
-            if (STATE / (component + '-pending.json')).exists():
+            prepared = prepared_game_release(sha) if component == 'game' else None
+            if component == 'platform' and (STATE / 'platform-pending.json').exists():
                 raise ValueError('retained release requires explicit reconciliation')
             receipt = STATE / (sha + '-' + component + '.json')
             reauthorize(component, sha, run_id, attempt)
             if receipt.exists():
+                if prepared is not None:
+                    raise ValueError('retained release requires explicit reconciliation')
                 verify_current_release(component, sha)
                 status(component)
                 return
@@ -705,10 +780,11 @@ def main():
             else:
                 # game_deploy re-qualifies after the transfer, before any effect.
                 images = game_deploy(sha, run_id, attempt, artifact, sys.stdin.buffer)
-            for _ in range(90):
+            deadline = time.monotonic() + 180
+            while time.monotonic() < deadline:
                 try:
-                    status(component, allow_pending=True)
-                    if any(inspect(name)['Image'] != identity for name, identity in images.items()):
+                    status(component, allow_pending=True, deadline=deadline)
+                    if any(inspect_with_deadline('container', name, deadline)['Image'] != identity for name, identity in images.items()):
                         raise ValueError('running image differs from qualified build')
                     if component == 'game':
                         before = json.loads((STATE / 'game-pending.json').read_text())
@@ -716,8 +792,8 @@ def main():
                         if before['previous_cycle'] == after['cycle']:
                             raise ValueError('Game incarnation did not advance')
                     break
-                except (ValueError, subprocess.SubprocessError):
-                    time.sleep(2)
+                except (OSError, ValueError, subprocess.SubprocessError, TypeError, KeyError, IndexError):
+                    time.sleep(min(2, max(0, deadline - time.monotonic())))
             else:
                 raise ValueError('deployment readiness deadline exceeded')
             journal(component, sha, 'ready')

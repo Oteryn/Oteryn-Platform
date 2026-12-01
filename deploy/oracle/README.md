@@ -224,11 +224,12 @@ transfer, new endpoint descriptor issuance, forward projection resync and the
 root-owned migration baseline are qualified. `game-supervisor.py` issues a new
 durable launch authorization superseding the retained node, records the new
 registered incarnation, replaces/reports its assignment, and waits for readiness.
-A retained ambiguous request is reconciled by its exact file. A registration gap
-or unresolved outcome leaves a reconciliation marker and stops; no floor reset,
-authorization replay or blind Docker restart is permitted. Docker restart is off
-for the node; systemd owns the controller at boot. Other services retain their
-normal Docker restart policies.
+After a lost Docker response, the supervisor observes the retained launch cycle
+or waits for the named ops container to finish before reconciling its exact
+file. It retries failed inspections and unreadable logs in the current phase.
+A confirmed registration gap or an unresolved outcome leaves a reconciliation
+marker and stops. Docker restart is off for the node. Systemd owns the
+controller at boot. Other services retain their normal Docker restart policies.
 
 Step-pacing receipts (Game `OTERYN_STEP_WAIT_RECEIPTS`) stay off by default.
 For each new incarnation the controller reads the owner marker
@@ -455,9 +456,12 @@ prepared/schema_unknown/schema_known/ready phases. The migrated Oracle host has
 no legacy NAS release/schema-state files; no such history is invented. Before
 migration the journal is fsynced as unknown; on success it is fsynced as known.
 Only actual health, expected images and a new Game incarnation promote current
-and a success receipt. Any retained candidate blocks another deployment until
-explicit operator reconciliation; a successful receipt never authorizes retry
-through an unresolved candidate. Legacy NAS recovery workflows remain disabled.
+and a success receipt. A qualified retry for the same Game SHA and image can
+resume `prepared` using its retained predecessor and backup. It must confirm
+that the service is inactive and the predecessor container has stopped before
+migration. Other retained candidates require explicit operator reconciliation.
+A successful receipt never authorizes retry through an unresolved candidate.
+Legacy NAS recovery workflows remain disabled.
 Main protection, aggregate success and the approved active workflow are rechecked
 after backup and before migration. A still-running old Game prevents migration.
 Platform readiness includes the Rust worker as well as web/gateway/databases.

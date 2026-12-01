@@ -27,6 +27,8 @@ REPORT = '/srv/oteryn/game-ops/report.toml'
 STOP = False
 UUID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 STEP_WAIT_ENV = 'OTERYN_STEP_WAIT_RECEIPTS'
+PROBE_TIMEOUT = 5
+RECEIPT_TIMEOUT = 180
 
 
 def atomic(path, data, uid=0):
@@ -47,9 +49,9 @@ def atomic(path, data, uid=0):
         os.close(parent)
 
 
-def invoke(args, *, check=True):
+def invoke(args, *, check=True, timeout=180):
     result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            timeout=180, text=True)
+                            timeout=timeout, text=True)
     if check and result.returncode:
         raise RuntimeError('command failed: ' + args[0])
     return result
@@ -59,19 +61,31 @@ class GameInspectionError(RuntimeError):
     pass
 
 
+def container_ids(name):
+    try:
+        result = invoke(['docker', 'container', 'ls', '--all', '--quiet', '--filter', f'name=^/{name}$'],
+                        check=False, timeout=PROBE_TIMEOUT)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        raise GameInspectionError('could not list Docker containers') from None
+    if result.returncode:
+        raise GameInspectionError('could not list Docker containers')
+    return result.stdout.strip()
+
+
 def inspect():
     try:
-        result = invoke(['docker', 'container', 'inspect', CONTAINER], check=False)
+        result = invoke(['docker', 'container', 'inspect', CONTAINER],
+                        check=False, timeout=PROBE_TIMEOUT)
         if result.returncode:
             # Only a successful listing that includes stopped containers can confirm absence.
-            containers = invoke(['docker', 'container', 'ls', '--all', '--quiet',
-                                 '--filter', f'name=^/{CONTAINER}$'], check=False)
-            if containers.returncode == 0 and not containers.stdout.strip():
+            if not container_ids(CONTAINER):
                 return None
             raise GameInspectionError('Docker did not confirm Game container absence')
         current, = json.loads(result.stdout)
-        if not isinstance(current['State']['Running'], bool):
-            raise ValueError('invalid running state')
+        if not isinstance(current['State']['Running'], bool) \
+                or not isinstance(current['Id'], str) or not current['Id'] \
+                or not isinstance(current['Config']['Labels'], dict):
+            raise ValueError('invalid container state')
     except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
         raise GameInspectionError('could not determine Game container state') from None
     return current
@@ -81,8 +95,18 @@ def save(state):
     atomic(ROOT / 'current.json', json.dumps(state, sort_keys=True).encode())
 
 
+def ops_name(state, operation):
+    return 'oteryn-oracle-' + operation + '-' + state['cycle']
+
+
 def ops(state, *args):
-    result = invoke(COMPOSE + ['run', '--rm', '-T', '--no-deps', 'ops', *args], check=False)
+    name = ops_name(state, args[0])
+    try:
+        result = invoke(COMPOSE + ['run', '--rm', '-T', '--no-deps',
+                                   '--name', name, 'ops', *args], check=False)
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        # The Docker client may be gone while its one-off container is still working.
+        return None
     # Ops prints fixed diagnostics/receipts, never credential or launch bytes.
     fd = os.open(ROOT / (state['cycle'] + '.log'),
                  os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -90,7 +114,61 @@ def ops(state, *args):
         log.write(result.stdout)
         log.flush()
         os.fsync(log.fileno())
+    if result.returncode and args[1] == 'reconcile':
+        # A late Docker request can still own the name after an earlier timeout.
+        try:
+            if container_ids(name):
+                return None
+        except GameInspectionError:
+            return None
     return result
+
+
+def wait_ops(state, operation):
+    while not STOP:
+        try:
+            if not container_ids(ops_name(state, operation)):
+                return True
+        except GameInspectionError:
+            pass
+        time.sleep(1)
+    return False
+
+
+def resolve_ops(state, operation, file, mutate, reconcile, reason):
+    path = BASE / 'state' / file
+    if state.get('ops_attempted'):
+        if not wait_ops(state, operation):
+            return False
+        if not path.exists():
+            fail(reason)
+    else:
+        # An interrupted controller must consult the invocation and file before
+        # attempting an operation that may already have committed remotely.
+        state['ops_attempted'] = True
+        save(state)
+        if not path.exists():
+            result = ops(state, operation, *mutate())
+            if result is not None and result.returncode == 0:
+                if operation == 'assignment' and 'assignment=absent' in result.stdout:
+                    fail(reason)
+                return True
+            if not wait_ops(state, operation):
+                return False
+            if not path.exists():
+                fail(reason)
+
+    for _ in range(2):
+        if STOP:
+            return False
+        result = ops(state, operation, *reconcile)
+        if result is not None:
+            if result.returncode or (operation == 'assignment' and 'assignment=absent' in result.stdout):
+                fail(reason)
+            return True
+        if not wait_ops(state, operation):
+            return False
+    fail(reason)
 
 
 def fail(reason):
@@ -169,38 +247,82 @@ def stop_game():
         raise RetryableStopError('Game container is still running after stop')
 
 
+def matches_cycle(current, state):
+    return current is not None and current['Config']['Labels'].get('io.oteryn.launch-cycle') == state['cycle']
+
+
+def cycle_logs(current):
+    try:
+        result = invoke(['docker', 'logs', '--tail', '500', current['Id']],
+                        check=False, timeout=PROBE_TIMEOUT)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        raise GameInspectionError('could not read Game container logs') from None
+    if result.returncode:
+        raise GameInspectionError('could not read Game container logs')
+    return result.stdout
+
+
+def observe_receipt(state, *, registration):
+    deadline = time.monotonic() + RECEIPT_TIMEOUT
+    while not STOP:
+        try:
+            current = inspect()
+            if not matches_cycle(current, state):
+                fail('launch container identity differs; reconcile the retained cycle')
+            if not registration and not current['State']['Running']:
+                fail('assigned node stopped before readiness; retain receipts for reconciliation')
+            # Read by ID so a name reused between inspect and logs cannot supply a receipt.
+            logs = cycle_logs(current)
+        except GameInspectionError as error:
+            print('oracle_game_supervisor_observation_retry: ' + str(error), file=sys.stderr, flush=True)
+        else:
+            yield current, logs
+            if time.monotonic() >= deadline:
+                fail('registered receipt deadline exceeded; reconcile before another launch' if registration
+                     else 'assigned node readiness deadline exceeded')
+        time.sleep(1)
+
+
 def wait_registration(state):
-    for _ in range(180):
-        if STOP:
-            return False
-        current = inspect()
-        if current is None or current['Config']['Labels'].get('io.oteryn.launch-cycle') != state['cycle']:
-            fail('launch container identity differs; reconcile the retained cycle')
-        logs = invoke(['docker', 'logs', '--tail', '500', CONTAINER], check=False).stdout
+    for current, logs in observe_receipt(state, registration=True):
         match = re.search(r'event=registered .*?node_id=(' + UUID + r') registration_revision=([1-9][0-9]*)', logs)
         if match:
             state.update(node_id=match[1], revision=match[2], phase='assigning')
+            state.pop('launch_attempted', None)
             save(state)
             return True
-        if not current['State']['Running']:
+        if not current['State']['Running'] and current['State'].get('Status') != 'created':
             fail('node exited without a registered receipt; reconcile the registration gap')
+    return False
+
+
+def wait_launched(state):
+    deadline = time.monotonic() + RECEIPT_TIMEOUT
+    while not STOP:
+        try:
+            current = inspect()
+        except GameInspectionError:
+            pass
+        else:
+            if matches_cycle(current, state):
+                return True
+            if time.monotonic() >= deadline:
+                fail('launch outcome unresolved; reconcile the retained cycle')
         time.sleep(1)
-    fail('registered receipt deadline exceeded; reconcile before another launch')
+    return False
 
 
 def start(state, baseline):
     os.environ['OTERYN_GAME_CYCLE'] = state['cycle']
     if state['phase'] == 'authorizing':
-        launch = BASE / 'state' / state['launch']
-        if launch.exists():
-            result = ops(state, 'authorization', 'reconcile', '--file', state['launch'])
-        else:
-            result = ops(state, 'authorization', 'issue', '--file', state['launch'],
-                         '--binding', 'oracle-' + state['cycle'], '--supersedes', state['previous'])
-            if result.returncode and launch.exists():
-                result = ops(state, 'authorization', 'reconcile', '--file', state['launch'])
-        if result.returncode:
-            fail('launch authorization unresolved; retain and reconcile its exact file')
+        if not resolve_ops(
+            state, 'authorization', state['launch'],
+            lambda: ['issue', '--file', state['launch'], '--binding', 'oracle-' + state['cycle'],
+                     '--supersedes', state['previous']],
+            ['reconcile', '--file', state['launch']],
+            'launch authorization unresolved; retain and reconcile its exact file',
+        ):
+            return
         fd = os.open(NODE, os.O_RDONLY | os.O_NOFOLLOW)
         with os.fdopen(fd) as source:
             document = source.read()
@@ -210,44 +332,65 @@ def start(state, baseline):
             fail('node must name exactly one authorization file')
         atomic(NODE, document.encode(), 1001)
         state['phase'] = 'starting'
+        state.pop('ops_attempted', None)
         save(state)
     if state['phase'] == 'starting':
         current = inspect()
-        if current is None or current['Config']['Labels'].get('io.oteryn.launch-cycle') != state['cycle']:
-            # Game reads the switch once per process, so the marker applies per incarnation.
-            os.environ[STEP_WAIT_ENV] = step_wait_receipts()
-            print('oracle_game_step_wait_receipts=' + os.environ[STEP_WAIT_ENV], flush=True)
-            invoke(COMPOSE + ['up', '-d', '--no-deps', '--force-recreate', 'game'])
+        if not matches_cycle(current, state):
+            if not state.get('launch_attempted'):
+                # Record the launch before Compose can spend the authorization.
+                state['launch_attempted'] = True
+                save(state)
+                os.environ[STEP_WAIT_ENV] = step_wait_receipts()
+                print('oracle_game_step_wait_receipts=' + os.environ[STEP_WAIT_ENV], flush=True)
+                try:
+                    result = invoke(COMPOSE + ['up', '-d', '--no-deps', '--force-recreate', 'game'], check=False)
+                except (OSError, subprocess.TimeoutExpired, UnicodeError):
+                    result = None
+                if (result is None or result.returncode) and not wait_launched(state):
+                    return
+            elif not wait_launched(state):
+                return
         if not wait_registration(state):
             return
     if state['phase'] == 'assigning':
         request = 'assign-oracle-' + state['cycle'] + '.json'
         common = ['--report-config', REPORT, '--node-config', INSIDE + '/node/node.toml']
-        if (BASE / 'state' / request).exists():
-            result = ops(state, 'assignment', 'reconcile', *common, '--request', request)
-        else:
-            result = ops(state, 'assignment', 'replace', *common, '--request', request,
-                         '--node-identity', baseline['node_identity'], '--world', baseline['world_id'],
-                         '--channel', baseline['channel_id'], '--node-id', state['node_id'],
-                         '--revision', state['revision'])
-        if result.returncode and (BASE / 'state' / request).exists():
-            result = ops(state, 'assignment', 'reconcile', *common, '--request', request)
-        if result.returncode or 'assignment=absent' in result.stdout:
-            fail('assignment/report unresolved; reconcile its exact retained request')
-        for _ in range(180):
-            if STOP:
-                return
-            current = inspect()
-            logs = invoke(['docker', 'logs', '--tail', '500', CONTAINER], check=False).stdout
-            if current and current['State']['Running'] and re.search(r'readiness.*ready=true', logs):
+        if not resolve_ops(
+            state, 'assignment', request,
+            lambda: ['replace', *common, '--request', request, '--node-identity', baseline['node_identity'],
+                     '--world', baseline['world_id'], '--channel', baseline['channel_id'],
+                     '--node-id', state['node_id'], '--revision', state['revision']],
+            ['reconcile', *common, '--request', request],
+            'assignment/report unresolved; reconcile its exact retained request',
+        ):
+            return
+        for _, logs in observe_receipt(state, registration=False):
+            if re.search(r'readiness.*ready=true', logs):
                 state['phase'] = 'ready'
+                state.pop('ops_attempted', None)
                 save(state)
                 print('oracle_game_ready node_id=' + state['node_id'], flush=True)
                 return
-            if not current or not current['State']['Running']:
-                fail('assigned node stopped before readiness; retain receipts for reconciliation')
-            time.sleep(1)
-        fail('assigned node readiness deadline exceeded')
+
+
+def wait_database():
+    deadline = time.monotonic() + 120
+    while not STOP:
+        budget = deadline - time.monotonic()
+        if budget <= 0:
+            raise RuntimeError('Game database startup deadline exceeded')
+        try:
+            db = invoke(['docker', 'inspect', 'oteryn-oracle-game-postgres-1'],
+                        check=False, timeout=min(PROBE_TIMEOUT, budget))
+            if db.returncode == 0:
+                current, = json.loads(db.stdout)
+                if current['State'].get('Health', {}).get('Status') == 'healthy':
+                    return True
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError):
+            pass
+        time.sleep(min(1, max(0, deadline - time.monotonic())))
+    return False
 
 
 def supervise():
@@ -259,16 +402,11 @@ def supervise():
         raise RuntimeError('invalid migration identity')
     if node['scope']['world_id'] != baseline['world_id'] or node['scope']['channel_id'] != baseline['channel_id']:
         raise RuntimeError('node differs from root-owned migration scope')
-    for _ in range(120):
-        db = invoke(['docker', 'inspect', 'oteryn-oracle-game-postgres-1'], check=False)
-        if db.returncode == 0 and json.loads(db.stdout)[0]['State'].get('Health', {}).get('Status') == 'healthy':
-            break
-        time.sleep(1)
-    else:
-        raise RuntimeError('Game database startup deadline exceeded')
-    copy_certificate()
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
+    if not wait_database():
+        return
+    copy_certificate()
     state = json.loads((ROOT / 'current.json').read_text()) if (ROOT / 'current.json').exists() else None
     while not STOP:
         try:
@@ -286,7 +424,10 @@ def supervise():
             state = dict(cycle=cycle, previous=previous, launch='launch-oracle-' + cycle + '.json', phase='authorizing')
             save(state)
         if state['phase'] != 'ready':
-            start(state, baseline)
+            try:
+                start(state, baseline)
+            except GameInspectionError as error:
+                print('oracle_game_supervisor_inspect_retry: ' + str(error), file=sys.stderr, flush=True)
         time.sleep(3)
 
 

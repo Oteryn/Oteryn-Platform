@@ -71,11 +71,18 @@ class AuthorityBoundary(unittest.TestCase):
             root = Path(temporary)
             controller = root / 'state/game-controller'
             controller.mkdir(parents=True)
-            (controller / 'current.json').write_text('{"cycle":"old-cycle"}')
+            (controller / 'current.json').write_text('{"cycle":"old-cycle","phase":"ready"}')
+            (root / 'game-runtime.compose.yml').write_text('    image: oteryn-game:old\n' * 2)
             calls = []
             image = {'Architecture': 'arm64', 'Id': 'new-id', 'Config': {'Labels': {'org.opencontainers.image.revision': sha}}}
             loaded = ('oteryn-game:' + sha + '-arm64', image)
-            with patch.object(deploy, 'ROOT', root), patch.object(deploy, 'STATE', root), patch.object(deploy, 'load_image', return_value=loaded), patch.object(deploy, 'inspect', return_value={'State': {'Running': True}}), patch.object(deploy, 'status'), patch.object(deploy, 'atomic'), patch.object(deploy, 'journal'), patch.object(deploy, 'run', side_effect=lambda args, **kw: calls.append(args)), patch.object(deploy, 'reauthorize'):
+            def command(args, **_):
+                calls.append(args)
+                if args[:2] == ['systemctl', 'show']:
+                    return 'inactive\n'
+                if args[:2] == ['docker', 'inspect']:
+                    return '[{"State":{"Running":true},"Config":{"Labels":{"io.oteryn.launch-cycle":"old-cycle"}}}]'
+            with patch.object(deploy, 'ROOT', root), patch.object(deploy, 'STATE', root), patch.object(deploy, 'load_image', return_value=loaded), patch.object(deploy, 'status'), patch.object(deploy, 'atomic'), patch.object(deploy, 'journal'), patch.object(deploy, 'run', side_effect=command), patch.object(deploy, 'reauthorize'):
                 with self.assertRaisesRegex(ValueError, 'still running'):
                     deploy.game_deploy(sha, 100, 1, 7, None)
             self.assertFalse(any('migrate' in args for args in calls))
@@ -281,7 +288,7 @@ class LivePortalDeployment(unittest.TestCase):
         with patch.object(deploy, 'PORTAL', portal), patch.object(deploy, 'STATE', state), \
              patch.object(deploy, 'run', side_effect=command), \
              patch.object(deploy, 'inspect', side_effect=container), \
-             patch.object(deploy, 'inspect_platform', side_effect=lambda kind, name, deadline: container(name)), \
+             patch.object(deploy, 'inspect_with_deadline', side_effect=lambda kind, name, deadline: container(name)), \
              patch.object(deploy, 'inspect_image', side_effect=lambda tag: image if tag == deploy.portal_image(self.sha)
                           else {'Id': 'old-id'}), \
              patch.object(deploy, 'portal_ready', side_effect=probe or (lambda: calls.append((['probe'], {})))), \
@@ -584,10 +591,10 @@ class LivePortalDeployment(unittest.TestCase):
             self.assertEqual(args[:2], ['docker', 'exec'])
             self.assertEqual(args[3:5], ['/app/oteryn-portal', 'check-readiness'])
         labels = {'Config': {'Labels': {'org.opencontainers.image.revision': revision or self.sha}}}
-        def inspect_platform(kind, name, deadline):
+        def inspect_with_deadline(kind, name, deadline):
             return labels if kind == 'image' else self.containers(**containers)(name)
 
-        with patch.object(deploy, 'STATE', state), patch.object(deploy, 'inspect_platform', side_effect=inspect_platform), \
+        with patch.object(deploy, 'STATE', state), patch.object(deploy, 'inspect_with_deadline', side_effect=inspect_with_deadline), \
              patch.object(deploy, 'run', side_effect=command):
             deploy.status('platform', allow_pending=allow_pending)
         return opened
@@ -651,12 +658,12 @@ class LivePortalDeployment(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             state = Path(temporary)
             (state / 'platform-current.json').write_text(json.dumps({'sha': self.sha}))
-            def inspect_platform(kind, name, deadline):
+            def inspect_with_deadline(kind, name, deadline):
                 if kind == 'image':
                     return {'Config': {'Labels': {'org.opencontainers.image.revision': self.sha}}}
                 return self.containers()(name)
 
-            with patch.object(deploy, 'STATE', state), patch.object(deploy, 'inspect_platform', side_effect=inspect_platform), \
+            with patch.object(deploy, 'STATE', state), patch.object(deploy, 'inspect_with_deadline', side_effect=inspect_with_deadline), \
                  patch.object(deploy, 'run', side_effect=lambda args, **kw: '000' if args[0] == 'curl' else None):
                 with self.assertRaisesRegex(ValueError, 'readiness probe'):
                     deploy.status('platform')
@@ -703,7 +710,7 @@ class LivePortalDeployment(unittest.TestCase):
             labels = {'Config': {'Labels': {deploy.REVISION: self.sha}}}
             inspect_container = self.containers()
             calls = []
-            def inspect_platform(kind, name, deadline):
+            def inspect_with_deadline(kind, name, deadline):
                 calls.append(('inspect', kind, name))
                 return labels if kind == 'image' else inspect_container(name)
 
@@ -712,7 +719,7 @@ class LivePortalDeployment(unittest.TestCase):
                 if args[0] == 'curl':
                     return '200'
 
-            with patch.object(deploy, 'STATE', state), patch.object(deploy, 'inspect_platform', side_effect=inspect_platform), \
+            with patch.object(deploy, 'STATE', state), patch.object(deploy, 'inspect_with_deadline', side_effect=inspect_with_deadline), \
                  patch.object(deploy, 'run', side_effect=command), patch.object(deploy.time, 'sleep'):
                 deploy.wait_platform('new-id', with_worker=False)
                 self.assertFalse(any(deploy.PORTAL_CONTAINERS['portal-worker'] in call for call in calls))
@@ -895,10 +902,215 @@ class GameImageArtifact(unittest.TestCase):
             release.assert_called_once_with(sha, 100, 1, 7, deploy.sys.stdin.buffer)
 
 
+class GamePreparedRelease(unittest.TestCase):
+    SHA = 'b' * 40
+    TAG = 'oteryn-game:' + SHA + '-arm64'
+    CONTAINER = 'oteryn-oracle-runtime-game-1'
+    UNIT = 'oteryn-game.service'
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.state = self.root / 'state/actions'
+        self.state.mkdir(parents=True)
+        self.pending = self.state / 'game-pending.json'
+        self.controller = self.root / 'state/game-controller/current.json'
+        self.controller.parent.mkdir()
+        self.controller.write_text('{"cycle":"original","phase":"ready"}')
+        self.compose = self.root / 'game-runtime.compose.yml'
+        self.before = 'services:\n  game:\n    image: oteryn-game:before\n  ops:\n    image: oteryn-game:before\n'
+        self.compose.write_text(self.before)
+        self.running = True
+        self.clock = 0
+        self.events = []
+        self.image = 'sha256:qualified'
+        self.stop_inspections = []
+        self.start_inspections = []
+        self.start_timeouts = []
+        self.lose_stop_reply = False
+        self.lose_start_reply = False
+        self.stop_effective = True
+        self.authorized = True
+
+    def qualify(self, component, sha, run_id, attempt):
+        self.assertEqual((component, sha, run_id, attempt), ('game', self.SHA, 100, 1))
+        if not self.authorized:
+            raise ValueError('workflow authorization expired')
+
+    def docker(self, args, **kwargs):
+        if args[0] == 'systemctl':
+            if args[1] == 'stop':
+                self.events.append('stop')
+                if self.stop_effective:
+                    self.running = False
+                if self.lose_stop_reply:
+                    raise subprocess.TimeoutExpired(args, 1)
+            elif args[1] == 'show':
+                return 'active\n' if self.running else 'inactive\n'
+            elif args[-1] == 'oteryn-game-backup.service':
+                self.assertTrue(self.running)
+                self.events.append('backup')
+            elif args[1:] == ['start', self.UNIT]:
+                self.events.append('start')
+                self.assertEqual(json.loads(self.pending.read_text())['phase'], 'schema_known')
+                self.assertEqual(self.compose.read_text().count(self.TAG), 2)
+                self.controller.write_text('{"cycle":"replacement","phase":"ready"}')
+                self.running = True
+                if self.lose_start_reply:
+                    raise subprocess.TimeoutExpired(args, 1)
+            else:
+                self.assertEqual(args[1:], ['is-active', '--quiet', self.UNIT])
+                if not self.running:
+                    raise subprocess.CalledProcessError(3, args)
+            return None
+        if args[1] == 'inspect':
+            if not self.running:
+                self.events.append('observe-stopped')
+                if self.stop_inspections:
+                    raise self.stop_inspections.pop(0)
+            cycle = json.loads(self.controller.read_text())['cycle']
+            if cycle == 'replacement' and self.start_inspections:
+                self.start_timeouts.append(kwargs.get('timeout'))
+                response = self.start_inspections.pop(0)
+                if isinstance(response, Exception):
+                    raise response
+                return response
+            return json.dumps([{
+                'Image': self.image if cycle == 'replacement' else 'old',
+                'State': {'Running': self.running or args[-1] != self.CONTAINER,
+                          'Health': {'Status': 'healthy'}},
+                'Config': {'Labels': {'io.oteryn.launch-cycle': cycle}},
+            }])
+        if args[-1] == 'migrate':
+            self.events.append('migrate')
+            self.assertFalse(self.running)
+            self.assertEqual(json.loads(self.pending.read_text())['phase'], 'schema_unknown')
+        elif args[-1].startswith('GRANT '):
+            self.events.append('grant')
+        elif args[-1].startswith('REVOKE '):
+            self.events.append('revoke')
+        else:
+            self.fail(f'unexpected command {args}')
+
+    def release(self, sha=None):
+        def sleep(seconds):
+            self.clock += seconds
+
+        with patch.multiple(deploy, ROOT=self.root, STATE=self.state, RELEASE_TIMEOUT=2), \
+             patch.object(deploy.os, 'geteuid', return_value=0), \
+             patch.dict(os.environ, {'SSH_ORIGINAL_COMMAND': 'deploy-image ' + (sha or self.SHA) + ' 100 1 7'}), \
+             patch.object(deploy.sys, 'argv', ['actions-deploy.py', 'game']), \
+             patch.object(deploy.time, 'monotonic', side_effect=lambda: self.clock), \
+             patch.object(deploy.time, 'sleep', side_effect=sleep), \
+             patch.object(deploy, 'reauthorize', side_effect=self.qualify), \
+             patch.object(deploy, 'run', side_effect=self.docker), \
+             patch.object(deploy, 'load_image', return_value=(self.TAG, {'Id': self.image})):
+            deploy.main()
+
+    def assert_released(self):
+        self.assertFalse(self.pending.exists())
+        current = json.loads((self.state / 'game-current.json').read_text())
+        receipt = json.loads((self.state / (self.SHA + '-game.json')).read_text())
+        self.assertEqual((current['phase'], current['image'], current['previous_cycle']),
+                         ('ready', self.image, 'original'))
+        self.assertEqual(receipt, {'component': 'game', 'sha': self.SHA, 'ready': True})
+        self.assertEqual((self.state / (self.SHA + '-game.compose.before')).read_text(), self.before)
+
+    def test_post_stop_inspection_retries_before_migration_and_receipt_replays(self):
+        self.stop_inspections.append(subprocess.TimeoutExpired('docker', 1))
+        self.release()
+        self.assert_released()
+        self.assertEqual(self.events, ['backup', 'stop', 'observe-stopped', 'observe-stopped',
+                                       'grant', 'migrate', 'revoke', 'start'])
+        self.release()
+        self.assert_released()
+        self.assertEqual(self.events.count('migrate'), 1)
+
+    def test_post_stop_retry_resumes_legacy_prepared_journal(self):
+        # Previous supervisor was stopped by the old wrapper and the old
+        # wrapper died before it could snapshot Compose or run any migration.
+        self.running = False
+        self.pending.write_text(json.dumps({
+            'component': 'game', 'sha': self.SHA, 'phase': 'prepared',
+            'image': self.image, 'previous_cycle': 'original',
+        }))
+        self.release()
+        self.assert_released()
+        self.assertNotIn('backup', self.events)
+        self.assertEqual(self.events.count('migrate'), 1)
+
+    def test_unconfirmed_stop_retains_prepared_without_migration_then_resumes(self):
+        self.stop_inspections.extend([subprocess.TimeoutExpired('docker', 1)] * 2)
+        with self.assertRaises(ValueError):
+            self.release()
+        self.assertFalse(self.running)
+        self.assertEqual(json.loads(self.pending.read_text())['phase'], 'prepared')
+        self.assertEqual(self.compose.read_text(), self.before)
+        self.assertNotIn('grant', self.events)
+        self.release()
+        self.assert_released()
+        self.assertEqual(self.events.count('backup'), 1)
+        self.assertEqual(self.events.count('migrate'), 1)
+
+    def test_prepared_retry_discards_uncommitted_atomic_writes(self):
+        self.stop_inspections.extend([subprocess.TimeoutExpired('docker', 1)] * 2)
+        with self.assertRaises(ValueError):
+            self.release()
+        for name in ('game-pending.json', self.SHA + '-game-migrate.json',
+                     self.SHA + '-game.compose.before'):
+            (self.state / (name + '.actions-next')).write_text('interrupted-write')
+        self.release()
+        self.assert_released()
+        self.assertEqual(list(self.state.glob('*.actions-next')), [])
+
+    def test_lost_systemd_stop_and_start_replies_use_observed_state(self):
+        self.lose_stop_reply = self.lose_start_reply = True
+        self.release()
+        self.assert_released()
+        self.assertEqual(self.events.count('stop'), 1)
+        self.assertEqual(self.events.count('start'), 1)
+
+    def test_deploy_readiness_retries_unavailable_and_malformed_inspections(self):
+        self.start_inspections.extend([OSError('Docker unavailable'), '[]'])
+        self.release()
+        self.assert_released()
+        self.assertEqual(self.start_inspections, [])
+        self.assertTrue(all(0 < timeout <= 4 for timeout in self.start_timeouts))
+        self.assertEqual(self.events.count('start'), 1)
+
+    def test_prepared_retry_requires_same_release_workflow_image_and_predecessor(self):
+        record = {'component': 'game', 'sha': self.SHA, 'phase': 'prepared',
+                  'image': self.image, 'previous_cycle': 'original'}
+        self.pending.write_text(json.dumps(record))
+        for label, changes in [('sha', {'sha': 'a' * 40}), ('phase', {'phase': 'schema_unknown'}),
+                               ('image', {'image': 'wrong'}), ('cycle', {'previous_cycle': 'wrong'})]:
+            with self.subTest(label=label):
+                pending = dict(record, **changes)
+                self.pending.write_text(json.dumps(pending))
+                with self.assertRaises(ValueError):
+                    self.release()
+                self.assertEqual(json.loads(self.pending.read_text()), pending)
+        self.pending.write_text(json.dumps(record))
+        self.authorized = False
+        with self.assertRaisesRegex(ValueError, 'workflow authorization expired'):
+            self.release()
+        self.assertEqual(json.loads(self.pending.read_text()), record)
+        self.assertEqual(self.events, [])
+
+    def test_live_predecessor_never_grants_migration_privileges(self):
+        self.stop_effective = False
+        with self.assertRaisesRegex(ValueError, 'migration refused'):
+            self.release()
+        self.assertTrue(self.running)
+        self.assertEqual(self.events, ['backup', 'stop'])
+        self.assertEqual(json.loads(self.pending.read_text())['phase'], 'prepared')
+
+
 class GameBranchUnchanged(unittest.TestCase):
     # Source hashes of the shared and Game functions as reviewed; the same file
     # serves the Game forced command, so a Platform change must not move these.
-    # Updated deliberately for the Game image artifact path (deploy-image).
+    # Updated deliberately for the Game image artifact and prepared-release paths.
     REVIEWED = {
         'parse': 'bd8fee9ea9ad05d5b40aba43492e6f60c501af325a1495575e5944598fb9837d',
         'run': 'b4446e5599544fc74c497bdd5c224355cf8285cbf143452bc5bebbf5a69bc37b',
@@ -912,14 +1124,14 @@ class GameBranchUnchanged(unittest.TestCase):
         'journal': '52217f6588382fc23ac58265c01109010994c50b91ee3b7555363d32da229230',
         'inspect': '7818ca397395df4b461b4dfbb7bf67c81fb2bbf3a26d80c53ac354dac839b333',
         'inspect_image': '31e6f71d5f300b649cd367c59baefd1e8186ed83a71f8cf44fff2f79fc155092',
-        'game_deploy': '6a130840258ff1d33cb6a2b2daf829c5a2ba21733a004ffb9a9c28a2b7f979b6',
+        'game_deploy': 'e0329ab5f264bec9c13564c1fd9792994915938969109205815b2558799c6a8e',
         'game_migrate': '8ac786c94a220476970ef8d8821302627ab4c352e9e4aa020cce0606cba02aad',
         'game_schema_create': '462dcb635c8990cdcd5e5dd66c2057dbb3a9c66e40c2a669dc8f57e2f1a3d7c5',
         'exclusive': '6b2297f3da4e29fe857530f7fac93c030713acac64af2df81cfc724f5146e5ef',
         'receive_artifact': '041463e1f1e59d9411472ccbf4f404335c87adb33d1ee372c8de6e3bb6a4d112',
         'unpack_image': 'f6bb96fea3a0d6cfdebf78ba98614a0d7f2dec9908f216ba79c468e0185116b7',
         'load_image': '1d5a8dfa54f6706ebcbc4ff1e3cc97cdc7adcdb584754b97b89aa7b8e3d565e3',
-        'main': 'f7cc1cd40c5549febb3beaf453911e292f1479af87ef3edf2bf8a2039338d696',
+        'main': '70ffa42789923a0f96ef7efbf572b85b919ee6b02aa952db696a0abbc583e687',
     }
 
     def test_shared_and_game_functions_are_unchanged(self):

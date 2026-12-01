@@ -170,7 +170,8 @@ class CustodyTests(unittest.TestCase):
     def retained_ready(self):
         state = self.state('ready')
         state.update(node_id='01a13fcf-b7f0-793a-af1c-8b8061a587d5', revision='17')
-        baseline = dict(previous=state['previous'], world_id=state['previous'], channel_id=state['node_id'])
+        baseline = dict(previous=state['previous'], world_id=state['previous'], channel_id=state['node_id'],
+                        node_identity='oracle-test')
         (self.root / 'migration-baseline.json').write_text(json.dumps(baseline))
         with self.node.open('a') as node:
             node.write(f'\n[scope]\nworld_id = "{baseline["world_id"]}"\nchannel_id = "{baseline["channel_id"]}"\n')
@@ -181,7 +182,7 @@ class CustodyTests(unittest.TestCase):
         state = self.retained_ready()
         receipt = self.root / 'current.json'
         retained = receipt.read_bytes()
-        running = {'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
+        running = {'Id': 'game-id', 'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
                    'State': {'Running': True}}
         db_healthy = self.result('[{"State":{"Health":{"Status":"healthy"}}}]')
         offline = self.result('Cannot connect to the Docker daemon', code=1)
@@ -220,7 +221,7 @@ class CustodyTests(unittest.TestCase):
                 state = self.retained_ready()
                 receipt = self.root / 'current.json'
                 retained = receipt.read_bytes()
-                stopped_container = {'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
+                stopped_container = {'Id': 'game-id', 'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
                                      'State': {'Running': False}}
                 confirmed = [self.result(json.dumps([stopped_container]))] if stopped else [missing, self.result()]
                 observations = [db_healthy, offline, offline, *confirmed, *confirmed, self.result()]
@@ -249,7 +250,8 @@ class CustodyTests(unittest.TestCase):
                     SUP.supervise()
                 ops.assert_called_once()
                 invoke.assert_any_call(['docker', 'container', 'ls', '--all', '--quiet',
-                                        '--filter', f'name=^/{SUP.CONTAINER}$'], check=False)
+                                        '--filter', f'name=^/{SUP.CONTAINER}$'], check=False,
+                                       timeout=SUP.PROBE_TIMEOUT)
                 self.assertEqual(receipt_at_issue[0]['phase'], 'authorizing')
                 self.assertNotEqual(receipt_at_issue[0]['cycle'], state['cycle'])
                 self.assertEqual(json.loads(receipt.read_text())['phase'], 'starting')
@@ -347,7 +349,7 @@ class CustodyTests(unittest.TestCase):
 
     def test_registration_gap_stops_without_reminting(self):
         state = self.state('starting')
-        current = {'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
+        current = {'Id': 'game-id', 'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
                    'State': {'Running': False}}
         with patch.object(SUP, 'inspect', return_value=current), \
              patch.object(SUP, 'invoke', return_value=self.result('event=registering node_id=uncertain')), \
@@ -366,6 +368,251 @@ class CustodyTests(unittest.TestCase):
                 SUP.start(state, {})
         self.assertEqual(ops.call_count, 1)
         self.assertEqual(ops.call_args.args[1:3], ('assignment', 'reconcile'))
+
+    def supervised_start(self, phase, inject, *, running=True, flag=False, fields=None, reused_name=False):
+        state = self.retained_ready()
+        state.update(phase=phase, **(fields or {}))
+        SUP.save(state)
+        if flag:
+            self.marker(b'1\n')
+        launch = self.base / 'state' / state['launch']
+        request = self.base / 'state' / ('assign-oracle-' + state['cycle'] + '.json')
+        receipt = self.root / 'current.json'
+        timeline = []
+        launched = phase != 'authorizing'
+
+        def docker(args, **_):
+            nonlocal launched
+            saved = json.loads(receipt.read_text())
+            if args[1] == 'stop':
+                timeline.append('stop')
+                return self.result()
+            if args[1:4] == ['container', 'ls', '--quiet']:
+                return self.result()
+            if args[1] == 'inspect':
+                key = 'database'
+            elif args[1:3] == ['container', 'inspect']:
+                key = 'inspect-' + saved['phase']
+            elif args[1:3] == ['container', 'ls']:
+                key = 'listing'
+            elif args[1] == 'logs':
+                key = 'logs-' + saved['phase']
+            elif 'up' in args:
+                key = 'compose'
+                launched = True
+                self.assertEqual(SUP.os.environ[SUP.STEP_WAIT_ENV], str(int(flag)))
+            else:
+                index = args.index('ops')
+                key = '-'.join(args[index + 1:index + 3])
+                file = launch if args[index + 1] == 'authorization' else request
+                self.assertIn(file.name, args)
+                if key.endswith(('-issue', '-replace')):
+                    file.write_bytes(b'exact durable input')
+                else:
+                    self.assertEqual(file.read_bytes(), b'exact durable input')
+            timeline.append(key)
+            response = inject(key, timeline, launch, request)
+            if response is not None:
+                return response
+            if key == 'database':
+                return self.result('[{"State":{"Health":{"Status":"healthy"}}}]')
+            if key.startswith('inspect-'):
+                current = {'Id': 'game-id', 'Config': {'Labels': {
+                    'io.oteryn.launch-cycle': state['cycle'] if launched else 'predecessor',
+                }}, 'State': {'Running': running}}
+                return self.result(json.dumps([current]))
+            if key.startswith('logs-'):
+                revision = 18 if reused_name and args[-1] != 'game-id' else 17
+                return self.result(f'event=registered identity=test node_id={state["node_id"]}'
+                                   f' registration_revision={revision}\nreadiness ready=true\n')
+            return self.result()
+
+        def poll(_):
+            self.assertNotIn('stop', timeline)
+            if json.loads(receipt.read_text())['phase'] == 'ready':
+                SUP.request_stop()
+
+        with patch.object(SUP.os, 'geteuid', return_value=0), patch.object(SUP, 'copy_certificate'), \
+             patch.object(SUP.sys, 'argv', ['game-supervisor.py']), patch.dict(SUP.os.environ), \
+             patch.object(SUP.signal, 'signal'), patch.object(SUP.time, 'sleep', side_effect=poll), \
+             patch.object(SUP.subprocess, 'run', side_effect=docker):
+            code = SUP.exit_status()
+        saved = json.loads(receipt.read_text())
+        self.assertEqual(saved['cycle'], state['cycle'])
+        self.assertEqual(saved['node_id'], state['node_id'])
+        self.assertEqual(timeline.count('stop'), 1)
+        return code, saved, timeline
+
+    def recover_start(self, phase, inject, **kwargs):
+        code, saved, timeline = self.supervised_start(phase, inject, **kwargs)
+        self.assertEqual(code, 0, timeline)
+        self.assertEqual(saved['phase'], 'ready')
+        self.assertEqual(saved['revision'], '17')
+        self.assertFalse((self.root / 'reconciliation-required').exists())
+        return timeline
+
+    def timeout(self):
+        raise subprocess.TimeoutExpired('docker', 5)
+
+    def test_launch_registration_and_readiness_inspections_retry_in_place(self):
+        def inject(key, timeline, *_):
+            if (key == 'inspect-starting' and timeline.count(key) in (1, 3)
+                    or key == 'inspect-assigning' and timeline.count(key) == 1):
+                self.timeout()
+
+        timeline = self.recover_start('starting', inject)
+        self.assertGreaterEqual(timeline.count('inspect-starting'), 5)
+        self.assertEqual(timeline.count('inspect-assigning'), 2)
+        self.assertEqual(timeline.count('assignment-replace'), 1)
+        self.assertNotIn('compose', timeline)
+
+    def test_database_timeout_and_invalid_response_retry_within_startup_budget(self):
+        def inject(key, timeline, *_):
+            if key == 'database':
+                if timeline.count(key) == 1:
+                    self.timeout()
+                if timeline.count(key) == 2:
+                    return self.result('[]')
+
+        timeline = self.recover_start('starting', inject)
+        self.assertEqual(timeline[:3], ['database'] * 3)
+        self.assertEqual(timeline.count('assignment-replace'), 1)
+
+    def test_live_registration_and_readiness_log_errors_retain_phase(self):
+        def inject(key, timeline, *_):
+            if key == 'logs-starting' and timeline.count(key) == 1:
+                self.timeout()
+            if key == 'logs-assigning' and timeline.count(key) == 1:
+                return self.result('readiness ready=true', code=1)
+
+        timeline = self.recover_start('starting', inject)
+        self.assertEqual(timeline.count('logs-starting'), 2)
+        self.assertEqual(timeline.count('logs-assigning'), 2)
+        self.assertEqual(timeline.count('assignment-replace'), 1)
+
+    def test_unreadable_stopped_logs_do_not_create_a_registration_gap(self):
+        def inject(key, timeline, *_):
+            if key == 'logs-starting' and timeline.count(key) == 1:
+                return self.result('Docker could not read logs', code=1)
+            if key == 'assignment-replace':
+                self.assertFalse((self.root / 'reconciliation-required').exists())
+
+        code, saved, timeline = self.supervised_start('starting', inject, running=False)
+        self.assertEqual(code, 78)
+        self.assertEqual(timeline.count('logs-starting'), 2)
+        self.assertIn('assignment-replace', timeline)
+        self.assertEqual(saved['phase'], 'assigning')
+        self.assertIn('stopped before readiness', (self.root / 'reconciliation-required').read_text())
+
+    def test_lost_compose_response_uses_matching_container_with_flag_on_and_off(self):
+        for flag in (False, True):
+            with self.subTest(flag=flag):
+                SUP.STOP = False
+                self.node.write_text('[launch]\nauthorization_file = "old"\n')
+                for file in (self.base / 'state').iterdir():
+                    file.unlink()
+
+                def inject(key, timeline, *_):
+                    if key == 'compose':
+                        self.timeout()
+                    if key == 'inspect-starting' and 'compose' in timeline and timeline[-2] == 'compose':
+                        self.timeout()
+
+                timeline = self.recover_start('authorizing', inject, flag=flag)
+                self.assertEqual(timeline.count('compose'), 1)
+                self.assertEqual(timeline.count('authorization-issue'), 1)
+                self.assertEqual(timeline.count('assignment-replace'), 1)
+
+    def test_restart_observes_delayed_compose_without_recreating(self):
+        def inject(key, timeline, *_):
+            if key == 'inspect-starting' and timeline.count(key) <= 4:
+                cycle = 'predecessor' if timeline.count(key) <= 2 else 'a' * 32
+                return self.result(json.dumps([{'Id': 'game-id', 'Config': {'Labels': {
+                    'io.oteryn.launch-cycle': cycle,
+                }}, 'State': {'Running': False, 'Status': 'created'}}]))
+            if key == 'logs-starting' and timeline.count(key) == 1:
+                return self.result()
+
+        timeline = self.recover_start('starting', inject, fields={'launch_attempted': True})
+        self.assertNotIn('compose', timeline)
+        self.assertEqual(timeline.count('logs-starting'), 2)
+
+    def test_lost_ops_responses_wait_for_invocations_and_reconcile_exact_files(self):
+        elapsed = 0
+
+        def inject(key, timeline, *_):
+            nonlocal elapsed
+            if key in ('authorization-issue', 'assignment-replace') or (
+                key.endswith('-reconcile') and timeline.count(key) == 1
+            ):
+                elapsed += 180
+                self.timeout()
+            if key == 'listing' and timeline[-2] != 'listing':
+                return self.result('still-active-id')
+
+        with patch.object(SUP.time, 'monotonic', side_effect=lambda: elapsed):
+            timeline = self.recover_start('authorizing', inject)
+        for mutate, reconcile in (('authorization-issue', 'authorization-reconcile'),
+                                   ('assignment-replace', 'assignment-reconcile')):
+            self.assertEqual(timeline.count(mutate), 1)
+            self.assertEqual(timeline.count(reconcile), 2)
+            start = timeline.index(mutate)
+            self.assertEqual(timeline[start:start + 4], [mutate, 'listing', 'listing', reconcile])
+
+    def test_reconcile_name_conflict_waits_for_existing_operation(self):
+        def inject(key, timeline, _, request):
+            if key == 'assignment-reconcile' and timeline.count(key) == 1:
+                return self.result('container name already in use', code=1)
+            if key == 'listing':
+                request.write_bytes(b'exact durable input')
+                if timeline.count(key) == 2:
+                    return self.result('still-active-id')
+
+        timeline = self.recover_start('assigning', inject, fields={'ops_attempted': True})
+        self.assertEqual(timeline, ['database', 'inspect-assigning', 'listing', 'assignment-reconcile',
+                                    'listing', 'listing', 'assignment-reconcile', 'inspect-assigning',
+                                    'logs-assigning', 'stop'])
+
+    def test_restarted_controller_waits_for_retained_ops_without_replacing(self):
+        def inject(key, timeline, _, request):
+            if key == 'listing' and timeline.count(key) == 1:
+                return self.result('still-active-id')
+            if key == 'listing':
+                request.write_bytes(b'exact durable input')
+
+        timeline = self.recover_start('assigning', inject, fields={'ops_attempted': True})
+        self.assertEqual(timeline.count('assignment-reconcile'), 1)
+        self.assertNotIn('assignment-replace', timeline)
+        self.assertNotIn('compose', timeline)
+
+    def test_lost_ops_without_durable_file_refuses_to_repeat_mutation(self):
+        def inject(key, _timeline, launch, _request):
+            if key == 'authorization-issue':
+                launch.unlink()
+                self.timeout()
+
+        code, saved, timeline = self.supervised_start('authorizing', inject)
+        self.assertEqual(code, 78)
+        self.assertEqual(saved['phase'], 'authorizing')
+        self.assertTrue(saved['ops_attempted'])
+        self.assertEqual(timeline.count('authorization-issue'), 1)
+        self.assertNotIn('compose', timeline)
+        self.assertIn('authorization unresolved', (self.root / 'reconciliation-required').read_text())
+
+    def test_wrong_readiness_cycle_cannot_publish_a_ready_receipt(self):
+        def inject(key, *_):
+            if key == 'inspect-assigning':
+                return self.result('[{"Id":"wrong-id","Config":{"Labels":'
+                                   '{"io.oteryn.launch-cycle":"wrong"}},"State":{"Running":true}}]')
+
+        code, saved, timeline = self.supervised_start('starting', inject)
+        self.assertEqual(code, 78)
+        self.assertEqual(saved['phase'], 'assigning')
+        self.assertNotIn('logs-assigning', timeline)
+        self.assertIn('identity differs', (self.root / 'reconciliation-required').read_text())
+
+    def test_receipt_read_is_bound_to_inspected_container_id(self):
+        self.recover_start('starting', lambda *_: None, reused_name=True)
 
 
     def marker(self, data):
