@@ -54,6 +54,7 @@ qualification-order-id = Coin order ID
 qualification-order = Coin order status
 qualification-credit = Coins credited
 qualification-top-up-job = Wallet delivery job
+qualification-top-up-attempts = Wallet delivery attempts
 qualification-refund = Refund
 qualification-refund-job = Refund delivery job
 qualification-reversal = Coin reversal

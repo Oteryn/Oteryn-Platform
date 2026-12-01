@@ -1667,6 +1667,190 @@ async fn payment_queue_seeds_evidence_from_candidates() {
     h.close().await;
 }
 
+#[tokio::test]
+async fn postgres_exhausted_browser_topup_requires_current_review_evidence() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let h = Harness::new().await.expect("PostgreSQL required");
+    let payment = Uuid::now_v7();
+    sqlx::query("INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+        VALUES ($1,$2,'test',$1::text,250,'PLN','succeeded')")
+        .bind(payment).bind(h.target).execute(&h.pool).await.unwrap();
+    sqlx::query("INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency,intended_payment_intent_id)
+        VALUES (uuidv7(),$1,'fixture',25,250,'PLN',$2)")
+        .bind(h.target).bind(payment).execute(&h.pool).await.unwrap();
+    let mut payload = oteryn_payments::TopUpJob {
+        intent_id: payment,
+        account_id: h.second,
+        amount: 250,
+        currency: "PLN".into(),
+    };
+    let job: Uuid = sqlx::query_scalar(
+        "INSERT INTO outbox(kind,idempotency_key,payload,state,attempts,max_attempts)
+         VALUES ('wallet.top_up',$1,$2,'dead',10,10) RETURNING id",
+    )
+    .bind(payment.to_string())
+    .bind(serde_json::to_value(&payload).unwrap())
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+
+    let path = "/admin/commerce/reconcile";
+    let app = router(
+        h.pool.clone(),
+        crate::web::PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        Session(h.actor, h.pool.clone()),
+        Authority(h.pool.clone()),
+        h.effects(),
+        flags(),
+    );
+    let get = |query: String, cookie: Option<String>| {
+        let mut request =
+            HttpRequest::get(format!("{path}?lang=en&{query}")).header("host", "staff.test");
+        if let Some(cookie) = cookie {
+            request = request.header("cookie", cookie);
+        }
+        app.clone().oneshot(request.body(Body::empty()).unwrap())
+    };
+    let first = get(format!("id={payment}"), None).await.unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    let cookie = first.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let read = |query| async {
+        let response = get(query, Some(cookie.clone())).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        String::from_utf8(
+            to_bytes(response.into_body(), 200000)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap()
+    };
+    let queue = || read("queue=true".into());
+    let detail = || read(format!("id={payment}"));
+    let hidden = |html: &str, name: &str| {
+        html.split_once(&format!("name=\"{name}\" value=\""))
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    let post = |html: &str| {
+        let csrf = hidden(html, "_csrf");
+        let version = hidden(html, "version");
+        let request_id = Uuid::now_v7();
+        app.clone().oneshot(
+            HttpRequest::post(path)
+                .header("host", "staff.test")
+                .header("origin", "https://staff.test")
+                .header("cookie", &cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "_csrf={csrf}&id={payment}&version={version}&request_id={request_id}&reason=evidence_reviewed"
+                )))
+                .unwrap(),
+        )
+    };
+
+    let payment_text = payment.to_string();
+    assert!(
+        !queue().await.contains(&payment_text),
+        "wrong payer must not flag the payment"
+    );
+    payload.account_id = h.target;
+    sqlx::query("UPDATE outbox SET payload=$2 WHERE id=$1")
+        .bind(job)
+        .bind(serde_json::to_value(&payload).unwrap())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    assert!(
+        queue().await.contains(&payment_text),
+        "exhausted intended-only checkout must be flagged"
+    );
+    let before_retry = detail().await;
+    assert!(before_retry.contains("Stopped after retries"));
+    assert!(before_retry.contains("<dd>10</dd>"));
+    assert_eq!(
+        post(&before_retry).await.unwrap().status(),
+        StatusCode::SEE_OTHER
+    );
+    assert!(
+        !queue().await.contains(&payment_text),
+        "current review clears the flag"
+    );
+
+    sqlx::query("UPDATE outbox SET state='pending',max_attempts=11 WHERE id=$1")
+        .bind(job)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    assert!(
+        !queue().await.contains(&payment_text),
+        "live retry leaves the queue"
+    );
+    assert_eq!(
+        post(&before_retry).await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    let retried = oteryn_db::outbox::claim(&h.pool, 1, 60).await.unwrap();
+    assert_eq!(retried[0].id, job);
+    assert!(
+        oteryn_db::outbox::finish(&h.pool, &retried[0], Some("checkout unavailable"), false)
+            .await
+            .unwrap()
+    );
+    // A job that exhausted again must invalidate evidence even though its state is still dead.
+    assert!(
+        queue().await.contains(&payment_text),
+        "new delivery generation requires review"
+    );
+    assert_eq!(
+        post(&before_retry).await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    let before_credit = detail().await;
+
+    let mut tx = h.pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES($1)")
+        .bind(h.target)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO wallet_operations(id,kind,account_id,amount) VALUES($1,'top_up',$2,25)",
+    )
+    .bind(payment)
+    .bind(h.target)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    wallet::credit_in(&mut tx, payment, h.target, 25)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(
+        !queue().await.contains(&payment_text),
+        "credited checkout must leave the queue"
+    );
+    assert_eq!(
+        post(&before_credit).await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(h.count("commerce_operations").await, 1);
+    h.close().await;
+}
+
 async fn dispatched_audits(h: &Harness) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action='commerce.refund.dispatched'")
         .fetch_one(&h.pool)

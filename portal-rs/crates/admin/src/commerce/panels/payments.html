@@ -23,6 +23,11 @@
 <dt>{{ chrome.text("commerce-refund") }}</dt>
 <dd>{% if !refunds && p.refund_key() == "commerce-refund-eligible" %}{{ chrome.text("commerce-refund-disabled") }}{% else %}{{ chrome.text(p.refund_key()) }}{% endif %}</dd>
 {% if let Some(attempts) = p.refund_attempts %}<dt>{{ chrome.text("commerce-attempts") }}</dt><dd>{{ attempts }}</dd>{% endif %}
+{% if let Some(delivery) = p.topup_delivery_key() %}
+<dt>{{ locale.text("qualification-top-up-job") }}</dt>
+<dd>{{ locale.text(delivery) }}{% if p.credited %} · {{ locale.text("qualification-credit") }}{% endif %}</dd>
+{% if let Some(attempts) = p.topup_attempts %}<dt>{{ locale.text("qualification-top-up-attempts") }}</dt><dd>{{ attempts }}</dd>{% endif %}
+{% endif %}
 {% if let Some(kind) = p.reversal_kind_key() %}
 <dt>{{ chrome.text(kind) }}</dt><dd>{{ chrome.text(p.reversal_key()) }}</dd>
 <dt>{{ chrome.text("commerce-hold") }}</dt><dd>{% if p.purchase_hold %}{{ chrome.text("commerce-hold-active") }}{% else %}{{ chrome.text("commerce-hold-none") }}{% endif %}</dd>
