@@ -538,7 +538,6 @@ struct PackageView {
 {% if enabled %}<form method="post" class="op-stack" action="/{{ lang }}/shop/test-checkout/{{ operation }}"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="op-button" name="action" value="pay">{{ test_pay }}</button><button class="op-button" name="action" value="reject">{{ test_reject }}</button><button class="op-button" name="action" value="cancel">{{ test_cancel }}</button></form>{% endif %}{% endif %}
 <a href="/{{ lang }}/shop/coins">{{ coins }}</a>
 {% else if section == "shop" %}
-{% if let Some(label) = gift_codes %}<a href="/{{ lang }}/shop/codes">{{ label }}</a>{% endif %}
 {% if let Some(filter) = offer_filter %}
 <form class="op-stack" method="get" action="/{{ lang }}/shop" role="search" aria-label="{{ offer_filter_label }}">
 <div class="op-field">
@@ -549,6 +548,7 @@ struct PackageView {
 <button class="op-button" type="submit">{{ apply_filter }}</button>
 </form>
 {% endif %}
+{% if let Some(label) = gift_codes %}<a href="/{{ lang }}/shop/codes">{{ label }}</a>{% endif %}
 {% for offer in offers %}<article class="op-card op-stack"><h2>{{ offer.offer_key }}</h2><p>{{ price }}: {{ offer.unit_price }}</p>
 {% if enabled %}<form method="post" class="op-stack" action="/{{ lang }}/shop"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="operation" value="{{ offer.operation }}"><input type="hidden" name="revision" value="{{ revision }}"><input type="hidden" name="offer" value="{{ offer.offer_key }}"><input type="hidden" name="price" value="{{ offer.unit_price }}"><label class="op-field">{{ quantity }}<input class="op-input" type="number" name="quantity" min="1" max="{{ offer.max_quantity }}" value="1" required></label><label class="op-field">{{ character }}<input class="op-input" name="character" required maxlength="36"></label><label class="op-field">{{ world }}<input class="op-input" name="world" required maxlength="36"></label><p>{{ confirm }}</p><button class="op-button"{% if authorize_purchase %} name="authorize" value="yes"{% endif %}>{{ submit }}</button></form>{% else %}<p>{{ unavailable }}</p>{% endif %}</article>{% endfor %}
 {% else if section == "transfer" %}

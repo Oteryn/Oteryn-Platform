@@ -414,11 +414,11 @@ svg {
 .hero-today dl { margin: 6px 0; }
 .hero-today dd { margin-inline-start: 0; }
 
-/* Leave a strip of the guide illustration behind the translucent footer. */
+/* Leave a strip of the guide illustration behind the homepage footer. */
 @media not (prefers-reduced-transparency: reduce) {
   body { --guide-overlap: clamp(6rem, 13vw, 13rem); }
-  .start::after { content: ""; display: block; height: var(--guide-overlap); }
-  #main + .foot {
+  #main:has(+ .foot:not(.foot-interior)) > .start::after { content: ""; display: block; height: var(--guide-overlap); }
+  #main + .foot:not(.foot-interior) {
     position: relative;
     margin-block-start: calc(-1 * var(--guide-overlap));
     border-top-color: rgb(207 192 156 / 35%);
