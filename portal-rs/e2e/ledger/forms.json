@@ -1641,7 +1641,7 @@
   },
   {
     "template": "templates/account/profile.html",
-    "line": 13,
+    "line": 19,
     "action": "/{lang}/account/profile",
     "method": "POST",
     "route_pattern": "/{lang}/account/profile",

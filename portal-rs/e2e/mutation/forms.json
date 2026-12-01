@@ -267,7 +267,7 @@
       ]
     },
     {
-      "source": "templates/account/profile.html:13",
+      "source": "templates/account/profile.html:19",
       "ordinal": 1,
       "action": "/{{ lang }}/account/profile",
       "actionVariants": [],
@@ -6178,7 +6178,7 @@
       "route": "/{lang}/account/profile",
       "sources": [
         {
-          "source": "crates/identity/src/profile_http.rs:33",
+          "source": "crates/identity/src/profile_http.rs:34",
           "handler": "save"
         }
       ]

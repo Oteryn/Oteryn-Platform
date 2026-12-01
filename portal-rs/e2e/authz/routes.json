@@ -19070,7 +19070,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/identity/src/profile_http.rs:33",
+          "source": "crates/identity/src/profile_http.rs:34",
           "guard": {
             "kind": "logged-in"
           }
@@ -19083,7 +19083,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/identity/src/profile_http.rs:33",
+          "source": "crates/identity/src/profile_http.rs:34",
           "guard": {
             "kind": "logged-in"
           },
@@ -19097,7 +19097,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/identity/src/profile_http.rs:33",
+          "source": "crates/identity/src/profile_http.rs:34",
           "guard": {
             "kind": "logged-in"
           }
