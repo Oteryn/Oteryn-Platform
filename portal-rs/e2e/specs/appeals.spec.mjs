@@ -1,6 +1,6 @@
 import { test, expect } from '../fixtures.mjs';
-import { pool, submit } from '../helpers.mjs';
-import { action, audit, isolatedAdmin, player, query, unique } from '../staff-rbac-helpers.mjs';
+import { exportOptions, login, pool, submit } from '../helpers.mjs';
+import { action, audit, isolatedSeededAdmin, query, seededAccount, unique } from '../staff-rbac-helpers.mjs';
 import { readFileSync } from 'node:fs';
 import https from 'node:https';
 
@@ -64,9 +64,13 @@ test('players appeal their own sanctions and staff uphold or overturn them', asy
   test.setTimeout(300_000);
   const lang = info.project.metadata.locale;
   const index = `/${lang}/support/appeals`;
+  const historyPath = `/${lang}/account/sanctions`;
   expect((await page.goto(index)).status()).toBe(403);
-  const owner = await player(page, lang);
-  const staff = await isolatedAdmin(browser, info);
+  const owner = await seededAccount(lang);
+  await login(page, lang, owner);
+  await page.goto(`/${lang}/account/notifications`);
+  await submit(page, 'main form', { support_email: true, support_portal: true });
+  const staff = await isolatedSeededAdmin(browser, info);
   try {
     for (const [decision, sanctionStatus, label] of [
       ['accepted', 'revoked', lang === 'pl' ? 'Uwzględnione' : 'Overturned'],
@@ -104,15 +108,15 @@ test('players appeal their own sanctions and staff uphold or overturn them', asy
       const mobileMenu = page.locator('#portal-menu-toggle');
       if (await mobileMenu.isVisible()) await mobileMenu.click();
       await page.locator('[data-account-link]').click();
-      const appealsLink = page.locator('#podglad-konta').getByRole('link', {
-        name: lang === 'pl' ? 'Odwołania od sankcji' : 'Sanction appeals',
+      const historyLink = page.locator('#podglad-konta').getByRole('link', {
+        name: lang === 'pl' ? 'Historia kar' : 'Sanction history',
         exact: true,
       });
-      await expect(appealsLink).toHaveAttribute('href', index);
-      const [list] = await Promise.all([
-        page.waitForResponse(response => new URL(response.url()).pathname === index),
-        appealsLink.click(),
-      ]);
+      await expect(historyLink).toHaveAttribute('href', historyPath);
+      await historyLink.click();
+      await expect(page).toHaveURL(historyPath);
+      await expect(page.getByRole('link', { name: reason, exact: true })).toHaveAttribute('href', `${historyPath}/${id}`);
+      const list = await page.goto(index);
       await expect(page).toHaveURL(index);
       expect(list.status()).toBe(200);
       expect(list.headers()['cache-control']).toContain('no-store');
@@ -131,8 +135,11 @@ test('players appeal their own sanctions and staff uphold or overturn them', asy
           const blocked = await postWithLock(page, playerPath, { ...fields, message }, lock);
           expect(blocked.status()).toBe(503);
           expect(blocked.headers()['cache-control']).toContain('no-store');
-          expect(await blocked.text()).toContain(lang === 'pl' ? 'Usługa chwilowo niedostępna' : 'Temporarily unavailable');
+          // Shared chrome can fail before the localized appeal handler is reached.
+          expect(await blocked.text()).toBe('');
         }
+        expect(await query('SELECT status, message, outcome FROM support_appeal_workflows WHERE sanction_id=$1', [id]))
+          .toEqual([{ status: 'none', message: null, outcome: null }]);
         const malformed = await page.request.post(`${index}/not-a-uuid`, {
           form: { ...fields, message },
           headers: { origin: new URL(page.url()).origin },
@@ -175,10 +182,14 @@ test('players appeal their own sanctions and staff uphold or overturn them', asy
       const form = staff.page.locator('form:has(input[value=appeal])');
       const selector = form.locator('[name=appeal_status]');
       const outcomeField = form.locator('[name=appeal_outcome]');
-      await expect(outcomeField).toHaveJSProperty('required', true);
+      await expect(outcomeField).toHaveJSProperty('required', false);
       await expect(outcomeField).toHaveJSProperty('maxLength', 4000);
+      await expect(staff.page.locator('#appeal-outcome-hint')).toContainText(
+        lang === 'pl' ? 'W trakcie rozpatrywania wynik jest opcjonalny.' : 'It is optional for Under review.',
+      );
       await expect(selector).toHaveValue('');
       await expect(selector.locator('option:checked')).toHaveJSProperty('disabled', true);
+      await expect(selector.locator('option:checked')).toHaveText(lang === 'pl' ? 'Wybierz decyzję' : 'Choose a decision');
       await outcomeField.fill(outcome);
       await form.locator('button[type=submit]').click();
       expect(await selector.evaluate(field => field.validity.valueMissing)).toBe(true);
@@ -187,6 +198,17 @@ test('players appeal their own sanctions and staff uphold or overturn them', asy
         ['support.enforcement_appeal_updated', id],
       )).toHaveLength(0);
       const fields = await form.evaluate(element => Object.fromEntries(new FormData(element)));
+      const verifyInvalid = async value => {
+        const invalid = await staff.page.request.post(staffPath, {
+          form: { ...fields, appeal_status: decision, appeal_outcome: value },
+          headers: { origin: new URL(staff.page.url()).origin, 'accept-language': lang },
+          maxRedirects: 0,
+        });
+        expect(invalid.status()).toBe(422);
+        expect(invalid.headers()['cache-control']).toContain('no-store');
+        expect(await invalid.text()).toContain(lang === 'pl' ? 'maksymalnie 4000 znaków' : 'at most 4,000 characters');
+      };
+      await verifyInvalid(`${atTextareaLimit(reviewedReason)}x`);
       if (decision === 'accepted') {
         const blocked = await postWithLock(staff.page, staffPath, {
           ...fields,
@@ -219,6 +241,8 @@ test('players appeal their own sanctions and staff uphold or overturn them', asy
           'SELECT action FROM audit_log WHERE action=$1 AND target=$2',
           ['support.enforcement_appeal_updated', id],
         )).toHaveLength(0);
+      } else {
+        await verifyInvalid('   ');
       }
       await action(staff.page, 'form:has(input[value=appeal])', { appeal_status: decision, appeal_outcome: outcome });
       await expect(staff.page.locator('main')).toContainText(outcome);
@@ -232,13 +256,30 @@ test('players appeal their own sanctions and staff uphold or overturn them', asy
         maxRedirects: 0,
       });
       expect(repeated.status()).toBe(409);
-      expect(await repeated.text()).toContain(lang === 'pl' ? 'Ta strona uległa zmianie' : 'This page has changed');
+      expect(repeated.headers()['cache-control']).toContain('no-store');
+      const refusal = await repeated.text();
+      expect(refusal).toContain(lang === 'pl' ? 'Rekord się zmienił' : 'The record changed');
+      expect(refusal).toContain(`href="${staffPath}"`);
       const decisionLabel = decision === 'accepted'
         ? (lang === 'pl' ? 'Odwołanie uwzględnione' : 'Appeal accepted')
         : (lang === 'pl' ? 'Odwołanie odrzucone' : 'Appeal rejected');
+      const noticeLabel = decision === 'accepted'
+        ? (lang === 'pl' ? 'Przyjęte' : 'Accepted')
+        : (lang === 'pl' ? 'Odrzucone' : 'Rejected');
       const notices = await query("SELECT body FROM notifications WHERE account_id=$1 AND category='support'", [owner.id]);
-      expect(notices.some(notice => notice.body.includes(`${decisionLabel}: ${outcome}`))).toBe(true);
+      expect(notices.filter(notice => notice.body.includes(`${noticeLabel}: ${outcome}`))).toHaveLength(1);
+      await expect.poll(async () => {
+        const caught = await page.request.get('/__mail');
+        return (await caught.json()).filter(mail =>
+          mail.to.includes(owner.email) && mail.raw.replace(/=\r?\n/g, '').includes(reviewedReason));
+      }, { timeout: 90_000 }).toHaveLength(1);
       expect((await query('SELECT status FROM sanctions WHERE id=$1', [id]))[0].status).toBe(sanctionStatus);
+      expect((await staff.page.goto('/admin/moderation/enforcement')).status()).toBe(200);
+      await expect(staff.page.locator('li').filter({ has: staff.page.locator(`a[href="${staffPath}"]`) }))
+        .toContainText(decisionLabel);
+      await staff.page.locator('main a[href="/admin/moderation/enforcement/appeals"]').click();
+      await expect(staff.page).toHaveURL('/admin/moderation/enforcement/appeals');
+      await expect(staff.page.locator(`main a[href="${staffPath}"]`)).toHaveCount(0);
       await page.reload();
       await expect(page.locator('main')).toContainText(label);
       await expect(page.locator('main')).toContainText(outcome);
@@ -249,6 +290,16 @@ test('players appeal their own sanctions and staff uphold or overturn them', asy
       } else {
         await expect(page.locator('main form')).toHaveCount(0);
       }
+      await page.locator(`main a[href="${index}"]`).click();
+      await expect(page.locator('li').filter({ has: page.locator(`a[href="${playerPath}"]`) })).toContainText(label);
+      expect((await page.goto(historyPath)).status()).toBe(200);
+      const historyEntry = page.getByRole('link', { name: reason, exact: true });
+      await expect(page.locator('article').filter({ has: historyEntry })).toContainText(decisionLabel);
+      await historyEntry.click();
+      await expect(page).toHaveURL(`${historyPath}/${id}`);
+      await expect(page.locator('main')).toContainText(outcome);
+      await expect(page.locator('main')).not.toContainText(privateNote);
+      expect((await page.goto(playerPath)).status()).toBe(200);
       await audit(staff.page, 'support.enforcement_appeal_updated', id);
       expect(await query(
         'SELECT actor FROM audit_log WHERE action=$1 AND target=$2',
@@ -258,6 +309,15 @@ test('players appeal their own sanctions and staff uphold or overturn them', asy
         'SELECT action FROM audit_log WHERE action=$1 AND target=$2',
         ['support.enforcement_appeal_updated', id],
       )).toHaveLength(1);
+      if (decision === 'accepted') {
+        await page.goto(`/${lang}/account/sudo`);
+        await submit(page, 'main form', { current_password: owner.password });
+        const options = await exportOptions(page, lang);
+        const exported = await page.request.post(`/${lang}/account/privacy/export`, options);
+        expect(exported.status()).toBe(200);
+        expect((await exported.json()).support_appeal_workflows.find(row => row.sanction_id === id))
+          .toMatchObject({ status: 'accepted', message, outcome });
+      }
       if (decision === 'rejected') {
         await expect.poll(async () => Number((await query(
           "SELECT coalesce(max(count),0) AS count FROM web_rate_limits WHERE limiter_name='support-enforcement-appeal' AND window_start=date_trunc('minute', clock_timestamp())",

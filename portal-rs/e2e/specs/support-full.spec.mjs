@@ -242,8 +242,16 @@ test('moderator creates sanctions, revokes them, and adjudicates requested appea
   const lang = info.project.metadata.locale;
   const a = copy('moderation', lang);
   await actor(browser, info, null, async (player, account) => {
+    await open(player, `/${lang}/support/reports/create`);
+    await submitForm(player.locator('main form'), {
+      report_type: 'player', category: 'cheating', target_reference: account.id, evidence_summary: 'Report for staff permission checks',
+    });
+    await expect(player).toHaveURL(new RegExp(`/${lang}/support/reports/[a-f0-9-]+$`));
+    const reportId = recordId(player);
+    const reportPath = `${staffReports}/${reportId}`;
     await actor(browser, info, 'moderator', async staff => {
-      await open(staff, staffReports, 403);
+      await open(staff, staffReports);
+      await expect(staff.locator(`main a[href="${reportPath}"]`)).toBeVisible();
       await open(staff, staffTickets, 403);
       const now = Math.floor(Date.now() / 1000);
       const values = {
@@ -253,7 +261,10 @@ test('moderator creates sanctions, revokes them, and adjudicates requested appea
       const sanction = staffForm(staff, 'sanction');
       const appeal = staffForm(staff, 'appeal');
       for (const decision of ['accepted', 'rejected', 'revoked', 'expired']) {
-        if (decision === 'expired') values.expires_at = String(now - 1);
+        if (decision === 'expired') {
+          values.effective_at = String(now - 3601);
+          values.expires_at = String(now - 1);
+        }
         values.public_reason = `Sanction ${decision} ${randomUUID()}`;
         await open(staff, enforcement);
         await staff.getByRole('link', { name: a.create }).click();
@@ -270,6 +281,29 @@ test('moderator creates sanctions, revokes them, and adjudicates requested appea
         await submitForm(sanction, values, { bad: { expires_at: values.effective_at } });
         await expect(staff).toHaveURL(new RegExp(`${enforcement}/[a-f0-9-]+$`));
         const id = recordId(staff);
+        if (decision === 'accepted') {
+          await open(staff, reportPath);
+          const review = staffForm(staff, 'moderate');
+          const { _csrf, lock_version } = await review.evaluate(form => Object.fromEntries(new FormData(form)));
+          const snapshot = () => query(
+            'SELECT status, lock_version, verified_target_account_id, sanction_id FROM player_reports WHERE id=$1',
+            [reportId],
+          );
+          const before = await snapshot();
+          for (const denied of [
+            { action: 'verify_report_target', target: account.id },
+            { action: 'link_sanction', sanction: id, public_outcome: 'Link to the Platform sanction' },
+          ]) {
+            await expect(staffForm(staff, denied.action)).toHaveCount(0);
+            await mutation(staff, reportPath, { _csrf, lock_version, reason: 'Reviewed report evidence', ...denied }, 403);
+          }
+          expect(await snapshot()).toEqual(before);
+          await submitForm(review, {
+            status: 'reviewing', public_outcome: '', moderator_notes: 'Reviewing the report evidence',
+          });
+          expect((await snapshot())[0].status).toBe('reviewing');
+          await open(staff, `${enforcement}/${id}`);
+        }
         await expect(staff.locator('main > p').first()).toHaveText(a.active);
         await expect(sanction.locator('button')).toHaveText(a.sanction);
         for (const option of ['expired', 'revoked']) {
@@ -294,10 +328,11 @@ test('moderator creates sanctions, revokes them, and adjudicates requested appea
           await staff.reload();
           await labels(staff, [a.appeal_status, a['appeal-requested'], a.appeal_outcome, a.appeal, a.public, message]);
           await expectRequestedAppealOptions(appeal, a);
-          await submitForm(appeal, { appeal_status: 'reviewing', appeal_outcome: 'Review started' });
-          await labels(staff, [a['appeal-reviewing'], 'Review started']);
+          const reviewOutcome = decision === 'accepted' ? '' : 'Review started';
+          await submitForm(appeal, { appeal_status: 'reviewing', appeal_outcome: reviewOutcome });
+          await labels(staff, [a['appeal-reviewing'], ...(reviewOutcome ? [reviewOutcome] : [])]);
           const [review] = await query('SELECT status, outcome FROM support_appeal_workflows WHERE sanction_id=$1', [id]);
-          expect(review).toEqual({ status: 'reviewing', outcome: 'Review started' });
+          expect(review).toEqual({ status: 'reviewing', outcome: reviewOutcome || null });
           await submitForm(appeal, { appeal_status: decision, appeal_outcome: `Appeal ${decision}` }, {
             bad: { appeal_outcome: ' ' },
           });

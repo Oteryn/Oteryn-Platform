@@ -512,7 +512,7 @@ supportTest.describe('support email and ticket errors', () => {
     await expect(draftForm).toHaveCount(0);
   });
 
-  supportTest('moderation decisions send report, sanction and appeal mail', async ({ page, support }) => {
+  supportTest('moderation decisions send report and sanction mail', async ({ page, support }) => {
     supportTest.setTimeout(300_000);
     const { account, staffPage, lang, subject, heading, description, openForm, stateCopy } = support;
     await page.goto(`/${lang}/support/reports/create`);
@@ -570,9 +570,17 @@ supportTest.describe('support email and ticket errors', () => {
       expect(message.text === `${subject}\n\n${marker}`, 'sanction mail contains only the public reason').toBe(true);
       messages.push(message);
     }
+    await assertSupportUnsubscribe(page, support, messages);
+  });
 
+  supportTest('staff appeal review and final outcome deliver localized mail', async ({ page, support }) => {
+    const { account, staffPage, lang, subject } = support;
+    const now = Math.floor(Date.now() / 1000);
     await staffPage.goto('/admin/moderation/enforcement/create');
-    await action(staffPage, 'form:has(input[value=sanction])', { ...values, public_reason: unique() });
+    await action(staffPage, 'form:has(input[value=sanction])', {
+      target: account.id, category: 'restriction', status: 'active', public_reason: unique(),
+      moderator_notes: unique(), effective_at: String(now - 1), expires_at: String(now + 3600),
+    });
     await expect(staffPage).toHaveURL(/enforcement\/[a-f0-9-]+$/);
     const sanction = new URL(staffPage.url()).pathname.split('/').at(-1);
     const appealPath = `/${lang}/support/appeals/${sanction}`;
@@ -587,8 +595,8 @@ supportTest.describe('support email and ticket errors', () => {
     expect(await appealState()).toEqual([{ status: 'requested', message }]);
 
     await staffPage.reload();
-    // The staff form offers final decisions while the endpoint still accepts the legacy review transition.
     const reviewForm = staffPage.locator('form:has(input[value=appeal])');
+    await expect(reviewForm.locator('option[value=reviewing]')).toHaveCount(1);
     const reviewFields = await reviewForm.evaluate(form => Object.fromEntries(new FormData(form)));
     const staffPath = new URL(staffPage.url()).pathname;
     const reviewResponse = await staffPage.request.post(staffPath, {
@@ -599,19 +607,17 @@ supportTest.describe('support email and ticket errors', () => {
     expect(reviewResponse.status()).toBe(303);
     expect(await appealState()).toEqual([{ status: 'reviewing', message }]);
     await staffPage.reload();
-    const reviewCopy = lang === 'pl' ? 'Odwołanie w trakcie rozpatrywania:' : 'Appeal under review:';
+    const reviewCopy = lang === 'pl' ? 'W trakcie weryfikacji:' : 'Under review:';
     const review = await mail(page, account.email, subject, reviewCopy, reviewCopy);
     expect(review.text === `${subject}\n\n${reviewCopy}`, 'only the appeal status is mailed').toBe(true);
-    messages.push(review);
     const decision = unique();
     await action(staffPage, 'form:has(input[value=appeal])', { appeal_status: 'accepted', appeal_outcome: decision });
-    const decisionLabel = lang === 'pl' ? 'Odwołanie uwzględnione' : 'Appeal accepted';
+    const decisionLabel = lang === 'pl' ? 'Przyjęte' : 'Accepted';
     const appealCopy = `${decisionLabel}: ${decision}`;
     const appeal = await mail(page, account.email, subject, appealCopy, decision);
     expect(appeal.text === `${subject}\n\n${appealCopy}`, 'only the public appeal outcome is mailed').toBe(true);
-    messages.push(appeal);
 
-    await assertSupportUnsubscribe(page, support, messages);
+    await assertSupportUnsubscribe(page, support, [review, appeal]);
   });
 
   supportTest('signed support unsubscribe works without a session and isolates account preferences', async ({ page, support }) => {

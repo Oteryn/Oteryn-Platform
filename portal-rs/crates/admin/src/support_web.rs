@@ -917,6 +917,12 @@ async fn render_record(
                     "<p><label>{}<br><input class=\"op-input\" type=\"number\" name=\"{field}\" value=\"{}\" min=\"1\" required></label></p>",
                     text(lang, field), escape(&value)
                 ));
+            } else if *field == "appeal_outcome" {
+                body.push_str(&format!(
+                    "<p><label>{}<br><textarea class=\"op-input\" name=\"{field}\" rows=\"3\" cols=\"24\" maxlength=\"{MAX_APPEAL_OUTCOME_LENGTH}\" aria-describedby=\"appeal-outcome-hint\"></textarea></label><br><span id=\"appeal-outcome-hint\">{}</span></p>",
+                    text(lang, field),
+                    text(lang, "appeal_outcome_hint")
+                ));
             } else if choices.is_empty() {
                 body.push_str(&format!("<p><label>{}<br><textarea class=\"op-input\" name=\"{field}\" rows=\"3\" cols=\"24\" maxlength=\"8000\">{}</textarea></label></p>",text(lang,field),escape(&value)));
             } else {
@@ -1088,7 +1094,7 @@ async fn change<A: AccountStateReader, B: Backend>(
         Ok(input) => input,
         Err(status) => return status.into_response(),
     };
-    let input = match input {
+    let mut input = match input {
         Ok(Form(input)) => input,
         Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
             return invalid_mutation(&headers);
@@ -1100,6 +1106,9 @@ async fn change<A: AccountStateReader, B: Backend>(
     }
     if !character_enabled && matches!(input.command, Command::CharacterSanction { .. }) {
         return status(Error::NotFound, lang);
+    }
+    if let Command::Appeal { appeal_outcome, .. } = &mut input.command {
+        *appeal_outcome = oteryn_web::normalize_textarea(appeal_outcome);
     }
     let reason = match input.reason() {
         Ok(reason) => reason,
@@ -1125,6 +1134,20 @@ async fn change<A: AccountStateReader, B: Backend>(
     .await
     {
         Ok(()) => Redirect::to(&destination).into_response(),
+        Err(error @ (Error::Invalid | Error::Conflict))
+            if matches!(input.command, Command::Appeal { .. }) =>
+        {
+            let (code, message) = match error {
+                Error::Invalid => (StatusCode::UNPROCESSABLE_ENTITY, "appeal_invalid"),
+                _ => (StatusCode::CONFLICT, "error-conflict"),
+            };
+            let body = format!(
+                "<p>{}</p><a href=\"{destination}\">{}</a>",
+                escape(&text(lang, message)),
+                escape(&text(lang, "appeal_return"))
+            );
+            (code, shell(lang, body)).into_response()
+        }
         Err(e) => status(e, lang),
     }
 }

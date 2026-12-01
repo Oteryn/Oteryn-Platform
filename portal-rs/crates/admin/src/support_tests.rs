@@ -759,21 +759,27 @@ async fn disabled_routes_hide_all_support_surfaces() {
         Active,
         PendingSupport,
     );
-    for path in [
-        "/admin/support/tickets",
-        "/admin/moderation/reports",
-        "/admin/moderation/enforcement",
+    let enforcement_detail = format!("/admin/moderation/enforcement/{}", Uuid::now_v7());
+    for (method, path) in [
+        ("GET", "/admin/support/tickets"),
+        ("GET", "/admin/moderation/reports"),
+        ("GET", "/admin/moderation/enforcement"),
+        ("GET", "/admin/moderation/enforcement/appeals"),
+        ("GET", enforcement_detail.as_str()),
+        ("POST", enforcement_detail.as_str()),
     ] {
         let response = app
             .clone()
             .oneshot(
-                Request::get(path)
+                Request::builder()
+                    .method(method)
+                    .uri(path)
                     .header("host", "admin.example.test")
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
     }
 }

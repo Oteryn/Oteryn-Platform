@@ -310,11 +310,21 @@ async fn postgres_staff_appeal_queue_pages_only_open_owned_workflows()
             .oneshot(get(path)?)
             .await?;
         assert_eq!(refused.status(), StatusCode::FORBIDDEN);
-        browser_takes_appeal_under_review(
+        browser_decides_appeal(
             &pool,
             make_app(staff, requested, "requested"),
             staff,
             requested.0,
+            ("reviewing", None),
+        )
+        .await?;
+        let outcome = format!("Reviewed\n{}", "x".repeat(3991));
+        browser_decides_appeal(
+            &pool,
+            make_app(staff, reviewing, "reviewing"),
+            staff,
+            reviewing.0,
+            ("accepted", Some(&outcome)),
         )
         .await?;
         assert!(detail.contains("<option value=\"reviewing\">Under review</option>"));
@@ -328,11 +338,12 @@ async fn postgres_staff_appeal_queue_pages_only_open_owned_workflows()
     results
 }
 
-async fn browser_takes_appeal_under_review(
+async fn browser_decides_appeal(
     pool: &PgPool,
     app: Router,
     staff: Uuid,
     appeal_id: Uuid,
+    (decision, outcome): (&str, Option<&str>),
 ) -> Result<(), Box<dyn std::error::Error>> {
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
@@ -357,7 +368,11 @@ async fn browser_takes_appeal_under_review(
         .and_then(|form| form.rsplit_once("<form "))
         .ok_or("missing appeal form")?;
     assert!(form.contains("<option value=\"reviewing\">Under review</option>"));
-    assert!(form.contains("name=\"appeal_outcome\""));
+    assert!(form.contains(
+        "name=\"appeal_outcome\" rows=\"3\" cols=\"24\" maxlength=\"4000\" aria-describedby=\"appeal-outcome-hint\"></textarea>"
+    ));
+    assert!(form.contains("Choose a decision"));
+    assert!(form.contains("It is optional for Under review."));
     let field = |name: &str| {
         form.split_once(&format!("name=\"{name}\" value=\""))
             .and_then(|(_, value)| value.split_once('"'))
@@ -366,33 +381,65 @@ async fn browser_takes_appeal_under_review(
     };
     let csrf = field("_csrf")?;
     let version = field("lock_version")?;
-    let post = |csrf: &str, status: &str| {
+    let post = |csrf: &str, status: &str, outcome: &str, language: &str| {
         Request::post(&path)
             .header("host", "staff.test")
             .header("origin", "https://staff.test")
             .header("cookie", &cookie)
+            .header("accept-language", language)
             .header("content-type", "application/x-www-form-urlencoded")
             .body(Body::from(format!(
-                "_csrf={csrf}&lock_version={version}&action=appeal&appeal_status={status}&appeal_outcome="
+                "_csrf={csrf}&lock_version={version}&action=appeal&appeal_status={status}&appeal_outcome={outcome}"
             )))
     };
-    for (token, status, expected) in [
-        ("bad-token", "reviewing", StatusCode::FORBIDDEN),
-        (csrf, "requested", StatusCode::UNPROCESSABLE_ENTITY),
+    let oversized = "x".repeat(4001);
+    for (token, decision, outcome, expected) in [
+        ("bad-token", "reviewing", "", StatusCode::FORBIDDEN),
+        (csrf, "requested", "", StatusCode::UNPROCESSABLE_ENTITY),
+        (csrf, "accepted", "+", StatusCode::UNPROCESSABLE_ENTITY),
+        (csrf, "rejected", "+", StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            csrf,
+            "reviewing",
+            oversized.as_str(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
     ] {
-        let refused = app.clone().oneshot(post(token, status)?).await?;
+        let refused = app
+            .clone()
+            .oneshot(post(token, decision, outcome, "en")?)
+            .await?;
         assert_eq!(refused.status(), expected);
+        if expected == StatusCode::UNPROCESSABLE_ENTITY {
+            let body = axum::body::to_bytes(refused.into_body(), 100_000).await?;
+            let html = std::str::from_utf8(&body)?;
+            assert!(html.contains("enter a non-blank decision reason"));
+            assert!(html.contains(&format!("<a href=\"{path}\">Back to appeal</a>")));
+        }
     }
-    let response = app.oneshot(post(csrf, "reviewing")?).await?;
+    // A browser encodes the textarea's newline as CRLF on submission.
+    let wire_outcome = outcome.unwrap_or_default().replace('\n', "%0D%0A");
+    let response = app
+        .clone()
+        .oneshot(post(csrf, decision, &wire_outcome, "en")?)
+        .await?;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert_eq!(response.headers()["location"], path);
+    let replay = app
+        .oneshot(post(csrf, decision, &wire_outcome, "pl")?)
+        .await?;
+    assert_eq!(replay.status(), StatusCode::CONFLICT);
+    let body = axum::body::to_bytes(replay.into_body(), 100_000).await?;
+    let html = std::str::from_utf8(&body)?;
+    assert!(html.contains("Rekord się zmienił"));
+    assert!(html.contains(&format!("<a href=\"{path}\">Wróć do odwołania</a>")));
     let workflow: (String, Option<String>, i64) = sqlx::query_as(
         "SELECT status,outcome,version FROM support_appeal_workflows WHERE sanction_id=$1",
     )
     .bind(appeal_id)
     .fetch_one(pool)
     .await?;
-    assert_eq!(workflow, ("reviewing".into(), None, 2));
+    assert_eq!(workflow, (decision.into(), outcome.map(str::to_owned), 2));
     let audit_count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_log
          WHERE actor=$1 AND target=$2 AND action='support.enforcement_appeal_updated'",
