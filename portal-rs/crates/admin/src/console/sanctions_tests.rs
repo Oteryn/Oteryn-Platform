@@ -126,6 +126,7 @@ async fn exercise_review(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>
     oteryn_db::migrate(pool).await?;
     let service = Service {
         pool: pool.clone(),
+        confirmation_enabled: false,
         auth: Authorizer::new(
             pool.clone(),
             crate::web::PortalIdentity::configured(pool.clone()),

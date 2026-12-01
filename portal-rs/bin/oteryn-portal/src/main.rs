@@ -345,6 +345,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_admin::operations::configured_router(db.clone())?);
             let app = app.merge(oteryn_admin::console::access::configured_router(
                 db.clone(),
+                credentials_http::sanction_review_confirmation_routes(db.clone()),
             )?);
             let app = if enforcement_profiles
                 .enabled(oteryn_support::sanctions::enforcement::Profile::Mute)

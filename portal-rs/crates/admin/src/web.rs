@@ -418,6 +418,14 @@ pub fn configured_game_sanction_guard(
     ))
 }
 
+/// A password confirmation destination selected by the staff route, never by the form.
+#[derive(Clone, Debug)]
+pub struct StaffPasswordReturn {
+    pub destination: String,
+    pub retry: Option<String>,
+    pub language: Option<oteryn_web::Language>,
+}
+
 pub(super) fn configured_guard_all(
     routes: Router,
     pool: PgPool,

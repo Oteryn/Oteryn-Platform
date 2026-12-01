@@ -530,6 +530,31 @@ where
     A: crate::rbac::AccountStateReader + Clone + 'static,
     B: Backend,
 {
+    router_with_confirmation(
+        pool,
+        flags,
+        panel,
+        identity,
+        accounts,
+        backend,
+        Router::new(),
+    )
+}
+
+fn router_with_confirmation<I, A, B>(
+    pool: PgPool,
+    flags: Flags,
+    panel: crate::web::PanelConfig,
+    identity: I,
+    accounts: A,
+    backend: B,
+    review_confirmation: Router,
+) -> Router
+where
+    I: crate::web::StaffSession,
+    A: crate::rbac::AccountStateReader + Clone + 'static,
+    B: Backend,
+{
     let state = Arc::new(Console {
         pool: pool.clone(),
         flags,
@@ -572,7 +597,7 @@ where
     }
     if flags.console {
         routes = routes.merge(crate::web::guarded(
-            super::sanctions::routes(pool.clone(), accounts.clone()),
+            super::sanctions::routes(pool.clone(), accounts.clone(), review_confirmation),
             pool,
             panel,
             identity,
@@ -582,7 +607,10 @@ where
     }
     routes.route_layer(axum::middleware::from_fn(super::locale::response_language))
 }
-pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
+pub fn configured_router(
+    pool: PgPool,
+    review_confirmation: Router,
+) -> Result<Router, Box<dyn std::error::Error>> {
     // Channel operations remain unavailable until a verified agent is connected.
     let flags = Flags {
         console: std::env::var("OTERYN_ADMIN_CONSOLE").is_ok_and(|v| v == "true"),
@@ -598,13 +626,14 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
         crate::control::Config::from_env(),
     )
     .with_channel(super::StoredChannel::configured(pool.clone())?);
-    Ok(router(
+    Ok(router_with_confirmation(
         pool.clone(),
         flags,
         panel,
         crate::web::PortalIdentity::configured(pool.clone()),
         crate::web::PortalIdentity::configured(pool.clone()),
         backend,
+        review_confirmation,
     ))
 }
 #[derive(Debug, Default, Deserialize)]

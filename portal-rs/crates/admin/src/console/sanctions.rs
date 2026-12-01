@@ -4,16 +4,18 @@ use crate::{
     audit::{self, AuditContext, Entry},
     control::catalog::StaffOperation,
     rbac::{self, AccountStateReader, Authorizer, CheckContext, Permission},
+    web::StaffPasswordReturn,
 };
 use askama::Template;
 use axum::{
     Extension, Form, Router,
-    extract::{Path, Query, State},
+    extract::{Path, Query, Request, State},
     http::{StatusCode, header},
+    middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
-use oteryn_web::session::BrowserSession;
+use oteryn_web::{Language, session::BrowserSession};
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
@@ -22,6 +24,7 @@ use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 const PATH: &str = "/admin/console/sanctions";
+pub const SANCTION_REVIEW_CONFIRMATION_PATH: &str = "/admin/console/sanctions/confirm";
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 enum Error {
@@ -266,25 +269,53 @@ impl Review {
                 _ => true,
             }
     }
+
+    fn available_action(&self, actor: Uuid, now: OffsetDateTime) -> Option<Action> {
+        if !self.eligible(now) {
+            return None;
+        }
+        match self.stage() {
+            1 | 3 if actor != self.requester() => Some(Action::Approve),
+            2 => Some(Action::Lift),
+            _ => None,
+        }
+    }
 }
 
 struct Service<A> {
     pool: PgPool,
     auth: Authorizer<A>,
+    confirmation_enabled: bool,
 }
 
-pub(super) fn routes<A: AccountStateReader + 'static>(pool: PgPool, accounts: A) -> Router {
+pub(super) fn routes<A: AccountStateReader + 'static>(
+    pool: PgPool,
+    accounts: A,
+    confirmation: Router,
+) -> Router {
     let auth = Authorizer::new(pool.clone(), accounts).with_game_flags(rbac::GamePermissionFlags {
         enabled: true,
         deploy: false,
     });
-    Router::new()
+    let service = Arc::new(Service {
+        pool,
+        auth,
+        confirmation_enabled: confirmation.has_routes(),
+    });
+    let routes = Router::new()
         .route(PATH, get(page::<A>).post(apply::<A>))
         .route(
             "/admin/console/sanctions/{id}",
             axum::routing::post(advance::<A>),
         )
-        .with_state(Arc::new(Service { pool, auth }))
+        .with_state(service.clone());
+    if service.confirmation_enabled {
+        routes.merge(
+            confirmation.route_layer(middleware::from_fn_with_state(service, confirm_review::<A>)),
+        )
+    } else {
+        routes
+    }
 }
 
 fn locale(lang: Option<&str>) -> Result<&'static str, Error> {
@@ -596,6 +627,134 @@ struct Filter {
     before: Option<Uuid>,
 }
 
+impl Filter {
+    fn validate(&self) -> Result<&'static str, Error> {
+        if self.id.is_some() && self.before.is_some() {
+            return Err(Error::BadInput);
+        }
+        for id in [self.id, self.before].into_iter().flatten() {
+            valid_id(id)?;
+        }
+        locale(self.lang.as_deref())
+    }
+
+    fn url(&self, path: &str, lang: &str) -> String {
+        if let Some(id) = self.id {
+            format!("{path}?lang={lang}&id={id}")
+        } else if let Some(before) = self.before {
+            format!("{path}?lang={lang}&before={before}")
+        } else {
+            format!("{path}?lang={lang}")
+        }
+    }
+}
+
+struct WritePermissions {
+    write: bool,
+    ban: bool,
+}
+
+impl WritePermissions {
+    fn any(&self) -> bool {
+        self.write || self.ban
+    }
+
+    fn for_kind(&self, kind: Kind) -> bool {
+        match kind {
+            Kind::Ban => self.ban,
+            Kind::Mute | Kind::Jail => self.write,
+        }
+    }
+
+    fn can_review(&self, row: Option<&Review>, actor: Uuid, now: OffsetDateTime) -> bool {
+        row.is_some_and(|row| self.for_kind(row.kind) && row.available_action(actor, now).is_some())
+    }
+}
+
+impl<A: AccountStateReader> Service<A> {
+    async fn write_permissions(&self, actor: CheckContext) -> Result<WritePermissions, Error> {
+        self.auth.check(actor, Permission::GameSanctionRead).await?;
+        Ok(WritePermissions {
+            write: self
+                .auth
+                .check(actor, Permission::GameSanctionWrite)
+                .await
+                .is_ok(),
+            ban: self.auth.check(actor, Kind::Ban.permission()).await.is_ok(),
+        })
+    }
+}
+
+async fn scoped_targets(conn: &mut PgConnection, actor: Uuid) -> Result<Vec<Target>, Error> {
+    Ok(sqlx::query_as(
+        "SELECT t.* FROM admin_sanction_review_targets t
+             JOIN admin_sanction_review_grants g ON g.target_id=t.id
+             WHERE g.staff_id=$1 AND t.account_id<>$1 ORDER BY t.id LIMIT 100",
+    )
+    .bind(actor)
+    .fetch_all(conn)
+    .await?)
+}
+
+async fn scoped_reviews(
+    conn: &mut PgConnection,
+    actor: Uuid,
+    filter: &Filter,
+) -> Result<Vec<Review>, Error> {
+    Ok(sqlx::query_as::<_, Review>(
+        "SELECT r.* FROM admin_sanction_review_grants g
+         JOIN admin_sanction_reviews r ON r.target_id=g.target_id
+         JOIN admin_sanction_review_targets t ON t.id=g.target_id
+         WHERE g.staff_id=$1 AND t.account_id<>$1 AND ($2::uuid IS NULL OR r.id=$2)
+         AND ($3::uuid IS NULL OR r.id<$3) ORDER BY r.id DESC LIMIT 51",
+    )
+    .bind(actor)
+    .bind(filter.id)
+    .bind(filter.before)
+    .fetch_all(conn)
+    .await?)
+}
+
+async fn confirm_review<A: AccountStateReader>(
+    State(service): State<Arc<Service<A>>>,
+    Extension(actor): Extension<CheckContext>,
+    Query(filter): Query<Filter>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, Error> {
+    let lang = filter.validate()?;
+    let permissions = service.write_permissions(actor).await?;
+    if !permissions.any() {
+        return Err(Error::Denied);
+    }
+    let mut conn = service.pool.acquire().await?;
+    let available = if filter.id.is_some() {
+        let rows = scoped_reviews(&mut conn, actor.account, &filter).await?;
+        permissions.can_review(rows.first(), actor.account, clock(&mut conn).await?)
+    } else {
+        !scoped_targets(&mut conn, actor.account).await?.is_empty()
+    };
+    drop(conn);
+    if !available {
+        return Err(Error::Denied);
+    }
+    request.extensions_mut().insert(StaffPasswordReturn {
+        destination: filter.url(PATH, lang),
+        retry: Some(filter.url(SANCTION_REVIEW_CONFIRMATION_PATH, lang)),
+        language: Some(if lang == "en" {
+            Language::En
+        } else {
+            Language::Pl
+        }),
+    });
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        header::CONTENT_LANGUAGE,
+        header::HeaderValue::from_static(lang),
+    );
+    Ok(response)
+}
+
 struct ReviewView {
     id: Uuid,
     target: Target,
@@ -630,10 +789,10 @@ impl ReviewView {
         can_change: bool,
     ) -> Self {
         let revision = row.stage();
-        let eligible = row.eligible(now);
+        let action = row.available_action(actor, now);
         let status = match revision {
             4 => "sanctions-lift-approved",
-            _ if !eligible => "sanctions-expired",
+            _ if !row.eligible(now) => "sanctions-expired",
             3 => "sanctions-lift-pending",
             2 => "sanctions-apply-approved",
             _ => "sanctions-apply-pending",
@@ -683,11 +842,8 @@ impl ReviewView {
             expires: row.expires_at.map(stamp).unwrap_or_default(),
             revision,
             status,
-            approve: can_change
-                && eligible
-                && matches!(revision, 1 | 3)
-                && actor != row.requester(),
-            lift: can_change && eligible && revision == 2,
+            approve: can_change && action == Some(Action::Approve),
+            lift: can_change && action == Some(Action::Lift),
             events,
             lift_reason: row
                 .lift_reason
@@ -710,6 +866,7 @@ struct Page {
     can_ban: bool,
     can_read_dossier: bool,
     confirmed: bool,
+    confirmation: Option<String>,
     csrf: String,
     next: Option<Uuid>,
 }
@@ -725,33 +882,14 @@ async fn page<A: AccountStateReader>(
     Extension(session): Extension<BrowserSession>,
     Query(filter): Query<Filter>,
 ) -> Result<Response, Error> {
-    let lang = locale(filter.lang.as_deref())?;
-    if filter.id.is_some() && filter.before.is_some() {
-        return Err(Error::BadInput);
-    }
-    for id in [filter.id, filter.before].into_iter().flatten() {
-        valid_id(id)?;
-    }
-    service
-        .auth
-        .check(actor, Permission::GameSanctionRead)
-        .await?;
-    let can_write = service
-        .auth
-        .check(actor, Permission::GameSanctionWrite)
-        .await
-        .is_ok();
-    let can_ban = service
-        .auth
-        .check(actor, Kind::Ban.permission())
-        .await
-        .is_ok();
+    let lang = filter.validate()?;
+    let permissions = service.write_permissions(actor).await?;
     let can_read_dossier = service
         .auth
         .check(actor, Permission::GamePlayerRead)
         .await
         .is_ok();
-    let csrf = if can_write || can_ban {
+    let csrf = if permissions.any() {
         session.csrf_token().await.map_err(|_| Error::Unavailable)?
     } else {
         String::new()
@@ -764,32 +902,14 @@ async fn page<A: AccountStateReader>(
     )
     .execute(&mut *tx)
     .await?;
-    let confirmed = (can_write || can_ban) && recent_confirmation(&mut tx, actor).await?;
+    let confirmed = permissions.any() && recent_confirmation(&mut tx, actor).await?;
     let now = clock(&mut tx).await?;
-    let targets = if filter.id.is_none() && (can_write || can_ban) {
-        sqlx::query_as(
-            "SELECT t.* FROM admin_sanction_review_targets t
-             JOIN admin_sanction_review_grants g ON g.target_id=t.id
-             WHERE g.staff_id=$1 AND t.account_id<>$1 ORDER BY t.id LIMIT 100",
-        )
-        .bind(actor.account)
-        .fetch_all(&mut *tx)
-        .await?
+    let targets = if filter.id.is_none() && permissions.any() {
+        scoped_targets(&mut tx, actor.account).await?
     } else {
         Vec::new()
     };
-    let mut rows = sqlx::query_as::<_, Review>(
-        "SELECT r.* FROM admin_sanction_review_grants g
-         JOIN admin_sanction_reviews r ON r.target_id=g.target_id
-         JOIN admin_sanction_review_targets t ON t.id=g.target_id
-         WHERE g.staff_id=$1 AND t.account_id<>$1 AND ($2::uuid IS NULL OR r.id=$2)
-         AND ($3::uuid IS NULL OR r.id<$3) ORDER BY r.id DESC LIMIT 51",
-    )
-    .bind(actor.account)
-    .bind(filter.id)
-    .bind(filter.before)
-    .fetch_all(&mut *tx)
-    .await?;
+    let mut rows = scoped_reviews(&mut tx, actor.account, &filter).await?;
     if filter.id.is_some() && rows.is_empty() {
         return Err(Error::Denied);
     }
@@ -799,6 +919,11 @@ async fn page<A: AccountStateReader>(
     } else {
         None
     };
+    let confirmation = (service.confirmation_enabled
+        && !confirmed
+        && (!targets.is_empty()
+            || filter.id.is_some() && permissions.can_review(rows.first(), actor.account, now)))
+    .then(|| filter.url(SANCTION_REVIEW_CONFIRMATION_PATH, lang));
     let mut reviews = Vec::with_capacity(rows.len());
     let target_ids: Vec<_> = rows.iter().map(|row| row.target_id).collect();
     let reviewed_targets: std::collections::HashMap<_, _> =
@@ -814,12 +939,7 @@ async fn page<A: AccountStateReader>(
             .get(&row.target_id)
             .ok_or(Error::Unavailable)?
             .clone();
-        let can_change = confirmed
-            && if row.kind == Kind::Ban {
-                can_ban
-            } else {
-                can_write
-            };
+        let can_change = confirmed && permissions.for_kind(row.kind);
         reviews.push(ReviewView::new(row, target, actor.account, now, can_change));
     }
     tx.commit().await?;
@@ -828,10 +948,11 @@ async fn page<A: AccountStateReader>(
         targets,
         reviews,
         detail: filter.id.is_some(),
-        can_write,
-        can_ban,
+        can_write: permissions.write,
+        can_ban: permissions.ban,
         can_read_dossier,
         confirmed,
+        confirmation,
         csrf,
         next,
     });

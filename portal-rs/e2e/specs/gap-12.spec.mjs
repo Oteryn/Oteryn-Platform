@@ -1,10 +1,27 @@
 import {randomUUID} from 'node:crypto';
 import {test, expect} from '../fixtures.mjs';
-import {action, query, seededAccount, seededLogin, seededMfaAccount, seededSudo} from '../staff-rbac-helpers.mjs';
+import {csrfRejected} from '../helpers.mjs';
+import {action, query, seededAccount, seededLogin, seededMfaAccount} from '../staff-rbac-helpers.mjs';
 
 const path = '/admin/console/sanctions';
 const postForm = 'main form[method=post]';
 const v7 = () => randomUUID().replace(/^(........-....-)4/, (_, prefix) => `${prefix}7`);
+
+async function confirmReviewPassword(page, password) {
+  const destination = page.url();
+  await page.locator(`main a[href^="${path}/confirm?"]`).click();
+  await csrfRejected(page, page.url(), {current_password: password});
+  const form = page.locator('main form:has(input[name=current_password])');
+  await form.locator('[name=current_password]').fill(password);
+  await form.getByRole('button').click();
+  await expect(page).toHaveURL(destination);
+}
+
+async function refreshReviewPassword(page, account) {
+  await query("UPDATE web_sessions SET sudo_until=now()+interval '9 minutes' WHERE account_id=$1", [account.id]);
+  await page.reload();
+  await confirmReviewPassword(page, account.password);
+}
 
 test('scoped staff review sanction apply and lift decisions', async ({page, browser}, info) => {
   test.setTimeout(300_000);
@@ -39,10 +56,10 @@ test('scoped staff review sanction apply and lift decisions', async ({page, brow
   });
   try {
     await seededLogin(page, lang, requester);
-    await seededSudo(page, lang, requester);
     expect((await page.goto(`/admin/console/players?lang=${lang}`)).status()).toBe(200);
     await page.getByRole('link', {name: text('Weryfikacja sankcji', 'Sanction reviews')}).click();
     await expect(page).toHaveURL(new RegExp(`${path}\\?lang=${lang}$`));
+    await confirmReviewPassword(page, requester.password);
     await expect(page.getByText(text('Niedostępne', 'Unavailable'), {exact: true})).toBeVisible();
     const csrf = await page.locator(`${postForm} input[name=_csrf]`).inputValue();
     expect((await post(page, path, {
@@ -50,7 +67,6 @@ test('scoped staff review sanction apply and lift decisions', async ({page, brow
     })).status()).toBe(400);
 
     await seededLogin(other, lang, reviewer);
-    await seededSudo(other, lang, reviewer);
     for (const kind of ['ban', 'mute', 'jail']) {
       await page.goto(list);
       const expires = new Date(Date.now() + 3_600_000).toISOString().slice(0, 16);
@@ -68,12 +84,15 @@ test('scoped staff review sanction apply and lift decisions', async ({page, brow
         expect((await post(page, `${path}/${id}`, {_csrf: csrf, lang, action: 'approve', revision: '1'})).status()).toBe(403);
       }
       expect((await other.goto(detail.href)).status()).toBe(200);
+      if (kind === 'ban') await confirmReviewPassword(other, reviewer.password);
       await action(other, postForm);
       await expect(other.getByText(text('Zatwierdzono nałożenie na Platformie', 'Apply review approved')).first()).toBeVisible();
-      await page.reload();
+      if (kind === 'ban') await refreshReviewPassword(page, requester);
+      else await page.reload();
       await action(page, postForm, {reason: 'review'});
       await expect(page.getByText(text('Zniesienie oczekuje na weryfikację', 'Lift review pending')).first()).toBeVisible();
-      await other.reload();
+      if (kind === 'ban') await refreshReviewPassword(other, reviewer);
+      else await other.reload();
       await action(other, postForm);
       await expect(other.getByText(text('Zatwierdzono zniesienie na Platformie', 'Lift review approved')).first()).toBeVisible();
       await expect(other.getByText(text('Niedostępne', 'Unavailable'), {exact: true})).toBeVisible();

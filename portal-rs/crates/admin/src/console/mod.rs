@@ -12,6 +12,7 @@ mod locale;
 mod projection;
 mod sanctions;
 pub use remediation::Selection as RemediationSelection;
+pub use sanctions::SANCTION_REVIEW_CONFIRMATION_PATH;
 mod remediation;
 mod stored;
 pub use stored::StoredChannel;

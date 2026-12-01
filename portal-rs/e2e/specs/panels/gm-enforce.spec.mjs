@@ -536,15 +536,19 @@ test('Staff moderation publishes a password-confirmed Game sanction once', async
   expect((await post(page, target, input)).status()).toBe(403);
   expect(await query('SELECT 1 FROM support_enforcement_commands WHERE operation_id=$1', [operation])).toEqual([]);
 
-  const sudo = `/${lang}/account/sudo`;
-  await page.locator(`main a[href="${sudo}"]`).click();
+  const confirmation = page.locator('#game-sanction + p a');
+  const sudo = await confirmation.getAttribute('href');
+  expect(sudo).toBe(`/${lang}/admin/moderation/enforcement/confirm`);
+  await confirmation.click();
   const sudoForm = await formPayload(page.locator('form').filter({ has: page.locator('[name=current_password]') }));
   const confirmed = await post(page, sudoForm.target ?? sudo, {
     ...sudoForm.fields, current_password: staff.account.password,
   });
   expect(confirmed.status()).toBe(302);
-  expect(confirmed.headers()['location']).toBe(`/${lang}/account/security`);
-  expect((await page.goto(create)).status()).toBe(200);
+  const returnTo = confirmed.headers()['location'];
+  expect(returnTo).toBe(`${create}#game-sanction`);
+  expect((await page.goto(returnTo)).status()).toBe(200);
+  await expect(page).toHaveURL(new URL(returnTo, page.url()).href);
   input._csrf = (await formPayload(form)).fields._csrf;
   expect((await post(page, target, { ...input, _csrf: 'invalid' })).status()).toBe(403);
   expect((await post(page, target, input)).status()).toBe(303);

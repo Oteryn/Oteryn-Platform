@@ -8,6 +8,7 @@ use axum::{
     routing::get,
 };
 use fluent_bundle::{FluentBundle, FluentResource};
+use oteryn_admin::web::StaffPasswordReturn;
 use oteryn_identity::{
     accounts::Accounts,
     credentials::{self, Credentials, Outcome, PasswordChange},
@@ -92,9 +93,9 @@ fn configured_service(pool: sqlx::PgPool) -> Option<Credentials> {
 
 #[path = "staff_confirmation_http.rs"]
 mod staff_confirmation_http;
-use staff_confirmation_http::Destination;
 pub use staff_confirmation_http::{
     game_sanctions as game_sanction_confirmation_routes, roles as staff_confirmation_routes,
+    sanction_reviews as sanction_review_confirmation_routes,
 };
 
 /// Supply the real T16/T21 revoker at composition once those modules are integrated.
@@ -305,29 +306,31 @@ async fn show_sudo(
     Extension(lang): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     OriginalUri(uri): OriginalUri,
-    staff: Option<Extension<Destination>>,
+    staff: Option<Extension<StaffPasswordReturn>>,
 ) -> Result<Response, StatusCode> {
     let target = sudo_target(&uri, staff, lang)?;
     let back = (!target.account_default).then_some(target.destination);
-    page(lang, session, false, back).await
+    page(target.language, session, false, back).await
 }
 
 struct SudoTarget {
     destination: String,
     retry: String,
     account_default: bool,
+    language: Language,
 }
 
 fn sudo_target(
     uri: &axum::http::Uri,
-    staff: Option<Extension<Destination>>,
+    staff: Option<Extension<StaffPasswordReturn>>,
     lang: Language,
 ) -> Result<SudoTarget, StatusCode> {
-    if let Some(Extension(Destination(destination))) = staff {
+    if let Some(Extension(staff)) = staff {
         return Ok(SudoTarget {
-            destination: destination.to_owned(),
-            retry: uri.path().to_owned(),
+            destination: staff.destination,
+            retry: staff.retry.unwrap_or_else(|| uri.path().to_owned()),
             account_default: false,
+            language: staff.language.unwrap_or(lang),
         });
     }
     let (return_to, query, before) =
@@ -350,6 +353,7 @@ fn sudo_target(
         destination: device_page_path(return_to.path(lang.code()), before),
         retry,
         account_default: matches!(return_to, SudoReturn::Security),
+        language: lang,
     })
 }
 fn session_hash(headers: &HeaderMap) -> Option<Vec<u8>> {
@@ -459,7 +463,7 @@ async fn sudo(
     (Extension(session), Extension(limiter)): (Extension<BrowserSession>, Extension<RateLimiter>),
     oteryn_web::ratelimit::ClientSource(peer): oteryn_web::ratelimit::ClientSource,
     parts: axum::http::request::Parts,
-    staff: Option<Extension<Destination>>,
+    staff: Option<Extension<StaffPasswordReturn>>,
     Form(input): Form<Input>,
 ) -> Result<Response, StatusCode> {
     let target = sudo_target(&parts.uri, staff, lang)?;
@@ -468,7 +472,7 @@ async fn sudo(
         &session,
         peer,
         NamedPolicy::IdentitySecurityMutation,
-        lang,
+        target.language,
     )
     .await
     {
