@@ -365,7 +365,8 @@ class CustodyTests(unittest.TestCase):
                     return self.result()
 
                 with patch.object(SUP, 'invoke', side_effect=observations) as invoke, \
-                     patch.object(SUP, 'copy_certificate'), patch.object(SUP.signal, 'signal'), \
+                     patch.object(SUP, 'copy_certificate', return_value=None), \
+                     patch.object(SUP.signal, 'signal'), \
                      patch.object(SUP.time, 'sleep', side_effect=poll), patch.dict(SUP.os.environ), \
                      patch.object(SUP, 'wait_registration', return_value=False), \
                      patch.object(SUP, 'ops', side_effect=issue) as ops:

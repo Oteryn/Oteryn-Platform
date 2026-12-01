@@ -171,6 +171,77 @@ async fn account_is_idempotent_hashed_and_refuses_bad_input() -> TestResult {
 }
 
 #[tokio::test]
+async fn concurrent_account_seeds_return_the_winning_account() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    for (email, id, password_differs) in [
+        ("generated@example.invalid", None, false),
+        (
+            "explicit@example.invalid",
+            Some("019a0000-0000-7000-8000-00000000a003"),
+            false,
+        ),
+        ("conflicting@example.invalid", None, true),
+    ] {
+        let mut input = json!({"email": email, "password": PASSWORD});
+        if let Some(id) = id {
+            input["accountId"] = json!(id);
+        }
+        let mut replay = input.clone();
+        replay["email"] = json!(email.to_ascii_uppercase());
+        if password_differs {
+            replay["password"] = json!("a different password");
+        }
+
+        // Let both commands finish their initial lookup before either can insert.
+        let mut gate = db.pool.begin().await?;
+        sqlx::query("LOCK TABLE accounts IN SHARE MODE")
+            .execute(&mut *gate)
+            .await?;
+        let release = async {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let waiting = db
+                        .count(
+                            "SELECT count(*) FROM pg_locks WHERE relation = 'accounts'::regclass \
+                             AND mode = 'RowExclusiveLock' AND NOT granted",
+                        )
+                        .await?;
+                    if waiting == 2 {
+                        return Ok::<_, sqlx::Error>(());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await??;
+            gate.commit().await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let (first, second, released) = tokio::join!(
+            db.seed("account", input),
+            db.seed("account", replay),
+            release
+        );
+        released?;
+        if password_differs {
+            let error = SeedError::Conflict("account exists with a different password".into());
+            assert!(
+                matches!((&first, &second), (Ok(_), Err(err)) | (Err(err), Ok(_)) if *err == error)
+            );
+        } else {
+            let first = first?;
+            assert_eq!(first, second?);
+            if let Some(id) = id {
+                assert_eq!(first["accountId"], id);
+            }
+        }
+    }
+    assert_eq!(db.count("SELECT count(*) FROM accounts").await?, 3);
+    db.close().await
+}
+
+#[tokio::test]
 async fn world_and_native_client_are_idempotent_and_refuse_bad_input() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());
