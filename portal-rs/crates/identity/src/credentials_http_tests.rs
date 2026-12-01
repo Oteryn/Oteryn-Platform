@@ -86,7 +86,7 @@ async fn public_mfa_confirmation_flow() -> Result<(), Box<dyn std::error::Error>
         .await?
         .ok_or("PostgreSQL required")?;
     let service = configured_service(db.pool.clone()).ok_or("credentials configuration")?;
-    let app = crate::mfa_http::configured(router(service.clone()), db.pool.clone(), None)?;
+    let app = crate::mfa_http::configured(router(service.clone(), false), db.pool.clone(), None)?;
     let id: uuid::Uuid = sqlx::query_scalar(
         "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
          VALUES('mfa-return@example.test',$1,'active','pl',now()) RETURNING id",

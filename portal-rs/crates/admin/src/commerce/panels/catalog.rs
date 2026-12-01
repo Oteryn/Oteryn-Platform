@@ -471,9 +471,6 @@ async fn apply_activation(
     if generation != latest {
         return Err(Error::Conflict);
     }
-    if prior.as_deref() == Some(&revision) && decision == ActivationDecision::Request {
-        return Ok(None);
-    }
     let (bytes, imported_by): (Vec<u8>, Uuid) = sqlx::query_as(
         "SELECT canonical_bytes, imported_by FROM store_price_list_imports WHERE catalog_revision=$1",
     )
@@ -488,6 +485,9 @@ async fn apply_activation(
         return Err(Error::Forbidden);
     }
 
+    if prior.as_deref() == Some(&revision) && decision == ActivationDecision::Request {
+        return Ok(None);
+    }
     let ActivationDecision::Approve(id) = decision else {
         let id = Uuid::now_v7();
         let inserted = sqlx::query(

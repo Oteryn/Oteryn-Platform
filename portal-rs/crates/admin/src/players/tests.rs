@@ -2029,7 +2029,9 @@ async fn postgres_http_staff_assisted_email_change() {
         "OTERYN_MFA_KEY" => Some("ab".repeat(32)),
         _ => None,
     };
-    let app = http::configured_router_from(db.pool.clone(), &lookup).unwrap();
+    let app =
+        http::configured_router_from(db.pool.clone(), &lookup, |_| lookup("OTERYN_PUBLIC_ORIGIN"))
+            .unwrap();
     let cookie = staff_security_cookie(&db.pool, db.approver, 'b').await;
     let csrf = "a".repeat(64);
     for (locale, subject, intro) in [

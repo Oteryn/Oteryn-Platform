@@ -397,9 +397,13 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
             StatusCode::NOT_FOUND
         );
     }
-    if scenario == Some("appeals") {
-        browser_appeals(&pool, app.clone(), owner, staff, &cookie, &csrf).await?;
-        appeal_decision_race(&pool, app, owner, staff, sanction, &cookie, &csrf).await?;
+    if matches!(scenario, Some("appeals" | "appeal_versions")) {
+        if scenario == Some("appeal_versions") {
+            browser_appeal_versions(&pool, app, owner, staff, &cookie, &csrf).await?;
+        } else {
+            browser_appeals(&pool, app.clone(), owner, staff, &cookie, &csrf).await?;
+            appeal_decision_race(&pool, app, owner, staff, sanction, &cookie, &csrf).await?;
+        }
         pool.close().await;
         sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&root)

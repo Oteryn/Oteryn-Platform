@@ -9,10 +9,7 @@ use crate::commerce::{
     http::Locale,
 };
 use crate::{
-    commerce::{
-        audit_change::CommerceAudit,
-        http::StaffMutation,
-    },
+    commerce::{audit_change::CommerceAudit, http::StaffMutation},
     rbac::Permission,
     staff_actions::{self, Action, Error, Guard, StepUp},
 };
@@ -142,19 +139,17 @@ impl Payment {
     }
 
     fn refund_status(&self) -> Option<&'static str> {
-        Some(
-            match self.refund_state.as_deref() {
-                _ if self.refund_settled => "commerce-refund-done",
-                _ if self.refund_refused => "commerce-refund-refused",
-                Some("done") => "commerce-refund-dispatched",
-                _ if self.refund_exhausted => "commerce-refund-exhausted",
-                Some("refunding") => "commerce-refund-processing",
-                Some("pending") => "commerce-refund-queued",
-                _ if self.refund_requested => "commerce-refund-approval",
-                _ if self.state != "succeeded" => "commerce-refund-ineligible-state",
-                _ => return None,
-            },
-        )
+        Some(match self.refund_state.as_deref() {
+            _ if self.refund_settled => "commerce-refund-done",
+            _ if self.refund_refused => "commerce-refund-refused",
+            Some("done") => "commerce-refund-dispatched",
+            _ if self.refund_exhausted => "commerce-refund-exhausted",
+            Some("refunding") => "commerce-refund-processing",
+            Some("pending") => "commerce-refund-queued",
+            _ if self.refund_requested => "commerce-refund-approval",
+            _ if self.state != "succeeded" => "commerce-refund-ineligible-state",
+            _ => return None,
+        })
     }
 
     async fn refund_key(

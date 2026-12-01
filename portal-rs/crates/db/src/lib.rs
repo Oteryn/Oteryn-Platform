@@ -182,6 +182,27 @@ pub async fn migrate(pool: &PgPool) -> Result<(), MigrateError> {
         if applied.iter().any(|migration| migration.version == version) {
             continue;
         }
+        // Apply predecessors before inspecting or building this index. This
+        // also keeps the first index on the online path if the second was
+        // already built without a receipt.
+        migrator
+            .run_direct(Some(version - 1), connection, false)
+            .await?;
+        let migration = migrator
+            .iter()
+            .find(|migration| migration.version == version)
+            .ok_or(MigrateError::VersionMissing(version))?;
+        // Use the original index definition and retain its original checksum.
+        // Only the portal's execution of these two statements changes.
+        let definition = migration
+            .sql
+            .as_ref()
+            .strip_prefix("CREATE INDEX ")
+            .ok_or_else(|| {
+                sqlx::Error::Protocol(format!(
+                    "migration {version}: expected a CREATE INDEX statement for {index}"
+                ))
+            })?;
         let existing: Option<(bool, bool, String)> = sqlx::query_as(
             "SELECT i.indisvalid AND i.indisready,
                 i.indrelid = to_regclass(format('%I.%I', current_schema(), $2::text))
@@ -189,7 +210,7 @@ pub async fn migrate(pool: &PgPool) -> Result<(), MigrateError> {
                     AND i.indnkeyatts = 1 AND i.indnatts = 1 AND i.indoption[0] = 0
                     AND pg_get_indexdef(i.indexrelid, 1, true) = 'created_at'
                     AND pg_get_expr(i.indpred, i.indrelid) IS NOT DISTINCT FROM $3,
-                format('DROP INDEX %I.%I', current_schema(), c.relname)
+                format('DROP INDEX CONCURRENTLY %I.%I', current_schema(), c.relname)
              FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
              JOIN pg_am m ON m.oid = c.relam
              LEFT JOIN pg_opclass op ON op.oid = i.indclass[0]
@@ -200,7 +221,7 @@ pub async fn migrate(pool: &PgPool) -> Result<(), MigrateError> {
         .bind(predicate)
         .fetch_optional(&mut *connection)
         .await?;
-        match existing {
+        let needs_build = match existing {
             Some((_, false, _)) => {
                 return Err(sqlx::Error::Protocol(format!(
                     "migration {version}: index {index} has a different definition"
@@ -211,21 +232,23 @@ pub async fn migrate(pool: &PgPool) -> Result<(), MigrateError> {
                 sqlx::query(sqlx::AssertSqlSafe(drop_index))
                     .execute(&mut *connection)
                     .await?;
+                true
             }
-            Some((true, true, _)) => {
-                // The build finished before its migration receipt was written.
-                // Record the original checksum without rebuilding the index.
-                migrator
-                    .run_direct(Some(version - 1), connection, false)
-                    .await?;
-                let migration = migrator
-                    .iter()
-                    .find(|migration| migration.version == version)
-                    .ok_or(MigrateError::VersionMissing(version))?;
-                connection.skip(&migrator.table_name, migration).await?;
-            }
-            None => {}
+            Some((true, true, _)) => false,
+            None => true,
+        };
+        if needs_build {
+            // Concurrent index DDL must run outside a transaction. The
+            // session advisory lock still serializes portal migrators.
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "CREATE INDEX CONCURRENTLY {definition}"
+            )))
+            .execute(&mut *connection)
+            .await
+            .map_err(|error| MigrateError::ExecuteMigration(error, version))?;
         }
+        // A retry can record a completed build whose receipt was interrupted.
+        connection.skip(&migrator.table_name, migration).await?;
     }
     if !applied
         .iter()

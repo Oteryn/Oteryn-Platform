@@ -135,7 +135,11 @@ fn backend(pool: &PgPool, enabled: bool) -> Result<StaffSupport, String> {
 
 #[tokio::test]
 async fn postgres_configured_character_issuance_and_typed_appeals() -> TestResult {
-    with_database(character_issuance_and_appeals).await
+    with_schema(|pool| async move {
+        oteryn_db::migrate(&pool).await?;
+        character_issuance_and_appeals(&pool).await
+    })
+    .await
 }
 
 async fn character_issuance_and_appeals(pool: &PgPool) -> TestResult {
@@ -188,18 +192,30 @@ async fn character_issuance_and_appeals(pool: &PgPool) -> TestResult {
         expires_at: now + 600,
     };
     let mut tx = pool.begin().await?;
-    let disabled = enforcement::StaffIssuer {
+    let notifications = std::sync::Arc::new(oteryn_notify::Notifications {
         pool: pool.clone(),
-        profiles: Profiles::default(),
+        accounts: std::sync::Arc::new(oteryn_notify::DenyAccounts),
+        unsubscribe: oteryn_notify::Unsubscribe::new(
+            vec![1; 32],
+            "https://portal.example.test/unsubscribe".into(),
+        )
+        .map_err(|error| error.to_string())?,
+    });
+    let issuer = |profiles| {
+        enforcement::StaffIssuer::configured_from(
+            pool.clone(),
+            profiles,
+            notifications.clone(),
+            &|key| (key == "PORTAL_GAME_ENFORCEMENT_POLICY_REVISION").then(|| "1".into()),
+        )
+        .ok_or("staff issuer unavailable")
     };
+    let disabled = issuer(Profiles::default())?;
     assert_eq!(
         disabled.issue(&mut tx, context, operation, &sanction).await,
         Err(Error::NotFound)
     );
-    let issuer = enforcement::StaffIssuer {
-        pool: pool.clone(),
-        profiles: Profiles::parse(Some(r#"["MUTE"]"#))?,
-    };
+    let issuer = issuer(Profiles::parse(Some(r#"["MUTE"]"#))?)?;
     enforcement::lock_ownership(&mut tx)
         .await
         .map_err(|error| format!("character ownership fence: {error:?}"))?;

@@ -4429,6 +4429,20 @@ async fn reconcile_loads_charged_back_intent() {
     h.close().await;
 }
 
+fn reconciliation_review_app(h: &Harness) -> axum::Router {
+    router(
+        h.pool.clone(),
+        crate::web::PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        Session(h.actor, h.pool.clone()),
+        Authority(h.pool.clone()),
+        h.effects(),
+        flags(),
+    )
+}
+
 async fn payment_review_detail(app: &axum::Router, payment: Uuid) -> (String, String) {
     let response = app
         .clone()
@@ -4492,7 +4506,7 @@ async fn postgres_payment_review_shows_spent_browser_topup_debt() {
     .fetch_one(&h.pool)
     .await
     .unwrap();
-    let (html, _) = payment_review_detail(&payment_review_app(&h), payment).await;
+    let (html, _) = payment_review_detail(&reconciliation_review_app(&h), payment).await;
     assert!(
         html.contains("<dd>40 COINS</dd>"),
         "missing reviewed top-up debt"
@@ -4570,7 +4584,7 @@ async fn postgres_payment_review_sums_capture_debt_and_conflicts_after_repayment
     .fetch_one(&h.pool)
     .await
     .unwrap();
-    let app = payment_review_app(&h);
+    let app = reconciliation_review_app(&h);
     let (before, _) = payment_review_detail(&app, payment).await;
 
     repay_review_debt(&h, 20).await;

@@ -2829,6 +2829,20 @@ async fn token_retention_prunes_only_eligible_rows() -> TestResult {
     db.close().await
 }
 
+fn enforcement_test_exchange() -> [(&'static str, &'static str); 9] {
+    [
+        ("OTERYN_ENV", "testing"),
+        ("PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY", "oteryn:game:primary"),
+        ("PORTAL_GAME_RESTORE_NOTICE_IDENTITY", "restore.fixture.test"),
+        (enforcement::READER_IDENTITY, "reader.fixture.test"),
+        (enforcement::RESULTS_IDENTITY, "results.fixture.test"),
+        ("OTERYN_INTERNAL_TLS_BIND", "127.0.0.1:0"),
+        ("OTERYN_INTERNAL_TLS_CERT_FILE", "fixture-cert.pem"),
+        ("OTERYN_INTERNAL_TLS_KEY_FILE", "fixture-key.pem"),
+        ("OTERYN_INTERNAL_TLS_CLIENT_CA_FILE", "fixture-ca.pem"),
+    ]
+}
+
 #[tokio::test]
 async fn configured_enforcement_maintenance_runs_due_work() -> TestResult {
     use oteryn_support::sanctions::enforcement::{
@@ -2844,6 +2858,7 @@ async fn configured_enforcement_maintenance_runs_due_work() -> TestResult {
             .env("PORTAL_TEST_ENFORCEMENT_MAINTENANCE_CHILD", "1")
             .env("PORTAL_GAME_ENFORCEMENT_ENABLED", "true")
             .env("PORTAL_GAME_ENFORCEMENT_PROFILES", r#"["MUTE"]"#)
+            .envs(enforcement_test_exchange())
             .output()?;
         assert!(
             output.status.success(),
@@ -3054,18 +3069,10 @@ async fn configured_typed_expiry_waits_for_restore_without_a_staff_listener() ->
             .env_clear()
             .env("PORTAL_TEST_DATABASE_URL", database)
             .env(CHILD, "1")
-            .env("OTERYN_ENV", "testing")
             .env("PORTAL_GAME_ENFORCEMENT_ENABLED", "true")
             .env("PORTAL_GAME_ENFORCEMENT_PROFILES", r#"["MUTE"]"#)
+            .envs(enforcement_test_exchange())
             .env("PORTAL_GAME_RESTORE_NOTICE_ENABLED", "true")
-            .env("PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY", "oteryn:game:primary")
-            .env("PORTAL_GAME_RESTORE_NOTICE_IDENTITY", "restore.fixture.test")
-            .env(enforcement::READER_IDENTITY, "reader.fixture.test")
-            .env(enforcement::RESULTS_IDENTITY, "results.fixture.test")
-            .env("OTERYN_INTERNAL_TLS_BIND", "127.0.0.1:0")
-            .env("OTERYN_INTERNAL_TLS_CERT_FILE", "fixture-cert.pem")
-            .env("OTERYN_INTERNAL_TLS_KEY_FILE", "fixture-key.pem")
-            .env("OTERYN_INTERNAL_TLS_CLIENT_CA_FILE", "fixture-ca.pem")
             .output()?;
         assert!(
             output.status.success(),
@@ -3250,18 +3257,10 @@ async fn worker_expires_confirmed_sanctions_after_restore() -> TestResult {
         let output = std::process::Command::new(std::env::current_exe()?)
             .args(["--exact", TEST, "--nocapture"])
             .env(CHILD, "1")
-            .env("OTERYN_ENV", "testing")
             .env("PORTAL_GAME_ENFORCEMENT_ENABLED", "true")
             .env("PORTAL_GAME_ENFORCEMENT_PROFILES", r#"["MUTE"]"#)
+            .envs(enforcement_test_exchange())
             .env("PORTAL_GAME_RESTORE_NOTICE_ENABLED", "true")
-            .env("PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY", "oteryn:game:primary")
-            .env("PORTAL_GAME_RESTORE_NOTICE_IDENTITY", "restore.fixture.test")
-            .env(enforcement::READER_IDENTITY, "reader.fixture.test")
-            .env(enforcement::RESULTS_IDENTITY, "results.fixture.test")
-            .env("OTERYN_INTERNAL_TLS_BIND", "127.0.0.1:0")
-            .env("OTERYN_INTERNAL_TLS_CERT_FILE", "fixture-cert.pem")
-            .env("OTERYN_INTERNAL_TLS_KEY_FILE", "fixture-key.pem")
-            .env("OTERYN_INTERNAL_TLS_CLIENT_CA_FILE", "fixture-ca.pem")
             .output()?;
         assert!(
             output.status.success(),

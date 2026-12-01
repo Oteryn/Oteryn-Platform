@@ -1307,9 +1307,7 @@ async fn postgres_landing_reads_locked_day_across_utc_midnight() -> TestResult {
     };
 
     let mut publisher = db.pool.begin().await?;
-    db.service
-        .lock_publication_day(&mut publisher, db.today)
-        .await?;
+    Puzzles::lock_publication_day(&mut publisher, db.today).await?;
     let rollover = async {
         // A waiting reader has already sampled the date. Cross midnight before
         // releasing the publisher's lock so the card query runs on the next day.

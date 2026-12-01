@@ -126,7 +126,10 @@ async fn postgres_catalog_activation_requires_independent_approval_at_current_ge
     )));
 
     for (request, status) in [
-        (importer.approval("", first, 0, "new")?, StatusCode::FORBIDDEN),
+        (
+            importer.approval("", first, 0, "new")?,
+            StatusCode::FORBIDDEN,
+        ),
         (
             approver.approval("", "bad", 0, "new")?,
             StatusCode::UNPROCESSABLE_ENTITY,

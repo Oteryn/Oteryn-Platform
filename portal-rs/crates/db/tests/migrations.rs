@@ -286,6 +286,159 @@ async fn drop_migration_database(
     Ok(())
 }
 
+const INSERT_OPERATIONS_ACCOUNT: &str = "INSERT INTO accounts(email, password_hash, locale)
+     VALUES (uuidv7()::text || '@statistics.example.test', 'fixture', 'en')";
+const INSERT_OPERATIONS_LOGIN: &str = "INSERT INTO security_events(account_id, kind)
+     SELECT id, 'login_succeeded' FROM accounts";
+
+async fn migrate_while_writing(pool: &PgPool, insert: &'static str) -> TestResult {
+    use tokio::time::{Duration, sleep, timeout};
+
+    // Populate the table and then hold a separate writer open. The index
+    // operation must wait for it, but a second writer must still get through.
+    sqlx::query(insert).execute(pool).await?;
+    let mut writer = pool.begin().await?;
+    sqlx::query(insert).execute(&mut *writer).await?;
+    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *writer)
+        .await?;
+    timeout(Duration::from_secs(10), async {
+        tokio::try_join!(
+            async { Ok::<_, Box<dyn std::error::Error>>(migrate(pool).await?) },
+            async {
+                while !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                     WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(writer_pid)
+                .fetch_one(pool)
+                .await?
+                {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                let mut second_writer = pool.begin().await?;
+                sqlx::query("SET LOCAL lock_timeout = '1s'")
+                    .execute(&mut *second_writer)
+                    .await?;
+                sqlx::query(insert).execute(&mut *second_writer).await?;
+                second_writer.commit().await?;
+                writer.commit().await?;
+                Ok(())
+            },
+        )
+    })
+    .await??;
+    Ok(())
+}
+
+async fn assert_operations_indexes_installed(pool: &PgPool) -> TestResult {
+    let indexes: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_index WHERE indisvalid AND indisready
+         AND indexrelid IN ('accounts_operations_created_at'::regclass,
+                            'security_events_operations_login_created_at'::regclass)",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(indexes, 2);
+    // The stock SQLx migrator must accept the recorded versions and checksums.
+    MIGRATOR.run(pool).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_operations_indexes_allow_writes() -> TestResult {
+    let (root, pool, database) = create_migration_database().await?;
+    let result = async {
+        MIGRATOR.run_to(20261202101200, &pool).await?;
+        migrate_while_writing(&pool, INSERT_OPERATIONS_ACCOUNT).await?;
+        assert_operations_indexes_installed(&pool).await
+    }
+    .await;
+    drop_migration_database(root, pool, database).await?;
+    result
+}
+
+#[tokio::test]
+async fn invalid_operations_index_repair_allows_writes() -> TestResult {
+    let (root, pool, database) = create_migration_database().await?;
+    let result = async {
+        MIGRATOR.run_to(20261202101300, &pool).await?;
+        sqlx::query(INSERT_OPERATIONS_ACCOUNT)
+            .execute(&pool)
+            .await?;
+        let mut writer = pool.begin().await?;
+        sqlx::query(INSERT_OPERATIONS_LOGIN)
+            .execute(&mut *writer)
+            .await?;
+
+        // PostgreSQL commits the invalid catalog entry before waiting for
+        // existing writers. A timeout at that wait simulates an interrupted build.
+        let mut build = pool.acquire().await?;
+        build.close_on_drop();
+        sqlx::query("SET lock_timeout = '250ms'")
+            .execute(&mut *build)
+            .await?;
+        let error = sqlx::query(
+            "CREATE INDEX CONCURRENTLY security_events_operations_login_created_at
+             ON security_events (created_at) WHERE kind = 'login_succeeded'",
+        )
+        .execute(&mut *build)
+        .await
+        .err()
+        .ok_or("the first build must time out waiting for the writer")?;
+        assert_eq!(
+            error.as_database_error().and_then(|e| e.code()).as_deref(),
+            Some("55P03")
+        );
+        build.close().await?;
+        writer.commit().await?;
+        let valid: bool = sqlx::query_scalar(
+            "SELECT indisvalid FROM pg_index
+             WHERE indexrelid = 'security_events_operations_login_created_at'::regclass",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert!(!valid);
+
+        migrate_while_writing(&pool, INSERT_OPERATIONS_LOGIN).await?;
+        assert_operations_indexes_installed(&pool).await
+    }
+    .await;
+    drop_migration_database(root, pool, database).await?;
+    result
+}
+
+#[tokio::test]
+async fn operations_index_rollout_refuses_different_definition() -> TestResult {
+    let (root, pool, database) = create_migration_database().await?;
+    let result = async {
+        MIGRATOR.run_to(20261202101200, &pool).await?;
+        sqlx::query("CREATE INDEX accounts_operations_created_at ON accounts (updated_at)")
+            .execute(&pool)
+            .await?;
+        let error = migrate(&pool)
+            .await
+            .err()
+            .ok_or("a different index definition must be refused")?;
+        assert!(
+            error
+                .to_string()
+                .contains("accounts_operations_created_at has a different definition")
+        );
+        let untouched: bool = sqlx::query_scalar(
+            "SELECT pg_get_indexdef('accounts_operations_created_at'::regclass, 1, true) = 'updated_at'
+             AND NOT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = 20261202101300)",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert!(untouched);
+        Ok(())
+    }
+    .await;
+    drop_migration_database(root, pool, database).await?;
+    result
+}
+
 #[tokio::test]
 async fn all_migrations_apply_to_an_empty_database() -> TestResult {
     let (root, pool, database) = create_migration_database().await?;

@@ -1191,12 +1191,12 @@ fn support_routes(
     {
         return Ok(support);
     }
-    Ok(
-        support.merge(oteryn_admin::web::configured_enforcement_confirmation_guard(
+    Ok(support.merge(
+        oteryn_admin::web::configured_enforcement_confirmation_guard(
             credentials_http::enforcement_confirmation_routes(pool.clone()),
             pool,
-        )?),
-    )
+        )?,
+    ))
 }
 
 /// Last browser composition layer shares one validated policy across module adapters.
