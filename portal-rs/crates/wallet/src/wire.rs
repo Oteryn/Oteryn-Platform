@@ -13,6 +13,7 @@ use oteryn_internal_api::{
     canonical::{self, Value},
     coins_v2::{Call, Mutation, Route},
     guard::{self, Binding, Identity, IdentityMap, JsonRule, PublisherKey, RoutePolicy},
+    identity_config::{self, Shape},
 };
 use std::sync::Arc;
 
@@ -703,10 +704,10 @@ pub fn configured_router(pool: sqlx::PgPool) -> Router {
 pub fn identities(vars: Vec<(String, String)>) -> Result<IdentityMap, guard::ConfigError> {
     let mut bindings = Vec::new();
     let mut coins = false;
-    for (key, raw) in vars {
-        if oteryn_internal_api::identity_config::shape(key.as_str())
-            == Some(oteryn_internal_api::identity_config::Shape::Map)
-        {
+    for (key, raw, shape) in
+        identity_config::configured_purposes(vars.iter().map(|(key, value)| (key, value)))
+    {
+        if shape == Shape::Map {
             let Value::Object(members) =
                 canonical::decode(raw.as_bytes(), 131072, 4).map_err(|_| guard::ConfigError)?
             else {
@@ -725,12 +726,10 @@ pub fn identities(vars: Vec<(String, String)>) -> Result<IdentityMap, guard::Con
                     group: if own { GROUP.into() } else { key.clone() },
                 });
             }
-        } else if oteryn_internal_api::identity_config::shape(key.as_str())
-            == Some(oteryn_internal_api::identity_config::Shape::Single)
-        {
+        } else {
             bindings.push(Binding {
-                identity: Identity::san(&raw)?,
-                group: key,
+                identity: Identity::san(raw)?,
+                group: key.clone(),
             });
         }
     }

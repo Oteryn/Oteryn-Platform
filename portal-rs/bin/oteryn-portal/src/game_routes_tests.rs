@@ -1,7 +1,7 @@
 //! Composition tests: each mounted router answers through the internal-listener
 //! adapter only for its own identity, and is unavailable with its flag off.
-//! Guard tests use an unreachable pool. The restore round trip uses PostgreSQL
-//! to verify transactional state alongside the mounted responses.
+//! Guard tests use an unreachable pool. Snapshot and restore tests use
+//! PostgreSQL to verify transactional state alongside the mounted responses.
 use super::*;
 use axum::{
     http::{StatusCode, header},
@@ -11,7 +11,7 @@ use oteryn_internal_api::guard::VerifiedClient;
 use sqlx::postgres::PgPoolOptions;
 use std::time::Duration;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const AUTHORITY: &str = "oteryn:character-authority:primary";
 const COMMAND_A: &str = "char-authority-a.oteryn.internal";
@@ -876,15 +876,319 @@ async fn enforcement_routes_bind_their_two_identities_behind_their_flag() -> Tes
     Ok(())
 }
 
+const ANALYTICS_SAN: &str = "OTERYN_ADMIN_ANALYTICS_PEER_SAN";
+const ANALYTICS_INGEST: &str = "OTERYN_ADMIN_ANALYTICS_INGEST";
+const ANALYTICS_PRESENT: &str = "OTERYN_ADMIN_ANALYTICS_PRESENT";
+const ANALYTICS_PEER: &str = "game-admin-analytics";
+
+/// Use a child to give the production env-based router constructors one
+/// isolated startup configuration. Dispatch through the internal TLS adapter.
+async fn analytics_san_isolation(
+    name: &str,
+    path: &str,
+    peer: &str,
+    bad_input: StatusCode,
+    router: impl AsyncFnOnce(PgPool) -> TestResult<Router>,
+) -> TestResult {
+    const CONFIG: &str = "OTERYN_TEST_ANALYTICS_ISOLATION";
+    if let Ok(allowed) = std::env::var(CONFIG) {
+        let app = router(pool()?).await?;
+        let allowed = allowed.parse::<bool>()?;
+        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        assert_eq!(
+            status(&app, peer, path).await?,
+            if allowed { bad_input } else { unavailable },
+            "{path}",
+        );
+        let probe = Request::post(path)
+            .extension(VerifiedClient::from_verified_tls13_http11(Identity::san(
+                peer,
+            )?))
+            .extension(oteryn_internal_api::guard::PeerAdmissionProbe)
+            .body(Body::empty())?;
+        assert_eq!(
+            app.clone().oneshot(probe).await?.status(),
+            if allowed {
+                StatusCode::NO_CONTENT
+            } else {
+                unavailable
+            },
+        );
+        assert_eq!(
+            status(&app, STRANGER, path).await?,
+            if allowed {
+                StatusCode::UNAUTHORIZED
+            } else {
+                unavailable
+            },
+            "{path}"
+        );
+        return Ok(());
+    }
+
+    let (_, name) = name.split_once("::").ok_or("missing test module path")?;
+    for (ingest, present, san, premium_peer, allowed) in [
+        ("false", "false", "", PREMIUM, "true"),
+        ("false", "false", ANALYTICS_PEER, ANALYTICS_PEER, "true"),
+        ("true", "false", ANALYTICS_PEER, PREMIUM, "true"),
+        ("false", "true", ANALYTICS_PEER, PREMIUM, "true"),
+        ("true", "false", ANALYTICS_PEER, ANALYTICS_PEER, "false"),
+        ("false", "true", ANALYTICS_PEER, ANALYTICS_PEER, "false"),
+    ] {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", name, "--nocapture"])
+            .env_clear()
+            .envs([
+                (CONFIG, allowed),
+                ("OTERYN_ENV", "testing"),
+                ("PRODUCTS_ENTITLEMENTS_PREMIUM_SNAPSHOT_ENABLED", "true"),
+                (
+                    "PLATFORM_BUILD_REVISION",
+                    "0123456789abcdef0123456789abcdef01234567",
+                ),
+                (PREMIUM_IDENTITY, premium_peer),
+                ("OTERYN_ADMIN_PANEL", "true"),
+                ("OTERYN_ADMIN_HOST", "staff.test"),
+                (ANALYTICS_INGEST, ingest),
+                (ANALYTICS_PRESENT, present),
+                (ANALYTICS_SAN, san),
+                ("OTERYN_ADMIN_ANALYTICS_AUTHORITY", AUTHORITY),
+                ("OTERYN_ADMIN_ANALYTICS_PRIVACY", "test-policy"),
+                ("PORTAL_SANCTION_EXPORT_ENABLED", "true"),
+                ("PORTAL_SANCTION_EXPORT_IDENTITY", "sanctions.test"),
+                ("PORTAL_SECURITY_REVOCATION_EXPORT_ENABLED", "true"),
+                (
+                    "PORTAL_SECURITY_REVOCATION_EXPORT_IDENTITY",
+                    "revocations.test",
+                ),
+                ("PRODUCTS_ENTITLEMENTS_LOYALTY_STREAM_ENABLED", "true"),
+                (
+                    "PRODUCTS_ENTITLEMENTS_LOYALTY_STREAM_MTLS_CLIENT_IDENTITY",
+                    "loyalty-stream.test",
+                ),
+                ("PORTAL_COIN_TRANSFERS_ENABLED", "true"),
+                ("OTERYN_COINS_V2_WIRE", "true"),
+                ("PORTAL_GAME_COINS_IDENTITIES", r#"{"coins.test":[]}"#),
+            ])
+            .output()?;
+        let stdout = String::from_utf8(output.stdout)?;
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{path}, ingest={ingest}, present={present}, san={san:?}, premium_peer={premium_peer}:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn disabled_analytics_san_does_not_disable_premium() -> TestResult {
+    // The duplicate fixture deliberately uses the analytics SAN as Premium's
+    // configured identity, so use the exact identity of this startup profile.
+    let peer = std::env::var(PREMIUM_IDENTITY).unwrap_or_else(|_| PREMIUM.into());
+    analytics_san_isolation(
+        concat!(
+            module_path!(),
+            "::disabled_analytics_san_does_not_disable_premium"
+        ),
+        PREMIUM_PATH,
+        &peer,
+        StatusCode::BAD_REQUEST,
+        async |pool| {
+            let analytics = oteryn_admin::analytics::configured_router(pool.clone())?;
+            let app = mount(
+                analytics,
+                pool,
+                Environment::Testing,
+                Configuration::from_env()?,
+            )
+            .await;
+            let ingest = std::env::var(ANALYTICS_INGEST).as_deref() == Ok("true");
+            let collision = std::env::var(PREMIUM_IDENTITY).as_deref() == Ok(ANALYTICS_PEER);
+            for operation in ["page", "commit", "watermark"] {
+                let path = format!("/internal/v1/admin-analytics/{operation}");
+                let expected = if ingest && !collision {
+                    assert_eq!(
+                        status(&app, STRANGER, &path).await?,
+                        StatusCode::UNAUTHORIZED
+                    );
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                };
+                assert_eq!(status(&app, ANALYTICS_PEER, &path).await?, expected);
+            }
+            if std::env::var(ANALYTICS_PRESENT).as_deref() == Ok("false") {
+                for section in [
+                    "",
+                    "/creatures",
+                    "/activity",
+                    "/levels",
+                    "/health",
+                    "/economy",
+                ] {
+                    for suffix in ["", "/data"] {
+                        let request = Request::get(format!("/admin/analytics{section}{suffix}"))
+                            .header(header::HOST, "staff.test")
+                            .body(Body::empty())?;
+                        assert_eq!(
+                            app.clone().oneshot(request).await?.status(),
+                            StatusCode::NOT_FOUND
+                        );
+                    }
+                }
+            }
+            Ok(app)
+        },
+    )
+    .await
+}
+
+macro_rules! analytics_san_route_test {
+    ($name:ident, $path:expr, $peer:literal, $bad_input:ident, $router:path) => {
+        #[tokio::test]
+        async fn $name() -> TestResult {
+            analytics_san_isolation(
+                concat!(module_path!(), "::", stringify!($name)),
+                $path,
+                $peer,
+                StatusCode::$bad_input,
+                async |pool| Ok($router(pool)),
+            )
+            .await
+        }
+    };
+}
+
+analytics_san_route_test!(
+    disabled_analytics_san_does_not_disable_sanction_export,
+    oteryn_support::sanctions::export::PATH,
+    "sanctions.test",
+    BAD_REQUEST,
+    oteryn_support::sanctions::export::configured_router
+);
+analytics_san_route_test!(
+    disabled_analytics_san_does_not_disable_revocation_export,
+    oteryn_identity::security_revocations::PATH,
+    "revocations.test",
+    BAD_REQUEST,
+    oteryn_identity::security_revocations::configured_router
+);
+analytics_san_route_test!(
+    disabled_analytics_san_does_not_disable_loyalty_stream,
+    loyalty::stream::http::PATH,
+    "loyalty-stream.test",
+    BAD_REQUEST,
+    loyalty::stream::http::configured_router
+);
+analytics_san_route_test!(
+    disabled_analytics_san_does_not_disable_coins_v1,
+    "/internal/v1/coins/transfers",
+    "coins.test",
+    UNPROCESSABLE_ENTITY,
+    oteryn_wallet::wire::configured_router
+);
+analytics_san_route_test!(
+    disabled_analytics_san_does_not_disable_coins_v2,
+    "/internal/v2/coins/transfers",
+    "coins.test",
+    UNPROCESSABLE_ENTITY,
+    oteryn_wallet::wire::configured_router
+);
+
+#[tokio::test]
+async fn db_disabled_analytics_san_allows_premium_snapshots_to_commit_after_restart() -> TestResult
+{
+    use uuid::Uuid;
+
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await?;
+    let schema = format!("analytics_san_{}", Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await?;
+    let search_path = schema.clone();
+    let pool = PgPoolOptions::new()
+        .after_connect(move |conn, _| {
+            let path = search_path.clone();
+            Box::pin(async move {
+                sqlx::query("SELECT set_config('search_path', $1, false)")
+                    .bind(path)
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await?;
+    let result: TestResult = async {
+        oteryn_db::migrate(&pool).await?;
+        for locale in ["en", "pl"] {
+            let account = Uuid::now_v7();
+            sqlx::query("INSERT INTO accounts (id,email,password_hash,status,locale) VALUES ($1,$2,'test-only','active',$3)")
+                .bind(account)
+                .bind(format!("{locale}@example.invalid"))
+                .bind(locale)
+                .execute(&pool)
+                .await?;
+            sqlx::query("INSERT INTO premium_authority (account_id,authority_revision) VALUES ($1,7)")
+                .bind(account)
+                .execute(&pool)
+                .await?;
+            let request = serde_json::json!({
+                "schema": "oteryn.premium_snapshot_request.v1",
+                "account_id": account,
+                "nonce": "0123456789abcdef0123456789abcdef",
+            }).to_string();
+            let mut values = enabled();
+            values.insert(ANALYTICS_SAN.into(), String::new());
+
+            // Rebuild the router from startup settings before repeating the same
+            // request. Premium issues a fresh revision even for the same nonce.
+            for revision in [8, 9] {
+                let app = mount(
+                    Router::new(),
+                    pool.clone(),
+                    Environment::Testing,
+                    Configuration::new(values.clone())?,
+                ).await;
+                let (status, body) = call(&app, PREMIUM, PREMIUM_PATH, &request).await?;
+                if status != StatusCode::OK {
+                    return Err(format!("Premium snapshot returned {status} for {locale}").into());
+                }
+                let snapshot: serde_json::Value = serde_json::from_str(&body)?;
+                assert_eq!(snapshot["account_id"], account.to_string());
+                assert_eq!(snapshot["authority_revision"], revision);
+                assert_eq!(call(&app, ANALYTICS_PEER, PREMIUM_PATH, &request).await?.0, StatusCode::UNAUTHORIZED);
+                assert_eq!(call(&app, PREMIUM, PREMIUM_PATH, "not json").await?.0, StatusCode::BAD_REQUEST);
+
+                let committed: i64 = sqlx::query_scalar("SELECT authority_revision FROM premium_authority WHERE account_id=$1")
+                    .bind(account)
+                    .fetch_one(&pool)
+                    .await?;
+                assert_eq!(committed, revision);
+            }
+        }
+        Ok(())
+    }.await;
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
+    result
+}
+
 #[tokio::test]
 async fn global_registry_refuses_analytics_and_public_before_dispatch() -> TestResult {
     let mut values = enabled();
     values.remove("PORTAL_GAME_RESTORE_NOTICE_ENABLED");
-    values.insert(
-        "OTERYN_ADMIN_ANALYTICS_PEER_SAN".into(),
-        "game-admin-analytics".into(),
-    );
-    values.insert(PUBLIC_IDENTITY.into(), "game-admin-analytics".into());
+    values.insert(ANALYTICS_INGEST.into(), "true".into());
+    values.insert(ANALYTICS_SAN.into(), ANALYTICS_PEER.into());
+    values.insert(PUBLIC_IDENTITY.into(), ANALYTICS_PEER.into());
     let analytics = oteryn_admin::analytics::router(
         pool()?,
         oteryn_admin::analytics::Config {
@@ -949,10 +1253,8 @@ fn binary_configuration_refuses_store_with_unbound_restore() -> TestResult {
 #[test]
 fn global_registry_includes_control_agent_identities() -> TestResult {
     let mut values = Values::new();
-    values.insert(
-        "OTERYN_ADMIN_ANALYTICS_PEER_SAN".into(),
-        "game-admin-analytics".into(),
-    );
+    values.insert(ANALYTICS_INGEST.into(), "true".into());
+    values.insert(ANALYTICS_SAN.into(), ANALYTICS_PEER.into());
     values.insert(
         "PORTAL_ADMIN_CONTROL_AGENTS_JSON".into(),
         r#"[{"cn":"oteryn-admin-agent/agent-a","identity":{"san":"game-admin-analytics"}}]"#.into(),

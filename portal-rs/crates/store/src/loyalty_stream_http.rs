@@ -12,6 +12,7 @@ use http::{StatusCode, header};
 use oteryn_internal_api::{
     canonical::Value,
     guard::{self, IdentityMap, JsonRule, RoutePolicy},
+    identity_config::{self, Shape},
 };
 use std::{
     sync::{Arc, Mutex},
@@ -73,10 +74,8 @@ pub(super) fn identity_map(
     let mut bindings = Vec::new();
     // Match the internal identity configuration forms, including the coins SAN
     // map. Reuse across separately mounted route groups must also fail closed.
-    for (key, raw) in values {
-        if oteryn_internal_api::identity_config::shape(key.as_str())
-            == Some(oteryn_internal_api::identity_config::Shape::Map)
-        {
+    for (key, raw, shape) in identity_config::configured_purposes(values.iter()) {
+        if shape == Shape::Map {
             let Value::Object(members) =
                 oteryn_internal_api::canonical::decode(raw.as_bytes(), 131072, 4)
                     .map_err(|_| guard::ConfigError)?
@@ -94,9 +93,7 @@ pub(super) fn identity_map(
                     group: key.clone(),
                 });
             }
-        } else if oteryn_internal_api::identity_config::shape(key.as_str())
-            == Some(oteryn_internal_api::identity_config::Shape::Single)
-        {
+        } else {
             bindings.push(guard::Binding {
                 identity: guard::Identity::san(raw)?,
                 group: if key == "PRODUCTS_ENTITLEMENTS_LOYALTY_STREAM_MTLS_CLIENT_IDENTITY" {

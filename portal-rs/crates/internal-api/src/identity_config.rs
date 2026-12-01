@@ -4,6 +4,26 @@ pub enum Shape {
     Map,
     Single,
 }
+/// Authentication settings that participate in overlap checks for this
+/// startup snapshot. Analytics ignores its peer setting when both flags are off.
+pub fn configured_purposes<'a>(
+    values: impl Iterator<Item = (&'a String, &'a String)> + Clone,
+) -> impl Iterator<Item = (&'a String, &'a String, Shape)> {
+    let analytics_enabled = values.clone().any(|(key, value)| {
+        matches!(
+            key.as_str(),
+            "OTERYN_ADMIN_ANALYTICS_INGEST" | "OTERYN_ADMIN_ANALYTICS_PRESENT"
+        ) && value == "true"
+    });
+
+    values.filter_map(move |(key, value)| {
+        if key == "OTERYN_ADMIN_ANALYTICS_PEER_SAN" && !analytics_enabled {
+            return None;
+        }
+        shape(key).map(|shape| (key, value, shape))
+    })
+}
+
 /// Add new authentication settings here when wiring a purpose. Do not register
 /// metadata maps merely because their names end in `_IDENTITIES`.
 pub fn shape(key: &str) -> Option<Shape> {

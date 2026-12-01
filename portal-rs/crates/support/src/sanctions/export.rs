@@ -11,6 +11,7 @@ use axum::{
 use oteryn_internal_api::{
     canonical::{self, Value},
     guard::{self, Binding, Identity, IdentityMap, JsonRule, RoutePolicy},
+    identity_config::{self, Shape},
 };
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::{
@@ -40,10 +41,10 @@ impl Settings {
 pub fn identities(vars: Vec<(String, String)>) -> Result<IdentityMap, guard::ConfigError> {
     let mut bindings = Vec::new();
     let mut own = false;
-    for (key, raw) in vars {
-        if oteryn_internal_api::identity_config::shape(key.as_str())
-            == Some(oteryn_internal_api::identity_config::Shape::Map)
-        {
+    for (key, raw, shape) in
+        identity_config::configured_purposes(vars.iter().map(|(key, value)| (key, value)))
+    {
+        if shape == Shape::Map {
             let Value::Object(members) =
                 canonical::decode(raw.as_bytes(), 131072, 4).map_err(|_| guard::ConfigError)?
             else {
@@ -55,18 +56,16 @@ pub fn identities(vars: Vec<(String, String)>) -> Result<IdentityMap, guard::Con
                     group: key.clone(),
                 });
             }
-        } else if oteryn_internal_api::identity_config::shape(key.as_str())
-            == Some(oteryn_internal_api::identity_config::Shape::Single)
-        {
+        } else {
             let dedicated = key == "PORTAL_SANCTION_EXPORT_IDENTITY";
             own |= dedicated;
             // The trusted adapter extracts DNS SANs; require a DNS name here.
-            if dedicated && !dns_name(&raw) {
+            if dedicated && !dns_name(raw) {
                 return Err(guard::ConfigError);
             }
             bindings.push(Binding {
-                identity: Identity::san(&raw)?,
-                group: if dedicated { GROUP.into() } else { key },
+                identity: Identity::san(raw)?,
+                group: if dedicated { GROUP.into() } else { key.clone() },
             });
         }
     }

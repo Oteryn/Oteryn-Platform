@@ -36,9 +36,9 @@
 //! per Character Authority host, each value `[]`; those identities are bound to
 //! the command routes only, so every other route refuses them.
 //!
-//! Every authentication setting in `oteryn_internal_api::identity_config` takes
-//! part in one overlap check; a reused or malformed identity keeps every route
-//! here unavailable. Locator-to-node metadata is not an authentication setting.
+//! Authentication purposes in `oteryn_internal_api::identity_config` share one
+//! overlap check; a reused or malformed identity keeps every route here
+//! unavailable. Analytics participates when either analytics flag is enabled.
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -55,6 +55,7 @@ use oteryn_core::Environment;
 use oteryn_internal_api::{
     canonical::{self, Value},
     guard::{Binding, ConfigError, Identity, IdentityMap},
+    identity_config::{self, Shape},
 };
 use oteryn_playerdata::{journal, sessions};
 use oteryn_store::{delivery, loyalty, premium, premium::profile_b, purchase};
@@ -604,10 +605,8 @@ impl Routes {
 /// and participate in overlap checks without reaching any route here.
 fn bindings(values: &Values) -> Result<Vec<Binding>, ConfigError> {
     let mut bindings = Vec::new();
-    for (key, raw) in values {
-        if oteryn_internal_api::identity_config::shape(key.as_str())
-            == Some(oteryn_internal_api::identity_config::Shape::Map)
-        {
+    for (key, raw, shape) in identity_config::configured_purposes(values.iter()) {
+        if shape == Shape::Map {
             let Value::Object(members) =
                 canonical::decode(raw.as_bytes(), 131072, 4).map_err(|_| ConfigError)?
             else {
@@ -628,9 +627,7 @@ fn bindings(values: &Values) -> Result<Vec<Binding>, ConfigError> {
                     },
                 });
             }
-        } else if oteryn_internal_api::identity_config::shape(key.as_str())
-            == Some(oteryn_internal_api::identity_config::Shape::Single)
-        {
+        } else {
             let group = match key.as_str() {
                 RESTORE_IDENTITY => restore::GROUP,
                 SERVICES_IDENTITY => services::PROJECTION_GROUP,
