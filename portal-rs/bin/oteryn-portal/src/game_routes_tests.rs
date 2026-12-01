@@ -1305,3 +1305,55 @@ impl restore::EnforcementReconciliation for TestEnforcementReconciliation {
         })
     }
 }
+
+#[tokio::test]
+async fn documented_restore_environment_configures_guard_and_rate() -> TestResult {
+    let contract = include_str!(
+        "../../../../docs/contracts/OTERYN_V2_GAME_RESTORE_RECONCILIATION_CONTRACT.md"
+    );
+    let mut values: Values = contract
+        .lines()
+        .filter_map(|line| line.strip_prefix("export "))
+        .filter_map(|line| line.split_once('='))
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
+    assert_eq!(values.len(), 4);
+    let peer = values
+        .get(RESTORE_IDENTITY)
+        .ok_or("restore identity")?
+        .clone();
+    let notice = include_str!("../../../crates/characters/src/restore/fixtures/notice.json");
+    let wrong_source = notice.replace("oteryn-game-eu1", "other-game");
+    values.insert(
+        "PORTAL_GAME_RESTORE_NOTICE_REQUESTS_PER_MINUTE".into(),
+        "2".into(),
+    );
+    let router = app(&values).await?;
+    assert_eq!(
+        call(&router, STRANGER, RESTORE_PATH, notice).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(&router, &peer, RESTORE_PATH, &wrong_source).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        status(&router, &peer, RESTORE_PATH).await?,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        call(&router, &peer, RESTORE_PATH, notice).await?.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    values.insert(
+        "PORTAL_GAME_RESTORE_NOTICE_REQUESTS_PER_MINUTE".into(),
+        "601".into(),
+    );
+    assert_eq!(
+        call(&app(&values).await?, &peer, RESTORE_PATH, notice)
+            .await?
+            .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    Ok(())
+}

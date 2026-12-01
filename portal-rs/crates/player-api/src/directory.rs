@@ -180,7 +180,9 @@ impl Directory {
         .fetch_one(&mut *tx)
         .await?;
         let worlds = sqlx::query_as(
-            "SELECT w.id::text, w.name,
+            "SELECT w.id::text,
+                 CASE WHEN client_directory_world_name_valid(w.name) THEN w.name
+                      ELSE 'World ' || w.id::text END,
                  (SELECT coalesce(jsonb_agg(jsonb_build_object(
                      'id', c.channel_id, 'name', c.directory_name,
                      'pvp_type', c.directory_pvp_type, 'region', c.directory_region

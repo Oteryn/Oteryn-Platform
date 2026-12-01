@@ -147,6 +147,9 @@ struct Db {
 }
 impl Db {
     async fn new() -> Option<Self> {
+        Self::new_at(None).await
+    }
+    async fn new_at(version: Option<i64>) -> Option<Self> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("SKIPPED T30 PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return None;
@@ -177,7 +180,11 @@ impl Db {
             .connect(&url)
             .await
             .unwrap();
-        oteryn_db::migrate(&pool).await.unwrap();
+        if let Some(version) = version {
+            oteryn_db::MIGRATOR.run_to(version, &pool).await.unwrap();
+        } else {
+            oteryn_db::migrate(&pool).await.unwrap();
+        }
         let delivery = Delivery::new(pool.clone(), settings());
         Some(Self {
             pool,
@@ -1038,19 +1045,21 @@ async fn postgres_restore_selection_is_bounded_and_atomic() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let started = std::time::Instant::now();
     let Some(db) = Db::new().await else { return };
-    // Reopened operations already qualify without manufacturing receipts.
+    let mut first_receipt = None;
     for _ in 0..129 {
-        let (id, _, _) = db.seed(true).await;
-        sqlx::query("UPDATE store_operations SET state='REOPENED' WHERE operation_id=$1")
-            .bind(id)
-            .execute(&db.pool)
-            .await
-            .unwrap();
+        let (_, _, receipt) = db.seed(false).await;
+        db.delivery.receipt(&receipt).await.unwrap();
+        first_receipt.get_or_insert(receipt);
     }
     let mut tx = db.pool.begin().await.unwrap();
-    let result = db.delivery.reopen_in(&mut tx, Uuid::now_v7(), 7, 8).await;
+    let event = Uuid::now_v7();
+    let invalid = Delivery::new(db.pool.clone(), Settings::default());
+    assert_eq!(
+        invalid.reopen_in(&mut tx, event, 7, 8).await,
+        Err(Error::Unavailable)
+    );
+    assert_eq!(db.delivery.reopen_in(&mut tx, event, 7, 8).await, Ok(129));
     tx.rollback().await.unwrap();
-    assert_eq!(result, Err(Error::Unavailable));
     assert_eq!(db.count("store_reconcile_state").await, 0);
     let generation: String = sqlx::query_scalar(
         "SELECT new_recovery_generation::text FROM store_delivery_fence WHERE id=1",
@@ -1059,6 +1068,24 @@ async fn postgres_restore_selection_is_bounded_and_atomic() {
     .await
     .unwrap();
     assert_eq!(generation, "0");
+    let mut tx = db.pool.begin().await.unwrap();
+    assert_eq!(db.delivery.reopen_in(&mut tx, event, 7, 8).await, Ok(129));
+    tx.commit().await.unwrap();
+    assert_eq!(db.count("store_reconcile_state").await, 129);
+    assert_eq!(db.count("store_receipts").await, 129);
+    let reopened: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM store_operations WHERE state='REOPENED'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(reopened, 129);
+    let raw = first_receipt.unwrap();
+    assert_eq!(db.delivery.receipt(&raw).await, Err(Error::Conflict));
+    db.delivery
+        .receipt(&change(&raw, "recovery_generation", text("8")))
+        .await
+        .unwrap();
+    assert_eq!(db.count("store_receipts").await, 130);
     db.close().await;
     eprintln!(
         "PG postgres_restore_selection_is_bounded_and_atomic {:.3}s",
@@ -1109,5 +1136,39 @@ async fn acknowledged_notice_binds_new_store_receipts() {
         .receipt(&change(&raw, "recovery_generation", text("8")))
         .await
         .unwrap();
+    db.close().await;
+}
+
+#[tokio::test]
+async fn populated_upgrade_reopens_premature_acknowledgement_until_store_receipt() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::new_at(Some(20261201160000)).await.unwrap();
+    let (_, _, receipt) = db.seed(false).await;
+    db.delivery.receipt(&receipt).await.unwrap();
+    let event = Uuid::now_v7();
+    let previously_complete = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation,reopened_count,acknowledged_at)
+         VALUES($1,'{}','00000000000000000008',1,now()),($2,'{}','00000000000000000006',0,now())",
+    )
+    .bind(event).bind(previously_complete).execute(&db.pool).await.unwrap();
+    let mut tx = db.pool.begin().await.unwrap();
+    assert_eq!(db.delivery.reopen_in(&mut tx, event, 7, 8).await, Ok(1));
+    tx.commit().await.unwrap();
+
+    oteryn_db::migrate(&db.pool).await.unwrap();
+    let pending =
+        || async {
+            sqlx::query_scalar::<_, Uuid>(
+            "SELECT restore_event_id FROM character_restore_notices WHERE acknowledged_at IS NULL",
+        ).fetch_optional(&db.pool).await.unwrap()
+        };
+    assert_eq!(pending().await, Some(event));
+    assert_eq!(db.delivery.receipt(&receipt).await, Err(Error::Conflict));
+    db.delivery
+        .receipt(&change(&receipt, "recovery_generation", text("8")))
+        .await
+        .unwrap();
+    assert_eq!(pending().await, None);
     db.close().await;
 }
