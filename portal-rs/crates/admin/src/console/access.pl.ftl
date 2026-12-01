@@ -13,6 +13,7 @@ unavailable = Niedostępne
 submit = Wyświetl
 query = Początek nazwy postaci
 character = Identyfikator postaci
+character-world = Świat (opcjonalny przy jednym świecie)
 request = Identyfikator żądania (UUID)
 admin = Identyfikator administratora (UUID)
 operation = Operacja

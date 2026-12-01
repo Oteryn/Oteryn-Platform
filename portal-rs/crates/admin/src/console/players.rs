@@ -25,6 +25,8 @@ pub struct Input {
     pub q: Option<String>,
     pub character: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub world: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub remediation: Option<Selection>,
 }
 impl Input {
@@ -32,6 +34,14 @@ impl Input {
         language(self.lang.as_deref())?;
         if (self.q.is_some() && self.character.is_some())
             || (self.remediation.is_some() && (self.q.is_some() || self.character.is_some()))
+        {
+            return Err(Error::BadInput);
+        }
+        if let Some(world) = &self.world
+            && (self.character.is_none()
+                || world.trim().is_empty()
+                || world.len() > 256
+                || world.chars().any(char::is_control))
         {
             return Err(Error::BadInput);
         }
@@ -209,7 +219,30 @@ pub(crate) async fn view<B: Backend>(
             snapshot.observed_at,
             snapshot.request_id
         );
-        page.section(
+        if !dossier
+            && let Some(rows) = &snapshot.characters
+            && !rows.is_empty()
+        {
+            let can_open_dossier = state.backend.advertised("player.character.get").await;
+            page.character_links = rows
+                .iter()
+                .take(100)
+                .map(|c| {
+                    let label = format!("{} · {} · {} · {}", c.id, c.name, c.world, c.level);
+                    let target = Input {
+                        lang: Some(lang.to_owned()),
+                        character: Some(c.id.clone()),
+                        world: Some(c.world.clone()),
+                        ..Input::default()
+                    };
+                    let query = (can_open_dossier && target.validate().is_ok())
+                        .then(|| serde_urlencoded::to_string(&target).ok())
+                        .flatten();
+                    (label, query)
+                })
+                .collect();
+        } else {
+            page.section(
             "characters",
             snapshot.characters.map(|rows| {
                 rows.into_iter()
@@ -227,6 +260,7 @@ pub(crate) async fn view<B: Backend>(
                     .collect()
             }),
         );
+        }
         page.section("personal", Some(vec![tr(lang, "masked")]));
         let inventory = if dossier && state.backend.advertised("player.inventory.get").await {
             if let Some(snapshot) = state
@@ -324,6 +358,9 @@ pub(crate) async fn page<B: Backend>(
         return Err(Error::Denied);
     }
     let mut input = input;
+    if input.world.as_deref() == Some("") {
+        input.world = None;
+    }
     let lang = super::locale::select(input.lang.as_deref(), &headers).ok_or(Error::BadInput)?;
     input.lang = Some(lang.to_owned());
     let backend = if input.character.is_some() {
@@ -369,6 +406,7 @@ pub(super) async fn search<B: Backend>(
                 .to_owned(),
         ),
         character: None,
+        world: None,
         remediation: None,
     };
     let query = serde_urlencoded::to_string(&input).map_err(|_| Error::BadInput)?;

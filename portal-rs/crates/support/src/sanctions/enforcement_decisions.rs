@@ -327,6 +327,11 @@ impl Service {
         };
         let enabled = self.enforcement_profiles.enabled(profile);
         let prior = state.command_revision;
+        // A published restriction needs a matching Game revocation. Leave the
+        // decision and its appeal unchanged until this profile can dispatch.
+        if intent == Some(Intent::Revoke) && prior.is_some() && !enabled {
+            return Err(Error::Conflict);
+        }
         let dispatch =
             intent.filter(|intent| enabled && (*intent == Intent::Apply || prior.is_some()));
         if intent.is_some() {

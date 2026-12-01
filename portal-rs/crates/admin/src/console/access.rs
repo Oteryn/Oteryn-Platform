@@ -277,7 +277,7 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
                 self.session.as_ref(),
                 operation,
                 permission,
-                input.character.as_deref(),
+                Some(input),
                 params,
             )
             .await
@@ -581,6 +581,9 @@ pub(crate) struct Page {
     pub submit: String,
     pub query_label: String,
     pub character_label: String,
+    pub character_world_label: String,
+    pub characters_label: String,
+    pub character_links: Vec<(String, Option<String>)>,
     pub request_label: String,
     pub admin_label: String,
     pub operation_label: String,
@@ -617,6 +620,9 @@ impl Page {
             submit: tr(lang, "submit"),
             query_label: tr(lang, "query"),
             character_label: tr(lang, "character"),
+            character_world_label: tr(lang, "character-world"),
+            characters_label: tr(lang, "characters"),
+            character_links: vec![],
             request_label: tr(lang, "request"),
             admin_label: tr(lang, "admin"),
             operation_label: tr(lang, "operation"),

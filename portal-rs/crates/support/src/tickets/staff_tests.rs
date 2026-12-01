@@ -689,11 +689,14 @@ async fn report_closure_notes(
     owner: Uuid,
     report: Uuid,
 ) -> TestResult {
-    let atlas: Uuid = sqlx::query_scalar(
-        "INSERT INTO atlas_map_reports(account_id,x,y,floor,description) VALUES($1,1,2,7,'Trail marker') RETURNING id",
+    let atlas: Vec<Uuid> = sqlx::query_scalar(
+        "INSERT INTO atlas_map_reports(account_id,x,y,floor,description)
+         VALUES($1,1,2,7,'Trail marker'),($1,1,3,7,'Map marker') RETURNING id",
     )
-    .bind(owner).fetch_one(pool).await?;
-    for (id, clear) in [(report, false), (atlas, true)] {
+    .bind(owner)
+    .fetch_all(pool)
+    .await?;
+    for (id, clear) in [(report, false), (atlas[0], false), (atlas[1], true)] {
         let post = |token, form| {
             staff_post(
                 app.clone(),

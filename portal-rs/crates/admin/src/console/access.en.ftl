@@ -13,6 +13,7 @@ unavailable = Unavailable
 submit = View
 query = Character name prefix
 character = Character ID
+character-world = World (optional when only one is served)
 request = Request ID (UUID)
 admin = Admin ID (UUID)
 operation = Operation

@@ -440,8 +440,106 @@ async fn exercise_reads(
         assert!(audited, "ledger read must reference its verified query");
     }
     browser_get(&reads, cookie, "/admin/console/approvals?lang=en").await?;
+    multi_world_player_search(&reads, internal, cookie, &pool, agent_key).await?;
     Ok(())
 }
+async fn multi_world_player_search(
+    reads: &Router,
+    internal: &Router,
+    cookie: &str,
+    pool: &PgPool,
+    agent_key: &SigningKey,
+) -> Result<(), Box<dyn std::error::Error>> {
+    sqlx::query("UPDATE admin_control_agents SET served_worlds=ARRAY['world-a','world-b'],last_seen_at=now() WHERE agent_id='agent-a'")
+        .execute(pool).await?;
+    let form = browser_get(reads, cookie, "/admin/console/players?lang=en").await?;
+    let csrf = form
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .and_then(|value| value.split('"').next())
+        .ok_or_else(missing)?;
+    let response = reads
+        .clone()
+        .oneshot(
+            Request::post("/admin/console/players")
+                .header("host", "staff.test")
+                .header("origin", "https://staff.test")
+                .header("cookie", cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("_csrf={csrf}&q=Ranger&lang=en")))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let search_path = response.headers()["location"].to_str()?;
+    let queued = poll(internal).await?;
+    let [request] = queued.as_slice() else {
+        return Err(missing().into());
+    };
+    assert_eq!(request.operation, "player.search");
+    assert!(request.target.world_id.is_none());
+    answer(internal, agent_key, request.clone(), json!({
+        "players":[{"character_id":"c-2","name":"Verified Ranger","world_id":"world-b","level":10,"online":false}],
+        "next_cursor":null
+    })).await?;
+    let html = browser_get(reads, cookie, search_path).await?;
+    let path = "/admin/console/players?lang=en&character=c-2&world=world-b";
+    assert!(html.contains(&path.replace('&', "&amp;")));
+    assert!(html.contains("Verified Ranger"));
+    let wrong = browser_response(
+        reads,
+        cookie,
+        "/admin/console/players?character=c-2&world=unknown",
+    )
+    .await?;
+    assert_eq!(wrong.status(), StatusCode::BAD_REQUEST);
+    let malformed = browser_response(
+        reads,
+        cookie,
+        "/admin/console/players?q=Ranger&world=world-b",
+    )
+    .await?;
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    assert!(poll(internal).await?.is_empty());
+    browser_get(reads, cookie, path).await?;
+    let dossier = poll(internal).await?;
+    let [request] = dossier.as_slice() else {
+        return Err(missing().into());
+    };
+    assert_eq!(request.operation, "player.character.get");
+    assert_eq!(request.target.world_id.as_deref(), Some("world-b"));
+    answer(internal, agent_key, request.clone(), json!({
+        "character_id":"c-2","world_id":"world-b","name":"Verified Ranger","level":10,
+        "vocation":"ranger","skills":[],"position":{"x":1,"y":2,"z":3},"online":false,
+        "premium":false,"guild":null,"house":null,"bank_balance":"0","last_logins":[],"sanctions":[]
+    })).await?;
+    assert!(
+        browser_get(reads, cookie, path)
+            .await?
+            .contains("Verified Ranger")
+    );
+    let related = poll(internal).await?;
+    assert_eq!(related.len(), 2);
+    assert!(
+        related
+            .iter()
+            .all(|request| request.target.world_id.as_deref() == Some("world-b"))
+    );
+    for request in related {
+        let value = match request.operation.as_str() {
+            "player.inventory.get" => json!({"items":[],"stash_balances":[],"next_cursor":null}),
+            "sanction.list" => json!({"sanctions":[],"next_cursor":null}),
+            _ => return Err(missing().into()),
+        };
+        answer(internal, agent_key, request, value).await?;
+    }
+    sqlx::query(
+        "UPDATE admin_control_agents SET served_worlds=ARRAY['world-a'] WHERE agent_id='agent-a'",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 async fn stored_console_browser_query_verified_result_and_ownership(
     check_lifecycle: bool,
     check_correlation: bool,
@@ -476,7 +574,7 @@ async fn stored_console_browser_query_verified_result_and_ownership(
         not_after: i64::MAX,
     };
     let binding = crate::control_http::AgentBinding {
-        allowed_worlds: vec!["world-a".into()],
+        allowed_worlds: vec!["world-a".into(), "world-b".into()],
         allowed_nodes: vec![],
         agent_id: "agent-a".into(),
         identity: oteryn_internal_api::guard::Identity::san("agent-a.internal")?,
