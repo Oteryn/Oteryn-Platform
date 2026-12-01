@@ -15,6 +15,14 @@ const staffForm = (page, action) => page.locator(`main form:has(input[name=actio
 const playerForm = (page, action) => page.locator(`main form:has(button[name=action][value="${action}"])`);
 const ticketForm = (page, action) => page.locator(`main form[action$="/${action}"]`);
 
+async function expectRequestedAppealOptions(appeal, a) {
+  const status = appeal.locator('select[name=appeal_status]');
+  await expect(status.locator('option')).toHaveCount(4);
+  await expect(status.locator('option:checked')).toHaveAttribute('value', '');
+  await expect(status.locator('option:checked')).toHaveJSProperty('disabled', true);
+  await expect(status.locator('option:not([disabled])')).toHaveText([a.reviewing, a.accepted, a.rejected]);
+}
+
 async function openAccountLink(page, lang, path, name) {
   await open(page, `/${lang}/`);
   await expect(page.locator('#portal-header')).toHaveClass(/\bis-enhanced\b/);
@@ -285,13 +293,7 @@ test('moderator creates sanctions, revokes them, and adjudicates requested appea
           await labels(player, [message]);
           await staff.reload();
           await labels(staff, [a.appeal_status, a['appeal-requested'], a.appeal_outcome, a.appeal, a.public, message]);
-          const status = appeal.locator('select[name=appeal_status]');
-          await expect(status.locator('option')).toHaveCount(4);
-          await expect(status.locator('option[value=""]')).toBeDisabled();
-          await expect(status.locator('option:checked')).toHaveAttribute('value', '');
-          await expect(status.locator('option:not([disabled])')).toHaveText([
-            a.reviewing, a.accepted, a.rejected,
-          ]);
+          await expectRequestedAppealOptions(appeal, a);
           await submitForm(appeal, { appeal_status: 'reviewing', appeal_outcome: 'Review started' });
           await labels(staff, [a['appeal-reviewing'], 'Review started']);
           const [review] = await query('SELECT status, outcome FROM support_appeal_workflows WHERE sanction_id=$1', [id]);
@@ -306,6 +308,62 @@ test('moderator creates sanctions, revokes them, and adjudicates requested appea
         }
         await open(player, `${enforcement}/${id}`, 403);
       }
+    });
+  });
+});
+
+test('requested appeal review option reaches durable staff and player state', async ({ browser }, info) => {
+  const lang = info.project.metadata.locale;
+  const a = copy('moderation', lang);
+  await actor(browser, info, null, async (player, account) => {
+    await actor(browser, info, 'moderator', async staff => {
+      const now = Math.floor(Date.now() / 1000);
+      const reason = `Requested appeal review ${randomUUID()}`;
+      await open(staff, `${enforcement}/create`);
+      await submitForm(staffForm(staff, 'sanction'), {
+        target: account.id, category: 'warning', status: 'active', public_reason: reason,
+        moderator_notes: 'Internal note', effective_at: String(now - 60), expires_at: String(now + 3600),
+      });
+      const path = detail(staff);
+      const id = recordId(staff);
+      const playerList = `/${lang}/support/appeals`;
+      const playerPath = `${playerList}/${id}`;
+      await open(player, playerPath);
+      await submitForm(player.locator('main form'), { message: 'Please review this warning.' }, { status: 303 });
+      await open(staff, enforcement);
+      const link = staff.getByRole('link', { name: reason, exact: true });
+      await expect(link).toHaveAttribute('href', path);
+      await link.click();
+      await labels(staff, [a['appeal-requested']]);
+
+      const appeal = staffForm(staff, 'appeal');
+      await expectRequestedAppealOptions(appeal, a);
+      const outcome = 'Review started';
+      const decision = { appeal_status: 'reviewing', appeal_outcome: outcome };
+      const fields = await appeal.evaluate(form => Object.fromEntries(new FormData(form)));
+      const snapshot = () => query('SELECT status, outcome, version::int FROM support_appeal_workflows WHERE sanction_id=$1', [id]);
+      const requested = [{ status: 'requested', outcome: null, version: 2 }];
+      expect(await snapshot()).toEqual(requested);
+      await mutation(staff, path, { ...fields, ...decision, _csrf: 'invalid' }, 403);
+      expect(await snapshot()).toEqual(requested);
+      await mutation(staff, path, { ...fields, ...decision, appeal_status: 'requested' }, 422);
+      expect(await snapshot()).toEqual(requested);
+      const response = await submitForm(appeal, decision);
+      expect(response.headers().location).toBe(path);
+      await labels(staff, [a['appeal-reviewing'], outcome]);
+      const reviewed = [{ status: 'reviewing', outcome, version: 3 }];
+      expect(await snapshot()).toEqual(reviewed);
+      await mutation(staff, path, { ...fields, ...decision }, 409);
+      expect(await snapshot()).toEqual(reviewed);
+
+      await open(staff, `${enforcement}/appeals`);
+      await expect(staff.getByRole('link', { name: reason, exact: true })).toHaveAttribute('href', path);
+      await open(player, playerList);
+      const appealed = player.getByRole('link', { name: reason, exact: true });
+      await expect(appealed).toHaveAttribute('href', playerPath);
+      await appealed.click();
+      await labels(player, [a.reviewing, outcome]);
+      await open(player, path, 403);
     });
   });
 });
