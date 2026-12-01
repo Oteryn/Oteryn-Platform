@@ -2,8 +2,9 @@
 use super::*;
 use oteryn_admin::support::{
     Area, Backend, Command, EnforcementDetails, Error as StaffError, GameSanction,
-    GameSanctionIssuer, GameSanctionProfile, Message as StaffMessage, Record,
+    GameSanctionIssuer, GameSanctionProfile, Message as StaffMessage, Record, ReportDetails,
 };
+use oteryn_notify::EmailTemplate;
 use sqlx::Row;
 use std::{future::Future, pin::Pin};
 
@@ -158,6 +159,14 @@ impl GameSanctionIssuer for StaffSupport {
                 .game_policy_revision
                 .filter(|_| self.game_profiles.contains(&sanction.profile))
                 .ok_or(StaffError::NotFound)?;
+            if self
+                .sanctions
+                .replay_staff_issuance(tx, context, request_key, sanction)
+                .await
+                .map_err(enforcement_error)?
+            {
+                return Ok(());
+            }
             let profile = match sanction.profile {
                 GameSanctionProfile::Mute => Profile::Mute,
                 GameSanctionProfile::Jail => Profile::Jail,
@@ -247,7 +256,7 @@ impl Backend for StaffSupport {
             }
             Command::Moderate { .. } => {
                 let (owner, report_type): (Uuid, String) = sqlx::query_as(
-                    "SELECT q.reporter_account_id,q.report_type FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas' WHERE q.id=$1 AND ($2 OR p.forum_post_id IS NOT NULL)",
+                    "SELECT q.reporter_account_id,q.report_type FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas' WHERE q.id=$1 AND ($2 OR q.report_type='atlas' OR p.forum_post_id IS NOT NULL)",
                 )
                 .bind(id)
                 .bind(self.reports_enabled)
@@ -331,7 +340,7 @@ impl Backend for StaffSupport {
                 "SELECT id,lock_version,subject,status,NULL::text FROM tickets ORDER BY last_message_at DESC,id DESC LIMIT 30 OFFSET $1"
             }
             Area::Reports => {
-                "SELECT q.id,q.lock_version,q.target_reference,q.status,NULL::text FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas' WHERE ($2 OR p.forum_post_id IS NOT NULL) ORDER BY q.created_at DESC,q.id DESC LIMIT 30 OFFSET $1"
+                "SELECT q.id,q.lock_version,q.target_reference,q.status,NULL::text FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas' WHERE ($2 OR q.report_type='atlas' OR p.forum_post_id IS NOT NULL) ORDER BY q.created_at DESC,q.id DESC LIMIT 30 OFFSET $1"
             }
             Area::Enforcement => {
                 "SELECT id,lock_version,public_reason,status,appeal_status FROM support_staff_sanction_queue
@@ -361,6 +370,7 @@ impl Backend for StaffSupport {
                 messages: vec![],
                 next_message: None,
                 forum_post: None,
+                report: None,
                 enforcement: None,
             })
             .collect())
@@ -384,6 +394,7 @@ impl Backend for StaffSupport {
             return Ok(Record {
                 next_message,
                 forum_post: None,
+                report: None,
                 enforcement: None,
                 id: t.id,
                 version: t.lock_version,
@@ -402,7 +413,12 @@ impl Backend for StaffSupport {
         }
         let query = match area {
             Area::Reports => {
-                "SELECT q.id,q.lock_version,q.target_reference AS title,q.status,q.evidence_summary AS public_message,q.public_outcome,q.moderator_notes AS private_message,NULL::text AS appeal_status,p.forum_post_id FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas' WHERE q.id=$1 AND ($2 OR p.forum_post_id IS NOT NULL)"
+                "SELECT q.id,q.lock_version,q.target_reference AS title,q.status,q.evidence_summary AS public_message,q.public_outcome,q.moderator_notes AS private_message,NULL::text AS appeal_status,
+                    p.forum_post_id,q.category,a.world_version_id
+                 FROM support_report_queue q
+                 LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas'
+                 LEFT JOIN atlas_map_reports a ON a.id=q.id AND q.report_type='atlas'
+                 WHERE q.id=$1 AND ($2 OR q.report_type='atlas' OR p.forum_post_id IS NOT NULL)"
             }
             _ => {
                 "SELECT q.id,lock_version,q.public_reason AS title,status,message AS public_message,outcome AS public_outcome,
@@ -460,6 +476,14 @@ impl Backend for StaffSupport {
             };
             Ok(Record {
                 enforcement,
+                report: if area == Area::Reports {
+                    Some(ReportDetails {
+                        category: row.try_get("category")?,
+                        map_publication: row.try_get("world_version_id")?,
+                    })
+                } else {
+                    None
+                },
                 id: row.try_get("id")?,
                 version: row.try_get("lock_version")?,
                 title: row.try_get("title")?,
