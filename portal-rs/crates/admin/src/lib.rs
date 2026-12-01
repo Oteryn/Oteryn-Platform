@@ -40,6 +40,10 @@ mod newsletter;
 mod begin_guard_tests;
 
 #[cfg(test)]
+#[path = "../../../test-support/rate_clock.rs"]
+mod rate_clock;
+
+#[cfg(test)]
 pub mod test_staff;
 
 #[cfg(test)]

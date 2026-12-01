@@ -3,6 +3,7 @@ use super::{
     text,
 };
 use crate::{
+    rate_clock,
     rbac::{Authorizer, CheckContext, Permission},
     web::PortalIdentity,
 };
@@ -18,9 +19,6 @@ use std::{collections::BTreeSet, net::SocketAddr};
 use time::Duration;
 use tower::ServiceExt;
 use uuid::Uuid;
-
-#[path = "../../../../test-support/rate_clock.rs"]
-mod rate_clock;
 
 #[test]
 fn both_locales_define_the_same_labels() {

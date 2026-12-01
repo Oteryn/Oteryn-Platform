@@ -333,6 +333,7 @@ async fn rate_rows(pool: &PgPool) -> Result<Rows, StatusCode> {
         EXPORT_MINUTE_QUOTA,
         staff_quotas::INCIDENT_READ,
         staff_quotas::INCIDENT_CHANGE,
+        staff_quotas::STATUS_PUBLICATION,
         staff_quotas::CHARACTER_CASE_WRITE,
         staff_quotas::MAIL_OUTBOX_READ,
         staff_quotas::MAIL_OUTBOX_CHANGE,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::rate_clock;
 use axum::{
     body::{Body, to_bytes},
     http::Request,
@@ -550,6 +551,281 @@ async fn staff_quota_denials_appear_in_both_inventory_routes() -> TestResult {
             StatusCode::FORBIDDEN
         );
     }
+    drop(app);
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
+        .execute(&root)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn platform_status_publication_denials_appear_in_inventory() -> TestResult {
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let root = PgPool::connect(&url).await?;
+    let name = format!("status_quota_test_{}", uuid::Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&root)
+        .await?;
+    let options: sqlx::postgres::PgConnectOptions = url.parse()?;
+    let options = options
+        .database(&name)
+        .options([("search_path", "public,pg_catalog")]);
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_with(options.clone())
+        .await?;
+    oteryn_db::migrate(&pool).await?;
+    rate_clock::install(&pool).await?;
+
+    let actor: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('staff@status-quota.test','unused','active','en',now()) RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id)
+         SELECT $1,id FROM roles WHERE key='platform_admin'",
+    )
+    .bind(actor)
+    .execute(&pool)
+    .await?;
+    let (proof, cookie) = crate::test_staff::proof_with_cookie(&pool, actor).await?;
+    let csrf: String = sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+        .bind(proof.session_hash.as_slice())
+        .fetch_one(&pool)
+        .await?;
+
+    let compose = |pool: &PgPool, enabled: bool| -> TestResult<Router> {
+        let lookup = |key: &str| match key {
+            "OTERYN_ADMIN_PANEL" => Some(enabled.to_string()),
+            "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+            "OTERYN_MFA_KEY" => Some("19".repeat(32)),
+            _ => None,
+        };
+        let identity = web::PortalIdentity::configured_from(pool.clone(), &lookup);
+        Ok(web::router(
+            pool.clone(),
+            web::config_from(&lookup)?,
+            identity.clone(),
+            identity,
+        )
+        .merge(crate::status::configured_router_from(
+            pool.clone(),
+            &lookup,
+        )?)
+        .merge(operations_router(
+            pool.clone(),
+            IngestAvailability(false),
+            &lookup,
+        )?)
+        .layer(Extension(oteryn_web::ratelimit::RateLimiter::new(
+            pool.clone(),
+        ))))
+    };
+    let get = |path: &str, lang: &str| {
+        Request::get(path)
+            .header(
+                header::HOST,
+                if path.starts_with("/admin") {
+                    "staff.test"
+                } else {
+                    "portal.test"
+                },
+            )
+            .header(header::COOKIE, &cookie)
+            .header(header::ACCEPT_LANGUAGE, lang)
+            .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [192, 0, 2, 18],
+                49152,
+            ))))
+            .body(Body::empty())
+    };
+    let post = |app: &Router,
+                path: &str,
+                lang: &str,
+                key: uuid::Uuid,
+                token: &str,
+                fields: &str| {
+        let request = Request::post(format!("{path}?lang={lang}"))
+            .header(header::HOST, "staff.test")
+            .header(header::COOKIE, &cookie)
+            .header(header::ORIGIN, "https://staff.test")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "_csrf={token}&publication_key={key}&message_pl=Komunikat&message_en=Notice&{fields}"
+            )));
+        let app = app.clone();
+        async move { Ok::<_, Box<dyn std::error::Error>>(app.oneshot(request?).await?) }
+    };
+    let html_path = ROUTES[1].0;
+    let csv_path = ROUTES[2].0;
+    let incidents = "/admin/status/incidents";
+    let create = "scope=&severity=major&title_pl=Przerwa&title_en=Outage";
+    let disabled = compose(&pool, false)?;
+    for path in ["/admin", "/admin/status", html_path, csv_path] {
+        assert_eq!(
+            disabled.clone().oneshot(get(path, "en")?).await?.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(
+        post(
+            &disabled,
+            incidents,
+            "en",
+            uuid::Uuid::now_v7(),
+            &csrf,
+            create
+        )
+        .await?
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    let public = disabled.oneshot(get("/en/status", "en")?).await?;
+    assert_eq!(public.status(), StatusCode::OK);
+    let public = to_bytes(public.into_body(), 256 * 1024).await?;
+    assert!(!std::str::from_utf8(&public)?.contains("href=\"/admin"));
+    let app = compose(&pool, true)?;
+    assert_eq!(
+        post(
+            &app,
+            incidents,
+            "en",
+            uuid::Uuid::now_v7(),
+            "bad-token",
+            create
+        )
+        .await?
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(&app, incidents, "en", uuid::Uuid::nil(), &csrf, create)
+            .await?
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    let first_key = uuid::Uuid::now_v7();
+    let first = post(&app, incidents, "en", first_key, &csrf, create).await?;
+    assert_eq!(first.status(), StatusCode::SEE_OTHER);
+    let incident: uuid::Uuid =
+        sqlx::query_scalar("SELECT result_id FROM status_publications WHERE publication_key=$1")
+            .bind(first_key)
+            .fetch_one(&pool)
+            .await?;
+    let location = format!("/admin/status?lang=en#incident-{incident}");
+    assert_eq!(first.headers()[header::LOCATION], location);
+    let update = format!("{incidents}/{incident}/update");
+    let resolve = format!("{incidents}/{incident}/resolve");
+    let maintenance = "/admin/status/maintenance";
+    let maintenance_fields: String = sqlx::query_scalar(
+        "SELECT 'scope=&starts_at=' || to_char(now() AT TIME ZONE 'UTC' + interval '1 day', 'YYYY-MM-DD\"T\"HH24:MI')
+         || '&ends_at=' || to_char(now() AT TIME ZONE 'UTC' + interval '25 hours', 'YYYY-MM-DD\"T\"HH24:MI')",
+    ).fetch_one(&pool).await?;
+    for (path, fields) in [(update.as_str(), ""); 8].into_iter().chain([
+        (resolve.as_str(), ""),
+        (incidents, create),
+        (maintenance, &maintenance_fields),
+    ]) {
+        let response = post(&app, path, "pl", uuid::Uuid::now_v7(), &csrf, fields).await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "{path}");
+    }
+    let open: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM status_incidents WHERE resolved_at IS NULL")
+            .fetch_one(&pool)
+            .await?;
+    let update = format!("{incidents}/{open}/update");
+    let resolve = format!("{incidents}/{open}/resolve");
+    let refused_key = uuid::Uuid::now_v7();
+    for (path, fields, lang) in [
+        (incidents, create, "en"),
+        (&update, "", "pl"),
+        (&resolve, "", "en"),
+        (maintenance, &maintenance_fields, "pl"),
+    ] {
+        let response = post(&app, path, lang, refused_key, &csrf, fields).await?;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
+        assert_eq!(response.headers()[header::RETRY_AFTER], "60");
+        assert_eq!(response.headers()[header::CONTENT_LANGUAGE], lang);
+    }
+    let replay = post(&app, incidents, "en", first_key, &csrf, create).await?;
+    assert_eq!(replay.status(), StatusCode::SEE_OTHER);
+    assert_eq!(replay.headers()[header::LOCATION], location);
+    let publications_and_audit: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM status_publications),
+                (SELECT count(*) FROM audit_log WHERE actor=$1 AND action LIKE 'status.%')",
+    )
+    .bind(actor)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(publications_and_audit, (12, 12));
+    drop(app);
+    pool.close().await;
+
+    // Fresh connections and a new router must see the denial as well as the policy.
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_with(options)
+        .await?;
+    let app = compose(&pool, true)?;
+    for (lang, title) in [("en", "Rate limits"), ("pl", "Limity żądań")] {
+        let home = app.clone().oneshot(get("/admin", lang)?).await?;
+        assert_eq!(home.status(), StatusCode::OK);
+        let home = to_bytes(home.into_body(), 256 * 1024).await?;
+        assert!(std::str::from_utf8(&home)?.contains(&format!("href=\"{html_path}\"")));
+        let html = app.clone().oneshot(get(html_path, lang)?).await?;
+        assert_eq!(html.status(), StatusCode::OK);
+        let html = to_bytes(html.into_body(), 256 * 1024).await?;
+        let html = std::str::from_utf8(&html)?;
+        assert!(html.contains(&format!("<h1>{title}</h1>")));
+        assert!(html.contains(&format!("href=\"{csv_path}\"")));
+        assert!(html.contains(
+            "<th scope=\"row\">platform-status-publication</th><td>12</td><td>60</td><td>1</td>"
+        ));
+        let csv = app.clone().oneshot(get(csv_path, lang)?).await?;
+        assert_eq!(csv.status(), StatusCode::OK);
+        let csv = to_bytes(csv.into_body(), 16 * 1024).await?;
+        let csv = std::str::from_utf8(&csv)?;
+        assert!(
+            csv.lines()
+                .any(|line| line == "platform-status-publication,12,60,1")
+        );
+        assert!(
+            csv.lines()
+                .any(|line| line == "world-incident-change,30,60,0")
+        );
+    }
+
+    sqlx::query("UPDATE audit_rate_clock SET instant=pg_catalog.statement_timestamp() + interval '61 seconds'")
+        .execute(&pool).await?;
+    assert_eq!(
+        post(&app, incidents, "en", refused_key, &csrf, create)
+            .await?
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    let retried: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM status_publications WHERE actor_id=$1 AND publication_key=$2)",
+    )
+    .bind(actor)
+    .bind(refused_key)
+    .fetch_one(&pool)
+    .await?;
+    assert!(retried);
+
+    sqlx::query("UPDATE audit_rate_clock SET instant=instant + interval '1 hour'")
+        .execute(&pool)
+        .await?;
+    let csv = app.clone().oneshot(get(csv_path, "en")?).await?;
+    assert_eq!(csv.status(), StatusCode::OK);
+    let csv = to_bytes(csv.into_body(), 16 * 1024).await?;
+    assert!(
+        std::str::from_utf8(&csv)?
+            .lines()
+            .any(|line| line == "platform-status-publication,12,60,0")
+    );
+
     drop(app);
     pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))

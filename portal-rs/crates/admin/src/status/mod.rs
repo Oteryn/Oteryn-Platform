@@ -102,7 +102,14 @@ fn failure(error: Error, lang: &str) -> Response {
 
 /// Mount both public and staff endpoints; staff routes use the shared panel boundary.
 pub fn configured_router(db: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
-    Ok(public::router(db.clone()).merge(staff::router(db)?))
+    configured_router_from(db, &|key| std::env::var(key).ok())
+}
+
+pub(crate) fn configured_router_from(
+    db: PgPool,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    Ok(public::router(db.clone()).merge(staff::router(db, lookup)?))
 }
 
 #[cfg(test)]

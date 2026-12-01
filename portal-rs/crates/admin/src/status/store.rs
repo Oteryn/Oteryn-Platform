@@ -1,6 +1,7 @@
 use crate::{
     audit::{self, AuditContext, Entry},
     rbac::{self, CheckContext, MutationCheck, Permission},
+    staff_quotas::STATUS_PUBLICATION,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -12,7 +13,6 @@ use uuid::Uuid;
 const MAX_OPEN_INCIDENTS: i64 = 50;
 const MAX_MAINTENANCE_WINDOWS: i64 = 100;
 const MAX_TIMELINE_ENTRIES: i16 = 100;
-const PUBLICATIONS_PER_MINUTE: i64 = 12;
 pub const HISTORY_PAGE_SIZE: usize = 20;
 
 #[derive(Debug, thiserror::Error)]
@@ -254,7 +254,23 @@ pub async fn mutate(
     .bind(context.account)
     .fetch_one(&mut *tx)
     .await?;
-    if recent >= PUBLICATIONS_PER_MINUTE {
+    let (policy, limit) = STATUS_PUBLICATION;
+    if recent >= limit {
+        // The rolling quota counts successful publications. Record only the
+        // denial here, once per actor and minute for the staff inventory.
+        sqlx::query(
+            "INSERT INTO web_rate_limits
+             (limiter_name, key_hash, window_start, count, limit_threshold, denied)
+             VALUES ($1, sha256(uuid_send($2)), date_trunc('minute', statement_timestamp()),
+                     $3::bigint + 1, $3, true)
+             ON CONFLICT (limiter_name, key_hash, window_start) DO NOTHING",
+        )
+        .bind(policy)
+        .bind(context.account)
+        .bind(limit)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         return Err(Error::Limited);
     }
     let (id, before, after) = match command {

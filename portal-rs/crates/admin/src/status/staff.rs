@@ -22,8 +22,12 @@ use serde::Deserialize;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-pub(super) fn router(db: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
-    let guard = |router, permission| web::configured_guard(router, db.clone(), permission);
+pub(super) fn router(
+    db: PgPool,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    let guard =
+        |router, permission| web::configured_guard_from(router, db.clone(), permission, lookup);
     Ok(guard(
         Router::new()
             .route("/admin/status", get(page))
