@@ -8,6 +8,8 @@ use crate::{
     TopUpJob, core::identifier,
 };
 
+const TOP_UP_ATTEMPTS: i32 = 10;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebhookOutcome {
     Applied,
@@ -21,6 +23,7 @@ pub struct Payments<P, A> {
     provider: P,
     accounts: A,
     flags: PaymentFlags,
+    browser_top_up_recovery: bool,
     browser_refunds: bool,
     native_refunds: bool,
 }
@@ -56,6 +59,7 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             provider,
             accounts,
             flags,
+            browser_top_up_recovery: browser_test_wallet_enabled(),
             browser_refunds: browser_refunds_enabled(),
             native_refunds: native_test_refunds_enabled(),
         }
@@ -281,8 +285,8 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
         Err(Error::IllegalTransition)
     }
 
-    /// A duplicate event is a no-op, including concurrent deliveries. Validation, state change,
-    /// invoice and outbox enqueue either all commit or all roll back.
+    /// Validation, state change, invoice and enqueue are atomic. A duplicate event
+    /// preserves settlement and can recover a stranded browser top-up once.
     pub async fn webhook(&self, body: &[u8], signature: &[u8]) -> Result<WebhookOutcome, Error> {
         self.enabled()?;
         if body.len() > 65536 {
@@ -325,6 +329,16 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
         {
             return Err(Error::InvalidInput);
         }
+        let delivery = TopUpJob {
+            intent_id: event.intent_id,
+            account_id,
+            amount,
+            currency,
+        };
+        let recover_browser_top_up = self.browser_top_up_recovery
+            && self.provider.name() == "test"
+            && event.state == IntentState::Succeeded;
+        let current = IntentState::parse(row.try_get("state")?)?;
         if inserted == 0 {
             let same: bool = sqlx::query_scalar("SELECT intent_id=$3 AND state=$4 AND (browser_reversal_digest IS NULL OR browser_reversal_digest=$5)
                  FROM payment_events WHERE provider=$1 AND provider_event_id=$2")
@@ -333,6 +347,9 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
                 .fetch_one(&mut *tx).await?;
             if !same {
                 return Err(Error::InvalidInput);
+            }
+            if recover_browser_top_up && current == IntentState::Succeeded {
+                redrive_browser_top_up(&mut tx, &delivery).await?;
             }
             tx.commit().await?;
             return Ok(WebhookOutcome::Replay);
@@ -358,7 +375,7 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
         } else {
             (false, false)
         };
-        IntentState::parse(row.try_get("state")?)?.transition(event.state)?;
+        current.transition(event.state)?;
         let state = if browser_reversal {
             self.accounts.refund_state_in(&mut tx, account_id).await
         } else {
@@ -368,6 +385,11 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             Ok(AccountState::Active) => {}
             Ok(_) => return Err(Error::AccountDenied),
             Err(_) => return Err(Error::Unavailable),
+        }
+        if recover_browser_top_up
+            && let Some((checkout, false)) = reserved_browser_top_up(&mut tx, &delivery).await?
+        {
+            link_browser_top_up(&mut tx, checkout, delivery.intent_id).await?;
         }
         if event.state == IntentState::Succeeded {
             let coins: Option<i64> = sqlx::query_scalar(
@@ -396,21 +418,15 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             .await?;
         if event.state == IntentState::Succeeded {
             sqlx::query("INSERT INTO invoices (id,intent_id,account_id,amount,currency) VALUES ($1,$2,$3,$4,$5)")
-                .bind(oteryn_core::new_id()).bind(event.intent_id).bind(account_id).bind(amount).bind(&currency).execute(&mut *tx).await?;
-            let payload = serde_json::to_string(&TopUpJob {
-                intent_id: event.intent_id,
-                account_id,
-                amount,
-                currency,
-            })
-            .map_err(|_| Error::InvalidInput)?;
+                .bind(oteryn_core::new_id()).bind(event.intent_id).bind(account_id).bind(amount).bind(&delivery.currency).execute(&mut *tx).await?;
+            let payload = serde_json::to_string(&delivery).map_err(|_| Error::InvalidInput)?;
             outbox::enqueue(
                 &mut tx,
                 "wallet.top_up",
                 &payload,
                 &event.intent_id.to_string(),
                 outbox::OffsetDateTime::now_utc(),
-                10,
+                TOP_UP_ATTEMPTS,
             )
             .await?;
         }
@@ -419,9 +435,105 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
     }
 }
 
+/// Resolve the reserved checkout with the original intent lock retained.
+async fn reserved_browser_top_up(
+    db: &mut sqlx::PgConnection,
+    delivery: &TopUpJob,
+) -> Result<Option<(Uuid, bool)>, Error> {
+    Ok(sqlx::query_as(
+        "SELECT t.operation_id, t.payment_intent_id IS NOT NULL FROM store_web_topups t
+         WHERE t.intended_payment_intent_id=$1 AND t.account_id=$2
+           AND t.minor_units=$3 AND t.currency=$4
+           AND (t.payment_intent_id IS NULL OR t.payment_intent_id=$1)
+           AND NOT EXISTS (
+               SELECT 1 FROM store_web_topups other
+               WHERE other.payment_intent_id=$1 AND other.operation_id<>t.operation_id
+           )
+         FOR UPDATE OF t",
+    )
+    .bind(delivery.intent_id)
+    .bind(delivery.account_id)
+    .bind(delivery.amount)
+    .bind(&delivery.currency)
+    .fetch_optional(db)
+    .await?)
+}
+
+async fn link_browser_top_up(
+    db: &mut sqlx::PgConnection,
+    checkout: Uuid,
+    intent: Uuid,
+) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE store_web_topups SET payment_intent_id=$2, updated_at=now() WHERE operation_id=$1",
+    )
+    .bind(checkout)
+    .bind(intent)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Recover the original job from the verified settlement under the intent lock.
+async fn redrive_browser_top_up(
+    db: &mut sqlx::PgConnection,
+    delivery: &TopUpJob,
+) -> Result<(), Error> {
+    let Some((checkout, linked)) = reserved_browser_top_up(db, delivery).await? else {
+        return Ok(());
+    };
+    if approved_refund_in(db, delivery.intent_id).await? {
+        return Ok(());
+    }
+    let key = delivery.intent_id.to_string();
+    let payload = serde_json::to_string(delivery).map_err(|_| Error::InvalidInput)?;
+    // Extend the original budget once. Keeping attempts monotonic fences a
+    // worker whose lease expired before the replay.
+    let job: Option<Uuid> = sqlx::query_scalar(
+        "UPDATE outbox SET state='pending', max_attempts=max_attempts+$7,
+                           run_after=now(), last_error=NULL, updated_at=now()
+         WHERE kind='wallet.top_up' AND idempotency_key=$1::uuid::text AND state='dead'
+           AND attempts=max_attempts AND max_attempts=$7 AND payload=$5::text::jsonb
+           AND (NOT $6 OR last_error='top-up checkout missing')
+           AND NOT EXISTS (SELECT 1 FROM wallet_operations WHERE id=$1)
+           AND EXISTS (
+               SELECT 1 FROM invoices
+               WHERE intent_id=$1 AND account_id=$2 AND amount=$3 AND currency=$4
+           )
+         RETURNING id",
+    )
+    .bind(delivery.intent_id)
+    .bind(delivery.account_id)
+    .bind(delivery.amount)
+    .bind(&delivery.currency)
+    .bind(payload)
+    .bind(linked)
+    .bind(TOP_UP_ATTEMPTS)
+    .fetch_optional(&mut *db)
+    .await?;
+    if let Some(job) = job {
+        if !linked {
+            link_browser_top_up(db, checkout, delivery.intent_id).await?;
+        }
+        sqlx::query(
+            "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+             VALUES(NULL,'wallet.top_up.redriven',$1,'null',
+                    jsonb_build_object('job',$2::uuid),$2)",
+        )
+        .bind(key)
+        .bind(job)
+        .execute(db)
+        .await?;
+    }
+    Ok(())
+}
+
 fn browser_refunds_enabled() -> bool {
-    oteryn_wallet::coin_maturity_enabled()
-        && std::env::var("OTERYN_ENV").as_deref() == Ok("testing")
+    oteryn_wallet::coin_maturity_enabled() && browser_test_wallet_enabled()
+}
+
+fn browser_test_wallet_enabled() -> bool {
+    std::env::var("OTERYN_ENV").as_deref() == Ok("testing")
         && std::env::var("OTERYN_SHOP_TEST_PAYMENTS_ENABLED").as_deref() == Ok("true")
         && std::env::var("OTERYN_WALLET_ENABLED").as_deref() == Ok("true")
 }
@@ -596,12 +708,10 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn verified_browser_refund_binds_receipt_and_recovers_spent_credit_as_debt()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn browser_test_pool() -> Result<(PgPool, PgPool, String), Box<dyn std::error::Error>> {
         let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
         let admin = PgPool::connect(&url).await?;
-        let schema = format!("browser_reversal_{}", Uuid::now_v7().simple());
+        let schema = format!("browser_payment_{}", Uuid::now_v7().simple());
         sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await?;
@@ -622,6 +732,13 @@ mod tests {
             .connect(&url)
             .await?;
         oteryn_db::migrate(&pool).await?;
+        Ok((pool, admin, schema))
+    }
+
+    #[tokio::test]
+    async fn verified_browser_refund_binds_receipt_and_recovers_spent_credit_as_debt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (pool, admin, schema) = browser_test_pool().await?;
         let provider = TestProvider::new(&[42; 32])?;
         let mut payments = Payments::new(
             pool.clone(),
@@ -741,6 +858,179 @@ mod tests {
         assert_eq!(oteryn_wallet::outstanding_debt(&mut tx, payer).await?, 0);
         tx.commit().await?;
         assert_eq!(wallet.wallet(payer).await?.available, 5);
+
+        pool.close().await;
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&admin)
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn signed_browser_success_recovers_original_dead_top_up_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (pool, admin, schema) = browser_test_pool().await?;
+        let provider = TestProvider::new(&[42; 32])?;
+        let mut payments = Payments::new(
+            pool.clone(),
+            provider.clone(),
+            Active,
+            PaymentFlags { enabled: true },
+        );
+        let payer = Uuid::now_v7();
+        let amount = Amount {
+            minor_units: 149,
+            currency: "EUR".into(),
+        };
+
+        for legacy in [true, false] {
+            // The old process accepted success before the checkout linked the intent.
+            payments.browser_top_up_recovery = !legacy;
+            let intent = payments.create_intent(payer, amount.clone()).await?;
+            sqlx::query(
+                "INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,
+                     minor_units,currency,intended_payment_intent_id)
+                 VALUES($1,$2,'test-package',25,$3,$4,$1)",
+            )
+            .bind(intent.id)
+            .bind(payer)
+            .bind(amount.minor_units)
+            .bind(&amount.currency)
+            .execute(&pool)
+            .await?;
+            let event = PaymentEvent {
+                event_id: Uuid::now_v7().to_string(),
+                intent_id: intent.id,
+                provider_reference: intent.provider_reference,
+                amount: amount.clone(),
+                state: IntentState::Succeeded,
+            };
+            let body = serde_json::to_vec(&event)?;
+            let signature = provider.sign(&body)?;
+            assert_eq!(
+                payments.webhook(&body, &signature).await?,
+                WebhookOutcome::Applied
+            );
+            let key = intent.id.to_string();
+            let original_job: Uuid = sqlx::query_scalar(
+                "SELECT id FROM outbox WHERE kind='wallet.top_up' AND idempotency_key=$1",
+            )
+            .bind(&key)
+            .fetch_one(&pool)
+            .await?;
+
+            if legacy {
+                sqlx::query("UPDATE outbox SET attempts=max_attempts-1 WHERE id=$1")
+                    .bind(original_job)
+                    .execute(&pool)
+                    .await?;
+                let expired = outbox::claim(&pool, 1, 60)
+                    .await?
+                    .pop()
+                    .ok_or("original delivery was not claimed")?;
+                assert_eq!(expired.id, original_job);
+                assert!(
+                    outbox::finish(&pool, &expired, Some("top-up checkout missing"), false).await?
+                );
+                assert!(outbox::claim(&pool, 1, 60).await?.is_empty());
+
+                // A signed replay while disabled still leaves the dead job alone.
+                assert_eq!(
+                    payments.webhook(&body, &signature).await?,
+                    WebhookOutcome::Replay
+                );
+                assert!(outbox::claim(&pool, 1, 60).await?.is_empty());
+                payments.browser_top_up_recovery = true;
+                assert!(matches!(
+                    payments.webhook(&body, &[0; 32]).await,
+                    Err(Error::BadSignature)
+                ));
+                assert!(outbox::claim(&pool, 1, 60).await?.is_empty());
+
+                // A valid signature cannot requeue a job whose payload names another account.
+                let payload: String =
+                    sqlx::query_scalar("SELECT payload::text FROM outbox WHERE id=$1")
+                        .bind(original_job)
+                        .fetch_one(&pool)
+                        .await?;
+                sqlx::query("UPDATE outbox SET payload=jsonb_set(payload,'{account_id}',to_jsonb($2::uuid)) WHERE id=$1")
+                    .bind(original_job).bind(Uuid::now_v7()).execute(&pool).await?;
+                assert_eq!(
+                    payments.webhook(&body, &signature).await?,
+                    WebhookOutcome::Replay
+                );
+                assert!(outbox::claim(&pool, 1, 60).await?.is_empty());
+                sqlx::query("UPDATE outbox SET payload=$2::text::jsonb WHERE id=$1")
+                    .bind(original_job)
+                    .bind(payload)
+                    .execute(&pool)
+                    .await?;
+
+                assert_eq!(
+                    payments.webhook(&body, &signature).await?,
+                    WebhookOutcome::Replay
+                );
+                let redriven = outbox::claim(&pool, 1, 60)
+                    .await?
+                    .pop()
+                    .ok_or("signed replay left the original job dead")?;
+                assert_eq!(redriven.id, original_job);
+                assert_eq!(redriven.attempts, expired.attempts + 1);
+                assert!(!outbox::finish(&pool, &expired, None, false).await?);
+
+                // Exhaust redrive without a credit and confirm the same replay is bounded.
+                assert!(outbox::finish(&pool, &redriven, Some("temporary error"), false).await?);
+                sqlx::query(
+                    "UPDATE outbox SET attempts=max_attempts-1, run_after=now() WHERE id=$1",
+                )
+                .bind(original_job)
+                .execute(&pool)
+                .await?;
+                let final_attempt = outbox::claim(&pool, 1, 60)
+                    .await?
+                    .pop()
+                    .ok_or("last redrive attempt was not claimed")?;
+                assert!(
+                    outbox::finish(
+                        &pool,
+                        &final_attempt,
+                        Some("top-up checkout missing"),
+                        false
+                    )
+                    .await?
+                );
+                assert_eq!(
+                    payments.webhook(&body, &signature).await?,
+                    WebhookOutcome::Replay
+                );
+                assert!(outbox::claim(&pool, 1, 60).await?.is_empty());
+                let audits: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM audit_log WHERE action='wallet.top_up.redriven' AND request_id=$1",
+                )
+                .bind(original_job)
+                .fetch_one(&pool)
+                .await?;
+                assert_eq!(audits, 1);
+            }
+
+            let linked: Option<Uuid> = sqlx::query_scalar(
+                "SELECT payment_intent_id FROM store_web_topups WHERE operation_id=$1",
+            )
+            .bind(intent.id)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(linked, Some(intent.id));
+            let (events, invoices, jobs): (i64, i64, i64) = sqlx::query_as(
+                "SELECT (SELECT count(*) FROM payment_events WHERE intent_id=$1),
+                        (SELECT count(*) FROM invoices WHERE intent_id=$1),
+                        (SELECT count(*) FROM outbox WHERE kind='wallet.top_up' AND payload->>'intent_id'=$2)",
+            )
+            .bind(intent.id)
+            .bind(&key)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!((events, invoices, jobs), (1, 1, 1));
+        }
 
         pool.close().await;
         sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
