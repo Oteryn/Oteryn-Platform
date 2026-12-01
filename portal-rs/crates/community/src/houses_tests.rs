@@ -11,6 +11,7 @@ use oteryn_internal_api::{
 use tower::ServiceExt;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 const WORLD: &str = "01934f10-7c02-7001-805b-3b1122334401";
+const HOUSE_KEY: &str = "oteryn:content.house.example_shop";
 
 async fn register_world(db: &PgPool) -> Result<(), sqlx::Error> {
     sqlx::query("INSERT INTO world_status(id,name) VALUES ($1::uuid,'First World')")
@@ -75,6 +76,251 @@ async fn get(app: Router, path: &str) -> Response {
     app.oneshot(Request::get(path).body(Body::empty()).unwrap())
         .await
         .unwrap()
+}
+
+fn with_chrome(app: Router, db: PgPool, registry: oteryn_ui::Registry) -> Router {
+    app.layer(axum::middleware::from_fn_with_state(
+        oteryn_web::chrome::Shell {
+            registry,
+            sessions: oteryn_web::session::SessionLayer::new(db),
+        },
+        oteryn_web::chrome::middleware,
+    ))
+}
+
+async fn browser_get(
+    app: &Router,
+    path: &str,
+    status: StatusCode,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(path)
+                .header(header::ACCEPT, "text/html")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), status, "{path}");
+    Ok(String::from_utf8(
+        to_bytes(response.into_body(), 100_000).await?.to_vec(),
+    )?)
+}
+
+fn language_link<'a>(html: &'a str, lang: &str) -> &'a str {
+    let (before, _) = html
+        .split_once(&format!(r#"" lang="{lang}" hreflang="{lang}""#))
+        .unwrap();
+    before.rsplit_once(r#"href=""#).unwrap().1
+}
+
+#[tokio::test]
+async fn postgres_house_language_switch_keeps_validated_world() -> TestResult {
+    const SECOND: &str = "01934f10-7c02-7001-805b-3b1122334402";
+    let d = crate::audit06_test_db::Database::new().await?;
+    register_world(&d.db).await?;
+    sqlx::query("INSERT INTO world_status(id,name) VALUES ($1::uuid,'Second World')")
+        .bind(SECOND)
+        .execute(&d.db)
+        .await?;
+    let app = with_chrome(
+        app(d.db.clone(), true),
+        d.db.clone(),
+        oteryn_ui::Registry::default(),
+    );
+    let scoped = format!("/houses?world={WORLD}");
+    let unavailable = browser_get(
+        &app,
+        &format!("/en{scoped}"),
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await?;
+
+    let raw = snapshot(1, 1, VACANT);
+    let second = raw
+        .replace(WORLD, SECOND)
+        .replace("Example Shop", "Other Shop");
+    for snapshot in [raw, second] {
+        assert_eq!(
+            send(app.clone(), "house", snapshot, true).await.status(),
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        send(app.clone(), "watermark", watermark(1, now()), true)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    let detail = format!("/houses/{HOUSE_KEY}?world={WORLD}");
+    for (lang, other) in [("en", "pl"), ("pl", "en")] {
+        let listing = browser_get(&app, &format!("/{lang}{scoped}"), StatusCode::OK).await?;
+        let switch = language_link(&listing, other);
+        assert_eq!(switch, format!("/{other}{scoped}"));
+        let translated = browser_get(&app, switch, StatusCode::OK).await?;
+        assert!(translated.contains(&format!(r#"<html lang="{other}""#)));
+        assert!(translated.contains(&format!(r#"value="{WORLD}" selected"#)));
+        assert!(translated.contains("Example Shop"));
+        assert!(!translated.contains("Other Shop"));
+        assert!(translated.contains(&format!(r#"href="/{other}{detail}""#)));
+
+        let house = browser_get(&app, &format!("/{other}{detail}"), StatusCode::OK).await?;
+        let switch = language_link(&house, lang);
+        assert_eq!(switch, format!("/{lang}{detail}"));
+        let translated = browser_get(&app, switch, StatusCode::OK).await?;
+        assert!(translated.contains("Example Shop"));
+        assert!(!translated.contains("Other Shop"));
+        assert!(translated.contains(&format!(r#"href="/{lang}{scoped}""#)));
+
+        let unfiltered =
+            browser_get(&app, &format!("/{lang}/houses?world="), StatusCode::OK).await?;
+        assert_eq!(
+            language_link(&unfiltered, other),
+            format!("/{other}/houses")
+        );
+        assert!(unfiltered.contains("Other Shop"));
+        for (world, status) in [
+            ("invalid", StatusCode::BAD_REQUEST),
+            (
+                "01934f10-7c02-7001-805b-3b1122334403",
+                StatusCode::NOT_FOUND,
+            ),
+        ] {
+            let rejected =
+                browser_get(&app, &format!("/{lang}/houses?world={world}"), status).await?;
+            assert!(!language_link(&rejected, other).contains("?world="));
+        }
+    }
+    let unprefixed = browser_get(&app, &scoped, StatusCode::OK).await?;
+    assert_eq!(language_link(&unprefixed, "en"), format!("/en{scoped}"));
+    assert_eq!(language_link(&unavailable, "pl"), format!("/pl{scoped}"));
+    sqlx::query("DELETE FROM world_status WHERE id=$1::uuid")
+        .bind(WORLD)
+        .execute(&d.db)
+        .await?;
+    browser_get(
+        &app,
+        language_link(&unprefixed, "en"),
+        StatusCode::NOT_FOUND,
+    )
+    .await?;
+    d.close().await
+}
+
+#[tokio::test]
+async fn postgres_house_language_switch_detail_requires_validated_world() -> TestResult {
+    let d = crate::audit06_test_db::Database::new().await?;
+    register_world(&d.db).await?;
+    let app = with_chrome(
+        app(d.db.clone(), true),
+        d.db.clone(),
+        oteryn_ui::Registry::default(),
+    );
+    let detail = format!("/houses/{HOUSE_KEY}?world={WORLD}");
+    let unavailable = browser_get(
+        &app,
+        &format!("/en{detail}"),
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await?;
+    assert_eq!(language_link(&unavailable, "pl"), format!("/pl{detail}"));
+
+    // Simulate an unavailable world catalogue independently of the house feed.
+    sqlx::query("ALTER TABLE world_status RENAME TO unavailable_world_status")
+        .execute(&d.db)
+        .await?;
+    for (lang, other) in [("en", "pl"), ("pl", "en")] {
+        let unavailable = browser_get(
+            &app,
+            &format!("/{lang}{detail}"),
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+        .await?;
+        let switch = language_link(&unavailable, other);
+        assert_eq!(switch, format!("/{other}/houses"));
+        browser_get(&app, switch, StatusCode::SERVICE_UNAVAILABLE).await?;
+    }
+    d.close().await
+}
+
+#[tokio::test]
+async fn postgres_house_language_switch_preserves_world_on_missing_detail() -> TestResult {
+    let d = crate::audit06_test_db::Database::new().await?;
+    register_world(&d.db).await?;
+    let app = with_chrome(
+        app(d.db.clone(), true),
+        d.db.clone(),
+        oteryn_ui::Registry::default(),
+    );
+    assert_eq!(
+        send(app.clone(), "watermark", watermark(1, now()), true)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let detail = format!("/houses/{HOUSE_KEY}?world={WORLD}");
+    for (lang, other) in [("en", "pl"), ("pl", "en")] {
+        let unavailable =
+            browser_get(&app, &format!("/{lang}{detail}"), StatusCode::NOT_FOUND).await?;
+        let switch = language_link(&unavailable, other);
+        assert_eq!(switch, format!("/{other}{detail}"));
+        browser_get(&app, switch, StatusCode::NOT_FOUND).await?;
+    }
+    d.close().await
+}
+
+#[tokio::test]
+async fn disabled_house_language_switch_leaves_the_catalogue() -> TestResult {
+    const CASE: &str = "HOUSES_LANGUAGE_SWITCH_DISABLED_TEST";
+    if std::env::var_os(CASE).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "houses::houses_tests::disabled_house_language_switch_leaves_the_catalogue",
+            ])
+            .env(CASE, "true")
+            .env("OTERYN_ENV", "testing")
+            .env("PORTAL_PUBLIC_PROJECTIONS_ENABLED", "true")
+            .env("PORTAL_HOUSES_SERVING_ENABLED", "false")
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return Ok(());
+    }
+
+    let db = PgPool::connect_lazy("postgres://localhost/unused")?;
+    let mut registry = oteryn_ui::Registry::default();
+    crate::navigation::register(&mut registry);
+    let home = || async {
+        Html("<!doctype html><html><head></head><body><main>Home</main></body></html>")
+    };
+    let app = with_chrome(
+        configured_router(db.clone())
+            .route("/en/", axum::routing::get(home))
+            .route("/pl/", axum::routing::get(home)),
+        db,
+        registry,
+    );
+    for (lang, other) in [("en", "pl"), ("pl", "en")] {
+        for path in [
+            format!("/houses?world={WORLD}"),
+            format!("/houses/{HOUSE_KEY}?world={WORLD}"),
+        ] {
+            let disabled =
+                browser_get(&app, &format!("/{lang}{path}"), StatusCode::NOT_FOUND).await?;
+            let switch = language_link(&disabled, other);
+            assert_eq!(switch, format!("/{other}/"));
+            assert!(!disabled.contains(&format!(r#"href="/{lang}/houses"#)));
+            let home = browser_get(&app, switch, StatusCode::OK).await?;
+            assert!(home.contains(">Home</main>"));
+            assert!(!home.contains(&format!(r#"href="/{other}/houses"#)));
+        }
+    }
+    Ok(())
 }
 #[test]
 fn schema_success_and_bad_input() {

@@ -2,13 +2,14 @@
 use crate::{v2_watermark::Part, world_directories::WorldPicker};
 use askama::Template;
 use axum::{
-    Router,
-    extract::{OriginalUri, RawQuery, State},
+    Extension, Router,
+    extract::{OriginalUri, RawQuery, Request, State},
     http::{StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
 use oteryn_internal_api::guard::{self, IdentityMap, JsonRule, RoutePolicy};
+use oteryn_web::chrome::{AlternateUrl, accepts_html};
 use sqlx::{PgPool, Row};
 use std::{
     future::Future,
@@ -357,13 +358,33 @@ async fn load(
     });
     Ok(houses)
 }
+
+fn houses_url(lang: &str, world: Option<&str>, key: Option<&str>) -> String {
+    match (world, key) {
+        (Some(world), Some(key)) => format!("/{lang}/houses/{key}?world={world}"),
+        (Some(world), None) => format!("/{lang}/houses?world={world}"),
+        (None, _) => format!("/{lang}/houses"),
+    }
+}
+
+fn not_found(request: &Request, alternate: impl FnOnce(&str) -> String) -> Response {
+    if accepts_html(request)
+        && let Some(mut chrome) = request.extensions().get::<oteryn_ui::Chrome>().cloned()
+    {
+        chrome.alternate_url = alternate(&chrome.alternate_lang);
+        return oteryn_ui::error(&chrome, StatusCode::NOT_FOUND);
+    }
+    StatusCode::NOT_FOUND.into_response()
+}
+
 async fn page(
     State(state): State<Houses>,
     OriginalUri(uri): OriginalUri,
     RawQuery(raw): RawQuery,
+    request: Request,
 ) -> Response {
     if !state.config.serving_enabled {
-        return StatusCode::NOT_FOUND.into_response();
+        return not_found(&request, |other| format!("/{other}/"));
     }
     let Ok(query) = serde_urlencoded::from_str::<Query>(raw.as_deref().unwrap_or("")) else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -387,13 +408,11 @@ async fn page(
     };
     let lang = if en { "en" } else { "pl" };
     let base = format!("/{lang}/houses");
-    let back = picker
-        .selected()
-        .map_or_else(|| base.clone(), |id| format!("{base}?world={id}"));
+    let back = houses_url(lang, picker.selected(), None);
     let unavailable = result.is_err();
     let houses = result.unwrap_or_default();
     if !unavailable && key.is_some() && houses.is_empty() {
-        return StatusCode::NOT_FOUND.into_response();
+        return not_found(&request, |other| houses_url(other, picker.selected(), key));
     }
     let page = Page {
         lang,
@@ -431,16 +450,9 @@ async fn page(
     } else {
         StatusCode::OK
     };
-    let mut response = (status, Html(html)).into_response();
-    if let (Some(key), Some(world)) = (key, world.as_deref()) {
-        let other = if en { "pl" } else { "en" };
-        response
-            .extensions_mut()
-            .insert(oteryn_web::chrome::AlternateUrl(format!(
-                "/{other}/houses/{key}?world={world}"
-            )));
-    }
-    response
+    let other = if en { "pl" } else { "en" };
+    let alternate = houses_url(other, page.picker.selected(), key);
+    (status, Extension(AlternateUrl(alternate)), Html(html)).into_response()
 }
 async fn headers(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let mut response = next.run(request).await;
