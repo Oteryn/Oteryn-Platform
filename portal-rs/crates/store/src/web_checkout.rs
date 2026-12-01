@@ -16,6 +16,16 @@ pub struct Checkout {
     /// The payment adapter supplies the server-side quote for the selected method.
     pub transferability: CheckoutTransferability,
 }
+impl Checkout {
+    pub(super) fn status_key(&self, actions_enabled: bool) -> &str {
+        if self.pending && !actions_enabled {
+            "checkout-awaiting-payment"
+        } else {
+            &self.status
+        }
+    }
+}
+
 #[derive(Default, Deserialize)]
 pub(super) struct CheckoutStatus {
     pub checkout: Option<Uuid>,
@@ -47,10 +57,10 @@ pub(super) async fn checkout_page(
     };
     match s.backend.checkout(a, intent, None).await {
         Ok(Some(c)) => {
-            p.message = l.text(&c.status);
-            p.enabled = c.pending;
+            p.message = l.text(c.status_key(s.flags.top_ups));
+            p.enabled = s.flags.top_ups && c.pending;
             p.checkout_price = l.currency(c.package.minor_units, &c.package.currency);
-            if s.coin_maturity && c.pending {
+            if s.coin_maturity && p.enabled {
                 p.checkout_quote = match c.transferability {
                     CheckoutTransferability::Immediate => l.text("transferable-immediately"),
                     CheckoutTransferability::On(date) => {

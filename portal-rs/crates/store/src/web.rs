@@ -211,11 +211,14 @@ fn router_with_maturity(
         "/{lang}/shop/authorize-auction/{listing}",
         axum::routing::post(authorize_auction),
     );
-    if (flags.shop || op_auth::enabled()) && flags.top_ups && backend.test_checkout() {
-        routes = routes.route(
-            "/{lang}/shop/test-checkout/{intent}",
-            get(checkout_page).post(checkout_post),
-        );
+    if (flags.shop || op_auth::enabled()) && backend.test_checkout() {
+        let checkout = get(checkout_page);
+        let checkout = if flags.top_ups {
+            checkout.post(checkout_post)
+        } else {
+            checkout.fallback(|| async { StatusCode::NOT_FOUND })
+        };
+        routes = routes.route("/{lang}/shop/test-checkout/{intent}", checkout);
     }
     if flags.shop {
         routes = routes
@@ -813,7 +816,7 @@ async fn coins(
         if let Some(id) = status.checkout {
             match s.backend.checkout(account, id, None).await {
                 Ok(Some(checkout)) => {
-                    p.message = locale.text(&checkout.status);
+                    p.message = locale.text(checkout.status_key(s.flags.top_ups));
                     if s.coin_maturity && checkout.status == "checkout-credited" {
                         // The legacy sandbox checkout credits eligible coins at posting.
                         // Read the committed posting time only for this authenticated payer.

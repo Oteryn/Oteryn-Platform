@@ -792,6 +792,233 @@ async fn postgres_checkout_resumes_after_claim_and_after_intent_commit() -> Test
 }
 
 #[tokio::test]
+async fn postgres_existing_checkout_status_is_read_only_during_payment_pauses() -> TestResult {
+    use crate::worker::Handler;
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
+    };
+    use tower::ServiceExt;
+
+    let (pool, admin, schema) = database().await?.ok_or("PostgreSQL is required")?;
+    let account = Uuid::now_v7();
+    let other = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
+         VALUES($1,'payer@example.invalid',now(),'test','active','en'),
+               ($2,'other@example.invalid',now(),'test','active','pl')",
+    )
+    .bind(account)
+    .bind(other)
+    .execute(&pool)
+    .await?;
+    let (cookie, csrf) = browser_session(&pool, account).await?;
+    let (other_cookie, _) = browser_session(&pool, other).await?;
+    let app = |payments, wallet| -> Result<_, oteryn_payments::Error> {
+        let provider = TestProvider::new(&[5; 32])?;
+        let topups = Arc::new(PaymentTopUps {
+            pool: pool.clone(),
+            payments: Payments::new(
+                pool.clone(),
+                provider.clone(),
+                Accounts(pool.clone()),
+                PaymentFlags { enabled: payments },
+            ),
+            signer: provider,
+            packages: vec![recovery_package()],
+        });
+        Ok(oteryn_store::web::router(
+            pool.clone(),
+            oteryn_store::web::Flags {
+                shop: true,
+                top_ups: payments && wallet,
+                ..Default::default()
+            },
+            oteryn_store::web::configured_backend(pool.clone(), Some(topups)),
+            vec!["https://portal.example".into()],
+        ))
+    };
+    let on = app(true, true)?;
+    let start = |operation| {
+        browser_post(
+            "/en/shop/coins",
+            &cookie,
+            format!("_csrf={csrf}&operation={operation}&package=fixture"),
+        )
+    };
+    let started = on.clone().oneshot(start(Uuid::now_v7())?).await?;
+    assert_eq!(started.status(), StatusCode::SEE_OTHER);
+    let finished_url = started.headers()[header::LOCATION].to_str()?;
+    let decision = on
+        .clone()
+        .oneshot(browser_post(
+            finished_url,
+            &cookie,
+            format!("_csrf={csrf}&action=pay"),
+        )?)
+        .await?;
+    assert_eq!(decision.status(), StatusCode::SEE_OTHER);
+    let status_url = decision.headers()[header::LOCATION].to_str()?;
+    let finished = Uuid::parse_str(status_url.split_once('=').ok_or("missing intent")?.1)?;
+
+    let (job_id, payload) = sqlx::query_as(
+        "SELECT id,payload::text FROM outbox WHERE kind='wallet.top_up' AND idempotency_key=$1",
+    )
+    .bind(finished.to_string())
+    .fetch_one(&pool)
+    .await?;
+    let job = oteryn_db::outbox::Job {
+        id: job_id,
+        kind: "wallet.top_up".into(),
+        payload,
+        attempts: 1,
+    };
+    let worker = crate::wallet_topup::Delivery {
+        pool: pool.clone(),
+        payments_enabled: true,
+        wallet_enabled: true,
+    };
+    worker.run(&job).await?;
+    worker.run(&job).await?;
+
+    // A pre-reservation checkout can have its original link but no intended ID.
+    sqlx::query(
+        "UPDATE store_web_topups SET intended_payment_intent_id=NULL WHERE payment_intent_id=$1",
+    )
+    .bind(finished)
+    .execute(&pool)
+    .await?;
+
+    let pending = on.clone().oneshot(start(Uuid::now_v7())?).await?;
+    assert_eq!(pending.status(), StatusCode::SEE_OTHER);
+    let pending_url = pending.headers()[header::LOCATION].to_str()?;
+    let get = |path: &str, cookie: &str| {
+        Request::get(path)
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+    };
+    let enabled = on.oneshot(get(pending_url, &cookie)?).await?;
+    assert_eq!(enabled.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(enabled.into_body(), 65536).await?.to_vec())?;
+    assert!(html.contains("value=\"pay\""));
+
+    let wallet_paused = app(true, false)?;
+    let payments_paused = app(false, true)?;
+    let mut responses = Vec::new();
+    for paused in [&wallet_paused, &payments_paused] {
+        for path in [finished_url, status_url] {
+            responses.push(paused.clone().oneshot(get(path, &cookie)?).await?);
+        }
+    }
+    assert_eq!(
+        responses.iter().map(|r| r.status()).collect::<Vec<_>>(),
+        [StatusCode::OK; 4],
+        "checkout and coins status with wallet paused, then with payments paused"
+    );
+
+    for paused in [wallet_paused, payments_paused, app(false, false)?] {
+        for (lang, accepted, awaiting) in [
+            (
+                "en",
+                "Payment accepted; coins have been credited.",
+                "Test payment pending.",
+            ),
+            (
+                "pl",
+                "Płatność przyjęta, coiny zostały zaksięgowane.",
+                "Oczekiwanie na wynik płatności testowej.",
+            ),
+        ] {
+            let normal_coins = paused
+                .clone()
+                .oneshot(get(&format!("/{lang}/shop/coins"), &cookie)?)
+                .await?;
+            assert_eq!(normal_coins.status(), StatusCode::OK);
+            let html =
+                String::from_utf8(to_bytes(normal_coins.into_body(), 65536).await?.to_vec())?;
+            assert!(!html.contains("/shop/test-checkout/"));
+            assert!(!html.contains("method=\"post\""));
+
+            let pending_id = pending_url
+                .rsplit('/')
+                .next()
+                .ok_or("missing pending intent")?;
+            for (path, expected) in [
+                (format!("/{lang}/shop/test-checkout/{finished}"), accepted),
+                (format!("/{lang}/shop/coins?checkout={finished}"), accepted),
+                (format!("/{lang}/shop/test-checkout/{pending_id}"), awaiting),
+                (
+                    format!("/{lang}/shop/coins?checkout={pending_id}"),
+                    awaiting,
+                ),
+            ] {
+                let response = paused.clone().oneshot(get(&path, &cookie)?).await?;
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                let html =
+                    String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+                assert!(html.contains(expected), "missing {expected} in {path}");
+                assert!(!html.contains("method=\"post\""));
+                let foreign = paused.clone().oneshot(get(&path, &other_cookie)?).await?;
+                assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+            }
+        }
+        for (path, status) in [
+            ("/en/shop/test-checkout/invalid", StatusCode::BAD_REQUEST),
+            (
+                "/en/shop/coins?checkout=invalid",
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+        ] {
+            assert_eq!(
+                paused.clone().oneshot(get(path, &cookie)?).await?.status(),
+                status
+            );
+        }
+        let retry = paused.clone().oneshot(start(Uuid::now_v7())?).await?;
+        assert_eq!(retry.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let refused = paused
+            .oneshot(browser_post(
+                pending_url,
+                &cookie,
+                format!("_csrf={csrf}&action=pay"),
+            )?)
+            .await?;
+        assert_eq!(refused.status(), StatusCode::NOT_FOUND);
+    }
+    let states: Vec<String> =
+        sqlx::query_scalar("SELECT state FROM payment_intents ORDER BY state")
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(states, ["pending", "succeeded"]);
+    let claims: i64 = sqlx::query_scalar("SELECT count(*) FROM store_web_topups")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(claims, 2);
+    let events: i64 = sqlx::query_scalar("SELECT count(*) FROM payment_events")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(events, 1);
+    let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox WHERE kind='wallet.top_up'")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(jobs, 1);
+    let balance: i64 = sqlx::query_scalar(
+        "SELECT SUM(available_delta)::bigint FROM wallet_entries WHERE account_id=$1",
+    )
+    .bind(account)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(balance, 100);
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
+    admin.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn postgres_checkout_replays_after_package_change_and_removal() -> TestResult {
     let started = std::time::Instant::now();
     let Some((pool, admin, schema)) = database().await? else {

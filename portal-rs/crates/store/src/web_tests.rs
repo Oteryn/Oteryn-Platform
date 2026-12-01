@@ -1339,12 +1339,16 @@ async fn postgres_sandbox_topup_requires_payments_and_wallet_and_keeps_checkout_
                     .body(Body::empty())?,
             )
             .await?;
-        if enabled {
-            assert_eq!(checkout_page.status(), StatusCode::OK);
-            assert!(body(checkout_page).await?.contains("value=\"pay\""));
+        assert_eq!(checkout_page.status(), StatusCode::OK);
+        let html = body(checkout_page).await?;
+        let status_text = if enabled {
+            assert!(html.contains("value=\"pay\""));
+            "Choose a test payment result."
         } else {
-            assert_eq!(checkout_page.status(), StatusCode::NOT_FOUND);
-        }
+            assert!(!html.contains("method=\"post\""));
+            "Test payment pending."
+        };
+        assert!(html.contains(status_text));
         let status_page = app
             .oneshot(
                 HttpRequest::get(&status)
@@ -1354,7 +1358,7 @@ async fn postgres_sandbox_topup_requires_payments_and_wallet_and_keeps_checkout_
             .await?;
         assert_eq!(status_page.status(), StatusCode::OK);
         let html = body(status_page).await?;
-        assert!(html.contains("Choose a test payment result."));
+        assert!(html.contains(status_text));
         assert!(!html.contains("/shop/test-checkout/"));
     }
     db.close().await

@@ -2,7 +2,9 @@
 //! graph because payments already uses store for account premium projections.
 use std::{future::Future, pin::Pin, sync::Arc};
 
-use oteryn_payments::{AccountReader, AccountState, Amount, PaymentFlags, Payments, TestProvider};
+use oteryn_payments::{
+    AccountReader, AccountState, Amount, PaymentFlags, PaymentProvider, Payments, TestProvider,
+};
 use oteryn_store::web::{Error, Package, TopUps};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -137,17 +139,17 @@ impl TopUps for PaymentTopUps {
             let Some(row) = row else {
                 return Ok(None);
             };
-            let mut intent = self
-                .payments
-                .intent(id)
-                .await
-                .map_err(|_| Error::Unavailable)?;
-            if intent.account_id != account {
-                return Ok(None);
-            }
             use oteryn_payments::{IntentState, PaymentEvent};
             let coins = row.try_get("coins").map_err(|_| Error::Unavailable)?;
-            if let Some(action) = action {
+            let intent_state = if let Some(action) = action {
+                let mut intent = self
+                    .payments
+                    .intent(id)
+                    .await
+                    .map_err(|_| Error::Unavailable)?;
+                if intent.account_id != account {
+                    return Ok(None);
+                }
                 let state = match action.as_str() {
                     "pay" => IntentState::Succeeded,
                     "reject" | "cancel" => IntentState::Failed,
@@ -208,8 +210,34 @@ impl TopUps for PaymentTopUps {
                 if conflicts {
                     return Err(Error::Conflict);
                 }
-            }
-            let credited = if intent.state == IntentState::Succeeded {
+                intent.state
+            } else {
+                // The read path needs only persisted state and remains available
+                // during a pause. Check ownership of the intent as well as the claim.
+                let state = sqlx::query_scalar::<_, sqlx::types::Json<IntentState>>(
+                    "SELECT to_jsonb(state) FROM payment_intents
+                     WHERE id=$1 AND account_id=$2 AND provider=$3",
+                )
+                .bind(id)
+                .bind(account)
+                .bind(self.signer.name())
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|_| Error::Unavailable)?;
+                let Some(state) = state else {
+                    return Ok(None);
+                };
+                if Accounts(self.pool.clone())
+                    .state(account)
+                    .await
+                    .map_err(|_| Error::Unavailable)?
+                    != AccountState::Active
+                {
+                    return Err(Error::Unavailable);
+                }
+                state.0
+            };
+            let credited = if intent_state == IntentState::Succeeded {
                 sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM wallet_operations WHERE id=$1 AND account_id=$2 AND kind='top_up')")
                     .bind(id).bind(account).fetch_one(&self.pool).await.map_err(|_| Error::Unavailable)?
             } else {
@@ -222,11 +250,11 @@ impl TopUps for PaymentTopUps {
                     minor_units: row.try_get("minor_units").map_err(|_| Error::Unavailable)?,
                     currency: row.try_get("currency").map_err(|_| Error::Unavailable)?,
                 },
-                pending: matches!(intent.state, IntentState::Created | IntentState::Pending),
+                pending: matches!(intent_state, IntentState::Created | IntentState::Pending),
                 // The legacy test checkout credits eligible coins. Held native
                 // purchases use the separate coin-purchase provider flow.
                 transferability: oteryn_store::web::CheckoutTransferability::Immediate,
-                status: match intent.state {
+                status: match intent_state {
                     IntentState::Created | IntentState::Pending => "checkout-pending",
                     IntentState::Succeeded if credited => "checkout-credited",
                     IntentState::Succeeded => "checkout-succeeded",
