@@ -4961,8 +4961,8 @@ test('enforcement forms bind sanctions and appeal decisions to staff authority a
        FROM sanctions s JOIN support_appeal_workflows a ON a.sanction_id=s.id WHERE s.id=$1`, [id],
     );
     const verification = lang === 'pl'
-      ? 'Niektóre informacje nie zostały zaakceptowane. Sprawdź dane i spróbuj ponownie.'
-      : 'Some information could not be accepted. Check your input and try again.';
+      ? 'Sprawdź przesłane dane i podaj powód.'
+      : 'Check the submitted values and provide a reason.';
     const check = async (input, snapshot, baseline, samples) => {
       await rejected({ page, ...input, snapshot, baseline });
       for (const { screen, token } of wrong) {
