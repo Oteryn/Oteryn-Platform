@@ -89,7 +89,7 @@ pub enum Profile {
     Jail,
 }
 impl Profile {
-    fn parse(value: &str) -> Option<Self> {
+    pub(super) fn parse(value: &str) -> Option<Self> {
         match value {
             "MUTE" => Some(Self::Mute),
             "JAIL" => Some(Self::Jail),
@@ -1425,6 +1425,53 @@ async fn latest(
     .await
 }
 
+async fn latest_for_stream(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+) -> Result<Option<Latest>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "WITH stream_head AS (
+            SELECT * FROM support_enforcement_commands
+            WHERE sanction_stream_id=$1 ORDER BY position DESC LIMIT 1
+         ) ",
+        latest_projection!()
+    ))
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await
+}
+
+/// Resolve the Game predecessor after a refused correction in the appeal's
+/// publication transaction. Keep the receipt current through journal append.
+pub(super) async fn refused_correction_active_revision(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+) -> Result<Option<i64>, super::Error> {
+    restore::lock_restore(tx, false)
+        .await
+        .map_err(|error| match error {
+            Error::Storage(error) => super::Error::Storage(error),
+            _ => super::Error::Unavailable,
+        })?;
+    // N009 must precede the journal counter, as in console corrections.
+    sqlx::query("SELECT position FROM support_sanction_export_counter WHERE singleton FOR UPDATE")
+        .execute(&mut **tx)
+        .await?;
+    lock_publication(tx).await?;
+    Ok(latest_for_stream(tx, id).await?.and_then(|head| {
+        if matches!(head.intent.as_str(), "REPLACE" | "REVOKE")
+            && head.state.as_deref() == Some("REJECTED")
+            && head.stream_state.as_deref() == Some("ACTIVE")
+            && matches!(head.confirmed_state(), StateLabel::Applied)
+            && head.confirmed_revision == head.accepted_revision
+        {
+            head.confirmed_revision
+        } else {
+            None
+        }
+    }))
+}
+
 pub(crate) async fn staff_appeal_state(
     pool: &PgPool,
     id: Uuid,
@@ -1462,17 +1509,9 @@ pub(crate) async fn staff_appeal_state(
         "JAIL" => EnforcementProfile::Jail,
         _ => return Ok(None),
     };
-    let head: Option<Latest> = sqlx::query_as(concat!(
-        "WITH stream_head AS (
-            SELECT * FROM support_enforcement_commands
-            WHERE sanction_stream_id=$1 ORDER BY position DESC LIMIT 1
-         ) ",
-        latest_projection!()
-    ))
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|_| StaffError::Unavailable)?;
+    let head = latest_for_stream(&mut tx, id)
+        .await
+        .map_err(|_| StaffError::Unavailable)?;
     tx.commit().await.map_err(|_| StaffError::Unavailable)?;
     let confirmed = head
         .as_ref()

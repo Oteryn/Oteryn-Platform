@@ -534,16 +534,24 @@ impl Service {
         let mut state = Decision::lock(tx, id).await?;
         let appeal = change_appeal(tx, &state, version, Action::Decide { status, outcome }).await?;
         let before = state.audit();
-        let revoke = status == Status::Accepted && !state.revoked;
+        let profiles = self.enforcement_profiles;
+        let confirmed_active = if status == Status::Accepted
+            && state.command_revision.is_some()
+            && Profile::parse(&state.profile).is_some_and(|profile| profiles.enabled(profile))
+        {
+            enforcement::refused_correction_active_revision(tx, id).await?
+        } else {
+            None
+        };
+        // A refused revoke can leave Game active after the Platform has marked it revoked.
+        let revoke = status == Status::Accepted && (!state.revoked || confirmed_active.is_some());
         if revoke {
             state.revoked = true;
         }
         let decided_at_ms = decision_time(tx).await?;
-        let publication = Publication::staff(
-            self.enforcement_profiles,
-            revoke.then_some(Intent::Revoke),
-            &state,
-        );
+        let mut publication =
+            Publication::staff(profiles, revoke.then_some(Intent::Revoke), &state);
+        publication.prior_revision = confirmed_active.or(publication.prior_revision);
         Self::record_enforcement(
             tx,
             &mut state,
