@@ -1422,3 +1422,422 @@ fn db_console_url_accepts_only_absolute_https() {
     }
     assert_eq!(db_console_url(None), None);
 }
+
+const CHARACTER_SERVICES_STAFF: &str = "staff.example.test";
+const CHARACTER_SERVICES_PUBLIC: &str = "portal.example.test";
+
+#[tokio::test]
+async fn postgres_character_services_status_requires_staff_host_panel_and_mfa() {
+    let Some(db) = CharacterServicesBrowser::open(
+        "web::web_tests::postgres_character_services_status_requires_staff_host_panel_and_mfa",
+    )
+    .await
+    else {
+        return;
+    };
+
+    // A previously queued order must remain visible while submissions are off.
+    sqlx::query(
+        "WITH pending AS (
+             INSERT INTO character_commands
+                 (id,issuer_decision_id,request_key,command,account_id,binding_json,intent_json,updated_at)
+             VALUES (uuidv7(),uuidv7(),'older-operation','RenameCharacter',$1,'{}','{}',
+                     now()-interval '10 minutes')
+             RETURNING id
+         )
+         INSERT INTO character_service_orders
+             (operation_id,account_id,character_id,request_id,action_json,settlement_id,financial_state,intent_digest)
+         SELECT id,$1,uuidv7(),uuidv7(),'{}',uuidv7(),'FREE',decode(repeat('00',32),'hex')
+         FROM pending",
+    )
+    .bind(db.actor)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let off = db.router(false);
+    let on = db.router(true);
+    for (lang, title) in [
+        ("en", "Character service operations"),
+        ("pl", "Operacje usług postaci"),
+    ] {
+        let path = format!("/{lang}/admin/character-services");
+        for (app, host) in [
+            (&off, CHARACTER_SERVICES_PUBLIC),
+            (&off, CHARACTER_SERVICES_STAFF),
+            (&on, CHARACTER_SERVICES_PUBLIC),
+        ] {
+            let refused = db.get(app, host, &path, lang).await;
+            assert_eq!(refused.status(), StatusCode::NOT_FOUND, "{host} {path}");
+            assert!(!browser_body(refused).await.contains("data-counter"));
+        }
+        let status = db.get(&on, CHARACTER_SERVICES_STAFF, &path, lang).await;
+        assert_eq!(status.status(), StatusCode::OK);
+        assert!(
+            status.headers()[header::CACHE_CONTROL]
+                .to_str()
+                .unwrap()
+                .contains("no-store")
+        );
+        let html = browser_body(status).await;
+        assert!(html.contains(&format!("<h1>{title}</h1>")));
+        for (counter, value) in [
+            ("pending", 1),
+            ("overdue", 1),
+            ("reopened", 0),
+            ("review", 0),
+            ("credits", 0),
+        ] {
+            assert!(html.contains(&format!("data-counter=\"operator-{counter}\">{value}</dd>")));
+        }
+        assert!(!html.contains(&db.actor.to_string()));
+    }
+
+    let path = "/en/admin/character-services";
+    assert_eq!(
+        db.get(
+            &on,
+            CHARACTER_SERVICES_STAFF,
+            "/de/admin/character-services",
+            "en"
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let ambiguous = on
+        .clone()
+        .oneshot(
+            Request::get(path)
+                .header(header::HOST, CHARACTER_SERVICES_STAFF)
+                .header(header::HOST, CHARACTER_SERVICES_PUBLIC)
+                .header(header::COOKIE, &db.cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ambiguous.status(), StatusCode::NOT_FOUND);
+
+    for permissions in [Some("admin.access"), Some("game.player.manage"), None] {
+        sqlx::query("DELETE FROM role_permissions WHERE role_id=$1")
+            .bind(db.role)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        if let Some(permission) = permissions {
+            sqlx::query("INSERT INTO role_permissions(role_id,permission) VALUES($1,$2)")
+                .bind(db.role)
+                .bind(permission)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            db.get(&on, CHARACTER_SERVICES_STAFF, path, "en")
+                .await
+                .status(),
+            StatusCode::FORBIDDEN,
+            "{permissions:?}"
+        );
+    }
+    db.grant_permissions().await;
+    sqlx::query(
+        "UPDATE account_mfa_tokens SET expires_at=now()-interval '1 second' WHERE account_id=$1",
+    )
+    .bind(db.actor)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        db.get(&on, CHARACTER_SERVICES_STAFF, path, "en")
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("UPDATE web_sessions SET data='{}' WHERE account_id=$1")
+        .bind(db.actor)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.get(&on, CHARACTER_SERVICES_STAFF, path, "en")
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let persisted: (i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(*) FILTER (WHERE c.state='PENDING' AND o.financial_state='FREE')
+         FROM character_service_orders o JOIN character_commands c ON c.id=o.operation_id",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(persisted, (1, 1));
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_character_services_navigation_stays_on_staff_panel() {
+    let Some(db) = CharacterServicesBrowser::open(
+        "web::web_tests::postgres_character_services_navigation_stays_on_staff_panel",
+    )
+    .await
+    else {
+        return;
+    };
+
+    let off = db.router(false);
+    let on = db.router(true);
+    for (lang, label) in [
+        ("en", "Character service operations"),
+        ("pl", "Operacje usług postaci"),
+    ] {
+        for app in [&off, &on] {
+            let overview = db
+                .get(app, CHARACTER_SERVICES_PUBLIC, "/account", lang)
+                .await;
+            assert_eq!(overview.status(), StatusCode::OK);
+            assert!(
+                !browser_body(overview)
+                    .await
+                    .contains("/admin/character-services")
+            );
+        }
+        let panel_path = format!("/admin?lang={lang}");
+        let disabled = db
+            .get(&off, CHARACTER_SERVICES_STAFF, &panel_path, lang)
+            .await;
+        assert_eq!(disabled.status(), StatusCode::NOT_FOUND);
+        assert!(
+            !browser_body(disabled)
+                .await
+                .contains("/admin/character-services")
+        );
+
+        let panel = db
+            .get(&on, CHARACTER_SERVICES_STAFF, &panel_path, lang)
+            .await;
+        assert_eq!(panel.status(), StatusCode::OK);
+        let status_path = format!("/{lang}/admin/character-services");
+        let html = browser_body(panel).await;
+        assert!(html.contains(&format!("href=\"{status_path}\">{label}</a>")));
+    }
+
+    sqlx::query(
+        "DELETE FROM role_permissions WHERE role_id=$1 AND permission='game.player.manage'",
+    )
+    .bind(db.role)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let panel = db.get(&on, CHARACTER_SERVICES_STAFF, "/admin", "en").await;
+    assert_eq!(panel.status(), StatusCode::OK);
+    assert!(
+        !browser_body(panel)
+            .await
+            .contains("/admin/character-services")
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_character_services_status_links_back_to_staff_panel() {
+    let Some(db) = CharacterServicesBrowser::open(
+        "web::web_tests::postgres_character_services_status_links_back_to_staff_panel",
+    )
+    .await
+    else {
+        return;
+    };
+
+    let on = db.router(true);
+    for (lang, label) in [
+        ("en", "Back to staff panel"),
+        ("pl", "Wróć do panelu administracyjnego"),
+    ] {
+        let status_path = format!("/{lang}/admin/character-services");
+        let status = db
+            .get(&on, CHARACTER_SERVICES_STAFF, &status_path, lang)
+            .await;
+        assert_eq!(status.status(), StatusCode::OK);
+        let panel_path = format!("/admin?lang={lang}");
+        assert!(
+            browser_body(status)
+                .await
+                .contains(&format!("href=\"{panel_path}\">{label}</a>"))
+        );
+        let panel = db
+            .get(&on, CHARACTER_SERVICES_STAFF, &panel_path, lang)
+            .await;
+        assert_eq!(panel.status(), StatusCode::OK);
+        assert!(
+            browser_body(panel)
+                .await
+                .contains(&format!("href=\"{status_path}\""))
+        );
+    }
+    db.close().await;
+}
+
+async fn browser_body(response: Response) -> String {
+    String::from_utf8(
+        to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap()
+}
+
+struct CharacterServicesBrowser {
+    _guard: Option<oteryn_db::test_support::GlobalLockGuard>,
+    root: PgPool,
+    pool: PgPool,
+    schema: String,
+    actor: Uuid,
+    role: Uuid,
+    cookie: String,
+}
+
+impl CharacterServicesBrowser {
+    async fn open(test: &str) -> Option<Self> {
+        let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+            eprintln!("Skipping PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
+            return None;
+        };
+        const CHILD: &str = "CHARACTER_SERVICES_BROWSER_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env(CHILD, "1")
+                .env("OTERYN_MFA_KEY", "19".repeat(32))
+                .env("OTERYN_ACCOUNT_OVERVIEW_ENABLED", "true")
+                .env("OTERYN_CHARACTER_SERVICES_ENABLED", "false")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{stderr}"
+            );
+            return None;
+        }
+
+        let guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+        let root = PgPool::connect(&url).await.unwrap();
+        let schema = format!("char_status_{}", Uuid::now_v7().simple());
+        oteryn_db::test_support::create_fixture_schema(&root, &schema)
+            .await
+            .unwrap();
+        let options = url.parse::<sqlx::postgres::PgConnectOptions>().unwrap();
+        let pool = PgPoolOptions::new()
+            .connect_with(options.options([("search_path", schema.as_str())]))
+            .await
+            .unwrap();
+        oteryn_db::migrate(&pool).await.unwrap();
+
+        let actor: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+             VALUES ('operator@example.test','fixture','active','en',now()) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let role: Uuid =
+            sqlx::query_scalar("INSERT INTO roles(key) VALUES ('operator_fixture') RETURNING id")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES ($1,$2)")
+            .bind(actor)
+            .bind(role)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let token = "a".repeat(64);
+        let grant = "b".repeat(64);
+        sqlx::query(
+            "WITH enrollment AS (
+                 INSERT INTO account_mfa_totp(account_id,secret,confirmed)
+                 VALUES ($1,decode(repeat('00',32),'hex'),true) RETURNING generation
+             )
+             INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,expires_at)
+             SELECT sha256(convert_to($2,'UTF8')),$1,generation,sha256('fixture'::bytea),'grant',now()+interval '1 hour'
+             FROM enrollment",
+        )
+        .bind(actor)
+        .bind(&grant)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO web_sessions
+                 (id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,data)
+             VALUES (sha256(convert_to($1,'UTF8')),$2,repeat('c',64),'test',
+                     now()+interval '30 minutes',now()+interval '1 hour',jsonb_build_object('mfa_grant',$3::text))",
+        )
+        .bind(&token)
+        .bind(actor)
+        .bind(grant)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let fixture = Self {
+            _guard: guard,
+            root,
+            pool,
+            schema,
+            actor,
+            role,
+            cookie: format!("{}={token}", oteryn_web::session::COOKIE_NAME),
+        };
+        fixture.grant_permissions().await;
+        Some(fixture)
+    }
+
+    async fn grant_permissions(&self) {
+        sqlx::query("INSERT INTO role_permissions(role_id,permission) VALUES ($1,'admin.access'),($1,'game.player.manage')")
+            .bind(self.role)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+
+    fn router(&self, admin_panel: bool) -> Router {
+        let pool = self.pool.clone();
+        let identity = PortalIdentity::configured(pool.clone());
+        oteryn_web::router(oteryn_web::AppState { db: pool.clone() }, "static").merge(router(
+            pool,
+            PanelConfig {
+                admin_panel,
+                host: CHARACTER_SERVICES_STAFF.into(),
+            },
+            identity.clone(),
+            identity,
+        ))
+    }
+
+    async fn get(&self, app: &Router, host: &str, path: &str, lang: &str) -> Response {
+        app.clone()
+            .oneshot(
+                Request::get(path)
+                    .header(header::HOST, host)
+                    .header(header::ACCEPT_LANGUAGE, lang)
+                    .header(header::COOKIE, &self.cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn close(self) {
+        self.pool.close().await;
+        oteryn_db::test_support::drop_fixture_schema(&self.root, &self.schema)
+            .await
+            .unwrap();
+        self.root.close().await;
+    }
+}

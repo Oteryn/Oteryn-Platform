@@ -6365,18 +6365,15 @@
     },
     {
       "route": "/{lang}/admin/character-services",
-      "crate": "web",
+      "crate": "admin",
       "flags": [
-        "OTERYN_ACCOUNT_OVERVIEW_ENABLED",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS",
-        "OTERYN_ADMIN_PANEL",
-        "OTERYN_CHARACTER_PROFILES_ENABLED"
+        "OTERYN_ADMIN_PANEL"
       ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/web/src/lib.rs:538"
+        "crates/admin/src/web.rs:655"
       ]
     },
     {

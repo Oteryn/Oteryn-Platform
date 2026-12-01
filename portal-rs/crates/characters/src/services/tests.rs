@@ -1653,11 +1653,8 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
     let html = to_bytes(overview.into_body(), 65536).await.unwrap();
     assert!(String::from_utf8_lossy(&html).contains(&format!("href=\"{service_path}\"")));
     assert_eq!(
-        public_app
-            .clone()
-            .oneshot(public_get(operator_path))
+        super::operator_status(&db.pool, Some(a), None, "en")
             .await
-            .unwrap()
             .status(),
         StatusCode::FORBIDDEN
     );
@@ -1826,11 +1823,8 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
         .await
         .unwrap();
     assert_eq!(
-        public_app
-            .clone()
-            .oneshot(public_get(operator_path))
+        super::operator_status(&db.pool, Some(a), None, "en")
             .await
-            .unwrap()
             .status(),
         StatusCode::FORBIDDEN
     );
@@ -1854,12 +1848,20 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
     sqlx::query(
         "UPDATE web_sessions SET data=jsonb_build_object('mfa_grant',$1::text) WHERE id_hash=$2",
     )
-    .bind(grant)
+    .bind(&grant)
     .bind(Sha256::digest(token.as_bytes()).to_vec())
     .execute(&db.pool)
     .await
     .unwrap();
-    let operator = public_app.oneshot(public_get(operator_path)).await.unwrap();
+    assert_eq!(
+        public_app
+            .oneshot(public_get(operator_path))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let operator = super::operator_status(&db.pool, Some(a), Some(grant), "en").await;
     assert_eq!(operator.status(), StatusCode::OK);
     assert!(
         operator.headers()["cache-control"]

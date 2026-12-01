@@ -494,6 +494,10 @@ def guard_for(files, file, url, method, permission, permissions):
     if file == "bin/oteryn-portal/src/code_routes.rs" and path == "/shop/codes/redeem":
         return "public", {"kind": "logged-in"}
     if path.startswith(("/admin", "/console/")) or path == "/console":
+        if group == "admin/src/web.rs" and path == "/admin/character-services":
+            service = files["crates/characters/src/services/operator.rs"]
+            keys = section(service, r'rp\.permission IN \((.*?)\)')
+            return "public", {"kind": "staff", "all": re.findall(r"'([^']+)'", keys)}
         if group == "admin/src/analytics/web.rs":
             policy = section(files[file], r'async fn view_permission.*?\{(.*?)\n\}')
             platform, game = policy.split("else if", 1)
@@ -594,10 +598,6 @@ def guard_for(files, file, url, method, permission, permissions):
                 assembly = files["bin/oteryn-portal/src/main.rs"]
                 required = ["Access", section(assembly, r'hunts::web::status_router\(\),.*?Permission::(\w+)')]
                 required = list(dict.fromkeys(required))
-            if group == "web/src/lib.rs" and path == "/admin/character-services":
-                service = files["crates/characters/src/services/operator.rs"]
-                keys = section(service, r'rp\.permission IN \((.*?)\)')
-                return "public", {"kind": "staff", "all": re.findall(r"'([^']+)'", keys)}
         if not required:
             return "public", {"kind": "unresolved"}
         result = {"kind": "staff", "all": [permissions[p] for p in required]}

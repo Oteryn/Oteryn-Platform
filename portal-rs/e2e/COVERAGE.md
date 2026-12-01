@@ -457,7 +457,7 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | `/account/characters/{name}/profile` | web | OTERYN_ACCOUNT_OVERVIEW_ENABLED, OTERYN_ACCOUNT_RECOVERY_KEYS, OTERYN_CHARACTER_PROFILES_ENABLED | owner | pending | NOT_RUN |
 | `/{lang}/account/characters/{name}/profile` | web | OTERYN_ACCOUNT_OVERVIEW_ENABLED, OTERYN_ACCOUNT_RECOVERY_KEYS, OTERYN_CHARACTER_PROFILES_ENABLED | owner | pending | NOT_RUN |
 | `/{lang}/account/characters/{character}/services` | web | OTERYN_ACCOUNT_OVERVIEW_ENABLED, OTERYN_ACCOUNT_RECOVERY_KEYS, OTERYN_CHARACTER_PROFILES_ENABLED | owner | pending | NOT_RUN |
-| `/{lang}/admin/character-services` | web | OTERYN_ACCOUNT_OVERVIEW_ENABLED, OTERYN_ACCOUNT_RECOVERY_KEYS, OTERYN_ADMIN_PANEL, OTERYN_CHARACTER_PROFILES_ENABLED | staff | pending | NOT_RUN |
+| `/{lang}/admin/character-services` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/metrics` | web | always mounted | anonymous/player | pending | NOT_RUN |
 | `/register` | web | always mounted | anonymous/player | pending | NOT_RUN |
 | `/{lang}/register` | web | always mounted | anonymous/player | pending | NOT_RUN |

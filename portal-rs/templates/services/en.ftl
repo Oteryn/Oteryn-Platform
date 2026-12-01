@@ -44,6 +44,7 @@ coins-released = Coins released back to the wallet
 credit-claimed = Replacement credit claimed
 replacement = Replacement service with no new charge
 confirm-replacement = I request this name using my replacement credit.
+operator-back = Back to staff panel
 operator-title = Character service operations
 operator-pending = Pending game confirmation
 operator-overdue = Pending for at least five minutes

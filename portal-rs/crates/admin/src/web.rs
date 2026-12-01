@@ -12,7 +12,7 @@ use crate::{
 use askama::Template;
 use axum::{
     Extension, Form, Router,
-    extract::{OriginalUri, Query, Request, State},
+    extract::{OriginalUri, Path, Query, Request, State},
     http::{Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
@@ -576,6 +576,8 @@ pub(crate) fn panel_router_with_confirmation<I: StaffSession, A: AccountStateRea
         auth: Arc::new(Authorizer::new(pool.clone(), accounts)),
         pool: pool.clone(),
     });
+    let character_services =
+        character_services_routes(pool.clone(), &state.config, session.clone());
     Router::new()
         .route("/admin", get(page::<I, A>))
         .route(
@@ -645,6 +647,40 @@ pub(crate) fn panel_router_with_confirmation<I: StaffSession, A: AccountStateRea
         .route_layer(axum::Extension(admin_csrf))
         .route_layer(middleware::from_fn_with_state(state.clone(), host::<I, A>))
         .with_state(state)
+        .merge(character_services)
+}
+
+fn character_services_routes(pool: PgPool, config: &PanelConfig, session: SessionLayer) -> Router {
+    Router::new()
+        .route(
+            "/{lang}/admin/character-services",
+            get(character_services_status),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            session,
+            oteryn_web::session::middleware,
+        ))
+        .route_layer(middleware::from_fn_with_state(
+            (config.clone(), true),
+            host_guard,
+        ))
+        .with_state(pool)
+}
+
+async fn character_services_status(
+    State(pool): State<PgPool>,
+    Path(lang): Path<String>,
+    Extension(session): Extension<BrowserSession>,
+) -> Response {
+    let grant = session
+        .get(oteryn_web::session::SessionKey::<String>::new(
+            oteryn_identity::mfa::SESSION_GRANT_KEY,
+        ))
+        .await
+        .ok()
+        .flatten();
+    oteryn_characters::services::operator_status(&pool, session.account_id().await, grant, &lang)
+        .await
 }
 /// Compose adapters that must run before shared CSRF verification but after
 /// the staff panel/host refusal boundary.
@@ -1446,13 +1482,21 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         .await
         .ok()
         .map(|()| text(lang, "forum"));
-    let section_links = match navigation {
+    let mut section_links = match navigation {
         Some(Extension(nav)) => match section_links(&s.auth, context, nav, support, lang).await {
             Ok(links) => links,
             Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         },
         None => Vec::new(),
     };
+    if oteryn_characters::services::operator_status_available(&s.pool, context.account).await {
+        let path = if lang == "pl" {
+            "/pl/admin/character-services"
+        } else {
+            "/en/admin/character-services"
+        };
+        section_links.push((path, text(lang, "character-service-operations")));
+    }
     let mut registry = panels::Registry::default();
     for &(route, label, permission, flag) in crate::rbac::ADMIN_PANEL_SECTIONS {
         registry.register(

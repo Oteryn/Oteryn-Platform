@@ -19474,7 +19474,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:540",
+          "source": "crates/admin/src/web.rs:655",
           "guard": {
             "kind": "staff",
             "all": [
@@ -19491,7 +19491,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:540",
+          "source": "crates/admin/src/web.rs:655",
           "guard": {
             "kind": "staff",
             "all": [

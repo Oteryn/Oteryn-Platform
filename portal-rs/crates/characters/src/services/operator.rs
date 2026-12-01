@@ -19,7 +19,7 @@ impl Page<'_> {
     }
 }
 
-/// Same permission for the navigation link and the destination.
+/// Shared permission for the browser status and the local restore workflow.
 pub(crate) async fn allowed(db: &mut PgConnection, actor: Uuid) -> Result<bool, sqlx::Error> {
     Ok(sqlx::query_scalar(
         "SELECT a.status='active' AND (
@@ -32,6 +32,14 @@ pub(crate) async fn allowed(db: &mut PgConnection, actor: Uuid) -> Result<bool, 
     .fetch_optional(db)
     .await?
     .unwrap_or(false))
+}
+
+/// Check whether to offer the status view to an authenticated staff actor.
+pub async fn operator_status_available(pool: &PgPool, actor: Uuid) -> bool {
+    match pool.acquire().await {
+        Ok(mut db) => allowed(&mut db, actor).await.unwrap_or(false),
+        Err(_) => false,
+    }
 }
 
 /// Aggregate operational state only. Player identities and receipt bodies stay private.

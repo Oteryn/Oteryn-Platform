@@ -35,7 +35,6 @@ market-history = Market history
 trade-history = Trade history
 create-character = Create character
 recent-character-requests = Recent creation requests
-character-service-operations = Character service operations
 
 verified-through = Game roster verified through
 profile-observed = Profile observed

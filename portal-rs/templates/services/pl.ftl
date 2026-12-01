@@ -44,6 +44,7 @@ coins-released = Zwolniono coiny do portfela
 credit-claimed = Zarezerwowano uprawnienie do ponowienia usługi
 replacement = Ponowienie usługi bez dodatkowej opłaty
 confirm-replacement = Wnioskuję o tę nazwę w ramach uprawnienia do ponowienia usługi.
+operator-back = Wróć do panelu administracyjnego
 operator-title = Operacje usług postaci
 operator-pending = Oczekujące na potwierdzenie gry
 operator-overdue = Oczekujące co najmniej pięć minut

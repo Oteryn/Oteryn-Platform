@@ -38,9 +38,10 @@ financial states from stored order evidence.
 
 ## Operator status
 
-Accounts holding both `admin.access` and `game.player.manage` can open Character
-service operations from the account overview or visit
-`/{lang}/admin/character-services`. A live MFA grant is required. The read-only counts cover pending requests,
+With `OTERYN_ADMIN_PANEL=true`, accounts holding both `admin.access` and
+`game.player.manage` can open Character service operations from the staff
+panel or visit `/{lang}/admin/character-services` on `OTERYN_ADMIN_HOST`.
+A live MFA grant is required. The read-only counts cover pending requests,
 requests pending for at least 300 seconds, reopened receipts awaiting a new
 receipt, operations in the reconciliation queue and unused replacement credits.
 The view remains available while submissions are paused and shows aggregate

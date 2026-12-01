@@ -144,7 +144,6 @@ public G /{lang}/account/journal/status
 public G /{lang}/account/sanctions
 public G /{lang}/account/sanctions/{id}
 public G /{lang}/account/stats-watches
-public G /{lang}/admin/character-services
 public G /{lang}/admin/support/tickets/{id}/attachments/{attachment}
 public G /{lang}/announcements/ticker
 public G /{lang}/announcements/{id}

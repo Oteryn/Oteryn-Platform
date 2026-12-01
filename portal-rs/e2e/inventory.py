@@ -154,6 +154,8 @@ for row in rows.values():
 for row in rows.values():
     if re.search(r'/(admin|console)(/|$)', row['route']):
         row['flags']=sorted(set(row['flags']+['OTERYN_ADMIN_PANEL']))
+    if row['route'] == '/{lang}/admin/character-services':
+        row['flags'] = ['OTERYN_ADMIN_PANEL']
     if '/admin/analytics' in row['route']:
         row['flags']=sorted(set(row['flags']+['OTERYN_ADMIN_ANALYTICS_PRESENT']))
     if row['crate']=='identity':
