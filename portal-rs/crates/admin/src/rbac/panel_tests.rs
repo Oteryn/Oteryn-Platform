@@ -1108,6 +1108,23 @@ async fn incident_case_and_response_history_follow_assignment() -> TestResult {
     sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
         .bind(investigator).execute(&db.pool).await?;
     let (cookie, csrf) = browser(&db).await?;
+    // Exercise the additive migration with a case already present.
+    let mut legacy = db.pool.begin().await?;
+    sqlx::query("ALTER TABLE admin_incident_cases DROP COLUMN assignment_revision")
+        .execute(&mut *legacy)
+        .await?;
+    let legacy_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO admin_incident_cases(investigator, world_id) VALUES($1, 'legacy') RETURNING id",
+    )
+    .bind(investigator)
+    .fetch_one(&mut *legacy)
+    .await?;
+    sqlx::raw_sql(include_str!(
+        "../../../../migrations/20261215001320_incident_assignment_revision.sql"
+    ))
+    .execute(&mut *legacy)
+    .await?;
+    legacy.commit().await?;
     let alarm: Uuid = sqlx::query_scalar(
         "INSERT INTO audit_log (action, target, before, after, request_id)
          VALUES ('ops.playerdata_binding_conflict', 'binding-reference', 'null',
@@ -1235,21 +1252,134 @@ async fn incident_case_and_response_history_follow_assignment() -> TestResult {
         StatusCode::BAD_REQUEST
     );
 
-    let reassign = Request::post("/admin/incidents/assign")
+    let assignment_path = format!("/admin/incidents?assignment={id}");
+    let (second_cookie, second_csrf, _) =
+        role_page(&db, app_for(&db, investigator), investigator).await?;
+    let assignment_form = |cookie: &str, lang: &str| {
+        Request::get(&assignment_path)
+            .header("host", "staff.test")
+            .header("cookie", cookie)
+            .header("accept-language", lang)
+            .body(Body::empty())
+    };
+    for (router, cookie, lang, label) in [
+        (app(&db), &cookie, "en", "Current investigator"),
+        (
+            app_for(&db, investigator),
+            &second_cookie,
+            "pl",
+            "Obecny prowadzący",
+        ),
+    ] {
+        let response = router.oneshot(assignment_form(cookie, lang)?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+        assert!(html.contains(label));
+        assert!(html.contains(&format!("<code>{}</code>", db.actor.account)));
+        assert!(html.contains("name=\"assignment_revision\" type=\"hidden\" value=\"0\""));
+    }
+
+    let legacy_form = app(&db)
+        .oneshot(get(&format!("/admin/incidents?assignment={legacy_id}"))?)
+        .await?;
+    assert_eq!(legacy_form.status(), StatusCode::OK);
+    let legacy_html =
+        String::from_utf8(to_bytes(legacy_form.into_body(), 100_000).await?.to_vec())?;
+    assert!(legacy_html.contains(&format!("<code>{investigator}</code>")));
+    assert!(legacy_html.contains("name=\"assignment_revision\" type=\"hidden\" value=\"0\""));
+    let reassign = |cookie: &str, token: &str, target: Uuid, revision: i64| {
+        Request::post("/admin/incidents/assign")
+            .header("host", "staff.test")
+            .header("cookie", cookie)
+            .header("x-csrf-token", token)
+            .header("origin", "https://staff.test")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "case_id={id}&investigator={target}&assignment_revision={revision}"
+            )))
+    };
+    let third = Uuid::now_v7();
+    insert_account(&db, third, "active").await?;
+    sqlx::query(
+        "WITH role AS (INSERT INTO roles(key) VALUES('incident_auditor') RETURNING id),
+              permissions AS (INSERT INTO role_permissions(role_id,permission)
+                SELECT id, unnest(ARRAY['admin.access', 'audit.view']) FROM role)
+         INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM role",
+    )
+    .bind(third)
+    .execute(&db.pool)
+    .await?;
+    let (_, auditor_cookie) = crate::test_staff::proof_with_cookie(&db.pool, third).await?;
+    let auditor = app_for(&db, third);
+    assert_eq!(
+        auditor
+            .clone()
+            .oneshot(assignment_form(&auditor_cookie, "en")?)
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let index = Request::get("/admin/incidents")
         .header("host", "staff.test")
-        .header("cookie", &cookie)
-        .header("x-csrf-token", &csrf)
-        .header("origin", "https://staff.test")
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(Body::from(format!(
-            "case_id={id}&investigator={investigator}"
-        )))?;
-    let reassigned = app(&db).oneshot(reassign).await?;
+        .header("cookie", &auditor_cookie)
+        .body(Body::empty())?;
+    let index = auditor.oneshot(index).await?;
+    assert_eq!(index.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(index.into_body(), 100_000).await?.to_vec())?;
+    assert!(!html.contains("name=\"assignment\""));
+    assert_eq!(
+        app(&db)
+            .oneshot(reassign(&cookie, &csrf, investigator, -1)?)
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let reassigned = app(&db)
+        .oneshot(reassign(&cookie, &csrf, investigator, 0)?)
+        .await?;
     assert_eq!(reassigned.status(), StatusCode::SEE_OTHER);
+    let stale = app_for(&db, investigator)
+        .oneshot(reassign(&second_cookie, &second_csrf, third, 0)?)
+        .await?;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    let state: (Uuid, i64, i64) = sqlx::query_as(
+        "SELECT investigator, assignment_revision,
+                (SELECT count(*) FROM audit_log WHERE target=$1::uuid::text AND action='incident.assigned')
+         FROM admin_incident_cases WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(state, (investigator, 1, 1));
     assert_eq!(
         app(&db).oneshot(get(path)?).await?.status(),
         StatusCode::NOT_FOUND
     );
+    let new_detail = Request::get(path)
+        .header("host", "staff.test")
+        .header("cookie", &second_cookie)
+        .body(Body::empty())?;
+    assert_eq!(
+        app_for(&db, investigator)
+            .oneshot(new_detail)
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    let returned = app_for(&db, investigator)
+        .oneshot(reassign(&second_cookie, &second_csrf, db.actor.account, 1)?)
+        .await?;
+    assert_eq!(returned.status(), StatusCode::SEE_OTHER);
+    let replay = app(&db)
+        .oneshot(reassign(&cookie, &csrf, investigator, 0)?)
+        .await?;
+    assert_eq!(replay.status(), StatusCode::CONFLICT);
+    let revision: i64 =
+        sqlx::query_scalar("SELECT assignment_revision FROM admin_incident_cases WHERE id=$1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(revision, 2);
     sqlx::query(
         "INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count)
          SELECT policy.name,sha256(uuid_send($1)),window_start,policy.quota

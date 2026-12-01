@@ -317,7 +317,8 @@ async fn postgres_platform_audit_diff_and_game_ledger_permissions() -> TestResul
             }
         );
         assert_eq!(
-            html.matches("assigned: false → true").count(),
+            html.matches("<tr><th scope=\"row\">Assigned</th><td>No</td><td>Yes</td></tr>")
+                .count(),
             usize::from(platform)
         );
         assert_eq!(html.contains("verified-ledger-row"), game);
@@ -328,6 +329,30 @@ async fn postgres_platform_audit_diff_and_game_ledger_permissions() -> TestResul
         assert!(!html.contains("fixture-blocked-"));
         assert!(!html.contains("reset_token"));
         assert!(!html.contains("fixture & target"));
+        assert_eq!(
+            html.contains("Game results cover only the first page"),
+            game
+        );
+        if platform || game {
+            let unknown = Uuid::now_v7();
+            let (status, empty) = get(
+                &app,
+                &format!("/admin/console/audit?lang=pl&request_id={unknown}&target=older-target"),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK);
+            assert!(!empty.contains("verified-ledger-row"));
+            assert_eq!(
+                empty.contains("Wyniki z gry obejmują tylko pierwszą pobraną stronę"),
+                game
+            );
+            assert_eq!(
+                get(&app, "/admin/console/audit?lang=pl&request_id=bad")
+                    .await?
+                    .0,
+                StatusCode::BAD_REQUEST
+            );
+        }
     }
     cleanup(pool, root, schema).await
 }

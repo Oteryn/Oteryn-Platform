@@ -546,6 +546,7 @@ incident-no-cases = Nie masz przypisanych spraw.
 incident-case-limit = Widoczne jest 50 najnowszych przypisanych spraw. Starszą sprawę znajdziesz po identyfikatorze.
 incident-create = Otwórz sprawę
 incident-reassign = Zmień prowadzącego
+incident-current-investigator = Obecny prowadzący
 incident-assignment-saved = Zapisano przypisanie dla sprawy
 incident-from = Data początkowa (UTC)
 incident-through = Data końcowa (UTC)

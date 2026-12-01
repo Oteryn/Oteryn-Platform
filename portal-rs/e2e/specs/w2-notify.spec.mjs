@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { csrfRejected } from '../helpers.mjs';
 import {
- query, seededAccount, seededLogin, seededMfaAccount,
+ query, seededAccount, seededLogin, seededMfaAccount, withMailGrantExpiry,
 } from '../staff-rbac-helpers.mjs';
 
 test('account holder sets email categories and language', async ({ page }, info) => {
@@ -106,6 +106,7 @@ test('staff previews, tests and queues a newsletter for the selected subscribers
   const saved = await postForm(page, compose, drafts);
   expect(saved.status()).toBe(303);
   const campaign = saved.headers().location;
+  const campaignId = campaign.split('/').at(-1);
   await page.goto(campaign);
   await expect(page.locator('main section[lang=pl]')).toContainText('Witaj, podróżniku!');
   await expect(page.locator('main section[lang=en]')).toContainText('Hello, traveler!');
@@ -146,6 +147,11 @@ test('staff previews, tests and queues a newsletter for the selected subscribers
   }
 
   const confirm = { current_password: staff.password };
+  const refusedSend = await withMailGrantExpiry(staff.id, 'newsletter.campaign.batch_queued',
+   () => postForm(page, send, confirm));
+  expect(refusedSend.status()).toBe(403);
+  expect(await query('SELECT started_at, queued_at, cursor FROM newsletter_campaigns WHERE id=$1', [campaignId]))
+   .toEqual([{ started_at: null, queued_at: null, cursor: null }]);
   const results = await Promise.all([postForm(page, send, confirm), postForm(page, send, confirm)]);
   expect(results.map(response => response.status())).toEqual([303, 303]);
   await page.reload();
@@ -165,7 +171,7 @@ test('staff previews, tests and queues a newsletter for the selected subscribers
    drafts.subject_pl, drafts.subject_en,
   ])).toEqual([]);
   const events = await query('SELECT action FROM audit_log WHERE target = $1 AND actor = $2 ORDER BY id', [
-   campaign.split('/').at(-1), staff.id,
+   campaignId, staff.id,
   ]);
   expect(events.map(event => event.action)).toEqual([
    'newsletter.campaign.saved', 'newsletter.campaign.test_queued', 'newsletter.campaign.batch_queued',

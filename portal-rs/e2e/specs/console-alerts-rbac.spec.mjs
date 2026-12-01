@@ -34,8 +34,8 @@ test('an ordinary player login ignores an abandoned dashboard form and links pas
   const lang = project.metadata.locale;
   const { credentials } = await seedAccount(lang);
   await visit(page, '/admin', 200);
-  await expect(page).toHaveURL('/login?return_to=/admin');
-  await expect(page.locator('main form')).toHaveAttribute('action', `/${lang}/login?return_to=/admin`);
+  await expect(page).toHaveURL('/login?next=%2Fadmin');
+  await expect(page.locator('main form')).toHaveAttribute('action', `/${lang}/login`);
 
   await visit(page, `/${lang}/login`, 200);
   await expect(page.locator('main form')).toHaveAttribute('action', `/${lang}/login`);
@@ -43,7 +43,7 @@ test('an ordinary player login ignores an abandoned dashboard form and links pas
   await submit(page, 'main form', credentials);
   await expect(page).toHaveURL(`/${lang}/`);
   const menu = await accountMenu(page);
-  await expect(menu.locator('a[href="/admin"]')).toHaveCount(0);
+  await expect(menu.locator('[data-staff-dashboard]')).toHaveCount(0);
   const passkeys = menu.locator(`a[href="/${lang}/account/passkeys"]`);
   await expect(passkeys).toBeVisible();
   const navigation = page.waitForNavigation();
@@ -57,7 +57,7 @@ test('a new ordinary MFA challenge ignores an abandoned dashboard challenge', as
   const { credentials, recoveryCodes } = await seedAccount(lang, 'moderator');
 
   await visit(page, '/admin', 200);
-  await expect(page).toHaveURL('/login?return_to=/admin');
+  await expect(page).toHaveURL('/login?next=%2Fadmin');
   await waitForLoginBudget();
   await submit(page, 'main form', credentials);
   await expect(page).toHaveURL(`/${lang}/mfa/challenge`);
@@ -81,7 +81,7 @@ test('a moderator reaches the dashboard and reports with MFA, and passkeys stay 
     name: lang === 'pl' ? 'Panel administracyjny' : 'Staff dashboard',
     exact: true,
   });
-  await expect(dashboard).toHaveAttribute('href', '/admin');
+  await expect(dashboard).toHaveAttribute('href', new URL('/admin', page.url()).href);
   const navigation = page.waitForNavigation();
   await dashboard.click();
   expect((await navigation).status()).toBe(200);

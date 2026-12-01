@@ -7,6 +7,7 @@ access = Access
 approvals = Approvals
 source = Platform · current request; Game data unavailable unless a verified source timestamp is shown.
 game-source = Game agent · observed at
+audit-game-page-scope = Game results cover only the first page (up to 100 entries) fetched for the last 30 days plus today. Request ID and target filters apply within that page.
 platform-source = Platform · audit log, latest 100 matches
 combined-source = Platform audit and Game ledger · correlate entries by request ID; each Game row shows its observation time.
 unavailable = Unavailable

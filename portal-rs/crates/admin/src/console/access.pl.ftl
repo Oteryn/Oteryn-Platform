@@ -7,6 +7,7 @@ access = Dostęp
 approvals = Zatwierdzenia
 source = Platforma · bieżące żądanie; dane gry niedostępne bez zweryfikowanego czasu źródłowego.
 game-source = Agent gry · czas obserwacji
+audit-game-page-scope = Wyniki z gry obejmują tylko pierwszą pobraną stronę (do 100 wpisów) z ostatnich 30 dni i dzisiaj. Filtry identyfikatora żądania i celu działają w obrębie tej strony.
 platform-source = Platforma · audyt, ostatnie 100 dopasowań
 combined-source = Audyt platformy i rejestr gry · wpisy łączy identyfikator żądania; każdy wpis gry zawiera czas obserwacji.
 unavailable = Niedostępne

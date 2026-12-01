@@ -1,4 +1,5 @@
 import { test, expect } from '../fixtures.mjs';
+import { staffLogin } from '../staff-login.mjs';
 import { submit, waitForLoginBudget } from '../helpers.mjs';
 import { loginWithRecoveryCode, seedAccount } from '../staff-rbac-helpers.mjs';
 
@@ -23,20 +24,18 @@ test('the staff dashboard survives sign-in and MFA on a separate host', async ({
   });
   await expect(dashboard).toHaveAttribute('href', dashboardUrl);
   await dashboard.click();
-  await expect(page).toHaveURL(`${staffOrigin}/login?return_to=/admin`);
-  await expect(page.locator('main form')).toHaveAttribute('action', `/${lang}/login?return_to=/admin`);
-  const signInTitle = lang === 'pl' ? 'Zaloguj się' : 'Sign in';
+  await expect(page).toHaveURL(`${staffOrigin}${staffLogin('GET', '/admin')}`);
+  await expect(page.locator('main form')).toHaveAttribute('action', `/${lang}/login`);
+  const signInTitle = lang === 'pl' ? 'Logowanie do panelu administracyjnego' : 'Admin panel sign-in';
   await expect(page).toHaveTitle(`${signInTitle} · Oteryn`);
   await expect(page.getByRole('heading', { level: 1, name: signInTitle, exact: true })).toBeVisible();
 
   const otherLang = lang === 'pl' ? 'en' : 'pl';
-  const otherSignIn = `/${otherLang}/login?return_to=/admin`;
-  const languageSwitch = page.locator('footer').getByRole('link', {
-    name: otherLang === 'en' ? 'English' : 'Polski',
-    exact: true,
-  });
-  await expect(languageSwitch).toHaveAttribute('href', otherSignIn);
-  await languageSwitch.click();
+  const destination = `/admin?lang=${lang}`;
+  expect((await page.goto(`${staffOrigin}${destination}`)).status()).toBe(200);
+  await expect(page).toHaveURL(`${staffOrigin}${staffLogin('GET', destination)}`);
+  const otherSignIn = `/${otherLang}/login`;
+  expect((await page.goto(`${staffOrigin}${otherSignIn}`)).status()).toBe(200);
   await expect(page).toHaveURL(`${staffOrigin}${otherSignIn}`);
   await expect(page.locator('main form')).toHaveAttribute('action', otherSignIn);
 
@@ -47,6 +46,11 @@ test('the staff dashboard survives sign-in and MFA on a separate host', async ({
   await submit(page, 'form[action$="/mfa/challenge"]', { code: recoveryCodes[1] });
   const response = await navigation;
   expect(response.status()).toBe(200);
+  await expect(page).toHaveURL(`${staffOrigin}${destination}`);
+  const home = await page.request.get(`${staffOrigin}/${otherLang}/`, {maxRedirects: 0});
+  expect(home.status()).toBe(303);
+  expect(home.headers().location).toBe('/admin');
+  expect((await page.goto(`${staffOrigin}/${otherLang}/`)).status()).toBe(200);
   await expect(page).toHaveURL(dashboardUrl);
   expect((await page.goto(`${publicOrigin}/${lang}/`)).status()).toBe(200);
   await expect(page.locator('[data-account-link]')).toBeAttached();

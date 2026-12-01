@@ -546,6 +546,7 @@ incident-no-cases = No cases are assigned to you.
 incident-case-limit = Showing the latest 50 assigned cases. Find an older case by ID.
 incident-create = Open case
 incident-reassign = Reassign case
+incident-current-investigator = Current investigator
 incident-assignment-saved = Assignment recorded for case
 incident-from = From date (UTC)
 incident-through = Through date (UTC)

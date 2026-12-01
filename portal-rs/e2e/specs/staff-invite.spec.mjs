@@ -211,7 +211,7 @@ test('staff invitations reach verified registered and existing accounts through 
       expect(await memberships(existing.email)).toEqual(['support']);
       const stale=await copied.request.get('/admin',{maxRedirects:0});
       expect(stale.status()).toBe(303);
-      expect(stale.headers().location).toBe('/login?return_to=/admin');
+      expect(stale.headers().location).toBe('/login?next=%2Fadmin');
       const beforePromotion=await copied.newPage();
       await login(beforePromotion,lang,existing);
       await expect(beforePromotion).toHaveURL(mfaChallenge);
@@ -247,6 +247,43 @@ test('staff invitations reach verified registered and existing accounts through 
     await expectInviteQuota(page,`/${lang}/staff-invite`,{_csrf:redeemCsrf,token:'invalid'},403,'staff-invite-accept');
   } finally {
     await staff.close();
+  }
+});
+
+test('accepting a staff invitation redirects a copied session to staff sign-in',async({browser,page},info)=>{
+  const lang=info.project.metadata.locale;
+  const manager=seedAccount(lang);
+  const recipient=seedAccount(lang);
+  await query(
+    "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key IN ('platform_admin','support')",
+    [manager.id],
+  );
+  // Start with a pending invitation so this case exercises redemption and session rotation.
+  const token=crypto.randomBytes(32).toString('hex');
+  const [{id}]=await query(
+    `INSERT INTO staff_invites(id,email,role_ids,invited_by,token_hash,locale,created_at,expires_at)
+     SELECT uuidv7(),$1,ARRAY[id],$2,$3,$4,now(),now()+interval '1 hour' FROM roles WHERE key='support'
+     RETURNING id`,
+    [recipient.email,manager.id,hash(token),lang],
+  );
+  await login(page,lang,recipient);
+  const codes=await enrollMfa(page,lang,recipient);
+  await loginWithRecoveryCode(page,lang,recipient,codes[0]);
+
+  const copied=await browser.newContext({baseURL:origin(),storageState:await page.context().storageState()});
+  try {
+    expect((await copied.request.get('/admin',{maxRedirects:0})).status()).toBe(403);
+    await visit(page,`/${lang}/staff-invite?token=${token}`,200);
+    await submit(page,`main form[action="/${lang}/staff-invite"]`);
+    expect(await query('SELECT accepted_by FROM staff_invites WHERE id=$1',[id]))
+      .toEqual([{accepted_by:recipient.id}]);
+    expect(await memberships(recipient.email)).toEqual(['support']);
+    expect((await page.goto('/admin')).status()).toBe(200);
+    const stale=await copied.request.get('/admin',{maxRedirects:0});
+    expect(stale.status()).toBe(303);
+    expect(stale.headers().location).toBe('/login?next=%2Fadmin');
+  } finally {
+    await copied.close();
   }
 });
 

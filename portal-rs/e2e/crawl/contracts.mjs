@@ -1,3 +1,5 @@
+import { staffLogin } from '../staff-login.mjs';
+
 const unavailable = ['Usługa chwilowo niedostępna', 'Temporarily unavailable'];
 const coldCatalogue = ['Dane świata są obecnie niedostępne.', 'World data is currently unavailable.'];
 const coldStats = ['Statystyki są niedostępne. Spróbuj ponownie później.', 'Statistics are unavailable. Please try again later.'];
@@ -74,8 +76,8 @@ export function redirectDestination(url, actor, locale) {
   if (url.pathname === '/') return `/${locale}/`;
   if (selectedLocale) return `/${selectedLocale}/`;
   if (actor === 'anonymous') {
-    if (url.pathname === '/admin') return '/login?return_to=/admin';
-    if ((staffRoute(route) && !staffAnalytics(route)) || route === 'password/change') return '/login';
+    if (staffRoute(route) && !staffAnalytics(route)) return staffLogin('GET', url.pathname + url.search);
+    if (route === 'password/change') return '/login';
     if (isPrivate(route) || /^(?:shop|puzzles|collection)(?:\/|$)/.test(route)) return `/${lang}/login`;
   } else {
     if (route === 'account/security') return `/${lang}/password/change`;

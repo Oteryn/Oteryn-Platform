@@ -25,21 +25,25 @@ async function enrollAndReadCodes(page, lang, account) {
   return [await codes.nth(0).inputValue(), await codes.nth(1).inputValue()];
 }
 
-async function finishStaffLogin(page, account, code) {
-  await expect(page).toHaveURL(staffUrl('/login?return_to=/admin'));
+async function finishStaffLogin(page, lang, account, code, publicOrigin) {
+  await expect(page).toHaveURL(staffUrl('/login?next=%2Fadmin'));
+  await expect(page.locator('main form')).toHaveAttribute('action', `/${lang}/login`);
   await waitForLoginBudget();
   await submit(page, 'main form', {email: account.email, password: account.password});
-  await expect(page).toHaveURL(url =>
-    url.origin === new URL(staffUrl('/')).origin && url.pathname.endsWith('/mfa/challenge')
-  );
+  await expect(page).toHaveURL(staffUrl(`/${lang}/mfa/challenge`));
+  const landing = page.waitForNavigation();
   await submit(page, 'form[action$="/mfa/challenge"]', {code});
-  expect((await page.goto(staffUrl('/admin'))).status()).toBe(200);
+  expect((await landing).status()).toBe(200);
+  const dedicated = new URL(staffUrl('/')).origin !== publicOrigin;
+  await expect(page).toHaveURL(staffUrl(dedicated ? '/admin' : `/${lang}/`));
+  if (!dedicated) expect((await page.goto(staffUrl('/admin'))).status()).toBe(200);
 }
 
 async function signInWithMfa(page, lang, account) {
   const [code] = await enrollAndReadCodes(page, lang, account);
+  const publicOrigin = new URL(page.url()).origin;
   await page.goto(staffUrl('/admin'));
-  await finishStaffLogin(page, account, code);
+  await finishStaffLogin(page, lang, account, code, publicOrigin);
 }
 
 async function openAccountMenu(page) {
@@ -67,11 +71,10 @@ test('account menu shows a localized staff link only with admin.access', async (
   expect((await page.goto(`/${lang}/`)).status()).toBe(200);
   await expect(link).toHaveText(lang === 'pl' ? 'Panel administracyjny' : 'Staff dashboard');
   const destination = staffUrl('/admin');
-  const expectedHref = new URL(destination).origin === new URL(page.url()).origin ? '/admin' : destination;
-  await expect(link).toHaveAttribute('href', expectedHref);
+  await expect(link).toHaveAttribute('href', destination);
   expect((await page.goto(consents)).status()).toBe(200);
   await expect(page.locator('main form[action$="/account/consents"]')).toHaveCount(2);
-  await expect(link).toHaveAttribute('href', expectedHref);
+  await expect(link).toHaveAttribute('href', destination);
 
   const publicOrigin = new URL(page.url()).origin;
   const [publicCode, staffCode] = await enrollAndReadCodes(page, lang, account);
@@ -85,20 +88,39 @@ test('account menu shows a localized staff link only with admin.access', async (
   }
   if (new URL(destination).origin !== publicOrigin) {
     expect((await landing).status()).toBe(303);
-    await finishStaffLogin(page, account, staffCode);
+    await finishStaffLogin(page, lang, account, staffCode, publicOrigin);
   } else {
     expect((await landing).status()).toBe(200);
     await expect(page).toHaveURL(destination);
   }
 
   await expect(page.getByRole('navigation').locator('a[href="/admin/moderation/reports"]')).toHaveCount(0);
-  expect((await page.goto(staffUrl(`/${lang}/`))).status()).toBe(200);
-  await openAccountMenu(page);
-  await submit(page, 'dialog form[action$="/logout"]');
-  await expect(accountMenu(page)).toHaveCount(0);
+  const staffHome = staffUrl(`/${lang}/`);
+  if (new URL(destination).origin !== publicOrigin) {
+    const home = await page.request.get(staffHome, {maxRedirects: 0});
+    expect(home.status()).toBe(303);
+    expect(home.headers().location).toBe('/admin');
+    expect((await page.goto(staffHome)).status()).toBe(200);
+    await expect(page).toHaveURL(destination);
+
+    expect((await page.goto(staffUrl(`/${lang}/mfa`))).status()).toBe(200);
+    const csrf = await page.locator('main form[action$="/mfa/manage"] [name="_csrf"]').first().inputValue();
+    const signedOut = await page.request.post(staffUrl(`/${lang}/logout`), {
+      headers: {origin: new URL(destination).origin},
+      form: {_csrf: csrf},
+      maxRedirects: 0,
+    });
+    expect(signedOut.status()).toBe(302);
+    expect(signedOut.headers().location).toBe(`/${lang}/login`);
+  } else {
+    expect((await page.goto(staffHome)).status()).toBe(200);
+    await openAccountMenu(page);
+    await submit(page, 'dialog form[action$="/logout"]');
+    await expect(accountMenu(page)).toHaveCount(0);
+  }
   const signedOut = await page.request.get(destination, {maxRedirects: 0});
   expect(signedOut.status()).toBe(303);
-  expect(signedOut.headers().location).toBe('/login?return_to=/admin');
+  expect(signedOut.headers().location).toBe('/login?next=%2Fadmin');
 });
 
 test('cold atlas sends no-store for document and direct GET requests', async ({request}, info) => {

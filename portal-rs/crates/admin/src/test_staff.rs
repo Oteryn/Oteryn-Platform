@@ -118,3 +118,30 @@ pub async fn recent_password(pool: &PgPool, cookie: &str) -> Result<(), sqlx::Er
         .bind(Sha256::digest(bearer.as_bytes()).to_vec()).fetch_one(pool).await?;
     Ok(())
 }
+
+/// Expire the request actor's grant after the domain writes and audit insertion.
+/// The trigger's expiry update rolls back with any refused mutation.
+pub async fn expire_grant_after_audit(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::raw_sql(
+        "CREATE FUNCTION expire_test_grant() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             UPDATE account_mfa_tokens SET expires_at=clock_timestamp()
+             WHERE account_id=NEW.actor AND purpose='grant';
+             RETURN NEW;
+         END;
+         $$;
+         CREATE TRIGGER expire_test_grant AFTER INSERT ON audit_log
+             FOR EACH ROW WHEN (NEW.action LIKE 'mail.operational.%' OR NEW.action LIKE 'newsletter.campaign.%')
+             EXECUTE FUNCTION expire_test_grant()",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn remove_expiry_trigger(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::raw_sql("DROP TRIGGER expire_test_grant ON audit_log; DROP FUNCTION expire_test_grant()")
+        .execute(pool)
+        .await?;
+    Ok(())
+}

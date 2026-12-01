@@ -3,7 +3,7 @@ pub(crate) use http::{configured_router, label};
 
 use crate::{
     audit::{self, AuditContext, Entry},
-    rbac::{self, CheckContext, MutationAuthorization, Permission},
+    rbac::{self, CheckContext, MutationAuthorization, MutationCheck, Permission},
 };
 use oteryn_identity::{
     credentials,
@@ -195,6 +195,10 @@ impl Newsletters {
                 json!({"audience_locale": draft.audience.locale()}),
             )
             .await?;
+        staff
+            .authorization
+            .check(&mut tx, staff.context, Permission::NewsletterCompose)
+            .await?;
         tx.commit().await?;
         Ok(id)
     }
@@ -279,6 +283,10 @@ impl Newsletters {
                 json!(null),
                 json!({"locale": language.code()}),
             )
+            .await?;
+        staff
+            .authorization
+            .check(&mut tx, staff.context, Permission::NewsletterTest)
             .await?;
         tx.commit().await?;
         Ok(())
@@ -379,7 +387,6 @@ impl Newsletters {
                 queued += 1;
             }
         }
-        approval.ensure_recent()?;
         sqlx::query(
             "UPDATE newsletter_campaigns SET cursor = $2, eligible_count = $3,
                  queued_count = $4, started_at = coalesce(started_at, now()),
@@ -403,6 +410,11 @@ impl Newsletters {
             json!({"state": campaign.state(), "queued_count": campaign.queued_count}),
             json!({"state": if done {"queued"} else {"queuing"}, "eligible_count": eligible, "queued_count": queued})
         ).await?;
+        staff
+            .authorization
+            .check(&mut tx, staff.context, Permission::NewsletterSend)
+            .await?;
+        approval.ensure_recent()?;
         tx.commit().await?;
         Ok(done)
     }

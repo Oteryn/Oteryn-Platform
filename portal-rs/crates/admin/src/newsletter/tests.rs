@@ -90,6 +90,19 @@ async fn exercise(pool: &PgPool) -> TestResult {
         service.create(&staff, invalid).await,
         Err(Error::Invalid)
     ));
+    crate::test_staff::expire_grant_after_audit(pool).await?;
+    assert!(matches!(
+        service.create(&staff, draft()).await,
+        Err(Error::Authorization(rbac::Error::Denied))
+    ));
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM newsletter_campaigns),
+                (SELECT count(*) FROM audit_log WHERE action='newsletter.campaign.saved')",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(counts, (0, 0));
+    crate::test_staff::remove_expiry_trigger(pool).await?;
     let id = service.create(&staff, draft()).await?;
     assert!(matches!(
         service.test(&staff, id, MailLanguage::En).await,
@@ -102,6 +115,20 @@ async fn exercise(pool: &PgPool) -> TestResult {
     .bind(actor)
     .execute(pool)
     .await?;
+    crate::test_staff::expire_grant_after_audit(pool).await?;
+    assert!(matches!(
+        service.test(&staff, id, MailLanguage::En).await,
+        Err(Error::Authorization(rbac::Error::Denied))
+    ));
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM newsletter_campaign_tests),
+                (SELECT count(*) FROM email_outbox),
+                (SELECT count(*) FROM audit_log WHERE action='newsletter.campaign.test_queued')",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(counts, (0, 0, 0));
+    crate::test_staff::remove_expiry_trigger(pool).await?;
     service.test(&staff, id, MailLanguage::En).await?;
     service.test(&staff, id, MailLanguage::En).await?;
     assert!(matches!(
@@ -132,6 +159,24 @@ async fn exercise(pool: &PgPool) -> TestResult {
     .bind(BATCH_SIZE as i32 + 1)
     .execute(pool)
     .await?;
+    crate::test_staff::expire_grant_after_audit(pool).await?;
+    assert!(matches!(
+        service.send(&staff, id, password.into()).await,
+        Err(Error::Authorization(rbac::Error::Denied))
+    ));
+    let refused = Newsletters::load(&mut *pool.acquire().await?, id, false).await?;
+    assert_eq!(refused.state(), "draft");
+    assert_eq!(refused.queued_count, 0);
+    assert_eq!(refused.cursor, None);
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM newsletter_campaign_recipients),
+                (SELECT count(*) FROM email_outbox),
+                (SELECT count(*) FROM audit_log WHERE action='newsletter.campaign.batch_queued')",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(counts, (0, 1, 0));
+    crate::test_staff::remove_expiry_trigger(pool).await?;
     let approval = service.authorize_send(&staff, password.into()).await?;
     assert!(!service.batch(&staff, id, &approval).await?);
     let pending = Newsletters::load(&mut *pool.acquire().await?, id, false).await?;

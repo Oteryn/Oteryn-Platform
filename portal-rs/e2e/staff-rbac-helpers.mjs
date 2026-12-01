@@ -39,6 +39,32 @@ export async function seedAccount(lang, role) {
   return { credentials, accountId, recoveryCodes };
 }
 
+// Expire only the test actor's grant inside the audited request transaction.
+export async function withMailGrantExpiry(actor, action, run) {
+ const fixture = 'expire_mail_grant_' + crypto.randomUUID().replaceAll('-', '');
+ try {
+  await query(`CREATE FUNCTION ${fixture}() RETURNS trigger LANGUAGE plpgsql AS $$
+   BEGIN
+    IF NEW.actor = TG_ARGV[0]::uuid AND NEW.action = TG_ARGV[1] THEN
+     UPDATE account_mfa_tokens SET expires_at=clock_timestamp()
+     WHERE account_id=NEW.actor AND purpose='grant';
+    END IF;
+    RETURN NEW;
+   END;
+   $$`);
+  // Both inputs are passed through PostgreSQL's literal quoting.
+  const [{ sql }] = await query(
+   `SELECT format('CREATE TRIGGER ${fixture} AFTER INSERT ON audit_log
+     FOR EACH ROW EXECUTE FUNCTION ${fixture}(%L, %L)', $1::text, $2::text) AS sql`,
+   [actor, action],
+  );
+  await query(sql);
+  return await run();
+ } finally {
+  await query(`DROP TRIGGER IF EXISTS ${fixture} ON audit_log; DROP FUNCTION IF EXISTS ${fixture}()`);
+ }
+}
+
 // roles.html has select controls and named submit buttons; submit() cannot fill selects.
 // support_web.rs renders hidden action controls and select controls in SSR forms.
 export async function action(page,selector,values={},button){const form=page.locator(selector).first();const url=await form.getAttribute('action');const fields=await form.evaluate(f=>Object.fromEntries(new FormData(f)));await csrfRejected(page,url,{...fields,...values});for(const [name,value] of Object.entries(values)){const field=form.locator(`[name="${name}"]`);if(await field.evaluate(e=>e.tagName)==='SELECT')await field.selectOption(value);else await field.fill(value);}await form.locator(button?`button[value="${button}"]`:'button').first().click();}

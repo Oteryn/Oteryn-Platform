@@ -115,6 +115,7 @@ pub(crate) struct Entry {
 #[template(path = "audit.html", config = "src/console/templates/askama.toml")]
 struct AuditPage {
     page: Page,
+    game_page_scope: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -618,6 +619,7 @@ pub(crate) async fn page<B: Backend>(
         )
         .await?;
     }
+    let game_page_scope = ledger.as_ref().map(|_| tr(lang, "audit-game-page-scope"));
     page.section(
         "game-source",
         ledger.map(|snapshot| {
@@ -661,9 +663,12 @@ pub(crate) async fn page<B: Backend>(
         },
     );
     page.audit_filter = Some(filter);
-    let html = AuditPage { page }
-        .render()
-        .map_err(|_| Error::Unavailable)?;
+    let html = AuditPage {
+        page,
+        game_page_scope,
+    }
+    .render()
+    .map_err(|_| Error::Unavailable)?;
     Ok((
         [
             (header::CACHE_CONTROL, "no-store"),

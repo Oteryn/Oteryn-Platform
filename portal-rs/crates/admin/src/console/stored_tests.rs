@@ -764,11 +764,18 @@ async fn exercise_reads(
             .await?
             .contains("game.world.read")
     );
-    assert!(
-        browser_get(&reads, cookie, "/admin/console/audit?lang=en")
-            .await?
-            .contains("verified-ledger")
-    );
+    let audit = browser_get(&reads, cookie, "/admin/console/audit?lang=en").await?;
+    assert!(audit.contains("verified-ledger"));
+    assert!(audit.contains("Game results cover only the first page"));
+    let missing = Uuid::now_v7();
+    let filtered = browser_get(
+        &reads,
+        cookie,
+        &format!("/admin/console/audit?lang=pl&request_id={missing}&target=older-target"),
+    )
+    .await?;
+    assert!(!filtered.contains("verified-ledger"));
+    assert!(filtered.contains("Wyniki z gry obejmują tylko pierwszą pobraną stronę"));
     if check_correlation {
         let audited: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM audit_log WHERE request_id=$1 AND action='admin.ledger.query' AND operation='admin.ledger.query' AND correlation_id=$1)").bind(query_id).fetch_one(&pool).await?;
         assert!(audited, "ledger read must reference its verified query");

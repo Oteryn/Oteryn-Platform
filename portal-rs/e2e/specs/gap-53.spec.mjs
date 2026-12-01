@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { test, expect } from '../fixtures.mjs';
 import { csrfRejected, mailLink, submit } from '../helpers.mjs';
-import { query, seededAccount, seededLogin, seededMfaAccount } from '../staff-rbac-helpers.mjs';
+import { query, seededAccount, seededLogin, seededMfaAccount, withMailGrantExpiry } from '../staff-rbac-helpers.mjs';
 
 const root = '/admin/operational-mail';
 
@@ -110,6 +110,10 @@ test('a player opts in, staff preview and approve, and the player unsubscribes f
     };
     await csrfRejected(composer, root, draft);
     expect((await post(composer, root, { ...draft, audience: 'unknown' }, csrf)).status()).toBe(400);
+    const expiredPreview = await withMailGrantExpiry(author.id, 'mail.operational.previewed',
+      () => post(composer, root, draft, csrf));
+    expect(expiredPreview.status()).toBe(403);
+    expect(await query('SELECT id FROM operational_mail_campaigns WHERE id=$1', [request_id])).toEqual([]);
     await form.locator('[name=audience]').selectOption(lang);
     for (const field of ['subject_pl', 'body_pl', 'subject_en', 'body_en']) {
       await form.locator(`[name=${field}]`).fill(draft[field]);
@@ -136,6 +140,17 @@ test('a player opts in, staff preview and approve, and the player unsubscribes f
     const review = approver.locator(`form[action="${path}"]`);
     await csrfRejected(approver, path, { decision: 'approve' });
     const reviewCsrf = await review.locator('[name=_csrf]').inputValue();
+    for (const [decision, event] of [['approve', 'approved'], ['reject', 'rejected']]) {
+      const refused = await withMailGrantExpiry(reviewer.id, `mail.operational.${event}`,
+        () => post(approver, path, { decision }, reviewCsrf));
+      expect(refused.status()).toBe(403);
+      expect(await query('SELECT decision FROM operational_mail_campaigns WHERE id=$1', [request_id]))
+        .toEqual([{ decision: null }]);
+      expect(await query(
+        'SELECT account_id FROM operational_mail_recipients WHERE campaign_id=$1 AND (mail_id IS NOT NULL OR job_id IS NOT NULL)',
+        [request_id],
+      )).toEqual([]);
+    }
     await review.locator('[value=approve]').click();
     await expect(approver.locator('[data-campaign-status]')).toHaveAttribute('data-campaign-status', 'approved');
     expect((await post(approver, path, { decision: 'approve' }, reviewCsrf)).status()).toBe(409);

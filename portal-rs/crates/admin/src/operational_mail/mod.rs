@@ -3,7 +3,7 @@ pub(super) mod http;
 
 use crate::{
     audit::{self, AuditContext, Entry},
-    rbac::{self, CheckContext, MutationAuthorization, Permission},
+    rbac::{self, CheckContext, MutationAuthorization, MutationCheck, Permission},
 };
 use oteryn_notify::{Account, Locale, Unsubscribe, operational};
 use serde::Deserialize;
@@ -180,6 +180,8 @@ pub(super) async fn preview(
         json!({"audience":draft.audience.key(),"eligible":recipients}),
     )
     .await?;
+    auth.check(&mut tx, actor, Permission::ComposeOperationalMail)
+        .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -258,6 +260,8 @@ pub(super) async fn review(
         return Err(Error::Conflict);
     }
     record(&mut tx, actor.account, id, action, json!({"queued":queued})).await?;
+    auth.check(&mut tx, actor, Permission::ReviewOperationalMail)
+        .await?;
     tx.commit().await?;
     Ok(())
 }
