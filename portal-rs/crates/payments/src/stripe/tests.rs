@@ -702,6 +702,255 @@ async fn checkout_browser(
     Ok((app, cookie))
 }
 
+async fn browser_payment_deadline(stripe: bool) -> TestResult {
+    let h = Harness::new(0).await?;
+    let coins = if stripe {
+        h.coins.clone()
+    } else {
+        Arc::new(CoinPurchases::new(
+            h.pool.clone(),
+            CoinSettings {
+                enabled: true,
+                origin: ORIGIN.into(),
+                environment: "testing".into(),
+                packages: parse_packages(PACKAGE).ok_or("package fixture")?,
+            },
+            crate::TestProvider::new(&[42; 32])?,
+            Arc::new(TestCoinHost(h.pool.clone())),
+        ))
+    };
+    let mut orders = Vec::new();
+    for _ in 0..3 {
+        let catalogue = coins.catalogue(h.payer, None).await?;
+        let package = catalogue.packages.first().ok_or("no package")?;
+        orders.push(
+            coins
+                .create_order(
+                    h.payer,
+                    &CoinOrderRequest {
+                        request_id: Uuid::now_v7(),
+                        package_id: package.id,
+                        quote_id: package.quote_id,
+                        character_id: None,
+                    },
+                )
+                .await?,
+        );
+    }
+    let [overdue, fresh, racing] = orders.as_slice() else {
+        return Err("expected three orders".into());
+    };
+    sqlx::query("UPDATE coin_purchase_orders SET created_at=clock_timestamp()-interval '24 hours' WHERE id=$1")
+        .bind(overdue.order_id).execute(&h.pool).await?;
+    let (app, cookie) = checkout_browser(&h.pool, coins.clone(), h.payer).await?;
+    let (_, session_token) = cookie.split_once('=').ok_or("session cookie")?;
+    let csrf: String = sqlx::query_scalar(
+        "SELECT csrf_token FROM web_sessions WHERE account_id=$1 AND id_hash=sha256(convert_to($2,'UTF8'))",
+    ).bind(h.payer).bind(session_token).fetch_one(&h.pool).await?;
+    let action = if stripe { "stripe" } else { "pay" };
+    let path = |order: &CoinOrder, lang| format!("{}?lang={lang}", checkout_path(order.order_id));
+    let post = |order: &CoinOrder, lang, token: &str, action| {
+        Request::post(path(order, lang))
+            .header("origin", ORIGIN)
+            .header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!("_csrf={token}&action={action}")))
+    };
+    for lang in ["pl", "en"] {
+        let response = app
+            .clone()
+            .oneshot(post(overdue, lang, &csrf, action)?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(!response.headers().contains_key("location"));
+        for (order, offered) in [(overdue, false), (fresh, true)] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(path(order, lang))
+                        .header("cookie", &cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+            assert!(html.contains("data-payment-state"));
+            assert_eq!(
+                html.contains(&format!(r#"name="action" value="{action}""#)),
+                offered
+            );
+            if !stripe {
+                assert_eq!(html.contains(r#"name="action" value="fail""#), offered);
+            }
+        }
+    }
+    assert_eq!(coins.order(h.payer, overdue.request_id).await?, *overdue);
+    assert_eq!(coins.balance(h.payer).await?.total_coins, 0);
+    assert!(
+        h.mock
+            .requests
+            .lock()
+            .map_err(|_| "mock poisoned")?
+            .is_empty()
+    );
+    let (started, events): (bool, i64) = sqlx::query_as(
+        "SELECT stripe_checkout_started_at IS NOT NULL,
+                (SELECT count(*) FROM payment_events WHERE intent_id=o.payment_intent_id)
+         FROM coin_purchase_orders o WHERE id=$1",
+    )
+    .bind(overdue.order_id)
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!((started, events), (false, 0));
+
+    // The first read sees a live order. Publish the overdue timestamp while
+    // the POST is waiting for the order lock used to admit the payment.
+    let mut lock = h.pool.begin().await?;
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *lock)
+        .await?;
+    sqlx::query("UPDATE coin_purchase_orders SET created_at=clock_timestamp()-interval '24 hours' WHERE id=$1")
+        .bind(racing.order_id).execute(&mut *lock).await?;
+    let attempt = tokio::spawn(app.clone().oneshot(post(racing, "en", &csrf, action)?));
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+        )
+        .bind(blocker)
+        .fetch_one(&h.pool)
+        .await?
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        Ok::<_, sqlx::Error>(())
+    })
+    .await??;
+    lock.commit().await?;
+    assert_eq!(attempt.await??.status(), StatusCode::CONFLICT);
+    assert_eq!(coins.order(h.payer, racing.request_id).await?, *racing);
+    assert_eq!(coins.balance(h.payer).await?.total_coins, 0);
+    assert!(
+        h.mock
+            .requests
+            .lock()
+            .map_err(|_| "mock poisoned")?
+            .is_empty()
+    );
+
+    let expiry = if stripe {
+        let provider = provider(h.pool.clone(), h.mock.clone(), false);
+        crate::order_expiry::OrderExpiry::with_stripe(
+            h.pool.clone(),
+            provider.environment.clone(),
+            provider,
+        )
+    } else {
+        crate::order_expiry::OrderExpiry::configured(h.pool.clone(), |key| match key {
+            "PORTAL_COIN_PURCHASES_ENABLED" => Some("true".into()),
+            "OTERYN_ENV" => Some("testing".into()),
+            "OTERYN_PUBLIC_ORIGIN" => Some(ORIGIN.into()),
+            _ => None,
+        })
+        .ok_or("expiry fixture is disabled")?
+    };
+    assert_eq!(expiry.run().await?, 2);
+    assert_eq!(expiry.run().await?, 0);
+    let cancelled = coins.order(h.payer, overdue.request_id).await?;
+    assert_eq!(cancelled.code, crate::order_expiry::CANCELLED_CODE);
+    assert_eq!(cancelled.checkout_url, None);
+    assert_eq!(cancelled.revision, overdue.revision + 1);
+    let response = app
+        .clone()
+        .oneshot(post(overdue, "pl", &csrf, action)?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()["location"], path(overdue, "pl"));
+
+    for (token, action, status) in [
+        ("bad", action, StatusCode::FORBIDDEN),
+        (csrf.as_str(), "unknown", StatusCode::BAD_REQUEST),
+        (csrf.as_str(), action, StatusCode::SEE_OTHER),
+        (csrf.as_str(), action, StatusCode::SEE_OTHER),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(post(fresh, "en", token, action)?)
+            .await?;
+        assert_eq!(response.status(), status);
+    }
+    if stripe {
+        assert_eq!(
+            h.mock.requests.lock().map_err(|_| "mock poisoned")?.len(),
+            1
+        );
+        // Stripe may report a payment admitted before the cutoff after it passes.
+        sqlx::query("UPDATE coin_purchase_orders SET created_at=clock_timestamp()-interval '24 hours' WHERE id=$1")
+            .bind(fresh.order_id).execute(&h.pool).await?;
+        let response = app
+            .clone()
+            .oneshot(post(fresh, "pl", &csrf, action)?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(!response.headers().contains_key("location"));
+        let paid = session(fresh, "deadline_paid", "completed", "paid");
+        for replay in [false, true] {
+            let response = h.deliver(&paid, StatusCode::OK).await?;
+            assert_eq!(response["outcome"], "applied");
+            assert_eq!(response["replay"], replay);
+        }
+    }
+    let paid = coins.order(h.payer, fresh.request_id).await?;
+    assert_eq!(paid.state, OrderState::Paid);
+    assert!(paid.receipt_id.is_some());
+    assert_eq!(coins.balance(h.payer).await?.total_coins, 100);
+    h.close().await
+}
+
+#[tokio::test]
+async fn stripe_browser_refuses_payment_after_order_deadline() -> TestResult {
+    browser_payment_deadline(true).await
+}
+
+#[tokio::test]
+async fn sandbox_browser_refuses_payment_after_order_deadline() -> TestResult {
+    browser_payment_deadline(false).await
+}
+
+#[tokio::test]
+async fn qualified_stripe_refuses_to_reserve_an_overdue_checkout() -> TestResult {
+    let remote = Arc::new(QualifiedRemote::default());
+    let (h, provider) = Harness::qualified(remote.clone()).await?;
+    let order = h.new_order().await?;
+    sqlx::query("UPDATE coin_purchase_orders SET created_at=clock_timestamp()-interval '24 hours' WHERE id=$1")
+        .bind(order.order_id).execute(&h.pool).await?;
+    let amount = Amount {
+        minor_units: order.price.minor_units,
+        currency: order.price.currency.clone(),
+    };
+    assert!(matches!(
+        provider.create_intent(order.order_id, &amount).await,
+        Err(Error::IllegalTransition)
+    ));
+    let (started, requested): (bool, bool) = sqlx::query_as(
+        "SELECT stripe_checkout_started_at IS NOT NULL,
+                EXISTS(SELECT FROM stripe_checkout_requests WHERE order_id=o.id)
+         FROM coin_purchase_orders o WHERE id=$1",
+    )
+    .bind(order.order_id)
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!((started, requested), (false, false));
+    assert!(
+        remote
+            .state
+            .lock()
+            .map_err(|_| "remote fixture lock")?
+            .requests
+            .is_empty()
+    );
+    h.close().await
+}
+
 #[tokio::test]
 async fn stripe_test_order_get_is_read_only_and_sandbox_actions_are_refused() -> TestResult {
     let h = Harness::in_mode(0, true).await?;

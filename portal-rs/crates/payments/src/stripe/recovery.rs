@@ -60,6 +60,9 @@ impl StripeProvider {
         .await?
         .ok_or(Error::NotFound)?;
         if !started {
+            let started_at = crate::order_expiry::payment_admission_time(&mut *tx, order)
+                .await?
+                .ok_or(Error::IllegalTransition)?;
             if !policy.as_deref().is_some_and(|policy| {
                 crate::coin_store::MaturityQuote::matches_stripe(policy, merchant)
             }) {
@@ -84,10 +87,11 @@ impl StripeProvider {
             .execute(&mut *tx)
             .await?;
             sqlx::query(
-                "UPDATE coin_purchase_orders SET stripe_checkout_started_at=clock_timestamp()
+                "UPDATE coin_purchase_orders SET stripe_checkout_started_at=$2
                  WHERE id=$1",
             )
             .bind(order)
+            .bind(started_at)
             .execute(&mut *tx)
             .await?;
         }
