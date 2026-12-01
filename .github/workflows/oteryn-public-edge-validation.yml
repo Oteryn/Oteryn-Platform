@@ -63,8 +63,42 @@ jobs:
             fi
           fi
 
-  observe:
+  classify:
     if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.marker.outputs.mode }}
+    steps:
+      - name: Checkout exact trusted main SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Enforce exact trusted-main audit marker
+        id: marker
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == 'refs/heads/main' ]] || {
+            echo 'Public edge validation is restricted to main.' >&2
+            exit 1
+          }
+          marker="$(cat ops/triggers/oteryn-public-edge-validation.md)"
+          inert_marker=$'# Oteryn public edge validation trigger\n\nmode: inert'
+          audit_marker=$'# Oteryn public edge validation trigger\n\nmode: audit'
+          case "$marker" in
+            "$inert_marker") echo 'mode=inert' >>"$GITHUB_OUTPUT" ;;
+            "$audit_marker") echo 'mode=audit' >>"$GITHUB_OUTPUT" ;;
+            *)
+              echo 'Trusted main contains an invalid public edge validation marker.' >&2
+              exit 1
+              ;;
+          esac
+
+  observe:
+    needs: classify
+    if: needs.classify.outputs.mode == 'audit'
     permissions:
       contents: read
       issues: write
@@ -84,20 +118,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
-
-      - name: Enforce exact trusted-main audit marker
-        run: |
-          set -euo pipefail
-          [[ "$GITHUB_REF" == 'refs/heads/main' ]] || {
-            echo 'Public edge validation is restricted to main.' >&2
-            exit 1
-          }
-          marker="$(cat ops/triggers/oteryn-public-edge-validation.md)"
-          expected=$'# Oteryn public edge validation trigger\n\nmode: audit'
-          [[ "$marker" == "$expected" ]] || {
-            echo 'Trusted main does not contain the exact public edge audit marker.' >&2
-            exit 1
-          }
 
       - name: Read Cloudflare edge configuration
         id: edge
@@ -137,8 +157,10 @@ jobs:
         with:
           name: oteryn-public-edge-validation-${{ github.run_id }}
           path: |
-            cloudflare-edge-audit/
-            public-edge-validation/
+            cloudflare-edge-audit/evidence.json
+            cloudflare-edge-audit/summary.md
+            public-edge-validation/evidence.json
+            public-edge-validation/summary.md
             public-edge-result.txt
           if-no-files-found: error
           retention-days: 14

@@ -167,7 +167,19 @@ jobs:
           if [[ "$MODE" == 'apply' ]]; then
             [[ "$hsts" == 'true' ]] || exit 1
           else
-            [[ "$hsts" == 'false' ]] || exit 1
+            jq -e '
+              .requests.www_browser_root.headers["strict-transport-security"]
+              | strings
+              | split(";")
+              | map(gsub("^[ \t]+|[ \t]+$"; "") | ascii_downcase)
+              | . as $directives
+              | ($directives | map(select(test("^max-age[ \t]*=[ \t]*0+$"))) | length) == 1
+                and ($directives | all(test("^(max-age[ \t]*=[ \t]*0+|includesubdomains|preload)$")))
+                and ($directives | length) == ($directives | unique | length)
+            ' public-edge-validation/evidence.json >/dev/null || {
+              echo 'Rollback requires a valid public HSTS header with max-age=0.' >&2
+              exit 1
+            }
           fi
 
       - name: Upload sanitized HSTS evidence
@@ -176,8 +188,10 @@ jobs:
         with:
           name: cloudflare-hsts-stage1-${{ github.run_id }}
           path: |
-            cloudflare-hsts-stage1/
-            public-edge-validation/
+            cloudflare-hsts-stage1/evidence.json
+            cloudflare-hsts-stage1/summary.md
+            public-edge-validation/evidence.json
+            public-edge-validation/summary.md
             hsts-result.txt
           if-no-files-found: error
           retention-days: 14

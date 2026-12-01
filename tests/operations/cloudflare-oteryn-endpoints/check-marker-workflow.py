@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
+import os
 import re
+import subprocess
+import tempfile
+from textwrap import dedent
 from pathlib import Path
 
 workflow = Path('.github/workflows/cloudflare-oteryn-endpoints.yml').read_text(encoding='utf-8')
@@ -15,8 +19,6 @@ required = [
     'changed_files="$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")"',
     '[[ "$changed_files" == "ops/triggers/cloudflare-oteryn-endpoints.md" ]]',
     'marker="$(git show "$HEAD_SHA:ops/triggers/cloudflare-oteryn-endpoints.md")"',
-    "github.actor == github.repository_owner",
-    "github.event.comment.user.login == github.repository_owner",
     "/oteryn-cloudflare-endpoints audit",
     "/oteryn-cloudflare-endpoints apply APPLY-OTERYN-CLOUDFLARE",
     'pr_json="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER")"',
@@ -59,5 +61,50 @@ for forbidden in (
 
 if workflow.count('endpoint-result.txt') < 4:
     raise SystemExit('sanitized result file is not used by both trusted trigger paths')
+
+def test_maintenance_close_is_blocked_without_a_cutover_producer():
+    classifier = workflow.split("      - name: Enforce production dispatch boundary\n", 1)[1]
+    script = dedent(classifier.split("        run: |\n", 1)[1].split("\n  guard:", 1)[0])
+    with tempfile.TemporaryDirectory() as tmp:
+        output = Path(tmp) / "output"
+        env = {
+            **os.environ,
+            "GITHUB_REF": "refs/heads/main",
+            "GITHUB_OUTPUT": str(output),
+            "TASK_ID": "OTERYN-20261201-fixture",
+            "CLOSURE_RUN_ID": "",
+            "EVIDENCE_RUN_ID": "",
+        }
+        result = subprocess.run(
+            ["bash", "-c", script],
+            env={**env, "REQUESTED_MODE": "maintenance-close", "CONFIRMATION": "CLOSE-OTERYN-EDGE"},
+            capture_output=True, text=True,
+        )
+        assert result.returncode != 0, "maintenance-close reached the production job"
+        assert not output.exists(), "a rejected close emitted a dispatch mode"
+        subprocess.run(
+            ["bash", "-c", script],
+            env={
+                **env, "REQUESTED_MODE": "maintenance-open", "CONFIRMATION": "OPEN-OTERYN-EDGE",
+                "CLOSURE_RUN_ID": "123", "EVIDENCE_RUN_ID": "456",
+            },
+            check=True,
+        )
+        assert output.read_text() == "mode=maintenance-open\n"
+
+
+def test_comment_gate_requires_the_configured_owner_account():
+    comment_gate = workflow.split("\n  comment-classify:\n", 1)[1].split("\n    permissions:", 1)[0]
+    for fragment in (
+        "vars.CLOUDFLARE_ENDPOINTS_OWNER_ID != ''",
+        "github.actor_id == vars.CLOUDFLARE_ENDPOINTS_OWNER_ID",
+        "format('{0}', github.event.comment.user.id) == vars.CLOUDFLARE_ENDPOINTS_OWNER_ID",
+        "github.triggering_actor == github.actor",
+    ):
+        assert fragment in comment_gate, f"missing owner account constraint: {fragment}"
+
+
+test_maintenance_close_is_blocked_without_a_cutover_producer()
+test_comment_gate_requires_the_configured_owner_account()
 
 print('Trusted endpoint trigger and sanitized result boundary: PASS')

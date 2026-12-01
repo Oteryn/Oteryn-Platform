@@ -23,17 +23,16 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Audit, apply from the open state, or close or open the edge maintenance gate
+        description: Audit, apply from the open state, or recover an existing maintenance closure
         required: true
         default: audit
         type: choice
         options:
           - audit
           - apply
-          - maintenance-close
           - maintenance-open
       confirmation:
-        description: apply APPLY-OTERYN-CLOUDFLARE, maintenance-close CLOSE-OTERYN-EDGE, maintenance-open OPEN-OTERYN-EDGE
+        description: apply APPLY-OTERYN-CLOUDFLARE, maintenance-open OPEN-OTERYN-EDGE
         required: false
         type: string
       task_id:
@@ -41,7 +40,7 @@ on:
         required: false
         type: string
       closure_run_id:
-        description: Run id of the closing run. Required for open and for renewing a closed gate
+        description: Run id of the closing run. Required for open
         required: false
         type: string
       evidence_run_id:
@@ -111,10 +110,12 @@ jobs:
                 exit 1
               }
               ;;
-            maintenance-close | maintenance-open)
-              expected='CLOSE-OTERYN-EDGE'
-              [[ "$REQUESTED_MODE" == "maintenance-open" ]] && expected='OPEN-OTERYN-EDGE'
-              [[ "$CONFIRMATION" == "$expected" ]] || {
+            maintenance-close)
+              echo "Maintenance close is disabled because the trusted cutover evidence producer was retired." >&2
+              exit 1
+              ;;
+            maintenance-open)
+              [[ "$CONFIRMATION" == 'OPEN-OTERYN-EDGE' ]] || {
                 echo "Gate confirmation is invalid." >&2
                 exit 1
               }
@@ -475,11 +476,14 @@ jobs:
         run: exit 1
 
   comment-classify:
+    # The repository variable holds the owner's numeric GitHub user ID.
     if: >-
       github.event_name == 'issue_comment' &&
       github.event.issue.pull_request != null &&
-      github.actor == github.repository_owner &&
-      github.event.comment.user.login == github.repository_owner &&
+      vars.CLOUDFLARE_ENDPOINTS_OWNER_ID != '' &&
+      github.actor_id == vars.CLOUDFLARE_ENDPOINTS_OWNER_ID &&
+      format('{0}', github.event.comment.user.id) == vars.CLOUDFLARE_ENDPOINTS_OWNER_ID &&
+      github.triggering_actor == github.actor &&
       (github.event.comment.body == '/oteryn-cloudflare-endpoints audit' ||
        github.event.comment.body == '/oteryn-cloudflare-endpoints apply APPLY-OTERYN-CLOUDFLARE')
     permissions:
