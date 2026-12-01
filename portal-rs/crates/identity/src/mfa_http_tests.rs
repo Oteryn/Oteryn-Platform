@@ -58,6 +58,223 @@ async fn grant_write_failure_withholds_login() -> Result<(), Box<dyn std::error:
 }
 
 #[tokio::test]
+async fn mfa_challenge_outlives_guest_session() -> Result<(), Box<dyn std::error::Error>> {
+    use axum::{body::Body, http::Request};
+    use oteryn_web::session::SessionConfig;
+
+    let Some(flag) = std::env::var_os("R4_MFA_EXPIRY_TEST") else {
+        for flag in ["true", "false"] {
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args(["mfa_challenge_outlives_guest_session", "--nocapture"])
+                .env("R4_MFA_EXPIRY_TEST", flag)
+                .env("OTERYN_ACCOUNT_LOGIN", "true")
+                .env("OTERYN_ACCOUNT_MFA", flag)
+                .env("OTERYN_ACCOUNT_SESSIONS", "true")
+                .env("OTERYN_MFA_KEY", "07".repeat(32))
+                .status()?;
+            assert!(result.success(), "MFA flag {flag}");
+        }
+        return Ok(());
+    };
+
+    if flag == "false" {
+        let db = database::Database::open()
+            .await?
+            .ok_or("PostgreSQL required")?;
+        let app = configured(
+            crate::login_http::configured_router(db.pool.clone()),
+            db.pool.clone(),
+        )?;
+        let mut navigation = oteryn_ui::Registry::default();
+        oteryn_identity::navigation::register(&mut navigation);
+        for lang in ["en", "pl"] {
+            let chrome = navigation.chrome(lang, "/login", oteryn_ui::Account::Anonymous);
+            assert!(chrome.link("account-mfa").is_none());
+            assert!(chrome.link("account-remembered-devices").is_none());
+            for (path, status) in [
+                ("/login", StatusCode::OK),
+                ("/mfa", StatusCode::NOT_FOUND),
+                (CHALLENGE_PATH, StatusCode::NOT_FOUND),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(Request::get(format!("/{lang}{path}")).body(Body::empty())?)
+                    .await?;
+                assert_eq!(response.status(), status);
+            }
+        }
+        return db.close().await;
+    }
+
+    for (lang, idle, elapsed, status, destination) in [
+        ("en", 120, 30, StatusCode::FOUND, Some("/en/")),
+        ("pl", 120, 30, StatusCode::FOUND, Some("/pl/")),
+        ("pl", 25, 30, StatusCode::FORBIDDEN, None),
+        ("en", 600, 301, StatusCode::FOUND, Some("/en/login")),
+    ] {
+        let db = database::Database::open()
+            .await?
+            .ok_or("PostgreSQL required")?;
+        let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+        let (account, codes) = enroll_browser_account(&db, &mfa).await?;
+        let build_app = |pool: PgPool| {
+            let app = crate::login_http::configured_router(pool.clone());
+            let app = crate::sessions_http::configured(app, pool.clone());
+            configured(app, pool).map(|app| {
+                app.layer(Extension(SessionConfig {
+                    idle_seconds: idle,
+                    absolute_seconds: 3600,
+                }))
+            })
+        };
+        let app = build_app(db.pool.clone())?;
+        let login_path = format!("/{lang}/login");
+        let challenge_path = format!("/{lang}{CHALLENGE_PATH}");
+        let peer = ConnectInfo("192.0.2.90:1234".parse::<SocketAddr>()?);
+        let post = |path: &str, cookie: &str, form: String| {
+            Request::post(path)
+                .header(header::COOKIE, cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .extension(peer)
+                .body(Body::from(form))
+        };
+        let token = "a".repeat(64);
+        let csrf = "b".repeat(64);
+        let guest = format!("{}={token}", session::COOKIE_NAME);
+        let session_id: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO web_sessions (id_hash,csrf_token,user_agent_summary,created_at,idle_expires_at,absolute_expires_at)
+             VALUES ($1,$2,'guest',now()-interval '1 hour',now()+interval '20 seconds',now()+interval '20 seconds')
+             RETURNING session_id",
+        )
+        .bind(oteryn_identity::verify::token_hash(&token))
+        .bind(&csrf)
+        .fetch_one(&db.pool)
+        .await?;
+        let response = app
+            .oneshot(post(
+                &login_path,
+                &guest,
+                format!("_csrf={csrf}&email=browser%40example.test&password=test+password"),
+            )?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(response.headers()[header::LOCATION], challenge_path);
+        let pending = response.headers()[header::SET_COOKIE]
+            .to_str()?
+            .split(';')
+            .next()
+            .ok_or("challenge cookie")?;
+        assert_ne!(guest, pending);
+
+        // Move both deadlines back to model elapsed wall time without sleeping.
+        let pending_csrf: String = sqlx::query_scalar(
+            "UPDATE web_sessions SET idle_expires_at=idle_expires_at-make_interval(secs=>$2),
+             absolute_expires_at=absolute_expires_at-make_interval(secs=>$2) WHERE session_id=$1
+             RETURNING csrf_token",
+        )
+        .bind(session_id)
+        .bind(f64::from(elapsed))
+        .fetch_one(&db.pool)
+        .await?;
+        sqlx::query(
+            "UPDATE account_mfa_tokens SET expires_at=expires_at-make_interval(secs=>$2)
+             WHERE account_id=$1 AND purpose='challenge'",
+        )
+        .bind(account)
+        .bind(f64::from(elapsed))
+        .execute(&db.pool)
+        .await?;
+        let second_pool = db
+            .pool
+            .options()
+            .clone()
+            .connect_with((*db.pool.connect_options()).clone())
+            .await?;
+        let app = build_app(second_pool.clone())?;
+        let answer = |cookie: &str, csrf: &str, code: &str| {
+            post(&challenge_path, cookie, format!("_csrf={csrf}&code={code}"))
+        };
+        let response = app
+            .clone()
+            .oneshot(answer(&guest, &csrf, &codes[0])?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let mut bad_code = None;
+        if elapsed == 30 && idle > elapsed {
+            let response = app
+                .clone()
+                .oneshot(answer(pending, &csrf, &codes[0])?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            bad_code = Some(
+                app.clone()
+                    .oneshot(answer(pending, &pending_csrf, "invalid")?)
+                    .await?,
+            );
+        }
+        let owner = || {
+            sqlx::query_scalar::<_, Option<uuid::Uuid>>(
+                "SELECT account_id FROM web_sessions WHERE session_id=$1",
+            )
+            .bind(session_id)
+            .fetch_one(&db.pool)
+        };
+        assert_eq!(owner().await?, None);
+        let response = app
+            .clone()
+            .oneshot(answer(pending, &pending_csrf, &codes[0])?)
+            .await?;
+        assert_eq!(
+            response.status(),
+            status,
+            "{lang}, idle {idle}, elapsed {elapsed}"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::LOCATION)
+                .map(|value| value.to_str())
+                .transpose()?,
+            destination
+        );
+        if let Some(refused) = bad_code {
+            assert_eq!(refused.status(), StatusCode::FOUND);
+            assert_eq!(refused.headers()[header::LOCATION], challenge_path);
+            assert_eq!(owner().await?, Some(account));
+            let signed_in = response.headers()[header::SET_COOKIE]
+                .to_str()?
+                .split(';')
+                .next()
+                .ok_or("authenticated cookie")?;
+            let sessions = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/{lang}/account/sessions"))
+                        .header(header::COOKIE, signed_in)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(sessions.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(sessions.into_body(), 32768).await?;
+            assert!(std::str::from_utf8(&body)?.contains(&session_id.to_string()));
+            let staff_sessions =
+                oteryn_identity::sessions::staff_sessions(&second_pool, account).await?;
+            assert_eq!(staff_sessions.len(), 1);
+            assert_eq!(staff_sessions[0].0, "web");
+            let replay = app
+                .oneshot(answer(pending, &pending_csrf, &codes[0])?)
+                .await?;
+            assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+        } else {
+            assert_eq!(owner().await?, None);
+        }
+        second_pool.close().await;
+        db.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn r2_mfa_rotation_preserves_cookie_against_concurrent_verification()
 -> Result<(), Box<dyn std::error::Error>> {
     use oteryn_identity::{login::RETURN_KEY, verify::token_hash};

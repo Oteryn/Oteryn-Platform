@@ -39,7 +39,7 @@ pub fn configured_pool(database_url: &str) -> Result<PgPool, sqlx::Error> {
     Ok(pool.options().clone().connect_lazy_with(options))
 }
 
-/// Durations in seconds; absolute lifetime is never extended by activity or rotation.
+/// Durations in seconds. A new session or an anonymous reset starts a new absolute lifetime.
 #[derive(Clone, Copy, Debug)]
 pub struct SessionConfig {
     pub idle_seconds: i32,
@@ -303,7 +303,7 @@ pub enum PrivilegeChange {
     Sudo(OffsetDateTime),
     /// Replaces the identifier and CSRF token without changing the account.
     Reissue,
-    /// Rotates an anonymous session in place and clears its prior data.
+    /// Rotates an anonymous session in place, clears its data and starts a fresh lifetime.
     ResetAnonymous,
 }
 /// Prepared durable rotation. Apply to request memory only after its transaction commits.
@@ -469,15 +469,23 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
         sqlx::query("UPDATE web_sessions SET id_hash=$2,csrf_token=$3,account_id=$4,sudo_until=$5,authorization_generation=$6,updated_at=clock_timestamp() WHERE id_hash=$1 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()")
             .bind(hash(&previous_id)).bind(hash(&id)).bind(&csrf).bind(account).bind(sudo).bind(generation).execute(&mut *tx).await?
     } else if matches!(change, PrivilegeChange::ResetAnonymous) {
+        let idle_seconds = session
+            .config
+            .idle_seconds
+            .min(session.config.absolute_seconds);
         sqlx::query(
             "UPDATE web_sessions SET id_hash=$2, csrf_token=$3, data='{}'::jsonb,
-                 sudo_until=NULL, authorization_generation=NULL, updated_at=clock_timestamp()
+                 sudo_until=NULL, authorization_generation=NULL, updated_at=clock_timestamp(),
+                 idle_expires_at=clock_timestamp()+make_interval(secs=>$4),
+                 absolute_expires_at=clock_timestamp()+make_interval(secs=>$5)
              WHERE id_hash=$1 AND account_id IS NULL
                AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()",
         )
         .bind(hash(&previous_id))
         .bind(hash(&id))
         .bind(&csrf)
+        .bind(f64::from(idle_seconds))
+        .bind(f64::from(session.config.absolute_seconds))
         .execute(&mut *tx)
         .await?
     } else {
