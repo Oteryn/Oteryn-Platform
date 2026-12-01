@@ -1419,3 +1419,50 @@ async fn database_revision_list_only_offers_restore_for_eligible_staff_and_artic
         ]
     );
 }
+
+#[tokio::test]
+async fn wiki_article_footer_follows_published_translation_slug() {
+    use oteryn_web::chrome::{Shell, middleware};
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("disposable PostgreSQL");
+    let mut articles = input();
+    articles[0].slug = "pierwsze-kroki".into();
+    articles[1].slug = "getting-started".into();
+    let repo = db.repo();
+    let actor = db.context();
+    let id = repo.create(actor, &articles, None, "Guide").await.unwrap();
+    let app = public_router(db.pool.clone()).layer(axum::middleware::from_fn_with_state(
+        Shell {
+            registry: oteryn_ui::Registry::default(),
+            sessions: oteryn_web::session::SessionLayer::new(db.pool.clone()),
+        },
+        middleware,
+    ));
+    let en = "/en/wiki/articles/getting-started";
+    let pl = "/pl/wiki/articles/pierwsze-kroki";
+    assert_eq!(get(app.clone(), en).await.status(), StatusCode::NOT_FOUND);
+    repo.transition(actor, id, 1, Action::Submit).await.unwrap();
+    repo.transition(actor, id, 2, Action::Publish)
+        .await
+        .unwrap();
+    for (path, alternate, other) in [(en, pl, "pl"), (pl, en, "en")] {
+        let response = get(app.clone(), path).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = body(response).await;
+        assert!(html.contains(&format!(
+            r#"href="{alternate}" lang="{other}" hreflang="{other}""#
+        )));
+    }
+    assert_eq!(
+        get(app.clone(), "/pl/wiki/articles/getting-started")
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    repo.transition(actor, id, 3, Action::Unpublish)
+        .await
+        .unwrap();
+    assert_eq!(get(app, pl).await.status(), StatusCode::NOT_FOUND);
+    db.close().await;
+}
