@@ -7,7 +7,10 @@ use axum::{
     middleware,
     routing::get,
 };
-use oteryn_web::session::{BrowserSession, PrivilegeChange, SessionLayer};
+use oteryn_web::{
+    chrome::{self, Shell},
+    session::{BrowserSession, PrivilegeChange, SessionLayer},
+};
 use sqlx::{PgConnection, PgPool};
 use std::{
     future::Future,
@@ -358,6 +361,15 @@ async fn postgres_http_owner_form_csrf_and_localization() {
             trusted_origins: vec!["https://portal.example.invalid".into()],
             ..Default::default()
         }));
+    let shell = |registry| {
+        middleware::from_fn_with_state(
+            Shell {
+                registry,
+                sessions: SessionLayer::new(pool.clone()),
+            },
+            chrome::middleware,
+        )
+    };
     let denied = app
         .clone()
         .oneshot(
@@ -387,11 +399,22 @@ async fn postgres_http_owner_form_csrf_and_localization() {
         .next()
         .unwrap()
         .to_owned();
-    let page = app
+    let mut navigation = oteryn_ui::Registry::default();
+    navigation.section(
+        true,
+        "places",
+        "shell-places",
+        "atlas/places",
+        oteryn_ui::Group::World,
+        false,
+    );
+    let enabled = app.clone().layer(shell(navigation));
+    let page = enabled
         .clone()
         .oneshot(
             Request::builder()
                 .uri("/pl/atlas/places")
+                .header(header::ACCEPT, "text/html")
                 .header(header::COOKIE, &cookie)
                 .body(Body::empty())
                 .unwrap(),
@@ -405,6 +428,24 @@ async fn postgres_http_owner_form_csrf_and_localization() {
     assert!(html.contains(">1000</dd>"));
     assert!(html.contains("Mapa łowisk"));
     assert!(html.contains("name=\"participating\""));
+    assert!(html.contains("href=\"/pl/atlas/places\""));
+    let english = enabled
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/en/atlas/places")
+                .header(header::ACCEPT, "text/html")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(english.status(), StatusCode::OK);
+    let english = to_bytes(english.into_body(), 65536).await.unwrap();
+    let english = std::str::from_utf8(&english).unwrap();
+    assert!(english.contains("place:cave"));
+    assert!(english.contains("href=\"/en/atlas/places\""));
     let csrf = html
         .split("name=\"_csrf\" value=\"")
         .nth(1)
@@ -412,7 +453,7 @@ async fn postgres_http_owner_form_csrf_and_localization() {
         .split('"')
         .next()
         .unwrap();
-    let missing = app
+    let missing = enabled
         .clone()
         .oneshot(
             Request::builder()
@@ -431,7 +472,7 @@ async fn postgres_http_owner_form_csrf_and_localization() {
         ("true", StatusCode::SEE_OTHER),
         ("maybe", StatusCode::BAD_REQUEST),
     ] {
-        let response = app
+        let response = enabled
             .clone()
             .oneshot(
                 Request::builder()
@@ -446,7 +487,7 @@ async fn postgres_http_owner_form_csrf_and_localization() {
             .unwrap();
         assert_eq!(response.status(), status);
     }
-    let cross_origin = app
+    let cross_origin = enabled
         .clone()
         .oneshot(
             Request::builder()
@@ -462,7 +503,7 @@ async fn postgres_http_owner_form_csrf_and_localization() {
         .unwrap();
     assert_eq!(cross_origin.status(), StatusCode::FORBIDDEN);
     assert!(store.preference(id, id).await.unwrap());
-    let filtered = app
+    let filtered = enabled
         .clone()
         .oneshot(
             Request::builder()
@@ -519,7 +560,71 @@ async fn postgres_http_owner_form_csrf_and_localization() {
     assert!(html.contains("Dane o łowiskach są niedostępne."));
     assert!(html.contains("name=\"participating\""));
     assert!(!html.contains("place:cave"));
-    eprintln!("PostgreSQL T81: HTTP owner/CSRF/Polish page passed");
+
+    let disabled = router(PlacesStore::new(
+        pool.clone(),
+        Flags::default(),
+        Arc::new(UnresolvedSource),
+    ))
+    .layer(shell(oteryn_ui::Registry::default()));
+    // A disabled participation route refuses even a valid owner and form.
+    let response = disabled
+        .clone()
+        .oneshot(
+            Request::post("/en/atlas/places/participation")
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, "https://portal.example.invalid")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("_csrf={csrf}&participating=false")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(store.preference(id, id).await.unwrap());
+
+    // Keep the browser cookie after its database session expires, as on an old Atlas link.
+    let expired =
+        sqlx::query("UPDATE web_sessions SET idle_expires_at = now() WHERE account_id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    assert_eq!(expired.rows_affected(), 1);
+    for lang in ["pl", "en"] {
+        let path = format!("/{lang}/atlas/places");
+        for accept in ["text/html", "*/*"] {
+            let request = || {
+                Request::builder()
+                    .uri(&path)
+                    .header(header::ACCEPT, accept)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap()
+            };
+            let response = disabled.clone().oneshot(request()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{lang}");
+            assert!(!response.headers().contains_key(header::LOCATION));
+            assert!(!response.headers().contains_key(header::SET_COOKIE));
+            assert!(
+                response.headers()[header::CACHE_CONTROL]
+                    .to_str()
+                    .unwrap()
+                    .contains("no-store")
+            );
+            let body = to_bytes(response.into_body(), 65536).await.unwrap();
+            let body = std::str::from_utf8(&body).unwrap();
+            assert!(!body.contains("/atlas/places"));
+            assert!(!body.contains("journal-places"));
+            let response = enabled.clone().oneshot(request()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::SEE_OTHER, "{lang}");
+            assert_eq!(
+                response.headers()[header::LOCATION],
+                format!("/{lang}/login")
+            );
+        }
+    }
+    eprintln!("PostgreSQL T81: HTTP owner/CSRF/locales/disabled page passed");
     pool.close().await;
 }
 

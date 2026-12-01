@@ -95,7 +95,7 @@ pub async fn with_chrome(
             || local.starts_with("panel/")
             || local.starts_with("support/tickets")
             || local.starts_with("support/reports")
-            || matches!(local, "pass" | "atlas/places"))
+            || local == "pass")
     {
         use axum::response::IntoResponse;
         return axum::response::Redirect::to(&format!("/{lang}/login")).into_response();
@@ -118,6 +118,9 @@ pub async fn with_chrome(
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.starts_with("text/html"));
         if !html {
+            if let Some(alternate) = response.extensions().get::<AlternateUrl>() {
+                chrome.alternate_url.clone_from(&alternate.0);
+            }
             let mut replacement = oteryn_ui::error(&chrome, response.status());
             for name in [
                 header::ALLOW,
