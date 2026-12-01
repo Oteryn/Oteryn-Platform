@@ -89,7 +89,7 @@ pub enum Profile {
     Jail,
 }
 impl Profile {
-    fn parse(value: &str) -> Option<Self> {
+    pub(super) fn parse(value: &str) -> Option<Self> {
         match value {
             "MUTE" => Some(Self::Mute),
             "JAIL" => Some(Self::Jail),
@@ -186,6 +186,10 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    pub(super) fn allows_profile(self, profile: Profile) -> bool {
+        self.reader_enabled && self.profiles.enabled(profile)
+    }
+
     /// An unknown profile or an out-of-range budget disables the whole surface.
     pub fn from_lookup(mut get: impl FnMut(&str) -> Option<String>) -> Self {
         let flag = get("PORTAL_GAME_ENFORCEMENT_ENABLED").as_deref() == Some("true");
@@ -1422,6 +1426,7 @@ pub(crate) async fn staff_appeal_state(
     pool: &PgPool,
     id: Uuid,
     version: i64,
+    settings: Settings,
 ) -> Result<Option<CharacterEnforcement>, StaffError> {
     let mut tx = pool.begin().await.map_err(|_| StaffError::Unavailable)?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -1436,7 +1441,7 @@ pub(crate) async fn staff_appeal_state(
     ) = sqlx::query_as(
         "SELECT q.lock_version,coalesce(s.enforcement_character_id,q.character_id),
                 coalesce(s.enforcement_profile,q.profile),s.enforcement_profile IS NOT NULL
-         FROM support_staff_sanction_queue q LEFT JOIN sanctions s ON s.id=q.id
+         FROM support_staff_sanction_queue q LEFT JOIN sanctions s ON s.id=q.id AND s.account_id=q.account_id
          WHERE q.id=$1",
     )
     .bind(id)
@@ -1470,6 +1475,25 @@ pub(crate) async fn staff_appeal_state(
     let confirmed = head
         .as_ref()
         .map_or(StateLabel::Unconfirmed, Latest::confirmed_state);
+    let game_appeal = managed_by_console.then(|| {
+        use oteryn_admin::support::GameAppeal;
+        let profile = match profile {
+            EnforcementProfile::Mute => Profile::Mute,
+            EnforcementProfile::Jail => Profile::Jail,
+        };
+        if !settings.allows_profile(profile) {
+            GameAppeal::ProfileDisabled
+        } else if head.as_ref().is_some_and(|head| {
+            head.state
+                .as_deref()
+                .is_some_and(|state| state != "ACCEPTED_PENDING")
+                && game_appeal_prior(head.stream_state.as_deref(), head.accepted_revision).is_ok()
+        }) {
+            GameAppeal::Ready
+        } else {
+            GameAppeal::AwaitingResult
+        }
+    });
     let outcome = match head {
         Some(head) => head.staff_outcome()?,
         None => EnforcementOutcome::PlatformLocal,
@@ -1479,8 +1503,19 @@ pub(crate) async fn staff_appeal_state(
         profile,
         outcome,
         confirmed,
-        managed_by_console,
+        game_appeal,
     }))
+}
+
+pub(super) fn game_appeal_prior(
+    state: Option<&str>,
+    revision: Option<i64>,
+) -> Result<Option<i64>, StaffError> {
+    match (state, revision) {
+        (Some("ACTIVE"), Some(prior)) => Ok(Some(prior)),
+        (Some("REVOKED" | "EXPIRED" | "NONE"), _) => Ok(None),
+        _ => Err(StaffError::Conflict),
+    }
 }
 
 impl Latest {

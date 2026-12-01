@@ -480,7 +480,16 @@ pub struct CharacterEnforcement {
     pub profile: EnforcementProfile,
     pub outcome: EnforcementOutcome,
     pub confirmed: crate::console::enforcement::StateLabel,
-    pub managed_by_console: bool,
+    pub game_appeal: Option<GameAppeal>,
+}
+
+/// Acceptance prerequisites for a Game-issued restriction. Platform-issued
+/// restrictions use their existing staff appeal rules.
+#[derive(Debug, Clone, Copy)]
+pub enum GameAppeal {
+    Ready,
+    ProfileDisabled,
+    AwaitingResult,
 }
 
 #[derive(Debug, Clone)]

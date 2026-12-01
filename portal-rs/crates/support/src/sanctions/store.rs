@@ -60,7 +60,7 @@ pub struct Service {
     pool: PgPool,
     features: Features,
     enforcement_profiles: super::enforcement::Profiles,
-    staff_enforcement: enforcement::Settings,
+    pub(crate) staff_enforcement: enforcement::Settings,
 }
 impl Service {
     pub fn new(pool: PgPool, features: Features) -> Self {
@@ -804,6 +804,14 @@ impl Service {
                             })?;
                     }
                     require_appeal_step_up(tx, context).await?;
+                    let profile = row
+                        .enforcement_profile
+                        .as_deref()
+                        .and_then(enforcement::Profile::parse)
+                        .ok_or(StaffError::Unavailable)?;
+                    if !self.staff_enforcement.allows_profile(profile) {
+                        return Err(StaffError::Unavailable);
+                    }
                     // Observe the restore fence before the appeal's trigger publishes N009.
                     enforcement::lock_ownership(tx)
                         .await
@@ -1016,11 +1024,7 @@ impl Service {
         .await
         .map_err(|_| StaffError::Unavailable)?
         .ok_or(StaffError::Conflict)?;
-        let prior = match (head.1.as_deref(), head.2) {
-            (Some("ACTIVE"), Some(prior)) => Some(prior),
-            (Some("REVOKED" | "EXPIRED" | "NONE"), _) => None,
-            _ => return Err(StaffError::Conflict),
-        };
+        let prior = enforcement::game_appeal_prior(head.1.as_deref(), head.2)?;
         // The accepted appeal's trigger has already published the revoked
         // N009 revision. Use that exact revision for the Game command.
         if !before.revoked {
@@ -1042,7 +1046,7 @@ impl Service {
     ) -> Result<(), StaffError> {
         let profile = decision.profile()?;
         let settings = self.staff_enforcement;
-        if !settings.reader_enabled || !settings.profiles.enabled(profile) {
+        if !settings.allows_profile(profile) {
             return Ok(());
         }
         // Display-only N009 revisions can advance independently of the Game
@@ -1082,7 +1086,7 @@ impl Service {
         use enforcement::Intent;
         let profile = decision.profile()?;
         let settings = self.staff_enforcement;
-        if !settings.reader_enabled || !settings.profiles.enabled(profile) {
+        if !settings.allows_profile(profile) {
             return Err(StaffError::Unavailable);
         }
         let operation_id = Uuid::now_v7();

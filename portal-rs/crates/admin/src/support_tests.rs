@@ -216,7 +216,7 @@ impl Backend for TestBackend {
                 profile: EnforcementProfile::Mute,
                 outcome,
                 confirmed: crate::console::enforcement::StateLabel::Unconfirmed,
-                managed_by_console: false,
+                game_appeal: None,
             }),
         ))
     }

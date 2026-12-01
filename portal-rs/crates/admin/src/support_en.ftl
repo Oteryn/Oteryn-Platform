@@ -114,3 +114,15 @@ moderator_reason = Private reason
 
 enforcement-profile = Character restriction
 game-request = Latest Game request
+appeal-accept-game-permission = Accepting this appeal requires Game sanction permissions.
+appeal-accept-profile-disabled = Acceptance is unavailable while this Game sanction profile is disabled.
+appeal-accept-awaiting-result = Acceptance is unavailable until the current Game command has a final result.
+appeal-accept-step-up = Verify a fresh authenticator code to accept this appeal.
+appeal-accept-step-up-unavailable = Authenticator verification is unavailable.
+appeal-totp-code = Authenticator code
+appeal-verify-totp = Verify code
+appeal-totp-refused = The authenticator code was rejected. Try a fresh code.
+appeal-totp-limited = Too many attempts. Wait a minute before trying again.
+appeal-accept-refused = The appeal could not be accepted. Return to the appeal for its current status and requirements.
+appeal-back = Back to the appeal
+appeal-totp-invalid = Enter the six-digit code from your authenticator.

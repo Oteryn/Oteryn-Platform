@@ -507,9 +507,13 @@ impl Backend for StaffSupport {
         after: Option<Uuid>,
     ) -> std::result::Result<(Record, Option<CharacterEnforcement>), StaffError> {
         let record = self.load(Area::Enforcement, id, after).await?;
-        let state =
-            crate::sanctions::enforcement::staff_appeal_state(&self.pool, id, record.version)
-                .await?;
+        let state = crate::sanctions::enforcement::staff_appeal_state(
+            &self.pool,
+            id,
+            record.version,
+            self.sanctions.staff_enforcement,
+        )
+        .await?;
         Ok((record, state))
     }
 

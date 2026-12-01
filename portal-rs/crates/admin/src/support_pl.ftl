@@ -114,3 +114,15 @@ moderator_reason = Prywatne uzasadnienie
 
 enforcement-profile = Sankcja postaci
 game-request = Ostatnie żądanie do gry
+appeal-accept-game-permission = Uwzględnienie tego odwołania wymaga uprawnień do nakładania sankcji w grze.
+appeal-accept-profile-disabled = Odwołania nie można uwzględnić, gdy ten profil sankcji w grze jest wyłączony.
+appeal-accept-awaiting-result = Odwołanie można uwzględnić po otrzymaniu ostatecznego wyniku bieżącego polecenia gry.
+appeal-accept-step-up = Aby uwzględnić odwołanie, potwierdź nowy kod z aplikacji uwierzytelniającej.
+appeal-accept-step-up-unavailable = Weryfikacja kodem z aplikacji uwierzytelniającej jest niedostępna.
+appeal-totp-code = Kod z aplikacji uwierzytelniającej
+appeal-verify-totp = Potwierdź kod
+appeal-totp-refused = Kod z aplikacji uwierzytelniającej został odrzucony. Spróbuj użyć nowego kodu.
+appeal-totp-limited = Za dużo prób. Odczekaj minutę przed następną próbą.
+appeal-accept-refused = Nie udało się uwzględnić odwołania. Wróć do odwołania, aby sprawdzić jego aktualny stan i wymagania.
+appeal-back = Wróć do odwołania
+appeal-totp-invalid = Wpisz sześciocyfrowy kod z aplikacji uwierzytelniającej.

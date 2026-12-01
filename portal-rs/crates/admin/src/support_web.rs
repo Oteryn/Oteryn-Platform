@@ -1,6 +1,7 @@
 //! Guarded SSR support routes composed with an authoritative support domain adapter.
 use super::*;
 use crate::console::enforcement::{Language as GameLanguage, StateLabel};
+use crate::control::controls::{Refusal, http::enforcement_step_up};
 use crate::web::{self, PanelConfig, StaffSession};
 use askama::Template;
 use axum::{
@@ -8,8 +9,9 @@ use axum::{
     extract::{FromRequest, Path, Query, Request, State, rejection::QueryRejection},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Redirect, Response},
-    routing::get,
+    routing::{get, post},
 };
+use oteryn_identity::mfa::Mfa;
 use oteryn_web::session::{BrowserSession, SessionMutationDeadline, with_post_deadline};
 use std::sync::Arc;
 
@@ -18,6 +20,7 @@ struct Panel<A, B> {
     auth: Authorizer<A>,
     backend: B,
     game_enforcement: bool,
+    appeal_mfa: Option<Mfa>,
 }
 impl<A, B: Backend> Panel<A, B> {
     fn game_profiles(&self) -> &[GameSanctionProfile] {
@@ -48,6 +51,81 @@ struct RecordView {
     can_verify: bool,
     can_link: bool,
     character: Option<CharacterEnforcement>,
+    appeal_acceptance: AppealAcceptance,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum AppealAcceptance {
+    #[default]
+    Ready,
+    GamePermission,
+    ProfileDisabled,
+    AwaitingResult,
+    StepUp,
+    StepUpUnavailable,
+}
+
+impl AppealAcceptance {
+    fn notice(&self) -> Option<&'static str> {
+        match self {
+            Self::Ready => None,
+            Self::GamePermission => Some("appeal-accept-game-permission"),
+            Self::ProfileDisabled => Some("appeal-accept-profile-disabled"),
+            Self::AwaitingResult => Some("appeal-accept-awaiting-result"),
+            Self::StepUp => Some("appeal-accept-step-up"),
+            Self::StepUpUnavailable => Some("appeal-accept-step-up-unavailable"),
+        }
+    }
+}
+
+fn open_appeal(record: &Record) -> bool {
+    record.status != "pending"
+        && matches!(
+            record.appeal_status.as_deref(),
+            Some("requested" | "reviewing")
+        )
+}
+
+async fn appeal_acceptance<A: AccountStateReader + Clone, B: Backend>(
+    panel: &Panel<A, B>,
+    context: CheckContext,
+    game: Option<GameAppeal>,
+) -> Result<AppealAcceptance, Error> {
+    match game {
+        None => return Ok(AppealAcceptance::Ready),
+        Some(GameAppeal::ProfileDisabled) => return Ok(AppealAcceptance::ProfileDisabled),
+        Some(_) if !panel.game_enforcement => return Ok(AppealAcceptance::ProfileDisabled),
+        Some(GameAppeal::AwaitingResult) => return Ok(AppealAcceptance::AwaitingResult),
+        Some(GameAppeal::Ready) => {}
+    }
+    let auth = panel
+        .auth
+        .clone()
+        .with_game_flags(crate::rbac::GamePermissionFlags {
+            enabled: true,
+            deploy: false,
+        });
+    for permission in [
+        Permission::GameSanctionRead,
+        Permission::GameSanctionEnforce,
+    ] {
+        match auth.check(context, permission).await {
+            Ok(()) => {}
+            Err(crate::rbac::Error::Storage(_)) => return Err(Error::Unavailable),
+            Err(_) => return Ok(AppealAcceptance::GamePermission),
+        }
+    }
+    let mut connection = panel.pool.acquire().await.map_err(|_| Error::Unavailable)?;
+    if enforcement_step_up::appeal_step_up_current(&mut connection, context)
+        .await
+        .map_err(|_| Error::Unavailable)?
+    {
+        Ok(AppealAcceptance::Ready)
+    } else if panel.appeal_mfa.is_some() {
+        Ok(AppealAcceptance::StepUp)
+    } else {
+        Ok(AppealAcceptance::StepUpUnavailable)
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -93,6 +171,10 @@ pub fn configured_router_from<B: Backend>(
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Router, Box<dyn std::error::Error>> {
     let mut routes = Router::new();
+    let game_enforcement = lookup("PORTAL_GAME_ENFORCEMENT_ENABLED").as_deref() == Some("true");
+    let appeal_mfa = game_enforcement
+        .then(|| Mfa::configured_from(pool.clone(), lookup).ok())
+        .flatten();
     let character_enabled = lookup(CHARACTER_ENFORCEMENT_FLAG).as_deref() == Some("true");
     for area in [Area::Tickets, Area::Reports, Area::Enforcement] {
         // Fence disabled surfaces before staff authorization and form extraction.
@@ -110,7 +192,8 @@ pub fn configured_router_from<B: Backend>(
                 web::PortalIdentity::configured_from(pool.clone(), lookup),
             ),
             backend: backend.clone(),
-            game_enforcement: lookup("PORTAL_GAME_ENFORCEMENT_ENABLED").as_deref() == Some("true"),
+            game_enforcement,
+            appeal_mfa: appeal_mfa.clone(),
         });
         routes = routes.merge(web::configured_guard_any_from(
             area_routes(area, state, character_enabled),
@@ -137,6 +220,7 @@ pub fn router<I: StaffSession, A: AccountStateReader + Clone + 'static, B: Backe
             backend: backend.clone(),
             // The injected issuer supplies the configured profiles for this constructor.
             game_enforcement: true,
+            appeal_mfa: Mfa::configured(pool.clone()).ok(),
         });
         routes = routes.merge(web::guarded_any(
             area_routes(area, state, false),
@@ -166,13 +250,21 @@ pub fn with_browser_deadline(app: Router) -> Router {
     })
 }
 
-fn area_routes<A: AccountStateReader + 'static, B: Backend>(
+fn area_routes<A: AccountStateReader + Clone + 'static, B: Backend>(
     area: Area,
     state: Arc<Panel<A, B>>,
     character_enabled: bool,
 ) -> Router {
     let routes = Router::new();
     let routes = if area == Area::Enforcement {
+        let routes = if state.appeal_mfa.is_some() {
+            routes.route(
+                "/admin/moderation/enforcement/{id}/step-up",
+                post(appeal_step_up::<A, B>),
+            )
+        } else {
+            routes
+        };
         routes
             .route(
                 "/admin/moderation/enforcement/create",
@@ -496,10 +588,10 @@ async fn appeal_queue<A: AccountStateReader, B: Backend>(
         return status(Error::Invalid, lang);
     }
     let rows = sqlx::query_as::<_, QueueAppeal>(
-        "SELECT a.sanction_id AS id, s.public_reason AS title, a.status
-         FROM support_appeal_workflows a
-         JOIN sanctions s ON s.id=a.sanction_id AND s.account_id=a.owner_id
-         WHERE a.status IN ('requested','reviewing') AND s.status<>'pending'
+        "SELECT q.id, q.public_reason AS title, q.appeal_status AS status
+         FROM support_staff_sanction_queue q
+         JOIN support_appeal_workflows a ON a.sanction_id=q.id AND a.owner_id=q.account_id
+         WHERE a.status IN ('requested','reviewing') AND q.status<>'pending'
          ORDER BY a.created_at DESC, a.sanction_id DESC
          LIMIT $1 OFFSET $2",
     )
@@ -523,7 +615,7 @@ async fn appeal_queue<A: AccountStateReader, B: Backend>(
     }
 }
 
-async fn show<A: AccountStateReader, B: Backend>(
+async fn show<A: AccountStateReader + Clone, B: Backend>(
     State(s): State<Arc<Panel<A, B>>>,
     Extension(session): Extension<BrowserSession>,
     Extension(context): Extension<CheckContext>,
@@ -594,6 +686,14 @@ async fn show<A: AccountStateReader, B: Backend>(
             .check(context, Permission::ManageSupportEnforcement)
             .await
             .is_ok();
+    let mut acceptance = AppealAcceptance::Ready;
+    if open_appeal(&record) {
+        let game = character.as_ref().and_then(|details| details.game_appeal);
+        acceptance = match appeal_acceptance(&s, context, game).await {
+            Ok(acceptance) => acceptance,
+            Err(error) => return status(error, lang),
+        };
+    }
     render_record(
         area,
         record,
@@ -606,6 +706,7 @@ async fn show<A: AccountStateReader, B: Backend>(
             can_verify,
             can_link,
             character,
+            appeal_acceptance: acceptance,
             ..Default::default()
         },
         &[],
@@ -662,6 +763,7 @@ async fn render_record(
         can_verify,
         can_link,
         character,
+        appeal_acceptance,
     } = view;
     let lang = language(&headers);
     let csrf = match session.csrf_token().await {
@@ -815,16 +917,11 @@ async fn render_record(
                 && (create
                     || character
                         .as_ref()
-                        .is_some_and(|state| !state.managed_by_console))
+                        .is_some_and(|state| state.game_appeal.is_none()))
             {
                 actions.push(("character_sanction", CHARACTER_SANCTION_FIELDS));
             }
-            if record.status != "pending"
-                && record
-                    .appeal_status
-                    .as_deref()
-                    .is_some_and(|status| matches!(status, "requested" | "reviewing"))
-            {
+            if open_appeal(&record) {
                 actions.push(("appeal", &["appeal_status", "appeal_outcome"]));
             }
             actions
@@ -843,6 +940,18 @@ async fn render_record(
     }
     if can_link {
         actions.push(("link_sanction", &["sanction", "public_outcome", "reason"]));
+    }
+    if let Some(notice) = appeal_acceptance.notice() {
+        body.push_str(&format!("<p>{}</p>", text(lang, notice)));
+    }
+    if appeal_acceptance == AppealAcceptance::StepUp {
+        body.push_str(&format!(
+            r#"<form method="post" action="{}/{}/step-up">
+<input type="hidden" name="_csrf" value="{}">
+<label>{} <input class="op-input" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{{6}}" required></label>
+<button class="op-button" type="submit">{}</button></form>"#,
+            base(area), record.id, escape(&csrf), text(lang, "appeal-totp-code"), text(lang, "appeal-verify-totp"),
+        ));
     }
     for (action, fields) in &actions {
         if *action == "character_sanction" && create {
@@ -874,6 +983,9 @@ async fn render_record(
                     "revoked" => &["revoked"],
                     _ => &["active", "expired", "revoked"],
                 },
+                ("appeal_status", _) if appeal_acceptance != AppealAcceptance::Ready => {
+                    &["reviewing", "rejected"]
+                }
                 ("appeal_status", _) => &["reviewing", "accepted", "rejected"],
                 ("category", _) => &["warning", "restriction", "suspension"],
                 ("profile", _) => &["MUTE", "JAIL"],
@@ -1067,6 +1179,75 @@ fn area_key(area: Area) -> &'static str {
     }
 }
 
+#[derive(Deserialize)]
+struct AppealStepInput {
+    code: String,
+}
+
+async fn appeal_step_up<A: AccountStateReader + Clone, B: Backend>(
+    State(panel): State<Arc<Panel<A, B>>>,
+    Extension(session): Extension<BrowserSession>,
+    Extension(context): Extension<CheckContext>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    form: Result<Form<AppealStepInput>, axum::extract::rejection::FormRejection>,
+) -> Response {
+    let lang = language(&headers);
+    let destination = format!("{}/{id}", base(Area::Enforcement));
+    let ready = async {
+        let mfa = panel.appeal_mfa.clone().ok_or(Error::NotFound)?;
+        let (record, character) = panel.backend.load_enforcement(id, None).await?;
+        let game = character.and_then(|details| details.game_appeal);
+        if !open_appeal(&record) || game.is_none() {
+            return Err(Error::NotFound);
+        }
+        match appeal_acceptance(&panel, context, game).await? {
+            AppealAcceptance::StepUp => Ok(mfa),
+            AppealAcceptance::GamePermission => Err(Error::Denied),
+            AppealAcceptance::ProfileDisabled => Err(Error::NotFound),
+            _ => Err(Error::Conflict),
+        }
+    }
+    .await;
+    let mfa = match ready {
+        Ok(mfa) => mfa,
+        Err(error) => return status(error, lang),
+    };
+    let Ok(Form(form)) = form else {
+        return appeal_refusal(
+            lang,
+            &destination,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "appeal-totp-invalid",
+        );
+    };
+    let (code, message) =
+        match enforcement_step_up::verify_with_mfa(&panel.pool, mfa, &session, &form.code).await {
+            Ok(()) => return Redirect::to(&destination).into_response(),
+            Err(Refusal::InvalidInput) => (StatusCode::UNPROCESSABLE_ENTITY, "appeal-totp-invalid"),
+            Err(Refusal::Denied) => (StatusCode::FORBIDDEN, "appeal-totp-refused"),
+            Err(Refusal::RateLimited) => (StatusCode::TOO_MANY_REQUESTS, "appeal-totp-limited"),
+            Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "error-unavailable"),
+        };
+    appeal_refusal(lang, &destination, code, message)
+}
+
+fn appeal_refusal(lang: &str, destination: &str, code: StatusCode, message: &str) -> Response {
+    (
+        code,
+        shell(
+            lang,
+            format!(
+                r#"<p>{}</p><a href="{}">{}</a>"#,
+                text(lang, message),
+                escape(destination),
+                text(lang, "appeal-back"),
+            ),
+        ),
+    )
+        .into_response()
+}
+
 async fn change<A: AccountStateReader, B: Backend>(
     State(s): State<Arc<Panel<A, B>>>,
     Extension(context): Extension<CheckContext>,
@@ -1125,6 +1306,11 @@ async fn change<A: AccountStateReader, B: Backend>(
     .await
     {
         Ok(()) => Redirect::to(&destination).into_response(),
+        Err(e) if matches!(&input.command, Command::Appeal { appeal_status, .. } if appeal_status == "accepted") =>
+        {
+            let code = status(e, lang).status();
+            appeal_refusal(lang, &destination, code, "appeal-accept-refused")
+        }
         Err(e) => status(e, lang),
     }
 }
