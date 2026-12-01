@@ -2,17 +2,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use super::{Fact, Key, PayoutStatement, Remote, StripeProvider, Window, evidence_digest};
+use super::{Fact, Key, Phase, Remote, StripeProvider, Window};
 use crate::{Error, stripe::webhook::stripe_id};
 
 const PAGE_SIZE: usize = 50;
-const MAX_PAGES: usize = 20;
-pub(super) const MAX_LOOKUPS: usize = 32;
+pub(super) const MAX_LOOKUPS: i64 = 8;
 
 #[derive(Deserialize)]
-struct List<T> {
-    data: Vec<T>,
-    has_more: bool,
+pub(super) struct List<T> {
+    pub data: Vec<T>,
+    pub has_more: bool,
 }
 
 #[derive(Deserialize)]
@@ -57,113 +56,193 @@ struct Payout {
 }
 
 #[derive(Deserialize, Serialize)]
-struct BalanceTransaction {
-    id: String,
+pub(super) struct BalanceTransaction {
+    pub id: String,
     amount: i64,
     fee: i64,
-    net: i64,
+    pub net: i64,
     currency: String,
     source: Option<String>,
 }
 
+pub(super) struct FactPage {
+    pub references: Vec<String>,
+    pub has_more: bool,
+    pub facts: BTreeMap<Key, Remote>,
+}
+
+impl BalanceTransaction {
+    pub(super) fn is_component(&self, payout: &Fact) -> bool {
+        Some(&self.id) != payout.binding.as_ref()
+    }
+
+    pub(super) fn valid(&self, payout: &Fact) -> bool {
+        self.currency.eq_ignore_ascii_case(&payout.currency)
+            && self.amount.checked_sub(self.fee) == Some(self.net)
+            && (self.is_component(payout) || self.net == -payout.amount)
+    }
+}
+
 impl StripeProvider {
-    async fn paged<T: DeserializeOwned>(
+    async fn page<T: DeserializeOwned>(
         &self,
         endpoint: &str,
         params: &[(&str, &str)],
         id: impl Fn(&T) -> &str,
         prefix: &str,
-    ) -> Result<Vec<T>, Error> {
-        let mut rows = Vec::new();
+        after: Option<&str>,
+    ) -> Result<List<T>, Error> {
+        // Each listed refund can require another request for its capture.
+        let limit = if endpoint == "refunds" {
+            MAX_LOOKUPS as usize
+        } else {
+            PAGE_SIZE
+        };
+        let query = {
+            let mut form = form_urlencoded::Serializer::new(String::new());
+            form.extend_pairs(params.iter().copied());
+            form.append_pair("limit", &limit.to_string());
+            if let Some(cursor) = after {
+                form.append_pair("starting_after", cursor);
+            }
+            form.finish()
+        };
+        let page: List<T> = self.get(&format!("{endpoint}?{query}")).await?;
         let mut seen = BTreeSet::new();
-        let mut cursor: Option<String> = None;
-        for _ in 0..MAX_PAGES {
-            let query = {
-                let mut form = form_urlencoded::Serializer::new(String::new());
-                form.extend_pairs(params.iter().copied());
-                form.append_pair("limit", "50");
-                if let Some(cursor) = &cursor {
-                    form.append_pair("starting_after", cursor);
-                }
-                form.finish()
-            };
-            let page: List<T> = self.get(&format!("{endpoint}?{query}")).await?;
-            if page.data.len() > PAGE_SIZE || (page.has_more && page.data.is_empty()) {
-                return Err(Error::Unavailable);
-            }
-            for item in &page.data {
+        if page.data.len() > limit
+            || (page.has_more && page.data.is_empty())
+            || page.data.iter().any(|item| {
                 let reference = id(item);
-                if !stripe_id(reference, prefix) || !seen.insert(reference.to_owned()) {
-                    return Err(Error::Unavailable);
-                }
-            }
-            cursor = page.data.last().map(|item| id(item).to_owned());
-            rows.extend(page.data);
-            if !page.has_more {
-                return Ok(rows);
-            }
+                !stripe_id(reference, prefix) || Some(reference) == after || !seen.insert(reference)
+            })
+        {
+            return Err(Error::Unavailable);
         }
-        Err(Error::Unavailable)
+        Ok(page)
     }
 
-    pub(super) async fn list_facts(&self, window: Window) -> Result<BTreeMap<Key, Remote>, Error> {
+    pub(super) async fn list_facts(
+        &self,
+        window: Window,
+        phase: Phase,
+        after: Option<&str>,
+    ) -> Result<FactPage, Error> {
         let start = window.start.unix_timestamp().to_string();
         let end = window.end.unix_timestamp().to_string();
         let created = [
             ("created[gte]", start.as_str()),
             ("created[lt]", end.as_str()),
         ];
-        let charges = self.paged("charges", &created, |row: &Charge| &row.id, "ch_");
-        let refunds = self.paged("refunds", &created, |row: &Refund| &row.id, "re_");
-        let disputes = self.paged("disputes", &created, |row: &Dispute| &row.id, "dp_");
-        // Arrival date keeps slow payouts in scope even if created earlier.
-        let arrival = [
-            ("arrival_date[gte]", start.as_str()),
-            ("arrival_date[lt]", end.as_str()),
-            ("status", "paid"),
-        ];
-        let payouts = self.paged("payouts", &arrival, |row: &Payout| &row.id, "po_");
-        let (charges, refunds, disputes, payouts) =
-            tokio::try_join!(charges, refunds, disputes, payouts)?;
-
         let mut facts = BTreeMap::new();
-        let mut refund_charges = BTreeSet::new();
-        for refund in refunds.into_iter().filter(|row| row.status == "succeeded") {
-            let charge = refund
-                .charge
-                .filter(|id| stripe_id(id, "ch_"))
-                .ok_or(Error::Unavailable)?;
-            refund_charges.insert(charge);
-        }
-        for charge in &charges {
-            if let Some(fact) = self.charge_fact(charge, "charge")? {
-                facts.insert(("charge", charge.id.clone()), fact);
+        let (references, has_more) = match phase {
+            Phase::Charges => {
+                let page = self
+                    .page("charges", &created, |row: &Charge| &row.id, "ch_", after)
+                    .await?;
+                let mut references = Vec::new();
+                for charge in page.data {
+                    if let Some(fact) = self.charge_fact(&charge, "charge")? {
+                        facts.insert(("charge", charge.id.clone()), fact);
+                    }
+                    references.push(charge.id);
+                }
+                (references, page.has_more)
             }
-            if refund_charges.remove(&charge.id) {
-                let fact = self
-                    .charge_fact(charge, "refund")?
-                    .ok_or(Error::Unavailable)?;
-                facts.insert(("refund", charge.id.clone()), fact);
+            Phase::Refunds => {
+                let page = self
+                    .page("refunds", &created, |row: &Refund| &row.id, "re_", after)
+                    .await?;
+                let mut keys = BTreeSet::new();
+                let mut references = Vec::new();
+                for refund in page.data {
+                    if refund.status == "succeeded" {
+                        let charge = refund.charge.ok_or(Error::Unavailable)?;
+                        keys.insert(("refund", charge));
+                    }
+                    references.push(refund.id);
+                }
+                // The ledger compares cumulative principal, including refunds on older charges.
+                let count = keys.len();
+                facts = self.lookup_facts(keys).await?;
+                if facts.len() != count {
+                    return Err(Error::Unavailable);
+                }
+                (references, page.has_more)
             }
+            Phase::Disputes => {
+                let page = self
+                    .page("disputes", &created, |row: &Dispute| &row.id, "dp_", after)
+                    .await?;
+                let mut references = Vec::new();
+                for dispute in page.data {
+                    let id = dispute.id.clone();
+                    facts.insert(("dispute", id.clone()), self.dispute_fact(dispute)?);
+                    references.push(id);
+                }
+                (references, page.has_more)
+            }
+            Phase::Payouts => {
+                // Arrival date keeps slow payouts in scope even if created earlier.
+                let arrival = [
+                    ("arrival_date[gte]", start.as_str()),
+                    ("arrival_date[lt]", end.as_str()),
+                    ("status", "paid"),
+                ];
+                let page = self
+                    .page("payouts", &arrival, |row: &Payout| &row.id, "po_", after)
+                    .await?;
+                let mut references = Vec::new();
+                for payout in page.data {
+                    let id = payout.id.clone();
+                    facts.insert(("payout", id.clone()), self.payout_fact(payout)?);
+                    references.push(id);
+                }
+                (references, page.has_more)
+            }
+            Phase::Statements | Phase::Local => return Err(Error::InvalidInput),
+        };
+        Ok(FactPage {
+            references,
+            has_more,
+            facts,
+        })
+    }
+
+    pub(super) async fn lookup_facts(
+        &self,
+        keys: impl IntoIterator<Item = Key>,
+    ) -> Result<BTreeMap<Key, Remote>, Error> {
+        let mut lookups = tokio::task::JoinSet::new();
+        for key in keys {
+            let provider = self.clone();
+            lookups.spawn(async move {
+                let fact = provider.lookup_fact(&key).await?;
+                Ok::<_, Error>((key, fact))
+            });
         }
-        if refund_charges.len() > MAX_LOOKUPS || payouts.len() > MAX_LOOKUPS {
-            return Err(Error::Unavailable);
-        }
-        // The ledger records cumulative refunded principal per charge. A refund
-        // in the window selects its charge even when the capture is older.
-        for charge in refund_charges {
-            let key = ("refund", charge);
-            let fact = self.lookup_fact(&key).await?.ok_or(Error::Unavailable)?;
-            facts.insert(key, fact);
-        }
-        for dispute in disputes {
-            facts.insert(("dispute", dispute.id.clone()), self.dispute_fact(dispute)?);
-        }
-        for payout in payouts {
-            let id = payout.id.clone();
-            facts.insert(("payout", id), self.payout_fact(payout).await?);
+        let mut facts = BTreeMap::new();
+        while let Some(lookup) = lookups.join_next().await {
+            let (key, fact) = lookup.map_err(|_| Error::Unavailable)??;
+            if let Some(fact) = fact {
+                facts.insert(key, fact);
+            }
         }
         Ok(facts)
+    }
+
+    pub(super) async fn statement_page(
+        &self,
+        payout: &str,
+        after: Option<&str>,
+    ) -> Result<List<BalanceTransaction>, Error> {
+        self.page(
+            "balance_transactions",
+            &[("payout", payout)],
+            |row: &BalanceTransaction| &row.id,
+            "txn_",
+            after,
+        )
+        .await
     }
 
     async fn lookup<T: DeserializeOwned>(
@@ -181,7 +260,7 @@ impl StripeProvider {
         }
     }
 
-    pub(super) async fn lookup_fact(&self, key: &Key) -> Result<Option<Remote>, Error> {
+    async fn lookup_fact(&self, key: &Key) -> Result<Option<Remote>, Error> {
         let (kind, id) = key;
         match *kind {
             "charge" | "refund" if stripe_id(id, "ch_") => {
@@ -248,7 +327,7 @@ impl StripeProvider {
         })
     }
 
-    async fn payout_fact(&self, payout: Payout) -> Result<Remote, Error> {
+    fn payout_fact(&self, payout: Payout) -> Result<Remote, Error> {
         if payout.livemode != self.live || payout.status != "paid" {
             return Err(Error::Unavailable);
         }
@@ -272,41 +351,10 @@ impl StripeProvider {
         {
             return Err(Error::Unavailable);
         }
-        let statement = if status == "completed" {
-            let mut entries = self
-                .paged(
-                    "balance_transactions",
-                    &[("payout", &payout.id)],
-                    |row: &BalanceTransaction| &row.id,
-                    "txn_",
-                )
-                .await?;
-            // Exclude the payout transfer itself from the component total if
-            // Stripe includes it, and verify its direction and amount.
-            entries.sort_unstable_by(|left, right| left.id.cmp(&right.id));
-            let components = entries
-                .iter()
-                .filter(|row| Some(&row.id) != fact.binding.as_ref());
-            let count = components.clone().count();
-            let valid = count > 0
-                && fact.binding.is_some()
-                && entries.iter().all(|row| {
-                    row.currency.eq_ignore_ascii_case(&fact.currency)
-                        && row.amount.checked_sub(row.fee) == Some(row.net)
-                        && (Some(&row.id) != fact.binding.as_ref() || row.net == -fact.amount)
-                });
-            let net = valid
-                .then(|| components.map(|row| i128::from(row.net)).sum::<i128>())
-                .and_then(|sum| i64::try_from(sum).ok());
-            Some(PayoutStatement {
-                count,
-                net,
-                digest: evidence_digest(&entries)?,
-            })
-        } else {
-            None
-        };
-        Ok(Remote { fact, statement })
+        Ok(Remote {
+            fact,
+            statement: None,
+        })
     }
 }
 

@@ -946,6 +946,15 @@ impl CoinPurchases {
     /// ceiling clear. The account, intent, order and wallet lock order matches
     /// webhook settlement and reversal.
     pub async fn reconcile(&self, payer: Uuid, request: Uuid) -> Result<CoinOrder, CoinError> {
+        self.reconcile_for(payer, request, None).await
+    }
+
+    async fn reconcile_for(
+        &self,
+        payer: Uuid,
+        request: Uuid,
+        session: Option<&oteryn_web::session::BrowserSession>,
+    ) -> Result<CoinOrder, CoinError> {
         self.enabled()?;
         let found = self
             .find(payer, request)
@@ -974,6 +983,11 @@ impl CoinPurchases {
         if account != payer {
             return Err(CoinError::Conflict);
         }
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(CoinError::Unauthorized);
+        }
         let intent = sqlx::query(
             "SELECT account_id,state,amount,currency FROM payment_intents
              WHERE id=$1 AND provider=$2 FOR UPDATE",
@@ -997,11 +1011,7 @@ impl CoinPurchases {
         if order.order.state == OrderState::Paid {
             return Ok(order.order);
         }
-        if order.order.state != OrderState::Processing
-            || !order.order.review_required
-            || order.order.receipt_id.is_some()
-            || intent.try_get::<String, _>("state")? != "succeeded"
-        {
+        if !order.order.credit_held() || intent.try_get::<String, _>("state")? != "succeeded" {
             return Err(CoinError::Conflict);
         }
         let verified: bool = sqlx::query_scalar(
@@ -1207,6 +1217,49 @@ impl CoinPurchases {
 
     pub(crate) fn sandbox_enabled(&self) -> bool {
         self.provider.sandbox()
+    }
+
+    pub(crate) async fn sandbox_credit_retry_available(
+        &self,
+        order: &CoinOrder,
+    ) -> Result<bool, CoinError> {
+        if !self.sandbox_enabled() || !order.credit_held() {
+            return Ok(false);
+        }
+        let mut db = self.pool.acquire().await?;
+        let intent: Option<Uuid> = sqlx::query_scalar(
+            "SELECT i.id FROM coin_purchase_orders o
+                JOIN payment_intents i ON i.id=o.payment_intent_id
+                JOIN payment_events e ON e.intent_id=i.id
+                WHERE o.id=$1 AND o.environment=$2 AND o.state='processing' AND o.review_required
+                  AND o.receipt_id IS NULL AND i.provider='test' AND i.state='succeeded'
+                  AND e.provider=i.provider AND e.state='succeeded'
+                  AND NOT EXISTS (SELECT FROM coin_purchase_reversals WHERE order_id=o.id)
+                LIMIT 1",
+        )
+        .bind(order.order_id)
+        .bind(&self.settings.environment)
+        .fetch_optional(&mut *db)
+        .await?;
+        match intent {
+            Some(intent) => Ok(!crate::storage::approved_refund_in(&mut db, intent).await?),
+            None => Ok(false),
+        }
+    }
+
+    pub(crate) async fn sandbox_reconcile(
+        &self,
+        payer: Uuid,
+        order: Uuid,
+        session: &oteryn_web::session::BrowserSession,
+    ) -> Result<CoinOrder, CoinError> {
+        self.enabled()?;
+        if !self.sandbox_enabled() {
+            return Err(CoinError::Forbidden);
+        }
+        let row = self.find_order(payer, order).await?;
+        self.reconcile_for(payer, row.order.request_id, Some(session))
+            .await
     }
 
     /// The hosted page can start checkout. A verified event settles payment.
@@ -2154,19 +2207,32 @@ pub(super) mod cutover_tests {
             coins: i64,
         ) -> HostFuture<'a, Result<(), CoinError>> {
             Box::pin(async move {
-                self.ledger()
+                let mut attempt = (&mut **tx).begin().await?;
+                let credited = self
+                    .ledger()
                     .with_adjustment_kind(AdjustmentKind::TopUp)
                     .adjust_in(
-                        tx,
+                        &mut attempt,
                         key,
                         payer,
                         coins,
                         payer,
                         &format!("wallet-top-up:{key}"),
                     )
-                    .await
-                    .map(|_| ())
-                    .map_err(|_| CoinError::Unavailable)
+                    .await;
+                match credited {
+                    Ok(_) => {
+                        attempt.commit().await?;
+                        Ok(())
+                    }
+                    Err(error) => {
+                        attempt.rollback().await?;
+                        Err(match error {
+                            oteryn_wallet::Error::Refused(Refusal::Overflow) => CoinError::Conflict,
+                            _ => CoinError::Unavailable,
+                        })
+                    }
+                }
             })
         }
 
@@ -2334,6 +2400,280 @@ pub(super) mod cutover_tests {
         blocker.rollback().await?;
         fixture.service.create_order(payer, &request).await?;
         fixture.close().await
+    }
+
+    #[tokio::test]
+    async fn postgres_hosted_sandbox_credit_retry_checks_owner_csrf_and_ceiling() -> TestResult {
+        use axum::{
+            body::{Body, to_bytes},
+            http::{Request, StatusCode, header},
+        };
+        use oteryn_web::session::COOKIE_NAME;
+        use tower::ServiceExt;
+
+        let db = Fixture::open().await?;
+        let service = Arc::new(crate::coin_store::CoinPurchases::new(
+            db.pool.clone(),
+            db.service.settings.clone(),
+            TestProvider::new(&[9; 32])?,
+            Arc::new(Host(db.pool.clone())),
+        ));
+        let app = crate::coin_http::router(db.pool.clone(), Some(service.clone()));
+        let disabled = crate::coin_http::router(db.pool.clone(), None);
+        let other: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
+             VALUES (uuidv7(),'other@example.invalid',now(),'unused','active','pl') RETURNING id",
+        )
+        .fetch_one(&db.pool)
+        .await?;
+        let csrf = "a".repeat(64);
+        let payer_cookie = "b".repeat(64);
+        let other_cookie = "c".repeat(64);
+        for (payer, cookie) in [(db.payer, &payer_cookie), (other, &other_cookie)] {
+            sqlx::query(
+                "INSERT INTO web_sessions (id_hash,csrf_token,account_id,authorization_generation,
+                     user_agent_summary,idle_expires_at,absolute_expires_at)
+                 SELECT $2,$3,id,native_security_generation,'fixture',now()+interval '1 hour',now()+interval '2 hours'
+                 FROM accounts WHERE id=$1",
+            ).bind(payer).bind(Sha256::digest(cookie.as_bytes()).to_vec()).bind(&csrf)
+            .execute(&db.pool).await?;
+        }
+
+        let ledger = Host(db.pool.clone()).ledger();
+        ledger
+            .adjust(Uuid::now_v7(), db.payer, MAX_COINS, db.payer, "test funds")
+            .await?;
+        let request = db.request().await?;
+        let order = service.create_order(db.payer, &request).await?;
+        let uri = |lang| format!("{}?lang={lang}", crate::coin::checkout_path(order.order_id));
+        let request = |lang, cookie: &str, form: Option<String>| {
+            let builder = Request::builder()
+                .uri(uri(lang))
+                .header(header::COOKIE, format!("{COOKIE_NAME}={cookie}"));
+            match form {
+                Some(form) => builder
+                    .method("POST")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(form)),
+                None => builder.body(Body::empty()),
+            }
+        };
+        let act = |action| format!("action={action}&_csrf={csrf}");
+        let response = app
+            .clone()
+            .oneshot(request("en", &payer_cookie, Some(act("pay")))?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+
+        for (lang, label) in [("en", "Retry coin credit"), ("pl", "Ponów dodanie coinów")] {
+            let response = app
+                .clone()
+                .oneshot(request(lang, &payer_cookie, None)?)
+                .await?;
+            let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+            assert!(html.contains(label));
+            assert!(html.contains("data-payment-review"));
+            assert!(!html.contains("value=\"pay\""));
+        }
+        for (cookie, form, expected) in [
+            (
+                &payer_cookie,
+                "action=retry_credit".to_owned(),
+                StatusCode::FORBIDDEN,
+            ),
+            (&other_cookie, act("retry_credit"), StatusCode::NOT_FOUND),
+            (
+                &payer_cookie,
+                format!("{}&coins=1", act("retry_credit")),
+                StatusCode::BAD_REQUEST,
+            ),
+            (&payer_cookie, act("retry_credit"), StatusCode::CONFLICT),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(request("pl", cookie, Some(form))?)
+                .await?;
+            assert_eq!(response.status(), expected);
+        }
+        assert_eq!(service.balance(db.payer).await?.total_coins, MAX_COINS);
+        assert!(
+            service
+                .checkout_status(db.payer, order.order_id)
+                .await?
+                .credit_held()
+        );
+        ledger
+            .adjust(Uuid::now_v7(), db.payer, -100, db.payer, "make room")
+            .await?;
+        for form in [None, Some(act("retry_credit"))] {
+            let response = disabled
+                .clone()
+                .oneshot(request("pl", &payer_cookie, form)?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let (first, replay) = tokio::join!(
+            app.clone()
+                .oneshot(request("pl", &payer_cookie, Some(act("retry_credit")))?),
+            app.clone()
+                .oneshot(request("en", &payer_cookie, Some(act("retry_credit")))?),
+        );
+        for (response, lang) in [(first?, "pl"), (replay?, "en")] {
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            assert_eq!(response.headers()[header::LOCATION], uri(lang));
+            let response = app
+                .clone()
+                .oneshot(request(lang, &payer_cookie, None)?)
+                .await?;
+            let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+            assert!(html.contains(if lang == "pl" { "Opłacona" } else { "Paid" }));
+            assert!(!html.contains("data-payment-review"));
+            assert!(!html.contains("retry_credit"));
+        }
+        for (lang, paid) in [("pl", "Opłacona"), ("en", "Paid")] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/{lang}/panel/payments/coin-checkout"))
+                        .header(header::COOKIE, format!("{COOKIE_NAME}={payer_cookie}"))
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+            assert!(html.contains(&uri(lang)));
+            assert!(html.contains(paid));
+        }
+        let durable: (String, Uuid, i64, i64) = sqlx::query_as(
+            "SELECT o.state,o.receipt_id,
+                 (SELECT count(*) FROM wallet_entries WHERE operation_id=o.payment_intent_id),
+                 (SELECT count(*) FROM audit_log WHERE request_id=o.request_id AND action='coin_purchase.payment_reconciled')
+             FROM coin_purchase_orders o WHERE id=$1",
+        ).bind(order.order_id).fetch_one(&db.pool).await?;
+        assert_eq!((durable.0.as_str(), durable.2, durable.3), ("paid", 1, 1));
+        assert_eq!(service.balance(db.payer).await?.total_coins, MAX_COINS);
+        db.close().await
+    }
+
+    #[tokio::test]
+    async fn postgres_dead_sandbox_refund_resumes_original_job_after_flag_and_lease() -> TestResult
+    {
+        use crate::refund_policy::{Dispatch, JOB_KIND};
+        use oteryn_db::outbox::{self, Cleanup};
+
+        let mut db = Fixture::open().await?;
+        db.service.coin_maturity = true;
+        let service = crate::coin_store::CoinPurchases::new(
+            db.pool.clone(),
+            db.service.settings.clone(),
+            TestProvider::new(&[9; 32])?,
+            Arc::new(Host(db.pool.clone())),
+        )
+        .with_test_maturity()
+        .with_test_refunds("testing");
+        let order = service.create_order(db.payer, &db.request().await?).await?;
+        service
+            .sandbox_complete(db.payer, order.order_id, true)
+            .await?;
+        let booking = service
+            .refund_order(db.payer, order.order_id, Uuid::now_v7(), 100)
+            .await?;
+        let lookup = |key: &str| match key {
+            "PORTAL_COIN_PURCHASES_ENABLED" | "OTERYN_REFUNDS_ENABLED" => Some("true".into()),
+            "OTERYN_ENV" => Some("testing".into()),
+            "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.example".into()),
+            _ => None,
+        };
+        assert!(
+            Dispatch::configured_recovery(db.pool.clone(), |key| {
+                if key == "OTERYN_REFUNDS_ENABLED" {
+                    None
+                } else {
+                    lookup(key)
+                }
+            })
+            .is_none()
+        );
+        assert!(
+            Dispatch::configured_recovery(db.pool.clone(), |key| {
+                if key == "PORTAL_COIN_PURCHASES_ENABLED" {
+                    None
+                } else {
+                    lookup(key)
+                }
+            })
+            .is_none()
+        );
+        let recovery = || {
+            Dispatch::configured_recovery(db.pool.clone(), lookup).ok_or("refund worker disabled")
+        };
+        let jobs = outbox::claim(&db.pool, 10, 60).await?;
+        let job = jobs
+            .iter()
+            .find(|job| job.kind == JOB_KIND)
+            .ok_or("refund job missing")?;
+        recovery()?.clean().await?;
+        let state: String = sqlx::query_scalar("SELECT state FROM outbox WHERE id=$1")
+            .bind(job.id)
+            .fetch_one(&db.pool)
+            .await?;
+        assert_eq!(state, "running");
+        sqlx::query(
+            "UPDATE outbox SET attempts=max_attempts, leased_until=clock_timestamp() WHERE id=$1",
+        )
+        .bind(job.id)
+        .execute(&db.pool)
+        .await?;
+        assert!(outbox::claim(&db.pool, 10, 60).await?.is_empty());
+        sqlx::query("UPDATE outbox SET payload=jsonb_set(payload,'{coins}','99') WHERE id=$1")
+            .bind(job.id)
+            .execute(&db.pool)
+            .await?;
+        assert_eq!(
+            recovery()?.clean().await,
+            Err(Error::InvalidInput.to_string())
+        );
+        let held: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT FROM wallet_incoming_capacity WHERE id=$1)")
+                .bind(booking.request_id)
+                .fetch_one(&db.pool)
+                .await?;
+        assert!(held);
+        sqlx::query("UPDATE outbox SET payload=$2::jsonb,run_after=now() WHERE id=$1")
+            .bind(job.id)
+            .bind(&job.payload)
+            .execute(&db.pool)
+            .await?;
+
+        let (first, second) = (recovery()?, recovery()?);
+        let (first, second) = tokio::join!(first.clean(), second.clean());
+        assert_eq!((first, second), (Ok(()), Ok(())));
+        assert_eq!(recovery()?.clean().await, Ok(()));
+        let result: (String, String, String, bool, i64) = sqlx::query_as(
+            "SELECT state,idempotency_key,payload::text,
+                EXISTS(SELECT FROM wallet_incoming_capacity WHERE id=$2),
+                (SELECT count(*) FROM audit_log WHERE request_id=$2 AND action='coin_purchase.refund_dispatched')
+             FROM outbox WHERE id=$1",
+        ).bind(job.id).bind(booking.request_id).fetch_one(&db.pool).await?;
+        assert_eq!(
+            result,
+            (
+                "done".into(),
+                order.order_id.to_string(),
+                job.payload.clone(),
+                false,
+                1
+            )
+        );
+        assert_eq!(
+            service
+                .checkout_status(db.payer, order.order_id)
+                .await?
+                .state,
+            OrderState::Refunded
+        );
+        assert_eq!(service.balance(db.payer).await?.total_coins, 0);
+        db.close().await
     }
 
     #[tokio::test]

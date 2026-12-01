@@ -147,15 +147,25 @@ test('Stripe checkout recovery sends an expired provider creation key to staff r
   const player = await seedAccount(lang);
   const purchase = await storedCheckout(stripe, player, { expiredKey: true });
   await expect.poll(() => query(
-    `SELECT r.status,s.session_id,EXISTS(SELECT FROM payment_intents WHERE id=r.request_key) AS intent_exists
-     FROM stripe_checkout_requests r JOIN stripe_checkouts s USING(order_id) WHERE r.order_id=$1`, [purchase.order],
-  ), { timeout: 20_000 }).toEqual([{ status: 'review', session_id: null, intent_exists: false }]);
+    `SELECT r.status,s.session_id,o.state,o.review_required,o.checkout_url,EXISTS(SELECT FROM payment_intents WHERE id=r.request_key) AS intent_exists
+     FROM stripe_checkout_requests r JOIN stripe_checkouts s USING(order_id)
+     JOIN coin_purchase_orders o ON o.id=r.order_id WHERE r.order_id=$1`, [purchase.order],
+  ), { timeout: 20_000 }).toEqual([{
+    status: 'review', session_id: null, state: 'processing', review_required: true,
+    checkout_url: null, intent_exists: false,
+  }]);
   expect(await query(
     "SELECT after FROM audit_log WHERE action='stripe.payment_review' AND target=$1", [purchase.order],
   )).toEqual([{ after: { reason: 'provider_key_expiring' } }]);
   await login(page, lang, player);
-  await page.goto(returnPath(purchase.order, lang));
-  await expect(checkoutState(page)).toHaveText(pending[lang]);
+  for (const path of [returnPath(purchase.order, lang), `/native-account/coin-checkout/${purchase.order}?lang=${lang}`]) {
+    await page.goto(path);
+    await expect(page).toHaveURL(path);
+    await expect(checkoutState(page)).toHaveText(lang === 'pl' ? 'W trakcie przetwarzania' : 'Processing');
+    await expect(page.locator('[data-payment-review]')).toHaveText(lang === 'pl'
+      ? 'To zamówienie wymaga sprawdzenia przez zespół.' : 'This order requires staff review.');
+    await expect(page.locator('main a, main form')).toHaveCount(0);
+  }
   expect(await query('SELECT operation_id FROM wallet_entries WHERE account_id=$1', [player.id])).toEqual([]);
 });
 

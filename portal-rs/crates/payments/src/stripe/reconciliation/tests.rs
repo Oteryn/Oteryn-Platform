@@ -1,11 +1,13 @@
 use super::*;
 use crate::stripe::transport::{Reply, Transport};
 use axum::http::Request;
+use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+use time::Duration;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const ENVIRONMENT: &str = "stripe:testing";
@@ -358,6 +360,232 @@ async fn pg_matches_and_reports_missing_mismatched_and_unverifiable_records_on_r
     .fetch_one(&pool)
     .await?;
     assert_eq!(prevented, "prevented");
+    pool.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct LargeStripeMock {
+    interrupt: AtomicBool,
+    first_charge_page_calls: AtomicUsize,
+    interrupt_statement: AtomicBool,
+}
+
+impl Transport for LargeStripeMock {
+    fn send(&self, request: Request<String>) -> Reply<'_> {
+        Box::pin(async move {
+            assert_eq!(request.method(), "GET");
+            let query: BTreeMap<_, _> =
+                form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes()).collect();
+            let page = |prefix, total, entry: &dyn Fn(usize) -> Value| -> Result<Value, Error> {
+                let start = query
+                    .get("starting_after")
+                    .map(|cursor| {
+                        cursor
+                            .strip_prefix(prefix)
+                            .ok_or(Error::InvalidInput)
+                            .and_then(|number| {
+                                number.parse::<usize>().map_err(|_| Error::InvalidInput)
+                            })
+                            .map(|number| number + 1)
+                    })
+                    .transpose()?
+                    .unwrap_or(0);
+                let limit = query["limit"]
+                    .parse::<usize>()
+                    .map_err(|_| Error::InvalidInput)?;
+                let end = (start + limit).min(total);
+                Ok(
+                    json!({ "data": (start..end).map(entry).collect::<Vec<_>>(), "has_more": end < total }),
+                )
+            };
+            let path = request.uri().path();
+            let reply = match path {
+                "/v1/account" => json!({"id": MERCHANT}),
+                "/v1/charges" => {
+                    if !query.contains_key("starting_after") {
+                        self.first_charge_page_calls.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if query
+                        .get("starting_after")
+                        .is_some_and(|cursor| cursor == "ch_bulk0999")
+                        && self.interrupt.swap(false, Ordering::Relaxed)
+                    {
+                        return Err(Error::Unavailable);
+                    }
+                    page("ch_bulk", 1001, &|i| charge(&format!("bulk{i:04}"), 499, 0))?
+                }
+                "/v1/refunds" => page("re_bulk", 34, &|i| {
+                    json!({
+                        "id": format!("re_bulk{i:04}"), "charge": format!("ch_old{i:04}"), "status":"succeeded"
+                    })
+                })?,
+                "/v1/disputes" => json!({"data": [], "has_more": false}),
+                "/v1/payouts" => page("po_bulk", 34, &|i| {
+                    json!({
+                        "id": format!("po_bulk{i:04}"), "amount": 1000, "currency": "pln", "status": "paid",
+                        "livemode": false, "automatic": i == 0, "reconciliation_status": "completed",
+                        "balance_transaction": "txn_payout",
+                    })
+                })?,
+                "/v1/balance_transactions" => {
+                    assert_eq!(query["payout"], "po_bulk0000");
+                    if query
+                        .get("starting_after")
+                        .is_some_and(|cursor| cursor == "txn_line0999")
+                        && self.interrupt_statement.swap(false, Ordering::Relaxed)
+                    {
+                        return Err(Error::Unavailable);
+                    }
+                    page("txn_line", 1001, &|i| {
+                        json!({
+                            "id": format!("txn_line{i:04}"), "amount": 1, "fee": 0, "net": 1, "currency": "pln"
+                        })
+                    })?
+                }
+                path if path.starts_with("/v1/charges/ch_old") => {
+                    charge(path.trim_start_matches("/v1/charges/ch_"), 499, 10)
+                }
+                path if path.starts_with("/v1/charges/ch_missing") => return Err(Error::NotFound),
+                _ => return Err(Error::InvalidInput),
+            };
+            serde_json::to_vec(&reply).map_err(|_| Error::Unavailable)
+        })
+    }
+}
+
+#[tokio::test]
+async fn pg_reconciliation_resumes_large_provider_and_local_batches_after_restart() -> TestResult {
+    use oteryn_db::outbox::Cleanup;
+
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let root = PgPool::connect(&url).await?;
+    let schema = format!("stripe_volume_{}", Uuid::now_v7().simple());
+    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&root)
+        .await?;
+    let search_path = schema.clone();
+    let pool = PgPoolOptions::new()
+        .after_connect(move |connection, _| {
+            let search_path = search_path.clone();
+            Box::pin(async move {
+                sqlx::query("SELECT set_config('search_path',$1,false)")
+                    .bind(search_path)
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await?;
+    // Start at the predecessor schema with a completed older window.
+    let previous = oteryn_db::MIGRATOR
+        .iter()
+        .rfind(|m| m.version < 20261215001230)
+        .ok_or("missing predecessor migration")?
+        .version;
+    oteryn_db::MIGRATOR.run_to(previous, &pool).await?;
+    let historical: Uuid = sqlx::query_scalar(
+        "INSERT INTO payment_reconciliation_runs(environment,merchant,window_start,window_end)
+         VALUES($1,$2,now()-interval '4 days',now()-interval '1 day') RETURNING id",
+    )
+    .bind(ENVIRONMENT)
+    .bind(MERCHANT)
+    .fetch_one(&pool)
+    .await?;
+    for i in 0..34 {
+        sqlx::query(
+            "WITH payer AS (
+                  INSERT INTO accounts(id,email,password_hash,status,locale)
+                  VALUES(uuidv7(),$1,'fixture','active','en') RETURNING id
+             ), quote AS (
+                  INSERT INTO coin_purchase_quotes(id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at)
+                  SELECT uuidv7(),id,uuidv7(),100,499,'PLN',2,$2,now() FROM payer
+                  RETURNING id,payer_account_id,package_id
+             ), purchase AS (
+                  INSERT INTO coin_purchase_orders(id,payer_account_id,request_id,quote_id,package_id,coins,minor_units,
+                       currency,exponent,environment,payment_intent_id,state,code)
+                  SELECT uuidv7(),payer_account_id,uuidv7(),id,package_id,100,499,'PLN',2,$2,uuidv7(),'processing','fixture' FROM quote
+                  RETURNING id
+             ), checkout AS (
+                  INSERT INTO stripe_checkouts(order_id) SELECT id FROM purchase
+             ), request AS (
+                  INSERT INTO stripe_checkout_requests(order_id,environment,merchant,request_key,minor_units,currency,request_body)
+                  SELECT id,$2,$3,uuidv7(),499,'PLN','fixture' FROM purchase
+             )
+             INSERT INTO stripe_capture_evidence
+                  (order_id,environment,merchant,capture_id,payment_intent,captured_at,method,market,authentication,minor_units,currency)
+             SELECT id,$2,$3,$4,$5,now()-interval '3 hours','card','PL','fixture',499,'PLN' FROM purchase",
+        )
+        .bind(format!("volume-{i}@example.test")).bind(ENVIRONMENT).bind(MERCHANT)
+        .bind(format!("ch_missing{i:04}")).bind(format!("pi_missing{i:04}"))
+        .execute(&pool).await?;
+    }
+    oteryn_db::migrate(&pool).await?;
+    let remote = Arc::new(LargeStripeMock::default());
+    remote.interrupt.store(true, Ordering::Relaxed);
+    remote.interrupt_statement.store(true, Ordering::Relaxed);
+    let worker = || {
+        Reconciliation(StripeProvider {
+            pool: pool.clone(),
+            environment: ENVIRONMENT.into(),
+            merchant: Some(MERCHANT.into()),
+            live: false,
+            origin: "https://example.test".into(),
+            key: "sk_test_fixture".into(),
+            webhook_secret: "whsec_fixture".into(),
+            transport: remote.clone(),
+        })
+    };
+    assert!(Reconciliation::configured(pool.clone(), |_| None).is_none());
+    assert_eq!(worker().clean().await, Err(Error::Unavailable.to_string()));
+    let counts: (i64, i64, Option<String>) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM payment_reconciliation_runs),
+                (SELECT count(*) FROM stripe_reconciliation_observations),
+                (SELECT cursor->>'after' FROM stripe_reconciliation_progress)",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(counts, (1, 1000, Some("ch_bulk0999".into())));
+    assert_eq!(worker().clean().await, Err(Error::Unavailable.to_string()));
+    let statement: (i64, Option<String>) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM stripe_reconciliation_statement_entries),
+                (SELECT cursor->>'statement_after' FROM stripe_reconciliation_progress)",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(statement, (1000, Some("txn_line0999".into())));
+    worker().clean().await?;
+    assert_eq!(remote.first_charge_page_calls.load(Ordering::Relaxed), 1);
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT reason,count(*) FROM payment_reconciliation_discrepancies GROUP BY reason ORDER BY reason",
+    ).fetch_all(&pool).await?;
+    assert_eq!(
+        rows,
+        [
+            ("amount_mismatch".into(), 1),
+            ("missing_local".into(), 1035),
+            ("missing_provider".into(), 34),
+            ("payout_unverifiable".into(), 33)
+        ]
+    );
+    let state: (i64, i64, i64, String) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM payment_reconciliation_runs),
+                (SELECT count(*) FROM stripe_reconciliation_progress),
+                (SELECT count(*) FROM wallet_operations),
+                (SELECT provider_evidence->'statement'->>'net' FROM payment_reconciliation_discrepancies WHERE reference='po_bulk0000')",
+    ).fetch_one(&pool).await?;
+    assert_eq!(state, (2, 0, 0, "1001".into()));
+    let historical_preserved: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM payment_reconciliation_runs WHERE id=$1)")
+            .bind(historical)
+            .fetch_one(&pool)
+            .await?;
+    assert!(historical_preserved);
     pool.close().await;
     sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&root)

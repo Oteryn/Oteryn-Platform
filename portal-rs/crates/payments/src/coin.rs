@@ -131,6 +131,10 @@ pub struct CoinOrder {
 }
 
 impl CoinOrder {
+    pub(crate) fn credit_held(&self) -> bool {
+        self.state == OrderState::Processing && self.review_required && self.receipt_id.is_none()
+    }
+
     pub(crate) fn display_state(&self) -> &'static str {
         match self.code.as_str() {
             crate::order_expiry::CANCELLED_CODE => "cancelled",

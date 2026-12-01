@@ -41,7 +41,7 @@ WITH captures AS NOT MATERIALIZED (
         WHERE environment = $1 AND merchant = $2 AND dispute_id = keys.dispute_id
         ORDER BY provider_time DESC, event_id DESC LIMIT 1
     ) d
-)
+), facts AS (
 SELECT 'charge' AS kind, capture_id AS reference, minor_units AS amount, currency,
        payment_intent AS binding, NULL::text AS status, order_id, NULL::bigint AS reversal_amount
 FROM captures WHERE (captured_at >= $3 AND captured_at < $4) OR capture_id = ANY($5)
@@ -58,4 +58,11 @@ SELECT 'dispute', d.dispute_id, d.minor_units, d.currency, d.capture_id, d.statu
               AND r.provider = 'stripe' AND NOT r.partial)
        ) END
 FROM disputes d
+)
+SELECT * FROM facts f
+WHERE $9::uuid IS NULL OR NOT EXISTS (
+    SELECT FROM stripe_reconciliation_observations o
+    WHERE o.scan_id=$9 AND o.kind=f.kind AND o.reference=f.reference
+)
+ORDER BY kind, reference
 LIMIT $8

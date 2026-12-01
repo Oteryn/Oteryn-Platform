@@ -248,6 +248,7 @@ struct CheckoutPage {
     price: String,
     state: String,
     awaiting: bool,
+    retry_credit: bool,
     sandbox: bool,
     refundable: bool,
     refund_request: Uuid,
@@ -337,6 +338,10 @@ async fn page(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let sandbox = !stripe && order.sandbox;
+    let retry_credit = match service.sandbox_credit_retry_available(&order).await {
+        Ok(available) => available,
+        Err(error) => return refusal(error),
+    };
     CheckoutPage {
         locale,
         browser: sandbox && order.character_id.is_none(),
@@ -347,6 +352,7 @@ async fn page(
         price: order.price.display(),
         state: locale.text(order.display_state()),
         awaiting: sandbox && order.state == OrderState::AwaitingPayment,
+        retry_credit,
         refundable: service.refunds_enabled()
             && order.state == OrderState::Paid
             && order.code == OrderState::Paid.code()
@@ -415,6 +421,21 @@ async fn act(
             Err(error) => refund_refusal(locale, error),
         };
     }
+    if decision.action == "retry_credit" {
+        if decision.coins.is_some() || decision.refund_request.is_some() {
+            return invalid_checkout_action(chrome, &headers);
+        }
+        return match service.sandbox_reconcile(account, order, &session).await {
+            Ok(_) => Redirect::to(&query.target(order, locale)).into_response(),
+            Err(CoinError::Conflict) => (
+                StatusCode::CONFLICT,
+                [(header::CONTENT_LANGUAGE, locale.0)],
+                locale.text("sandbox-credit-still-held"),
+            )
+                .into_response(),
+            Err(error) => refusal(error),
+        };
+    }
     let paid = match decision.action.as_str() {
         "pay" => true,
         "fail" => false,
@@ -479,6 +500,7 @@ mod tests {
             review: false,
             sandbox: true,
             awaiting: true,
+            retry_credit: false,
             refundable: false,
             refund_request: Uuid::now_v7(),
             csrf: "local-test-value".into(),

@@ -1,21 +1,21 @@
-//! Read-only Stripe reconciliation. The only writes are observations and audit rows.
+//! Read-only Stripe reconciliation with durable scan progress and observations.
+mod progress;
 mod provider;
 #[cfg(test)]
 mod tests;
+use progress::Phase;
 
 use std::collections::BTreeMap;
 
-use serde::Serialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
-use time::{Duration, OffsetDateTime};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::StripeProvider;
-use crate::{Error, coin::CoinSettings, coin_store::audit_order};
+use crate::{Error, coin::CoinSettings};
 
-const MAX_FACTS: usize = 4_000;
 type Key = (&'static str, String);
 
 #[derive(Clone, Copy)]
@@ -24,7 +24,7 @@ struct Window {
     end: OffsetDateTime,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct Fact {
     amount: i64,
     currency: String,
@@ -32,20 +32,20 @@ struct Fact {
     status: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct PayoutStatement {
     count: usize,
     net: Option<i64>,
     digest: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct Remote {
     fact: Fact,
     statement: Option<PayoutStatement>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct Local {
     fact: Fact,
     order_id: Uuid,
@@ -64,16 +64,6 @@ struct LocalRow {
     reversal_amount: Option<i64>,
 }
 
-#[derive(Serialize)]
-struct Discrepancy<'a> {
-    kind: &'a str,
-    reference: &'a str,
-    reason: &'a str,
-    local_evidence: Option<&'a Local>,
-    provider_evidence: Option<&'a Remote>,
-    evidence_sha256: String,
-}
-
 #[derive(Debug)]
 pub struct Reconciliation(StripeProvider);
 
@@ -89,109 +79,6 @@ impl Reconciliation {
         let (_, provider) = StripeProvider::configured(pool, lookup)?;
         Some(Self(provider))
     }
-
-    async fn run(&self) -> Result<(), Error> {
-        let end = sqlx::query_scalar(
-            "SELECT date_trunc('hour', clock_timestamp(), 'UTC') - interval '1 hour'",
-        )
-        .fetch_one(&self.0.pool)
-        .await?;
-        self.scan(Window {
-            start: end - Duration::days(3),
-            end,
-        })
-        .await
-    }
-
-    async fn scan(&self, window: Window) -> Result<(), Error> {
-        let provider = &self.0;
-        let pool = &provider.pool;
-        let merchant = provider.merchant().ok_or(Error::Disabled)?;
-        if sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT FROM payment_reconciliation_runs
-             WHERE environment=$1 AND merchant=$2 AND window_end=$3)",
-        )
-        .bind(&provider.environment)
-        .bind(merchant)
-        .bind(window.end)
-        .fetch_one(pool)
-        .await?
-        {
-            return Ok(());
-        }
-
-        provider.verify_merchant(merchant).await?;
-        let mut remote = provider.list_facts(window).await?;
-        let local = local_facts(pool, &provider.environment, merchant, window, &remote).await?;
-        // An object can predate the window even though its local effect falls
-        // inside it. Check its ID before asserting absence. Only a 404 (or an
-        // object that has no applicable money movement) counts as missing.
-        let absent: Vec<_> = local
-            .keys()
-            .filter(|key| !remote.contains_key(*key))
-            .collect();
-        if absent.len() > provider::MAX_LOOKUPS {
-            return Err(Error::Unavailable);
-        }
-        for key in absent {
-            if let Some(fact) = provider.lookup_fact(key).await? {
-                remote.insert(key.clone(), fact);
-            }
-        }
-        let discrepancies = compare(&local, &remote)?;
-        let digest = evidence_digest(&(
-            &local.iter().collect::<Vec<_>>(),
-            &remote.iter().collect::<Vec<_>>(),
-        ))?;
-
-        let mut tx = pool.begin().await?;
-        oteryn_db::mutation_budget(&mut tx).await?;
-        let run: Option<Uuid> = sqlx::query_scalar(
-            "INSERT INTO payment_reconciliation_runs (environment, merchant, window_start, window_end)
-             VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING id",
-        )
-        .bind(&provider.environment)
-        .bind(merchant)
-        .bind(window.start)
-        .bind(window.end)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(run) = run else { return Ok(()) };
-
-        let inserted = sqlx::query(
-            "INSERT INTO payment_reconciliation_discrepancies
-                (first_run_id,environment,merchant,kind,reference,reason,
-                 local_evidence,provider_evidence,evidence_sha256)
-             SELECT $1,$2,$3,kind,reference,reason,local_evidence,provider_evidence,evidence_sha256
-             FROM jsonb_to_recordset($4::jsonb) AS d(kind text,reference text,reason text,
-                 local_evidence jsonb,provider_evidence jsonb,evidence_sha256 text)
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(run)
-        .bind(&provider.environment)
-        .bind(merchant)
-        .bind(serde_json::to_value(&discrepancies).map_err(|_| Error::InvalidInput)?)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        audit_order(
-            &mut tx,
-            None,
-            "stripe.payment_reconciliation.completed",
-            &run.to_string(),
-            run,
-            Value::Null,
-            json!({
-                "environment": provider.environment, "merchant": merchant,
-                "window_start": window.start.unix_timestamp(), "window_end": window.end.unix_timestamp(),
-                "local_records": local.len(), "provider_records": remote.len(),
-                "discrepancies": discrepancies.len(), "new_discrepancies": inserted, "sha256": digest
-            }),
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(())
-    }
 }
 
 impl oteryn_db::outbox::Cleanup for Reconciliation {
@@ -206,6 +93,7 @@ async fn local_facts(
     merchant: &str,
     window: Window,
     remote: &BTreeMap<Key, Remote>,
+    scan_id: Option<Uuid>,
 ) -> Result<BTreeMap<Key, Local>, Error> {
     let references = |kind| {
         remote
@@ -222,12 +110,14 @@ async fn local_facts(
         .bind(references("charge"))
         .bind(references("refund"))
         .bind(references("dispute"))
-        .bind(MAX_FACTS as i64 + 1)
+        .bind(if scan_id.is_some() {
+            provider::MAX_LOOKUPS
+        } else {
+            i64::MAX
+        })
+        .bind(scan_id)
         .fetch_all(pool)
         .await?;
-    if rows.len() > MAX_FACTS {
-        return Err(Error::Unavailable);
-    }
     let mut local = BTreeMap::new();
     for row in rows {
         let kind = match row.kind.as_str() {
@@ -251,53 +141,36 @@ async fn local_facts(
     Ok(local)
 }
 
-fn compare<'a>(
-    local: &'a BTreeMap<Key, Local>,
-    remote: &'a BTreeMap<Key, Remote>,
-) -> Result<Vec<Discrepancy<'a>>, Error> {
-    let keys = local
-        .keys()
-        .chain(remote.keys().filter(|key| !local.contains_key(*key)));
-    let mut discrepancies = Vec::new();
-    for key @ (kind, reference) in keys {
-        let (left, right) = (local.get(key), remote.get(key));
-        let reason = match (left, right) {
-            (None, Some(payout)) if *kind == "payout" => match &payout.statement {
-                Some(statement) if statement.net == Some(payout.fact.amount) => continue,
-                Some(statement) if statement.net.is_some() => "amount_mismatch",
-                _ => "payout_unverifiable",
-            },
-            (None, Some(_)) => "missing_local",
-            (Some(_), None) => "missing_provider",
-            (Some(left), Some(right)) if left.fact.binding != right.fact.binding => {
-                "binding_mismatch"
+fn discrepancy_reason(
+    kind: &str,
+    left: Option<&Local>,
+    right: Option<&Remote>,
+) -> Option<&'static str> {
+    Some(match (left, right) {
+        (None, Some(payout)) if kind == "payout" => match &payout.statement {
+            Some(statement) if statement.net == Some(payout.fact.amount) => return None,
+            Some(statement) if statement.net.is_some() => "amount_mismatch",
+            _ => "payout_unverifiable",
+        },
+        (None, Some(_)) => "missing_local",
+        (Some(_), None) => "missing_provider",
+        (Some(left), Some(right)) if left.fact.binding != right.fact.binding => "binding_mismatch",
+        (Some(left), Some(right))
+            if left.fact.amount != right.fact.amount
+                || left.fact.currency != right.fact.currency =>
+        {
+            "amount_mismatch"
+        }
+        (Some(left), Some(right)) if left.fact.status != right.fact.status => "status_mismatch",
+        (Some(left), Some(right)) if left.fact.status.as_deref() == Some("lost") => {
+            match left.reversal_amount {
+                None => "missing_local_reversal",
+                Some(amount) if amount != right.fact.amount => "amount_mismatch",
+                _ => return None,
             }
-            (Some(left), Some(right))
-                if left.fact.amount != right.fact.amount
-                    || left.fact.currency != right.fact.currency =>
-            {
-                "amount_mismatch"
-            }
-            (Some(left), Some(right)) if left.fact.status != right.fact.status => "status_mismatch",
-            (Some(left), Some(right)) if left.fact.status.as_deref() == Some("lost") => {
-                match left.reversal_amount {
-                    None => "missing_local_reversal",
-                    Some(amount) if amount != right.fact.amount => "amount_mismatch",
-                    _ => continue,
-                }
-            }
-            _ => continue,
-        };
-        discrepancies.push(Discrepancy {
-            kind,
-            reference,
-            reason,
-            local_evidence: left,
-            provider_evidence: right,
-            evidence_sha256: evidence_digest(&(left, right))?,
-        });
-    }
-    Ok(discrepancies)
+        }
+        _ => return None,
+    })
 }
 
 fn evidence_digest(value: &impl Serialize) -> Result<String, Error> {

@@ -383,7 +383,7 @@ impl PaymentProvider for StripeProvider {
     }
 
     async fn refund(&self, intent_id: Uuid, amount: &Amount) -> Result<String, Error> {
-        match self.refund_outcome(intent_id, amount, None).await? {
+        match self.refund_outcome(intent_id, amount, None, None).await? {
             RefundOutcome::Paid(reference) => Ok(reference),
             RefundOutcome::Refused(_) | RefundOutcome::Superseded(_) => {
                 Err(Error::IllegalTransition)
@@ -405,6 +405,7 @@ impl StripeProvider {
         intent_id: Uuid,
         amount: &Amount,
         request: Option<Uuid>,
+        post_until: Option<time::OffsetDateTime>,
     ) -> Result<RefundOutcome, Error> {
         amount.validate()?;
         let intent: String = sqlx::query_scalar(
@@ -444,6 +445,14 @@ impl StripeProvider {
             }
             fields.finish()
         };
+        if let Some(deadline) = post_until {
+            let now: time::OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&self.pool)
+                .await?;
+            if now >= deadline {
+                return Err(Error::Unavailable);
+            }
+        }
         let refund: Refund = self
             .post("refunds", &format!("refund:{intent_id}"), body)
             .await?;
@@ -492,7 +501,7 @@ impl StripeProvider {
         capture: &RefundReadback,
         refund: &crate::refund_policy::Refund,
         tagged: bool,
-    ) -> Result<(i64, RefundOutcome), Error> {
+    ) -> Result<(i64, Option<RefundOutcome>), Error> {
         let merchant = self.merchant().ok_or(Error::Disabled)?;
         self.verify_merchant(merchant).await?;
         #[derive(Deserialize)]
@@ -513,7 +522,7 @@ impl StripeProvider {
         let mut last_success = None;
         let mut cursor: Option<String> = None;
         let mut seen = std::collections::HashSet::new();
-        let mut ambiguous = false;
+        let mut unattributed_match = false;
         for _ in 0..10 {
             let resource = {
                 let mut query = form_urlencoded::Serializer::new(String::new());
@@ -547,11 +556,10 @@ impl StripeProvider {
                         "failed" | "canceled" => RefundOutcome::Refused(row.id.clone()),
                         _ => return Err(Error::Unavailable),
                     });
-                } else if !tagged
-                    && row.amount == refund.amount.minor_units
+                } else if row.amount == refund.amount.minor_units
                     && !matches!(row.status.as_str(), "failed" | "canceled")
                 {
-                    ambiguous = true;
+                    unattributed_match = true;
                 }
                 if row.status == "succeeded" {
                     succeeded = succeeded
@@ -565,17 +573,21 @@ impl StripeProvider {
             }
             if !page.has_more {
                 let full = succeeded == capture.principal;
+                let ambiguous = !tagged && unattributed_match;
                 let outcome = match (own, ambiguous, last_success) {
                     (Some(RefundOutcome::Refused(reference)), _, _) if full => {
-                        RefundOutcome::Superseded(reference)
+                        Some(RefundOutcome::Superseded(reference))
                     }
-                    (Some(outcome), _, _) => outcome,
-                    (None, false, Some(reference)) if full => RefundOutcome::Superseded(reference),
+                    (Some(outcome), _, _) => Some(outcome),
+                    (None, false, Some(reference)) if full => {
+                        Some(RefundOutcome::Superseded(reference))
+                    }
                     (None, false, Some(reference))
                         if succeeded > capture.principal - refund.amount.minor_units =>
                     {
-                        RefundOutcome::Refused(reference)
+                        Some(RefundOutcome::Refused(reference))
                     }
+                    (None, false, _) if !unattributed_match => None,
                     _ => return Err(Error::Unavailable),
                 };
                 return Ok((succeeded, outcome));

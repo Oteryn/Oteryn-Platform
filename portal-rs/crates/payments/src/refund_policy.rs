@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -141,13 +142,13 @@ impl Dispatch {
     }
 
     /// Stripe readback remains available when voluntary refunds are disabled.
-    /// An undispatched booking requires the refund flag for its first POST.
+    /// Replaying a Stripe POST or delivering a sandbox refund requires the refund flag.
     pub fn configured_recovery(
         pool: PgPool,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Option<impl outbox::Cleanup> {
         if CoinSettings::from_lookup(&lookup).enabled {
-            return None;
+            return Self::configured(pool, lookup);
         }
         Self::configured_stripe(pool, &lookup).map(|dispatch| dispatch.with_recovery_policy(lookup))
     }
@@ -306,19 +307,35 @@ impl Dispatch {
     async fn dispatch(&self, refund: &Refund, mode: DispatchMode) -> Result<(), Error> {
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
+        let provider: String =
+            sqlx::query_scalar("SELECT provider FROM payment_intents WHERE id=$1 FOR UPDATE")
+                .bind(refund.intent)
+                .fetch_one(&mut *tx)
+                .await?;
+        if provider
+            != if self.stripe.is_some() {
+                "stripe"
+            } else {
+                "test"
+            }
+        {
+            return Err(Error::InvalidInput);
+        }
         let purchase = lock_delivery_in(&mut tx, refund, &self.environment).await?;
         if payout_in(&mut tx, refund.request_id).await?.is_some() {
             return Ok(());
         }
         let send = purchase.state == "paid" && !purchase.review_required;
         let mut tagged = true;
-        let mut may_post = send && (mode == DispatchMode::Delivery || self.recovery_posts_enabled);
+        let mut replay = false;
+        let mut may_restore = false;
+        let mut post_until = None;
+        let may_dispatch = send && (mode == DispatchMode::Delivery || self.recovery_posts_enabled);
         if self.stripe.is_some() {
-            // Preserve the exact POST for attempts created before tagging was
-            // introduced. Only ordinary delivery can reuse a recent POST key.
-            let attempted: Option<(bool, bool)> = sqlx::query_as(
-                "SELECT count(*)=1 AND min(created_at) > clock_timestamp() - interval '23 hours',
-                        bool_and(after->>'tagged' IS NOT DISTINCT FROM 'true')
+            // Preserve the original body, including attempts made before tagging.
+            let attempted: Option<(i64, OffsetDateTime, bool, OffsetDateTime)> = sqlx::query_as(
+                "SELECT count(*), min(created_at),
+                        bool_and(after->>'tagged' IS NOT DISTINCT FROM 'true'), clock_timestamp()
                  FROM audit_log WHERE request_id=$1 AND action='coin_purchase.refund_attempted'
                  HAVING count(*) > 0",
             )
@@ -326,12 +343,15 @@ impl Dispatch {
             .fetch_optional(&mut *tx)
             .await?;
             match attempted {
-                Some((within_window, recorded_tag)) => {
-                    may_post &= mode == DispatchMode::Delivery && within_window;
+                Some((count, first, recorded_tag, now)) => {
+                    let deadline = first + Duration::hours(23);
+                    post_until = (may_dispatch && count == 1 && now < deadline).then_some(deadline);
+                    replay = mode == DispatchMode::Recovery;
+                    // Let all in-flight requests drain before relying on negative evidence.
+                    may_restore = count == 1 && now >= first + Duration::hours(24);
                     tagged = recorded_tag;
                 }
-                None if may_post => {
-                    // Commit the attempt under the booking locks before contacting Stripe.
+                None if may_dispatch => {
                     audit_order(
                         &mut tx,
                         None,
@@ -342,6 +362,15 @@ impl Dispatch {
                         json!({"tagged": tagged}),
                     )
                     .await?;
+                    post_until = Some(
+                        sqlx::query_scalar(
+                            "SELECT created_at + interval '23 hours' FROM audit_log
+                         WHERE request_id=$1 AND action='coin_purchase.refund_attempted'",
+                        )
+                        .bind(refund.request_id)
+                        .fetch_one(&mut *tx)
+                        .await?,
+                    );
                 }
                 None => (),
             }
@@ -349,20 +378,32 @@ impl Dispatch {
         tx.commit().await?;
 
         let outcome = match &self.stripe {
-            Some(stripe) if may_post => {
+            Some(stripe) if post_until.is_some() => {
+                if replay && self.recover_stripe(stripe, refund, tagged, false).await? {
+                    return Ok(());
+                }
                 match stripe
                     .refund_outcome(
                         refund.intent,
                         &refund.amount,
                         tagged.then_some(refund.request_id),
+                        post_until,
                     )
                     .await
                 {
                     Ok(outcome) => outcome,
-                    Err(_) => return self.recover_stripe(stripe, refund, tagged).await,
+                    Err(_) => {
+                        return self
+                            .require_stripe_disposition(stripe, refund, tagged, false)
+                            .await;
+                    }
                 }
             }
-            Some(stripe) => return self.recover_stripe(stripe, refund, tagged).await,
+            Some(stripe) => {
+                return self
+                    .require_stripe_disposition(stripe, refund, tagged, may_restore)
+                    .await;
+            }
             None if send => RefundOutcome::Paid(crate::TestProvider::refund_reference(
                 refund.intent,
                 &refund.amount,
@@ -372,12 +413,26 @@ impl Dispatch {
         self.finish(refund, outcome).await
     }
 
+    async fn require_stripe_disposition(
+        &self,
+        stripe: &StripeProvider,
+        refund: &Refund,
+        tagged: bool,
+        may_restore: bool,
+    ) -> Result<(), Error> {
+        self.recover_stripe(stripe, refund, tagged, may_restore)
+            .await?
+            .then_some(())
+            .ok_or(Error::Unavailable)
+    }
+
     async fn recover_stripe(
         &self,
         stripe: &StripeProvider,
         refund: &Refund,
         tagged: bool,
-    ) -> Result<(), Error> {
+        may_restore: bool,
+    ) -> Result<bool, Error> {
         let capture: RefundReadback = sqlx::query_as(
             "SELECT c.capture_id,c.payment_intent,c.minor_units AS principal
              FROM stripe_capture_evidence c
@@ -397,6 +452,13 @@ impl Dispatch {
         .await?
         .ok_or(Error::Unavailable)?;
         let (refunded, outcome) = stripe.read_refund(&capture, refund, tagged).await?;
+        let outcome = match outcome {
+            Some(outcome) => outcome,
+            None if may_restore => {
+                RefundOutcome::Refused(format!("stripe-refund-absent:{}", capture.capture_id))
+            }
+            None => return Ok(false),
+        };
         let payout_minor = if matches!(outcome, RefundOutcome::Paid(_)) {
             refund.amount.minor_units
         } else {
@@ -417,9 +479,10 @@ impl Dispatch {
             {
                 return Err(Error::Unavailable);
             }
-            return Ok(());
+            return Ok(true);
         }
-        self.finish(refund, outcome).await
+        self.finish(refund, outcome).await?;
+        Ok(true)
     }
 
     async fn finish(&self, refund: &Refund, outcome: RefundOutcome) -> Result<(), Error> {
@@ -685,18 +748,24 @@ impl outbox::Cleanup for Dispatch {
 
 impl Dispatch {
     async fn recover_dead(&self) -> Result<(), Error> {
-        let Some(stripe) = &self.stripe else {
-            return Ok(());
-        };
-        // Settlement releases the reservation and records a durable disposition.
-        // Recover either state without resetting the POST budget.
+        // Resume the original job without resetting its delivery or POST budget.
+        let merchant = self.stripe.as_ref().and_then(StripeProvider::merchant);
+        if self.stripe.is_some() && merchant.is_none() {
+            return Err(Error::Disabled);
+        }
         let job: Option<(Uuid, String, String)> = sqlx::query_as(
             "WITH due AS (
                  SELECT j.id FROM outbox j
                  JOIN coin_purchase_orders o ON o.id::text=j.idempotency_key
-                 JOIN stripe_capture_evidence c ON c.order_id=o.id
+                 JOIN payment_intents i ON i.id=o.payment_intent_id
                  WHERE j.kind=$1 AND j.state='dead' AND j.run_after<=clock_timestamp()
-                   AND o.environment=$2 AND c.environment=$2 AND c.merchant=$3
+                   AND o.environment=$2
+                   AND CASE WHEN $3::text IS NULL THEN i.provider='test'
+                       ELSE i.provider='stripe' AND EXISTS (
+                           SELECT FROM stripe_capture_evidence c
+                           WHERE c.order_id=o.id AND c.environment=$2 AND c.merchant=$3
+                       )
+                   END
                    AND (
                        EXISTS (SELECT FROM wallet_incoming_capacity w
                                WHERE w.id::text=j.payload->>'request_id'
@@ -717,13 +786,16 @@ impl Dispatch {
         )
         .bind(JOB_KIND)
         .bind(&self.environment)
-        .bind(stripe.merchant())
+        .bind(merchant)
         .bind(DISPOSITION_ACTIONS)
         .fetch_optional(&self.pool)
         .await?;
         let Some((job, order_key, payload)) = job else {
             return Ok(());
         };
+        if payload.len() > 1024 {
+            return Err(Error::InvalidInput);
+        }
         let refund: Refund = serde_json::from_str(&payload).map_err(|_| Error::InvalidInput)?;
         if refund.order.to_string() != order_key {
             return Err(Error::InvalidInput);
