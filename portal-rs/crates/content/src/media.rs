@@ -851,6 +851,7 @@ async fn replace_in_news(
     old: Uuid,
     replacement: Uuid,
 ) -> Result<(), StatusCode> {
+    // Match the news editor's full-row snapshot using the post-update values.
     let changed = sqlx::query(
         "WITH revisions AS MATERIALIZED (
              SELECT id, greatest(clock_timestamp(),updated_at+interval '1 microsecond') AS stamp
@@ -859,12 +860,17 @@ async fn replace_in_news(
              UPDATE news SET media_id=$2, updated_at=revisions.stamp,
                  translation_source_updated_at=CASE WHEN translation_source_updated_at>=updated_at
                      THEN revisions.stamp ELSE translation_source_updated_at END
-             FROM revisions WHERE news.id=revisions.id RETURNING news.id
+             FROM revisions WHERE news.id=revisions.id
+             RETURNING news.id, to_jsonb(news) AS snapshot
+         ), snapshots AS (
+             INSERT INTO editorial_revisions (kind, object_key, locale, actor, snapshot)
+             SELECT 'news', id::text, '', $3, snapshot FROM changed
+             RETURNING object_key
          )
          INSERT INTO audit_log (actor, action, target, before, after, request_id)
-         SELECT $3, 'cms.news_media_replaced', id::text,
+         SELECT $3, 'cms.news_media_replaced', object_key,
              jsonb_build_object('media_id', $1::uuid), jsonb_build_object('media_id', $2::uuid), uuidv7()
-         FROM changed",
+         FROM snapshots",
     )
     .bind(old)
     .bind(replacement)

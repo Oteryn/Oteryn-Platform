@@ -191,7 +191,7 @@ async fn postgres_media_atomic_storage_references_and_integrity() {
         read(&pool, id, false, false).await.err(),
         Some(StatusCode::NOT_FOUND)
     );
-    news_replacement(&pool, &auth, context, &processed).await;
+    news_replacement(&pool, context.account, &processed).await;
     pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&root)
@@ -199,12 +199,10 @@ async fn postgres_media_atomic_storage_references_and_integrity() {
         .unwrap();
     root.close().await;
 }
-async fn news_replacement(
-    pool: &PgPool,
-    auth: &MutationAuthorization,
-    context: CheckContext,
-    image: &ProcessedImage,
-) {
+async fn news_replacement(pool: &PgPool, actor: Uuid, image: &ProcessedImage) {
+    use axum::http::Request;
+    use tower::ServiceExt;
+
     let original = Uuid::now_v7();
     let replacement = Uuid::now_v7();
     sqlx::query(
@@ -220,38 +218,122 @@ async fn news_replacement(
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO news(slug,title,body,media_id,published_at)
-         VALUES ('media-draft','Draft','Draft article',$1,NULL),
-                ('media-published','Published','Published article',$1,now())",
+        "INSERT INTO news(slug,title,body,media_id,published_at,title_pl,body_pl,
+                          translation_published_at,translation_source_updated_at)
+         VALUES ('media-draft','Draft','Draft article',$1,NULL,NULL,NULL,NULL,NULL),
+                ('media-published','Published','Published article',$1,now(),
+                 'Opublikowany','Opublikowany artykul',now(),now())",
     )
     .bind(original)
     .execute(pool)
     .await
     .unwrap();
-    let remove = |replacement_id| {
-        delete(
-            State(pool.clone()),
-            Extension(context),
-            Extension(auth.clone()),
-            Path(original),
-            Method::POST,
-            Ok(Form(DeleteForm {
-                replacement_id,
-                lang: None,
-            })),
+    let draft: Uuid = sqlx::query_scalar("SELECT id FROM news WHERE slug='media-draft'")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let published: Uuid = sqlx::query_scalar("SELECT id FROM news WHERE slug='media-published'")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    crate::revisions::Target::News(draft)
+        .append(&mut pool.acquire().await.unwrap(), actor, None)
+        .await
+        .unwrap();
+    let revisions = || {
+        sqlx::query_as::<_, (i64, String, Uuid, serde_json::Value)>(
+            "SELECT id,object_key,actor,snapshot FROM editorial_revisions
+             WHERE kind='news' AND locale='' AND object_key=ANY($1) ORDER BY id",
         )
+        .bind([draft.to_string(), published.to_string()])
+        .fetch_all(pool)
     };
+    let before = revisions().await.unwrap();
+    let app = test_app(pool.clone(), actor);
+    let library = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/admin/media?lang=pl&q={original}"))
+                .header("host", "staff.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(library.status(), StatusCode::OK);
+    let cookie = library.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    crate::test_staff::browser(pool, actor, &cookie)
+        .await
+        .unwrap();
+    let library = response_html(library).await;
+    let delete_path = format!("/admin/media/{original}/delete");
+    assert!(library.contains(&format!("action=\"{delete_path}\"")));
+    assert!(library.contains("name=\"replacement_id\""));
+    let csrf = form_value(&library, "_csrf");
+    let post = |path: &str, token: &str, fields: &str| {
+        Request::post(path)
+            .header("host", "staff.test")
+            .header("origin", "https://staff.test")
+            .header("cookie", &cookie)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!("_csrf={token}&{fields}")))
+            .unwrap()
+    };
+    let replacement_fields = format!("lang=pl&replacement_id={replacement}");
+    let remove = async |replacement_id: Option<Uuid>| {
+        let mut fields = "lang=pl".to_owned();
+        if let Some(id) = replacement_id {
+            fields.push_str(&format!("&replacement_id={id}"));
+        }
+        app.clone()
+            .oneshot(post(&delete_path, csrf, &fields))
+            .await
+            .unwrap()
+            .status()
+    };
+    let off = configured_router_from(pool.clone(), &|_| None).unwrap();
     assert_eq!(
-        remove(None).await.err(),
-        Some(StatusCode::UNPROCESSABLE_ENTITY)
+        off.clone()
+            .oneshot(
+                Request::get("/admin/media")
+                    .header("host", "staff.test")
+                    .body(Body::empty())
+                    .unwrap()
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
     );
     assert_eq!(
-        remove(Some(original)).await.err(),
-        Some(StatusCode::UNPROCESSABLE_ENTITY)
+        off.oneshot(post(&delete_path, csrf, &replacement_fields))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
     );
     assert_eq!(
-        remove(Some(Uuid::now_v7())).await.err(),
-        Some(StatusCode::UNPROCESSABLE_ENTITY)
+        app.clone()
+            .oneshot(post(&delete_path, "wrong", &replacement_fields))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(remove(None).await, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        remove(Some(original)).await,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        remove(Some(Uuid::now_v7())).await,
+        StatusCode::UNPROCESSABLE_ENTITY
     );
     sqlx::query("INSERT INTO media_references(media_id,consumer) VALUES($1,'other')")
         .bind(original)
@@ -259,9 +341,10 @@ async fn news_replacement(
         .await
         .unwrap();
     assert_eq!(
-        remove(Some(replacement)).await.err(),
-        Some(StatusCode::UNPROCESSABLE_ENTITY)
+        remove(Some(replacement)).await,
+        StatusCode::UNPROCESSABLE_ENTITY
     );
+    assert_eq!(revisions().await.unwrap(), before);
     let attached = || {
         sqlx::query_scalar::<_, Uuid>(
             "SELECT media_id FROM news WHERE slug IN ('media-draft','media-published')",
@@ -286,10 +369,11 @@ async fn news_replacement(
         .await
         .unwrap();
     assert_eq!(
-        remove(Some(replacement)).await.err(),
-        Some(StatusCode::SERVICE_UNAVAILABLE)
+        remove(Some(replacement)).await,
+        StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(attached().await.unwrap(), vec![original; 2]);
+    assert_eq!(revisions().await.unwrap(), before);
     assert!(read(pool, original, false, false).await.is_ok());
     sqlx::query("UPDATE media SET sha256=$2 WHERE id=$1")
         .bind(replacement)
@@ -297,23 +381,51 @@ async fn news_replacement(
         .execute(pool)
         .await
         .unwrap();
-    assert_eq!(
-        remove(Some(replacement)).await.unwrap().status(),
-        StatusCode::FOUND
-    );
+    assert_eq!(remove(Some(replacement)).await, StatusCode::FOUND);
     assert_eq!(attached().await.unwrap(), vec![replacement; 2]);
+    assert_eq!(remove(Some(replacement)).await, StatusCode::NOT_FOUND);
     let audited: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_log WHERE actor=$1 AND action='cms.news_media_replaced'
          AND before=jsonb_build_object('media_id', $2::uuid)
          AND after=jsonb_build_object('media_id', $3::uuid)",
     )
-    .bind(context.account)
+    .bind(actor)
     .bind(original)
     .bind(replacement)
     .fetch_one(pool)
     .await
     .unwrap();
     assert_eq!(audited, 2);
+    let history = revisions().await.unwrap();
+    assert_eq!(
+        history.len(),
+        before.len() + 2,
+        "one snapshot per affected post"
+    );
+    assert_eq!(&history[..before.len()], before.as_slice());
+    for id in [draft, published] {
+        let current: serde_json::Value =
+            sqlx::query_scalar("SELECT to_jsonb(n) FROM news n WHERE id=$1")
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        let (_, _, author, snapshot) = history[before.len()..]
+            .iter()
+            .find(|(_, key, _, _)| *key == id.to_string())
+            .unwrap();
+        assert_eq!(*author, actor);
+        assert_eq!(*snapshot, current);
+    }
+    assert_replacements_in_export(
+        pool,
+        &cookie,
+        &history[before.len()..]
+            .iter()
+            .map(|row| row.0)
+            .collect::<Vec<_>>(),
+    )
+    .await;
     assert_eq!(
         read(pool, original, false, false).await.err(),
         Some(StatusCode::NOT_FOUND)
@@ -324,6 +436,148 @@ async fn news_replacement(
     );
     staff_library_view(pool, replacement).await;
 
+    let news_app = |lang: &str| {
+        oteryn_admin::web::guarded(
+            crate::news::admin_router(pool.clone()),
+            pool.clone(),
+            oteryn_admin::web::PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            Staff(actor),
+            Staff(actor),
+            Permission::ManageNews,
+        )
+        .layer(Extension(oteryn_ui::Chrome {
+            lang: lang.into(),
+            ..oteryn_ui::Chrome::default()
+        }))
+    };
+    let get = async |router: Router, path: &str| {
+        router
+            .oneshot(
+                Request::get(path)
+                    .header("host", "staff.test")
+                    .header("cookie", &cookie)
+                    .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                        [127, 0, 0, 1],
+                        12345,
+                    ))))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    };
+    let article_path = format!("/admin/news/{draft}");
+    let history_path = format!("{article_path}/revisions");
+    let (source, _, _, _) = history[before.len()..]
+        .iter()
+        .find(|(_, key, _, _)| *key == draft.to_string())
+        .unwrap();
+    let restore_path = format!("{history_path}/{source}/restore");
+    let public = crate::news::public_router(pool.clone());
+    for (asset, status) in [
+        (original, StatusCode::NOT_FOUND),
+        (replacement, StatusCode::OK),
+    ] {
+        assert_eq!(
+            get(public.clone(), &format!("/news/media/{asset}"))
+                .await
+                .status(),
+            status
+        );
+    }
+    for lang in ["en", "pl"] {
+        let response = get(public.clone(), &format!("/{lang}/news/media-published")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = response_html(response).await;
+        assert!(html.contains(&format!("/news/media/{replacement}")));
+        assert!(!html.contains(&original.to_string()));
+        for suffix in ["", "/rss.xml"] {
+            let response = get(public.clone(), &format!("/{lang}/news{suffix}")).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(
+                response_html(response)
+                    .await
+                    .contains(&format!("/{lang}/news/media-published"))
+            );
+        }
+
+        let response = get(
+            news_app(lang),
+            &format!("/admin/news?lang={lang}&media_id={replacement}"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = response_html(response).await;
+        for id in [draft, published] {
+            assert!(html.contains(&format!("/admin/news/{id}/edit")));
+        }
+    }
+    let editor = get(news_app("en"), &format!("{article_path}/edit?lang=en")).await;
+    assert_eq!(editor.status(), StatusCode::OK);
+    let editor = response_html(editor).await;
+    assert!(editor.contains(&format!("href=\"{history_path}\"")));
+    assert!(editor.contains(&format!(
+        "name=\"media_id\" maxlength=\"36\" value=\"{replacement}\""
+    )));
+    let version = form_value(&editor, "expected_revision")
+        .replace('+', "%2B")
+        .replace(' ', "%20");
+    let edit = format!(
+        "expected_revision={version}&slug=media-draft&title=Later&body=Later&published_at=&media_id="
+    );
+    assert_eq!(
+        news_app("en")
+            .oneshot(post(&article_path, csrf, &edit))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FOUND
+    );
+    let detached: Option<Uuid> = sqlx::query_scalar("SELECT media_id FROM news WHERE id=$1")
+        .bind(draft)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(detached, None);
+    for lang in ["en", "pl"] {
+        let response = get(news_app(lang), &history_path).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = response_html(response).await;
+        assert!(html.contains(&format!("<html lang=\"{lang}\">")));
+        assert!(html.contains(&format!("#{source} · Draft")));
+        assert!(html.contains(&format!("action=\"{restore_path}\"")));
+    }
+    let page = response_html(get(news_app("pl"), &history_path).await).await;
+    let version = form_value(&page, "expected_revision")
+        .replace('+', "%2B")
+        .replace(' ', "%20");
+    let restore = format!("expected_revision={version}");
+    for status in [StatusCode::FOUND, StatusCode::CONFLICT] {
+        assert_eq!(
+            news_app("pl")
+                .oneshot(post(&restore_path, form_value(&page, "_csrf"), &restore))
+                .await
+                .unwrap()
+                .status(),
+            status
+        );
+    }
+    let restored: (String, Uuid, i64) = sqlx::query_as(
+        "SELECT title, media_id,
+                (SELECT restored_from FROM editorial_revisions
+                 WHERE kind='news' AND object_key=$1::uuid::text AND locale=''
+                 ORDER BY id DESC LIMIT 1)
+         FROM news WHERE id=$1",
+    )
+    .bind(draft)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(restored, ("Draft".into(), replacement, *source));
+
     sqlx::query("UPDATE news SET published_at=NULL WHERE slug='media-published'")
         .execute(pool)
         .await
@@ -332,6 +586,56 @@ async fn news_replacement(
         read(pool, replacement, false, true).await.err(),
         Some(StatusCode::NOT_FOUND)
     );
+}
+
+async fn assert_replacements_in_export(pool: &PgPool, cookie: &str, ids: &[i64]) {
+    use oteryn_identity::export::{ExportConfig, stream_download};
+
+    let bearer = cookie.split_once('=').unwrap().1;
+    let enabled = ExportConfig { enabled: true };
+    assert_eq!(
+        stream_download(pool, &ExportConfig::default(), bearer)
+            .await
+            .unwrap_err(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        stream_download(pool, &enabled, bearer).await.unwrap_err(),
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("UPDATE web_sessions SET sudo_until=now()+interval '5 minutes' WHERE id_hash=$1")
+        .bind(Sha256::digest(bearer.as_bytes()).to_vec())
+        .execute(pool)
+        .await
+        .unwrap();
+    let body = stream_download(pool, &enabled, bearer).await.unwrap();
+    let export: serde_json::Value =
+        serde_json::from_slice(&to_bytes(body, 200_000).await.unwrap()).unwrap();
+    let rows = export["editorial_revisions"].as_array().unwrap();
+    for id in ids {
+        let row = rows.iter().find(|row| row["id"] == *id).unwrap();
+        assert_eq!(row["kind"], "news");
+        assert!(row.get("snapshot").is_none());
+    }
+}
+
+async fn response_html(response: Response) -> String {
+    String::from_utf8(
+        to_bytes(response.into_body(), 200_000)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap()
+}
+
+fn form_value<'a>(html: &'a str, field: &str) -> &'a str {
+    html.split_once(&format!("name=\"{field}\" value=\""))
+        .unwrap()
+        .1
+        .split_once('"')
+        .unwrap()
+        .0
 }
 
 async fn staff_library_view(pool: &PgPool, asset: Uuid) {
