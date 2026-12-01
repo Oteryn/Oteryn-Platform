@@ -402,6 +402,13 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
         ("spawns", "secret", spawn, false),
         ("creatures", "visible", serde_json::json!({}), true),
         ("creatures", "hidden", serde_json::json!({}), false),
+        ("npcs", "guide", serde_json::json!({"name":"Guide"}), true),
+        (
+            "npc-placements",
+            "guide-placement",
+            serde_json::json!({"declaration":{"npc":"guide","cell":{"x":100,"y":200,"floor":7}}}),
+            true,
+        ),
     ] {
         sqlx::query("INSERT INTO world_entities(version_id,kind,key,data,publishable) VALUES ($1,$2,$3,$4,true)").bind(version).bind(oteryn_world::canonical_kind(kind)).bind(key).bind(data).execute(&pool).await?;
         if allowed {

@@ -361,6 +361,21 @@ async fn cleanup(pool: sqlx::PgPool, schema: String) {
     pool.close().await;
 }
 
+fn wiki_links(world: WorldStore) -> crate::WikiLinks {
+    crate::WikiLinks::new(move |kind, keys| {
+        let world = world.clone();
+        async move {
+            let mut visible = BTreeSet::new();
+            for key in keys {
+                if world.get_entity(kind, &key).await.unwrap().is_some() {
+                    visible.insert(key);
+                }
+            }
+            visible
+        }
+    })
+}
+
 #[tokio::test]
 async fn postgres_http_delivery_renders_rare_drop_percentiles() {
     use axum::{body::Body, body::to_bytes, http::Request};
@@ -396,8 +411,11 @@ async fn postgres_http_delivery_renders_rare_drop_percentiles() {
         oteryn_world::WorldOptions { enabled: true },
         "static".into(),
         None,
-        true,
     )
+    .layer(axum::Extension(wiki_links(WorldStore::new(
+        pool.clone(),
+        oteryn_world::WorldOptions { enabled: true },
+    ))))
     .oneshot(
         Request::get("/en/atlas/delivery?item=item%3Aore&count=770")
             .body(Body::empty())
@@ -524,7 +542,6 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
         oteryn_world::WorldOptions { enabled: true },
         "static".into(),
         Some(directory.path().into()),
-        false,
     )
     .merge(crate::web::router(crate::web::Viewer {
         enabled: true,
@@ -726,20 +743,19 @@ async fn postgres_delivery_overlay_uses_ranked_sources_and_matching_tiles() {
         write_manifest(floor, &commit);
     }
 
-    let wiki_entities = true;
     let app = http::with_static(
         pool.clone(),
         Options { enabled: true },
         world,
         "static".into(),
         Some(directory.path().into()),
-        wiki_entities,
     )
     .merge(crate::web::router(crate::web::Viewer {
         enabled: true,
         directory: directory.path().into(),
         world: store.clone(),
-    }));
+    }))
+    .layer(axum::Extension(wiki_links(store.clone())));
     let get_delivery = |query: &str| {
         let query = query.to_owned();
         let app = app.clone();

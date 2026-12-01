@@ -12,6 +12,7 @@ use axum::{
 use oteryn_world::{Entity, WorldOptions, WorldStore};
 use serde::Deserialize;
 use sqlx::PgPool;
+use std::collections::BTreeSet;
 
 use crate::{
     domain::{self, ENTITY_KINDS as KINDS, WORLD_KEY_BYTES},
@@ -31,6 +32,10 @@ fn route_kind(family: &str) -> &'static str {
         .into_iter()
         .find(|route| world_kind(route) == family)
         .unwrap_or_default()
+}
+
+fn valid_entity_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= WORLD_KEY_BYTES && !key.chars().any(char::is_control)
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +69,64 @@ impl EntityState {
     }
     pub fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Supply link eligibility from the same configured reader as the Wiki detail route.
+    pub fn atlas_links(&self) -> oteryn_atlas::WikiLinks {
+        if !self.enabled() {
+            return oteryn_atlas::WikiLinks::default();
+        }
+        let state = self.clone();
+        oteryn_atlas::WikiLinks::new(move |kind, keys| {
+            let state = state.clone();
+            async move {
+                state
+                    .linkable_entities(kind, keys)
+                    .await
+                    .unwrap_or_default()
+            }
+        })
+    }
+
+    async fn linkable_entities(
+        &self,
+        route: &str,
+        mut keys: BTreeSet<String>,
+    ) -> Result<BTreeSet<String>, StatusCode> {
+        let kind = world_kind(route);
+        // Browsers normalize dot segments even when percent encoded.
+        keys.retain(|key| valid_entity_key(key) && !matches!(key.as_str(), "." | ".."));
+        let mut found = BTreeSet::new();
+        if kind.is_empty() || keys.is_empty() {
+            return Ok(found);
+        }
+        let Some(version) = self.active_version_id().await? else {
+            return Ok(found);
+        };
+        let mut after = None;
+        const BATCH_SIZE: u32 = 1000;
+        loop {
+            let page = self
+                .list_by_kind(kind, after.as_deref(), BATCH_SIZE)
+                .await?;
+            let count = page.len();
+            for entity in page {
+                if entity.version_id != version {
+                    return Err(StatusCode::SERVICE_UNAVAILABLE);
+                }
+                if keys.remove(&entity.key) {
+                    found.insert(entity.key.clone());
+                }
+                after = Some(entity.key);
+            }
+            if count < BATCH_SIZE as usize || keys.last() <= after.as_ref() {
+                break;
+            }
+        }
+        if self.active_version_id().await? != Some(version) {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        Ok(found)
     }
 
     async fn active_version_id(&self) -> Result<Option<uuid::Uuid>, StatusCode> {
@@ -670,11 +733,7 @@ async fn detail(
     }
     let kind = params.get("kind").map(String::as_str).unwrap_or_default();
     let key = params.get("key").map(String::as_str).unwrap_or_default();
-    if !KINDS.contains(&kind)
-        || key.is_empty()
-        || key.len() > WORLD_KEY_BYTES
-        || key.chars().any(char::is_control)
-    {
+    if !KINDS.contains(&kind) || !valid_entity_key(key) {
         return error(StatusCode::NOT_FOUND, lang);
     }
     let entity = match state.get_entity(world_kind(kind), key).await {

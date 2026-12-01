@@ -1,5 +1,8 @@
 //! Spawn overlay and owner-only annotations, disabled by default.
-use crate::web::{active_world, configured_directory, contains, manifest};
+use crate::{
+    WikiLinks,
+    web::{active_world, configured_directory, contains, manifest},
+};
 use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, FromRef, Path, Query, State},
@@ -112,6 +115,8 @@ pub struct SpawnPoint {
     pub spawn: String,
     #[serde(flatten)]
     pub point: Point,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    wiki_available: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -136,6 +141,7 @@ impl Viewport {
 async fn spawn_layer(
     State(pool): State<PgPool>,
     Query(view): Query<Viewport>,
+    wiki: Option<Extension<WikiLinks>>,
 ) -> Result<Json<Vec<SpawnPoint>>, StatusCode> {
     if view.min_x > view.max_x || view.min_y > view.max_y {
         return Err(StatusCode::BAD_REQUEST);
@@ -186,6 +192,7 @@ async fn spawn_layer(
                     output.push(SpawnPoint {
                         spawn: entity.key.clone(),
                         point,
+                        wiki_available: false,
                     });
                     if output.len() > 100_000 {
                         return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -197,8 +204,17 @@ async fn spawn_layer(
             break;
         }
     }
+    let wiki_creatures = WikiLinks::available(
+        wiki,
+        "creatures",
+        output.iter().map(|p| p.point.creature.as_str()),
+    )
+    .await;
     if world.active_version_id().await.map_err(unavailable)? != Some(version) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    for point in &mut output {
+        point.wiki_available = wiki_creatures.contains(&point.point.creature);
     }
     Ok(Json(output))
 }

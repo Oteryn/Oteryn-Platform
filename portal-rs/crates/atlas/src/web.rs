@@ -1,14 +1,17 @@
 //! Public atlas viewer. Only active, successfully built world versions are served.
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     path::{Path as FsPath, PathBuf},
     sync::Arc,
 };
 
-use crate::tiles::{Bounds, Manifest, NpcMarker};
+use crate::{
+    WikiLinks,
+    tiles::{Bounds, Manifest, NpcMarker},
+};
 use askama::Template;
 use axum::{
-    Router,
+    Extension, Router,
     extract::{Path, Query, State},
     http::{HeaderValue, StatusCode, header},
     middleware::map_response,
@@ -155,6 +158,7 @@ struct MapData {
     publication: Uuid,
     manifests: Vec<Manifest>,
     markers: Vec<NpcMarker>,
+    wiki_npcs: BTreeSet<String>,
     x: u32,
     y: u32,
     floor: u8,
@@ -220,14 +224,16 @@ async fn page(
     State(v): State<Arc<Viewer>>,
     Path(lang): Path<String>,
     Query(coords): Query<Coordinates>,
+    wiki: Option<Extension<WikiLinks>>,
 ) -> Result<Response, StatusCode> {
-    render_page(&v, &lang, coords).await
+    render_page(&v, &lang, coords, wiki).await
 }
 
 async fn coordinate_page(
     State(v): State<Arc<Viewer>>,
     Path((lang, floor, x, y)): Path<(String, u8, u32, u32)>,
     Query(mut coords): Query<Coordinates>,
+    wiki: Option<Extension<WikiLinks>>,
 ) -> Result<Response, StatusCode> {
     if coords.x.is_some() || coords.y.is_some() || coords.z.is_some() {
         return Err(StatusCode::BAD_REQUEST);
@@ -235,10 +241,15 @@ async fn coordinate_page(
     coords.x = Some(x);
     coords.y = Some(y);
     coords.z = Some(floor);
-    render_page(&v, &lang, coords).await
+    render_page(&v, &lang, coords, wiki).await
 }
 
-async fn render_page(v: &Viewer, lang: &str, coords: Coordinates) -> Result<Response, StatusCode> {
+async fn render_page(
+    v: &Viewer,
+    lang: &str,
+    coords: Coordinates,
+    wiki: Option<Extension<WikiLinks>>,
+) -> Result<Response, StatusCode> {
     if lang != "pl" && lang != "en" {
         return Err(StatusCode::NOT_FOUND);
     }
@@ -290,7 +301,7 @@ async fn render_page(v: &Viewer, lang: &str, coords: Coordinates) -> Result<Resp
     else {
         return unavailable(lang);
     };
-    if marker_version != id || active_world(&v.world).await.ok() != Some((id, version)) {
+    if marker_version != id {
         return unavailable(lang);
     }
     let npcs: HashMap<_, _> = entities
@@ -315,10 +326,20 @@ async fn render_page(v: &Viewer, lang: &str, coords: Coordinates) -> Result<Resp
     markers.sort_unstable_by(cell_order);
     markers.dedup_by(|a, b| cell_order(a, b).is_eq());
     let hits = rank_markers(query, lang, &markers, &npcs);
+    let wiki_npcs = WikiLinks::available(
+        wiki,
+        "npcs",
+        markers.iter().map(|marker| marker.entity_key.as_str()),
+    )
+    .await;
+    if active_world(&v.world).await.ok() != Some((id, version)) {
+        return unavailable(lang);
+    }
     let data = serde_json::to_string(&MapData {
         publication: id,
         manifests,
         markers,
+        wiki_npcs,
         x,
         y,
         floor,
