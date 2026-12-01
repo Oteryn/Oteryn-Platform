@@ -447,21 +447,28 @@ impl Service {
                              OR (e.effect->'action'->'Dispute'->>'capture'=c.capture_id
                                  AND e.effect->'action'->'Dispute'->>'status'='won'
                                  AND EXISTS (
-                                     SELECT FROM coin_capture_reversals r
-                                     JOIN stripe_dispute_revisions d
-                                       ON d.environment=c.environment AND d.merchant=c.merchant
-                                      AND d.order_id=c.order_id AND d.event_id=e.event_id
-                                      AND d.dispute_id=r.dispute_id AND d.capture_id=c.capture_id
-                                     WHERE r.order_id=c.order_id AND r.phase='lost'
+                                     SELECT FROM stripe_dispute_revisions d
+                                     WHERE d.environment=c.environment AND d.merchant=c.merchant
+                                       AND d.order_id=c.order_id AND d.event_id=e.event_id
+                                       AND d.capture_id=c.capture_id
+                                       AND EXISTS (
+                                           SELECT FROM coin_capture_reversals r
+                                           WHERE r.order_id=d.order_id AND r.dispute_id=d.dispute_id
+                                             AND r.phase='lost'
+                                           UNION ALL
+                                           SELECT FROM stripe_native_dispute_losses r
+                                           WHERE r.order_id=d.order_id AND r.dispute_id=d.dispute_id
+                                             AND r.minor_units=d.minor_units
+                                       )
                                        AND NOT EXISTS (
                                            SELECT FROM stripe_dispute_revisions newer
                                            WHERE newer.order_id=c.order_id AND newer.environment=c.environment
-                                             AND newer.merchant=c.merchant AND newer.dispute_id=r.dispute_id
+                                             AND newer.merchant=c.merchant AND newer.dispute_id=d.dispute_id
                                              AND newer.status='lost' AND newer.provider_time>=d.provider_time
                                        )
                                        AND NOT EXISTS (
                                            SELECT FROM stripe_dispute_reinstatements w
-                                           WHERE w.order_id=r.order_id AND w.dispute_id=r.dispute_id
+                                           WHERE w.order_id=d.order_id AND w.dispute_id=d.dispute_id
                                        )
                                  )))
                        )))
@@ -739,6 +746,9 @@ impl Service {
                              SELECT FROM coin_capture_reversals loss
                              WHERE loss.order_id=c.order_id AND loss.dispute_id=$6 AND loss.phase='lost'
                                AND loss.minor_units<>$7
+                             UNION ALL
+                             SELECT FROM stripe_native_dispute_losses loss
+                             WHERE loss.order_id=c.order_id AND loss.dispute_id=$6 AND loss.minor_units<>$7
                          ) FROM stripe_capture_evidence c
                          WHERE order_id=$1 AND environment=$2 AND merchant=$3",
                     )
@@ -814,12 +824,13 @@ impl Service {
                 .bind(binding.order_id)
                 .fetch_one(&mut **tx)
                 .await?);
+        let won = matches!(&effect.action, Action::Dispute(d) if d.status == "won");
         let coin_event = CoinEvent {
             event_id: scoped_event_id(environment, merchant, &event.event_id)?,
             intent_id: binding.intent,
             provider_reference: binding.session,
             amount: Amount {
-                minor_units: if incremental {
+                minor_units: if incremental || won {
                     effect.amount.minor_units
                 } else {
                     binding.minor_units
@@ -828,9 +839,7 @@ impl Service {
             },
             state,
         };
-        if reversal
-            && (incremental || matches!(&effect.action, Action::Dispute(d) if d.status == "won"))
-        {
+        if incremental || won {
             let phase = match &effect.action {
                 Action::Refund { .. } => CapturePhase::Refund,
                 Action::Dispute(dispute) if dispute.status == "won" => {
@@ -1005,6 +1014,8 @@ impl Service {
             let eligible: bool = sqlx::query_scalar(
                 "SELECT EXISTS (
                      SELECT FROM coin_capture_reversals WHERE order_id=$1 AND dispute_id=$2 AND phase='lost'
+                     UNION ALL
+                     SELECT FROM stripe_native_dispute_losses WHERE order_id=$1 AND dispute_id=$2
                  ) AND NOT EXISTS (
                      SELECT FROM stripe_dispute_revisions
                      WHERE order_id=$1 AND environment=$3 AND merchant=$4 AND dispute_id=$2
