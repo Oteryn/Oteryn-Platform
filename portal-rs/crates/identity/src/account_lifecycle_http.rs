@@ -17,6 +17,7 @@ use oteryn_identity::{
 };
 use oteryn_web::{
     Language,
+    chrome::OwnerLink,
     ratelimit::{Keys, NamedPolicy, RateLimiter},
     session::{BrowserSession, SessionLayer},
 };
@@ -664,17 +665,40 @@ async fn unsubscribe(
     );
     Ok(r)
 }
+pub fn deletion_link(termination: termination::Terminations, game_enabled: bool) -> OwnerLink {
+    OwnerLink {
+        route: "account/privacy/delete",
+        allows: Arc::new(move |account, _| {
+            let termination = termination.clone();
+            Box::pin(async move {
+                deletion_page(&termination, account, game_enabled)
+                    .await
+                    .is_ok()
+            })
+        }),
+    }
+}
+
+async fn deletion_page(
+    termination: &termination::Terminations,
+    account: Uuid,
+    game_enabled: bool,
+) -> Result<(Option<ClosureStatus>, bool), StatusCode> {
+    let closure = termination.latest_status(account).await.map_err(failure)?;
+    let intake_enabled = termination.accepts_requests() && game_enabled;
+    if closure.is_none() && !intake_enabled {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok((closure, intake_enabled))
+}
+
 async fn deletion(
     State(st): State<Services>,
     Extension(l): Extension<Language>,
     Extension(s): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
     let id = s.account_id().await.ok_or(StatusCode::FORBIDDEN)?;
-    let closure = st.termination.latest_status(id).await.map_err(failure)?;
-    let intake_enabled = st.termination.accepts_requests() && st.game_enabled;
-    if closure.is_none() && !intake_enabled {
-        return Err(StatusCode::NOT_FOUND);
-    }
+    let (closure, intake_enabled) = deletion_page(&st.termination, id, st.game_enabled).await?;
     let pending = closure.as_ref().is_some_and(|state| {
         matches!(
             state.platform,
@@ -931,6 +955,87 @@ mod deletion_tests {
     use axum::{body::Body, http::Request};
     use std::time::Duration;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn postgres_player_closure_link_matches_destination()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Some(_guard) = oteryn_db::test_support::global_lock_guard().await? else {
+            eprintln!("SKIPPED PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
+            return Ok(());
+        };
+        let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+        let (pool, admin, schema) = crate::privacy_web::test_support::database(&url).await?;
+        let result = check_closure_link(&pool).await;
+        crate::privacy_web::test_support::close(pool, admin, schema).await?;
+        result
+    }
+
+    async fn check_closure_link(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
+        let owner: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,locale)
+             VALUES('closure-history@example.test','!fixture','active','en') RETURNING id",
+        )
+        .fetch_one(pool)
+        .await?;
+        let other: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,locale)
+             VALUES('closure-no-history@example.test','!fixture','active','en') RETURNING id",
+        )
+        .fetch_one(pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO account_terminations(account_id,scheduled_for,cancelled_at)
+             VALUES($1,now()+interval '14 days',now())",
+        )
+        .bind(owner)
+        .execute(pool)
+        .await?;
+        let owner_actor = test_termination_actor(pool, owner, "closure fixture password").await?;
+        let other_actor = test_termination_actor(pool, other, "closure fixture password").await?;
+        let mut mismatches = Vec::new();
+        for (has_history, intake_enabled, game_enabled, expected) in [
+            (false, true, false, StatusCode::NOT_FOUND),
+            (true, false, false, StatusCode::OK),
+            (false, false, true, StatusCode::NOT_FOUND),
+            (false, true, true, StatusCode::OK),
+        ] {
+            let (account, actor) = if has_history {
+                (owner, &owner_actor)
+            } else {
+                (other, &other_actor)
+            };
+            let termination = termination::Terminations::new(
+                pool.clone(),
+                termination::Config {
+                    enabled: intake_enabled,
+                    ..Default::default()
+                },
+                Arc::new(TerminationBoundary),
+            )?;
+            let link = deletion_link(termination.clone(), game_enabled);
+            let cookie = format!("{}={}", oteryn_web::session::COOKIE_NAME, actor.0);
+            let request = Request::get(format!("/en/{}", link.route))
+                .header("cookie", cookie)
+                .body(Body::empty())?;
+            let linked = (link.allows)(account, request.headers()).await;
+            let response = router(pool.clone(), termination, game_enabled)
+                .layer(Extension(Language::En))
+                .oneshot(request)
+                .await?;
+            if (linked, response.status()) != (expected == StatusCode::OK, expected) {
+                mismatches.push(format!(
+                    "history={has_history}, intake={intake_enabled}, Game={game_enabled}: \
+                     linked={linked}, GET={}, expected GET={expected} and link only for 200",
+                    response.status()
+                ));
+            }
+        }
+        if mismatches.is_empty() {
+            Ok(())
+        } else {
+            Err(mismatches.join("\n").into())
+        }
+    }
 
     #[tokio::test]
     async fn postgres_logout_wins_before_closure_request() -> Result<(), Box<dyn std::error::Error>>
