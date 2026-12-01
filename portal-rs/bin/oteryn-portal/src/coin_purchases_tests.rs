@@ -2819,6 +2819,302 @@ async fn production_lcfa_ownership_refuses_without_purchase_writes() -> TestResu
 }
 
 #[tokio::test]
+async fn restore_and_character_purchases_serialize_through_commit() -> TestResult {
+    use oteryn_characters::{commands, restore};
+    use oteryn_internal_api::guard::{Binding, Identity, IdentityMap, VerifiedClient};
+    use std::time::Duration;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::open().await?.ok_or("PostgreSQL required")?;
+    let buyer = db.account().await?;
+    let seller = db.account().await?;
+    let character = Uuid::now_v7();
+    let transfer = Uuid::now_v7();
+    let authority = "oteryn:character-authority:primary";
+    let token = db.token(buyer).await?;
+    sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,$2,'1','12',0,$3)")
+        .bind(buyer).bind(authority).bind(vec![0_u8; 32]).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,'Synthetic','AVAILABLE')")
+        .bind(buyer).bind(character).bind(Uuid::now_v7()).execute(&db.pool).await?;
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority=$1,complete_through=extract(epoch FROM statement_timestamp())::bigint,observed_at=extract(epoch FROM statement_timestamp())::bigint")
+        .bind(authority).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,target_account_id,binding_json,intent_json) VALUES($1,$1,'sale','TransferCharacterOwnership',$2,$3,$4,'{}')")
+        .bind(transfer).bind(seller).bind(buyer)
+        .bind(json!({"character_id": character, "expected_from_account_id": seller, "to_account_id": buyer}).to_string())
+        .execute(&db.pool).await?;
+
+    let purchase_app = || {
+        let host = Host {
+            pool: db.pool.clone(),
+            oauth: db.config.clone(),
+            projection: FencedProjection::new(
+                db.pool.clone(),
+                lcfa::Settings {
+                    enabled: true,
+                    environment: oteryn_core::Environment::Testing,
+                    source_authority: authority.into(),
+                    freshness_seconds: 120,
+                    ..lcfa::Settings::default()
+                },
+            ),
+        };
+        db.app(&Arc::new(CoinPurchases::new(
+            db.pool.clone(),
+            CoinSettings {
+                enabled: true,
+                packages: parse_packages(&packages()).unwrap(),
+                origin: ORIGIN.into(),
+                environment: "testing".into(),
+            },
+            provider(),
+            Arc::new(host),
+        )))
+    };
+    let restore_app = restore::router(
+        restore::Restore::new(
+            db.pool.clone(),
+            restore::Settings {
+                enabled: true,
+                source_authority: authority.into(),
+                exchange_available: true,
+                ..restore::Settings::default()
+            },
+        ),
+        commands::Settings {
+            source_authority: authority.into(),
+            ..commands::Settings::default()
+        },
+        Arc::new(IdentityMap::new(vec![
+            Binding {
+                identity: Identity::spki_sha256([1; 32]),
+                group: restore::GROUP.into(),
+            },
+            Binding {
+                identity: Identity::spki_sha256([2; 32]),
+                group: commands::GROUP.into(),
+            },
+        ])?),
+    );
+    let game_request = |path, raw, peer| {
+        let mut request = request("POST", path, None, Body::from(raw));
+        request
+            .extensions_mut()
+            .insert(VerifiedClient::from_verified_tls13_http11(
+                Identity::spki_sha256([peer; 32]),
+            ));
+        request
+    };
+    let receipt = |generation| {
+        let raw =
+            include_str!("../../../crates/characters/src/commands/fixtures/transfer-receipt.json")
+                .replace(
+                    "0192a000-0000-7000-8000-000000000002",
+                    &transfer.to_string(),
+                )
+                .replace(
+                    "01934f10-7c04-7001-805b-3b1122334401",
+                    &character.to_string(),
+                )
+                .replace("0190f2a1-3b4c-7d5e-8f60-718293a4b5c6", &seller.to_string())
+                .replace("0190f2a1-3b4c-7d5e-8f60-718293a4b5c7", &buyer.to_string())
+                .replace(
+                    "\"recovery_generation\":\"3\"",
+                    &format!("\"recovery_generation\":\"{generation}\""),
+                );
+        game_request("/internal/v1/game-auth/character-commands/receipt", raw, 2)
+    };
+    let notice = |event, generation| {
+        let raw = include_str!("../../../crates/characters/src/restore/fixtures/notice.json")
+            .replace("oteryn-game-eu1", authority)
+            .replace("018f2a10-0000-7000-8000-000000000001", &format!("{event}"))
+            .replace(
+                "\"restored_generation\":\"3\"",
+                &format!("\"restored_generation\":\"{generation}\""),
+            )
+            .replace(
+                "\"new_recovery_generation\":\"4\"",
+                &format!("\"new_recovery_generation\":\"{}\"", generation + 1),
+            );
+        game_request(restore::PATH, raw, 1)
+    };
+    let blocked_by = |blocker| {
+        let pool = db.pool.clone();
+        tokio::time::timeout(Duration::from_secs(2), async move {
+            loop {
+                if let Some(pid) = sqlx::query_scalar::<_, i32>(
+                    "SELECT pid FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))",
+                )
+                .bind(blocker)
+                .fetch_optional(&pool)
+                .await?
+                {
+                    return Ok::<_, sqlx::Error>(pid);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+    };
+    let reopened = |event| {
+        sqlx::query_scalar::<_, bool>("SELECT c.state='PENDING' AND c.receipt_json IS NULL AND r.new_receipt_id IS NULL FROM character_commands c JOIN character_restore_reopens r ON r.operation_id=c.id WHERE c.id=$1 AND r.restore_event_id=$2")
+            .bind(transfer).bind(event).fetch_one(&db.pool)
+    };
+    let catalogue = format!("{API}/catalogue?character_id={character}");
+    let app = purchase_app();
+    assert_eq!(
+        restore_app.clone().oneshot(receipt(3)).await?.status(),
+        StatusCode::OK
+    );
+    let (status, body) = get(app.clone(), &catalogue, &token).await;
+    assert_eq!(status, StatusCode::OK);
+    let quote = json(&body)["packages"][0]["quote_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let request_id = Uuid::now_v7();
+    let order = order_body(request_id, &quote, Some(character));
+    let quote_state = || {
+        sqlx::query_scalar::<_, Value>(
+            "SELECT jsonb_agg(to_jsonb(q) ORDER BY id) FROM coin_purchase_quotes q",
+        )
+        .fetch_one(&db.pool)
+    };
+    let quotes_before = quote_state().await?;
+    let before = db.count("SELECT count(*) FROM payment_intents").await?;
+
+    // Pause the qualified notice after it takes the restore lock, before its
+    // UPDATE can publish PENDING. The buyer still sees a committed transfer.
+    let mut blocker = db.pool.begin().await?;
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await?;
+    sqlx::query("SELECT id FROM character_commands WHERE id=$1 FOR NO KEY UPDATE")
+        .bind(transfer)
+        .fetch_one(&mut *blocker)
+        .await?;
+    let event = Uuid::now_v7();
+    let restoring = tokio::spawn(restore_app.clone().oneshot(notice(event, 3)));
+    blocked_by(blocker_pid).await??;
+    let quote_status = get(app.clone(), &catalogue, &token).await.0;
+    let order_status = post(app.clone(), &token, order.clone()).await.0;
+    blocker.commit().await?;
+    assert_eq!(restoring.await??.status(), StatusCode::OK);
+    assert!(reopened(event).await?);
+    assert_eq!(
+        (quote_status, order_status),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::SERVICE_UNAVAILABLE
+        )
+    );
+    assert_eq!(
+        get(app, &catalogue, &token).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let app = purchase_app();
+    assert_eq!(
+        post(app.clone(), &token, order.clone()).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(quote_state().await?, quotes_before);
+    assert_eq!(
+        db.count("SELECT count(*) FROM coin_purchase_orders")
+            .await?,
+        0
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM payment_intents").await?,
+        before
+    );
+    let detail = format!("{API}/requests/{request_id}");
+    assert_eq!(
+        get(app.clone(), &detail, &token).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    // Stop each purchase at INSERT, after ownership has already passed.
+    sqlx::raw_sql("CREATE FUNCTION pause_purchase_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM pg_advisory_xact_lock(42525); RETURN NEW; END $$;
+        CREATE TRIGGER pause_purchase_insert BEFORE INSERT ON coin_purchase_quotes FOR EACH ROW EXECUTE FUNCTION pause_purchase_insert();
+        CREATE TRIGGER pause_purchase_insert BEFORE INSERT ON coin_purchase_orders FOR EACH ROW EXECUTE FUNCTION pause_purchase_insert();")
+        .execute(&db.pool).await?;
+    for generation in [4, 5] {
+        assert_eq!(
+            restore_app
+                .clone()
+                .oneshot(receipt(generation))
+                .await?
+                .status(),
+            StatusCode::OK
+        );
+        let mut pause = db.pool.begin().await?;
+        let pause_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *pause)
+            .await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(42525)")
+            .execute(&mut *pause)
+            .await?;
+        let purchase_request = if generation == 4 {
+            request("GET", &catalogue, Some(&token), Body::empty())
+        } else {
+            request(
+                "POST",
+                &format!("{API}/orders"),
+                Some(&token),
+                Body::from(order.clone()),
+            )
+        };
+        let purchasing = tokio::spawn(send(app.clone(), purchase_request));
+        let purchase_pid = blocked_by(pause_pid).await??;
+        let event = Uuid::now_v7();
+        let restoring = tokio::spawn(restore_app.clone().oneshot(notice(event, generation)));
+        blocked_by(purchase_pid).await??;
+        pause.commit().await?;
+        assert_eq!(purchasing.await?.0, StatusCode::OK);
+        assert_eq!(restoring.await??.status(), StatusCode::OK);
+        assert!(reopened(event).await?);
+    }
+    assert_eq!(
+        db.count("SELECT count(*) FROM coin_purchase_quotes")
+            .await?,
+        2
+    );
+    let (status, replay) = post(app.clone(), &token, order).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "an existing order can still be replayed"
+    );
+    assert_eq!(
+        get(app.clone(), &detail, &token).await,
+        (StatusCode::OK, replay.clone())
+    );
+    let (status, catalogue) = get(app, &format!("{API}/catalogue"), &token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json(&catalogue)["recent_orders"][0], json(&replay));
+    assert!(
+        json(&replay)["checkout_url"]
+            .as_str()
+            .unwrap()
+            .starts_with(ORIGIN)
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM coin_purchase_quotes WHERE consumed_at IS NOT NULL")
+            .await?,
+        1
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM coin_purchase_orders")
+            .await?,
+        1
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM payment_intents").await?,
+        before + 1
+    );
+    db.close().await
+}
+
+#[tokio::test]
 async fn lock_order_coin_webhook_prepares_account_before_intent() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = Database::open()

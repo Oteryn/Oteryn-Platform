@@ -279,7 +279,7 @@ impl<P: PurchaseProjection> CoinHost for Host<P> {
 
 // Keep the configured LCFA policy alongside its reader. The crate exposes a
 // pool-backed read, so the purchase adapter rechecks the same evidence locally
-// on the order connection while retaining the feed row through commit.
+// on the purchase connection while retaining the restore and feed locks through commit.
 trait PurchaseProjection: Send + Sync {
     fn reader(&self) -> &lcfa::Projection;
     fn ownership_in<'a>(
@@ -315,6 +315,11 @@ impl FencedProjection {
         character: Uuid,
     ) -> Result<Ownership, sqlx::Error> {
         // The quote or order transaction holds the Character Authority issuance fence.
+        // Restore takes this row exclusively before reopening transfers. Defer
+        // while a restore is active to avoid waiting with other locks held.
+        sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR SHARE NOWAIT")
+            .fetch_one(&mut *connection)
+            .await?;
         // LCFA publication and epoch changes lock this row exclusively. Read
         // freshness and the snapshot in a new statement after any lock wait.
         sqlx::query("SELECT id FROM account_character_feed WHERE id=1 FOR SHARE")
