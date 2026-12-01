@@ -185,6 +185,30 @@ fn parse_legal_edition_args(
     Ok((actor, edition))
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "OTERYN_PUBLIC_ORIGIN must be a canonical HTTP(S) origin when OTERYN_ACCOUNT_LOGIN=true (omit the default port and trailing slash)"
+)]
+struct InvalidPublicLoginOrigin;
+
+fn public_origin_for_serve(
+    configured: Option<String>,
+    login_enabled: bool,
+) -> Result<String, InvalidPublicLoginOrigin> {
+    if !login_enabled {
+        return Ok(configured.unwrap_or_else(|| "http://localhost:3000".to_owned()));
+    }
+    let origin = configured.ok_or(InvalidPublicLoginOrigin)?;
+    let parsed = url::Url::parse(&origin).map_err(|_| InvalidPublicLoginOrigin)?;
+    // The browser sends its serialized origin and CSRF compares it byte for byte.
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.origin().ascii_serialization() != origin
+    {
+        return Err(InvalidPublicLoginOrigin);
+    }
+    Ok(origin)
+}
+
 async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
     let legal_profile = std::env::var("OTERYN_ENV").ok();
     if role == Role::InstallLegalPages && !legal::permits_install(legal_profile.as_deref()) {
@@ -241,6 +265,9 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             tokio::signal::ctrl_c().await?;
         }
         Role::Serve => {
+            let login_enabled = std::env::var("OTERYN_ACCOUNT_LOGIN").as_deref() == Ok("true");
+            let origin =
+                public_origin_for_serve(std::env::var("OTERYN_PUBLIC_ORIGIN").ok(), login_enabled)?;
             let turnstile = oteryn_identity::abuse::turnstile::Verifier::from_env()?;
             let proxies = oteryn_web::ratelimit::TrustedProxies::configured()?;
             let internal_configuration = game_routes::Configuration::from_env()?;
@@ -312,8 +339,6 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_community::rankings::configured_router(db.clone()));
             let app = app.merge(oteryn_wiki::calculators::configured_router(db.clone()));
             let app = app.merge(oteryn_community::party::configured_router(db.clone())?);
-            let origin = std::env::var("OTERYN_PUBLIC_ORIGIN")
-                .unwrap_or_else(|_| "http://localhost:3000".to_owned());
             let production = std::env::var("OTERYN_ENV").is_ok_and(|value| value == "production");
             let mut seo = oteryn_web::seo::Seo::new(&origin, production)?;
             seo.register(oteryn_web::seo::Entry {
@@ -600,7 +625,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = oteryn_community::today::configured_mount(app, db.clone())?;
             let mut navigation = oteryn_ui::Registry::default();
             navigation.registration = true; // register::routes is always mounted.
-            navigation.login = std::env::var("OTERYN_ACCOUNT_LOGIN").as_deref() == Ok("true");
+            navigation.login = login_enabled;
             navigation.account = true; // /account is always mounted.
             use oteryn_ui::panels::{Entry, Panel, Permission};
             for (enabled, route, label) in [
@@ -1130,6 +1155,46 @@ mod refund_reconcile_cli;
 
 #[cfg(test)]
 mod browser_configuration_tests {
+    use super::public_origin_for_serve;
+
+    #[test]
+    fn public_login_requires_a_browser_serialized_origin() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for origin in [
+            "https://portal.example.invalid",
+            "https://portal.example.invalid:8443",
+            "https://[2001:db8::1]",
+            "http://localhost",
+            "http://127.0.0.1:3000",
+        ] {
+            assert_eq!(public_origin_for_serve(Some(origin.into()), true)?, origin);
+        }
+        for origin in [
+            "",
+            "https://portal.example.invalid:443",
+            "https://PORTAL.example.invalid",
+            "https://portal.example.invalid:08443",
+            "https://portal.example.invalid/",
+            "https://portal.example.invalid/path",
+            "https://portal.example.invalid?query",
+            "https://portal.example.invalid#fragment",
+            "https://user@portal.example.invalid",
+            "http://localhost:80",
+            "ftp://portal.example.invalid",
+        ] {
+            assert!(
+                public_origin_for_serve(Some(origin.into()), true).is_err(),
+                "{origin}"
+            );
+        }
+        assert!(public_origin_for_serve(None, true).is_err());
+        assert_eq!(
+            public_origin_for_serve(None, false)?,
+            "http://localhost:3000"
+        );
+        Ok(())
+    }
+
     #[test]
     fn csrf_configuration_wraps_coin_and_moderation_routes() {
         let source = include_str!("main.rs");
