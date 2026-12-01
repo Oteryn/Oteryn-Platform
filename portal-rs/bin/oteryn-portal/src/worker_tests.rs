@@ -2189,17 +2189,20 @@ async fn configured_enforcement_alarm_reads_publication_and_current_results() ->
     tracing::subscriber::set_global_default(tracing_subscriber::registry().with(alarms.clone()))?;
 
     let overdue = Uuid::now_v7();
-    for (position, operation_id, age, result) in [
-        (1i64, overdue, 300, None),
-        (2, Uuid::now_v7(), 240, None),
-        (3, Uuid::now_v7(), 300, Some(("APPLIED", "OK"))),
+    // More than a full journal page can precede the first due operation.
+    // These fresh publications must not consume the deadline scan's batch.
+    let recent = (1..=1024).map(|position| (position, Uuid::now_v7(), 0, None));
+    for (position, operation_id, age, result) in recent.chain([
+        (1025i64, overdue, 300, None),
+        (1026, Uuid::now_v7(), 240, None),
+        (1027, Uuid::now_v7(), 300, Some(("APPLIED", "OK"))),
         (
-            4,
+            1028,
             Uuid::now_v7(),
             300,
             Some(("ACCEPTED_PENDING", "PENDING_RUNTIME")),
         ),
-    ] {
+    ]) {
         let command = Command {
             operation_id,
             sanction_stream_id: Uuid::now_v7(),
