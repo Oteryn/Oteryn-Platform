@@ -381,15 +381,23 @@ pub fn router(service: Reports) -> Router {
         .with_state(service)
 }
 pub fn configured_router(pool: PgPool) -> Router {
-    configured_router_from(pool, |key| std::env::var(key).ok())
+    configured_router_from(pool, |key| std::env::var(key))
 }
 
-pub(super) fn configured_router_from(pool: PgPool, get: impl Fn(&str) -> Option<String>) -> Router {
+pub(super) fn configured_router_from(
+    pool: PgPool,
+    get: impl Fn(&str) -> std::result::Result<String, std::env::VarError>,
+) -> Router {
+    let enabled = get("OTERYN_JOURNAL_REPORTS_ENABLED").as_deref() == Ok("true");
     let flags = Flags {
-        enabled: get("OTERYN_JOURNAL_REPORTS_ENABLED").as_deref() == Some("true"),
-        weekly_email: get(weekly::DELIVERY_MODE_ENV).as_deref() == Some("smtp"),
+        enabled,
+        weekly_email: enabled
+            && get(weekly::DELIVERY_MODE_ENV).as_deref() == Ok("smtp")
+            && weekly::delivery_config(&get).is_ok(),
     };
-    router(Reports::with_session_source(pool, flags, get))
+    router(Reports::with_session_source(pool, flags, |key| {
+        get(key).ok()
+    }))
 }
 
 #[cfg(test)]

@@ -552,11 +552,7 @@ fn register_playerdata_jobs(
     }
     let reports =
         reports::Reports::with_session_source(pool.clone(), flags, |key| std::env::var(key).ok());
-    let sender = oteryn_notify::SmtpSender::configured()
-        .map_err(|_| "weekly report email SMTP configuration invalid")?;
-    let unsubscribe = oteryn_notify::Unsubscribe::configured()
-        .map_err(|_| "weekly report email unsubscribe configuration invalid")?;
-    let origin = std::env::var("OTERYN_PUBLIC_ORIGIN")?;
+    let (sender, unsubscribe, origin) = weekly::delivery_config(&|key| std::env::var(key))?;
     register_weekly_reports(registry, reports, Arc::new(sender), unsubscribe, origin)?;
     Ok(())
 }

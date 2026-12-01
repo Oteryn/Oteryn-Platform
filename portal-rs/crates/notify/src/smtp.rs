@@ -35,13 +35,16 @@ impl TransportConfig {
         Ok(Self { mode, port })
     }
     pub fn from_env() -> Result<Self, &'static str> {
-        fn optional(key: &str) -> Result<Option<String>, &'static str> {
-            match std::env::var(key) {
-                Ok(value) => Ok(Some(value)),
-                Err(std::env::VarError::NotPresent) => Ok(None),
-                Err(_) => Err("invalid SMTP configuration encoding"),
-            }
-        }
+        Self::from_lookup(&|key| std::env::var(key))
+    }
+    pub(crate) fn from_lookup(
+        get: &impl Fn(&str) -> Result<String, std::env::VarError>,
+    ) -> Result<Self, &'static str> {
+        let optional = |key| match get(key) {
+            Ok(value) => Ok(Some(value)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(_) => Err("invalid SMTP configuration encoding"),
+        };
         Self::parse(
             optional("OTERYN_SMTP_TLS_MODE")?.as_deref(),
             optional("OTERYN_SMTP_PORT")?.as_deref(),

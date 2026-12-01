@@ -723,6 +723,71 @@ async fn postgres_weekly_notes_follow_account_lifecycle() -> TestResult {
     db.close().await
 }
 
+fn weekly_smtp_settings(key: &str) -> std::result::Result<String, std::env::VarError> {
+    match key {
+        weekly::DELIVERY_MODE_ENV => Ok("smtp".into()),
+        "OTERYN_SMTP_HOST" => Ok("smtp.example.test".into()),
+        "OTERYN_SMTP_USERNAME" => Ok("fixture".into()),
+        "OTERYN_SMTP_PASSWORD" => Ok("fixture".into()),
+        "OTERYN_SMTP_FROM" => Ok("reports@example.test".into()),
+        "OTERYN_NOTIFY_UNSUBSCRIBE_KEY" => Ok("k".repeat(32)),
+        "OTERYN_NOTIFY_UNSUBSCRIBE_URL" => Ok("https://portal.example.test/en/unsubscribe".into()),
+        "OTERYN_PUBLIC_ORIGIN" => Ok("https://portal.example.test".into()),
+        _ => Err(std::env::VarError::NotPresent),
+    }
+}
+
+#[test]
+fn weekly_delivery_requires_worker_startup_configuration() {
+    use std::env::VarError;
+    use weekly::DeliveryConfigError::{Origin, Smtp, Unsubscribe};
+
+    assert!(weekly::delivery_config(&weekly_smtp_settings).is_ok());
+    for (key, value, expected) in [
+        ("OTERYN_SMTP_PASSWORD", None, Smtp),
+        ("OTERYN_SMTP_FROM", Some("invalid mailbox"), Smtp),
+        ("OTERYN_SMTP_TLS_MODE", Some("plain"), Smtp),
+        ("OTERYN_SMTP_PORT", Some("0"), Smtp),
+        ("OTERYN_NOTIFY_UNSUBSCRIBE_KEY", None, Unsubscribe),
+        (
+            "OTERYN_NOTIFY_UNSUBSCRIBE_KEY",
+            Some("too short"),
+            Unsubscribe,
+        ),
+        ("OTERYN_NOTIFY_UNSUBSCRIBE_URL", None, Unsubscribe),
+        (
+            "OTERYN_NOTIFY_UNSUBSCRIBE_URL",
+            Some("http://portal.example.test"),
+            Unsubscribe,
+        ),
+        ("OTERYN_PUBLIC_ORIGIN", None, Origin),
+        (
+            "OTERYN_PUBLIC_ORIGIN",
+            Some("https://portal.example.test/en"),
+            Origin,
+        ),
+    ] {
+        let result = weekly::delivery_config(&|name| {
+            if name == key {
+                value.map(str::to_owned).ok_or(VarError::NotPresent)
+            } else {
+                weekly_smtp_settings(name)
+            }
+        });
+        assert_eq!(result.err(), Some(expected), "{key}");
+    }
+    for key in ["OTERYN_SMTP_TLS_MODE", "OTERYN_SMTP_PORT"] {
+        let result = weekly::delivery_config(&|name| {
+            if name == key {
+                Err(VarError::NotUnicode("invalid encoding fixture".into()))
+            } else {
+                weekly_smtp_settings(name)
+            }
+        });
+        assert_eq!(result.err(), Some(Smtp), "{key}");
+    }
+}
+
 #[tokio::test]
 async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestResult {
     let Some(db) = Database::new().await? else {
@@ -776,21 +841,28 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
             .bind(week + 70 + 90 * 86400).execute(&db.pool).await?;
     }
 
-    let disabled = http::configured_router_from(db.pool.clone(), |_| None);
+    let disabled =
+        http::configured_router_from(db.pool.clone(), |_| Err(std::env::VarError::NotPresent));
     assert_eq!(
         journal_request(&disabled, &report, "a", None).await?.0,
         StatusCode::SERVICE_UNAVAILABLE
     );
     let report_settings = |key: &str| match key {
-        "OTERYN_JOURNAL_REPORTS_ENABLED" => Some("true".into()),
-        "PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY" => Some("game.test".into()),
-        _ => None,
+        "OTERYN_JOURNAL_REPORTS_ENABLED" => Ok("true".into()),
+        "PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY" => Ok("game.test".into()),
+        _ => Err(std::env::VarError::NotPresent),
     };
     let app = http::configured_router_from(db.pool.clone(), report_settings);
-    let smtp_app = http::configured_router_from(db.pool.clone(), |key| match key {
-        weekly::DELIVERY_MODE_ENV => Some("smtp".into()),
-        _ => report_settings(key),
-    });
+    let configured = |key: &str| report_settings(key).or_else(|_| weekly_smtp_settings(key));
+    let missing_unsubscribe_key = |key: &str| {
+        if key == "OTERYN_NOTIFY_UNSUBSCRIBE_KEY" {
+            Err(std::env::VarError::NotPresent)
+        } else {
+            configured(key)
+        }
+    };
+    let no_unsubscribe_key = http::configured_router_from(db.pool.clone(), missing_unsubscribe_key);
+    let reports_off = http::configured_router_from(db.pool.clone(), weekly_smtp_settings);
     for (format, expected) in [
         ("html", None),
         ("csv&dataset=drops", Some("item:ruby")),
@@ -812,12 +884,34 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
     let optin = format!("{csrf}&enabled=true");
     let invalid = format!("{csrf}&enabled=false");
     let (service, _) = db.service();
+    sqlx::query("UPDATE web_sessions SET sudo_until=now()+interval '5 minutes'")
+        .execute(&db.pool)
+        .await?;
     for (lang, optout_label) in [
         ("pl", "Wyłącz e-maile z raportem tygodniowym"),
         ("en", "Stop weekly report emails"),
     ] {
         let page = format!("/{lang}/account/journal/reports?week={week}");
         let email = format!("/{lang}/account/journal/reports/email");
+        let (status, body) = journal_request(&reports_off, &page, "a", None).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!body.contains("reports/email"));
+        assert_eq!(
+            journal_request(&reports_off, &email, "a", Some(&optin))
+                .await?
+                .0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            journal_request(&no_unsubscribe_key, &email, "a", Some(&optin))
+                .await?
+                .0,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{lang}: SMTP mode with valid SMTP settings and no unsubscribe key"
+        );
+        let (status, html) = journal_request(&no_unsubscribe_key, &page, "a", None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!html.contains("action=\"reports/email\""));
         assert_eq!(
             journal_request(&app, &email, "a", Some(&optin)).await?.0,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -828,41 +922,97 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         assert_eq!(status, StatusCode::OK);
         assert!(!html.contains("action=\"reports/email\""));
 
+        let smtp_app = http::configured_router_from(db.pool.clone(), configured);
         let (status, html) = journal_request(&smtp_app, &page, "a", None).await?;
         assert_eq!(status, StatusCode::OK);
         assert!(html.contains("name=\"enabled\" value=\"true\">"));
         assert!(html.contains(&render::message(Locale::parse(lang)?, "optin")?));
-        assert_eq!(
-            journal_request(&smtp_app, &email, "a", Some(&optin))
-                .await?
-                .0,
-            StatusCode::NO_CONTENT
-        );
-        assert!(service.email_enabled(id(1)).await?);
-
-        let (status, html) = journal_request(&app, &page, "a", None).await?;
-        assert_eq!(status, StatusCode::OK);
-        assert!(html.contains("action=\"reports/email\""));
-        assert!(html.contains(optout_label));
-        assert!(!html.contains("name=\"enabled\""));
-        for (body, status) in [
-            ("_csrf=wrong", StatusCode::FORBIDDEN),
-            (invalid.as_str(), StatusCode::UNPROCESSABLE_ENTITY),
+        for (actor, body, status) in [
+            ("d", optin.as_str(), StatusCode::FORBIDDEN),
+            ("a", "_csrf=wrong&enabled=true", StatusCode::FORBIDDEN),
+            ("a", invalid.as_str(), StatusCode::UNPROCESSABLE_ENTITY),
         ] {
             assert_eq!(
-                journal_request(&app, &email, "a", Some(body)).await?.0,
+                journal_request(&smtp_app, &email, actor, Some(body))
+                    .await?
+                    .0,
                 status
             );
-            assert!(service.email_enabled(id(1)).await?);
         }
-        assert_eq!(
-            journal_request(&app, &email, "a", Some(&csrf)).await?.0,
-            StatusCode::NO_CONTENT
-        );
         assert!(!service.email_enabled(id(1)).await?);
-        let (status, html) = journal_request(&app, &page, "a", None).await?;
+        assert!(!service.email_enabled(id(2)).await?);
+        for _ in 0..2 {
+            assert_eq!(
+                journal_request(&smtp_app, &email, "a", Some(&optin))
+                    .await?
+                    .0,
+                StatusCode::NO_CONTENT
+            );
+        }
+        assert!(service.email_enabled(id(1)).await?);
+        assert!(!service.email_enabled(id(2)).await?);
+        let export_config = oteryn_identity::export::ExportConfig { enabled: true };
+        for (token, rows) in [("a", 1), ("b", 0)] {
+            let body = oteryn_identity::export::stream_download(
+                &db.pool,
+                &export_config,
+                &token.repeat(64),
+            )
+            .await
+            .map_err(|status| status.to_string())?;
+            let export: serde_json::Value = serde_json::from_slice(&to_bytes(body, 65536).await?)?;
+            let preferences = export["pd_report_preferences"]
+                .as_array()
+                .ok_or("missing preferences in account export")?;
+            assert_eq!(preferences.len(), rows);
+            if let Some(preference) = preferences.first() {
+                assert_eq!(preference["email_enabled"], true);
+            }
+        }
+
+        // Rebuild the router after losing configuration, then after restoring it.
+        let unavailable = http::configured_router_from(db.pool.clone(), missing_unsubscribe_key);
+        for delivery_off in [&app, &unavailable] {
+            let (status, html) = journal_request(delivery_off, &page, "a", None).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert!(html.contains("action=\"reports/email\""));
+            assert!(html.contains(optout_label));
+            assert!(!html.contains("name=\"enabled\""));
+            for (body, status) in [
+                ("_csrf=wrong", StatusCode::FORBIDDEN),
+                (invalid.as_str(), StatusCode::UNPROCESSABLE_ENTITY),
+            ] {
+                assert_eq!(
+                    journal_request(delivery_off, &email, "a", Some(body))
+                        .await?
+                        .0,
+                    status
+                );
+                assert!(service.email_enabled(id(1)).await?);
+            }
+        }
+        let restored = http::configured_router_from(db.pool.clone(), configured);
+        let (status, html) = journal_request(&restored, &page, "a", None).await?;
         assert_eq!(status, StatusCode::OK);
-        assert!(!html.contains("action=\"reports/email\""));
+        assert!(html.contains("name=\"enabled\" value=\"true\" checked"));
+        for delivery_off in [&app, &unavailable] {
+            assert_eq!(
+                journal_request(&restored, &email, "a", Some(&optin))
+                    .await?
+                    .0,
+                StatusCode::NO_CONTENT
+            );
+            assert_eq!(
+                journal_request(delivery_off, &email, "a", Some(&csrf))
+                    .await?
+                    .0,
+                StatusCode::NO_CONTENT
+            );
+            assert!(!service.email_enabled(id(1)).await?);
+            let (status, html) = journal_request(delivery_off, &page, "a", None).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert!(!html.contains("action=\"reports/email\""));
+        }
     }
 
     let form = format!("_csrf={}&body=journal-note", "c".repeat(64));

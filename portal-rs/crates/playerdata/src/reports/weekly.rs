@@ -1,14 +1,54 @@
 //! Reference-only weekly report email, scheduled and delivered by the outbox worker.
 use super::{Error, Locale, Reports, Result, Week, render};
 use oteryn_db::outbox::{self, Job, OffsetDateTime};
-use oteryn_notify::{Category, Email, EmailSender, EmailTemplate, Unsubscribe};
+use oteryn_notify::{Category, Email, EmailSender, EmailTemplate, SmtpSender, Unsubscribe};
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex};
+use std::{
+    env::VarError,
+    sync::{Arc, Mutex},
+};
 use uuid::Uuid;
 
 pub const SCHEDULE_JOB: &str = "journal.weekly-email.schedule";
 pub const DELIVERY_JOB: &str = "journal.weekly-email.deliver";
 pub const DELIVERY_MODE_ENV: &str = "OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY";
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum DeliveryConfigError {
+    #[error("weekly report email SMTP configuration invalid")]
+    Smtp,
+    #[error("weekly report email unsubscribe configuration invalid")]
+    Unsubscribe,
+    #[error("weekly report email origin must be an HTTPS origin")]
+    Origin,
+}
+
+/// Validate worker startup prerequisites without connecting to the SMTP server.
+pub fn delivery_config(
+    get: &impl Fn(&str) -> std::result::Result<String, VarError>,
+) -> std::result::Result<(SmtpSender, Unsubscribe, String), DeliveryConfigError> {
+    let sender = SmtpSender::configured_from(get).map_err(|_| DeliveryConfigError::Smtp)?;
+    let unsubscribe =
+        Unsubscribe::configured_from(get).map_err(|_| DeliveryConfigError::Unsubscribe)?;
+    let origin = get("OTERYN_PUBLIC_ORIGIN").map_err(|_| DeliveryConfigError::Origin)?;
+    validate_origin(&origin).map_err(|_| DeliveryConfigError::Origin)?;
+    Ok((sender, unsubscribe, origin))
+}
+
+fn validate_origin(origin: &str) -> Result<()> {
+    let uri: axum::http::Uri = origin.parse().map_err(|_| Error::Invalid)?;
+    if uri.scheme_str() != Some("https")
+        || uri
+            .authority()
+            .is_none_or(|authority| authority.as_str().contains('@'))
+        || uri.path() != "/"
+        || uri.query().is_some()
+        || origin.contains('#')
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,17 +73,7 @@ impl WeeklyEmail {
         unsubscribe: Unsubscribe,
         origin: String,
     ) -> Result<Self> {
-        let uri: axum::http::Uri = origin.parse().map_err(|_| Error::Invalid)?;
-        if uri.scheme_str() != Some("https")
-            || uri
-                .authority()
-                .is_none_or(|authority| authority.as_str().contains('@'))
-            || uri.path() != "/"
-            || uri.query().is_some()
-            || origin.contains('#')
-        {
-            return Err(Error::Invalid);
-        }
+        validate_origin(&origin)?;
         Ok(Self {
             reports,
             sender,

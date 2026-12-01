@@ -243,9 +243,14 @@ impl Unsubscribe {
         Ok(Self { key, base })
     }
     pub fn configured() -> Result<Self> {
+        Self::configured_from(&|key| std::env::var(key))
+    }
+    pub fn configured_from(
+        get: &impl Fn(&str) -> std::result::Result<String, std::env::VarError>,
+    ) -> Result<Self> {
         Self::new(
-            std::env::var("OTERYN_NOTIFY_UNSUBSCRIBE_KEY")?.into_bytes(),
-            std::env::var("OTERYN_NOTIFY_UNSUBSCRIBE_URL")?,
+            get("OTERYN_NOTIFY_UNSUBSCRIBE_KEY")?.into_bytes(),
+            get("OTERYN_NOTIFY_UNSUBSCRIBE_URL")?,
         )
     }
 
@@ -343,19 +348,45 @@ pub struct SmtpSender {
 }
 impl SmtpSender {
     pub fn configured() -> Result<Self> {
-        Self::new(
-            &std::env::var("OTERYN_SMTP_HOST")?,
-            std::env::var("OTERYN_SMTP_USERNAME")?,
-            std::env::var("OTERYN_SMTP_PASSWORD")?,
-            std::env::var("OTERYN_SMTP_FROM")?,
+        Self::configured_from(&|key| std::env::var(key))
+    }
+
+    pub fn configured_from(
+        get: &impl Fn(&str) -> std::result::Result<String, std::env::VarError>,
+    ) -> Result<Self> {
+        Self::with_config(
+            &get("OTERYN_SMTP_HOST")?,
+            get("OTERYN_SMTP_USERNAME")?,
+            get("OTERYN_SMTP_PASSWORD")?,
+            get("OTERYN_SMTP_FROM")?,
+            crate::smtp::TransportConfig::from_lookup(get)?,
         )
     }
 
     /// Uses the shared TLS/port policy with certificate validation.
     pub fn new(host: &str, username: String, password: String, from: String) -> Result<Self> {
+        Self::with_config(
+            host,
+            username,
+            password,
+            from,
+            crate::smtp::TransportConfig::from_env()?,
+        )
+    }
+
+    fn with_config(
+        host: &str,
+        username: String,
+        password: String,
+        from: String,
+        config: crate::smtp::TransportConfig,
+    ) -> Result<Self> {
         let _: lettre::message::Mailbox = from.parse()?;
         Ok(Self {
-            transport: crate::smtp::transport(host, username, password)?,
+            transport: config.transport(
+                host,
+                lettre::transport::smtp::authentication::Credentials::new(username, password),
+            )?,
             from,
         })
     }
