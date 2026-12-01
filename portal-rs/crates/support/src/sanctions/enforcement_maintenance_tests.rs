@@ -76,7 +76,7 @@ impl Database {
 
     async fn migrate_maintenance(&self) -> TestResult {
         let mut tx = self.pool.begin().await?;
-        for version in [20261128130600, 20261204109001] {
+        for version in [20261128130600, 20261204109001, 20261205091300] {
             let migration = oteryn_db::MIGRATOR
                 .iter()
                 .find(|entry| entry.version == version)
@@ -437,22 +437,7 @@ async fn overdue_alarm_uses_current_restore_epoch_and_retires_on_replacement_rec
 
     assert_eq!(scan.overdue().await?, [command.operation_id]);
     let ingest = async |generation| -> TestResult {
-        let body = format!(
-            concat!(
-                r#"{{"schema":"oteryn.enforcement_result.v1","operation_id":"{}","sanction_stream_id":"{}","#,
-                r#""command_digest":"{}","receipt_revision":1,"state":"APPLIED","result_code":"OK","#,
-                r#""accepted_decision_revision":{},"stream_state":"ACTIVE","effective_until_ms":{},"#,
-                r#""runtime_effect":"ONLINE_APPLIED","capability_revision":"test","recovery_generation":{},"decided_at_ms":{}}}"#,
-            ),
-            command.operation_id,
-            command.sanction_stream_id,
-            recorded.command_digest,
-            command.decision_revision,
-            END_MS,
-            generation,
-            command.decided_at_ms,
-        );
-        let receipt = Receipt::decode(&canonical::decode(body.as_bytes(), 1024, 4)?)?;
+        let (receipt, body) = applied_receipt(&command, &recorded.command_digest, generation)?;
         enforcement::ingest(&db.pool, &receipt, body.as_bytes()).await?;
         Ok(())
     };
@@ -487,6 +472,105 @@ async fn overdue_alarm_uses_current_restore_epoch_and_retires_on_replacement_rec
     .bind(command.operation_id)
     .fetch_all(&db.pool)
     .await?;
-    assert_eq!(epochs, ["0", "4"]);
+    assert_eq!(epochs, ["0", "4", "5"]);
+    db.cleanup().await
+}
+
+fn applied_receipt(
+    command: &Command,
+    digest: &str,
+    generation: i64,
+) -> TestResult<(Receipt, String)> {
+    let body = format!(
+        concat!(
+            r#"{{"schema":"oteryn.enforcement_result.v1","operation_id":"{}","sanction_stream_id":"{}","#,
+            r#""command_digest":"{}","receipt_revision":1,"state":"APPLIED","result_code":"OK","#,
+            r#""accepted_decision_revision":{},"stream_state":"ACTIVE","effective_until_ms":{},"#,
+            r#""runtime_effect":"ONLINE_APPLIED","capability_revision":"test","recovery_generation":{},"decided_at_ms":{}}}"#,
+        ),
+        command.operation_id,
+        command.sanction_stream_id,
+        digest,
+        command.decision_revision,
+        END_MS,
+        generation,
+        command.decided_at_ms,
+    );
+    let receipt = Receipt::decode(&canonical::decode(body.as_bytes(), 1024, 4)?)?;
+    Ok((receipt, body))
+}
+
+#[tokio::test]
+async fn overdue_alarm_survives_late_first_receipt_between_scans() -> TestResult {
+    use crate::enforcement_overdue::Scan;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.ok_or("PostgreSQL is required")?;
+    db.migrate_maintenance().await?;
+    sqlx::query(
+        "ALTER TABLE support_enforcement_commands
+         ALTER COLUMN created_at SET DEFAULT clock_timestamp() - interval '5 minutes'",
+    )
+    .execute(&db.pool)
+    .await?;
+    let late = timed(Profile::Mute);
+    let recorded = db.record(&late).await?;
+    sqlx::query(
+        "ALTER TABLE support_enforcement_commands
+         ALTER COLUMN created_at SET DEFAULT clock_timestamp()",
+    )
+    .execute(&db.pool)
+    .await?;
+    let timely = timed(Profile::Mute);
+    let timely_recorded = db.record(&timely).await?;
+
+    let scan = Scan::new(db.pool.clone());
+    let before_deadline: OffsetDateTime = sqlx::query_scalar(
+        "SELECT published_at + interval '5 minutes' - interval '1 microsecond'
+         FROM support_enforcement_result_candidates WHERE operation_id=$1",
+    )
+    .bind(late.operation_id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(scan.overdue_at(Some(before_deadline)).await?.is_empty());
+    let mut listener = PgListener::connect_with(&db.pool).await?;
+    listener.listen("oteryn_operator_alerts").await?;
+
+    let (invalid, body) = applied_receipt(&late, &"0".repeat(64), 1)?;
+    assert!(matches!(
+        enforcement::ingest(&db.pool, &invalid, body.as_bytes()).await,
+        Err(enforcement::Error::Conflict)
+    ));
+    let (candidates, results, alarms): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM support_enforcement_result_candidates WHERE operation_id=$1),
+                (SELECT count(*) FROM support_enforcement_current_results WHERE operation_id=$1),
+                (SELECT count(*) FROM audit_log WHERE request_id=$1)",
+    )
+    .bind(late.operation_id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!((candidates, results, alarms), (1, 0, 0));
+
+    let (receipt, body) = applied_receipt(&late, &recorded.command_digest, 1)?;
+    enforcement::ingest(&db.pool, &receipt, body.as_bytes()).await?;
+    enforcement::ingest(&db.pool, &receipt, body.as_bytes()).await?;
+    let (receipt, body) = applied_receipt(&timely, &timely_recorded.command_digest, 1)?;
+    enforcement::ingest(&db.pool, &receipt, body.as_bytes()).await?;
+    assert!(scan.overdue().await?.is_empty());
+    let alarms: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+        "SELECT id, request_id, after->>'result_epoch' FROM audit_log
+         WHERE action='support.enforcement_result_overdue'",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    let [(id, operation, epoch)] = alarms.as_slice() else {
+        return Err(format!("expected one alarm for the late receipt, got {alarms:?}").into());
+    };
+    assert_eq!(*operation, late.operation_id);
+    assert_eq!(epoch, "0");
+    let notification =
+        tokio::time::timeout(std::time::Duration::from_secs(2), listener.recv()).await??;
+    assert_eq!(notification.payload(), id.to_string());
+    drop(listener);
     db.cleanup().await
 }
