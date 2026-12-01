@@ -30,6 +30,7 @@ fn previous_week() -> i64 {
 struct NoteForm {
     #[serde(rename = "_csrf", alias = "csrf")]
     csrf: String,
+    revision: Uuid,
     body: String,
 }
 #[derive(Debug, Deserialize)]
@@ -37,6 +38,7 @@ struct NoteForm {
 struct PreferenceForm {
     #[serde(rename = "_csrf", alias = "csrf")]
     csrf: String,
+    revision: Uuid,
     enabled: Option<String>,
 }
 
@@ -44,6 +46,7 @@ fn status(error: Error) -> StatusCode {
     match error {
         Error::Disabled => StatusCode::SERVICE_UNAVAILABLE,
         Error::Denied => StatusCode::NOT_FOUND,
+        Error::Conflict => StatusCode::CONFLICT,
         Error::Invalid => StatusCode::UNPROCESSABLE_ENTITY,
         Error::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
     }
@@ -79,7 +82,7 @@ async fn browser_actor(
     headers: &HeaderMap,
 ) -> std::result::Result<(Uuid, String), StatusCode> {
     let token = cookie(headers).ok_or(StatusCode::FORBIDDEN)?;
-    sqlx::query_as("SELECT a.id,s.csrf_token FROM web_sessions s JOIN accounts a ON a.id=s.account_id WHERE s.id_hash=$1 AND s.idle_expires_at>now() AND s.absolute_expires_at>now() AND a.status='active' AND a.email_verified_at IS NOT NULL")
+    sqlx::query_as("SELECT a.id,s.csrf_token FROM web_sessions s JOIN accounts a ON a.id=s.account_id WHERE s.id_hash=$1 AND s.idle_expires_at>now() AND s.absolute_expires_at>now() AND a.status='active' AND a.email_verified_at IS NOT NULL AND NOT a.journal_opted_out")
         .bind(Sha256::digest(token.as_bytes()).to_vec()).fetch_optional(&service.pool).await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?.ok_or(StatusCode::FORBIDDEN)
 }
@@ -112,12 +115,28 @@ async fn report(
     ) {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
+    let email_form = async {
+        let revision = FormRevision::ReportEmail
+            .current(&service.pool, account)
+            .await
+            .map_err(Error::from)?;
+        render::EmailForm::new(
+            locale,
+            &token,
+            service.flags.weekly_email,
+            service.email_enabled(account).await?,
+            revision,
+        )
+    };
     let report = match service.weekly(account, query.week, now()?).await {
         Ok(report) => report,
         Err(Error::Unavailable) if format == "html" => {
             return Ok((
                 StatusCode::SERVICE_UNAVAILABLE,
-                Html(render::unavailable(locale, query.week).map_err(status)?),
+                Html(
+                    render::unavailable(locale, query.week, email_form.await.map_err(status)?)
+                        .map_err(status)?,
+                ),
             )
                 .into_response());
         }
@@ -125,14 +144,7 @@ async fn report(
     };
     match (format, dataset) {
         ("html", "sessions") => Ok(Html(
-            render::weekly(
-                locale,
-                &report,
-                &token,
-                service.flags.weekly_email,
-                service.email_enabled(account).await.map_err(status)?,
-            )
-            .map_err(status)?,
+            render::weekly(locale, &report, email_form.await.map_err(status)?).map_err(status)?,
         )
         .into_response()),
         ("json", "sessions" | "drops") => Ok((
@@ -169,12 +181,27 @@ async fn note(
 ) -> std::result::Result<Response, StatusCode> {
     let (account, token) = actor(&service, &headers).await?;
     let locale = Locale::parse(&lang).map_err(status)?;
-    let body = service
-        .note(account, target)
+    let revision = target
+        .kind
+        .form_revision()
+        .current(&service.pool, account)
         .await
-        .map_err(status)?
-        .unwrap_or_default();
-    Ok(Html(render::note(locale, &token, &body).map_err(status)?).into_response())
+        .map_err(Error::from)
+        .map_err(status)?;
+    let (body, since) = service
+        .note_with_cut(account, target)
+        .await
+        .map_err(status)?;
+    Ok(Html(
+        render::note(
+            locale,
+            &token,
+            body.as_deref().unwrap_or_default(),
+            note_revision(revision, target, since),
+        )
+        .map_err(status)?,
+    )
+    .into_response())
 }
 async fn save_note(
     State(service): State<Reports>,
@@ -187,7 +214,12 @@ async fn save_note(
     let (account, token) = actor(&service, &headers).await?;
     csrf(&token, &form.csrf)?;
     service
-        .save_note(account, target, &form.body.replace("\r\n", "\n"))
+        .save_note_at(
+            account,
+            target,
+            &form.body.replace("\r\n", "\n"),
+            Some(form.revision),
+        )
         .await
         .map_err(status)?;
     Ok(StatusCode::NO_CONTENT)
@@ -205,7 +237,7 @@ async fn preference(
         return preference_error(locale);
     }
     service
-        .email_preference(account, form.enabled.is_some())
+        .email_preference_at(account, form.enabled.is_some(), Some(form.revision))
         .await
         .map_err(status)?;
     Ok(StatusCode::NO_CONTENT.into_response())
@@ -251,6 +283,11 @@ async fn weekly_note(
     let (account, token) = browser_actor(&service, &headers).await?;
     let clock = now()?;
     let week = Week::closed(query.week, clock).map_err(status)?;
+    let revision = FormRevision::WeeklyNote
+        .current(&service.pool, account)
+        .await
+        .map_err(Error::from)
+        .map_err(status)?;
     let note = service.weekly_note(account, week).await.map_err(status)?;
     Ok(Html(
         render::weekly_note(
@@ -259,7 +296,11 @@ async fn weekly_note(
             clock,
             &token,
             note.as_ref().map_or("", |note| &note.body),
-            false,
+            revision,
+            render::WeeklyNoteOptions {
+                reports_enabled: service.flags.enabled,
+                invalid: false,
+            },
         )
         .map_err(status)?,
     ))
@@ -281,10 +322,24 @@ async fn save_weekly_note(
         .charge(&service.pool, account)
         .await?;
     let body = form.body.replace("\r\n", "\n");
-    if let Err(error) = service.save_weekly_note(account, week, &body).await {
+    if let Err(error) = service
+        .save_weekly_note(account, week, &body, Some(form.revision))
+        .await
+    {
         if error == Error::Invalid {
-            let html =
-                render::weekly_note(locale, week, clock, &token, &body, true).map_err(status)?;
+            let html = render::weekly_note(
+                locale,
+                week,
+                clock,
+                &token,
+                &body,
+                form.revision,
+                render::WeeklyNoteOptions {
+                    reports_enabled: service.flags.enabled,
+                    invalid: true,
+                },
+            )
+            .map_err(status)?;
             return Ok((StatusCode::UNPROCESSABLE_ENTITY, Html(html)).into_response());
         }
         return Err(status(error));

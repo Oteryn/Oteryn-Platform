@@ -4,3 +4,5 @@ status = Pokazuj mój status publicznie
 language = Język
 save = Zapisz ustawienia
 invalid = Sprawdź ustawienia prywatności i wybierz język polski lub angielski.
+
+journal-opt-out = Wyłącz dziennik w portalu

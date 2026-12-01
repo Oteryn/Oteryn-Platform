@@ -207,7 +207,7 @@ async fn change(
 fn planner_status(error: planner::Error) -> StatusCode {
     match error {
         planner::Error::Invalid => StatusCode::BAD_REQUEST,
-        planner::Error::Limit => StatusCode::CONFLICT,
+        planner::Error::Limit | planner::Error::Conflict => StatusCode::CONFLICT,
         planner::Error::Denied => StatusCode::FORBIDDEN,
         planner::Error::Missing => StatusCode::NOT_FOUND,
         planner::Error::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,

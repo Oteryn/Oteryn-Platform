@@ -1,5 +1,5 @@
 use super::{Cohort, Error, Flags, PlacesStore, UnresolvedSource};
-use crate::quota::Action;
+use crate::{form_revision::FormRevision, quota::Action};
 use askama::Template;
 use axum::{
     Extension, Form, Json, Router,
@@ -13,6 +13,7 @@ use fluent_bundle::{FluentBundle, FluentResource};
 use oteryn_web::session::{BrowserSession, SessionLayer};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use uuid::Uuid;
 
 pub fn configured_router(pool: sqlx::PgPool) -> Router {
     router(PlacesStore::new(
@@ -116,8 +117,9 @@ struct Page {
     rows: Vec<Cohort>,
     available: bool,
     unavailable: String,
-    participating: bool,
+    participating: Option<bool>,
     csrf: String,
+    revision: Uuid,
     title: String,
     help: String,
     privacy: String,
@@ -167,6 +169,7 @@ async fn preference(
 #[serde(deny_unknown_fields)]
 struct Update {
     _csrf: String,
+    revision: Uuid,
     participating: String,
 }
 async fn update(
@@ -188,7 +191,7 @@ async fn update(
         .charge(store.pool(), account)
         .await?;
     store
-        .set_preference(account, account, participating)
+        .set_preference_at(account, account, participating, Some(form.revision))
         .await?;
     Ok(Redirect::to(&format!("/{lang}/atlas/places")))
 }
@@ -201,7 +204,11 @@ async fn page(
     let locale = Locale::parse(&lang)?;
     no_filters(query)?;
     let account = owner(&session).await?;
-    let participating = store.preference(account, account).await?;
+    let revision = FormRevision::Atlas
+        .current(store.pool(), account)
+        .await
+        .map_err(Error::from)?;
+    let participating = store.participation(account, account).await?;
     Action::PlacesRead.charge(store.pool(), account).await?;
     let (status, available, rows) = match store.daily(account).await {
         Ok(rows) => (StatusCode::OK, true, rows),
@@ -218,6 +225,7 @@ async fn page(
         available,
         unavailable: locale.text("unavailable"),
         participating,
+        revision,
         csrf: session
             .csrf_token()
             .await

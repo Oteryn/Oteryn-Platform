@@ -208,7 +208,8 @@ async fn derived_erasure_transfer_keeps_other_characters_and_post_cut_data() -> 
                     (source_authority,account_id,stream_generation,source_revision,record_kind,
                      session_id,segment_id,business_id,segment_index,character_id,digest,canonical_bytes,record,expires_at)
                 SELECT 'test',$1,uuidv7(),1,'HUNT_SEGMENT',uuidv7(),uuidv7(),uuidv7(),0,$2,
-                       sha256('test'),'test',jsonb_build_object('character_revision',revision),1
+                       sha256('test'),'test',jsonb_build_object('character_revision',revision),
+                       floor(extract(epoch FROM now()))::bigint + 86400
                 FROM (VALUES ('9'),('11')) AS cuts(revision)
                 RETURNING session_id,record
              )

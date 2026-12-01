@@ -1,3 +1,4 @@
+use crate::form_revision::FormRevision;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool, Row};
@@ -183,22 +184,38 @@ impl PlacesStore {
             Err(Error::Disabled)
         }
     }
-    async fn active(connection: &mut PgConnection, actor: Uuid, owner: Uuid) -> Result<(), Error> {
+    async fn locked_opt_out(
+        connection: &mut PgConnection,
+        actor: Uuid,
+        owner: Uuid,
+    ) -> Result<bool, Error> {
         if actor != owner {
             return Err(Error::Denied);
         }
-        let active: Option<Uuid> = sqlx::query_scalar("SELECT id FROM accounts WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL FOR SHARE")
-            .bind(actor).fetch_optional(connection).await?;
-        if active.is_none() {
-            return Err(Error::Denied);
-        }
-        Ok(())
+        sqlx::query_scalar(
+            "SELECT journal_opted_out FROM accounts WHERE id=$1 AND status='active'
+             AND email_verified_at IS NOT NULL FOR SHARE",
+        )
+        .bind(actor)
+        .fetch_optional(connection)
+        .await?
+        .ok_or(Error::Denied)
     }
     /// Actor comes from the server-side authenticated session, never a form field.
     pub async fn preference(&self, actor: Uuid, owner: Uuid) -> Result<bool, Error> {
+        Ok(self.participation(actor, owner).await?.unwrap_or(false))
+    }
+
+    pub(super) async fn participation(
+        &self,
+        actor: Uuid,
+        owner: Uuid,
+    ) -> Result<Option<bool>, Error> {
         self.enabled()?;
         let mut tx = self.pool.begin().await?;
-        Self::active(&mut tx, actor, owner).await?;
+        if Self::locked_opt_out(&mut tx, actor, owner).await? {
+            return Ok(None);
+        }
         let value = sqlx::query_scalar(
             "SELECT participating FROM pd_places_preferences WHERE account_id=$1",
         )
@@ -207,7 +224,7 @@ impl PlacesStore {
         .await?
         .unwrap_or(false);
         tx.commit().await?;
-        Ok(value)
+        Ok(Some(value))
     }
     pub async fn set_preference(
         &self,
@@ -215,14 +232,34 @@ impl PlacesStore {
         owner: Uuid,
         participating: bool,
     ) -> Result<(), Error> {
+        self.set_preference_at(actor, owner, participating, None)
+            .await
+    }
+
+    pub(super) async fn set_preference_at(
+        &self,
+        actor: Uuid,
+        owner: Uuid,
+        participating: bool,
+        revision: Option<Uuid>,
+    ) -> Result<(), Error> {
         self.enabled()?;
         let mut tx = self.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
         // Serialize publication, contribution and privacy changes. Publication never
         // caches outputs: after this commit the next read recomputes its thresholds.
         sqlx::query("SELECT pg_advisory_xact_lock(81005230117)")
             .execute(&mut *tx)
             .await?;
-        Self::active(&mut tx, actor, owner).await?;
+        if Self::locked_opt_out(&mut tx, actor, owner).await? {
+            return Err(Error::Denied);
+        }
+        if !FormRevision::Atlas
+            .advance(&mut tx, owner, revision)
+            .await?
+        {
+            return Err(Error::Conflict);
+        }
         let changed = sqlx::query("INSERT INTO pd_places_preferences(account_id,participating) VALUES($1,$2) ON CONFLICT(account_id) DO UPDATE SET participating=$2, privacy_revision=pd_places_preferences.privacy_revision+1,updated_at=now() WHERE pd_places_preferences.participating IS DISTINCT FROM excluded.participating")
             .bind(owner).bind(participating).execute(&mut *tx).await?;
         if changed.rows_affected() == 0 {
@@ -257,7 +294,9 @@ impl PlacesStore {
             .fetch_one(&mut *tx)
             .await?;
         session.validate(now)?;
-        Self::active(&mut tx, session.account_id, session.account_id).await?;
+        if Self::locked_opt_out(&mut tx, session.account_id, session.account_id).await? {
+            return Err(Error::Denied);
+        }
         let pref=sqlx::query("SELECT participating,privacy_revision,extract(epoch FROM updated_at)::bigint AS since FROM pd_places_preferences WHERE account_id=$1")
             .bind(session.account_id).fetch_optional(&mut *tx).await?.ok_or(Error::Denied)?;
         if !pref.try_get::<bool, _>("participating")?
@@ -298,7 +337,7 @@ impl PlacesStore {
         sqlx::query("SELECT pg_advisory_xact_lock(81005230117)")
             .execute(&mut *tx)
             .await?;
-        Self::active(&mut tx, actor, actor).await?;
+        Self::locked_opt_out(&mut tx, actor, actor).await?;
         // Conservative delay: a complete UTC day, then a further 24 hours.
         let now: i64 = sqlx::query_scalar("SELECT extract(epoch FROM now())::bigint")
             .fetch_one(&mut *tx)
@@ -309,7 +348,7 @@ impl PlacesStore {
         sqlx::query("DELETE FROM pd_places_replay_fences WHERE expires_at<=now()")
             .execute(&mut *tx)
             .await?;
-        let rows: Vec<serde_json::Value>=sqlx::query_scalar("SELECT s.snapshot FROM pd_places_sessions s JOIN pd_places_preferences p USING(account_id) JOIN accounts a ON a.id=s.account_id WHERE p.participating AND p.privacy_revision=s.privacy_revision AND a.status='active' AND a.email_verified_at IS NOT NULL AND s.ended_at<=date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'-interval '24 hours' LIMIT 4097 FOR SHARE OF a")
+        let rows: Vec<serde_json::Value>=sqlx::query_scalar("SELECT s.snapshot FROM pd_places_sessions s JOIN pd_places_preferences p USING(account_id) JOIN accounts a ON a.id=s.account_id WHERE p.participating AND p.privacy_revision=s.privacy_revision AND a.status='active' AND a.email_verified_at IS NOT NULL AND NOT a.journal_opted_out AND s.ended_at<=date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'-interval '24 hours' LIMIT 4097 FOR SHARE OF a")
             .fetch_all(&mut *tx).await?;
         if rows.len() > 4096 {
             return Err(Error::Unavailable);

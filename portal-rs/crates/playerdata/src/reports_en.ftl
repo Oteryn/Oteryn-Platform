@@ -19,3 +19,5 @@ report-unavailable = Weekly gameplay data is unavailable.
 weeks = Select week
 previous-week = Previous week
 next-week = Next week
+
+invalid-preference = Check your email preference and try again.

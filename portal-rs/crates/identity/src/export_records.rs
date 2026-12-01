@@ -245,7 +245,8 @@ pub(super) const RECORDS: &[(&str, &str)] = &[
     ),
     rows!(
         "pd_journal_goals",
-        "id, kind, title, remind_on, completed_at, created_at"
+        "id, kind, title, remind_on, completed_at, created_at",
+        "account_id=$1 AND EXISTS (SELECT 1 FROM accounts WHERE id=$1 AND NOT journal_opted_out)"
     ),
     rows!(
         "pd_journal_push_subscriptions",
@@ -282,7 +283,8 @@ pub(super) const RECORDS: &[(&str, &str)] = &[
     rows!("pd_report_deliveries", "week_start, created_at"),
     rows!(
         "pd_report_notes",
-        "target_kind, target_id, body, created_at, updated_at"
+        "target_kind, target_id, body, created_at, updated_at",
+        "account_id=$1 AND EXISTS (SELECT 1 FROM accounts WHERE id=$1 AND NOT journal_opted_out) AND pd_has_unexpired_note_source(account_id,target_kind,target_id,floor(extract(epoch FROM transaction_timestamp()))::bigint)"
     ),
     rows!(
         "pd_report_preferences",
@@ -292,7 +294,11 @@ pub(super) const RECORDS: &[(&str, &str)] = &[
         "pd_scoped_reminders",
         "id, character_id, kind, entity_key, channel, due_at_ms, state, created_at, updated_at"
     ),
-    rows!("pd_weekly_notes", "id, week_start, body"),
+    rows!(
+        "pd_weekly_notes",
+        "id, week_start, body",
+        "account_id=$1 AND EXISTS (SELECT 1 FROM accounts WHERE id=$1 AND NOT journal_opted_out)"
+    ),
     rows!(
         "profile_b_authority",
         "authority_revision, last_issued_at, created_at, updated_at"

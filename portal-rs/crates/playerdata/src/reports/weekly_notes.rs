@@ -1,5 +1,8 @@
 //! Owner-authored notes on a completed UTC week.
-use super::{Error, Reports, Result, Week, validate_note_body};
+use super::{
+    Error, FormRevision, Reports, Result, Week, advance_form, lock_journal_owner,
+    validate_note_body,
+};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -30,16 +33,13 @@ impl Reports {
         account: Uuid,
         week: Week,
         body: &str,
+        revision: Option<Uuid>,
     ) -> Result<()> {
         validate_note_body(body)?;
         let mut tx = self.pool.begin().await?;
-        sqlx::query_scalar::<_, Uuid>(
-            "SELECT id FROM accounts WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL FOR SHARE",
-        )
-        .bind(account)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(Error::Denied)?;
+        oteryn_db::mutation_budget(&mut tx).await?;
+        lock_journal_owner(&mut tx, account).await?;
+        advance_form(&mut tx, account, FormRevision::WeeklyNote, revision).await?;
 
         if body.trim().is_empty() {
             sqlx::query("DELETE FROM pd_weekly_notes WHERE account_id=$1 AND week_start=$2")

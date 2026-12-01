@@ -15,6 +15,8 @@ pub(super) enum Error {
     Limit,
     #[error("active account required")]
     Denied,
+    #[error("goal request has already been deleted")]
+    Conflict,
     #[error("goal unavailable")]
     Missing,
     #[error("journal storage unavailable")]
@@ -81,7 +83,7 @@ async fn lock_owner(tx: &mut Transaction<'_, Postgres>, account: Uuid) -> Result
     // Serialize per-account limits and lifecycle changes with goal creation.
     sqlx::query_scalar::<_, Uuid>(
         "SELECT id FROM accounts WHERE id=$1 AND status='active'
-         AND email_verified_at IS NOT NULL FOR UPDATE",
+         AND email_verified_at IS NOT NULL AND NOT journal_opted_out FOR UPDATE",
     )
     .bind(account)
     .fetch_optional(&mut **tx)
@@ -125,6 +127,17 @@ pub(super) async fn create(pool: &PgPool, account: Uuid, form: NewGoal) -> Resul
     if let Some(matches) = replay {
         return if matches { Ok(()) } else { Err(Error::Invalid) };
     }
+    let deleted: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pd_journal_deleted_goal_requests WHERE account_id=$1 AND id=$2)",
+    )
+    .bind(account)
+    .bind(form.request_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    // A delayed create must not undo a committed delete.
+    if deleted {
+        return Err(Error::Conflict);
+    }
     let today = sqlx::query_scalar("SELECT (now() AT TIME ZONE 'UTC')::date")
         .fetch_one(&mut *tx)
         .await?;
@@ -167,7 +180,12 @@ pub(super) async fn change(
         Action::Complete => {
             "UPDATE pd_journal_goals SET completed_at=COALESCE(completed_at,now()) WHERE account_id=$1 AND id=$2"
         }
-        Action::Delete => "DELETE FROM pd_journal_goals WHERE account_id=$1 AND id=$2",
+        Action::Delete => {
+            "WITH removed AS (
+                DELETE FROM pd_journal_goals WHERE account_id=$1 AND id=$2 RETURNING account_id,id
+             )
+             INSERT INTO pd_journal_deleted_goal_requests(account_id,id) SELECT account_id,id FROM removed"
+        }
     };
     if sqlx::query(sql)
         .bind(account)

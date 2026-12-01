@@ -13,15 +13,18 @@
   <h1>{{ title }}</h1>
   <p>{{ help }}</p>
   <p>{{ privacy }}</p>
+  {% if let Some(participating) = participating %}
   <form method="post" action="/{{ lang }}/atlas/places/participation">
     <fieldset>
       <legend>{{ participation }}</legend>
       <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <input type="hidden" name="revision" value="{{ revision }}">
       <label><input type="radio" name="participating" value="true" {% if participating %}checked{% endif %}>{{ enabled }}</label>
       <label><input type="radio" name="participating" value="false" {% if !participating %}checked{% endif %}>{{ excluded }}</label>
       <button type="submit">{{ save }}</button>
     </fieldset>
   </form>
+  {% endif %}
   {% if !available %}
   <p role="status">{{ unavailable }}</p>
   {% else if rows.is_empty() %}

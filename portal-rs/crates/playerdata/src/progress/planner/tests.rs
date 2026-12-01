@@ -50,12 +50,10 @@ async fn owner_gets_one_due_reminder_and_can_complete_it() -> Result<(), Box<dyn
         .options([("search_path", &schema)]);
     let pool = PgPoolOptions::new().connect_with(options).await?;
     let result = async {
-        sqlx::query("CREATE TABLE accounts (id uuid PRIMARY KEY, status text, email_verified_at timestamptz)").execute(&pool).await?;
-        sqlx::raw_sql(include_str!("../../../../../migrations/20261125100026_gap47_journal_goals.sql"))
-            .execute(&pool).await?;
+        oteryn_db::migrate(&pool).await?;
         let owner = Uuid::now_v7();
         let other = Uuid::now_v7();
-        sqlx::query("INSERT INTO accounts VALUES ($1,'active',now()),($2,'active',now())")
+        sqlx::query("INSERT INTO accounts(id,email,password_hash,status,email_verified_at,locale) VALUES ($1,'owner@example.test','fixture','active',now(),'en'),($2,'other@example.test','fixture','active',now(),'en')")
             .bind(owner).bind(other).execute(&pool).await?;
         let today: Date = sqlx::query_scalar("SELECT (now() AT TIME ZONE 'UTC')::date").fetch_one(&pool).await?;
         let first = goal(&today.to_string());

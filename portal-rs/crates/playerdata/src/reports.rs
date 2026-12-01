@@ -2,7 +2,9 @@
 //!
 //! The source rechecks privacy, retention, ownership, restore and completeness
 //! on every call. G-9 sessions are selected by durable logout.
+use crate::form_revision::FormRevision;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::{future::Future, pin::Pin, sync::Arc};
 use time::OffsetDateTime;
@@ -22,6 +24,7 @@ pub enum Error {
     Disabled,
     Denied,
     Invalid,
+    Conflict,
     Unavailable,
 }
 impl std::fmt::Display for Error {
@@ -74,6 +77,16 @@ pub enum TargetKind {
     Session,
     Character,
 }
+
+impl TargetKind {
+    fn form_revision(self) -> FormRevision {
+        match self {
+            Self::Session => FormRevision::SessionNote,
+            Self::Character => FormRevision::CharacterNote,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Target {
@@ -286,7 +299,6 @@ impl Reports {
         get: impl Fn(&str) -> Option<String>,
     ) -> Self {
         let source = Arc::new(source::SessionSource {
-            pool: pool.clone(),
             authority: crate::sessions::Settings::from_lookup(get).source,
         });
         Self {
@@ -309,6 +321,14 @@ impl Reports {
         build(account, week, self.source.snapshot(account, week).await?)
     }
     pub async fn note(&self, account: Uuid, target: Target) -> Result<Option<String>> {
+        Ok(self.note_with_cut(account, target).await?.0)
+    }
+
+    async fn note_with_cut(
+        &self,
+        account: Uuid,
+        target: Target,
+    ) -> Result<(Option<String>, OffsetDateTime)> {
         self.enabled()?;
         target.validate()?;
         let mut tx = self.pool.begin().await?;
@@ -316,15 +336,38 @@ impl Reports {
         let body = sqlx::query_scalar("SELECT body FROM pd_report_notes WHERE account_id=$1 AND target_kind=$2 AND target_id=$3 AND updated_at >= $4")
             .bind(account).bind(target.kind()).bind(target.id).bind(since).fetch_optional(&mut *tx).await?;
         tx.commit().await?;
-        Ok(body)
+        Ok((body, since))
     }
     /// Empty text deletes a note. No markup is interpreted, no copied game text.
     pub async fn save_note(&self, account: Uuid, target: Target, body: &str) -> Result<()> {
+        self.save_note_at(account, target, body, None).await
+    }
+
+    async fn save_note_at(
+        &self,
+        account: Uuid,
+        target: Target,
+        body: &str,
+        revision: Option<Uuid>,
+    ) -> Result<()> {
         self.enabled()?;
         target.validate()?;
         validate_note_body(body)?;
         let mut tx = self.pool.begin().await?;
-        self.source.authorize(&mut tx, account, target).await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
+        let since = self.source.authorize(&mut tx, account, target).await?;
+        lock_journal_owner(&mut tx, account).await?;
+        let surface = target.kind.form_revision();
+        let revision = if let Some(received) = revision {
+            let current = surface.current(&mut *tx, account).await?;
+            if received != note_revision(current, target, since) {
+                return Err(Error::Conflict);
+            }
+            Some(current)
+        } else {
+            None
+        };
+        advance_form(&mut tx, account, surface, revision).await?;
         if body.trim().is_empty() {
             sqlx::query("DELETE FROM pd_report_notes WHERE account_id=$1 AND target_kind=$2 AND target_id=$3")
                 .bind(account).bind(target.kind()).bind(target.id).execute(&mut *tx).await?;
@@ -346,12 +389,26 @@ impl Reports {
         Ok(value == Some(true))
     }
     pub async fn email_preference(&self, account: Uuid, enabled: bool) -> Result<()> {
+        self.email_preference_at(account, enabled, None).await
+    }
+
+    async fn email_preference_at(
+        &self,
+        account: Uuid,
+        enabled: bool,
+        revision: Option<Uuid>,
+    ) -> Result<()> {
         self.enabled()?;
         if enabled && !self.flags.weekly_email {
             return Err(Error::Disabled);
         }
+        let mut tx = self.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
+        lock_journal_owner(&mut tx, account).await?;
+        advance_form(&mut tx, account, FormRevision::ReportEmail, revision).await?;
         sqlx::query("INSERT INTO pd_report_preferences(account_id,email_enabled) VALUES($1,$2) ON CONFLICT(account_id) DO UPDATE SET email_enabled=$2,updated_at=now()")
-            .bind(account).bind(enabled).execute(&self.pool).await?;
+            .bind(account).bind(enabled).execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(())
     }
     /// T09 composition seam: caller supplies the authenticated owner. Reauthorize
@@ -407,7 +464,7 @@ impl Reports {
             .map_err(|_| Error::Unavailable)?
             .ok_or(Error::Denied)?;
         let mut tx = self.pool.begin().await?;
-        let current: Option<(String, String)> = sqlx::query_as("SELECT email,locale FROM accounts WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL FOR SHARE")
+        let current: Option<(String, String)> = sqlx::query_as("SELECT email,locale FROM accounts WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL AND NOT journal_opted_out FOR SHARE")
             .bind(account).fetch_optional(&mut *tx).await?;
         let locale_code = match prepared.locale {
             oteryn_notify::Locale::Pl => "pl",
@@ -466,6 +523,44 @@ impl Reports {
         Ok(true)
     }
 }
+// An old form cannot apply to a different target or across source ownership/restore cuts.
+fn note_revision(revision: Uuid, target: Target, since: OffsetDateTime) -> Uuid {
+    let digest = Sha256::new()
+        .chain_update(revision.as_bytes())
+        .chain_update(target.id.as_bytes())
+        .chain_update(target.kind().as_bytes())
+        .chain_update(since.unix_timestamp_nanos().to_be_bytes())
+        .finalize();
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    Uuid::from_bytes(bytes)
+}
+
+async fn lock_journal_owner(tx: &mut sqlx::PgConnection, account: Uuid) -> Result<()> {
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM accounts WHERE id=$1 AND status='active'
+         AND email_verified_at IS NOT NULL AND NOT journal_opted_out FOR SHARE",
+    )
+    .bind(account)
+    .fetch_optional(tx)
+    .await?
+    .ok_or(Error::Denied)?;
+    Ok(())
+}
+
+async fn advance_form(
+    tx: &mut sqlx::PgConnection,
+    account: Uuid,
+    surface: FormRevision,
+    expected: Option<Uuid>,
+) -> Result<()> {
+    if surface.advance(tx, account, expected).await? {
+        Ok(())
+    } else {
+        Err(Error::Conflict)
+    }
+}
+
 fn validate_note_body(body: &str) -> Result<()> {
     if body.len() > 4000
         || body

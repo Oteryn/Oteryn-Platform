@@ -41,7 +41,7 @@ test('journal notes refuse writes to an unknown hunt session', async ({page}, in
   const csrf = await page.locator('main form [name=_csrf]').inputValue();
   const path = `/${lang}/account/journal/reports/notes?kind=session&id=${uuid7()}`;
   const response = await page.request.post(path, {
-    form: {_csrf: csrf, body: 'Private note for a missing session.'},
+    form: {_csrf: csrf, revision: '00000000-0000-0000-0000-000000000000', body: 'Private note for a missing session.'},
     headers: {origin: new URL(page.url()).origin}, maxRedirects: 0,
   });
   expect(response.status()).toBe(404);
@@ -58,8 +58,10 @@ test('player updates Atlas participation while the aggregate page is unavailable
   const csrf = await page.locator('main form [name=_csrf]').inputValue();
   const headers = {origin: new URL(page.url()).origin};
   for (const participating of [true, false]) {
+    await page.goto(places);
+    const revision = await page.locator('main form input[name=revision]').inputValue();
     const updated = await page.request.post(preference, {
-      form: {_csrf: csrf, participating: String(participating)}, headers, maxRedirects: 0,
+      form: {_csrf: csrf, revision, participating: String(participating)}, headers, maxRedirects: 0,
     });
     expect(updated.status()).toBe(303);
     expect(updated.headers().location).toBe(places);

@@ -77,6 +77,7 @@ async fn private_response(request: Request, next: axum::middleware::Next) -> Res
 #[template(
     source = r#"<!doctype html><html lang="{{ lang }}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ title }}</title><link rel="stylesheet" href="/static/css/app.css"><link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"></head><body class="op-theme"><main class="op-stack"><h1>{{ title }}</h1>{% if invalid %}<p role="alert">{{ error }}</p>{% endif %}<form method="post" class="op-stack"><input type="hidden" name="_csrf" value="{{ csrf }}"><label class="op-row"><input type="checkbox" name="public_account_association" value="1"{% if prefs.public_account_association %} checked{% endif %}>{{ association }}</label><label class="op-row"><input type="checkbox" name="public_status_visible" value="1"{% if prefs.public_status_visible %} checked{% endif %}>{{ status }}</label><label for="locale">{{ language }}</label><select class="op-input" id="locale" name="locale"><option value="pl"{% if prefs.locale == "pl" %} selected{% endif %}>Polski</option><option value="en"{% if prefs.locale == "en" %} selected{% endif %}>English</option></select><button class="op-button" type="submit">{{ save }}</button></form>
 {% if let Some(path) = self.export_action() %}<p><a href="/{{ lang }}/{{ path }}">{{ self.shell_text("shell-account-export") }}</a></p>{% endif %}
+<p><a href="?{{ self.journal_action() }}">{{ journal_opt_out }}</a></p>
 {% if closure_available %}<p><a href="/{{ lang }}/account/privacy/delete">{{ self.closure_label() }}</a></p>{% endif %}
 {% if self.overview_enabled() %}<p><a href="/account">{{ self.shell_text("shell-account-overview-back") }}</a></p>{% endif %}
 </main></body></html>"#,
@@ -95,8 +96,13 @@ struct Page {
     csrf: String,
     pending_closure: bool,
     closure_available: bool,
+    journal_opt_out: String,
 }
 impl Page {
+    fn journal_action(&self) -> &'static str {
+        oteryn_playerdata::store::opt_out::ACTION
+    }
+
     fn shell_text(&self, key: &str) -> String {
         oteryn_ui::text(&self.lang, key)
     }
@@ -181,6 +187,7 @@ async fn page(
         prefs,
         pending_closure,
         closure_available,
+        journal_opt_out: text(lang, "journal-opt-out")?,
         csrf: session
             .csrf_token()
             .await
@@ -309,6 +316,7 @@ mod tests {
                 "language",
                 "save",
                 "invalid",
+                "journal-opt-out",
             ] {
                 assert!(
                     !text(lang, key)
@@ -423,6 +431,73 @@ mod http_tests {
             .oneshot(HttpRequest::get("/en/account/privacy").body(Body::empty())?)
             .await?;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        for (lang, label) in [
+            ("en", "Disable journal in the portal"),
+            ("pl", "Wyłącz dziennik w portalu"),
+        ] {
+            let privacy = format!("/{lang}/account/privacy");
+            let page = app
+                .clone()
+                .oneshot(
+                    HttpRequest::get(&privacy)
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            let html = String::from_utf8(to_bytes(page.into_body(), 16384).await?.to_vec())?;
+            let link = format!("?{}", oteryn_playerdata::store::opt_out::ACTION);
+            assert!(html.contains(&format!("href=\"{link}\">{label}</a>")));
+            let action = format!("{privacy}{link}");
+            let confirmation = app
+                .clone()
+                .oneshot(
+                    HttpRequest::get(&action)
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(confirmation.status(), StatusCode::OK);
+            let html =
+                String::from_utf8(to_bytes(confirmation.into_body(), 16384).await?.to_vec())?;
+            assert!(html.contains(label));
+            assert!(html.contains(&format!("name=\"_csrf\" value=\"{csrf}\"")));
+            let disabled = router(pool.clone(), false)
+                .oneshot(
+                    HttpRequest::get(&action)
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(disabled.status(), StatusCode::NOT_FOUND);
+        }
+        let action = "/pl/account/privacy?action=journal-opt-out";
+        for (form, status) in [
+            ("_csrf=wrong".to_owned(), StatusCode::FORBIDDEN),
+            (format!("_csrf={csrf}"), StatusCode::SEE_OTHER),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    HttpRequest::post(action)
+                        .header(header::COOKIE, &cookie)
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(form))?,
+                )
+                .await?;
+            assert_eq!(response.status(), status);
+        }
+        let opted_out: bool =
+            sqlx::query_scalar("SELECT journal_opted_out FROM accounts WHERE id=$1::text::uuid")
+                .bind(&id)
+                .fetch_one(&pool)
+                .await?;
+        assert!(opted_out);
+        let jobs: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM pd_erasure_jobs WHERE account_id=$1")
+                .bind(&id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(jobs, 1);
         sqlx::query("DELETE FROM web_sessions WHERE account_id=$1::text::uuid")
             .bind(&id)
             .execute(&pool)

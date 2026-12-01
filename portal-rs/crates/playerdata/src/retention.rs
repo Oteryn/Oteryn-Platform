@@ -44,6 +44,7 @@ impl Retention {
             sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
                 .fetch_one(&mut *tx)
                 .await?;
+        expire_report_notes(&mut tx, now / 1000).await?;
         // A pending character job may need the segment's revision to identify a session note.
         sqlx::query("UPDATE pd_g9_records SET canonical_bytes=NULL,record=NULL,expires_at=0,purged_at=COALESCE(purged_at,$1) WHERE ctid IN (SELECT d.ctid FROM pd_g9_records d WHERE d.expires_at<=$1 AND (d.canonical_bytes IS NOT NULL OR (d.purged_at IS NOT NULL AND d.expires_at<>0))
             AND (d.record_kind<>'RARE_DROP' OR NOT EXISTS (SELECT 1 FROM pd_g9_records s
@@ -75,8 +76,13 @@ impl Retention {
                     ON n.account_id=r.account_id AND n.target_kind='session' AND n.target_id=r.session_id
                 WHERE j.account_id=r.account_id::text AND j.character_id=r.character_id::text
                     AND j.closed_revision IS NULL))
+            AND NOT (r.record_kind='HUNT_SEGMENT' AND EXISTS (
+                SELECT 1 FROM pd_report_notes n WHERE n.account_id=r.account_id
+                  AND ((n.target_kind='session' AND n.target_id=r.session_id)
+                       OR (n.target_kind='character' AND n.target_id=r.character_id))
+                  AND NOT pd_has_unexpired_note_source(n.account_id,n.target_kind,n.target_id,$2)))
             LIMIT 512 FOR UPDATE OF r SKIP LOCKED)")
-            .bind(now/1000-120*86400).execute(&mut *tx).await?;
+            .bind(now/1000-120*86400).bind(now/1000).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM pd_t78_records WHERE ctid IN (SELECT ctid FROM pd_t78_records WHERE erased_at_ms<=$1 LIMIT 512 FOR UPDATE SKIP LOCKED)")
             .bind(now-120*86400000_i64).execute(&mut *tx).await?;
         tx.commit().await?;
@@ -251,6 +257,62 @@ impl Retention {
     }
 }
 
+// Match expired annotations before scrubbing source payloads or discarding lineage.
+async fn expire_report_notes(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    now: i64,
+) -> Result<(), sqlx::Error> {
+    // Use the G-9 account fence without holding up active ingest or annotation
+    // writers. Recheck source eligibility in a fresh snapshot after locking.
+    let accounts: Vec<Uuid> = sqlx::query_scalar(
+        "WITH candidates AS (
+            SELECT DISTINCT account_id FROM (
+                SELECT n.account_id FROM pd_report_notes n
+                WHERE EXISTS (
+                    SELECT 1 FROM pd_g9_records expired
+                    WHERE expired.account_id=n.account_id AND expired.record_kind='HUNT_SEGMENT'
+                      AND ((n.target_kind='session' AND expired.session_id=n.target_id)
+                           OR (n.target_kind='character' AND expired.character_id=n.target_id))
+                      AND (expired.expires_at<=$1 OR expired.purged_at IS NOT NULL)
+                ) AND NOT pd_has_unexpired_note_source(n.account_id,n.target_kind,n.target_id,$1)
+                ORDER BY n.account_id,n.target_kind,n.target_id LIMIT 512
+            ) notes
+        )
+        SELECT account_id FROM candidates WHERE pg_try_advisory_xact_lock(hashtextextended(account_id::text,73))",
+    )
+    .bind(now)
+    .fetch_all(&mut **tx)
+    .await?;
+    if accounts.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "WITH removed AS (
+            DELETE FROM pd_report_notes WHERE ctid IN (
+                SELECT n.ctid FROM pd_report_notes n
+                WHERE n.account_id=ANY($2) AND EXISTS (
+                    SELECT 1 FROM pd_g9_records expired
+                    WHERE expired.account_id=n.account_id AND expired.record_kind='HUNT_SEGMENT'
+                      AND ((n.target_kind='session' AND expired.session_id=n.target_id)
+                           OR (n.target_kind='character' AND expired.character_id=n.target_id))
+                      AND (expired.expires_at<=$1 OR expired.purged_at IS NOT NULL)
+                ) AND NOT pd_has_unexpired_note_source(n.account_id,n.target_kind,n.target_id,$1)
+                ORDER BY n.account_id,n.target_kind,n.target_id LIMIT 512 FOR UPDATE OF n SKIP LOCKED
+            )
+            RETURNING account_id,target_kind
+        )
+        INSERT INTO pd_journal_form_revisions(account_id,surface,revision)
+        SELECT account_id,target_kind || '-note',uuidv7()
+        FROM (SELECT DISTINCT account_id,target_kind FROM removed) scopes
+        ON CONFLICT(account_id,surface) DO UPDATE SET revision=excluded.revision",
+    )
+    .bind(now)
+    .bind(accounts)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 // Session notes carry only a target ID. Match their source before purging it.
 // A character note has no stored revision, so use the timestamp of the exact
 // committed transfer receipt. A job's enqueue time is not ownership evidence.
@@ -385,7 +447,22 @@ async fn erase_derived_views(
     } else {
         0
     };
-    Ok([hunts, drops, goals, planner_goals]
+    let planner_requests = if character.is_none() {
+        sqlx::query(
+            "DELETE FROM pd_journal_deleted_goal_requests WHERE ctid IN (
+                SELECT ctid FROM pd_journal_deleted_goal_requests WHERE account_id=$1
+                ORDER BY id LIMIT $2 FOR UPDATE
+             )",
+        )
+        .bind(account)
+        .bind(limit)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected()
+    } else {
+        0
+    };
+    Ok([hunts, drops, goals, planner_goals, planner_requests]
         .into_iter()
         .all(|removed| removed < limit as u64))
 }

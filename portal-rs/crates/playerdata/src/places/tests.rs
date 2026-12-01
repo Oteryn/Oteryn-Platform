@@ -412,6 +412,10 @@ async fn postgres_http_owner_form_csrf_and_localization() {
         .split('"')
         .next()
         .unwrap();
+    let revision = html
+        .split_once("name=\"revision\" value=\"")
+        .and_then(|(_, tail)| tail.split('"').next())
+        .unwrap();
     let missing = app
         .clone()
         .oneshot(
@@ -439,7 +443,9 @@ async fn postgres_http_owner_form_csrf_and_localization() {
                     .method("POST")
                     .header(header::COOKIE, &cookie)
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from(format!("_csrf={csrf}&participating={value}")))
+                    .body(Body::from(format!(
+                        "_csrf={csrf}&participating={value}&revision={revision}"
+                    )))
                     .unwrap(),
             )
             .await
@@ -455,13 +461,108 @@ async fn postgres_http_owner_form_csrf_and_localization() {
                 .header(header::ORIGIN, "https://other.example.invalid")
                 .header(header::COOKIE, &cookie)
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(format!("_csrf={csrf}&participating=false")))
+                .body(Body::from(format!(
+                    "_csrf={csrf}&participating=false&revision={revision}"
+                )))
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(cross_origin.status(), StatusCode::FORBIDDEN);
     assert!(store.preference(id, id).await.unwrap());
+    let current = app
+        .clone()
+        .oneshot(
+            Request::get("/en/atlas/places")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let html =
+        String::from_utf8(to_bytes(current.into_body(), 65536).await.unwrap().to_vec()).unwrap();
+    let current_revision = html
+        .split_once("name=\"revision\" value=\"")
+        .and_then(|(_, tail)| tail.split('"').next())
+        .unwrap();
+    let post = |body: String| {
+        Request::post("/en/atlas/places/participation")
+            .header(header::ORIGIN, "https://portal.example.invalid")
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    assert_eq!(
+        app.clone()
+            .oneshot(post(format!(
+                "_csrf={csrf}&participating=false&revision={current_revision}"
+            )))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    let restarted = router(store.clone()).layer(Extension(oteryn_web::csrf::CsrfConfig {
+        trusted_origins: vec!["https://portal.example.invalid".into()],
+        ..Default::default()
+    }));
+    assert_eq!(
+        restarted
+            .clone()
+            .oneshot(post(format!(
+                "_csrf={csrf}&participating=true&revision={revision}"
+            )))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let preference = restarted
+        .oneshot(
+            Request::get("/en/atlas/places/participation")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        to_bytes(preference.into_body(), 4096)
+            .await
+            .unwrap()
+            .as_ref(),
+        br#"{"participating":false}"#
+    );
+    let disabled = router(PlacesStore::new(
+        pool.clone(),
+        Flags::default(),
+        source.clone(),
+    ));
+    let refused = disabled
+        .clone()
+        .oneshot(post(format!(
+            "_csrf={csrf}&participating=true&revision={revision}"
+        )))
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    for lang in ["pl", "en"] {
+        let response = disabled
+            .clone()
+            .oneshot(
+                Request::get(format!("/{lang}/atlas/places"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains("participation"));
+    }
     let filtered = app
         .clone()
         .oneshot(
@@ -602,4 +703,131 @@ async fn postgres_replay_fences_start_at_contribution_removal() {
         );
     }
     pool.close().await;
+}
+
+#[tokio::test]
+async fn postgres_journal_opt_out_withdraws_atlas_before_places_worker()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sha2::{Digest, Sha256};
+    let Some(pool) = database().await else {
+        return Ok(());
+    };
+    let owner = account(&pool).await;
+    let token = "a".repeat(64);
+    let csrf = "c".repeat(64);
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES($1,$2,$3,'fixture',now()+interval '1 hour',now()+interval '1 day')")
+        .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(owner).bind(&csrf).execute(&pool).await?;
+    let store = store(&pool, Arc::new(Source::default()));
+    let clock = now(&pool).await;
+    let mut participants = vec![owner];
+    for _ in 0..4 {
+        participants.push(account(&pool).await);
+    }
+    let mut original = Vec::new();
+    for participant in participants {
+        opt_in(&store, participant).await;
+        for _ in 0..2 {
+            let session = session(participant, clock);
+            store
+                .ingest(&session)
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            if participant == owner {
+                original.push(session);
+            }
+        }
+    }
+    let app = router(store.clone()).merge(
+        Router::new()
+            .route(
+                "/{lang}/account/privacy",
+                get(|| async { StatusCode::OK }).post(|| async { StatusCode::OK }),
+            )
+            .route_layer(crate::store::opt_out::privacy(pool.clone()))
+            .route_layer(middleware::from_fn_with_state(
+                SessionLayer::new(pool.clone()),
+                oteryn_web::session::middleware,
+            )),
+    );
+    let request = |uri: &str, form: Option<String>| {
+        let cookie = format!("__Host-oteryn_session={token}");
+        match form {
+            Some(form) => Request::post(uri)
+                .header(header::COOKIE, cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(form)),
+            None => Request::get(uri)
+                .header(header::COOKIE, cookie)
+                .body(Body::empty()),
+        }
+    };
+    let before = app
+        .clone()
+        .oneshot(request("/en/atlas/places", None)?)
+        .await?;
+    let html = String::from_utf8(to_bytes(before.into_body(), 65536).await?.to_vec())?;
+    assert!(html.contains("place:cave"));
+    let revision = html
+        .split_once("name=\"revision\" value=\"")
+        .and_then(|(_, tail)| tail.split('"').next())
+        .ok_or("missing consent revision")?;
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "/pl/account/privacy?action=journal-opt-out",
+            Some(format!("_csrf={csrf}")),
+        )?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    for lang in ["pl", "en"] {
+        let after = app
+            .clone()
+            .oneshot(request(&format!("/{lang}/atlas/places"), None)?)
+            .await?;
+        assert_eq!(after.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(after.into_body(), 65536).await?.to_vec())?;
+        assert!(!html.contains("place:cave"));
+        assert!(!html.contains("name=\"participating\""));
+    }
+    let consent = format!("_csrf={csrf}&participating=true&revision={revision}");
+    let response = app
+        .clone()
+        .oneshot(request("/en/atlas/places/participation", Some(consent))?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = app
+        .clone()
+        .oneshot(request("/en/atlas/places/participation", None)?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(response.into_body(), 4096).await?.as_ref(),
+        br#"{"participating":false}"#
+    );
+    assert!(matches!(
+        store.ingest(&original[0]).await,
+        Err(Error::Denied)
+    ));
+
+    let remaining = || {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pd_places_sessions WHERE account_id=$1")
+            .bind(owner)
+            .fetch_one(&pool)
+    };
+    assert_eq!(remaining().await?, 2);
+    let worker = super::retention::PlacesRetention { pool: pool.clone() };
+    worker.purge().await?;
+    worker.purge().await?;
+    assert_eq!(remaining().await?, 0);
+    let fenced: i64 = sqlx::query_scalar("SELECT count(*) FROM pd_places_replay_fences")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(fenced, 2);
+    assert!(matches!(
+        store.ingest(&original[0]).await,
+        Err(Error::Denied)
+    ));
+    pool.close().await;
+    Ok(())
 }

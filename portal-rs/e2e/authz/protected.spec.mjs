@@ -87,7 +87,7 @@ const identityWrites = [
     form: () => ({ kind: 'play_session', version: '2026-11-11.1', granted: 'true' }) },
   { method: 'POST', path: '/{lang}/atlas/places/participation', status: 303, refusal: 403,
     source: 'crates/playerdata/src/places/http.rs:187',
-    form: () => ({ participating: 'true' }) },
+    form: () => ({ revision: '00000000-0000-0000-0000-000000000000', participating: 'true' }) },
   { method: 'POST', path: '/atlas/private-markers', status: 201, refusal: 401,
     source: 'crates/atlas/src/spawns.rs:234', json: atlasBody, captureMarker: true },
   { method: 'DELETE', path: '/atlas/private-markers/{id}', status: 204, refusal: 401,

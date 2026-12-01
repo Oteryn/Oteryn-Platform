@@ -2,6 +2,7 @@ pub mod authority;
 pub mod dashboard;
 pub mod deaths;
 pub mod drops;
+mod form_revision;
 pub mod hunts;
 pub mod items;
 pub mod journal;

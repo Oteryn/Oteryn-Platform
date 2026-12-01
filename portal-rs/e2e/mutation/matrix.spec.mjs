@@ -2891,7 +2891,7 @@ test('other players and unrelated staff cannot name an owner in account settings
       const consent = await prepare(page, `main form:has([name=kind][value=${kind}])`, { granted: 'true' });
       await check(consent.url, consent.fields);
     }
-    await check(new URL(`/${lang}/atlas/places/participation`, privacy.url).href, { participating: 'true' });
+    await check(new URL(`/${lang}/atlas/places/participation`, privacy.url).href, { participating: 'true', revision: '00000000-0000-0000-0000-000000000000' });
   } finally {
     await Promise.all(contexts.map(context => context.close()));
   }
