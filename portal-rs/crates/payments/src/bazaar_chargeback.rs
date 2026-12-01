@@ -80,6 +80,9 @@ struct CaptureTotals {
     proven_disputed: i64,
     unproven_disputed: i64,
     reversed_coins: i64,
+    dispute_minor_units: i64,
+    loss_count: i64,
+    unproved_losses: i64,
     closed: Option<String>,
     opened: Option<i64>,
     closed_amount: Option<i64>,
@@ -111,6 +114,20 @@ impl CaptureTotals {
             (_, Some(_)) => return Err(Error::InvalidInput),
             (CapturePhase::Open(_), None) if self.opened.is_some() => return Ok(false),
             (_, None) => (),
+        }
+        if matches!(phase, CapturePhase::Lost(..)) {
+            if self.closed.as_deref() == Some("lost") {
+                self.unproved_losses -= 1;
+            } else {
+                self.loss_count += 1;
+                self.dispute_minor_units = self
+                    .dispute_minor_units
+                    .checked_add(minor)
+                    .ok_or(Error::InvalidInput)?;
+                if matches!(phase, CapturePhase::Lost(_, false)) {
+                    self.unproved_losses += 1;
+                }
+            }
         }
         match phase {
             CapturePhase::Lost(_, true) => {
@@ -191,8 +208,27 @@ impl CoinPurchases {
         self
     }
 
-    pub(crate) fn refunds_enabled(&self) -> bool {
-        self.refunds.is_some()
+    pub(crate) async fn refundable_coins(
+        &self,
+        payer: Uuid,
+        order: Uuid,
+    ) -> Result<i64, CoinError> {
+        let Some(refunds) = &self.refunds else {
+            return Ok(0);
+        };
+        let environment = refunds.claim_scope().environment;
+        let coins = sqlx::query_scalar(
+            "SELECT remaining FROM refundable_coin_purchase_lots
+             WHERE order_id=$1 AND payer_account_id=$2 AND environment=$3 AND provider=$4",
+        )
+        .bind(order)
+        .bind(payer)
+        .bind(environment)
+        .bind(self.provider.name())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| CoinError::Unavailable)?;
+        Ok(coins.unwrap_or(0))
     }
 
     pub async fn refund_order(
@@ -351,7 +387,8 @@ impl CoinPurchases {
             {
                 let needs_dispute_proof = minor < order.minor_units
                     && (1..order.minor_units).contains(&totals.unproven_disputed)
-                    && totals.unproven_disputed > totals.proven_disputed;
+                    && (totals.dispute_minor_units < order.minor_units
+                        || totals.unproven_disputed > totals.proven_disputed);
                 if needs_dispute_proof
                     || awaiting_game(tx, &order, &event.event_id).await?
                     || !crate::refund_policy::resolve_reversal_refund_in(
@@ -370,12 +407,7 @@ impl CoinPurchases {
             Err(Error::Unavailable) => return Ok(None),
             Err(error) => return Err(error),
         };
-        let voluntary_minor = crate::refund_policy::proportional_amount(
-            order.coins,
-            order.minor_units,
-            voluntary.coins,
-        )
-        .map_err(|_| Error::InvalidInput)?;
+        let voluntary_minor = voluntary.minor_units;
         let known_refunded = voluntary
             .prior_capture_refunded_minor
             .saturating_add(voluntary_minor)
@@ -408,11 +440,20 @@ impl CoinPurchases {
         }
         let refunded = totals.refunded.max(known_refunded);
         let disputed = totals.proven_disputed.max(totals.unproven_disputed);
+        if matches!(phase, CapturePhase::Lost(..))
+            && totals.loss_count > 1
+            && totals.dispute_minor_units > order.minor_units
+        {
+            return Err(Error::InvalidInput);
+        }
         // A signed, unreversed dispute balance debit is a distinct financial
         // movement from cumulative charge refunds. Without that proof, two
         // partial amounts cannot establish the principal actually lost.
         let proved_debit = matches!(phase, CapturePhase::Lost(_, true));
         let historical = first == Some(false) && totals.reversed_coins == 0 && !totals.reinstated;
+        let unresolved_overlap = matches!(phase, CapturePhase::Lost(..))
+            && totals.loss_count > 1
+            && totals.unproved_losses > 0;
         // A dispute for exactly the unpaid remainder after a verified local
         // payout covers the remaining principal on a qualified capture.
         let exact_residual = qualified
@@ -462,10 +503,11 @@ impl CoinPurchases {
         } else {
             cumulative - not_credited - totals.reversed_coins
         };
-        if delta < 0 && !ambiguous {
+        if delta < 0 && !ambiguous && !unresolved_overlap {
             return Err(Error::InvalidInput);
         }
         if ambiguous
+            || unresolved_overlap
             || (delta > 0
                 && (order.receipt_id.is_none()
                     || awaiting_game(tx, &order, &event.event_id).await?))
@@ -750,6 +792,10 @@ async fn capture_totals(
                               JOIN reversals r ON r.id=a.reversal_id),0) AS reversed_coins,
                 (SELECT least(COALESCE(sum(minor_units) FILTER (WHERE proven),0),$3::bigint)::bigint
                  FROM losses) AS proven_disputed,
+                (SELECT least(COALESCE(sum(minor_units),0),9223372036854775807)::bigint
+                 FROM losses) AS dispute_minor_units,
+                (SELECT count(*) FROM losses) AS loss_count,
+                (SELECT count(*) FROM losses WHERE NOT proven) AS unproved_losses,
                 (SELECT COALESCE(max(minor_units) FILTER (WHERE NOT proven),0)
                  FROM losses) AS unproven_disputed,
                 max(effective_phase) FILTER (WHERE dispute_id=$2 AND phase IN ('won','lost')) AS closed,
@@ -809,9 +855,7 @@ async fn reinstate_dispute(
         Err(Error::Unavailable) => return Ok(None),
         Err(error) => return Err(error),
     };
-    let voluntary_minor =
-        crate::refund_policy::proportional_amount(order.coins, order.minor_units, voluntary.coins)
-            .map_err(|_| Error::InvalidInput)?;
+    let voluntary_minor = voluntary.minor_units;
     let refunded = totals.refunded.max(
         voluntary
             .prior_capture_refunded_minor
@@ -1024,6 +1068,21 @@ async fn reinstate_dispute(
     Ok(Some(Outcome::Applied))
 }
 
+pub(crate) async fn capture_principal_in(
+    db: &mut PgConnection,
+    order: Uuid,
+    principal: i64,
+) -> Result<(i64, i64, i64), Error> {
+    let totals = capture_totals(db, order, None, None, principal).await?;
+    let covered = covered_principal(
+        principal,
+        totals.refunded,
+        totals.proven_disputed,
+        totals.unproven_disputed,
+    );
+    Ok((totals.refunded, totals.dispute_minor_units, covered))
+}
+
 /// Pre-credit losses are journaled without a Wallet debit. The lot records
 /// the net credit and later clawbacks subtract the coins already withheld.
 pub(crate) async fn withheld_capture_coins(
@@ -1032,13 +1091,7 @@ pub(crate) async fn withheld_capture_coins(
     principal: i64,
     coins: i64,
 ) -> Result<i64, Error> {
-    let totals = capture_totals(db, order, None, None, principal).await?;
-    let covered = covered_principal(
-        principal,
-        totals.refunded,
-        totals.proven_disputed,
-        totals.unproven_disputed,
-    );
+    let (_, _, covered) = capture_principal_in(db, order, principal).await?;
     crate::refund_policy::proportional_amount(principal, coins, covered)
         .map_err(|_| Error::InvalidInput)
 }

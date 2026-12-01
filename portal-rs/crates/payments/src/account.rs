@@ -382,9 +382,8 @@ async fn entries(
              WHEN o.code='COIN_ORDER_PARTIALLY_REFUNDED' THEN 'coin-refund-partial'
              WHEN o.code='COIN_ORDER_REFUND_REFUSED' THEN 'coin-refund-refused'
              ELSE p.state END AS state,p.created_at,i.id AS receipt,
-        CASE WHEN o.state='paid' AND o.code='COIN_ORDER_PAID' AND NOT o.review_required
-                  AND p.state='succeeded' AND o.environment=$3 AND p.provider=$4
-             THEN o.id END AS refund_order
+        (SELECT l.order_id FROM refundable_coin_purchase_lots l
+         WHERE l.order_id=o.id AND l.environment=$3 AND l.provider=$4) AS refund_order
         FROM payment_intents p
         LEFT JOIN coin_purchase_orders o ON o.payment_intent_id=p.id AND o.payer_account_id=p.account_id
         LEFT JOIN invoices i ON i.intent_id=p.id AND i.account_id=p.account_id AND i.amount=p.amount AND i.currency=p.currency AND p.state IN ('succeeded','refunded','chargeback') WHERE p.account_id=$1 ORDER BY p.created_at DESC,p.id DESC LIMIT 21 OFFSET $2")
@@ -502,3 +501,6 @@ async fn receipt(
 #[cfg(test)]
 #[path = "account_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::cookie as test_session_cookie;

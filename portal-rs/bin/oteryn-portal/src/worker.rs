@@ -554,7 +554,7 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         )?;
     }
     if let Some(refunds) =
-        oteryn_payments::refund_policy::Dispatch::configured(pool.clone(), lookup)
+        oteryn_payments::refund_policy::Dispatch::configured_delivery(pool.clone(), lookup)
     {
         registry.coin_refund_scope = Some(refunds.claim_scope());
         registry.register(oteryn_payments::refund_policy::JOB_KIND, Arc::new(refunds))?;

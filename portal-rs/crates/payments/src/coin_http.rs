@@ -245,7 +245,7 @@ struct CheckoutPage {
     state: String,
     awaiting: bool,
     sandbox: bool,
-    refundable: bool,
+    refundable_coins: i64,
     refund_request: Uuid,
 }
 
@@ -329,6 +329,14 @@ async fn page(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let sandbox = !stripe && same_environment;
+    let refundable_coins = if same_environment {
+        match service.refundable_coins(account, order.order_id).await {
+            Ok(coins) => coins,
+            Err(error) => return refusal(error),
+        }
+    } else {
+        0
+    };
     oteryn_web::render(&CheckoutPage {
         locale,
         browser: sandbox && order.character_id.is_none(),
@@ -343,11 +351,7 @@ async fn page(
         price: order.price.display_in(locale.0),
         state: locale.text(order.display_state()),
         awaiting: sandbox && order.state == OrderState::AwaitingPayment,
-        refundable: same_environment
-            && service.refunds_enabled()
-            && order.state == OrderState::Paid
-            && order.code == OrderState::Paid.code()
-            && !order.review_required,
+        refundable_coins,
         refund_request: oteryn_core::new_id(),
         sandbox,
     })

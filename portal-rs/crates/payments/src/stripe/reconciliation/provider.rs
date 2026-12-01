@@ -3,7 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use time::OffsetDateTime;
 
-use super::{Fact, Key, PayoutStatement, Remote, StripeProvider, Window, evidence_digest};
+use super::{
+    Fact, Key, PayoutStatement, ProviderFacts, Remote, StripeProvider, Window, evidence_digest,
+};
 use crate::{Error, stripe::webhook::stripe_id};
 
 const PAGE_SIZE: usize = 50;
@@ -32,12 +34,6 @@ struct Refund {
     id: String,
     charge: Option<String>,
     status: String,
-}
-
-pub(super) struct ProviderScan {
-    pub facts: BTreeMap<Key, Remote>,
-    pub pending_refunds: BTreeMap<String, String>,
-    pub resolved_refunds: Vec<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -190,7 +186,7 @@ impl StripeProvider {
         &self,
         window: Window,
         checkpoint: Option<OffsetDateTime>,
-    ) -> Result<ProviderScan, Error> {
+    ) -> Result<ProviderFacts, Error> {
         let start = window.start.unix_timestamp().to_string();
         let end = window.end.unix_timestamp().to_string();
         let created = [
@@ -234,10 +230,14 @@ impl StripeProvider {
         let (charges, refunds, disputes, payouts) =
             tokio::try_join!(charges, refunds, disputes, payouts)?;
 
-        let tracked: Vec<(String, String)> = if checkpoint.is_some() {
+        let mut facts = BTreeMap::new();
+        let mut refund_charges = BTreeSet::new();
+        let mut pending_refunds = BTreeMap::new();
+        let mut terminal_refunds = Vec::new();
+        let outstanding: Vec<(String, String)> = if checkpoint.is_some() {
             sqlx::query_as(
-                "SELECT refund_id,charge_id FROM stripe_reconciliation_pending_refunds
-                 WHERE environment=$1 AND merchant=$2",
+                "SELECT refund_id,capture_id FROM stripe_reconciliation_pending_refunds
+             WHERE environment=$1 AND merchant=$2 ORDER BY refund_id",
             )
             .bind(&self.environment)
             .bind(self.merchant().ok_or(Error::Disabled)?)
@@ -246,47 +246,48 @@ impl StripeProvider {
         } else {
             Vec::new()
         };
-        let mut refunds: BTreeMap<_, _> = refunds
+        let mut observed: BTreeMap<_, _> = refunds
             .into_iter()
             .map(|refund| (refund.id.clone(), refund))
             .collect();
-        let mut resolved_refunds = Vec::new();
-        for (id, charge) in tracked {
+        let mut refreshed_charges = BTreeSet::new();
+        for (id, capture) in outstanding {
             if !stripe_id(&id, "re_") {
                 return Err(Error::Unavailable);
             }
-            let refund = match refunds.remove(&id) {
-                Some(refund) => Some(refund),
-                None => self.lookup::<Refund>("refunds", &id).await?,
-            };
-            if let Some(refund) = refund {
-                if refund.id != id || refund.charge.as_deref() != Some(&charge) {
-                    return Err(Error::Unavailable);
-                }
-                if !matches!(refund.status.as_str(), "pending" | "requires_action") {
-                    resolved_refunds.push(id.clone());
-                }
-                refunds.insert(id, refund);
+            // Fetch the current object even when a checkpointed list contains
+            // its earlier pending status.
+            let refund = self
+                .lookup::<Refund>("refunds", &id)
+                .await?
+                .ok_or(Error::Unavailable)?;
+            if refund.id != id || refund.charge.as_deref() != Some(&capture) {
+                return Err(Error::Unavailable);
             }
+            if refund.status == "succeeded" {
+                refreshed_charges.insert(capture);
+            }
+            observed.insert(id, refund);
         }
-
-        let mut facts = BTreeMap::new();
-        let mut refund_charges = BTreeSet::new();
-        let mut pending_refunds = BTreeMap::new();
-        for refund in refunds.into_values() {
+        for (id, refund) in observed {
             match refund.status.as_str() {
-                "succeeded" | "pending" | "requires_action" => {
+                "succeeded" => {
+                    refund_charges.insert(
+                        refund
+                            .charge
+                            .filter(|id| stripe_id(id, "ch_"))
+                            .ok_or(Error::Unavailable)?,
+                    );
+                    terminal_refunds.push(id);
+                }
+                "pending" | "requires_action" => {
                     let charge = refund
                         .charge
                         .filter(|id| stripe_id(id, "ch_"))
                         .ok_or(Error::Unavailable)?;
-                    if refund.status == "succeeded" {
-                        refund_charges.insert(charge);
-                    } else {
-                        pending_refunds.insert(refund.id, charge);
-                    }
+                    pending_refunds.insert(id, charge);
                 }
-                "failed" | "canceled" => {}
+                "failed" | "canceled" => terminal_refunds.push(id),
                 _ => return Err(Error::Unavailable),
             }
         }
@@ -294,7 +295,7 @@ impl StripeProvider {
             if let Some(fact) = self.charge_fact(charge, "charge")? {
                 facts.insert(("charge", charge.id.clone()), fact);
             }
-            if refund_charges.remove(&charge.id) {
+            if !refreshed_charges.contains(&charge.id) && refund_charges.remove(&charge.id) {
                 let fact = self
                     .charge_fact(charge, "refund")?
                     .ok_or(Error::Unavailable)?;
@@ -305,10 +306,12 @@ impl StripeProvider {
         // in the window selects its charge even when the capture is older.
         for charge in refund_charges {
             let key = ("refund", charge);
-            let fact = self
-                .lookup_fact_in_window(&key, checkpoint)
-                .await?
-                .ok_or(Error::Unavailable)?;
+            let fact = if refreshed_charges.contains(&key.1) {
+                self.lookup_fact(&key).await?
+            } else {
+                self.lookup_fact_in_window(&key, checkpoint).await?
+            }
+            .ok_or(Error::Unavailable)?;
             facts.insert(key, fact);
         }
         for dispute in disputes {
@@ -318,10 +321,10 @@ impl StripeProvider {
             let id = payout.id.clone();
             facts.insert(("payout", id), self.payout_fact(payout, checkpoint).await?);
         }
-        Ok(ProviderScan {
+        Ok(ProviderFacts {
             facts,
             pending_refunds,
-            resolved_refunds,
+            terminal_refunds,
         })
     }
 

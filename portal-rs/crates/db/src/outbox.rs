@@ -115,7 +115,17 @@ pub async fn claim_with_coin_refund_scope(
         sqlx::query(
             "WITH exhausted AS (
            SELECT id FROM outbox WHERE state = 'running' AND leased_until <= now()
-             AND attempts >= max_attempts AND NOT (kind = ANY($2)) ORDER BY leased_until
+             AND attempts >= max_attempts AND NOT (kind = ANY($2))
+             AND ($3::text IS NULL OR kind <> 'payments.coin_refund' OR EXISTS (
+                 SELECT FROM coin_purchase_orders purchase
+                 WHERE purchase.id = CASE WHEN pg_input_is_valid(outbox.idempotency_key, 'uuid')
+                                          THEN outbox.idempotency_key::uuid END
+                   AND purchase.environment = $3
+                   AND ($4::text IS NULL OR EXISTS (
+                       SELECT FROM stripe_capture_evidence c WHERE c.order_id=purchase.id
+                         AND c.environment=$3 AND c.merchant=$4
+                   ))
+             )) ORDER BY leased_until
            FOR UPDATE SKIP LOCKED LIMIT $1
          )
          UPDATE outbox o SET state = 'dead', leased_until = NULL,
@@ -124,6 +134,8 @@ pub async fn claim_with_coin_refund_scope(
         )
         .bind(batch)
         .bind(disabled)
+        .bind(refund_scope.map(|scope| scope.environment.as_str()))
+        .bind(refund_scope.and_then(|scope| scope.merchant.as_deref()))
         .execute(&mut *tx)
         .await?;
         let rows: Vec<(Uuid, String, String, i32)> = sqlx::query_as(
