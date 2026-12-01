@@ -1101,6 +1101,9 @@ struct QualifiedRemote {
     fail_first: Option<Timeout>,
     refund_conflict: bool,
     lose_refund_response: bool,
+    refund_read_visible: AtomicBool,
+    fail_refund_before_post: AtomicBool,
+    dispute_rejection: bool,
     empty_refund_list: bool,
     external_refunded: AtomicBool,
     external_refund_amount: Option<i64>,
@@ -1124,6 +1127,27 @@ struct RemoteState {
 }
 
 impl Transport for QualifiedRemote {
+    fn send_refund(&self, request: Request<String>) -> transport::RefundReply<'_> {
+        Box::pin(async move {
+            if self.fail_refund_before_post.load(Ordering::SeqCst) {
+                return Err(Error::Unavailable.into());
+            }
+            if self.dispute_rejection {
+                let key = request.headers()["idempotency-key"]
+                    .to_str()
+                    .map_err(|_| Error::InvalidInput)?
+                    .to_owned();
+                self.state
+                    .lock()
+                    .map_err(|_| Error::Unavailable)?
+                    .refunds
+                    .push((key, 199));
+                return Err(RefundPostError::DisputedCharge);
+            }
+            Ok(self.send(request).await?)
+        })
+    }
+
     fn send(&self, request: Request<String>) -> Reply<'_> {
         Box::pin(async move {
             let reply = match request.uri().path() {
@@ -1182,7 +1206,8 @@ impl Transport for QualifiedRemote {
                     } else {
                         Vec::new()
                     };
-                    if self.external_refunded.load(Ordering::SeqCst)
+                    if (self.external_refunded.load(Ordering::SeqCst)
+                        || self.refund_read_visible.load(Ordering::SeqCst))
                         && let Some(mut refund) = state.successful_refund.clone()
                     {
                         refund["charge"] = json!(charge);
@@ -3252,4 +3277,554 @@ async fn bind_qualified_order(h: &Harness, order: &CoinOrder, live: bool) -> Tes
     binding["livemode"] = json!(live);
     h.deliver(&binding, StatusCode::OK).await?;
     Ok(())
+}
+
+async fn captured_refund_order(h: &Harness, name: &str) -> TestResult<CoinOrder> {
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    bind_qualified_order(h, &order, true).await?;
+    h.deliver(
+        &charge_capture(&order, name, webhook::now()?, authenticated_card()),
+        StatusCode::OK,
+    )
+    .await?;
+    Ok(order)
+}
+
+fn refund_dispatch(
+    h: &Harness,
+    provider: &StripeProvider,
+    enabled: bool,
+) -> crate::refund_policy::Dispatch {
+    crate::refund_policy::Dispatch::for_checkout(
+        h.pool.clone(),
+        provider.environment.clone(),
+        Some(provider.clone()),
+    )
+    .with_recovery_flags(|key| (key == "OTERYN_REFUNDS_ENABLED").then(|| enabled.to_string()))
+}
+
+async fn assert_refund_job(
+    h: &Harness,
+    booking: &crate::refund_policy::Refund,
+    job: &oteryn_db::outbox::Job,
+    expected_state: &str,
+    reserved: bool,
+    disposition: Option<&str>,
+) -> TestResult {
+    let row: (String, i32, bool, Option<String>) = sqlx::query_as(
+        "SELECT state,attempts,
+                EXISTS(SELECT FROM wallet_incoming_capacity WHERE id=$2),
+                (SELECT action FROM audit_log WHERE request_id=$2 AND action IN (
+                    'coin_purchase.refund_dispatched','coin_purchase.refund_refused','coin_purchase.refund_superseded'))
+         FROM outbox WHERE id=$1",
+    )
+    .bind(job.id)
+    .bind(booking.request_id)
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(
+        row,
+        (
+            expected_state.into(),
+            job.attempts,
+            reserved,
+            disposition.map(str::to_owned)
+        )
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_refunds_disabled_reads_pending_expired_and_dead_jobs() -> TestResult {
+    use oteryn_db::outbox::{self, Cleanup};
+
+    for state in ["pending", "running", "dead"] {
+        let remote = Arc::new(QualifiedRemote {
+            lose_refund_response: true,
+            ..Default::default()
+        });
+        let (h, provider) = Harness::qualified(remote.clone()).await?;
+        let order = captured_refund_order(&h, "lost_response_capture").await?;
+        let booking = h
+            .coins
+            .refund_order(h.payer, order.order_id, Uuid::now_v7(), 40)
+            .await?;
+        let jobs = outbox::claim(&h.pool, 5, 60).await?;
+        assert_eq!(jobs.len(), 1);
+        let job = &jobs[0];
+
+        assert!(matches!(
+            refund_dispatch(&h, &provider, true).deliver(job).await,
+            Err(Error::Unavailable)
+        ));
+        remote.refund_read_visible.store(true, Ordering::SeqCst);
+
+        let recovery = refund_dispatch(&h, &provider, false);
+        recovery.clean().await?;
+        assert_refund_job(&h, &booking, job, "running", true, None).await?;
+        assert_eq!(
+            remote
+                .state
+                .lock()
+                .map_err(|_| "remote fixture lock")?
+                .refund_reads,
+            1
+        );
+        sqlx::query(
+            "UPDATE outbox SET state=$2,run_after=now(),
+                 leased_until=CASE WHEN $2='running' THEN now()-interval '1 second' END WHERE id=$1",
+        ).bind(job.id).bind(state).execute(&h.pool).await?;
+
+        assert!(
+            outbox::claim_excluding_with_deadline(
+                &h.pool,
+                5,
+                60,
+                std::time::Duration::from_secs(5),
+                &[crate::refund_policy::JOB_KIND.into()],
+            )
+            .await?
+            .is_empty()
+        );
+        let (left, right) = tokio::join!(recovery.clean(), recovery.clean());
+        left?;
+        right?;
+        assert_refund_job(
+            &h,
+            &booking,
+            job,
+            "done",
+            false,
+            Some("coin_purchase.refund_dispatched"),
+        )
+        .await?;
+        refund_dispatch(&h, &provider, true).deliver(job).await?;
+        recovery.clean().await?;
+        h.assert_state(&order, OrderState::Paid, 60).await?;
+        {
+            let recorded = remote.state.lock().map_err(|_| "remote fixture lock")?;
+            assert_eq!(
+                recorded.refunds,
+                [(format!("refund:{}", booking.intent), 199)]
+            );
+            assert_eq!(recorded.refund_reads, 2);
+        }
+        h.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_dead_refund_retries_original_key_and_legacy_metadata_within_window() -> TestResult
+{
+    use oteryn_db::outbox::{self, Cleanup};
+
+    for legacy in [false, true] {
+        let remote = Arc::new(QualifiedRemote {
+            empty_refund_list: true,
+            fail_refund_before_post: AtomicBool::new(true),
+            ..Default::default()
+        });
+        let (h, provider) = Harness::qualified(remote.clone()).await?;
+        let order = captured_refund_order(&h, "crash_capture").await?;
+        let booking = h
+            .coins
+            .refund_order(h.payer, order.order_id, Uuid::now_v7(), 40)
+            .await?;
+        sqlx::query("UPDATE outbox SET attempts=max_attempts-1 WHERE kind=$1")
+            .bind(crate::refund_policy::JOB_KIND)
+            .execute(&h.pool)
+            .await?;
+        // Older workers recorded the attempt without sending refund metadata.
+        if legacy {
+            sqlx::query(
+                "INSERT INTO audit_log(action,target,before,after,request_id)
+                 VALUES('coin_purchase.refund_attempted',$1,'null','null',$2)",
+            )
+            .bind(booking.order.to_string())
+            .bind(booking.request_id)
+            .execute(&h.pool)
+            .await?;
+        }
+        let jobs = outbox::claim(&h.pool, 5, 60).await?;
+        assert_eq!(jobs.len(), 1);
+        let job = &jobs[0];
+        assert!(matches!(
+            refund_dispatch(&h, &provider, true).deliver(job).await,
+            Err(Error::Unavailable)
+        ));
+        sqlx::query("UPDATE outbox SET leased_until=now() WHERE id=$1")
+            .bind(job.id)
+            .execute(&h.pool)
+            .await?;
+        assert!(outbox::claim(&h.pool, 5, 60).await?.is_empty());
+        remote
+            .fail_refund_before_post
+            .store(false, Ordering::SeqCst);
+
+        if legacy {
+            // The expired worker cannot POST, even if it wakes before recovery.
+            assert!(matches!(
+                refund_dispatch(&h, &provider, true).deliver(job).await,
+                Err(Error::Unavailable)
+            ));
+            assert!(
+                remote
+                    .state
+                    .lock()
+                    .map_err(|_| "remote fixture lock")?
+                    .refunds
+                    .is_empty()
+            );
+        }
+
+        let recovery = refund_dispatch(&h, &provider, true);
+        let peer = refund_dispatch(&h, &provider, true);
+        let (left, right) = tokio::join!(recovery.clean(), peer.clean());
+        left?;
+        right?;
+        assert_refund_job(
+            &h,
+            &booking,
+            job,
+            "done",
+            false,
+            Some("coin_purchase.refund_dispatched"),
+        )
+        .await?;
+        let markers: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE request_id=$1 AND action='coin_purchase.refund_attempted'",
+        ).bind(booking.request_id).fetch_one(&h.pool).await?;
+        assert_eq!(markers, 1);
+        {
+            let recorded = remote.state.lock().map_err(|_| "remote fixture lock")?;
+            assert_eq!(
+                recorded.refunds,
+                [(format!("refund:{}", booking.intent), 199)]
+            );
+            assert_eq!(
+                recorded.refund_tag,
+                (!legacy).then(|| booking.request_id.to_string())
+            );
+        }
+        h.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_dead_refund_past_idempotency_window_stays_read_only() -> TestResult {
+    use oteryn_db::outbox::{self, Cleanup};
+
+    let remote = Arc::new(QualifiedRemote {
+        empty_refund_list: true,
+        ..Default::default()
+    });
+    let (h, provider) = Harness::qualified(remote.clone()).await?;
+    let order = captured_refund_order(&h, "old_attempt_capture").await?;
+    let booking = h
+        .coins
+        .refund_order(h.payer, order.order_id, Uuid::now_v7(), 40)
+        .await?;
+    sqlx::query(
+        "INSERT INTO audit_log(action,target,before,after,request_id,created_at)
+         VALUES('coin_purchase.refund_attempted',$1,'null','{\"tagged\":true}',$2,now()-interval '23 hours')",
+    ).bind(booking.order.to_string()).bind(booking.request_id).execute(&h.pool).await?;
+    let jobs = outbox::claim(&h.pool, 5, 60).await?;
+    assert_eq!(jobs.len(), 1);
+    let job = &jobs[0];
+    sqlx::query("UPDATE outbox SET state='dead',leased_until=NULL WHERE id=$1")
+        .bind(job.id)
+        .execute(&h.pool)
+        .await?;
+    assert_eq!(
+        refund_dispatch(&h, &provider, true).clean().await,
+        Err(Error::Unavailable.to_string())
+    );
+    assert_refund_job(&h, &booking, job, "dead", true, None).await?;
+    assert!(
+        remote
+            .state
+            .lock()
+            .map_err(|_| "remote fixture lock")?
+            .refunds
+            .is_empty()
+    );
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_lost_dispute_and_unpaid_refund_settle_together() -> TestResult {
+    use oteryn_db::outbox::{self, Cleanup};
+
+    for (full, reject) in [(false, true), (true, false)] {
+        let remote = Arc::new(QualifiedRemote {
+            empty_refund_list: true,
+            dispute_rejection: reject,
+            refund_conflict: !reject,
+            ..Default::default()
+        });
+        let (h, provider) = Harness::qualified(remote.clone()).await?;
+        let order = captured_refund_order(&h, "disputed_capture").await?;
+        let booking = h
+            .coins
+            .refund_order(h.payer, order.order_id, Uuid::now_v7(), 40)
+            .await?;
+        let jobs = outbox::claim(&h.pool, 5, 60).await?;
+        assert_eq!(jobs.len(), 1);
+        let job = &jobs[0];
+        let dispatch = refund_dispatch(&h, &provider, true);
+        assert!(matches!(
+            dispatch.deliver(job).await,
+            Err(Error::Unavailable)
+        ));
+        let mut loss = partial_reversal(&order, "unpaid_lost", true, webhook::now()?, true);
+        loss["data"]["object"]["amount"] = json!(if full { 499 } else { 125 });
+        // Another capture cannot supply loss evidence for this refund.
+        let mut wrong = loss.clone();
+        wrong["id"] = json!("evt_wrong_loss");
+        wrong["data"]["object"]["charge"] = json!("ch_other");
+        h.deliver(&wrong, StatusCode::ACCEPTED).await?;
+        assert!(matches!(
+            dispatch.deliver(job).await,
+            Err(Error::Unavailable)
+        ));
+        assert_refund_job(&h, &booking, job, "running", true, None).await?;
+
+        h.deliver(&loss, StatusCode::ACCEPTED).await?;
+        assert_eq!(h.journal_status("evt_unpaid_lost").await?, "pending");
+        h.assert_state(&order, OrderState::Paid, 60).await?;
+        sqlx::query("UPDATE outbox SET state='dead',leased_until=NULL,run_after=now() WHERE id=$1")
+            .bind(job.id)
+            .execute(&h.pool)
+            .await?;
+        let recovery = refund_dispatch(&h, &provider, false);
+        if !full {
+            // A failure after the refund disposition must roll back both it
+            // and the dispute's Wallet effects.
+            sqlx::raw_sql(
+                "CREATE FUNCTION fail_capture_reversal() RETURNS trigger LANGUAGE plpgsql AS
+                 $$ BEGIN RAISE EXCEPTION 'fixture reversal insert failure'; END $$;
+                 CREATE TRIGGER fail_capture_reversal BEFORE INSERT ON coin_capture_reversals
+                 FOR EACH ROW EXECUTE FUNCTION fail_capture_reversal();",
+            )
+            .execute(&h.pool)
+            .await?;
+            assert_eq!(
+                recovery.clean().await,
+                Err("database operation failed".into())
+            );
+            assert_eq!(h.journal_status("evt_unpaid_lost").await?, "pending");
+            assert_refund_job(&h, &booking, job, "dead", true, None).await?;
+            h.assert_state(&order, OrderState::Paid, 60).await?;
+            sqlx::query("DROP TRIGGER fail_capture_reversal ON coin_capture_reversals")
+                .execute(&h.pool)
+                .await?;
+            sqlx::query("UPDATE outbox SET run_after=now() WHERE id=$1")
+                .bind(job.id)
+                .execute(&h.pool)
+                .await?;
+        }
+        recovery.clean().await?;
+        let (state, balance, disposition) = if full {
+            (OrderState::Chargeback, 0, "coin_purchase.refund_superseded")
+        } else {
+            (OrderState::Paid, 75, "coin_purchase.refund_refused")
+        };
+        h.assert_state(&order, state, balance).await?;
+        assert_refund_job(&h, &booking, job, "done", false, Some(disposition)).await?;
+        assert_eq!(h.journal_status("evt_unpaid_lost").await?, "applied");
+        h.deliver(&loss, StatusCode::OK).await?;
+        dispatch.deliver(job).await?;
+        h.assert_state(&order, state, balance).await?;
+        assert_eq!(
+            remote
+                .state
+                .lock()
+                .map_err(|_| "remote fixture lock")?
+                .refunds
+                .len(),
+            2
+        );
+        h.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_external_and_voluntary_refunds_close_capture_and_repair_older_payouts()
+-> TestResult {
+    use oteryn_db::outbox::{self, Cleanup};
+
+    let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    let order = captured_refund_order(&h, "combined_capture").await?;
+    let mut notice = partial_reversal(&order, "combined_external", false, webhook::now()?, true);
+    notice["data"]["object"]["amount_refunded"] = json!(250);
+    h.deliver(&notice, StatusCode::OK).await?;
+    h.assert_state(&order, OrderState::Paid, 50).await?;
+    let booking = h
+        .coins
+        .refund_order(h.payer, order.order_id, Uuid::now_v7(), 50)
+        .await?;
+    assert_eq!(booking.amount.minor_units, 249);
+    let jobs = outbox::claim(&h.pool, 5, 60).await?;
+    assert_eq!(jobs.len(), 1);
+    let job = &jobs[0];
+    let dispatch = refund_dispatch(&h, &provider, true);
+    dispatch.deliver(job).await?;
+    assert!(outbox::finish(&h.pool, job, None, false).await?);
+    h.assert_state(&order, OrderState::Refunded, 0).await?;
+    let assert_intent = || async {
+        let state: String = sqlx::query_scalar("SELECT state FROM payment_intents WHERE id=$1")
+            .bind(booking.intent)
+            .fetch_one(&h.pool)
+            .await?;
+        assert_eq!(state, "refunded");
+        Ok::<(), Box<dyn std::error::Error>>(())
+    };
+    assert_intent().await?;
+    let (app, cookie) = checkout_browser(&h.pool, h.coins.clone(), h.payer).await?;
+    let app = app.merge(crate::account::router(
+        h.pool.clone(),
+        crate::account::Flags {
+            panel_premium_payments: true,
+        },
+    ));
+    let path = checkout_path(order.order_id);
+    let receipt: Uuid = sqlx::query_scalar("SELECT id FROM invoices WHERE intent_id=$1")
+        .bind(booking.intent)
+        .fetch_one(&h.pool)
+        .await?;
+    for (lang, label) in [("en", "Refunded"), ("pl", "Zwrócona")] {
+        for url in [
+            format!("/{lang}/panel/payments"),
+            format!("{path}?lang={lang}"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(url)
+                        .header("cookie", &cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+            assert!(html.contains(label), "{lang}: {html}");
+            assert!(!html.contains("name=\"refund_request\""));
+            assert!(!html.contains(&format!("href=\"{path}\"")));
+        }
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/{lang}/panel/payments/receipts/{receipt}"))
+                    .header("cookie", &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    notice["id"] = json!("evt_combined_full");
+    notice["data"]["object"]["amount_refunded"] = json!(499);
+    assert_eq!(
+        h.deliver(&notice, StatusCode::OK).await?["outcome"],
+        "ignored"
+    );
+    let wallet_entries = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM wallet_entries WHERE account_id=$1")
+            .bind(h.payer)
+            .fetch_one(&h.pool)
+            .await
+    };
+    let before = wallet_entries().await?;
+
+    // The predecessor had a durable payout and an acknowledged notice, but
+    // projected the state by comparing the booked coins to the original lot.
+    let old_projection = || async {
+        sqlx::query("UPDATE payment_intents SET state='succeeded' WHERE id=$1")
+            .bind(booking.intent)
+            .execute(&h.pool)
+            .await?;
+        sqlx::query("UPDATE coin_purchase_orders SET state='paid',code=$2 WHERE id=$1")
+            .bind(order.order_id)
+            .bind(crate::refund_policy::PARTIAL_CODE)
+            .execute(&h.pool)
+            .await?;
+        Ok::<(), sqlx::Error>(())
+    };
+    old_projection().await?;
+    let mut late = notice.clone();
+    late["id"] = json!("evt_combined_late");
+    assert_eq!(
+        h.deliver(&late, StatusCode::OK).await?["outcome"],
+        "applied"
+    );
+    assert_intent().await?;
+    old_projection().await?;
+    sqlx::query("UPDATE coin_purchase_orders SET review_required=true WHERE id=$1")
+        .bind(order.order_id)
+        .execute(&h.pool)
+        .await?;
+    refund_dispatch(&h, &provider, false).clean().await?;
+    h.assert_state(&order, OrderState::Refunded, 0).await?;
+    assert_intent().await?;
+    let repaired = h.coins.order(h.payer, order.request_id).await?;
+    assert!(repaired.review_required);
+    assert_eq!(repaired.code, OrderState::Refunded.code());
+    h.deliver(&notice, StatusCode::OK).await?;
+    dispatch.deliver(job).await?;
+    assert_eq!(wallet_entries().await?, before);
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_refund_flag_gates_localized_checkout_and_direct_submission() -> TestResult {
+    let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    let order = captured_refund_order(&h, "flag_boundary_capture").await?;
+    let disabled = Arc::new(CoinPurchases::with_stripe(
+        h.pool.clone(),
+        settings(&provider)?,
+        provider,
+        Arc::new(settlement::Host(h.pool.clone())),
+    ));
+    for (service, enabled) in [(disabled, false), (h.coins.clone(), true)] {
+        assert_eq!(service.refunds_enabled(), enabled);
+        let (app, cookie) = checkout_browser(&h.pool, service, h.payer).await?;
+        let (_, session) = cookie.split_once('=').ok_or("session cookie")?;
+        let csrf: String = sqlx::query_scalar(
+            "SELECT csrf_token FROM web_sessions WHERE account_id=$1 AND id_hash=sha256(convert_to($2,'UTF8'))",
+        ).bind(h.payer).bind(session).fetch_one(&h.pool).await?;
+        for (lang, label) in [("en", "Request refund"), ("pl", "Złóż wniosek o zwrot")] {
+            let path = format!("{}?lang={lang}", checkout_path(order.order_id));
+            let page = app
+                .clone()
+                .oneshot(
+                    Request::get(&path)
+                        .header("cookie", &cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(page.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(page.into_body(), 65536).await?.to_vec())?;
+            assert_eq!(html.contains(label), enabled);
+            if !enabled {
+                let post = Request::post(&path)
+                    .header("host", "oteryn.example")
+                    .header("origin", ORIGIN)
+                    .header("cookie", &cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "_csrf={csrf}&action=refund&coins=40&refund_request={}",
+                        Uuid::now_v7(),
+                    )))?;
+                assert_eq!(
+                    app.clone().oneshot(post).await?.status(),
+                    StatusCode::NOT_FOUND
+                );
+            }
+        }
+    }
+    h.assert_state(&order, OrderState::Paid, 100).await?;
+    h.close().await
 }

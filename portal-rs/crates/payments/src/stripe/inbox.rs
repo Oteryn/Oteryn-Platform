@@ -421,7 +421,8 @@ impl Service {
         // Commit verified evidence before applying it. A database or authority
         // failure during application cannot lose the provider delivery.
         tx.commit().await?;
-        self.process_event(merchant, &journal.event_id, false).await
+        self.process_event(merchant, &journal.event_id, false, None)
+            .await
     }
 
     pub(super) async fn recover_event(&self, merchant: &str) -> Result<(), Error> {
@@ -456,7 +457,7 @@ impl Service {
             {
                 result?;
             }
-            self.process_event(merchant, &event, true).await?;
+            self.process_event(merchant, &event, true, None).await?;
         }
         Ok(())
     }
@@ -466,6 +467,7 @@ impl Service {
         merchant: &str,
         id: &str,
         recover: bool,
+        loss_payout: Option<&(Uuid, RefundOutcome)>,
     ) -> Result<Delivery, Error> {
         let environment = &self.provider.environment;
         let mut tx = self.provider.pool.begin().await?;
@@ -497,7 +499,7 @@ impl Service {
         };
         let (outcome, missing_capture) = match &journal.effect {
             Some(effect) => {
-                self.apply_qualified(&mut tx, merchant, &journal, effect, expired)
+                self.apply_qualified(&mut tx, merchant, &journal, effect, expired, loss_payout)
                     .await?
             }
             None => (Some(Outcome::Ignored), false),
@@ -580,6 +582,7 @@ impl Service {
         event: &Journal,
         effect: &Effect,
         expired: bool,
+        loss_payout: Option<&(Uuid, RefundOutcome)>,
     ) -> Result<(Option<Outcome>, bool), Error> {
         let environment = &self.provider.environment;
         let order_id = match effect.action {
@@ -768,7 +771,18 @@ impl Service {
                 _ => return Err(Error::InvalidInput),
             };
             return self
-                .apply_capture_reversal(tx, merchant, event, &coin_event, phase, &effect.action)
+                .apply_capture_reversal(
+                    tx,
+                    merchant,
+                    event,
+                    &coin_event,
+                    phase,
+                    match &effect.action {
+                        Action::Refund { payout, .. } => payout.as_ref(),
+                        Action::Dispute(_) => loss_payout,
+                        _ => None,
+                    },
+                )
                 .await;
         }
         match self.coins.verified_webhook_in(tx, &coin_event).await {
@@ -801,7 +815,7 @@ impl Service {
         event: &Journal,
         coin_event: &CoinEvent,
         phase: CapturePhase<'_>,
-        action: &Action,
+        payout: Option<&(Uuid, RefundOutcome)>,
     ) -> Result<(Option<Outcome>, bool), Error> {
         let mut attempt = tx.begin().await?;
         // Link the shared reversal journal to the authenticated inbox digest
@@ -820,15 +834,7 @@ impl Service {
         .await?;
         match self
             .coins
-            .capture_reversal_with_payout_in(
-                &mut attempt,
-                coin_event,
-                phase,
-                match action {
-                    Action::Refund { payout, .. } => payout.as_ref(),
-                    _ => None,
-                },
-            )
+            .capture_reversal_with_payout_in(&mut attempt, coin_event, phase, payout)
             .await
         {
             Ok(outcome) => {
@@ -1076,6 +1082,55 @@ pub(crate) struct RefundReadback {
 }
 
 impl StripeProvider {
+    /// Replay a bound signed loss with the booking's disposition in the same
+    /// transaction. The caller has excluded an attributable refund by readback.
+    pub(crate) async fn apply_unpaid_dispute(
+        &self,
+        capture: &RefundReadback,
+        refund: &crate::refund_policy::Refund,
+        refused: bool,
+    ) -> Result<bool, Error> {
+        let merchant = self.merchant().ok_or(Error::Disabled)?;
+        let loss: Option<(String, bool)> = sqlx::query_as(
+            "SELECT event_id,(effect->'amount'->>'minor_units')::bigint=$6
+             FROM stripe_verified_events WHERE environment=$1 AND merchant=$2
+               AND outcome IN ('pending','review')
+               AND effect->>'payment_intent'=$3 AND effect->'action'->'Dispute'->>'capture'=$4
+               AND effect->'action'->'Dispute'->>'status'='lost'
+               AND effect->'amount'->>'currency'=$5
+               AND (effect->'amount'->>'minor_units')::bigint BETWEEN 1 AND $6
+               AND ($7 OR (effect->'amount'->>'minor_units')::bigint=$6)
+             ORDER BY (effect->'action'->'Dispute'->>'timestamp')::bigint DESC,event_id
+             LIMIT 1",
+        )
+        .bind(&self.environment)
+        .bind(merchant)
+        .bind(&capture.payment_intent)
+        .bind(&capture.capture_id)
+        .bind(&refund.amount.currency)
+        .bind(capture.principal)
+        .bind(refused)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((event, full)) = loss else {
+            return Ok(false);
+        };
+        let evidence = scoped_event_id(&self.environment, merchant, &event)?;
+        let outcome = if full {
+            RefundOutcome::Superseded(evidence)
+        } else {
+            RefundOutcome::Refused(evidence)
+        };
+        let service = self.refund_readback_service();
+        let delivery = service
+            .process_event(merchant, &event, true, Some(&(refund.request_id, outcome)))
+            .await?;
+        if matches!(delivery, Delivery::Queued { .. }) {
+            return Err(Error::Unavailable);
+        }
+        crate::refund_policy::payout_settled(&self.pool, refund.request_id).await
+    }
+
     /// Send authoritative cumulative refund readback through the same journal and
     /// transaction as signed refunds. This event namespace is local only.
     pub(crate) async fn apply_refund_readback(
@@ -1086,20 +1141,7 @@ impl StripeProvider {
         outcome: RefundOutcome,
     ) -> Result<(), Error> {
         let merchant = self.merchant().ok_or(Error::Disabled)?;
-        let service = Service {
-            provider: self.clone(),
-            coins: std::sync::Arc::new(crate::coin_store::CoinPurchases::with_stripe(
-                self.pool.clone(),
-                crate::coin::CoinSettings {
-                    enabled: true,
-                    environment: self.environment.clone(),
-                    origin: String::new(),
-                    packages: Vec::new(),
-                },
-                self.clone(),
-                std::sync::Arc::new(super::settlement::Host(self.pool.clone())),
-            )),
-        };
+        let service = self.refund_readback_service();
         let effect = Effect {
             payment_intent: Some(capture.payment_intent),
             amount: Amount {
@@ -1125,6 +1167,22 @@ impl StripeProvider {
                 ..
             } => Ok(()),
             _ => Err(Error::Unavailable),
+        }
+    }
+    fn refund_readback_service(&self) -> Service {
+        Service {
+            provider: self.clone(),
+            coins: std::sync::Arc::new(crate::coin_store::CoinPurchases::with_stripe(
+                self.pool.clone(),
+                crate::coin::CoinSettings {
+                    enabled: true,
+                    environment: self.environment.clone(),
+                    origin: String::new(),
+                    packages: Vec::new(),
+                },
+                self.clone(),
+                std::sync::Arc::new(super::settlement::Host(self.pool.clone())),
+            )),
         }
     }
 }

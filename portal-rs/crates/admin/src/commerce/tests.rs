@@ -4219,3 +4219,137 @@ async fn postgres_configured_commerce_refunds_verified_uncredited_sandbox_orders
     assert_eq!(h.count("coin_purchase_reversals").await, 0);
     h.close().await;
 }
+
+#[tokio::test]
+async fn postgres_approved_browser_refund_dispatches_after_maturity_is_disabled()
+-> Result<(), Box<dyn std::error::Error>> {
+    approved_credited_refund_dispatches_after_maturity_is_disabled(true).await
+}
+
+#[tokio::test]
+async fn postgres_approved_native_test_refund_dispatches_after_maturity_is_disabled()
+-> Result<(), Box<dyn std::error::Error>> {
+    approved_credited_refund_dispatches_after_maturity_is_disabled(false).await
+}
+
+async fn approved_credited_refund_dispatches_after_maturity_is_disabled(
+    browser: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const CHILD: &str = "OTERYN_COMMERCE_REFUND_MATURITY_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let module = module_path!().split_once("::").ok_or("test module")?.1;
+        let test = if browser {
+            "postgres_approved_browser_refund_dispatches_after_maturity_is_disabled"
+        } else {
+            "postgres_approved_native_test_refund_dispatches_after_maturity_is_disabled"
+        };
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", &format!("{module}::{test}"), "--nocapture"])
+            .env(CHILD, "1")
+            .env("OTERYN_ENV", "testing")
+            .env("OTERYN_COIN_MATURITY_ENABLED", "false")
+            .env("OTERYN_WALLET_ENABLED", "true")
+            .env("OTERYN_SHOP_TEST_PAYMENTS_ENABLED", "true")
+            .env("PORTAL_COIN_PURCHASES_ENABLED", "true")
+            .env("PORTAL_PAYMENTS_PROVIDER_WEBHOOK_ENABLED", "true")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let h = Harness::new()
+        .await
+        .ok_or("PostgreSQL fixture unavailable")?;
+    let (operation, payment) = queued_refund(&h).await;
+    // A pre-existing credit admitted with browser reversals enabled, and
+    // a staff approval retained by the new worker after its restart.
+    let receipt = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO invoices(id,intent_id,account_id,amount,currency) VALUES($1,$2,$3,100,'PLN')",
+    )
+    .bind(receipt)
+    .bind(payment)
+    .bind(h.target)
+    .execute(&h.pool)
+    .await?;
+    if browser {
+        sqlx::query(
+            "INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency,
+                 payment_intent_id,intended_payment_intent_id)
+             VALUES($1,$2,'fixture-package',25,100,'PLN',$1,$1)",
+        )
+        .bind(payment).bind(h.target).execute(&h.pool).await?;
+    } else {
+        sqlx::query(
+            "WITH quote AS (
+                 INSERT INTO coin_purchase_quotes
+                    (id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at)
+                 VALUES(uuidv7(),$2,uuidv7(),25,100,'PLN',2,'testing',now()) RETURNING id,package_id
+             )
+             INSERT INTO coin_purchase_orders
+                (id,payer_account_id,request_id,quote_id,package_id,coins,minor_units,currency,exponent,
+                 environment,payment_intent_id,state,code,receipt_id)
+             SELECT uuidv7(),$2,uuidv7(),id,package_id,25,100,'PLN',2,'testing',$1,'paid','COIN_ORDER_PAID',$3
+             FROM quote",
+        )
+        .bind(payment).bind(h.target).bind(receipt).execute(&h.pool).await?;
+    }
+    sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES($1) ON CONFLICT DO NOTHING")
+        .bind(h.target)
+        .execute(&h.pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO wallet_operations(id,kind,account_id,amount,reference_id,reason)
+         VALUES($1,'top_up',$2,25,$2,'wallet-top-up:' || $1::text)",
+    )
+    .bind(payment)
+    .bind(h.target)
+    .execute(&h.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO wallet_entries(id,operation_id,account_id,available_delta,reserved_delta)
+         VALUES(uuidv7(),$1,$2,25,0)",
+    )
+    .bind(payment)
+    .bind(h.target)
+    .execute(&h.pool)
+    .await?;
+
+    let adapter = h.effects().payments;
+    let stub = RefundStub::default();
+    let mut tx = h.pool.begin().await?;
+    assert!(matches!(
+        adapter
+            .inspect(&mut tx, &request(payment, Command::Refund))
+            .await,
+        Err(Error::Conflict)
+    ));
+    tx.rollback().await?;
+
+    sqlx::query("UPDATE commerce_refunds SET amount=99 WHERE operation_id=$1")
+        .bind(operation)
+        .execute(&h.pool)
+        .await?;
+    assert!(matches!(
+        adapter.deliver_refund_with(&stub, &h.pool, operation).await,
+        Err(Error::Conflict)
+    ));
+    assert!(stub.keys().is_empty());
+    sqlx::query("UPDATE commerce_refunds SET amount=100 WHERE operation_id=$1")
+        .bind(operation)
+        .execute(&h.pool)
+        .await?;
+
+    adapter
+        .deliver_refund_with(&stub, &h.pool, operation)
+        .await?;
+    adapter
+        .deliver_refund_with(&stub, &h.pool, operation)
+        .await?;
+    assert_eq!(stub.keys(), vec![payment]);
+    assert_eq!(refund_row(&h, operation).await.0, "done");
+    assert_eq!(dispatched_audits(&h).await, 1);
+    h.close().await;
+    Ok(())
+}

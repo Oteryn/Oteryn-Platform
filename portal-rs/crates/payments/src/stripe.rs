@@ -21,6 +21,7 @@ use crate::{
     coin::{CoinSettings, checkout_path, parse_packages, valid_origin},
     core::identifier,
 };
+pub(crate) use transport::RefundPostError;
 use transport::{HttpTransport, Transport};
 
 pub(crate) const NAME: &str = "stripe";
@@ -233,6 +234,20 @@ impl StripeProvider {
         operation: Option<&str>,
         body: String,
     ) -> Result<T, Error> {
+        let request = self.build_request(method, resource, operation, body)?;
+        let result = sqlx::__rt::timeout(transport::DEADLINE, self.transport.send(request))
+            .await
+            .map_err(|_| Error::Unavailable)??;
+        serde_json::from_slice(&result).map_err(|_| Error::Unavailable)
+    }
+
+    fn build_request(
+        &self,
+        method: &str,
+        resource: &str,
+        operation: Option<&str>,
+        body: String,
+    ) -> Result<axum::http::Request<String>, Error> {
         let mut request = axum::http::Request::builder()
             .method(method)
             .uri(format!("https://api.stripe.com/v1/{resource}"))
@@ -248,10 +263,7 @@ impl StripeProvider {
             let value = operation.parse().map_err(|_| Error::InvalidInput)?;
             request.headers_mut().insert("idempotency-key", value);
         }
-        let result = sqlx::__rt::timeout(transport::DEADLINE, self.transport.send(request))
-            .await
-            .map_err(|_| Error::Unavailable)??;
-        serde_json::from_slice(&result).map_err(|_| Error::Unavailable)
+        Ok(request)
     }
 
     /// A completed Checkout can still settle asynchronously. An expired,
@@ -405,7 +417,7 @@ impl StripeProvider {
         intent_id: Uuid,
         amount: &Amount,
         request: Option<Uuid>,
-    ) -> Result<RefundOutcome, Error> {
+    ) -> Result<RefundOutcome, RefundPostError> {
         amount.validate()?;
         let intent: String = sqlx::query_scalar(
             "SELECT s.payment_intent FROM stripe_checkouts s
@@ -429,7 +441,8 @@ impl StripeProvider {
         .bind(&self.environment)
         .bind(&self.merchant)
         .fetch_optional(&self.pool)
-        .await?
+        .await
+        .map_err(Error::from)?
         .ok_or(Error::NotFound)?;
         if let Some(merchant) = &self.merchant {
             self.verify_merchant(merchant).await?;
@@ -444,11 +457,18 @@ impl StripeProvider {
             }
             fields.finish()
         };
-        let refund: Refund = self
-            .post("refunds", &format!("refund:{intent_id}"), body)
-            .await?;
+        let request = self.build_request(
+            "POST",
+            "refunds",
+            Some(&format!("refund:{intent_id}")),
+            body,
+        )?;
+        let bytes = sqlx::__rt::timeout(transport::DEADLINE, self.transport.send_refund(request))
+            .await
+            .map_err(|_| Error::Unavailable)??;
+        let refund: Refund = serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
         if !webhook::stripe_id(&refund.id, "re_") {
-            return Err(Error::Unavailable);
+            return Err(Error::Unavailable.into());
         }
         let id = refund.id.clone();
         let refund = if matches!(refund.status.as_str(), "pending" | "requires_action") {
@@ -461,12 +481,12 @@ impl StripeProvider {
             || !refund.currency.eq_ignore_ascii_case(&amount.currency)
             || refund.payment_intent != intent
         {
-            return Err(Error::Unavailable);
+            return Err(Error::Unavailable.into());
         }
         match refund.status.as_str() {
             "succeeded" => Ok(RefundOutcome::Paid(refund.id)),
             "failed" | "canceled" => Ok(RefundOutcome::Refused(refund.id)),
-            _ => Err(Error::Unavailable),
+            _ => Err(Error::Unavailable.into()),
         }
     }
 }
@@ -483,6 +503,12 @@ struct Refund {
     payment_intent: String,
 }
 
+pub(crate) enum RefundEvidence {
+    Settled(RefundOutcome),
+    Absent,
+    Ambiguous,
+}
+
 impl StripeProvider {
     /// Read the authenticated refund list for the captured charge. An
     /// untagged historical request is attributable only by its original
@@ -492,7 +518,7 @@ impl StripeProvider {
         capture: &RefundReadback,
         refund: &crate::refund_policy::Refund,
         tagged: bool,
-    ) -> Result<(i64, RefundOutcome), Error> {
+    ) -> Result<(i64, RefundEvidence), Error> {
         let merchant = self.merchant().ok_or(Error::Disabled)?;
         self.verify_merchant(merchant).await?;
         #[derive(Deserialize)]
@@ -567,16 +593,19 @@ impl StripeProvider {
                 let full = succeeded == capture.principal;
                 let outcome = match (own, ambiguous, last_success) {
                     (Some(RefundOutcome::Refused(reference)), _, _) if full => {
-                        RefundOutcome::Superseded(reference)
+                        RefundEvidence::Settled(RefundOutcome::Superseded(reference))
                     }
-                    (Some(outcome), _, _) => outcome,
-                    (None, false, Some(reference)) if full => RefundOutcome::Superseded(reference),
+                    (Some(outcome), _, _) => RefundEvidence::Settled(outcome),
+                    (None, false, Some(reference)) if full => {
+                        RefundEvidence::Settled(RefundOutcome::Superseded(reference))
+                    }
                     (None, false, Some(reference))
                         if succeeded > capture.principal - refund.amount.minor_units =>
                     {
-                        RefundOutcome::Refused(reference)
+                        RefundEvidence::Settled(RefundOutcome::Refused(reference))
                     }
-                    _ => return Err(Error::Unavailable),
+                    (None, false, _) => RefundEvidence::Absent,
+                    _ => RefundEvidence::Ambiguous,
                 };
                 return Ok((succeeded, outcome));
             }

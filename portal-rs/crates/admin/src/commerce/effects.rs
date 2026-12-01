@@ -465,7 +465,7 @@ impl TestPaymentAdapter {
         match intent.state {
             IntentState::Succeeded => self
                 .payments
-                .ensure_refundable_credit_in(&mut tx, &intent)
+                .ensure_approved_refundable_credit_in(&mut tx, &intent)
                 .await
                 .map_err(payment_error)?,
             IntentState::Refunded => {

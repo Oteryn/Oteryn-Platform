@@ -346,18 +346,37 @@ impl CoinPurchases {
         .bind(order.id)
         .fetch_one(&mut **tx)
         .await?;
+        let loss_payout = qualified && payout.is_some() && matches!(phase, CapturePhase::Lost(..));
+        if loss_payout {
+            // Validate the transition before disposing of the booking. Preserve
+            // the signed wait and its Wallet fence while custody is ambiguous.
+            if totals.advance(phase, minor)?.is_none() {
+                return Ok(Some(Outcome::Ignored));
+            }
+            if (minor < order.minor_units
+                && (1..order.minor_units).contains(&totals.refunded)
+                && !totals.dispute_debit_proven
+                && !matches!(phase, CapturePhase::Lost(_, true)))
+                || order.receipt_id.is_none()
+                || awaiting_game(tx, &order, &event.event_id).await?
+            {
+                return Ok(None);
+            }
+        }
         let voluntary = match crate::refund_policy::paid_refund_in(tx, order.id).await {
             Ok(voluntary) => voluntary,
             Err(Error::Unavailable)
                 if qualified
-                    && matches!(phase, CapturePhase::Refund)
-                    && (minor == order.minor_units || payout.is_some()) =>
+                    && (loss_payout
+                        || matches!(phase, CapturePhase::Refund)
+                            && (minor == order.minor_units || payout.is_some())) =>
             {
-                let needs_dispute_proof = minor < order.minor_units
+                let needs_dispute_proof = !loss_payout
+                    && minor < order.minor_units
                     && (1..order.minor_units).contains(&totals.disputed)
                     && !totals.dispute_debit_proven;
                 if needs_dispute_proof
-                    || awaiting_game(tx, &order, &event.event_id).await?
+                    || (!loss_payout && awaiting_game(tx, &order, &event.event_id).await?)
                     || !crate::refund_policy::resolve_reversal_refund_in(
                         tx,
                         order.id,
@@ -385,7 +404,13 @@ impl CoinPurchases {
             .saturating_add(voluntary_minor)
             .min(order.minor_units);
         if matches!(phase, CapturePhase::Refund) && minor <= known_refunded && !voluntary.absorbed {
-            return Ok(Some(Outcome::Ignored));
+            let applied = known_refunded == order.minor_units
+                && crate::refund_policy::mark_full_refund_in(tx, order.id, event.intent_id).await?;
+            return Ok(Some(if applied {
+                Outcome::Applied
+            } else {
+                Outcome::Ignored
+            }));
         }
         let first: Option<bool> =
             sqlx::query_scalar("SELECT partial FROM coin_purchase_reversals WHERE order_id=$1")
@@ -464,7 +489,7 @@ impl CoinPurchases {
         if ambiguous
             || (delta > 0
                 && (order.receipt_id.is_none()
-                    || awaiting_game(tx, &order, &event.event_id).await?))
+                    || (!loss_payout && awaiting_game(tx, &order, &event.event_id).await?)))
         {
             if matches!(phase, CapturePhase::Lost(..)) {
                 sqlx::query(

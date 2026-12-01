@@ -21,8 +21,33 @@ pub struct Payments<P, A> {
     provider: P,
     accounts: A,
     flags: PaymentFlags,
-    browser_refunds: bool,
-    native_refunds: bool,
+    browser_refunds: TestRefundRail,
+    native_refunds: TestRefundRail,
+}
+
+// Maturity gates new approvals. The environment, Wallet and test provider
+// switches continue to qualify both admission and settlement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TestRefundRail {
+    Disabled,
+    Existing,
+    Enabled,
+}
+
+impl TestRefundRail {
+    fn configured(qualified: bool) -> Self {
+        if !qualified {
+            Self::Disabled
+        } else if oteryn_wallet::coin_maturity_enabled() {
+            Self::Enabled
+        } else {
+            Self::Existing
+        }
+    }
+
+    fn permits(self, approved: bool) -> bool {
+        self == Self::Enabled || (self == Self::Existing && approved)
+    }
 }
 
 /// Discover the immutable intent owner before taking the intent row. Staff
@@ -56,8 +81,8 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             provider,
             accounts,
             flags,
-            browser_refunds: browser_refunds_enabled(),
-            native_refunds: native_test_refunds_enabled(),
+            browser_refunds: TestRefundRail::configured(browser_refund_rail_enabled()),
+            native_refunds: TestRefundRail::configured(native_test_refund_rail_enabled()),
         }
     }
 
@@ -251,6 +276,24 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
         db: &mut sqlx::PgConnection,
         intent: &Intent,
     ) -> Result<(), Error> {
+        self.ensure_refundable_credit(db, intent, false).await
+    }
+
+    /// Validate an already approved dispatch against its original receipt.
+    pub async fn ensure_approved_refundable_credit_in(
+        &self,
+        db: &mut sqlx::PgConnection,
+        intent: &Intent,
+    ) -> Result<(), Error> {
+        self.ensure_refundable_credit(db, intent, true).await
+    }
+
+    async fn ensure_refundable_credit(
+        &self,
+        db: &mut sqlx::PgConnection,
+        intent: &Intent,
+        dispatch: bool,
+    ) -> Result<(), Error> {
         self.enabled()?;
         let credited: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM wallet_operations WHERE id=$1 AND kind='top_up')",
@@ -262,14 +305,20 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             return Ok(());
         }
         if self.provider.name() == "test" {
-            if self.browser_refunds
+            let approved = dispatch
+                && (self.browser_refunds == TestRefundRail::Existing
+                    || self.native_refunds == TestRefundRail::Existing)
+                && approved_test_refund_in(db, intent.id).await?;
+            if self.browser_refunds.permits(approved)
                 && browser_credit(db, intent.id, intent.account_id, &intent.amount)
                     .await?
                     .is_some()
             {
                 return Ok(());
             }
-            if self.native_refunds && crate::coin_store::sandbox_receipt_in(db, intent).await? {
+            if self.native_refunds.permits(approved)
+                && crate::coin_store::sandbox_receipt_in(db, intent).await?
+            {
                 return Ok(());
             }
         }
@@ -344,10 +393,18 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             .bind(event.intent_id)
             .fetch_one(&mut *tx)
             .await?;
-            if (browser && delivered && !(self.browser_refunds && self.provider.name() == "test"))
-                || (!browser && event.state == IntentState::Refunded)
-            {
+            if !browser && event.state == IntentState::Refunded {
                 return Err(Error::IllegalTransition);
+            }
+            if browser && delivered {
+                let existing = self.provider.name() == "test"
+                    && self.browser_refunds == TestRefundRail::Existing
+                    && (approved_test_refund_in(&mut tx, event.intent_id).await?
+                        || (event.state == IntentState::Chargeback
+                            && browser_reversed_in(&mut tx, event.intent_id).await?));
+                if self.provider.name() != "test" || !self.browser_refunds.permits(existing) {
+                    return Err(Error::IllegalTransition);
+                }
             }
             (browser, browser && delivered)
         } else {
@@ -414,20 +471,17 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
     }
 }
 
-fn browser_refunds_enabled() -> bool {
-    oteryn_wallet::coin_maturity_enabled()
-        && std::env::var("OTERYN_ENV").as_deref() == Ok("testing")
+fn browser_refund_rail_enabled() -> bool {
+    std::env::var("OTERYN_ENV").as_deref() == Ok("testing")
         && std::env::var("OTERYN_SHOP_TEST_PAYMENTS_ENABLED").as_deref() == Ok("true")
         && std::env::var("OTERYN_WALLET_ENABLED").as_deref() == Ok("true")
 }
 
-pub(crate) fn native_test_refunds_enabled() -> bool {
-    oteryn_wallet::coin_maturity_enabled()
-        && matches!(
-            std::env::var("OTERYN_ENV").as_deref(),
-            Ok("testing" | "preprod")
-        )
-        && std::env::var("PORTAL_COIN_PURCHASES_ENABLED").as_deref() == Ok("true")
+fn native_test_refund_rail_enabled() -> bool {
+    matches!(
+        std::env::var("OTERYN_ENV").as_deref(),
+        Ok("testing" | "preprod")
+    ) && std::env::var("PORTAL_COIN_PURCHASES_ENABLED").as_deref() == Ok("true")
         && std::env::var("PORTAL_PAYMENTS_PROVIDER_WEBHOOK_ENABLED").as_deref() == Ok("true")
         && std::env::var("OTERYN_WALLET_ENABLED").as_deref() == Ok("true")
 }
@@ -446,6 +500,38 @@ pub async fn approved_refund_in(
     .bind(intent)
     .fetch_one(db)
     .await
+}
+
+// The approval is immutable and bound to the delivered test intent. Keep the
+// maturity switch on the admission path for new obligations.
+async fn approved_test_refund_in(
+    db: &mut sqlx::PgConnection,
+    intent: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT FROM commerce_refunds r
+            JOIN commerce_operations o ON o.id=r.operation_id
+            JOIN payment_intents i ON i.id=r.intent_id
+            WHERE i.id=$1 AND i.provider='test' AND r.provider=i.provider
+              AND r.account_id=i.account_id AND r.amount=i.amount AND r.currency=i.currency
+              AND o.target_id=i.id AND o.command->>'kind'='refund'
+              AND o.approved_by IS NOT NULL AND o.result IS NOT NULL
+              AND o.result->>'refund_outcome' IS DISTINCT FROM 'refused')",
+    )
+    .bind(intent)
+    .fetch_one(db)
+    .await
+}
+
+async fn browser_reversed_in(
+    db: &mut sqlx::PgConnection,
+    intent: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT FROM browser_topup_reversals WHERE intent_id=$1)")
+        .bind(intent)
+        .fetch_one(db)
+        .await
 }
 
 async fn browser_credit(
@@ -594,6 +680,16 @@ mod tests {
     #[tokio::test]
     async fn verified_browser_refund_binds_receipt_and_recovers_spent_credit_as_debt()
     -> Result<(), Box<dyn std::error::Error>> {
+        browser_refund(false).await
+    }
+
+    #[tokio::test]
+    async fn approved_browser_refund_settles_after_maturity_is_disabled()
+    -> Result<(), Box<dyn std::error::Error>> {
+        browser_refund(true).await
+    }
+
+    async fn browser_refund(approved: bool) -> Result<(), Box<dyn std::error::Error>> {
         let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
         let admin = PgPool::connect(&url).await?;
         let schema = format!("browser_reversal_{}", Uuid::now_v7().simple());
@@ -624,7 +720,7 @@ mod tests {
             Active,
             PaymentFlags { enabled: true },
         );
-        payments.browser_refunds = false;
+        payments.browser_refunds = TestRefundRail::Existing;
         let payer = Uuid::now_v7();
         let amount = Amount {
             minor_units: 149,
@@ -679,7 +775,56 @@ mod tests {
             payments.webhook(&refund, &signature).await,
             Err(Error::IllegalTransition)
         ));
-        payments.browser_refunds = true;
+        payments.browser_refunds = TestRefundRail::Enabled;
+        if approved {
+            let mut tx = pool.begin().await?;
+            let intent = payments.intent_in(&mut tx, intent_id).await?;
+            payments
+                .ensure_refundable_credit_in(&mut tx, &intent)
+                .await?;
+            sqlx::query(
+                "WITH approval AS (
+                     INSERT INTO commerce_operations
+                        (id,actor_id,target_id,command,reason_sha256,requires_approval,approved_by,result)
+                     VALUES(uuidv7(),uuidv7(),$1,'{\"kind\":\"refund\"}',repeat('0',64),true,uuidv7(),
+                            '{\"queued\":true,\"refund_outcome\":\"refused\"}') RETURNING id
+                 )
+                 INSERT INTO commerce_refunds(operation_id,intent_id,account_id,amount,currency,provider)
+                 SELECT a.id,i.id,i.account_id,i.amount,i.currency,'test'
+                 FROM approval a CROSS JOIN payment_intents i WHERE i.id=$1",
+            ).bind(intent_id).execute(&mut *tx).await?;
+            tx.commit().await?;
+            payments = Payments::new(
+                pool.clone(),
+                provider.clone(),
+                Active,
+                PaymentFlags { enabled: true },
+            );
+            payments.browser_refunds = TestRefundRail::Existing;
+            assert!(matches!(
+                payments.webhook(&refund, &signature).await,
+                Err(Error::IllegalTransition)
+            ));
+            sqlx::query(
+                "UPDATE commerce_operations SET result=result-'refund_outcome' WHERE target_id=$1",
+            )
+            .bind(intent_id)
+            .execute(&pool)
+            .await?;
+            sqlx::query(
+                "UPDATE commerce_refunds SET state='done',provider_reference='verified-test-refund'
+                 WHERE intent_id=$1",
+            )
+            .bind(intent_id)
+            .execute(&pool)
+            .await?;
+            payments.browser_refunds = TestRefundRail::Disabled;
+            assert!(matches!(
+                payments.webhook(&refund, &signature).await,
+                Err(Error::IllegalTransition)
+            ));
+            payments.browser_refunds = TestRefundRail::Existing;
+        }
         assert!(matches!(
             payments.webhook(&refund, &[0; 32]).await,
             Err(Error::BadSignature)
@@ -705,6 +850,7 @@ mod tests {
             payments.webhook(&changed, &provider.sign(&changed)?).await,
             Err(Error::InvalidInput)
         ));
+        payments.browser_refunds = TestRefundRail::Existing;
         event.amount.minor_units += 1;
         event.event_id = "test-chargeback".to_owned();
         event.state = IntentState::Chargeback;
