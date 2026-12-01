@@ -147,9 +147,9 @@ async fn request_with_policy(
     let mut actor = None;
     if let Some(id) = candidate {
         let token = new_token()?;
-        // Lock the delivery witness against a worker claim. A live link can
-        // be replaced if the job has never run or SMTP definitively rejected every attempt.
-        // Missing evidence leaves the link valid until its original expiry.
+        // Lock the delivery witness against a worker claim. An unattempted
+        // cancellation permits replacement after cooldown. Missing evidence
+        // leaves the link valid until its original expiry.
         let issued: Option<bool> = sqlx::query_scalar(
             "WITH owners AS (
                 SELECT a.id,a.status,b.verified_at FROM accounts a
@@ -160,13 +160,14 @@ async fn request_with_policy(
                 SELECT id,verified_at FROM owners WHERE id=$1 AND status IN ('active','pending_verification')
                     AND NOT EXISTS(SELECT FROM owners WHERE id<>$1)
             ), replaceable_delivery AS MATERIALIZED (
-                SELECT o.state FROM outbox o
+                SELECT o.state, o.mail_cancelled_at IS NOT NULL AS cancelled FROM outbox o
                 JOIN account_password_resets r ON r.account_id=$1
                 WHERE $4 AND EXISTS(SELECT FROM eligible)
                   AND o.kind='email.password-reset' AND o.payload->>'account_id'=$1::uuid::text
                   AND o.mail_reset_issued_at=r.created_at
                   AND r.used_at IS NULL AND r.expires_at>clock_timestamp()
                   AND ((o.state='pending' AND o.attempts=0) OR
+                       (o.state='dead' AND o.mail_cancelled_at IS NOT NULL AND o.attempts=0) OR
                        (o.state='dead' AND o.mail_cancelled_at IS NULL
                         AND o.attempts>0 AND o.mail_reset_rejected_attempts=o.attempts))
                 FOR UPDATE OF o SKIP LOCKED
@@ -177,10 +178,14 @@ async fn request_with_policy(
                     SELECT FROM account_password_resets r
                     WHERE r.account_id=$1 AND (
                         (r.created_at>clock_timestamp()-interval '60 seconds' AND NOT (
-                            EXISTS(SELECT FROM replaceable_delivery WHERE state='dead')
-                            OR (eligible.verified_at IS NOT NULL AND r.backup_verified_at IS NULL
-                                AND r.recovery_email IS DISTINCT FROM $3
-                                AND EXISTS(SELECT FROM replaceable_delivery))
+                            EXISTS(
+                                SELECT FROM replaceable_delivery d
+                                WHERE NOT d.cancelled AND (
+                                    d.state='dead'
+                                    OR (eligible.verified_at IS NOT NULL AND r.backup_verified_at IS NULL
+                                        AND r.recovery_email IS DISTINCT FROM $3)
+                                )
+                            )
                         ))
                         OR (r.used_at IS NULL AND r.expires_at>clock_timestamp()
                             AND NOT EXISTS(SELECT FROM replaceable_delivery) AND (
