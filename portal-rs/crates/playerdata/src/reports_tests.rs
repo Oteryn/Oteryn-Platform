@@ -780,6 +780,8 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         .bind(id(5)).bind(id(1)).bind(id(6)).bind(week).execute(&db.pool).await?;
     sqlx::query("INSERT INTO pd_g9_streams(source_authority,account_id,stream_generation,admitted,highest_seen,stored_through,applied_through) VALUES('game.test',$1,$2,true,2,2,2)")
         .bind(id(1)).bind(id(9)).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO pd_g9_streams(source_authority,account_id,stream_generation,admitted) VALUES('game.test',$1,$2,true)")
+        .bind(id(2)).bind(id(10)).execute(&db.pool).await?;
     let contract = include_str!(
         "../../../../docs/contracts/OTERYN_V2_GAME_JOURNAL_SESSIONS_CONTRACT_PROPOSAL.md"
     );
@@ -842,20 +844,29 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
     let csrf = format!("_csrf={}", "c".repeat(64));
     let opt_in = format!("{csrf}&enabled=true");
     let malformed = format!("{opt_in}&enabled=true");
-    for (lang, opt_in_label, opt_out_label) in [
+    for (lang, opt_in_label, opt_out_label, invalid_label) in [
         (
             "en",
             "Email me a link to my weekly report",
             "Stop weekly report emails",
+            "Check your email preference and try again.",
         ),
         (
             "pl",
             "Wyślij mi link do raportu tygodniowego",
             "Zrezygnuj z e-maili z raportem tygodniowym",
+            "Sprawdź ustawienie wiadomości e-mail i spróbuj ponownie.",
         ),
     ] {
         let page = format!("/{lang}/account/journal/reports?week={week}");
         let email = format!("/{lang}/account/journal/reports/email");
+        let invalid = format!("{csrf}&enabled=wrong");
+        for router in [&app, &smtp] {
+            let (status, message) = journal_request(router, &email, "a", Some(&invalid)).await?;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(message, invalid_label);
+            assert!(!service.email_enabled(id(1)).await?);
+        }
 
         assert_eq!(
             journal_request(&app, &email, "a", Some(&opt_in)).await?.0,
@@ -904,8 +915,25 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         assert!(!service.email_enabled(id(1)).await?);
     }
 
+    let unconfigured = http::configured_router_from(db.pool.clone(), |key| {
+        (key == "OTERYN_JOURNAL_REPORTS_ENABLED").then(|| "true".into())
+    });
     let form = format!("_csrf={}&body=journal-note", "c".repeat(64));
     for note in [&session_note, &character_note] {
+        for lang in ["pl", "en"] {
+            let path = note.replacen("/en/", &format!("/{lang}/"), 1);
+            for body in [None, Some(form.as_str())] {
+                assert_eq!(
+                    journal_request(&unconfigured, &path, "a", body).await?.0,
+                    StatusCode::SERVICE_UNAVAILABLE
+                );
+                assert_eq!(
+                    journal_request(&app, &path, "b", body).await?.0,
+                    StatusCode::NOT_FOUND
+                );
+            }
+        }
+
         assert_eq!(
             journal_request(&app, note, "a", Some(&form)).await?.0,
             StatusCode::NO_CONTENT
@@ -923,6 +951,10 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
             );
         }
     }
+
+    let (status, foreign_notes) = journal_request(&app, export, "b", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(foreign_notes, "[]");
 
     let (status, notes) = journal_request(&app, export, "a", None).await?;
     assert_eq!(status, StatusCode::OK);
@@ -996,9 +1028,39 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         .execute(&db.pool)
         .await?;
 
+    let reports = Reports::with_session_source(
+        db.pool.clone(),
+        Flags {
+            enabled: true,
+            weekly_email: true,
+        },
+        |key| (key == "PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY").then(|| "game.test".into()),
+    );
+    reports.email_preference(id(1), true).await?;
+    sqlx::query(
+        "INSERT INTO account_notification_prefs(account_id,category,email_enabled)
+                 VALUES($1,'news',true)",
+    )
+    .bind(id(1))
+    .execute(&db.pool)
+    .await?;
+    let capture = Arc::new(oteryn_notify::CaptureSender::default());
+    let worker = weekly_handoff::worker(reports, capture.clone())?;
+    oteryn_db::outbox::Cleanup::clean(&worker).await?;
+    let job = weekly_handoff::claim(&db.pool).await?;
+
     sqlx::query("INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation,acknowledged_at) VALUES($1,'{}','00000000000000000002',now())")
         .bind(id(10)).execute(&db.pool).await?;
     refuse().await?;
+    worker.deliver(&job).await?;
+    assert!(
+        capture
+            .emails
+            .lock()
+            .map_err(|error| error.to_string())?
+            .is_empty()
+    );
+    assert!(oteryn_db::outbox::finish(&db.pool, &job, None, false).await?);
     sqlx::query("DELETE FROM character_restore_notices")
         .execute(&db.pool)
         .await?;
@@ -1092,3 +1154,6 @@ async fn journal_request(
         String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?,
     ))
 }
+
+#[path = "reports_tests/weekly_handoff.rs"]
+mod weekly_handoff;

@@ -52,6 +52,25 @@ automatically, and the main suite keeps its own Store catalogue and character fe
 
 That is the exact browser command; it runs every project. `--project=pl-390` can be appended for diagnosis. The existing Chromium path can be overridden using `CHROMIUM_PATH`; never run a browser installation command when Chromium is present.
 
+The default journal profile exercises refusal when SMTP delivery or the G-9
+source is absent. For the focused journal cases, restart the disposable stack
+with both settings to exercise opt-in success and target refusal with a
+configured source. The test accounts have no admitted stream in this browser
+profile. The gap-45 case and playerdata PostgreSQL report test use admitted
+streams to compare owner access with foreign-target refusal.
+
+```sh
+OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY=smtp PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY=journal.e2e.test node local.mjs
+```
+
+Run these commands against each stack's own scratch environment.
+
+```sh
+node run.mjs /absolute/scratch/env.json test specs/account-playerdata.spec.mjs specs/routes.spec.mjs mutation/matrix.spec.mjs specs/ledger-unhit-playerdata.spec.mjs --grep 'journal report and notes|journal/reports/email|journal write boundary|journal notes refuse writes'
+node run.mjs /absolute/scratch/env.json test specs/gap-45.spec.mjs --grep 'owner reviews completed party hunts'
+node run.mjs /absolute/scratch/env.json test --config authz/sessions.config.mjs --grep 'journal authorization'
+```
+
 Start the query-parameter matrix from the same default `node local.mjs` stack.
 The matrix selects its catalog listener and quota database from `env.json` for
 Wiki, Atlas and portal catalog searches. The listener serves the checked-in

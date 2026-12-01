@@ -1,3 +1,4 @@
+import {missingJournalTargetStatus} from '../journal-helpers.mjs';
 import {randomUUID} from 'node:crypto';
 import {uuid7} from '../game-sim-helpers.mjs';
 import {test, expect} from '../fixtures.mjs';
@@ -44,7 +45,7 @@ test('journal notes refuse writes to an unknown hunt session', async ({page}, in
     form: {_csrf: csrf, body: 'Private note for a missing session.'},
     headers: {origin: new URL(page.url()).origin}, maxRedirects: 0,
   });
-  expect(response.status()).toBe(404);
+  expect(response.status()).toBe(missingJournalTargetStatus);
   expect(response.headers()['cache-control']).toBe('private, no-store');
 });
 

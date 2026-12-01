@@ -3,7 +3,10 @@ use oteryn_ui::{Group, Registry};
 
 /// Register sections using the existing process enable/mount decisions.
 pub fn register(registry: &mut Registry) {
-    let on = |key| std::env::var(key).as_deref() == Ok("true");
+    register_from(registry, |key| std::env::var(key).as_deref() == Ok("true"));
+}
+
+fn register_from(registry: &mut Registry, on: impl Fn(&str) -> bool) {
     registry.section(
         on("OTERYN_PLAYERDATA_HUNTS_READ"),
         "hunts",
@@ -69,4 +72,36 @@ pub fn register(registry: &mut Registry) {
         Group::Account,
         false,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oteryn_ui::{Account, panels::Panel};
+
+    #[test]
+    fn reports_flag_controls_navigation_and_player_panel_in_both_locales() {
+        for enabled in [false, true] {
+            let mut registry = Registry::default();
+            register_from(&mut registry, |key| {
+                enabled && key == "OTERYN_JOURNAL_REPORTS_ENABLED"
+            });
+            for lang in ["pl", "en"] {
+                let report = format!("/{lang}/account/journal/reports");
+                let notes = format!("{report}/weekly-note");
+                let chrome = registry.chrome(lang, &report, Account::Anonymous);
+                assert_eq!(
+                    chrome.link("reports").map(|link| &link.url),
+                    enabled.then_some(&report)
+                );
+                assert_eq!(
+                    chrome.link("weekly-notes").map(|link| &link.url),
+                    Some(&notes)
+                );
+                let links = registry.panels.links(Panel::Player, lang, |_| true);
+                assert_eq!(links.iter().any(|link| link.url == report), enabled);
+                assert!(links.iter().any(|link| link.url == notes));
+            }
+        }
+    }
 }

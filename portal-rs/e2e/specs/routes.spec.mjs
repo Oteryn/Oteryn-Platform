@@ -1,3 +1,4 @@
+import {weeklyOptInStatus} from '../journal-helpers.mjs';
 import {test,expect} from '../fixtures.mjs';
 import fs from 'node:fs';
 import {register,login,csrfRejected,pool,waitForWikiBudget} from '../helpers.mjs';
@@ -114,10 +115,12 @@ async function verify(row, page, info) {
    try {
      const enabled=async()=>(await db.query('SELECT p.email_enabled FROM pd_report_preferences p JOIN accounts a ON a.id=p.account_id WHERE a.email=$1',[account.email])).rows[0]?.email_enabled;
      const update=fields=>page.request.post(target,{form:{_csrf:token,...fields},headers:{origin:'https://localhost:18443'},maxRedirects:0});
-     expect((await update({enabled:'true'})).status()).toBe(204);
-     expect(await enabled()).toBe(true);
+     const before = await enabled();
+     expect((await update({enabled:'true'})).status()).toBe(weeklyOptInStatus);
+     const expected = weeklyOptInStatus === 204 ? true : before;
+     expect(await enabled()).toBe(expected);
      await csrfRejected(page,target,{});
-     expect(await enabled(),'missing token cannot change the stored preference').toBe(true);
+     expect(await enabled(),'missing token cannot change the stored preference').toBe(expected);
      expect((await update({})).status()).toBe(204);
      expect(await enabled()).toBe(false);
    }finally{await db.end();}

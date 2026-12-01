@@ -3,7 +3,8 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { actor, uuid7 } from '../game-sim-helpers.mjs';
+import { uuid7 } from '../game-sim-helpers.mjs';
+import { seedPlayer, signIn } from '../account-helpers.mjs';
 import { disposableDatabaseUrl, login, pool, register } from '../helpers.mjs';
 
 test('hunt journal shows the signed-in player the unavailable state before capture is qualified', async ({ page }, info) => {
@@ -43,9 +44,21 @@ test('hunt journal shows the signed-in player the unavailable state before captu
 // authenticated sessions. The Rust PostgreSQL test exercises the ingest boundary.
 test('owner reviews completed party hunts and reopens the private link', async ({ browser }, info) => {
   test.setTimeout(220_000);
-  const owner = await actor(browser, info);
   const lang = info.project.metadata.locale;
-  const base = new URL(owner.page.url()).origin;
+  const base = new URL(info.project.use.baseURL).origin;
+  const openPlayer = async () => {
+    const context = await browser.newContext({baseURL: base, locale: lang, viewport: info.project.use.viewport});
+    try {
+      const page = await context.newPage();
+      const player = seedPlayer(lang);
+      await signIn(page, lang, player);
+      return {context, page, id: player.id};
+    } catch (error) {
+      await context.close();
+      throw error;
+    }
+  };
+  const owner = await openPlayer();
   const root = `/${lang}/account/hunts`;
   const source = 'g9.browser.fixture';
   const children = [];
@@ -53,7 +66,7 @@ test('owner reviews completed party hunts and reopens the private link', async (
   let viewer;
 
   try {
-    viewer = await actor(browser, info);
+    viewer = await openPlayer();
     const character = uuid7();
     const world = '0192a000-0000-7000-8000-000000000012';
     expect((await owner.page.request.post('/__bazaar_game/seed', {
@@ -62,17 +75,24 @@ test('owner reviews completed party hunts and reopens the private link', async (
         seller_character_id: uuid7(), buyer_character_id: character,
       },
     })).status()).toBe(201);
+    // Admit the viewer's own portfolio so target selection can refuse the
+    // foreign session after qualifying the viewer's source and account.
+    const portfolio = await fetch(`${process.env.PORTAL_E2E_GAME_CLOSURE_CONTROL_URL}/portfolio`, {
+      method: 'POST', headers: {'content-type': 'application/json'},
+      body: JSON.stringify({account_id: viewer.id, character_id: uuid7(), world_id: world}),
+    });
+    expect(portfolio.status).toBe(200);
 
-    const { projection_epoch: epoch, projection_revision: cut } = (await db.query(
-      'SELECT projection_epoch,projection_revision FROM account_character_snapshots WHERE account_id=$1',
-      [owner.id],
-    )).rows[0];
-    await db.query(
-      `INSERT INTO pd_ownership_baselines(character_id,account_id,world_id,character_revision,
-        from_projection_revision,to_projection_revision,projection_epoch,recovery_generation,accepted_at)
-       VALUES($1,$2,$3,9,$4,$4,$5,3,now()-interval '10 minutes')`,
-      [character, owner.id, world, cut, epoch],
+    // The Game fixture publishes a baseline with the character. Place the
+    // synthetic sessions within that same accepted ownership cut.
+    const baseline = await db.query(
+      `UPDATE pd_ownership_baselines SET accepted_at=now()-interval '10 minutes'
+       WHERE character_id=$1 AND account_id=$2 AND world_id=$3
+       RETURNING character_revision::text AS revision`,
+      [character, owner.id, world],
     );
+    expect(baseline.rowCount).toBe(1);
+    const {revision: characterRevision} = baseline.rows[0];
     const generation = uuid7();
     await db.query(
       `INSERT INTO pd_g9_streams(source_authority,account_id,stream_generation,admitted,recovery_generation,
@@ -99,7 +119,7 @@ test('owner reviews completed party hunts and reopens the private link', async (
       const envelope = golden(kind);
       Object.assign(envelope, { source_authority: source, account_id: owner.id,
         stream_generation: generation, source_revision: String(revision) });
-      const record = Object.assign(envelope.record, { character_id: character, character_revision: '9' }, changes);
+      const record = Object.assign(envelope.record, { character_id: character, character_revision: characterRevision }, changes);
       const raw = Buffer.from(JSON.stringify(envelope));
       await db.query(
         `INSERT INTO pd_g9_records(source_authority,account_id,stream_generation,source_revision,record_kind,
@@ -129,7 +149,7 @@ test('owner reviews completed party hunts and reopens the private link', async (
         OTERYN_PUBLIC_ORIGIN: base, OTERYN_DATABASE_URL: disposableDatabaseUrl(),
         OTERYN_STATIC_DIR: process.env.OTERYN_STATIC_DIR,
         PORTAL_NATIVE_ADMISSION_BIND: '127.0.0.1:0',
-        PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY: source,
+        PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY: source, OTERYN_JOURNAL_REPORTS_ENABLED: 'true',
         PORTAL_PLAYERDATA_G9_PARTY_PRIVACY: 'accepted', OTERYN_PLAYERDATA_HUNTS_READ: 'true',
       },
       stdio: 'ignore',
@@ -142,7 +162,7 @@ test('owner reviews completed party hunts and reopens the private link', async (
     }, { timeout: 20_000, message: 'G-9 read fixture must be reachable' }).toBe(200);
 
     for (const screen of [owner.page, viewer.page]) {
-      await screen.route(new RegExp(`/${lang}/account/hunts(?:[/?]|$)`), async route => {
+      await screen.route(new RegExp(`/${lang}/account/(?:hunts|journal/reports/notes)(?:[/?]|$)`), async route => {
         const url = new URL(route.request().url());
         const response = await route.fetch({
           url: `${listen}${url.pathname}${url.search}`,
@@ -170,6 +190,34 @@ test('owner reviews completed party hunts and reopens the private link', async (
     const refused = await viewer.page.goto(`${root}/${first}/share`);
     expect(refused.status()).toBe(404);
     expect(refused.headers()['cache-control']).toContain('no-store');
+
+    await test.step('configured journal lets the owner save a note and refuses a foreign actor', async () => {
+      // The second session is solo and eligible for the private reports adapter.
+      const notes = `/${lang}/account/journal/reports/notes`;
+      const target = `${notes}?kind=session&id=${second}`;
+      const note = 'Private note about the solo session';
+      const ownerPage = owner.page;
+      const viewerPage = viewer.page;
+      const save = (screen, token, body) => screen.evaluate(async ({target, token, body}) => {
+        const result = await fetch(target, {method: 'POST', body: new URLSearchParams({_csrf: token, body})});
+        return result.status;
+      }, {target, token, body});
+
+      expect((await ownerPage.goto(target)).status()).toBe(200);
+      const ownerToken = await ownerPage.locator('main form [name=_csrf]').inputValue();
+      expect(await save(ownerPage, 'wrong', note)).toBe(403);
+      expect(await save(ownerPage, ownerToken, note)).toBe(204);
+      await ownerPage.reload();
+      await expect(ownerPage.locator('main textarea')).toHaveValue(note);
+
+      expect((await viewerPage.goto(`/${lang}/account/privacy`)).status()).toBe(200);
+      const viewerToken = await viewerPage.locator('main form [name=_csrf]').inputValue();
+      expect((await viewerPage.goto(target)).status()).toBe(404);
+      expect(await save(viewerPage, viewerToken, 'Foreign overwrite')).toBe(404);
+      const exported = screen => screen.evaluate(async url => (await fetch(url)).json(), `${notes}/export`);
+      expect(await exported(viewerPage)).toEqual([]);
+      expect(await exported(ownerPage)).toEqual([{target: {kind: 'session', id: second}, body: note}]);
+    });
   } finally {
     await Promise.all(children.map(child => {
       if (!child.pid || child.exitCode !== null || child.signalCode) return;

@@ -1,3 +1,4 @@
+import {missingJournalTargetStatus, weeklyOptInStatus} from '../journal-helpers.mjs';
 import {test, expect} from '../fixtures.mjs';
 import {csrfRejected, pool, submit} from '../helpers.mjs';
 import {post, privatePage, refusesAnonymous, seedPlayer, signIn, strings, switchPlayer} from '../account-helpers.mjs';
@@ -161,12 +162,13 @@ test('journal report and notes enforce Game access and email preferences persist
 
   const player = seedPlayer(lang);
   await signIn(page, lang, player);
-  for (const path of [`${account}/dashboard`, `${account}/game-logins`, reports,
-    `${reports}?format=csv&dataset=drops`, `${reports}?format=json`]) {
-    const response = await privatePage(page, path, 503);
+  for (const [path, status] of [[`${account}/dashboard`, 503], [`${account}/game-logins`, 503],
+    [reports, missingJournalTargetStatus], [`${reports}?format=csv&dataset=drops`, missingJournalTargetStatus],
+    [`${reports}?format=json`, missingJournalTargetStatus]]) {
+    const response = await privatePage(page, path, status);
     expect(await response.text()).not.toContain(player.email);
   }
-  await privatePage(page, target, 404);
+  await privatePage(page, target, missingJournalTargetStatus);
   const world = '0192a000-0000-7000-8000-000000000012';
   const character = '019a541b-a000-7000-8000-000000000001';
   for (const path of [
@@ -188,7 +190,8 @@ test('journal report and notes enforce Game access and email preferences persist
   await privatePage(page, `${account}/notifications`);
   await csrfRejected(page, target, {body: 'Local journal note'});
   expect((await post(page, target, {body: 'x'.repeat(4001)})).status()).toBe(422);
-  expect((await post(page, target, {body: 'Local journal note'})).status()).toBe(404);
+  expect((await post(page, target, {body: 'Local journal note'})).status()).toBe(missingJournalTargetStatus);
+  expect(await (await page.request.get(`${notes}/export`)).json()).toEqual([]);
   const preference = `${reports}/email`;
   await csrfRejected(page, preference, {enabled: 'true'});
   expect((await post(page, preference, {enabled: 'invalid'})).status()).toBe(422);
@@ -196,9 +199,10 @@ test('journal report and notes enforce Game access and email preferences persist
   try {
     for (const enabled of [true, false]) {
       const fields = enabled ? {enabled: 'true'} : {};
-      expect((await post(page, preference, fields)).status()).toBe(204);
+      const status = enabled ? weeklyOptInStatus : 204;
+      expect((await post(page, preference, fields)).status()).toBe(status);
       const result = await db.query('SELECT email_enabled FROM pd_report_preferences WHERE account_id=$1', [player.id]);
-      expect(result.rows).toEqual([{email_enabled: enabled}]);
+      expect(result.rows).toEqual(status === 204 ? [{email_enabled: enabled}] : []);
     }
   } finally {
     await db.end();

@@ -40,6 +40,12 @@ function walk(directory){return fs.readdirSync(directory,{withFileTypes:true}).f
 for(const file of [...walk(path.join(root,'crates')),...walk(path.join(root,'bin'))].filter(p=>p.endsWith('.rs'))){
  for(const [,key] of fs.readFileSync(file,'utf8').matchAll(/"([A-Z][A-Z0-9_]+_ENABLED)"/g)) env[key]='true';
 }
+// Journal reads and delivery qualify independently of the report route flag.
+env.OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY=process.env.OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY ?? '';
+env.PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY=process.env.PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY ?? '';
+// This profile has no G-9 producer. The authority setting qualifies reads only.
+env.PORTAL_PLAYERDATA_G9_INGEST_ENABLED='false';
+env.PORTAL_PLAYERDATA_G9_REPLAY_COMMANDS_ENABLED='false';
 // Restore notice and Store delivery are mutually exclusive at startup (game_routes::validate_store_restore); keep delivery on.
 env.PORTAL_GAME_RESTORE_NOTICE_ENABLED='false';
 // Turnstile needs real site and secret keys and has its own profile (account-flows/start.sh).

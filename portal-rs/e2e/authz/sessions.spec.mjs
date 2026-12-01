@@ -118,6 +118,27 @@ async function assertRevocationRefusals(request, method, pattern, selection, own
   }
 }
 
+test.describe('journal authorization', () => {
+  for (const key of ['anonymous', 'player', 'content_editor']) {
+    test(key, async ({}, info) => {
+      const { locale } = info.project.metadata;
+      const definition = actorDefinitions(roles).find(actor => actor.key === key);
+      const { request, accountId } = await openActor(locale, definition);
+      try {
+        const token = await csrfPage(request, accountId ? `/${locale}/` : `/${locale}/login`);
+        const snapshot = () => query(`SELECT
+          (SELECT jsonb_agg(n ORDER BY account_id, target_kind, target_id) FROM pd_report_notes n) AS notes,
+          (SELECT jsonb_agg(p ORDER BY account_id) FROM pd_report_preferences p) AS preferences,
+          (SELECT jsonb_agg(d ORDER BY account_id, week_start) FROM pd_report_deliveries d) AS deliveries`);
+        await exerciseJournal(request, locale, token, accountId, definition.restricted, routes, snapshot,
+          async before => expect(await snapshot()).toEqual(before), { reportsOnly: true });
+      } finally {
+        await request.dispose();
+      }
+    });
+  }
+});
+
 test.describe('session, support and content authorization', () => {
   for (const definition of actorDefinitions(roles)) {
     test(`staff commands ${definition.key}`, async ({}, { project }) => {
