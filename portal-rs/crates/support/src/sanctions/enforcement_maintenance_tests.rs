@@ -1,12 +1,19 @@
 use super::Maintenance;
 use crate::sanctions::enforcement::{self, Command, Intent, Profile, Receipt, Settings};
+use axum::{
+    Router,
+    body::Body,
+    http::{Request, StatusCode},
+};
 use oteryn_db::outbox::Cleanup;
 use oteryn_internal_api::canonical;
+use oteryn_internal_api::guard::{Binding, Identity, IdentityMap, VerifiedClient};
 use sqlx::{
     PgPool,
     postgres::{PgListener, PgPoolOptions},
 };
 use time::{Duration, OffsetDateTime};
+use tower::ServiceExt;
 use uuid::Uuid;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -19,7 +26,7 @@ struct Database {
 }
 
 impl Database {
-    async fn new() -> TestResult<Option<Self>> {
+    async fn isolated() -> TestResult<Option<Self>> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!(
                 "SKIP enforcement maintenance PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset"
@@ -49,6 +56,17 @@ impl Database {
             })
             .connect(&url)
             .await?;
+        Ok(Some(Self {
+            pool,
+            admin,
+            schema,
+        }))
+    }
+
+    async fn new() -> TestResult<Option<Self>> {
+        let Some(db) = Self::isolated().await? else {
+            return Ok(None);
+        };
         // The current receipt writer needs the restore fence and result epochs.
         // Keep maintenance separate so tests can exercise its legacy backfill.
         for migration in oteryn_db::MIGRATOR.iter().filter(|entry| {
@@ -65,13 +83,11 @@ impl Database {
                     | 20261128134801
             )
         }) {
-            sqlx::raw_sql(migration.sql.as_ref()).execute(&pool).await?;
+            sqlx::raw_sql(migration.sql.as_ref())
+                .execute(&db.pool)
+                .await?;
         }
-        Ok(Some(Self {
-            pool,
-            admin,
-            schema,
-        }))
+        Ok(Some(db))
     }
 
     async fn migrate_maintenance(&self) -> TestResult {
@@ -83,13 +99,7 @@ impl Database {
             20261204109001,
             20261205091300,
         ] {
-            let migration = oteryn_db::MIGRATOR
-                .iter()
-                .find(|entry| entry.version == version)
-                .ok_or("enforcement maintenance migration missing")?;
-            sqlx::raw_sql(migration.sql.as_ref())
-                .execute(&mut *tx)
-                .await?;
+            apply_migration(&mut tx, version).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -116,6 +126,20 @@ impl Database {
         self.admin.close().await;
         Ok(())
     }
+}
+
+async fn apply_migration(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    version: i64,
+) -> TestResult {
+    let migration = oteryn_db::MIGRATOR
+        .iter()
+        .find(|entry| entry.version == version)
+        .ok_or("enforcement or audit migration missing")?;
+    sqlx::raw_sql(migration.sql.as_ref())
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 fn settings(profiles: &str) -> Settings {
@@ -648,5 +672,435 @@ async fn overdue_alarm_survives_late_first_receipt_between_scans() -> TestResult
         tokio::time::timeout(std::time::Duration::from_secs(2), listener.recv()).await??;
     assert_eq!(notification.payload(), id.to_string());
     drop(listener);
+    db.cleanup().await
+}
+
+const LEGACY_RESULT_TRIGGER: i64 = 20261204109001;
+const ALARM_BACKFILL: i64 = 20261209101180;
+const RESULTS_IDENTITY: &str = "enforcement-results.game.example.invalid";
+const READER_IDENTITY: &str = "enforcement-reader.game.example.invalid";
+
+fn results_router(pool: &PgPool, enabled: bool) -> TestResult<Router> {
+    let identities = IdentityMap::new(vec![
+        Binding {
+            identity: Identity::san(RESULTS_IDENTITY)?,
+            group: enforcement::RESULTS_GROUP.into(),
+        },
+        Binding {
+            identity: Identity::san(READER_IDENTITY)?,
+            group: enforcement::READER_GROUP.into(),
+        },
+    ])?;
+    let settings = if enabled {
+        settings(r#"["MUTE"]"#)
+    } else {
+        Settings::default()
+    };
+    Ok(enforcement::router(
+        pool.clone(),
+        settings,
+        identities.into(),
+    ))
+}
+
+async fn post_receipt(app: &Router, identity: &str, body: &str) -> TestResult<StatusCode> {
+    let request = Request::post(enforcement::RESULTS_PATH)
+        .header("content-type", "application/json")
+        .extension(VerifiedClient::from_verified_tls13_http11(Identity::san(
+            identity,
+        )?))
+        .body(Body::from(body.to_owned()))?;
+    Ok(app.clone().oneshot(request).await?.status())
+}
+
+#[derive(Clone)]
+struct AuditStaff(Uuid);
+
+impl AuditStaff {
+    async fn with_role(pool: &PgPool, role: &str) -> TestResult<Self> {
+        let actor = Self(Uuid::now_v7());
+        sqlx::query(
+            "INSERT INTO account_roles(account_id, role_id) SELECT $1, id FROM roles WHERE key = $2",
+        )
+        .bind(actor.0)
+        .bind(role)
+        .execute(pool)
+        .await?;
+        Ok(actor)
+    }
+}
+
+impl oteryn_admin::web::StaffSession for AuditStaff {
+    async fn resolve(
+        &self,
+        _: &oteryn_web::session::BrowserSession,
+    ) -> Option<oteryn_admin::web::StaffIdentity> {
+        Some(oteryn_admin::web::StaffIdentity {
+            account: self.0,
+            mfa_satisfied: true,
+        })
+    }
+}
+
+impl oteryn_admin::rbac::AccountStateReader for AuditStaff {
+    async fn authenticated_in(
+        &self,
+        _: &mut sqlx::PgConnection,
+        actor: oteryn_admin::rbac::CheckContext,
+    ) -> Result<bool, oteryn_admin::rbac::AccountStateUnavailable> {
+        Ok(actor.account == self.0 && actor.mfa_verified)
+    }
+
+    async fn state(
+        &self,
+        _: Uuid,
+    ) -> Result<oteryn_admin::rbac::AccountState, oteryn_admin::rbac::AccountStateUnavailable> {
+        Ok(oteryn_admin::rbac::AccountState::Active)
+    }
+}
+
+async fn check_audit_list(pool: &PgPool, operation_id: Uuid) -> TestResult {
+    use oteryn_admin::console::access::{Flags, StoredMetadata, router};
+    use oteryn_admin::web::PanelConfig;
+
+    for (role, expected) in [
+        ("security_admin", StatusCode::OK),
+        ("support", StatusCode::FORBIDDEN),
+    ] {
+        let actor = AuditStaff::with_role(pool, role).await?;
+        let flags = Flags { console: true };
+        let app = router(
+            pool.clone(),
+            flags,
+            PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            actor.clone(),
+            actor.clone(),
+            StoredMetadata::new(pool.clone(), flags, actor, Default::default()),
+        );
+        for (lang, heading) in [
+            ("en", "Platform · audit log"),
+            ("pl", "Platforma · dziennik audytu"),
+        ] {
+            let request = Request::get(format!(
+                "/admin/console/audit?lang={lang}&request_id={operation_id}"
+            ))
+            .header("host", "staff.test")
+            .body(Body::empty())?;
+            let response = app.clone().oneshot(request).await?;
+            assert_eq!(response.status(), expected);
+            let html = axum::body::to_bytes(response.into_body(), 200_000).await?;
+            let html = std::str::from_utf8(&html)?;
+            assert_eq!(html.contains(heading), expected == StatusCode::OK);
+            assert_eq!(
+                html.contains("support.enforcement_result_overdue"),
+                expected == StatusCode::OK
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn upgrade_recovers_only_first_late_original_receipts() -> TestResult {
+    use crate::enforcement_overdue::Scan;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::isolated()
+        .await?
+        .ok_or("PostgreSQL is required")?;
+    oteryn_db::MIGRATOR
+        .run_to(LEGACY_RESULT_TRIGGER, &db.pool)
+        .await?;
+    let mut evidence = db.pool.begin().await?;
+    sqlx::raw_sql(
+        "INSERT INTO audit_evidence_seals(day, head, entry_count)
+         VALUES ('2024-01-01', decode(repeat('00', 32), 'hex'), 0);
+         ALTER TABLE support_enforcement_commands ALTER COLUMN created_at
+             SET DEFAULT TIMESTAMPTZ '2024-01-01 00:00:00+00';
+         ALTER TABLE support_enforcement_results ALTER COLUMN received_at
+             SET DEFAULT TIMESTAMPTZ '2024-01-01 00:04:59.999999+00'",
+    )
+    .execute(&mut *evidence)
+    .await?;
+    evidence.commit().await?;
+
+    let late = timed(Profile::Mute);
+    let late_recorded = db.record(&late).await?;
+    let timely = timed(Profile::Mute);
+    let timely_recorded = db.record(&timely).await?;
+    let (_, timely_body) = applied_receipt(&timely, &timely_recorded.command_digest, 1)?;
+    let timely_terminal = timely_body.replace("\"receipt_revision\":1", "\"receipt_revision\":2");
+    let app = results_router(&db.pool, true)?;
+    assert_eq!(
+        post_receipt(&app, RESULTS_IDENTITY, &timely_terminal).await?,
+        StatusCode::OK
+    );
+    let published = at(1_704_067_200_000)?;
+    let deadline = published + Duration::minutes(5);
+    let worker = Scan::new(db.pool.clone());
+    assert!(
+        worker
+            .overdue_at(Some(deadline - Duration::microseconds(1)))
+            .await?
+            .is_empty()
+    );
+    sqlx::query(
+        "ALTER TABLE support_enforcement_results ALTER COLUMN received_at
+         SET DEFAULT TIMESTAMPTZ '2024-01-01 00:05:00+00'",
+    )
+    .execute(&db.pool)
+    .await?;
+    // A lower pending revision may arrive after the terminal. Receipt revision
+    // order differs from arrival order, and this epoch received a timely result.
+    let timely_later = timely_body
+        .replace("\"APPLIED\"", "\"ACCEPTED_PENDING\"")
+        .replace("\"OK\"", "\"PENDING_RUNTIME\"")
+        .replace("\"ACTIVE\"", "\"PENDING\"")
+        .replace("\"ONLINE_APPLIED\"", "\"NONE\"");
+    assert_eq!(
+        post_receipt(&app, RESULTS_IDENTITY, &timely_later).await?,
+        StatusCode::OK
+    );
+    let (_, body) = applied_receipt(&late, &late_recorded.command_digest, 1)?;
+    assert_eq!(
+        post_receipt(&results_router(&db.pool, false)?, RESULTS_IDENTITY, &body).await?,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        post_receipt(&app, READER_IDENTITY, &body).await?,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        post_receipt(&app, RESULTS_IDENTITY, "{}").await?,
+        StatusCode::BAD_REQUEST
+    );
+    let (_, invalid_digest) = applied_receipt(&late, &"0".repeat(64), 1)?;
+    assert_eq!(
+        post_receipt(&app, RESULTS_IDENTITY, &invalid_digest).await?,
+        StatusCode::CONFLICT
+    );
+    let results: i64 = sqlx::query_scalar("SELECT count(*) FROM support_enforcement_results")
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(results, 2);
+    assert_eq!(
+        post_receipt(&app, RESULTS_IDENTITY, &body).await?,
+        StatusCode::OK
+    );
+    assert!(worker.overdue_at(Some(deadline)).await?.is_empty());
+
+    oteryn_db::MIGRATOR.run_to(20261206103040, &db.pool).await?;
+    let mut listener = PgListener::connect_with(&db.pool).await?;
+    listener.listen("oteryn_operator_alerts").await?;
+    let mut tx = db.pool.begin().await?;
+    apply_migration(&mut tx, ALARM_BACKFILL).await?;
+    tx.rollback().await?;
+    let alarms: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log")
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(alarms, 0);
+    oteryn_db::migrate(&db.pool).await?;
+    let mut replay = db.pool.begin().await?;
+    apply_migration(&mut replay, ALARM_BACKFILL).await?;
+    replay.commit().await?;
+    assert_eq!(
+        post_receipt(&results_router(&db.pool, true)?, RESULTS_IDENTITY, &body).await?,
+        StatusCode::OK
+    );
+    let alarms: Vec<(
+        Uuid,
+        Uuid,
+        String,
+        String,
+        OffsetDateTime,
+        OffsetDateTime,
+        bool,
+    )> = sqlx::query_as(
+        "SELECT a.id, a.request_id, a.target, a.after->>'result_epoch',
+                    (a.after->>'published_at')::timestamptz, a.created_at,
+                    a.evidence_day > (a.created_at AT TIME ZONE 'UTC')::date
+                      AND e.day = a.evidence_day AND e.digest = audit_evidence_digest(a)
+             FROM audit_log a JOIN audit_evidence_records e USING (id)
+             WHERE a.action='support.enforcement_result_overdue' AND a.actor IS NULL",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    let [(id, operation, target, epoch, published_at, received_at, sealed_evidence_preserved)] =
+        alarms.as_slice()
+    else {
+        return Err(format!("expected one recovered original alarm, got {alarms:?}").into());
+    };
+    assert_eq!(*operation, late.operation_id);
+    assert_eq!(target, &late.operation_id.to_string());
+    assert_eq!(epoch, "0");
+    assert_eq!((*published_at, *received_at), (published, deadline));
+    assert!(*sealed_evidence_preserved);
+    let notification =
+        tokio::time::timeout(std::time::Duration::from_secs(2), listener.recv()).await??;
+    assert_eq!(notification.payload(), id.to_string());
+    drop(listener);
+    check_audit_list(&db.pool, late.operation_id).await?;
+    db.cleanup().await
+}
+
+async fn check_audit_export(pool: &PgPool, operation: Uuid, day: &str) -> TestResult {
+    use oteryn_admin::web::{PanelConfig, router};
+
+    const PATH: &str = "/admin/audit-evidence";
+    let actor = AuditStaff::with_role(pool, "security_admin").await?;
+    let app = router(
+        pool.clone(),
+        PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        actor.clone(),
+        actor,
+    );
+    let page = app
+        .clone()
+        .oneshot(
+            Request::get(PATH)
+                .header("host", "staff.test")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(page.status(), StatusCode::OK);
+    let cookie = page
+        .headers()
+        .get("set-cookie")
+        .ok_or("missing audit export session")?
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("missing audit export cookie")?
+        .to_owned();
+    let html = axum::body::to_bytes(page.into_body(), 200_000).await?;
+    let csrf = std::str::from_utf8(&html)?
+        .split_once("name=\"_csrf\" value=\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .ok_or("missing audit export CSRF token")?
+        .0;
+    let post = |day, token| {
+        Request::post(PATH)
+            .header("host", "staff.test")
+            .header("origin", "https://staff.test")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("cookie", &cookie)
+            .header("x-csrf-token", token)
+            .body(Body::from(format!("day={day}")))
+    };
+    let refused = app.clone().oneshot(post(day, "")?).await?;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let malformed = app.clone().oneshot(post("bad", csrf)?).await?;
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    let response = app.oneshot(post(day, csrf)?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 200_000).await?;
+    let export: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let entries = export["entries"]
+        .as_array()
+        .ok_or("missing exported records")?;
+    assert_eq!(entries.len(), 2);
+    for entry in entries {
+        let record = &entry["record"];
+        assert_eq!(record["action"], "support.enforcement_result_overdue");
+        assert_eq!(record["request_id"], operation.to_string());
+        assert_eq!(record["actor_kind"], "system");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn upgrade_recovers_historical_and_current_replacement_alarms() -> TestResult {
+    use crate::enforcement_overdue::Scan;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::isolated()
+        .await?
+        .ok_or("PostgreSQL is required")?;
+    oteryn_db::MIGRATOR
+        .run_to(LEGACY_RESULT_TRIGGER, &db.pool)
+        .await?;
+    let day: String =
+        sqlx::query_scalar("SELECT ((clock_timestamp() AT TIME ZONE 'UTC')::date - 1)::text")
+            .fetch_one(&db.pool)
+            .await?;
+    sqlx::raw_sql(
+        "ALTER TABLE support_enforcement_commands ALTER COLUMN created_at
+             SET DEFAULT date_trunc('day', clock_timestamp(), 'UTC') - interval '20 hours';
+         ALTER TABLE support_enforcement_replacement_results ALTER COLUMN received_at
+             SET DEFAULT date_trunc('day', clock_timestamp(), 'UTC') - interval '19 hours'",
+    )
+    .execute(&db.pool)
+    .await?;
+    let command = timed(Profile::Mute);
+    let stored = db.record(&command).await?;
+    let worker = Scan::new(db.pool.clone());
+    assert_eq!(worker.overdue().await?, [command.operation_id]);
+
+    let app = results_router(&db.pool, true)?;
+    let (_, original) = applied_receipt(&command, &stored.command_digest, 3)?;
+    assert_eq!(
+        post_receipt(&app, RESULTS_IDENTITY, &original).await?,
+        StatusCode::OK
+    );
+    let reopen = async |restored, generation| -> TestResult {
+        let event = Uuid::now_v7();
+        let mut tx = db.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO character_restore_notices
+                (restore_event_id, notice_json, new_recovery_generation) VALUES ($1, '{}', $2)",
+        )
+        .bind(event)
+        .bind(format!("{generation:020}"))
+        .execute(&mut *tx)
+        .await?;
+        assert_eq!(
+            enforcement::reopen_in_tx(&mut tx, event, restored, generation).await?,
+            1
+        );
+        tx.commit().await?;
+        Ok(())
+    };
+    reopen(3, 4).await?;
+    let (_, historical) = applied_receipt(&command, &stored.command_digest, 5)?;
+    assert_eq!(
+        post_receipt(&app, RESULTS_IDENTITY, &historical).await?,
+        StatusCode::OK
+    );
+    reopen(5, 6).await?;
+    let (_, current) = applied_receipt(&command, &stored.command_digest, 6)?;
+    assert_eq!(
+        post_receipt(&app, RESULTS_IDENTITY, &current).await?,
+        StatusCode::OK
+    );
+
+    oteryn_db::migrate(&db.pool).await?;
+
+    let restarted = results_router(&db.pool, true)?;
+    assert_eq!(
+        post_receipt(&restarted, RESULTS_IDENTITY, &historical).await?,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        post_receipt(&restarted, RESULTS_IDENTITY, &current).await?,
+        StatusCode::OK
+    );
+    assert!(Scan::new(db.pool.clone()).overdue().await?.is_empty());
+    let alarms: Vec<i64> = sqlx::query_scalar(
+        "SELECT (a.after->>'result_epoch')::bigint AS epoch
+         FROM audit_log a
+         WHERE a.request_id = $1 AND a.action = 'support.enforcement_result_overdue'
+         ORDER BY epoch",
+    )
+    .bind(command.operation_id)
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(alarms, [0, 4, 6]);
+    check_audit_export(&db.pool, command.operation_id, &day).await?;
     db.cleanup().await
 }
