@@ -312,6 +312,40 @@ fn settings_default_off_and_refuse_unknown_values() {
     }
 }
 
+#[tokio::test]
+async fn staff_issuer_requires_positive_policy_revision() -> TestResult {
+    let pool = lazy_pool()?;
+    let notifications = Arc::new(oteryn_notify::Notifications {
+        pool: pool.clone(),
+        accounts: Arc::new(oteryn_notify::DenyAccounts),
+        unsubscribe: oteryn_notify::Unsubscribe::new(
+            vec![1; 32],
+            "https://portal.example.test/unsubscribe".to_owned(),
+        )?,
+    });
+    let issuer = |configured: Option<&str>| {
+        StaffIssuer::configured_from(pool.clone(), mute(), notifications.clone(), &|key| match key {
+            "PORTAL_GAME_ENFORCEMENT_POLICY_REVISION" => configured.map(str::to_owned),
+            _ => None,
+        })
+    };
+    assert_eq!(
+        issuer(Some("9")).map(|issuer| issuer.policy_revision),
+        Some(9)
+    );
+    for invalid in [
+        None,
+        Some(""),
+        Some("zero"),
+        Some("0"),
+        Some("-1"),
+        Some("9223372036854775808"),
+    ] {
+        assert!(issuer(invalid).is_none(), "{invalid:?}");
+    }
+    Ok(())
+}
+
 /// Guard order 1: flag off or group not configured is 503 before identity or body.
 #[tokio::test]
 async fn refusal_flag_off_or_unconfigured_is_503_first() -> TestResult {

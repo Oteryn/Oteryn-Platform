@@ -1125,9 +1125,30 @@ struct BrowserJournal {
 
 #[derive(Debug, Clone)]
 pub(crate) struct StaffIssuer {
-    pub pool: PgPool,
-    pub profiles: Profiles,
-    pub notifications: Arc<oteryn_notify::Notifications>,
+    pool: PgPool,
+    profiles: Profiles,
+    policy_revision: i64,
+    notifications: Arc<oteryn_notify::Notifications>,
+}
+
+impl StaffIssuer {
+    pub(crate) fn configured_from(
+        pool: PgPool,
+        profiles: Profiles,
+        notifications: Arc<oteryn_notify::Notifications>,
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Option<Self> {
+        let policy_revision = lookup("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION")?
+            .parse::<i64>()
+            .ok()
+            .filter(|revision| *revision > 0)?;
+        Some(Self {
+            pool,
+            profiles,
+            policy_revision,
+            notifications,
+        })
+    }
 }
 
 async fn staff_password_confirmation(
@@ -1278,7 +1299,7 @@ impl oteryn_admin::support::GameSanctionIssuer for StaffIssuer {
                 profile: profile.into(),
                 decision_revision: 1,
                 prior_decision_revision: None,
-                policy_revision: 1,
+                policy_revision: self.policy_revision,
                 account_id: sanction.target,
                 character_id: sanction.character,
                 effective_at_ms: Some(sanction.effective_at * 1000),
