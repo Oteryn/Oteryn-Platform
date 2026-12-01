@@ -1,7 +1,7 @@
 import {readFileSync} from 'node:fs';
 import AxeBuilder from '@axe-core/playwright';
 import {test, expect} from '../fixtures.mjs';
-import {csrfRejected} from '../helpers.mjs';
+import {csrfRejected, submit} from '../helpers.mjs';
 import {action, query, seededAccount, seededLogin, seededStaff, unique} from '../staff-rbac-helpers.mjs';
 
 const enforcement = '/admin/moderation/enforcement';
@@ -169,7 +169,7 @@ test('sanction action aliases require the owner and persist acknowledgment and a
   try {
     const staff = await staffContext.newPage();
     await seededStaff(staff, lang, 'moderator');
-    const {id} = await issueRestriction(staff, owner, unique(), unique(), Math.floor(Date.now() / 1000));
+    const {id, staffPath} = await issueRestriction(staff, owner, unique(), unique(), Math.floor(Date.now() / 1000));
     const detail = `/${lang}/account/sanctions/${id}`;
     const workflow = () => query(
       'SELECT acknowledged, status, message FROM support_appeal_workflows WHERE sanction_id=$1 AND owner_id=$2',
@@ -190,7 +190,7 @@ test('sanction action aliases require the owner and persist acknowledgment and a
     expect((await post(staff, 'acknowledge', {...ack, _csrf: foreignCsrf})).status()).toBe(404);
     expect((await post(staff, 'appeal', {...ack, message, _csrf: foreignCsrf})).status()).toBe(404);
     await csrfRejected(page, `${detail}/acknowledge`, ack);
-    expect(await workflow()).toEqual([]);
+    expect(await workflow()).toEqual([{acknowledged: false, status: 'none', message: null}]);
     const acknowledged = await post(page, 'acknowledge', ack);
     expect(acknowledged.status()).toBe(303);
     expect(acknowledged.headers().location).toBe(detail);
@@ -209,6 +209,30 @@ test('sanction action aliases require the owner and persist acknowledgment and a
     expect(await workflow()).toEqual([{acknowledged: true, status: 'requested', message}]);
     expect((await page.reload()).status()).toBe(200);
     await expect(page.locator('main')).toContainText(message);
+
+    expect((await staff.goto(staffPath)).status()).toBe(200);
+    const decision = `Restriction upheld ${unique()}`;
+    const decisionForm = 'form:has(input[value=appeal])';
+    const decisionFields = await staff.locator(decisionForm).evaluate(form => Object.fromEntries(new FormData(form)));
+    const reject = appeal_outcome => staff.request.post(staffPath, {
+      form: {...decisionFields, appeal_status: 'rejected', appeal_outcome},
+      headers: {origin: new URL(staff.url()).origin},
+      maxRedirects: 0,
+    });
+    expect((await reject('  ')).status()).toBe(422);
+    expect(await workflow()).toEqual([{acknowledged: true, status: 'requested', message}]);
+    await action(staff, decisionForm, {appeal_status: 'rejected', appeal_outcome: decision});
+    expect((await reject(decision)).status()).toBe(409);
+    expect(await workflow()).toEqual([{acknowledged: true, status: 'rejected', message}]);
+    expect(await query('SELECT status FROM sanctions WHERE id=$1', [id])).toEqual([{status: 'active'}]);
+
+    const legacyAppeal = `/${lang}/support/appeals/${id}`;
+    expect((await page.goto(legacyAppeal)).status()).toBe(200);
+    await expect(page.locator('main')).toContainText(decision);
+    const revision = `Appeal with further evidence ${unique()}`;
+    await submit(page, 'main form', {message: revision});
+    expect(await workflow()).toEqual([{acknowledged: true, status: 'requested', message: revision}]);
+    await expect(page.locator('main')).toContainText(revision);
   } finally {
     await staffContext.close();
   }

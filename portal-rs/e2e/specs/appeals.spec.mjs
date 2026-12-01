@@ -104,20 +104,15 @@ test('players appeal their own sanctions and staff uphold or overturn them', asy
       const mobileMenu = page.locator('#portal-menu-toggle');
       if (await mobileMenu.isVisible()) await mobileMenu.click();
       await page.locator('[data-account-link]').click();
-      const history = `/${lang}/account/sanctions`;
-      const historyLink = page.locator('#podglad-konta').getByRole('link', {
-        name: lang === 'pl' ? 'Historia kar' : 'Sanction history',
+      const appealsLink = page.locator('#podglad-konta').getByRole('link', {
+        name: lang === 'pl' ? 'Odwołania od sankcji' : 'Sanction appeals',
         exact: true,
       });
-      await expect(historyLink).toHaveAttribute('href', history);
-      const [historyResponse] = await Promise.all([
-        page.waitForResponse(response => new URL(response.url()).pathname === history),
-        historyLink.click(),
+      await expect(appealsLink).toHaveAttribute('href', index);
+      const [list] = await Promise.all([
+        page.waitForResponse(response => new URL(response.url()).pathname === index),
+        appealsLink.click(),
       ]);
-      expect(historyResponse.status()).toBe(200);
-      await expect(page).toHaveURL(history);
-      await expect(page.getByRole('link', {name: reason, exact: true})).toHaveAttribute('href', `${history}/${id}`);
-      const list = await page.goto(index);
       await expect(page).toHaveURL(index);
       expect(list.status()).toBe(200);
       expect(list.headers()['cache-control']).toContain('no-store');

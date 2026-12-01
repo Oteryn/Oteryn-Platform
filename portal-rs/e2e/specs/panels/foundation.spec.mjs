@@ -241,33 +241,6 @@ test('staff confirmation and role creation keep their own credentials boundary',
     expect((await visit(staff.page, `/${lang}/password/change`)).status()).toBe(playerCredentials ? 200 : 404);
     await confirmStaffPassword(staff.page, lang, staff.account.password);
 
-    const confirmation = `/${lang}/admin/roles/confirm`;
-    expect((await visit(staff.page, confirmation)).status()).toBe(200);
-    const tokenFor = screen => screen.locator('main input[name=_csrf]').first().inputValue();
-    const confirm = (screen, form) => screen.request.post(confirmation, {
-      form, headers: {origin}, maxRedirects: 0,
-    });
-    const events = async () => (await query(
-      `SELECT count(*)::int AS count FROM credential_security_events e
-       JOIN accounts a ON a.id=e.account_id WHERE a.email=$1 AND e.kind='sudo_confirmed'`,
-      [staff.account.email],
-    ))[0].count;
-    const before = await events();
-    await page.goto(`/${lang}/`);
-    const playerToken = await page.locator('header input[name=_csrf]').first().inputValue();
-    expect((await confirm(page, {_csrf: playerToken, current_password: owner.password})).status()).toBe(403);
-    await csrfRejected(staff.page, confirmation, {current_password: staff.account.password});
-    const _csrf = await tokenFor(staff.page);
-    const wrong = await confirm(staff.page, {_csrf, current_password: staff.account.password + 'wrong'});
-    expect(wrong.status()).toBe(302);
-    expect(wrong.headers().location).toBe(confirmation);
-    expect(await events()).toBe(before);
-    const confirmed = await confirm(staff.page, {_csrf, current_password: staff.account.password});
-    expect(confirmed.status()).toBe(302);
-    expect(confirmed.headers().location).toBe('/admin/roles');
-    expect(await events()).toBe(before + 1);
-    await visit(staff.page, '/admin/roles');
-
     const ordinary = staff.page.locator('form:has(button[value=create])');
     const privileged = staff.page.locator('form:has(button[value=create-grant-role])');
     await expect(ordinary.locator('[name=reason]')).toHaveCount(0);

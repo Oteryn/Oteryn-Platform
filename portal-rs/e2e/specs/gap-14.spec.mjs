@@ -4,7 +4,7 @@ import {readFile} from 'node:fs/promises';
 import {test, expect} from '../fixtures.mjs';
 import * as OTPAuth from 'otpauth';
 import {csrfRejected, login, password, submit, pool, waitForLoginBudget} from '../helpers.mjs';
-import {query, seededAccount, seededLogin} from '../staff-rbac-helpers.mjs';
+import {query, seededAccount, seededLogin, seededMfaAccount} from '../staff-rbac-helpers.mjs';
 
 for (const localized of [true, false]) {
   test(`password confirmation persists through the ${localized ? 'localized' : 'unprefixed'} account sudo route`, async ({page}, info) => {
@@ -37,6 +37,48 @@ for (const localized of [true, false]) {
     expect(await query('SELECT 1 FROM web_sessions WHERE account_id=$1 AND sudo_until>now()', [account.id])).toHaveLength(1);
   });
 }
+
+test('staff role confirmation requires grant access and persists sudo', async ({page, browser}, info) => {
+  const lang = info.project.metadata.locale;
+  const staff = await seededMfaAccount(lang);
+  await query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'", [staff.id]);
+  await seededLogin(page, lang, staff);
+  const route = `/${lang}/admin/roles/confirm`;
+  expect((await page.goto(route)).status()).toBe(200);
+  const origin = new URL(page.url()).origin;
+  const write = (screen, form) => screen.request.post(route, {
+    form, headers: {origin}, maxRedirects: 0,
+  });
+  const context = await browser.newContext({
+    baseURL: origin, locale: lang, viewport: info.project.use.viewport, ignoreHTTPSErrors: true,
+  });
+  try {
+    const player = await context.newPage();
+    const account = await seededAccount(lang);
+    await seededLogin(player, lang, account);
+    expect((await player.request.get(route, {maxRedirects: 0})).status()).toBe(403);
+    expect((await player.goto(`/${lang}/account/sudo`)).status()).toBe(200);
+    const playerToken = await player.locator('main input[name=_csrf]').inputValue();
+    expect((await write(player, {_csrf: playerToken, current_password: account.password})).status()).toBe(403);
+  } finally {
+    await context.close();
+  }
+  const confirmations = () => query(
+    "SELECT 1 AS confirmed FROM credential_security_events WHERE account_id=$1 AND kind='sudo_confirmed'",
+    [staff.id],
+  );
+  const _csrf = await page.locator('main input[name=_csrf]').inputValue();
+  await csrfRejected(page, route, {current_password: staff.password});
+  const wrong = await write(page, {_csrf, current_password: staff.password + 'wrong'});
+  expect(wrong.status()).toBe(302);
+  expect(wrong.headers().location).toBe(route);
+  expect(await confirmations()).toEqual([]);
+  const confirmed = await write(page, {_csrf, current_password: staff.password});
+  expect(confirmed.status()).toBe(302);
+  expect(confirmed.headers().location).toBe('/admin/roles');
+  expect(await confirmations()).toEqual([{confirmed: 1}]);
+  expect((await page.goto(confirmed.headers().location)).status()).toBe(200);
+});
 
 function seedAccount(lang) {
   const account = {email: `account-actions-${crypto.randomUUID()}@example.invalid`, password: password(), locale: lang};

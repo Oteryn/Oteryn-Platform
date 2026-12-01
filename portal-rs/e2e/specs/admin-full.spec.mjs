@@ -592,7 +592,9 @@ test('control step-up validates request binding and consumes a fresh TOTP', asyn
   const path = '/admin/control/step-up';
   const request = (await query('SELECT uuidv7() AS id'))[0].id;
   const scoped = `${path}?request_id=${request}`;
-  await staff.goto(path);
+  expect((await staff.goto(path)).status()).toBe(422);
+  await expect(staff.getByRole('heading', { level: 1 })).toHaveText(polish ? 'Nieprawidłowe dane' : 'Invalid input');
+  expect((await staff.goto(scoped)).status()).toBe(200);
   await expect(staff.getByRole('heading', { level: 1 })).toHaveText(polish
     ? 'Potwierdź nowym kodem TOTP' : 'Confirm with a new TOTP code');
   const codeLabel = polish ? 'Sześciocyfrowy kod z aplikacji uwierzytelniającej' : 'Six-digit authenticator code';

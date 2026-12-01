@@ -3000,11 +3000,11 @@
     "crate": "support",
     "route": "/{lang}/support/appeals/{id}",
     "actor": "player",
-    "spec": "specs/appeals.spec.mjs",
-    "case": "players appeal their own sanctions and staff uphold or overturn them",
+    "spec": "specs/gap-27.spec.mjs",
+    "case": "sanction action aliases require the owner and persist acknowledgment and appeal",
     "method": "POST",
     "status": 303,
-    "reason": "owner submits an appeal that appears in staff and owner views",
+    "reason": "owner resubmits after a rejection through the compatibility appeal page",
     "outcome": "successful write",
     "additionalChecks": [
       {
@@ -3014,8 +3014,8 @@
       },
       {
         "method": "POST",
-        "status": 422,
-        "reason": "blank appeal is refused"
+        "status": 403,
+        "reason": "missing CSRF is refused"
       }
     ]
   },
@@ -3069,11 +3069,11 @@
     "crate": "admin",
     "route": "/admin/moderation/enforcement/{id}",
     "actor": "moderator",
-    "spec": "specs/appeals.spec.mjs",
-    "case": "players appeal their own sanctions and staff uphold or overturn them",
+    "spec": "specs/gap-27.spec.mjs",
+    "case": "sanction action aliases require the owner and persist acknowledgment and appeal",
     "method": "POST",
     "status": 303,
-    "reason": "staff decisions to uphold and overturn each persist",
+    "reason": "a staff rejection preserves the active sanction and persists the appeal outcome",
     "outcome": "successful write",
     "additionalChecks": [
       {
@@ -3192,8 +3192,8 @@
     "crate": "identity",
     "route": "/{lang}/admin/roles/confirm",
     "actor": "staff",
-    "spec": "specs/panels/foundation.spec.mjs",
-    "case": "staff confirmation and role creation keep their own credentials boundary",
+    "spec": "specs/gap-14.spec.mjs",
+    "case": "staff role confirmation requires grant access and persists sudo",
     "method": "POST",
     "status": 302,
     "reason": "valid staff password records sudo and redirects to roles",
