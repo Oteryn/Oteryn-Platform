@@ -1379,6 +1379,7 @@ struct Latest {
     receipt_revision: Option<i32>,
     result_digest: Option<Vec<u8>>,
     expiry_blocked: bool,
+    expiry_apply_refused: bool,
     stream_state: Option<String>,
     result_code: Option<String>,
     accepted_revision: Option<i64>,
@@ -1411,6 +1412,15 @@ macro_rules! latest_projection {
                       'stream_state','ACTIVE','accepted_decision_revision',d.decision_revision
                   )
             )) AS expiry_blocked,
+            (c.intent='EXPIRE' AND (r.state IS NULL OR r.state='ACCEPTED_PENDING') AND EXISTS (
+                SELECT 1 FROM support_enforcement_commands p
+                JOIN support_enforcement_current_results refusal ON refusal.operation_id=p.operation_id
+                WHERE p.sanction_stream_id=c.sanction_stream_id
+                  AND p.decision_revision=c.decision_revision AND p.position<c.position
+                  AND p.intent='APPLY' AND refusal.terminal AND refusal.state='REJECTED'
+                  AND convert_from(refusal.result,'UTF8')::jsonb->>'stream_state'='NONE'
+                  AND convert_from(refusal.result,'UTF8')::jsonb->>'accepted_decision_revision'='0'
+            )) AS expiry_apply_refused,
             r.body->>'stream_state' AS stream_state,r.body->>'result_code' AS result_code,
             (r.body->>'accepted_decision_revision')::bigint AS accepted_revision,
             to_char(r.received_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS received_at,
@@ -1570,6 +1580,14 @@ impl Latest {
 
     fn actions(&self) -> &'static [Action] {
         if matches!(self.state.as_deref(), None | Some("ACCEPTED_PENDING")) {
+            // EXPIRE stays pending on this stream. A terminal APPLY refusal
+            // permits a fresh stream if Game has no accepted decision here.
+            if self.expiry_apply_refused
+                && self.confirmed.is_none()
+                && matches!(self.accepted_revision, None | Some(0))
+            {
+                return &[Action::Apply];
+            }
             return &[];
         }
         if self.accepted_revision == Some(0)
