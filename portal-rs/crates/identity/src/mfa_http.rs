@@ -7,7 +7,7 @@ use askama::Template;
 use axum::{
     Extension, Form, Router,
     extract::{ConnectInfo, OriginalUri, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
@@ -213,17 +213,18 @@ async fn rewrite_login(mut request: Request, next: Next) -> Response {
     let security_request =
         request.uri().path().contains("/mfa") || request.uri().path().ends_with("/login");
     let path = request.uri().path();
+    let staff = request.extensions().get::<StaffHost>();
+    let shared = request.extensions().get::<SharedStaffReturn>();
+    let staff_page = staff.is_some();
+    let return_query = staff_host::return_query(requested_return(staff, shared));
+    let language = Language::for_request(&request);
+    let post = request.method() == Method::POST;
     if request.extensions().get::<Verifier>().is_some()
         && matches!(path, "/mfa/login" | "/pl/mfa/login" | "/en/mfa/login")
     {
         // The MFA password entry is an alias of the protected browser login.
         let mut login = path.replace("/mfa/login", "/login");
-        if request.extensions().get::<StaffHost>().is_some()
-            && let Some(query) = request.uri().query()
-        {
-            login.push('?');
-            login.push_str(query);
-        }
+        login.push_str(&return_query);
         return Redirect::temporary(&login).into_response();
     }
     let recovery_off = matches!(path, DISABLE_PATH | "/pl/mfa/disable" | "/en/mfa/disable")
@@ -243,6 +244,34 @@ async fn rewrite_login(mut request: Request, next: Next) -> Response {
     } else {
         next.run(request).await
     };
+    if !return_query.is_empty() {
+        if post
+            && matches!(
+                response.status(),
+                StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED
+            )
+        {
+            // Keep the refusal status and offer a GET even after the old
+            // cookie or challenge is gone.
+            response = oteryn_web::render_form_refusal(
+                response.status(),
+                &Page {
+                    return_query,
+                    ..Page::new(language, "restart", staff_page)
+                },
+            );
+        } else if response.status() == StatusCode::FOUND
+            && let Some(location) = response.headers_mut().get_mut(header::LOCATION)
+            && let Ok(path) = location.to_str()
+            && matches!(
+                path,
+                "/en/login" | "/pl/login" | "/en/mfa/challenge" | "/pl/mfa/challenge"
+            )
+            && let Ok(retry) = HeaderValue::from_str(&format!("{path}{return_query}"))
+        {
+            *location = retry;
+        }
+    }
     if security_request {
         response.headers_mut().insert(
             header::CACHE_CONTROL,
@@ -260,6 +289,35 @@ async fn rewrite_login(mut request: Request, next: Next) -> Response {
             .insert(header::CONTENT_SECURITY_POLICY, policy);
     }
     response
+}
+
+fn requested_return<'a>(
+    staff: Option<&'a StaffHost>,
+    shared: Option<&'a SharedStaffReturn>,
+) -> Option<&'a str> {
+    staff
+        .and_then(StaffHost::destination)
+        .or_else(|| shared.and_then(SharedStaffReturn::destination))
+}
+
+async fn form_return_query(
+    session: &BrowserSession,
+    staff: Option<&StaffHost>,
+    shared: Option<&SharedStaffReturn>,
+) -> Result<String, StatusCode> {
+    if let Some(target) = requested_return(staff, shared) {
+        return Ok(staff_host::return_query(Some(target)));
+    }
+    let target = if staff.is_some() || shared.is_some() {
+        staff_host::pending_return(session)
+            .await
+            .map_err(unavailable)?
+    } else {
+        None
+    };
+    Ok(staff_host::return_query(target.as_deref().and_then(
+        |target| staff_host::validate_return(target, staff.is_some()),
+    )))
 }
 fn redirect(language: Language, path: &str) -> Response {
     let mut response = Redirect::to(&format!("/{}{path}", language.code())).into_response();
@@ -281,6 +339,7 @@ struct Page {
     csrf: String,
     mode: &'static str,
     failed: bool,
+    return_query: String,
     recovery_notice: String,
     passkeys_enabled: bool,
     recovery_enabled: bool,
@@ -301,6 +360,7 @@ impl Page {
             csrf: String::new(),
             mode,
             failed: false,
+            return_query: String::new(),
             recovery_notice: String::new(),
             passkeys_enabled: false,
             recovery_enabled: false,
@@ -316,6 +376,7 @@ impl Page {
 
     fn title(&self) -> String {
         match self.mode {
+            "restart" => self.text("mfa-restart-title"),
             "login" | "challenge" if self.staff => staff_host::title(self.language),
             "login" => self.text("shell-login"),
             "disable" => self.text("mfa-disable-title"),
@@ -388,7 +449,7 @@ async fn show_login(
     (staff, shared): StaffLogin,
 ) -> Result<Response, StatusCode> {
     let rejected = rejection.is_some();
-    if !rejected && let Some(Extension(shared)) = shared {
+    if !rejected && let Some(shared) = &shared {
         shared.remember(&session).await.map_err(unavailable)?;
     }
     if !rejected && let Some(staff) = &staff {
@@ -399,6 +460,7 @@ async fn show_login(
     }
     render_page(
         Page {
+            return_query: form_return_query(&session, staff.as_deref(), shared.as_deref()).await?,
             recovery_notice: if rejected {
                 String::new()
             } else {
@@ -517,7 +579,7 @@ async fn show_challenge(
     State(context): State<Context>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
-    staff: Option<Extension<StaffHost>>,
+    (staff, shared): StaffLogin,
 ) -> Result<Response, StatusCode> {
     if session.account_id().await.is_some() {
         return Ok(redirect(language, "/"));
@@ -525,7 +587,14 @@ async fn show_challenge(
     if pending(&context, &session).await?.is_none() {
         return Ok(redirect(language, "/login"));
     }
-    render_page(Page::new(language, "challenge", staff.is_some()), &session).await
+    render_page(
+        Page {
+            return_query: form_return_query(&session, staff.as_deref(), shared.as_deref()).await?,
+            ..Page::new(language, "challenge", staff.is_some())
+        },
+        &session,
+    )
+    .await
 }
 async fn charge(
     limiter: &RateLimiter,
@@ -729,13 +798,16 @@ async fn login(
     if let Some(challenge) = challenge.map_err(unavailable)? {
         // The logout rotation drops the session; the challenge session keeps
         // a valid post-login target so `establish` can return to it.
-        let staff_target = if staff.is_some() || shared.is_some() {
-            staff_host::pending_return(&session)
-                .await
-                .map_err(unavailable)?
-        } else {
-            None
-        };
+        let staff_target =
+            if let Some(target) = requested_return(staff.as_deref(), shared.as_deref()) {
+                Some(target.to_owned())
+            } else if staff.is_some() || shared.is_some() {
+                staff_host::pending_return(&session)
+                    .await
+                    .map_err(unavailable)?
+            } else {
+                None
+            };
         let public_target = if staff.is_none() {
             crate::login_http::pending_return(&session)
                 .await
@@ -795,6 +867,9 @@ async fn login(
     record_password_submission(&pool, source, refused.then_some(email.as_str())).await?;
     if let Some(authorization) = authorization.map_err(unavailable)? {
         let account = authorization.account;
+        if let Some(staff) = &staff {
+            staff.remember_return(&session).await?;
+        }
         session
             .set(GRANT, &String::new())
             .await

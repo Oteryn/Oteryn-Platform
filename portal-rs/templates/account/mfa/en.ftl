@@ -24,3 +24,5 @@ mfa-disable-title = Disable two-factor authentication
 mfa-disable-help = Enter your verified email address and account recovery key. This uses the key and signs you out of existing sessions.
 mfa-disable-key = Account recovery key
 mfa-disable-error = Two-factor authentication could not be disabled. Check your email address and recovery key.
+mfa-restart-title = Sign-in could not continue
+mfa-restart-link = Start sign-in again

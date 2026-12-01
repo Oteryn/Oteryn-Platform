@@ -52,8 +52,12 @@ fn shares_public_host(host: &str, public_origin: Option<&str>) -> bool {
 pub(crate) struct SharedStaffReturn(Option<String>);
 
 impl SharedStaffReturn {
-    pub(crate) async fn remember(self, session: &BrowserSession) -> Result<(), sqlx::Error> {
-        keep_return(session, self.0).await
+    pub(crate) async fn remember(&self, session: &BrowserSession) -> Result<(), sqlx::Error> {
+        keep_return(session, self.0.clone()).await
+    }
+
+    pub(crate) fn destination(&self) -> Option<&str> {
+        self.0.as_deref()
     }
 }
 
@@ -69,17 +73,9 @@ async fn shared_boundary(
     next: Next,
 ) -> Response {
     let path = request.uri().path();
-    let login = login_path(path);
-    if (login || unlocalized(path) == "/mfa/challenge") && config.matches_host(request.headers()) {
-        let target = if login && request.method() == Method::GET {
-            request
-                .uri()
-                .query()
-                .and_then(|query| serde_urlencoded::from_str::<LoginQuery>(query).ok())
-                .and_then(|input| shared_return_path(&input.next).map(str::to_owned))
-        } else {
-            None
-        };
+    if login_flow_path(path) && config.matches_host(request.headers()) {
+        let target = login_query(&request)
+            .and_then(|input| shared_return_path(&input.next).map(str::to_owned));
         request.extensions_mut().insert(SharedStaffReturn(target));
     }
     next.run(request).await
@@ -103,18 +99,20 @@ async fn boundary(State(config): State<PanelConfig>, mut request: Request, next:
         return Redirect::to("/admin").into_response();
     }
     if auth_path(path) {
-        let destination = if login_path(path) && request.method() == Method::GET {
-            request.uri().query().map(|query| {
-                serde_urlencoded::from_str::<LoginQuery>(query)
-                    .ok()
-                    .and_then(|input| {
-                        oteryn_admin::web::admin_return_path(&input.next).map(str::to_owned)
-                    })
-                    .unwrap_or_else(|| "/admin".to_owned())
+        let mut destination = if login_flow_path(path) {
+            login_query(&request).and_then(|input| {
+                oteryn_admin::web::admin_return_path(&input.next).map(str::to_owned)
             })
         } else {
             None
         };
+        if destination.is_none()
+            && login_path(path)
+            && request.method() == Method::GET
+            && request.uri().query().is_some()
+        {
+            destination = Some("/admin".to_owned());
+        }
         request.extensions_mut().insert(StaffHost {
             origin: config.csrf_origin(),
             destination,
@@ -145,6 +143,14 @@ fn unlocalized(path: &str) -> &str {
 
 fn login_path(path: &str) -> bool {
     matches!(unlocalized(path), "/login" | "/mfa/login")
+}
+
+fn login_flow_path(path: &str) -> bool {
+    login_path(path) || matches!(unlocalized(path), "/mfa/challenge" | "/mfa/email")
+}
+
+fn login_query(request: &Request) -> Option<LoginQuery> {
+    serde_urlencoded::from_str(request.uri().query()?).ok()
 }
 
 fn auth_path(path: &str) -> bool {
@@ -186,6 +192,10 @@ pub(crate) async fn shell(
 }
 
 impl StaffHost {
+    pub(crate) fn destination(&self) -> Option<&str> {
+        self.destination.as_deref()
+    }
+
     pub(crate) async fn remember_return(&self, session: &BrowserSession) -> Result<(), StatusCode> {
         if self.destination.is_some() {
             session
@@ -194,6 +204,20 @@ impl StaffHost {
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         }
         Ok(())
+    }
+}
+
+pub(crate) fn return_query(target: Option<&str>) -> String {
+    target
+        .and_then(|target| serde_urlencoded::to_string([("next", target)]).ok())
+        .map_or_else(String::new, |query| format!("?{query}"))
+}
+
+pub(crate) fn validate_return(target: &str, dedicated: bool) -> Option<&str> {
+    if dedicated {
+        oteryn_admin::web::admin_return_path(target)
+    } else {
+        shared_return_path(target)
     }
 }
 

@@ -32,12 +32,17 @@ fn browser_request(path: &str, host: &str) -> Builder {
 }
 
 fn browser_request_with_language(path: &str, host: &str, locale: &str) -> Builder {
+    let client = if locale == "pl" {
+        [127, 0, 0, 2]
+    } else {
+        [127, 0, 0, 1]
+    };
     Request::builder()
         .uri(path)
         .header(header::HOST, host)
         .header(header::ACCEPT, "text/html")
         .header(header::ACCEPT_LANGUAGE, locale)
-        .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1234))))
+        .extension(ConnectInfo(SocketAddr::from((client, 1234))))
 }
 
 fn public_routes(pool: PgPool) -> Router {
@@ -120,6 +125,14 @@ fn csrf_token(html: &str) -> TestResult<&str> {
         .0)
 }
 
+fn form_action<'a>(html: &'a str, path: &str) -> TestResult<&'a str> {
+    html.split("method=\"post\" action=\"")
+        .skip(1)
+        .filter_map(|form| form.split_once('"').map(|(action, _)| action))
+        .find(|action| action.split('?').next() == Some(path))
+        .ok_or_else(|| format!("missing form for {path}").into())
+}
+
 fn session_cookie(response: &Response) -> TestResult<String> {
     Ok(response
         .headers()
@@ -163,8 +176,13 @@ async fn finish_mfa(
         .oneshot(request(sign_in).body(Body::empty())?)
         .await?;
     let (cookie, csrf, html) = form_page(response).await?;
+    let staff_title = if locale == "en" {
+        "Admin panel sign-in"
+    } else {
+        "Logowanie do panelu administracyjnego"
+    };
     if host == STAFF {
-        assert_staff_layout(&html, "Admin panel sign-in");
+        assert_staff_layout(&html, staff_title);
     } else {
         let title = if locale == "en" {
             "Sign in"
@@ -175,6 +193,10 @@ async fn finish_mfa(
         assert!(html.contains("id=\"portal-navigation\""));
         assert!(html.contains("<footer"));
         assert!(html.contains(&format!("href=\"/{locale}/register\"")));
+    }
+    let action = form_action(&html, &login)?;
+    if destination == format!("/{locale}/") {
+        assert_eq!(action, login);
     }
 
     let post = |path: &str, cookie: &str, data: String| {
@@ -188,19 +210,20 @@ async fn finish_mfa(
     let response = login_app
         .clone()
         .oneshot(post(
-            &login,
+            action,
             &cookie,
             format!("_csrf={csrf}&email=operator%40example.test&password=test+password"),
         )?)
         .await?;
     assert_eq!(response.status(), StatusCode::FOUND);
-    assert_eq!(response.headers()[header::LOCATION], challenge);
+    let challenge_url = response.headers()[header::LOCATION].to_str()?;
+    assert_eq!(challenge_url.split('?').next(), Some(challenge.as_str()));
     let pending_cookie = session_cookie(&response)?;
     assert_ne!(pending_cookie, cookie);
     let response = challenge_app
         .clone()
         .oneshot(
-            request(&challenge)
+            request(challenge_url)
                 .header(header::COOKIE, &pending_cookie)
                 .body(Body::empty())?,
         )
@@ -208,7 +231,7 @@ async fn finish_mfa(
     assert_eq!(response.status(), StatusCode::OK);
     let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
     if host == STAFF {
-        assert_staff_layout(&html, "Admin panel sign-in");
+        assert_staff_layout(&html, staff_title);
     } else {
         let title = if locale == "en" {
             "Account security"
@@ -222,7 +245,11 @@ async fn finish_mfa(
     let data = serde_urlencoded::to_string([("_csrf", csrf), ("code", recovery_code)])?;
     let response = challenge_app
         .clone()
-        .oneshot(post(&challenge, &pending_cookie, data)?)
+        .oneshot(post(
+            form_action(&html, &challenge)?,
+            &pending_cookie,
+            data,
+        )?)
         .await?;
     assert_eq!(
         response.status(),
@@ -455,23 +482,23 @@ async fn postgres_shared_host_mfa_resumes_localized_role_confirmation() -> TestR
     const CHILD: &str = "SHARED_HOST_BROWSER_TEST_CHILD";
     const HOST: &str = "localhost:18443";
     let Ok(panel_flag) = std::env::var(CHILD) else {
-        for enabled in ["true", "false"] {
+        for (panel, mfa) in [("true", "true"), ("false", "true"), ("true", "false")] {
             let result = std::process::Command::new(std::env::current_exe()?)
                 .args([
                     "staff_host::tests::postgres_shared_host_mfa_resumes_localized_role_confirmation",
                     "--exact",
                     "--nocapture",
                 ])
-                .env(CHILD, enabled)
-                .env("OTERYN_ADMIN_PANEL", enabled)
+                .env(CHILD, panel)
+                .env("OTERYN_ADMIN_PANEL", panel)
                 .env("OTERYN_ADMIN_HOST", HOST)
                 .env("OTERYN_PUBLIC_ORIGIN", format!("https://{HOST}"))
                 .env("OTERYN_ACCOUNT_LOGIN", "true")
-                .env("OTERYN_ACCOUNT_MFA", "true")
+                .env("OTERYN_ACCOUNT_MFA", mfa)
                 .env("OTERYN_ACCOUNT_CREDENTIALS", "true")
                 .env("OTERYN_MFA_KEY", "07".repeat(32))
                 .status()?;
-            assert!(result.success(), "admin panel enabled: {enabled}");
+            assert!(result.success(), "admin panel: {panel}, MFA: {mfa}");
         }
         return Ok(());
     };
@@ -479,6 +506,33 @@ async fn postgres_shared_host_mfa_resumes_localized_role_confirmation() -> TestR
         .await?
         .ok_or("PostgreSQL required")?;
     let pool = &db.pool;
+    if !oteryn_identity::navigation::mfa_enabled() {
+        let app = shared_host_router(pool)?;
+        for lang in ["en", "pl"] {
+            let login = format!("/{lang}/login");
+            let target = format!("/{lang}/admin/roles/confirm");
+            let query = serde_urlencoded::to_string([("next", target)])?;
+            let response = app
+                .clone()
+                .oneshot(browser_request(&format!("{login}?{query}"), HOST).body(Body::empty())?)
+                .await?;
+            let (_, _, html) = form_page(response).await?;
+            assert_eq!(form_action(&html, &login)?, login);
+            assert!(!html.contains("/mfa/challenge"));
+            for path in ["challenge", "email"] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        browser_request(&format!("/{lang}/mfa/{path}?{query}"), HOST)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            }
+        }
+        db.close().await?;
+        return Ok(());
+    }
     let (account, codes) = seed_staff(pool).await?;
     let mut codes = codes.iter();
     let app = shared_host_router(pool)?;
@@ -641,4 +695,349 @@ fn shared_staff_return_accepts_only_localized_role_confirmation() {
     ] {
         assert_eq!(shared_return_path(path), None);
     }
+}
+
+#[derive(Clone, Copy)]
+enum Interrupted {
+    Password,
+    Mfa,
+    ExpiredChallenge,
+}
+
+#[tokio::test]
+async fn postgres_role_confirmation_restarts_after_lost_password_response() -> TestResult {
+    interrupted_role_confirmation(Interrupted::Password).await
+}
+
+#[tokio::test]
+async fn postgres_role_confirmation_restarts_after_lost_mfa_response() -> TestResult {
+    interrupted_role_confirmation(Interrupted::Mfa).await
+}
+
+#[tokio::test]
+async fn postgres_role_confirmation_restarts_from_expired_challenge_and_email() -> TestResult {
+    interrupted_role_confirmation(Interrupted::ExpiredChallenge).await
+}
+
+async fn interrupted_role_confirmation(interrupted: Interrupted) -> TestResult {
+    const CHILD: &str = "INTERRUPTED_STAFF_LOGIN_TEST_HOST";
+    let Ok(host) = std::env::var(CHILD) else {
+        let test = match interrupted {
+            Interrupted::Password => {
+                "postgres_role_confirmation_restarts_after_lost_password_response"
+            }
+            Interrupted::Mfa => "postgres_role_confirmation_restarts_after_lost_mfa_response",
+            Interrupted::ExpiredChallenge => {
+                "postgres_role_confirmation_restarts_from_expired_challenge_and_email"
+            }
+        };
+        for (host, public) in [(STAFF, PUBLIC), (PUBLIC, PUBLIC)] {
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    &format!("staff_host::tests::{test}"),
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env(CHILD, host)
+                .env("OTERYN_ADMIN_PANEL", "true")
+                .env("OTERYN_ADMIN_HOST", host)
+                .env("OTERYN_PUBLIC_ORIGIN", format!("https://{public}"))
+                .env("OTERYN_ACCOUNT_LOGIN", "true")
+                .env("OTERYN_ACCOUNT_MFA", "true")
+                .env("OTERYN_ACCOUNT_CREDENTIALS", "true")
+                .env("OTERYN_MFA_KEY", "07".repeat(32))
+                .status()?;
+            assert!(result.success(), "{test}: {host}");
+        }
+        return Ok(());
+    };
+
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let (account, codes) = seed_staff(pool).await?;
+    let mut codes = codes.iter();
+    // Both instances share only PostgreSQL. Retrying can reach a restarted process.
+    let app = shared_host_router(pool)?;
+    let restarted = shared_host_router(pool)?;
+    for locale in ["en", "pl"] {
+        let request = |path: &str| browser_request_with_language(path, &host, locale);
+        let post = |path: &str, cookie: &str, fields: &[(&str, &str)]| -> TestResult<_> {
+            Ok(request(path)
+                .method(Method::POST)
+                .header(header::COOKIE, cookie)
+                .header(header::ORIGIN, format!("https://{host}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(serde_urlencoded::to_string(fields)?))?)
+        };
+        let confirm = format!("/{locale}/admin/roles/confirm");
+        let target = format!("{confirm}?view=active&source=roles");
+        let query = serde_urlencoded::to_string([("next", &target)])?;
+        let login = format!("/{locale}/login");
+        let retry_url = format!("{login}?{query}");
+        let challenge = format!("/{locale}/mfa/challenge");
+        let challenge_url = format!("{challenge}?{query}");
+
+        if matches!(interrupted, Interrupted::ExpiredChallenge) {
+            let verifier =
+                oteryn_identity::abuse::turnstile::Verifier::from_lookup(|key| match key {
+                    "OTERYN_TURNSTILE_ENABLED" => Some("true".to_owned()),
+                    "OTERYN_TURNSTILE_SITE_KEY" => Some("test-site-key".to_owned()),
+                    "OTERYN_TURNSTILE_SECRET_KEY" => Some("test-secret-key".to_owned()),
+                    "OTERYN_PUBLIC_ORIGIN" => Some(format!("https://{host}")),
+                    _ => None,
+                })?
+                .ok_or("missing Turnstile verifier")?;
+            let alias = format!("/{locale}/mfa/login?{query}");
+            let response = app
+                .clone()
+                .layer(axum::Extension(verifier))
+                .oneshot(request(&alias).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+            assert_eq!(response.headers()[header::LOCATION], retry_url);
+        }
+
+        let guarded = app
+            .clone()
+            .oneshot(request(&target).body(Body::empty())?)
+            .await?;
+        assert_eq!(guarded.status(), StatusCode::SEE_OTHER);
+        let entry = guarded.headers()[header::LOCATION].to_str()?;
+        let page = app
+            .clone()
+            .oneshot(request(entry).body(Body::empty())?)
+            .await?;
+        let (anonymous, csrf, html) = form_page(page).await?;
+        let action = form_action(&html, &login)?;
+        let credentials = [
+            ("_csrf", csrf.as_str()),
+            ("email", "operator@example.test"),
+            ("password", "test password"),
+        ];
+        if matches!(interrupted, Interrupted::Password) {
+            let mut wrong_password = credentials;
+            wrong_password[2].1 = "wrong password";
+            let denied = app
+                .clone()
+                .oneshot(post(action, &anonymous, &wrong_password)?)
+                .await?;
+            assert_eq!(denied.status(), StatusCode::FOUND);
+            assert_eq!(denied.headers()[header::LOCATION], retry_url);
+        }
+        let pending = app
+            .clone()
+            .oneshot(post(action, &anonymous, &credentials)?)
+            .await?;
+        assert_eq!(pending.status(), StatusCode::FOUND);
+
+        let (stale_cookie, replay, reopen) = if matches!(interrupted, Interrupted::Password) {
+            // Drop the challenge response, including both the cookie and Location.
+            drop(pending);
+            (
+                anonymous.clone(),
+                post(action, &anonymous, &credentials)?,
+                action.to_owned(),
+            )
+        } else {
+            let location = pending.headers()[header::LOCATION].to_str()?;
+            let cookie = session_cookie(&pending)?;
+            // Open the legacy bare challenge URL with the still-live session.
+            let page = restarted
+                .clone()
+                .oneshot(
+                    request(&challenge)
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(page.status(), StatusCode::OK);
+            let body = String::from_utf8(to_bytes(page.into_body(), 128 * 1024).await?.to_vec())?;
+            let action = form_action(&body, &challenge)?;
+            let challenge_csrf = csrf_token(&body)?;
+            match interrupted {
+                Interrupted::Mfa => {
+                    let code = codes.next().ok_or("first recovery code")?;
+                    let fields = [("_csrf", challenge_csrf), ("code", code)];
+                    let invalid = restarted
+                        .clone()
+                        .oneshot(post(
+                            action,
+                            &cookie,
+                            &[("_csrf", challenge_csrf), ("code", "invalid")],
+                        )?)
+                        .await?;
+                    assert_eq!(invalid.status(), StatusCode::FOUND);
+                    assert_eq!(invalid.headers()[header::LOCATION], challenge_url);
+                    let (first, second) = tokio::join!(
+                        app.clone().oneshot(post(action, &cookie, &fields)?),
+                        restarted.clone().oneshot(post(action, &cookie, &fields)?),
+                    );
+                    let (mut committed, mut duplicate) = (first?, second?);
+                    if committed
+                        .headers()
+                        .get(header::LOCATION)
+                        .is_none_or(|path| path != target.as_str())
+                    {
+                        std::mem::swap(&mut committed, &mut duplicate);
+                    }
+                    assert_eq!(committed.headers()[header::LOCATION], target);
+                    assert_ne!(
+                        duplicate.headers().get(header::LOCATION),
+                        committed.headers().get(header::LOCATION)
+                    );
+                    assert!(!duplicate.headers().contains_key(header::SET_COOKIE));
+                    let authenticated = session_cookie(&committed)?;
+                    let stored: Option<uuid::Uuid> =
+                        sqlx::query_scalar("SELECT account_id FROM web_sessions WHERE id_hash=$1")
+                            .bind(cookie_hash(&authenticated)?.as_slice())
+                            .fetch_one(pool)
+                            .await?;
+                    assert_eq!(stored, Some(account));
+                    // Drop the authenticated response and try the same form with the old cookie.
+                    drop(committed);
+                    (
+                        cookie.clone(),
+                        post(action, &cookie, &fields)?,
+                        action.to_owned(),
+                    )
+                }
+                Interrupted::ExpiredChallenge => {
+                    let expired = sqlx::query(
+                        "UPDATE account_mfa_tokens SET expires_at=clock_timestamp()
+                         WHERE account_id=$1 AND purpose='challenge'",
+                    )
+                    .bind(account)
+                    .execute(pool)
+                    .await?;
+                    assert!(expired.rows_affected() > 0);
+                    let email_path = format!("/{locale}/mfa/email");
+                    let email_action = form_action(&body, &email_path)?;
+                    for path in [action, email_action] {
+                        let response = restarted
+                            .clone()
+                            .oneshot(post(path, &cookie, &[("_csrf", challenge_csrf)])?)
+                            .await?;
+                        assert_eq!(response.status(), StatusCode::FOUND);
+                        assert_eq!(response.headers()[header::LOCATION], retry_url);
+                    }
+                    // The originally issued challenge URL also survives expiry.
+                    assert_eq!(location, challenge_url);
+                    (
+                        cookie.clone(),
+                        post(email_action, &cookie, &[("_csrf", "invalid")])?,
+                        location.to_owned(),
+                    )
+                }
+                Interrupted::Password => unreachable!(),
+            }
+        };
+
+        let refused = restarted.clone().oneshot(replay).await?;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        assert!(!refused.headers().contains_key(header::SET_COOKIE));
+        let refusal = String::from_utf8(to_bytes(refused.into_body(), 128 * 1024).await?.to_vec())?;
+        let restart_link = if locale == "en" {
+            "Start sign-in again"
+        } else {
+            "Rozpocznij logowanie ponownie"
+        };
+        assert!(refusal.contains(&format!("href=\"{retry_url}\">{restart_link}</a>")));
+        assert!(!refusal.contains("name=\"_csrf\""));
+        if matches!(interrupted, Interrupted::Password) {
+            let forged = format!("{login}?next=https%3A%2F%2Foutside.example.test%2Fadmin");
+            let refused = restarted
+                .clone()
+                .oneshot(post(&forged, &stale_cookie, &credentials)?)
+                .await?;
+            assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+            assert!(!refused.headers().contains_key(header::LOCATION));
+            let body = to_bytes(refused.into_body(), 128 * 1024).await?;
+            assert!(!std::str::from_utf8(&body)?.contains("outside.example.test"));
+        }
+
+        let opened = restarted
+            .clone()
+            .oneshot(
+                request(&reopen)
+                    .header(header::COOKIE, &stale_cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        if matches!(interrupted, Interrupted::Password) {
+            let (fresh, fresh_csrf, html) = form_page(opened).await?;
+            assert_ne!(fresh, stale_cookie);
+            assert_ne!(fresh_csrf, csrf);
+            assert_eq!(form_action(&html, &login)?, retry_url);
+        } else {
+            assert_eq!(opened.status(), StatusCode::FOUND);
+            assert_eq!(opened.headers()[header::LOCATION], retry_url);
+        }
+
+        let cookie = finish_mfa(
+            (&restarted, &app),
+            &host,
+            &retry_url,
+            locale,
+            codes.next().ok_or("fresh recovery code")?,
+            &target,
+        )
+        .await?;
+        let confirmation = app
+            .clone()
+            .oneshot(
+                request(&target)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(confirmation.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            to_bytes(confirmation.into_body(), 128 * 1024)
+                .await?
+                .to_vec(),
+        )?;
+        let confirmed = app
+            .clone()
+            .oneshot(post(
+                &confirm,
+                &cookie,
+                &[
+                    ("_csrf", csrf_token(&html)?),
+                    ("current_password", "test password"),
+                ],
+            )?)
+            .await?;
+        assert_eq!(confirmed.status(), StatusCode::FOUND);
+        assert_eq!(confirmed.headers()[header::LOCATION], "/admin/roles");
+        assert_eq!(
+            oteryn_identity::credentials::sudo_account(
+                pool,
+                cookie_hash(&session_cookie(&confirmed)?)?.as_slice(),
+            )
+            .await?,
+            Some(account),
+        );
+        if locale == "pl" && matches!(interrupted, Interrupted::Mfa) {
+            sqlx::query(
+                "UPDATE account_roles SET role_id=(SELECT id FROM roles WHERE key='support')
+                 WHERE account_id=$1",
+            )
+            .bind(account)
+            .execute(pool)
+            .await?;
+            let denied = app
+                .clone()
+                .oneshot(
+                    request(&target)
+                        .header(header::COOKIE, session_cookie(&confirmed)?)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        }
+    }
+    db.close().await?;
+    Ok(())
 }
