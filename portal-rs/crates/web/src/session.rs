@@ -9,7 +9,7 @@ use axum::{
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use sqlx::{
-    PgPool,
+    PgExecutor, PgPool,
     types::{Uuid, time::OffsetDateTime},
 };
 use std::{
@@ -159,8 +159,7 @@ impl BrowserSession {
         }
         let id = random_token()?;
         let csrf = random_token()?;
-        let session_id = sqlx::query_scalar("INSERT INTO web_sessions (id_hash, csrf_token, ip, user_agent_summary, idle_expires_at, absolute_expires_at) VALUES ($1,$2,$3::text::inet,$4,now()+make_interval(secs=>$5),now()+make_interval(secs=>$6)) RETURNING session_id")
-            .bind(hash(&id)).bind(&csrf).bind(self.ip.map(|ip| ip.to_string())).bind(&self.agent).bind(f64::from(self.config.idle_seconds)).bind(f64::from(self.config.absolute_seconds)).fetch_one(&self.pool).await?;
+        let session_id = self.insert_anonymous(&self.pool, &id, &csrf, None).await?;
         inner.cookie = Some(cookie(&id));
         inner.record = Some(Record {
             session_id,
@@ -169,6 +168,30 @@ impl BrowserSession {
             account_id: None,
         });
         Ok(())
+    }
+    async fn insert_anonymous<'e>(
+        &self,
+        executor: impl PgExecutor<'e>,
+        id: &str,
+        csrf: &str,
+        previous_session_id: Option<Uuid>,
+    ) -> Result<Uuid, sqlx::Error> {
+        sqlx::query_scalar(
+            "INSERT INTO web_sessions
+                 (id_hash, csrf_token, ip, user_agent_summary, idle_expires_at, absolute_expires_at)
+             SELECT $1,$2,$3::text::inet,$4,now()+make_interval(secs=>$5),now()+make_interval(secs=>$6)
+             WHERE NOT EXISTS (SELECT 1 FROM web_sessions WHERE session_id=$7)
+             RETURNING session_id",
+        )
+        .bind(hash(id))
+        .bind(csrf)
+        .bind(self.ip.map(|ip| ip.to_string()))
+        .bind(&self.agent)
+        .bind(f64::from(self.config.idle_seconds))
+        .bind(f64::from(self.config.absolute_seconds))
+        .bind(previous_session_id)
+        .fetch_one(executor)
+        .await
     }
     /// Creates an anonymous session only when a form or pending state needs one.
     pub async fn csrf_token(&self) -> Result<String, sqlx::Error> {
@@ -303,7 +326,7 @@ pub enum PrivilegeChange {
     Sudo(OffsetDateTime),
     /// Replaces the identifier and CSRF token without changing the account.
     Reissue,
-    /// Rotates an anonymous session in place and clears its prior data.
+    /// Clears prior anonymous data and rotates the token, or starts fresh if the row was deleted.
     ResetAnonymous,
 }
 /// Prepared durable rotation. Apply to request memory only after its transaction commits.
@@ -484,9 +507,17 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
         sqlx::query("UPDATE web_sessions SET id_hash=$2, csrf_token=$3, account_id=$4, sudo_until=$5, updated_at=now() WHERE id_hash=$1 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()")
         .bind(hash(&previous_id)).bind(hash(&id)).bind(&csrf).bind(account).bind(sudo).execute(&mut *tx).await?
     };
-    if result.rows_affected() != 1 {
+    let session_id = if result.rows_affected() == 1 {
+        session_id
+    } else if matches!(change, PrivilegeChange::ResetAnonymous) {
+        // Verification can delete the anonymous row after this login passed CSRF.
+        // A surviving stable ID means the row still belongs to another token or is expired.
+        session
+            .insert_anonymous(&mut *tx, &id, &csrf, Some(session_id))
+            .await?
+    } else {
         return Err(sqlx::Error::RowNotFound);
-    }
+    };
     tx.commit().await?;
     inner.cookie = Some(cookie(&id));
     inner.record = Some(Record {

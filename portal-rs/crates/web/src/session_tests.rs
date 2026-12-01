@@ -465,6 +465,35 @@ async fn database_rotation_preserves_typed_data_and_revokes_old_id() -> TestResu
 }
 
 #[tokio::test]
+async fn database_anonymous_reset_refuses_a_stale_rotated_token() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let layer = SessionLayer::new(db.pool.clone());
+    let winner = BrowserSession::new(db.pool.clone(), layer.config, None, "");
+    let csrf = winner.csrf_token().await?;
+    let old_cookie = winner.inner.lock().await.cookie.clone().ok_or("cookie")?;
+    let mut request = HttpRequest::builder()
+        .header(header::COOKIE, old_cookie.split(';').next().ok_or("token")?)
+        .body(axum::body::Body::empty())?;
+    let stale = run(&layer, &mut request, true).await?;
+    assert_eq!(stale.existing_csrf_token().await, Some(csrf));
+
+    rotate(&winner, PrivilegeChange::ResetAnonymous).await?;
+    assert!(matches!(
+        rotate(&stale, PrivilegeChange::ResetAnonymous).await,
+        Err(sqlx::Error::RowNotFound)
+    ));
+    assert!(stale.inner.lock().await.cookie.is_none());
+    let stored_hashes: Vec<Vec<u8>> = sqlx::query_scalar("SELECT id_hash FROM web_sessions")
+        .fetch_all(&db.pool)
+        .await?;
+    assert_eq!(
+        stored_hashes,
+        vec![winner.identity_hash().await.ok_or("hash")?]
+    );
+    db.close().await
+}
+
+#[tokio::test]
 async fn database_idle_and_absolute_expiry_and_cleanup() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());
