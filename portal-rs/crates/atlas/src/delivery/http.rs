@@ -7,20 +7,30 @@ use axum::{
     routing::get,
 };
 use fluent_bundle::{FluentResource, concurrent::FluentBundle};
-use oteryn_world::{WorldOptions, WorldStore};
+use oteryn_world::{WorldOptions, WorldStore, catalog::CatalogStore};
 use sqlx::PgPool;
-use std::path::PathBuf;
+use std::{collections::HashSet, path::PathBuf, sync::Arc};
 
 #[derive(Debug, Clone)]
 struct Service {
     store: WorldStore,
     static_dir: PathBuf,
     atlas_directory: Option<PathBuf>,
-    wiki_entities: bool,
+    wiki_creatures: WikiCreatures,
     options: Options,
     computation: std::sync::Arc<tokio::sync::Semaphore>,
 }
-pub fn configured_router(pool: PgPool, wiki_entities: bool) -> Router {
+#[derive(Debug, Clone)]
+pub(super) enum WikiCreatures {
+    Disabled,
+    Legacy,
+    Catalog(Arc<CatalogStore>),
+}
+pub fn configured_router(
+    pool: PgPool,
+    wiki_entities: bool,
+    wiki_catalog: Option<CatalogStore>,
+) -> Router {
     let flags = crate::config::Flags::configured();
     with_static(
         pool,
@@ -34,11 +44,22 @@ pub fn configured_router(pool: PgPool, wiki_entities: bool) -> Router {
         std::env::var_os("OTERYN_ATLAS_DIRECTORY")
             .filter(|directory| flags.viewer && !directory.is_empty())
             .map(PathBuf::from),
-        wiki_entities,
+        match (wiki_entities, wiki_catalog) {
+            (false, _) => WikiCreatures::Disabled,
+            (true, None) => WikiCreatures::Legacy,
+            (true, Some(catalog)) => WikiCreatures::Catalog(Arc::new(catalog)),
+        },
     )
 }
 pub fn router(pool: PgPool, options: Options, world: WorldOptions) -> Router {
-    with_static(pool, options, world, "static".into(), None, false)
+    with_static(
+        pool,
+        options,
+        world,
+        "static".into(),
+        None,
+        WikiCreatures::Disabled,
+    )
 }
 pub(super) fn with_static(
     pool: PgPool,
@@ -46,7 +67,7 @@ pub(super) fn with_static(
     world: WorldOptions,
     static_dir: PathBuf,
     atlas_directory: Option<PathBuf>,
-    wiki_entities: bool,
+    wiki_creatures: WikiCreatures,
 ) -> Router {
     let mut app = Router::new().route("/{lang}/atlas/delivery", get(page));
     if options.enabled {
@@ -56,7 +77,7 @@ pub(super) fn with_static(
         store: WorldStore::new(pool, world),
         static_dir,
         atlas_directory,
-        wiki_entities,
+        wiki_creatures,
         options,
         computation: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
     })
@@ -384,9 +405,25 @@ async fn page(
         if data.sources.is_empty() {
             body += &format!("<p>{}</p>", t.text("unavailable"));
         }
+        let wiki_keys: HashSet<String> = match &service.wiki_creatures {
+            WikiCreatures::Catalog(catalog) => {
+                let keys: Vec<_> = data.sources.iter().map(|s| s.creature.as_str()).collect();
+                catalog
+                    .visible_keys("Creature", &keys)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect()
+            }
+            _ => HashSet::new(),
+        };
+        // Legacy results already contain only visible creatures from the Wiki's
+        // legacy source, provided Atlas is still on the active world version.
+        let same_legacy_world = matches!(service.wiki_creatures, WikiCreatures::Legacy)
+            && service.store.active_version_id().await.ok().flatten() == Some(data.version);
         for s in data.sources {
             let name = escape(&s.creature);
-            let creature = if service.wiki_entities {
+            let creature = if same_legacy_world || wiki_keys.contains(&s.creature) {
                 format!(
                     "<a href=\"/{lang}/wiki/creatures/{}\">{name}</a>",
                     encode(&s.creature)
@@ -460,7 +497,7 @@ mod computation_tests {
             computation: computation.clone(),
             static_dir: "static".into(),
             atlas_directory: None,
-            wiki_entities: false,
+            wiki_creatures: WikiCreatures::Disabled,
         };
         let app = Router::new()
             .route("/{lang}/atlas/delivery", get(page))

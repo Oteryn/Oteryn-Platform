@@ -325,6 +325,7 @@ fn rules_rendering_and_localized_forms() {
     for lang in ["pl", "en"] {
         let html = Edit {
             lang,
+            alternate: "/admin/wiki/articles/create?lang=en",
             id: String::new(),
             version: 0,
             status: "draft".into(),
@@ -332,6 +333,9 @@ fn rules_rendering_and_localized_forms() {
             csrf: "test".into(),
             existing: false,
             entity_key: String::new(),
+            can_publish: false,
+            binding_error: false,
+            note: String::new(),
         }
         .render()
         .unwrap();
@@ -405,7 +409,7 @@ async fn database_editorial_lifecycle_and_restore() {
     let c = db.context();
     let public = PublicRepository::new(db.pool.clone());
     let id = repo
-        .create(c, &input(), Some("oteryn:item.test"), "Initial guide")
+        .create(c, &input(), Some("items:oteryn:item.test"), "Initial guide")
         .await
         .unwrap();
     assert!(matches!(
@@ -808,6 +812,7 @@ fn revision_source_scroll_region_is_keyboard_reachable() -> Result<(), askama::E
     for lang in ["pl", "en"] {
         let html = History {
             lang,
+            alternate: "/admin/wiki/articles/123/revisions?lang=en",
             id: Uuid::now_v7(),
             version: 1,
             older: 0,
@@ -821,6 +826,7 @@ fn revision_source_scroll_region_is_keyboard_reachable() -> Result<(), askama::E
                 editor: Uuid::now_v7(),
                 change_note: "Browser qualification".into(),
                 source_version: None,
+                entity_binding: Some(String::new()),
             }],
             csrf: "test-csrf".into(),
             editable: true,
@@ -1246,7 +1252,7 @@ async fn editorial_binding_accepts_the_full_world_key() {
     let overlong = format!("{binding}x");
     assert!(matches!(
         repo.create(context, &input(), Some(&overlong), "").await,
-        Err(Error::Invalid)
+        Err(Error::InvalidBinding)
     ));
     let id = repo
         .create(context, &input(), Some(&binding), "")
@@ -1306,13 +1312,15 @@ async fn edit_form_saves_and_validates_entity_binding() {
     assert!(html.contains("name=\"entity_key\""));
     assert!(html.contains(&format!("value=\"{binding}\"")));
 
-    let invalid = format!("{form}&lock_version=2&entity_key={}", "x".repeat(257));
-    assert_eq!(
-        post(app.clone(), &path, &cookie, token, &invalid)
-            .await
-            .status(),
-        StatusCode::UNPROCESSABLE_ENTITY
-    );
+    for malformed in ["item:100", "items:", "items:%00", &"x".repeat(257)] {
+        let invalid = format!("{form}&lock_version=2&entity_key={malformed}");
+        let response = post(app.clone(), &path, &cookie, token, &invalid).await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let html = body(response).await;
+        assert!(html.contains("items:100"));
+        assert!(html.contains(r#"aria-invalid="true""#));
+        assert!(html.contains(r#"value="Poradnik""#));
+    }
     let guide = repo.get(context, id).await.unwrap().0;
     assert_eq!(guide.version, 2);
     assert_eq!(guide.entity_key.as_deref(), Some(binding));
@@ -1323,6 +1331,21 @@ async fn edit_form_saves_and_validates_entity_binding() {
         StatusCode::SEE_OTHER
     );
     assert_eq!(repo.get(context, id).await.unwrap().0.entity_key, None);
+
+    sqlx::query("UPDATE wiki_guides SET entity_key='item:100' WHERE id=$1")
+        .bind(id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    repo.transition(context, id, 3, Action::Submit)
+        .await
+        .unwrap();
+    assert!(matches!(
+        repo.transition(context, id, 4, Action::Publish).await,
+        Err(Error::InvalidBinding)
+    ));
+    let (guide, _) = repo.get(context, id).await.unwrap();
+    assert_eq!((guide.status.as_str(), guide.version), ("in_review", 4));
     db.close().await;
 }
 
@@ -1394,7 +1417,23 @@ async fn database_revision_list_only_offers_restore_for_eligible_staff_and_artic
         .enumerate()
     {
         let mut visible = Vec::new();
-        for app in [&publisher, &editor] {
+        for (can_publish, app) in [(true, &publisher), (false, &editor)] {
+            let edit = format!("/admin/wiki/articles/{id}/edit");
+            let response = get(app.clone(), &edit).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = body(response).await;
+            assert_eq!(
+                html.contains(&format!("action=\"/admin/wiki/articles/{id}/publish\"")),
+                can_publish && index == 1
+            );
+            assert_eq!(
+                html.contains(&format!("action=\"/admin/wiki/articles/{id}/unpublish\"")),
+                can_publish && index == 2
+            );
+            assert_eq!(
+                html.contains(&format!("action=\"/admin/wiki/articles/{id}/archive\"")),
+                can_publish && index < 3
+            );
             let response = get(app.clone(), &path).await;
             assert_eq!(response.status(), StatusCode::OK);
             let html = body(response).await;
@@ -1418,6 +1457,267 @@ async fn database_revision_list_only_offers_restore_for_eligible_staff_and_artic
             vec![false, false],
         ]
     );
+}
+
+#[tokio::test]
+async fn staff_wiki_language_switches_keep_the_staff_page() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("disposable PostgreSQL");
+    let id = db
+        .repo()
+        .create(db.context(), &input(), None, "")
+        .await
+        .unwrap();
+    let app = db.app();
+    for path in [
+        "/admin/wiki/articles".to_owned(),
+        format!("/admin/wiki/articles/{id}/edit"),
+        format!("/admin/wiki/articles/{id}/revisions"),
+    ] {
+        let from = format!("{path}?lang=en");
+        let to = format!("{path}?lang=pl");
+        let response = get(app.clone(), &from).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .extensions()
+                .get::<oteryn_web::chrome::AlternateUrl>()
+                .unwrap()
+                .0,
+            to
+        );
+        assert!(body(response).await.contains(&format!("href=\"{to}\"")));
+        let response = get(app.clone(), &to).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = body(response).await;
+        assert!(html.contains(r#"<html lang="pl">"#));
+        assert!(html.contains(&format!("href=\"{from}\"")));
+    }
+    let en = format!("/admin/wiki/articles/{id}/preview/en");
+    let pl = format!("/admin/wiki/articles/{id}/preview/pl");
+    for (from, to, lang) in [(&en, &pl, "en"), (&pl, &en, "pl")] {
+        let response = get(app.clone(), from).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            &response
+                .extensions()
+                .get::<oteryn_web::chrome::AlternateUrl>()
+                .unwrap()
+                .0,
+            to
+        );
+        let html = body(response).await;
+        assert!(html.contains(&format!(r#"<html lang="{lang}">"#)));
+        assert!(html.contains(&format!("href=\"{to}\"")));
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn staff_browser_saves_single_language_drafts_but_refuses_publication() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("disposable PostgreSQL");
+    let app = db.app();
+    let response = get(app.clone(), "/admin/wiki/articles/create").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let html = body(response).await;
+    assert!(!html.contains(" required"));
+    let token = html
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let base = "pl_title=Poradnik&pl_slug=poradnik&pl_summary=Opis&pl_markdown=Treść";
+    let incomplete = format!("{base}&en_title=Incomplete&en_slug=&en_summary=&en_markdown=");
+    assert_eq!(
+        post(app.clone(), ARTICLES, &cookie, token, &incomplete)
+            .await
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    );
+    let form = format!("{base}&en_title=&en_slug=&en_summary=&en_markdown=");
+    let created = post(app.clone(), ARTICLES, &cookie, token, &form).await;
+    assert_eq!(created.status(), StatusCode::SEE_OTHER);
+    let edit = created.headers()[header::LOCATION].to_str().unwrap();
+    let path = edit.strip_suffix("/edit").unwrap();
+    let updated = post(
+        app.clone(),
+        path,
+        &cookie,
+        token,
+        &format!("{form}&lock_version=1"),
+    )
+    .await;
+    assert_eq!(updated.status(), StatusCode::SEE_OTHER);
+    let submitted = post(
+        app.clone(),
+        &format!("{path}/submit-review"),
+        &cookie,
+        token,
+        "lock_version=2",
+    )
+    .await;
+    assert_eq!(submitted.status(), StatusCode::SEE_OTHER);
+    let refused = post(
+        app,
+        &format!("{path}/publish"),
+        &cookie,
+        token,
+        "lock_version=3",
+    )
+    .await;
+    assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let id = path.rsplit('/').next().unwrap().parse().unwrap();
+    let (guide, values) = db.repo().get(db.context(), id).await.unwrap();
+    assert_eq!(guide.status, "in_review");
+    assert_eq!(values.len(), 1);
+    assert_eq!(values[0].locale, "pl");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn restore_recovers_recorded_binding_and_requires_historical_choice() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("disposable PostgreSQL");
+    let repo = db.repo();
+    let context = db.context();
+    let source = input();
+    let id = repo
+        .create(context, &source, Some("creatures:dragon"), "")
+        .await
+        .unwrap();
+    let mut replacement = source.clone();
+    for value in &mut replacement {
+        value.markdown = "A rat.".into();
+    }
+    repo.edit_with_entity(context, id, 1, &replacement, "", Some("creatures:rat"))
+        .await
+        .unwrap();
+    let old_version = 2;
+    let recorded = repo.get(context, id).await.unwrap().0;
+    assert_eq!(recorded.entity_key.as_deref(), Some("creatures:rat"));
+    repo.restore_with_binding(context, id, old_version, 1, Some("creatures:rat"))
+        .await
+        .unwrap();
+    let (restored, translations) = repo.get(context, id).await.unwrap();
+    assert_eq!(restored.entity_key.as_deref(), Some("creatures:dragon"));
+    assert_eq!(translations[0].markdown, source[0].markdown);
+    assert_eq!((restored.version, restored.status.as_str()), (3, "draft"));
+
+    // Simulate a revision written before the migration. The current guide
+    // binding cannot establish which entity this historical article described.
+    sqlx::query(
+        "INSERT INTO wiki_revisions(id,guide_id,version,locale,title,slug,summary,markdown,editor,change_note)
+         VALUES(uuidv7(),$1,99,'en','Historical guide','old-guide','Summary','Old prose',$2,'')",
+    ).bind(id).bind(context.account).execute(&db.pool).await.unwrap();
+    let path = format!("/admin/wiki/articles/{id}/revisions/99/restore");
+    let app = db.app();
+    let response = get(app.clone(), &format!("/admin/wiki/articles/{id}/revisions")).await;
+    let cookie = response.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let html = body(response).await;
+    assert!(html.contains("name=\"confirm_binding\""));
+    let token = html
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    for form in [
+        "lock_version=3",
+        "lock_version=3&confirm_binding=true&historical_entity_key=creature:rat",
+    ] {
+        assert_eq!(
+            post(app.clone(), &path, &cookie, token, form)
+                .await
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(repo.get(context, id).await.unwrap().0.version, 3);
+    }
+    let response = post(
+        app,
+        &path,
+        &cookie,
+        token,
+        "lock_version=3&confirm_binding=true&historical_entity_key=",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let (restored, values) = repo.get(context, id).await.unwrap();
+    assert_eq!(restored.entity_key, None);
+    assert_eq!(values[0].markdown, "Old prose");
+    repo.edit_with_entity(context, id, 4, &values, "", Some("creatures:rat"))
+        .await
+        .unwrap();
+    repo.restore(context, id, 5, 4).await.unwrap();
+    assert_eq!(repo.get(context, id).await.unwrap().0.entity_key, None);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_legacy_article_alias_resolves_published_slug() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("disposable PostgreSQL");
+    let mut articles = input();
+    articles[0].slug = "pierwsze-kroki".into();
+    articles[1].slug = "getting-started".into();
+    let repo = db.repo();
+    let actor = db.context();
+    let id = repo.create(actor, &articles, None, "Guide").await.unwrap();
+    let app = public_router(db.pool.clone()).fallback(oteryn_web::redirects::redirect);
+    assert_eq!(
+        get(app.clone(), "/wiki/getting-started").await.status(),
+        StatusCode::NOT_FOUND,
+    );
+    repo.transition(actor, id, 1, Action::Submit).await.unwrap();
+    repo.transition(actor, id, 2, Action::Publish)
+        .await
+        .unwrap();
+    for (saved, slug, target) in [
+        ("pl", "getting-started", "/en/wiki/articles/getting-started"),
+        ("en", "pierwsze-kroki", "/pl/wiki/articles/pierwsze-kroki"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/wiki/{slug}?page=2&secret=hidden"))
+                    .header(header::COOKIE, format!("portal_language={saved}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+        let location = response.headers()[header::LOCATION].to_str().unwrap();
+        assert_eq!(location, format!("{target}?page=2"));
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(get(app.clone(), location).await.status(), StatusCode::OK);
+    }
+    repo.transition(actor, id, 3, Action::Unpublish)
+        .await
+        .unwrap();
+    for slug in ["pierwsze-kroki", "getting-started"] {
+        let response = get(app.clone(), &format!("/wiki/{slug}")).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(!response.headers().contains_key(header::LOCATION));
+    }
+    db.close().await;
 }
 
 #[tokio::test]
@@ -1446,6 +1746,29 @@ async fn wiki_article_footer_follows_published_translation_slug() {
     repo.transition(actor, id, 2, Action::Publish)
         .await
         .unwrap();
+    for (saved, browser, slug) in [
+        ("en", "pl", "getting-started"),
+        ("pl", "en", "pierwsze-kroki"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/wiki/articles/{slug}"))
+                    .header(header::COOKIE, format!("portal_language={saved}"))
+                    .header(header::ACCEPT_LANGUAGE, browser)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_LANGUAGE], saved);
+        assert!(
+            body(response)
+                .await
+                .contains(&format!(r#"<html lang="{saved}""#))
+        );
+    }
     for (path, alternate, other) in [(en, pl, "pl"), (pl, en, "en")] {
         let response = get(app.clone(), path).await;
         assert_eq!(response.status(), StatusCode::OK);

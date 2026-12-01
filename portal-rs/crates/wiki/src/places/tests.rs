@@ -35,6 +35,7 @@ fn success_refusal_and_bad_input() {
         text: Text::new("en").unwrap(),
         filters: Filters::default(),
         state: None,
+        enabled: true,
         cards: vec![card],
     }
     .render()
@@ -62,6 +63,11 @@ async fn http_success_disabled_and_invalid_filters() {
         (true, "/pl/wiki/places", StatusCode::OK),
         (false, "/en/wiki/places", StatusCode::SERVICE_UNAVAILABLE),
         (
+            false,
+            "/pl/wiki/places?sort=invalid",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
             true,
             "/en/wiki/places?sort=invalid",
             StatusCode::BAD_REQUEST,
@@ -77,12 +83,14 @@ async fn http_success_disabled_and_invalid_filters() {
         .await
         .unwrap();
         assert_eq!(response.status(), expected);
-        if expected == StatusCode::OK {
+        if expected != StatusCode::NOT_FOUND {
             let body = to_bytes(response.into_body(), 100_000).await.unwrap();
-            assert!(
-                String::from_utf8(body.to_vec())
-                    .unwrap()
-                    .contains("<main id=\"main\" class=\"op-stack wiki-places\">")
+            let html = std::str::from_utf8(&body).unwrap();
+            assert!(html.contains("<main id=\"main\" class=\"op-stack wiki-places\">"));
+            assert_eq!(html.contains("<form"), enabled);
+            assert_eq!(
+                html.contains("href=\"/en/atlas/bestiary\""),
+                enabled && path.starts_with("/en/")
             );
         }
     }
@@ -155,7 +163,7 @@ async fn unavailable_page_preserves_filter_selection() {
     use tower::ServiceExt;
 
     let response = router(PlacesState {
-        enabled: false,
+        enabled: true,
         source: Arc::new(Unavailable),
     })
     .oneshot(

@@ -378,6 +378,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let wiki_entities =
                 oteryn_wiki::entities::EntityState::configured(db.clone(), catalog_ready.clone());
             let wiki_entities_enabled = wiki_entities.enabled();
+            let wiki_catalog = wiki_entities.catalog().cloned();
             let app = oteryn_wiki::entities::mount(app, wiki_entities);
             let app = app.merge(oteryn_support::tickets::configured_router(db.clone())?);
             let app = app.merge(credentials_http::configured_router(
@@ -531,6 +532,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_atlas::delivery::configured_router(
                 db.clone(),
                 wiki_entities_enabled,
+                wiki_catalog,
             ));
             let app = oteryn_community::today::configured_mount(app, db.clone())?;
             let mut navigation = oteryn_ui::Registry::default();

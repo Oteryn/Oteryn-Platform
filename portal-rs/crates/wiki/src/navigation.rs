@@ -21,12 +21,36 @@ pub fn register(registry: &mut Registry) {
         Group::World,
         false,
     );
+    register_places(registry, crate::places::enabled());
+}
+
+fn register_places(registry: &mut Registry, enabled: bool) {
     registry.section(
-        true,
+        enabled,
         "wiki-places",
         "shell-wiki-places",
         "wiki/places",
         Group::World,
         false,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hunting_places_navigation_requires_the_feature() {
+        for enabled in [false, true] {
+            let mut registry = Registry::default();
+            register_places(&mut registry, enabled);
+            for lang in ["en", "pl"] {
+                let chrome = registry.chrome(lang, "/", oteryn_ui::Account::Anonymous);
+                assert_eq!(
+                    chrome.link("wiki-places").map(|link| link.url.as_str()),
+                    enabled.then(|| format!("/{lang}/wiki/places")).as_deref(),
+                );
+            }
+        }
+    }
 }

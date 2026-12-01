@@ -396,7 +396,7 @@ async fn postgres_http_delivery_renders_rare_drop_percentiles() {
         oteryn_world::WorldOptions { enabled: true },
         "static".into(),
         None,
-        true,
+        http::WikiCreatures::Legacy,
     )
     .oneshot(
         Request::get("/en/atlas/delivery?item=item%3Aore&count=770")
@@ -429,6 +429,126 @@ async fn postgres_http_delivery_renders_rare_drop_percentiles() {
         estimate,
         ": 770000000.00; P50: 769666692; P80: 793251520; P95: 816204217"
     );
+}
+
+#[tokio::test]
+async fn postgres_http_delivery_links_only_selected_wiki_creatures() {
+    use axum::{body::Body, body::to_bytes, http::Request};
+    use oteryn_world::catalog::{CatalogStore, Fence, Source};
+    use tower::ServiceExt;
+
+    let Some((pool, schema)) = database().await else {
+        return;
+    };
+    for migration in [
+        include_str!("../../../../migrations/20261105220207_t14c_world_names.sql"),
+        include_str!("../../../../migrations/20261107120001_world_catalog_candidates.up.sql"),
+        include_str!("../../../../migrations/20261107120003_world_catalog_publication.up.sql"),
+        include_str!(
+            "../../../../migrations/20261115120014_fix_a2-13-world-atlas-wiki_authority.sql"
+        ),
+        include_str!(
+            "../../../../migrations/20261128134700_gap_contract_12_world_catalog_rollback_selection.sql"
+        ),
+    ] {
+        sqlx::raw_sql(migration).execute(&pool).await.unwrap();
+    }
+    let version = Uuid::now_v7();
+    let fence = Fence {
+        snapshot_id: format!("sha256:{}", "b".repeat(64)),
+        source_revision: "c".repeat(40),
+        authority_epoch: "test-epoch".into(),
+        ruleset_id: "test-ruleset".into(),
+        content_profile_id: "test-profile".into(),
+    };
+    let digest = "d".repeat(64);
+    sqlx::query("INSERT INTO world_versions(id,source_commit,status) VALUES ($1,$2,'ready')")
+        .bind(version)
+        .bind(&fence.source_revision)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO world_catalog_candidates(
+            snapshot_id, artifact_sha256, source_revision, authority_epoch,
+            ruleset_id, content_profile_id, artifact
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+    )
+    .bind(&fence.snapshot_id)
+    .bind(&digest)
+    .bind(&fence.source_revision)
+    .bind(&fence.authority_epoch)
+    .bind(&fence.ruleset_id)
+    .bind(&fence.content_profile_id)
+    .bind(b"synthetic projection fixture".as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO world_catalog_versions VALUES ($1,$2,ARRAY['creature'])")
+        .bind(&fence.snapshot_id)
+        .bind(version)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE world_catalog_publication SET snapshot_id=$1")
+        .bind(&fence.snapshot_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let catalog = CatalogStore::new(
+        pool.clone(),
+        Some(Source::local("unused.json".into(), fence, digest)),
+    );
+    let app = http::with_static(
+        pool.clone(),
+        Options { enabled: true },
+        oteryn_world::WorldOptions { enabled: true },
+        "static".into(),
+        None,
+        http::WikiCreatures::Catalog(std::sync::Arc::new(catalog.clone())),
+    );
+    for publishable in [None, Some(false), Some(true)] {
+        if let Some(publishable) = publishable {
+            sqlx::query(
+                "INSERT INTO world_entities(version_id, kind, key, data, publishable)
+                 VALUES ($1,'Creature','creature:rat','{}',$2)
+                 ON CONFLICT (version_id, kind, key) DO UPDATE SET publishable=EXCLUDED.publishable",
+            )
+            .bind(version)
+            .bind(publishable)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let expected_link = publishable == Some(true);
+        assert_eq!(
+            catalog
+                .get_entity("Creature", "creature:rat")
+                .await
+                .unwrap()
+                .is_some(),
+            expected_link,
+        );
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get("/en/atlas/delivery?item=item%3Aore")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+        let html = std::str::from_utf8(&body).unwrap();
+        assert!(html.contains("creature:rat</"));
+        assert_eq!(
+            html.contains(r#"href="/en/wiki/creatures/creature%3Arat""#),
+            expected_link,
+        );
+    }
+    cleanup(pool, schema).await;
 }
 
 #[tokio::test]
@@ -497,7 +617,7 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
         oteryn_world::WorldOptions { enabled: true },
         "static".into(),
         Some(directory.path().into()),
-        false,
+        http::WikiCreatures::Disabled,
     )
     .merge(crate::web::router(crate::web::Viewer {
         enabled: true,
@@ -691,7 +811,7 @@ async fn postgres_delivery_overlay_uses_ranked_sources_and_matching_tiles() {
         world,
         "static".into(),
         Some(directory.path().into()),
-        false,
+        http::WikiCreatures::Legacy,
     )
     .merge(crate::web::router(crate::web::Viewer {
         enabled: true,

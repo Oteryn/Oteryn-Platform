@@ -37,3 +37,7 @@ entity-key = Entity binding
 entity-key-hint = Enter the exact kind:key from the entity route. Leave blank to remove the binding.
 
 game-evidence = Game evidence status
+invalid-entity-key = Entity binding must contain a wiki route kind and a valid key, for example items:100.
+binding-choice-required = Choose the entity binding for this historical revision before restoring it.
+historical-entity-key = Entity binding for this historical revision (leave blank to clear it)
+confirm-historical-binding = Confirm this binding choice.
