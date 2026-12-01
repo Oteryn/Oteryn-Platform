@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 pub enum Error {
     #[error("invalid wiki input")]
     Invalid,
+    #[error("historical wiki revision requires a binding choice")]
+    BindingChoiceRequired,
     #[error("wiki state conflict")]
     Conflict,
     #[error("wiki article not found")]

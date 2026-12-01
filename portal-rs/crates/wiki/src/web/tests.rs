@@ -158,6 +158,55 @@ async fn get(app: Router, path: &str) -> Response {
     .await
     .unwrap()
 }
+
+async fn get_with_saved_language(app: &Router, path: &str, saved: &str) -> Response {
+    app.clone()
+        .oneshot(
+            Request::get(path)
+                .header(header::COOKIE, format!("portal_language={saved}"))
+                .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn wiki_locale_refusals_vary_on_the_saved_language() {
+    let pool = PgPoolOptions::new()
+        .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+        .unwrap();
+    let articles = public_router(pool.clone());
+    let mounted = crate::entities::mount(
+        articles.clone(),
+        crate::entities::EntityState::new(pool, false),
+    );
+
+    let negotiated = "Accept-Language, Cookie";
+    for (app, path, lang, vary) in [
+        (&articles, "/wiki/articles/INVALID", "pl", negotiated),
+        (&mounted, "/wiki/articles/INVALID", "pl", negotiated),
+        (&mounted, "/wiki/creatures/dragon", "pl", negotiated),
+        (
+            &mounted,
+            "/en/wiki/articles/INVALID",
+            "en",
+            "Accept-Language",
+        ),
+    ] {
+        let response = get_with_saved_language(app, path, "pl").await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(response.headers()[header::VARY], vary, "{path}");
+        assert!(
+            body(response)
+                .await
+                .contains(&format!(r#"<html lang="{lang}""#)),
+            "{path}"
+        );
+    }
+}
+
 async fn post(app: Router, path: &str, cookie: &str, token: &str, form: &str) -> Response {
     app.oneshot(
         Request::post(path)
@@ -471,6 +520,90 @@ async fn database_editorial_lifecycle_and_restore() {
     db.close().await;
 }
 #[tokio::test]
+async fn database_restore_recovers_entity_binding_and_requires_historical_confirmation() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("disposable PostgreSQL");
+    let repo = db.repo();
+    let context = db.context();
+    let original = input();
+    let id = repo.create(context, &original, None, "").await.unwrap();
+    let mut edited = original.clone();
+    edited[0].markdown = "Edited guide".into();
+    repo.edit_with_entity(context, id, 1, &edited, "", Some("items:100"))
+        .await
+        .unwrap();
+    let app = db.app();
+    let (cookie, token) = editor_session(&app).await;
+    let restore = |version| format!("/admin/wiki/articles/{id}/revisions/{version}/restore");
+    assert_eq!(
+        post(app.clone(), &restore(1), &cookie, &token, "lock_version=2")
+            .await
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    let (guide, restored) = repo.get(context, id).await.unwrap();
+    assert_eq!(guide.entity_key, None);
+    assert_eq!(restored[1].markdown, original[0].markdown);
+
+    // A pre-migration insert carries no evidence of the historical binding.
+    sqlx::query(
+        "INSERT INTO wiki_revisions(id,guide_id,version,locale,title,slug,summary,markdown,editor,change_note)
+         SELECT uuidv7(),guide_id,99,locale,title,slug,summary,'Historical guide',editor,change_note
+         FROM wiki_revisions WHERE guide_id=$1 AND version=1",
+    )
+    .bind(id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let too_long = "x".repeat(526);
+    for form in [
+        "lock_version=3&historical_entity_key=items%3A100",
+        "lock_version=3&confirm_binding=true",
+        &format!("lock_version=3&confirm_binding=true&historical_entity_key={too_long}"),
+    ] {
+        assert_eq!(
+            post(app.clone(), &restore(99), &cookie, &token, form)
+                .await
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    let (guide, _) = repo.get(context, id).await.unwrap();
+    assert_eq!((guide.version, guide.entity_key), (3, None));
+    assert_eq!(
+        post(
+            app.clone(),
+            &restore(99),
+            &cookie,
+            &token,
+            "lock_version=3&confirm_binding=true&historical_entity_key=items%3A100",
+        )
+        .await
+        .status(),
+        StatusCode::SEE_OTHER
+    );
+    let (guide, restored) = repo.get(context, id).await.unwrap();
+    assert_eq!(guide.entity_key.as_deref(), Some("items:100"));
+    assert_eq!(restored[1].markdown, "Historical guide");
+    assert_eq!(
+        post(
+            app,
+            &restore(2),
+            &cookie,
+            &token,
+            "lock_version=4&confirm_binding=true&historical_entity_key=",
+        )
+        .await
+        .status(),
+        StatusCode::SEE_OTHER
+    );
+    let (guide, restored) = repo.get(context, id).await.unwrap();
+    assert_eq!(guide.entity_key.as_deref(), Some("items:100"));
+    assert_eq!(restored[1].markdown, edited[0].markdown);
+    db.close().await;
+}
+
+#[tokio::test]
 async fn database_refusals_bad_input_and_concurrent_edits() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Some(db) = Database::open().await else {
@@ -764,6 +897,43 @@ async fn database_public_search_locale_pagination_and_throttling() {
     );
     db.close().await;
 }
+
+#[tokio::test]
+async fn postgres_wiki_article_varies_on_saved_language() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let repo = db.repo();
+    let actor = db.context();
+    let mut translations = input();
+    translations[0].slug = "pierwsze-kroki".into();
+    let id = repo.create(actor, &translations, None, "").await.unwrap();
+    repo.transition(actor, id, 1, Action::Submit).await.unwrap();
+    repo.transition(actor, id, 2, Action::Publish)
+        .await
+        .unwrap();
+
+    let app = crate::entities::mount(
+        db.app(),
+        crate::entities::EntityState::new(db.pool.clone(), false),
+    );
+    let path = "/wiki/articles/pierwsze-kroki";
+    let polish = get_with_saved_language(&app, path, "pl").await;
+    let english = get_with_saved_language(&app, path, "en").await;
+    db.close().await;
+    assert_eq!(polish.status(), StatusCode::OK);
+    assert_eq!(english.status(), StatusCode::NOT_FOUND);
+    for (response, lang) in [(polish, "pl"), (english, "en")] {
+        assert_eq!(response.headers()[header::VARY], "Accept-Language, Cookie");
+        assert!(
+            body(response)
+                .await
+                .contains(&format!(r#"<html lang="{lang}""#))
+        );
+    }
+}
+
 #[tokio::test]
 async fn staff_host_flag_and_unknown_identity_deny_without_database() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
@@ -821,6 +991,7 @@ fn revision_source_scroll_region_is_keyboard_reachable() -> Result<(), askama::E
                 editor: Uuid::now_v7(),
                 change_note: "Browser qualification".into(),
                 source_version: None,
+                entity_binding: Some(String::new()),
             }],
             csrf: "test-csrf".into(),
             editable: true,

@@ -3,7 +3,9 @@ use super::{
 };
 use crate::{
     rbac::{Authorizer, CheckContext, Error, Permission},
-    web::{PortalIdentity, StaffSession, configured_guard, selected_language, staff_context, text},
+    web::{
+        PortalIdentity, StaffSession, configured_guard_from, selected_language, staff_context, text,
+    },
 };
 use askama::Template;
 use axum::{
@@ -38,11 +40,18 @@ pub fn router(
     pool: PgPool,
     key: Option<DeliveryKey>,
 ) -> Result<Router, Box<dyn std::error::Error>> {
-    let enabled = std::env::var("OTERYN_ADMIN_PANEL").as_deref() == Ok("true");
-    let identity = PortalIdentity::configured(pool.clone());
+    router_from(pool, key, &|name| std::env::var(name).ok())
+}
+
+pub(super) fn router_from(
+    pool: PgPool,
+    key: Option<DeliveryKey>,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    let enabled = lookup("OTERYN_ADMIN_PANEL").as_deref() == Some("true");
+    let identity = PortalIdentity::configured_from(pool.clone(), lookup);
     let mut sessions = SessionLayer::new(pool.clone());
-    sessions.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
-        .ok()
+    sessions.csrf.trusted_origins = lookup("OTERYN_PUBLIC_ORIGIN")
         .map(|origin| origin.trim_end_matches('/').to_owned())
         .into_iter()
         .collect();
@@ -58,6 +67,7 @@ pub fn router(
     let management = Router::new()
         .route("/admin/staff-invites", get(manage).post(create))
         .route("/admin/staff-invites/{id}/revoke", post(revoke))
+        .route("/admin/staff-invites/{id}/retry", post(retry_delivery))
         .with_state(state.clone());
     let public = Router::new()
         .route("/{locale}/staff-invite", get(open).post(accept))
@@ -76,7 +86,7 @@ pub fn router(
         ))
         .route_layer(middleware::map_response(private_link))
         .with_state(state);
-    Ok(configured_guard(management, pool, Permission::ManageRoles)?.merge(public))
+    Ok(configured_guard_from(management, pool, Permission::ManageRoles, lookup)?.merge(public))
 }
 
 async fn private_link(mut response: Response) -> Response {
@@ -160,6 +170,8 @@ async fn manage(
                 email: invite.email,
                 roles,
                 awaiting_approval: true,
+                delivery_exhausted: false,
+                retry_attempt: None,
             })
         } else {
             None
@@ -338,6 +350,50 @@ async fn revoke(
         return *response;
     }
     match app.invites.revoke(actor, id, &form.reason).await {
+        Ok(()) => manage_redirect(lang),
+        Err(error) => failure(lang, error),
+    }
+}
+
+#[derive(Deserialize)]
+struct DeliveryRetry {
+    attempts: i32,
+    reason: String,
+}
+
+async fn retry_delivery(
+    State(app): State<Arc<App>>,
+    Extension(actor): Extension<CheckContext>,
+    ClientSource(ip): ClientSource,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(query): Query<LocaleQuery>,
+    Form(form): Form<DeliveryRetry>,
+) -> Response {
+    let lang = selected_language(&headers, query.lang.as_deref());
+    if let Err(response) = limit(
+        &app,
+        lang,
+        ip,
+        Some(actor.account),
+        NamedPolicy::StaffInviteManage,
+    )
+    .await
+    {
+        return *response;
+    }
+    let Some(key) = &app.key else {
+        return invite_page(
+            lang,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "staff-invite-mail-unavailable",
+        );
+    };
+    match app
+        .invites
+        .retry_delivery(actor, key, id, form.attempts, &form.reason)
+        .await
+    {
         Ok(()) => manage_redirect(lang),
         Err(error) => failure(lang, error),
     }

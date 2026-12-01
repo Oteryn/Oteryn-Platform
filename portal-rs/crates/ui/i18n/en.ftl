@@ -486,6 +486,9 @@ staff-action-reason = Action reason
 staff-action-reason-invalid = Choose an approved reason.
 error-409-title = Change conflict
 error-409-description = The record changed or the action conflicts with its current state.
+error-409-open-form = Open current form
+error-409-stale-description = The form is out of date. Open the current page and try again.
+error-409-ticket-state-description = This action is unavailable in the current ticket state.
 
 panel-identity-profile = Account profile
 panel-identity-mfa = Two-factor authentication

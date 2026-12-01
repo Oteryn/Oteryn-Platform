@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { prepareHarnessOutput } from './harness-output.mjs';
 import { HarnessProcesses } from './harness-processes.mjs';
 import { executeFixtureDdl } from './support/harness-database.mjs';
+import { waitForStaffListener } from './support/staff-readiness.mjs';
 import { localDatabaseClient, localDatabaseURL } from './local-database.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -384,38 +385,26 @@ async function start() {
     });
   }
 
-  const deadline = Date.now() + 120_000;
-  async function until(probe, what) {
-    for (;;) {
-      abort.signal.throwIfAborted();
-      const available = await probe().catch(() => false);
-      abort.signal.throwIfAborted();
-      if (available) return;
-      if (Date.now() > deadline) throw new Error(`${what} not ready`);
-      await delay(250, undefined, { signal: abort.signal });
-    }
-  }
-  const status = (request, options, body) => new Promise((resolve, reject) => {
-    const req = request(options, res => {
-      res.on('error', reject);
-      res.on('end', () => resolve(res.statusCode));
-      res.resume();
-    });
-    req.on('error', reject);
-    req.setTimeout(5_000, () => req.destroy());
-    req.end(body);
-  });
+  const readiness = { deadline: performance.now() + 120_000, shutdown: abort.signal };
+  await waitForStaffListener(http.request, {
+    host: '127.0.0.1', port: ports.http, path: '/', method: 'GET',
+  }, { ...readiness, label: 'public listener' });
   // Internal listener: a probe with a generated client certificate must get an HTTP answer.
   const probe = clients['bootstrap-intents'];
-  const internalRequest = (client, pathName, body) => status(https.request, {
-    host: '127.0.0.1', port: ports.internal, path: pathName, method: 'POST', servername: 'localhost',
-    ca: fs.readFileSync(caFile), ...(client ? { cert: fs.readFileSync(client.cert), key: fs.readFileSync(client.key) } : {}),
+  const body = '{}';
+  await waitForStaffListener(https.request, {
+    host: '127.0.0.1', port: ports.internal, path: '/internal/v1/', method: 'POST', servername: 'localhost',
+    ca: fs.readFileSync(caFile), cert: fs.readFileSync(probe.cert), key: fs.readFileSync(probe.key),
     minVersion: 'TLSv1.3', headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
-  }, body);
-  await until(() => status(http.request, { host: '127.0.0.1', port: ports.http, path: '/', method: 'GET' }).then(() => true), 'public listener');
-  await until(() => internalRequest(probe, '/internal/v1/', '{}').then(() => true), 'internal mTLS listener');
-  await until(() => status(http.request, { host: '127.0.0.1', port: ports.admission, path: '/health', method: 'GET' }).then(code => code === 200), 'native admission listener');
-  if (reservations) await until(() => status(http.request, { host: '127.0.0.1', port: ports.gateway, path: '/ready', method: 'GET' }).then(code => code === 200), 'gateway listener');
+  }, { ...readiness, label: 'internal mTLS listener', body });
+  await waitForStaffListener(http.request, {
+    host: '127.0.0.1', port: ports.admission, path: '/health', method: 'GET',
+  }, { ...readiness, label: 'native admission listener', expectedStatus: 200 });
+  if (reservations) {
+    await waitForStaffListener(http.request, {
+      host: '127.0.0.1', port: ports.gateway, path: '/ready', method: 'GET',
+    }, { ...readiness, label: 'gateway listener', expectedStatus: 200 });
+  }
   log('services ready');
 
   // ---- seed plan ---------------------------------------------------------------

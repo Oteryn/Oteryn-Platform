@@ -47,6 +47,7 @@ pub struct Revision {
     pub editor: Uuid,
     pub change_note: String,
     pub source_version: Option<i64>,
+    pub entity_binding: Option<String>,
 }
 #[derive(Debug)]
 pub struct Repository<A> {
@@ -157,7 +158,22 @@ impl<A: AccountStateReader> Repository<A> {
     ) -> Result<Vec<Revision>, Error> {
         self.authorize(context, Permission::ManageWikiArticles)
             .await?;
-        Ok(sqlx::query_as("SELECT version,locale,title,slug,summary,markdown,editor,change_note,source_version FROM wiki_revisions WHERE guide_id=$1 AND version IN (SELECT DISTINCT version FROM wiki_revisions WHERE guide_id=$1 AND ($2::bigint IS NULL OR version<$2) ORDER BY version DESC LIMIT $3) ORDER BY version DESC,locale").bind(id).bind(before).bind(HISTORY_PAGE_VERSIONS).fetch_all(&self.pool).await?)
+        Ok(sqlx::query_as(
+            "SELECT version,locale,title,slug,summary,markdown,editor,change_note,
+                    source_version,entity_binding
+             FROM wiki_revisions
+             WHERE guide_id=$1 AND version IN (
+                 SELECT DISTINCT version FROM wiki_revisions
+                 WHERE guide_id=$1 AND ($2::bigint IS NULL OR version<$2)
+                 ORDER BY version DESC LIMIT $3
+             )
+             ORDER BY version DESC,locale",
+        )
+        .bind(id)
+        .bind(before)
+        .bind(HISTORY_PAGE_VERSIONS)
+        .fetch_all(&self.pool)
+        .await?)
     }
     pub(crate) async fn has_restore_permission(&self, context: CheckContext) -> bool {
         // History already checks staff MFA, panel access, wiki access and editorial permission.
@@ -211,7 +227,19 @@ impl<A: AccountStateReader> Repository<A> {
             .bind(extended)
             .execute(&mut *tx)
             .await?;
-        append(&mut tx, id, 1, values, context.account, note, None).await?;
+        append(
+            &mut tx,
+            id,
+            1,
+            values,
+            context.account,
+            RevisionChange {
+                note,
+                source: None,
+                binding: entity,
+            },
+        )
+        .await?;
         record(
             &mut tx,
             context,
@@ -288,11 +316,23 @@ impl<A: AccountStateReader> Repository<A> {
         editable(&guide, expected)?;
         reserve(&mut tx, input, Some(id)).await?;
         let next = guide.version.checked_add(1).ok_or(Error::Conflict)?;
-        append(&mut tx, id, next, input, context.account, note, None).await?;
         let binding = match entity_field {
             Some(_) => entity,
             None => guide.entity_key.as_deref(),
         };
+        append(
+            &mut tx,
+            id,
+            next,
+            input,
+            context.account,
+            RevisionChange {
+                note,
+                source: None,
+                binding,
+            },
+        )
+        .await?;
         update_revision(&mut tx, id, next, binding).await?;
         record(
             &mut tx,
@@ -315,6 +355,19 @@ impl<A: AccountStateReader> Repository<A> {
         id: Uuid,
         expected: i64,
         source: i64,
+    ) -> Result<(), Error> {
+        self.restore_with_binding(context, id, expected, source, None)
+            .await
+    }
+
+    /// An explicit empty choice clears the binding on a historical restore.
+    pub(crate) async fn restore_with_binding(
+        &self,
+        context: CheckContext,
+        id: Uuid,
+        expected: i64,
+        source: i64,
+        historical_binding: Option<&str>,
     ) -> Result<(), Error> {
         self.authorize(context, Permission::PublishWiki).await?;
         let mut tx = self.pool.begin().await?;
@@ -349,10 +402,38 @@ impl<A: AccountStateReader> Repository<A> {
         editable(&guide, expected)?;
         let input = values(&mut tx, id, source).await?;
         domain::translations(&input, false)?;
+        let recorded: Option<String> = sqlx::query_scalar(
+            "SELECT entity_binding FROM wiki_revisions
+             WHERE guide_id=$1 AND version=$2 ORDER BY locale LIMIT 1",
+        )
+        .bind(id)
+        .bind(source)
+        .fetch_one(&mut *tx)
+        .await?;
+        let binding = recorded
+            .as_deref()
+            .or(historical_binding)
+            .ok_or(Error::BindingChoiceRequired)?;
+        let binding = Some(binding).filter(|key| !key.is_empty());
+        if recorded.is_none() && invalid_entity_key(binding) {
+            return Err(Error::Invalid);
+        }
         reserve(&mut tx, &input, Some(id)).await?;
         let next = expected.checked_add(1).ok_or(Error::Conflict)?;
-        append(&mut tx, id, next, &input, context.account, "", Some(source)).await?;
-        update_revision(&mut tx, id, next, guide.entity_key.as_deref()).await?;
+        append(
+            &mut tx,
+            id,
+            next,
+            &input,
+            context.account,
+            RevisionChange {
+                note: "",
+                source: Some(source),
+                binding,
+            },
+        )
+        .await?;
+        update_revision(&mut tx, id, next, binding).await?;
         record(
             &mut tx,
             context,
@@ -495,17 +576,40 @@ async fn reserve(
     }
     Ok(())
 }
+struct RevisionChange<'a> {
+    note: &'a str,
+    source: Option<i64>,
+    binding: Option<&'a str>,
+}
+
 async fn append(
     tx: &mut Transaction<'_, Postgres>,
     id: Uuid,
     version: i64,
     input: &[Translation],
     editor: Uuid,
-    note: &str,
-    source: Option<i64>,
+    change: RevisionChange<'_>,
 ) -> Result<(), Error> {
     for value in input {
-        sqlx::query("INSERT INTO wiki_revisions(id,guide_id,version,locale,title,slug,summary,markdown,editor,change_note,source_version) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)").bind(Uuid::now_v7()).bind(id).bind(version).bind(&value.locale).bind(&value.title).bind(&value.slug).bind(&value.summary).bind(&value.markdown).bind(editor).bind(note).bind(source).execute(&mut **tx).await?;
+        sqlx::query(
+            "INSERT INTO wiki_revisions(id,guide_id,version,locale,title,slug,summary,markdown,
+                                        editor,change_note,source_version,entity_binding)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(id)
+        .bind(version)
+        .bind(&value.locale)
+        .bind(&value.title)
+        .bind(&value.slug)
+        .bind(&value.summary)
+        .bind(&value.markdown)
+        .bind(editor)
+        .bind(change.note)
+        .bind(change.source)
+        .bind(change.binding.unwrap_or_default())
+        .execute(&mut **tx)
+        .await?;
     }
     Ok(())
 }

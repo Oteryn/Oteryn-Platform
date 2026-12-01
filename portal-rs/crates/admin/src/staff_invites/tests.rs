@@ -1,10 +1,20 @@
 use super::*;
 use crate::web::PortalIdentity;
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    extract::ConnectInfo,
+    http::{Request, StatusCode},
+    response::Response,
+};
+use oteryn_db::outbox::{self, Job};
 use sqlx::postgres::PgPoolOptions;
+use tower::ServiceExt;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 const REASON: &str = "Verified support staffing request";
+const STAFF_HOST: &str = "staff.example.invalid";
 
 fn request(key: Uuid) -> InviteRequest<'static> {
     InviteRequest {
@@ -140,6 +150,266 @@ async fn account(pool: &PgPool, email: &str) -> TestResult<CheckContext> {
         .await?;
     context.session_proof = Some(proof);
     Ok(context)
+}
+
+fn management_router(pool: &PgPool, key: Option<DeliveryKey>) -> TestResult<Router> {
+    web::router_from(pool.clone(), key, &|name| match name {
+        "OTERYN_ADMIN_PANEL" => Some("true".into()),
+        "OTERYN_ADMIN_HOST" => Some(STAFF_HOST.into()),
+        "OTERYN_MFA_KEY" => Some("31".repeat(32)),
+        _ => None,
+    })
+    .map_err(|error| error.to_string().into())
+}
+
+async fn browser_session(pool: &PgPool, account: Uuid) -> TestResult<(String, String)> {
+    let (proof, cookie) = crate::test_staff::proof_with_cookie(pool, account).await?;
+    let csrf = sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+        .bind(proof.session_hash.as_slice())
+        .fetch_one(pool)
+        .await?;
+    Ok((cookie, csrf))
+}
+
+async fn manage_request(
+    app: &Router,
+    path: &str,
+    cookie: &str,
+    form: Option<String>,
+) -> TestResult<Response> {
+    let peer: std::net::SocketAddr = "127.0.0.1:44000".parse()?;
+    let request = Request::builder()
+        .method(if form.is_some() { "POST" } else { "GET" })
+        .uri(format!("{path}?lang=en"))
+        .extension(ConnectInfo(peer))
+        .header("host", STAFF_HOST)
+        .header("origin", format!("https://{STAFF_HOST}"))
+        .header("cookie", cookie)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(form.unwrap_or_default()))?;
+    Ok(app.clone().oneshot(request).await?)
+}
+
+fn retry_form(attempts: i32, csrf: &str) -> String {
+    format!("_csrf={csrf}&attempts={attempts}&reason=Mail+service+restored")
+}
+
+async fn claim_mail(pool: &PgPool) -> TestResult<Job> {
+    let mut jobs = outbox::claim(pool, 2, 30).await?;
+    assert_eq!(jobs.len(), 1);
+    let job = jobs.pop().ok_or("missing staff invite job")?;
+    assert_eq!(job.kind, MAIL_KIND);
+    Ok(job)
+}
+
+async fn exhaust(pool: &PgPool, invite: Uuid) -> TestResult<Job> {
+    let (previous, limit): (i32, i32) = sqlx::query_as(
+        "SELECT attempts,max_attempts FROM outbox WHERE kind=$1 AND idempotency_key=$2",
+    )
+    .bind(MAIL_KIND)
+    .bind(invite.to_string())
+    .fetch_one(pool)
+    .await?;
+    assert!(previous < limit);
+    for attempt in (previous + 1)..=limit {
+        sqlx::query(
+            "UPDATE outbox SET run_after=clock_timestamp() WHERE kind=$1 AND idempotency_key=$2",
+        )
+        .bind(MAIL_KIND)
+        .bind(invite.to_string())
+        .execute(pool)
+        .await?;
+        let job = claim_mail(pool).await?;
+        assert_eq!(job.attempts, attempt);
+        assert!(outbox::finish(pool, &job, Some("mail unavailable"), false).await?);
+        if attempt == limit {
+            let state: String = sqlx::query_scalar("SELECT state FROM outbox WHERE id=$1")
+                .bind(job.id)
+                .fetch_one(pool)
+                .await?;
+            assert_eq!(state, "dead");
+            return Ok(job);
+        }
+    }
+    Err("missing exhausted claim".into())
+}
+
+#[tokio::test]
+async fn exhausted_invite_retry_preserves_original_delivery_and_fences_replays() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let f = Fixture::open().await?;
+    let pool = &f.invites.pool;
+    let (id, token) = f.create().await?;
+    let job = exhaust(pool, id).await?;
+    let (cookie, csrf) = browser_session(pool, f.inviter.account).await?;
+    crate::test_staff::recent_password(pool, &cookie).await?;
+    let app = management_router(pool, Some(f.key.clone()))?;
+    let route = format!("/admin/staff-invites/{id}/retry");
+
+    for (app, retry_visible) in [(app.clone(), true), (management_router(pool, None)?, false)] {
+        let page = manage_request(&app, "/admin/staff-invites", &cookie, None).await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(page.into_body(), 64 * 1024).await?.to_vec())?;
+        assert!(html.contains("Email delivery exhausted"));
+        assert_eq!(html.contains(&route), retry_visible);
+    }
+
+    let post = |attempts| manage_request(&app, &route, &cookie, Some(retry_form(attempts, &csrf)));
+    let unconfigured = management_router(pool, None)?;
+    assert_eq!(
+        manage_request(
+            &unconfigured,
+            &route,
+            &cookie,
+            Some(retry_form(job.attempts, &csrf))
+        )
+        .await?
+        .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let (first, duplicate) = tokio::join!(post(job.attempts), post(job.attempts));
+    let statuses = [first?.status(), duplicate?.status()];
+    assert!(statuses.contains(&StatusCode::SEE_OTHER) && statuses.contains(&StatusCode::CONFLICT));
+
+    let exhausted_again = exhaust(pool, id).await?;
+    assert_eq!(exhausted_again.attempts, job.attempts + 5);
+    assert_eq!(post(job.attempts).await?.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        post(exhausted_again.attempts).await?.status(),
+        StatusCode::SEE_OTHER
+    );
+
+    let retry = claim_mail(pool).await?;
+    assert_eq!(retry.id, job.id);
+    assert_eq!(retry.payload, job.payload);
+    assert_eq!(retry.attempts, exhausted_again.attempts + 1);
+    assert!(!outbox::renew(pool, &exhausted_again, 30).await?);
+    assert!(!outbox::finish(pool, &exhausted_again, None, false).await?);
+    let key: String = sqlx::query_scalar("SELECT idempotency_key FROM outbox WHERE id=$1")
+        .bind(retry.id)
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(key, id.to_string());
+    assert!(matches!(
+        delivery(pool, &f.key, &retry.payload).await?,
+        DeliveryDecision::Send { email, token: original, .. }
+        if email == "recipient@example.invalid" && original == token
+    ));
+    assert!(outbox::finish(pool, &retry, None, false).await?);
+    f.invites.accept(f.recipient, &token).await?;
+    assert_eq!(
+        f.actions(id).await?,
+        [
+            ("staff.invite.created".into(), f.inviter.account),
+            ("staff.invite.delivery_retried".into(), f.inviter.account),
+            ("staff.invite.delivery_retried".into(), f.inviter.account),
+            ("staff.invite.accepted".into(), f.recipient.account),
+        ]
+    );
+    f.close().await
+}
+
+#[tokio::test]
+async fn exhausted_invite_retry_refuses_unsafe_requests() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let f = Fixture::open().await?;
+    let pool = &f.invites.pool;
+    let (id, _) = f.create().await?;
+    let job = exhaust(pool, id).await?;
+    let app = management_router(pool, Some(f.key.clone()))?;
+    let (cookie, csrf) = browser_session(pool, f.inviter.account).await?;
+    let path = format!("/admin/staff-invites/{id}/retry");
+    let post = |form| manage_request(&app, &path, &cookie, Some(form));
+    assert_eq!(
+        post(retry_form(job.attempts, &csrf)).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    crate::test_staff::recent_password(pool, &cookie).await?;
+    assert_eq!(
+        post("attempts=5&reason=Retry".into()).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(retry_form(-1, &csrf)).await?.status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let other = account(pool, "other-manager@example.invalid").await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key IN ('platform_admin','support')")
+        .bind(other.account).execute(pool).await?;
+    let (other_cookie, other_csrf) = browser_session(pool, other.account).await?;
+    crate::test_staff::recent_password(pool, &other_cookie).await?;
+    assert_eq!(
+        manage_request(
+            &app,
+            &path,
+            &other_cookie,
+            Some(retry_form(job.attempts, &other_csrf))
+        )
+        .await?
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    sqlx::query("DELETE FROM account_roles WHERE account_id=$1 AND role_id=$2")
+        .bind(f.inviter.account)
+        .bind(f.role)
+        .execute(pool)
+        .await?;
+    assert_eq!(
+        post(retry_form(job.attempts, &csrf)).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES($1,$2)")
+        .bind(f.inviter.account)
+        .bind(f.role)
+        .execute(pool)
+        .await?;
+    sqlx::query("UPDATE staff_invites SET requires_approval=true WHERE id=$1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    f.invites.approve(other, id, REASON).await?;
+    sqlx::query("DELETE FROM account_roles WHERE account_id=$1 AND role_id=$2")
+        .bind(other.account)
+        .bind(f.role)
+        .execute(pool)
+        .await?;
+    assert_eq!(
+        post(retry_form(job.attempts, &csrf)).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    f.invites.revoke(f.inviter, id, REASON).await?;
+    assert_eq!(
+        post(retry_form(job.attempts, &csrf)).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let (expired, _) = f.create().await?;
+    let expired_job = exhaust(pool, expired).await?;
+    sqlx::query("UPDATE staff_invites SET created_at=now()-interval '49 hours',expires_at=now()-interval '1 hour' WHERE id=$1")
+        .bind(expired).execute(pool).await?;
+    let (accepted, token) = f.create().await?;
+    let accepted_job = exhaust(pool, accepted).await?;
+    f.invites.accept(f.recipient, &token).await?;
+    for (invite, job) in [(expired, expired_job), (accepted, accepted_job)] {
+        let path = format!("/admin/staff-invites/{invite}/retry");
+        assert_eq!(
+            manage_request(&app, &path, &cookie, Some(retry_form(job.attempts, &csrf)))
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let (dead, retries): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM outbox WHERE kind=$1 AND state='dead' AND attempts=max_attempts),
+                (SELECT count(*) FROM audit_log WHERE action='staff.invite.delivery_retried')",
+    )
+    .bind(MAIL_KIND)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!((dead, retries), (3, 0));
+    f.close().await
 }
 
 #[tokio::test]
