@@ -93,7 +93,13 @@
       <button class="op-button" type="submit">{{ self.label("decline") }}</button>
     </form>
     {% endif %}
-    {% if let Some(turn) = battle.turn %}
+    {% if battle.can_cancel %}
+    <form method="post">
+      {% call auth("cancel-battle") %}{% endcall %}
+      <input type="hidden" name="id" value="{{ battle.id }}">
+      <button class="op-button" type="submit">{{ self.label("cancel-battle") }}</button>
+    </form>
+    {% else if let Some(turn) = battle.turn %}
     <p>{{ self.label("round") }} {{ turn.round }} · {{ self.label("your-health") }} {{ turn.your_health }} · {{ self.label("opponent-health") }} {{ turn.opponent_health }}</p>
     {% if available && battle.status == "active" %}
     {% if turn.waiting %}

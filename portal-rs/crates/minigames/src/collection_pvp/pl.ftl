@@ -7,6 +7,7 @@ play = Wykonaj turę
 create = Utwórz turniej
 join = Dołącz do turnieju
 cancel-tournament = Anuluj po zmianie katalogu
+cancel-battle = Anuluj nieaktualną walkę
 start = Rozpocznij turniej
 buy = Kup opublikowany zestaw
 opponent = Identyfikator konta przeciwnika

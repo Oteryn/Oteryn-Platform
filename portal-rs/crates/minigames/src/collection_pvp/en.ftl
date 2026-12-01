@@ -7,6 +7,7 @@ play = Play a turn
 create = Create a tournament
 join = Join a tournament
 cancel-tournament = Cancel after catalogue rotation
+cancel-battle = Cancel stale battle
 start = Start a tournament
 buy = Buy a published set
 opponent = Opponent account identifier

@@ -1,5 +1,7 @@
 use super::{Collection, Deck, Flags};
-use crate::collection_pvp::{self as pvp, PlatformCollection, Service, Unavailable};
+use crate::collection_pvp::{
+    self as pvp, PlatformCollection, Service, Unavailable, tests::published_card,
+};
 use oteryn_world::{WorldOptions, WorldStore};
 use serde_json::json;
 use sqlx::{PgPool, postgres::PgPoolOptions};
@@ -17,41 +19,6 @@ async fn account(pool: &PgPool) -> TestResult<Uuid> {
     .fetch_one(pool)
     .await?;
     Ok(id)
-}
-
-async fn published_card(pool: &PgPool) -> TestResult<Uuid> {
-    let version = Uuid::now_v7();
-    let card = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO world_versions(id,source_commit,status) VALUES($1,repeat('a',40),'ready')",
-    )
-    .bind(version)
-    .execute(pool)
-    .await?;
-    sqlx::query("UPDATE world_active_version SET version_id=$1 WHERE singleton")
-        .bind(version)
-        .execute(pool)
-        .await?;
-    sqlx::query("INSERT INTO world_entities(version_id,kind,key,data,publishable) VALUES($1,'Creature','fox',$2,true)")
-        .bind(version)
-        .bind(json!({
-            "definition":{"identity":{"family":"Creature","key":"fox"},"client_projection":"ClientSafe"},
-            "authoring":{"profile":{"details":{"display_name":"Fox","bestiary":{}}}}
-        }))
-        .execute(pool)
-        .await?;
-    sqlx::query("INSERT INTO world_visibility(kind,key,allowed) VALUES('Creature','fox',true)")
-        .execute(pool)
-        .await?;
-    sqlx::query("INSERT INTO collection_cards(id,definition,sprite) VALUES($1,$2,decode('01','hex'))")
-        .bind(card)
-        .bind(json!({
-            "id":card,"world_version":version,"kind":"Creature","key":"fox","race_key":"fox",
-            "race_revision":"1","final_kill_threshold":10,"name":{"en":"Fox","pl":"Lis"},"appearance_id":1
-        }))
-        .execute(pool)
-        .await?;
-    Ok(card)
 }
 
 // The fixture represents an admitted, published T90 cut in a disposable schema.

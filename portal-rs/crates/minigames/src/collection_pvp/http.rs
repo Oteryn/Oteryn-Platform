@@ -187,9 +187,19 @@ struct BattleView {
     opponent: Uuid,
     status: &'static str,
     incoming: bool,
+    can_cancel: bool,
     revision: i64,
     tournament: Option<Uuid>,
     turn: Option<TurnView>,
+}
+
+#[derive(sqlx::FromRow)]
+struct BattleListRow {
+    #[sqlx(flatten)]
+    battle: Battle,
+    #[sqlx(flatten)]
+    pinned: PinnedWorlds,
+    active_world: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -292,17 +302,20 @@ async fn page<C: Collection, P: SetPayment>(
                 joined: row.joined,
             }).collect();
             rankings = s.visible_rankings(actor, query.standings).await?;
-            let mut rows: Vec<Battle> = sqlx::query_as("SELECT id,left_account,right_account,status,revision,state,winner,tournament_id
-                FROM collection_pvp_battles WHERE $1 IN(left_account,right_account)
+            let mut rows: Vec<BattleListRow> = sqlx::query_as("SELECT id,left_account,right_account,b.status,revision,state,winner,tournament_id,
+                    left_deck->>'world' AS left_world,right_deck->>'world' AS right_world,a.version_id AS active_world
+                FROM collection_pvp_battles b LEFT JOIN world_active_version a ON a.singleton
+                WHERE $1 IN(left_account,right_account)
                 AND ($2::uuid IS NULL OR id<$2) ORDER BY id DESC LIMIT 51")
                 .bind(actor).bind(query.battles_before).fetch_all(&s.pool).await?;
             if rows.len() > 50 {
                 rows.pop();
-                next_battle = rows.last().map(|row| row.id);
+                next_battle = rows.last().map(|row| row.battle.id);
             }
-            battles = rows.into_iter().map(|row| {
+            battles = rows.into_iter().map(|BattleListRow { battle: row, pinned, active_world }| {
                 let left = actor == row.left_account;
-                let turn = if matches!(row.status.as_str(), "active" | "completed") {
+                let can_cancel = row.status == "active" && row.tournament_id.is_none() && pinned.rotated(active_world);
+                let turn = if !can_cancel && matches!(row.status.as_str(), "active" | "completed") {
                     s.collection.view(&row.state, if left { Side::Left } else { Side::Right })
                         .ok()
                         .and_then(|view| serde_json::from_value(view).ok())
@@ -313,6 +326,7 @@ async fn page<C: Collection, P: SetPayment>(
                     id: row.id,
                     opponent: if left { row.right_account } else { row.left_account },
                     incoming: !left && row.status == "pending",
+                    can_cancel,
                     status: match row.status.as_str() {
                         "pending" => "pending",
                         "declined" => "declined",
@@ -496,6 +510,7 @@ async fn action<C: Collection, P: SetPayment>(
             }
             "accept" => s.accept(actor, parse(&c.id)?, parse(&c.deck)?).await?,
             "decline" => s.decline(actor, parse(&c.id)?).await?,
+            "cancel-battle" => s.cancel_rotated_battle(actor, parse(&c.id)?).await?,
             "play" => {
                 s.play(
                     actor,

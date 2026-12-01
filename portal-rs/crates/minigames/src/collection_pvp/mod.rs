@@ -118,6 +118,25 @@ pub struct Battle {
     pub winner: Option<Uuid>,
     pub tournament_id: Option<Uuid>,
 }
+
+#[derive(sqlx::FromRow)]
+struct PinnedWorlds {
+    left_world: Option<String>,
+    right_world: Option<String>,
+}
+
+impl PinnedWorlds {
+    fn rotated(&self, current: Option<Uuid>) -> bool {
+        current.is_some_and(|current| {
+            [&self.left_world, &self.right_world]
+                .into_iter()
+                .flatten()
+                .filter_map(|world| world.parse::<Uuid>().ok())
+                .any(|world| world != current)
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct Ranking {
     pub account_id: Uuid,
@@ -257,6 +276,44 @@ impl<C: Collection, P: SetPayment> Service<C, P> {
         tx.commit().await?;
         Ok(())
     }
+
+    /// Either eligible participant can close a rotated standalone battle without scoring.
+    async fn cancel_rotated_battle(&self, actor: Uuid, id: Uuid) -> Result<()> {
+        self.enabled()?;
+        let mut tx = crate::browser::begin(&self.pool).await?;
+        Self::active(&mut tx, actor).await?;
+        let pinned: PinnedWorlds = sqlx::query_as(
+            "SELECT left_deck->>'world' AS left_world, right_deck->>'world' AS right_world
+             FROM collection_pvp_battles
+             WHERE id=$1 AND $2 IN(left_account,right_account)
+               AND tournament_id IS NULL AND status='active' FOR UPDATE",
+        )
+        .bind(id)
+        .bind(actor)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::Refused)?;
+        // Match play's battle-before-catalogue lock order and fence catalogue rollback.
+        let current: Option<Uuid> = sqlx::query_scalar(
+            "SELECT version_id FROM world_active_version WHERE singleton FOR SHARE",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if !pinned.rotated(current) {
+            return Err(Error::Refused);
+        }
+        sqlx::query(
+            "UPDATE collection_pvp_battles
+             SET status='cancelled',state='{}',revision=revision+1,updated_at=now()
+             WHERE id=$1",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn battle(&self, actor: Uuid, id: Uuid) -> Result<Battle> {
         self.enabled()?;
         let mut tx = crate::browser::begin(&self.pool).await?;
@@ -710,7 +767,7 @@ impl SetPayment for Unavailable {
 }
 pub mod http;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Fixed sets have bounded, positive integral quantities and explicit card keys.
 fn validate_cards(cards: &Value) -> Result<()> {
