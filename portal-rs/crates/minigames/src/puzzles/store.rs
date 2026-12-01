@@ -47,22 +47,15 @@ impl Puzzles {
         definition.validate()?;
         // The published definition is pinned, but every source must still be
         // approved and present together in the current world projection.
-        let mut active_version = None;
-        for choice in &definition.choices {
-            let Some(entity) = self
-                .world
-                .get_entity(&choice.source.kind, &choice.source.key)
-                .await
-                .map_err(|_| Error::Unavailable)?
-            else {
-                return Ok(false);
-            };
-            if active_version.is_some_and(|version| version != entity.version_id) {
-                return Ok(false);
-            }
-            active_version = Some(entity.version_id);
-        }
-        Ok(true)
+        let sources: Vec<_> = definition
+            .choices
+            .iter()
+            .map(|choice| (choice.source.kind.as_str(), choice.source.key.as_str()))
+            .collect();
+        self.world
+            .all_entities_visible(&sources)
+            .await
+            .map_err(|_| Error::Unavailable)
     }
     async fn visible_locked(
         &self,
@@ -211,8 +204,8 @@ impl Puzzles {
         if usize::from(choice) >= definition.choices.len() {
             return Err(Error::Invalid);
         }
-        // Public source APIs acquire their own pool connections. Finish those
-        // reads before the transaction, then recheck account eligibility under lock.
+        // Finish the public source read before the transaction, then recheck
+        // account eligibility and source visibility under lock.
         self.eligible(account).await?;
         let mut tx = crate::browser::begin(&self.pool).await?;
         // Account before domain rows: suspension and answering serialize at commit.
