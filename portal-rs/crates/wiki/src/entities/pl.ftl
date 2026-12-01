@@ -35,3 +35,5 @@ grade = Stopień
 points = Punkty
 cooldown_ms = Czas odnowienia (ms)
 skip = Przejdź do treści
+item-sources = Znajdź źródła przedmiotu
+creature-loot = Sprawdź łupy stworzenia
