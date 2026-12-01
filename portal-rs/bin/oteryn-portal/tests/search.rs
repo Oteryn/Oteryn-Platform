@@ -171,9 +171,123 @@ async fn postgres_search_uses_native_catalogue_and_readiness()
 #[path = "../src/operator_routes.rs"]
 mod operator_routes;
 
+struct PuzzleServer {
+    child: std::process::Child,
+    address: std::net::SocketAddr,
+}
+
+impl PuzzleServer {
+    fn start(
+        database_url: &str,
+        flags: &[(&str, &str)],
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        use std::{net::TcpListener, process::Command, time::Duration};
+
+        let address = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+        let mut command = Command::new(env!("CARGO_BIN_EXE_oteryn-portal"));
+        let mut log = tempfile::tempfile()?;
+        for (key, _) in std::env::vars_os() {
+            if key
+                .to_str()
+                .is_some_and(|key| key.starts_with("OTERYN_") || key.starts_with("PORTAL_"))
+            {
+                command.env_remove(key);
+            }
+        }
+        let mut server = Self {
+            child: command
+                .arg("serve")
+                .env("OTERYN_DATABASE_URL", database_url)
+                .env("OTERYN_BIND", address.to_string())
+                .env("OTERYN_ENV", "testing")
+                .env("APP_ENV", "testing")
+                .env("OTERYN_PUBLIC_ORIGIN", "https://localhost")
+                .env("OTERYN_ADMIN_PANEL", "true")
+                .env("OTERYN_ADMIN_HOST", "staff.example.invalid")
+                .env("OTERYN_NOTIFY_UNSUBSCRIBE_KEY", "u".repeat(32))
+                .env(
+                    "OTERYN_NOTIFY_UNSUBSCRIBE_URL",
+                    "https://localhost/unsubscribe",
+                )
+                .envs(flags.iter().copied())
+                .stdout(log.try_clone()?)
+                .stderr(log.try_clone()?)
+                .spawn()?,
+            address,
+        };
+        for _ in 0..100 {
+            if server
+                .get("/healthz", "")
+                .is_ok_and(|response| response.starts_with("HTTP/1.1 200"))
+            {
+                return Ok(server);
+            }
+            if let Some(status) = server.child.try_wait()? {
+                use std::io::{Read, Seek};
+                let mut diagnostic = String::new();
+                log.rewind()?;
+                log.read_to_string(&mut diagnostic)?;
+                return Err(
+                    format!("portal exited before readiness: {status}: {diagnostic}").into(),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Err("portal did not become ready".into())
+    }
+
+    fn get(&self, path: &str, cookie: &str) -> std::io::Result<String> {
+        self.request("GET", "localhost", path, cookie)
+    }
+
+    fn request(
+        &self,
+        method: &str,
+        host: &str,
+        path: &str,
+        cookie: &str,
+    ) -> std::io::Result<String> {
+        use std::{
+            io::{Read, Write},
+            net::TcpStream,
+            time::Duration,
+        };
+
+        let mut socket = TcpStream::connect_timeout(&self.address, Duration::from_secs(2))?;
+        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+        write!(
+            socket,
+            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )?;
+        let mut response = String::new();
+        socket.read_to_string(&mut response)?;
+        Ok(response)
+    }
+}
+
+impl Drop for PuzzleServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 #[tokio::test]
 async fn postgres_operator_contributions_require_staff_guards()
 -> Result<(), Box<dyn std::error::Error>> {
+    check_staff_and_player_puzzles("OTERYN_WORLD_ENABLED", "true").await
+}
+
+#[tokio::test]
+async fn postgres_legacy_world_flag_serves_staff_published_puzzles_in_both_locales()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_staff_and_player_puzzles("PORTAL_WORLD_ENABLED", "1").await
+}
+
+async fn check_staff_and_player_puzzles(
+    world_flag: &str,
+    world_value: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
     use axum::{
         Router,
         body::Body,
@@ -349,12 +463,12 @@ async fn postgres_operator_contributions_require_staff_guards()
         }
         // Use the same configured composition as serve, with the real publisher.
         let publication_config = |key: &str| match key {
-            "OTERYN_WORLD_ENABLED" => Some("true".into()),
+            key if key == world_flag => Some(world_value.into()),
             "OTERYN_COLLECTION_SETS_ENABLED" => None,
             _ => lookup(key),
         };
         let publication_app =
-            operator_routes::mount_configured(Router::new(), pool.clone(), &publication_config)?;
+            operator_routes::mount_configured(Router::new(), pool.clone(), true, &publication_config)?;
         let publish = async |app: Router, host: &str, token: &str, payload: String| {
             let request = Request::post("/admin/puzzles/publish")
                 .header(header::HOST, host)
@@ -384,7 +498,7 @@ async fn postgres_operator_contributions_require_staff_guards()
                      VALUES ('Item','ore',true),('Item','ruby',true)")
             .execute(&pool)
             .await?;
-        let day: time::Date = sqlx::query_scalar("SELECT (now() AT TIME ZONE 'UTC')::date + 1")
+        let day: time::Date = sqlx::query_scalar("SELECT (now() AT TIME ZONE 'UTC')::date")
             .fetch_one(&pool)
             .await?;
         let document = serde_json::json!({
@@ -403,9 +517,9 @@ async fn postgres_operator_contributions_require_staff_guards()
         let payload = document.to_string();
         let staff_host = "staff.example.invalid";
         let submit = |token, body| publish(publication_app.clone(), staff_host, token, body);
-        for flag in ["OTERYN_DAILY_PUZZLES_ENABLED", "OTERYN_WORLD_ENABLED"] {
+        for flag in ["OTERYN_DAILY_PUZZLES_ENABLED", world_flag] {
             let off = |key: &str| if key == flag { None } else { publication_config(key) };
-            let disabled = operator_routes::mount_configured(Router::new(), pool.clone(), &off)?;
+            let disabled = operator_routes::mount_configured(Router::new(), pool.clone(), false, &off)?;
             assert_eq!(
                 publish(disabled, staff_host, &csrf, payload.clone()).await?.status(),
                 StatusCode::NOT_FOUND
@@ -462,6 +576,73 @@ async fn postgres_operator_contributions_require_staff_guards()
         assert_eq!(fields, serde_json::json!({
             "day": day.to_string(), "kind": "quiz", "world_version": world,
         }));
+        sqlx::query(
+            "WITH season AS (
+                INSERT INTO pass_seasons (id,starts_at,ends_at,price)
+                VALUES ($1,now()-interval '1 day',now()+interval '44 days',10) RETURNING id
+             )
+             INSERT INTO pass_challenges (id,season_id,source,metric,target,xp)
+             SELECT $2,id,'portal','daily_puzzles.solved',2,5 FROM season",
+        )
+        .bind(uuid::Uuid::now_v7())
+        .bind(uuid::Uuid::now_v7())
+        .execute(&pool)
+        .await?;
+        let separator = if url.contains('?') { "&" } else { "?" };
+        let database_url = format!("{url}{separator}options=-c%20search_path%3D{schema}");
+        let daily = ("OTERYN_DAILY_PUZZLES_ENABLED", "true");
+        let world = (world_flag, world_value);
+        let veto = if world_flag == "OTERYN_WORLD_ENABLED" {
+            ("PORTAL_WORLD_ENABLED", "0")
+        } else {
+            ("OTERYN_WORLD_ENABLED", "false")
+        };
+        // Each configuration starts a new process against the same committed puzzle.
+        for (enabled, flags) in [
+            (true, vec![daily, world]),
+            (false, vec![world]),
+            (false, vec![daily]),
+            (false, vec![daily, world, veto]),
+            (true, vec![daily, world]),
+        ] {
+            let mut flags = flags;
+            flags.push(("OTERYN_SEASON_PASS_ENABLED", "true"));
+            let server = PuzzleServer::start(&database_url, &flags)?;
+            for (lang, question) in [
+                ("pl", "Który minerał jest czerwony?"),
+                ("en", "Which mineral is red?"),
+            ] {
+                let path = format!("/{lang}/puzzles");
+                let response = server.get(&path, &cookie)?;
+                let expected = if enabled { "HTTP/1.1 200" } else { "HTTP/1.1 404" };
+                assert!(
+                    response.starts_with(expected),
+                    "{path}: expected {expected}, got {}", response.lines().next().unwrap_or_default()
+                );
+                if enabled {
+                    assert!(response.contains(question), "{path} missing published question");
+                    assert!(response.contains(&format!("{path}/{id}/answer")));
+                    assert!(server.get(&path, "")?.starts_with("HTTP/1.1 303"));
+                } else {
+                    assert!(server.get(&format!("{path}/{id}/image"), &cookie)?.starts_with("HTTP/1.1 404"));
+                    assert!(server.request("POST", "localhost", &format!("{path}/{id}/answer"), &cookie)?.starts_with("HTTP/1.1 404"));
+                }
+                for page in [format!("/{lang}/"), format!("/{lang}/pass")] {
+                    let response = server.get(&page, &cookie)?;
+                    assert!(
+                        response.starts_with("HTTP/1.1 200"),
+                        "{page}: {}", response.lines().next().unwrap_or_default()
+                    );
+                    assert_eq!(response.contains(&format!("href=\"{path}\"")), enabled, "{page}");
+                }
+            }
+            let staff = server.request("POST", staff_host, "/admin/puzzles/publish", "")?;
+            let expected = if enabled { "HTTP/1.1 403" } else { "HTTP/1.1 404" };
+            assert!(
+                staff.starts_with(expected),
+                "staff publication: expected {expected}, got {}", staff.lines().next().unwrap_or_default()
+            );
+        }
         Ok::<(), Box<dyn std::error::Error>>(())
     }
     .await;

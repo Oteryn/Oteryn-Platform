@@ -1,6 +1,6 @@
 use super::{
     Definition, Error, Flags, Kind, Media, Puzzles,
-    http::{configured_flags, configured_world, status},
+    http::{configured_world, status},
 };
 use axum::{
     Json, Router,
@@ -144,15 +144,16 @@ pub fn configured_publication_router<A: PublicationAuthority + 'static, E>(
     from_guard: fn(&Extensions) -> Option<A>,
     guard: impl FnOnce(Router, PgPool) -> Result<Router, E>,
 ) -> Result<Router, E> {
-    let flags = configured_flags();
-    if !flags.daily_puzzles {
+    let Some(world) = configured_world(pool.clone()) else {
         return Ok(Router::new());
-    }
+    };
     guard(
         publication_router(
             pool.clone(),
-            configured_world(pool.clone()),
-            flags,
+            world,
+            Flags {
+                daily_puzzles: true,
+            },
             PublicationDirectories {
                 atlas: std::env::var_os("OTERYN_ATLAS_DIRECTORY")
                     .filter(|value| !value.is_empty())

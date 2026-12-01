@@ -20,6 +20,12 @@ use serde::{Deserialize, Serialize};
 use time::Date;
 use uuid::Uuid;
 
+/// Browser puzzles require both the feature flag and enabled public world reads.
+pub fn configured_enabled() -> bool {
+    std::env::var("OTERYN_DAILY_PUZZLES_ENABLED").as_deref() == Ok("true")
+        && oteryn_world::configured_world_enabled()
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Flags {
     pub daily_puzzles: bool,

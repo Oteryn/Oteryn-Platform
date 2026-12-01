@@ -4,17 +4,18 @@ T93 implements §4 and §5.10 of the portal plan. No existing puzzle route or
 puzzle wire contract was found in the Laravel routes or `docs/contracts`.
 The feature does not consume or produce a game API message.
 
-`OTERYN_DAILY_PUZZLES_ENABLED=true` mounts `/pl/puzzles` and `/en/puzzles`,
-their `/{id}/image` reads and `/{id}/answer` form submissions. The flag is
-false by default and accepts only the exact string `true`. Public world reads
-also require `OTERYN_WORLD_ENABLED=true`. Configure `OTERYN_PUBLIC_ORIGIN`
+`OTERYN_DAILY_PUZZLES_ENABLED=true` enables the browser puzzle routes when
+public world reads are enabled. At least one world flag must be set, and each
+set flag must use its enabling value (`OTERYN_WORLD_ENABLED=true` or
+`PORTAL_WORLD_ENABLED=1`). This gates `/pl/puzzles` and `/en/puzzles`, their
+`/{id}/image` reads and `/{id}/answer` form submissions. Configure `OTERYN_PUBLIC_ORIGIN`
 for browser Origin verification. Authentication uses the existing browser
 session; only active, verified accounts may read or answer puzzles.
 
 A trusted worker publishes a `Definition` with
 `Puzzles::publish(day, definition, media)`. The staff counterpart is
-`POST /admin/puzzles/publish` from `configured_publication_router`, gated
-by the same daily puzzles flag. Pass the binary's configured staff guard
+`POST /admin/puzzles/publish`, gated by the same puzzle and world flags.
+Pass the binary's configured staff guard
 with `Permission::PublishWiki` as the router wrapper. The adapter
 constructs `PublicationAuthority` from the guard's `CheckContext` and
 `MutationAuthorization` extensions. On the supplied transaction it rechecks
