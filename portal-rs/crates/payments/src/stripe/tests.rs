@@ -1722,6 +1722,188 @@ async fn postgres_migration_closes_only_historical_unbooked_stripe_refunds() -> 
 }
 
 #[tokio::test]
+async fn postgres_migration_accepts_late_partial_stripe_refund_evidence() -> TestResult {
+    let (h, provider) =
+        Harness::qualified_at(Arc::new(QualifiedRemote::default()), Some(20261206103040)).await?;
+    let orders = [h.new_order().await?, h.new_order().await?];
+    let mut historical = Vec::new();
+    for (order, disputed) in orders.iter().zip([false, true]) {
+        h.start(order).await?;
+        bind_qualified_order(&h, order, true).await?;
+        let suffix = order.order_id.simple();
+        let timestamp = webhook::now()?;
+        let queued = partial_reversal(order, &format!("queued_{suffix}"), false, timestamp, true);
+        h.deliver(&queued, StatusCode::ACCEPTED).await?;
+        h.deliver(
+            &charge_capture(
+                order,
+                &format!("capture_{suffix}"),
+                timestamp,
+                authenticated_card(),
+            ),
+            StatusCode::OK,
+        )
+        .await?;
+        h.assert_state(order, OrderState::Processing, 0).await?;
+
+        let mut full = partial_reversal(order, &format!("full_{suffix}"), false, timestamp, true);
+        full["data"]["object"]["amount_refunded"] = json!(499);
+        assert_eq!(
+            h.deliver(&full, StatusCode::OK).await?["outcome"],
+            "applied"
+        );
+        h.assert_state(order, OrderState::Refunded, 0).await?;
+        // Restore the order projection left by the legacy full refund handler.
+        // The signed delivery produced the intent, payment event and reversal.
+        sqlx::query(
+            "UPDATE coin_purchase_orders SET state='processing', review_required=true,
+                 code='COIN_ORDER_REVERSAL_REVIEW_REQUIRED' WHERE id=$1",
+        )
+        .bind(order.order_id)
+        .execute(&h.pool)
+        .await?;
+        h.run_recovery(&provider).await?;
+        assert_eq!(
+            h.journal_status(&format!("evt_queued_{suffix}")).await?,
+            "applied"
+        );
+
+        let mut late =
+            partial_reversal(order, &format!("late_{suffix}"), false, timestamp - 1, true);
+        late["data"]["object"]["amount_refunded"] = json!(250);
+        let mut wrong_capture = late.clone();
+        wrong_capture["id"] = json!(format!("evt_wrong_capture_{suffix}"));
+        wrong_capture["data"]["object"]["id"] = json!("ch_wrong");
+        h.deliver(&wrong_capture, StatusCode::UNPROCESSABLE_ENTITY)
+            .await?;
+        assert_eq!(
+            h.deliver(&late, StatusCode::OK).await?["outcome"],
+            "applied"
+        );
+        if disputed {
+            let loss = partial_reversal(order, &format!("loss_{suffix}"), true, timestamp, true);
+            h.deliver(&loss, StatusCode::ACCEPTED).await?;
+            h.run_recovery(&provider).await?;
+            assert_eq!(
+                h.journal_status(&format!("evt_loss_{suffix}")).await?,
+                "applied"
+            );
+        }
+        let journal: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT phase,minor_units,coins FROM coin_capture_reversals
+             WHERE order_id=$1 ORDER BY phase,minor_units",
+        )
+        .bind(order.order_id)
+        .fetch_all(&h.pool)
+        .await?;
+        let mut expected = vec![("refund".into(), 125, 0), ("refund".into(), 250, 0)];
+        if disputed {
+            expected.insert(0, ("lost".into(), 125, 0));
+        }
+        assert_eq!(journal, expected);
+        assert_eq!(h.deliver(&full, StatusCode::OK).await?["replay"], true);
+        h.assert_state(order, OrderState::Processing, 0).await?;
+        historical.push((
+            h.coins.order(h.payer, order.request_id).await?,
+            disputed,
+            full,
+            late,
+        ));
+    }
+
+    // Reproduce a database that already ran the original backfill with these rows.
+    let original = oteryn_db::MIGRATOR
+        .iter()
+        .find(|migration| migration.version == 20261215000180)
+        .ok_or("original Stripe backfill missing")?;
+    {
+        let mut connection = h.pool.acquire().await?;
+        sqlx::migrate::Migrate::apply(&mut *connection, "_sqlx_migrations", original).await?;
+    }
+    for (order, _, _, _) in &historical {
+        h.assert_state(order, OrderState::Processing, 0).await?;
+    }
+
+    // Roll back the real migrator once, then retry through the production entry point.
+    let mut attempt = h.pool.begin().await?;
+    oteryn_db::MIGRATOR
+        .run_direct(None, &mut *attempt, false)
+        .await?;
+    attempt.rollback().await?;
+    for (order, _, _, _) in &historical {
+        h.assert_state(order, OrderState::Processing, 0).await?;
+    }
+    oteryn_db::migrate(&h.pool).await?;
+    oteryn_db::migrate(&h.pool).await?;
+    h.run_recovery(&provider).await?;
+    let restarted = h.service(&provider)?;
+    for (held, disputed, full, late) in historical {
+        assert_eq!(h.deliver(&full, StatusCode::OK).await?["replay"], true);
+        assert_eq!(h.deliver(&late, StatusCode::OK).await?["replay"], true);
+        let order = restarted.order(h.payer, held.request_id).await?;
+        let state = if disputed {
+            OrderState::Processing
+        } else {
+            OrderState::Refunded
+        };
+        h.assert_state(&order, state, 0).await?;
+        assert_eq!(order.revision, held.revision + i64::from(!disputed));
+        assert_eq!(order.review_required, disputed);
+        assert_eq!(order.receipt_id, None);
+        let stored: (String, i64, i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT i.state, (SELECT count(*) FROM invoices WHERE intent_id=i.id),
+                    (SELECT count(*) FROM wallet_operations WHERE id=i.id),
+                    (SELECT count(*) FROM wallet_purchase_lots WHERE purchase_id=o.id),
+                    (SELECT count(*) FROM coin_capture_reversals WHERE order_id=o.id),
+                    (SELECT count(*) FROM audit_log WHERE target=o.id::text
+                     AND action='coin_purchase.pre_credit_reversal_reconciled')
+             FROM coin_purchase_orders o JOIN payment_intents i ON i.id=o.payment_intent_id
+             WHERE o.id=$1",
+        )
+        .bind(order.order_id)
+        .fetch_one(&h.pool)
+        .await?;
+        assert_eq!(
+            stored,
+            (
+                "refunded".into(),
+                0,
+                0,
+                0,
+                2 + i64::from(disputed),
+                i64::from(!disputed)
+            )
+        );
+        if !disputed {
+            assert_eq!(order.code, "COIN_ORDER_REFUNDED_BEFORE_CREDIT");
+            assert_eq!(order.checkout_url, None);
+            assert!(matches!(
+                restarted.order(Uuid::now_v7(), order.request_id).await,
+                Err(CoinError::NotFound)
+            ));
+            assert!(matches!(
+                restarted.reconcile(h.payer, order.request_id).await,
+                Err(CoinError::Conflict)
+            ));
+            assert!(
+                restarted
+                    .catalogue(h.payer, None)
+                    .await?
+                    .recent_orders
+                    .iter()
+                    .any(|entry| {
+                        entry.order_id == order.order_id
+                            && entry.state == state
+                            && !entry.review_required
+                    })
+            );
+            assert_held_refund_pages(&h, restarted.clone(), &order).await?;
+        }
+    }
+    h.close().await
+}
+
+#[tokio::test]
 async fn qualified_stripe_inbox_applies_expiry_and_reconciles_a_partial_refund() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let remote = Arc::new(QualifiedRemote::default());
