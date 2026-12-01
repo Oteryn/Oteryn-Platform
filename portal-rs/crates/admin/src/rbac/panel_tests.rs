@@ -104,17 +104,18 @@ async fn insert_account(db: &Fixture, id: Uuid, status: &str) -> TestResult {
     Ok(())
 }
 async fn browser(db: &Fixture) -> TestResult<(String, String)> {
-    let (cookie, csrf, _) = role_page(db, app(db), db.actor.account).await?;
+    let (cookie, csrf, _) = role_page(db, app(db), db.actor.account, "en").await?;
     Ok((cookie, csrf))
 }
 async fn role_page(
     db: &Fixture,
     routes: Router,
     actor: Uuid,
+    lang: &str,
 ) -> TestResult<(String, String, String)> {
     let response = routes
         .oneshot(
-            Request::get("/admin/roles")
+            Request::get(format!("/admin/roles?lang={lang}"))
                 .header("host", "staff.test")
                 .body(Body::empty())?,
         )
@@ -229,21 +230,60 @@ async fn panel_refuses_last_eligible_administrator_revocation() -> TestResult {
     );
     let eligible = Uuid::now_v7();
     insert_account(&db, eligible, "active").await?;
-    sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES($1,$2)")
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES($1,$2),($1,$3)")
         .bind(eligible)
         .bind(role)
+        .bind(owner)
+        .execute(&db.pool)
+        .await?;
+    let revoke = || format!("action=revoke&account={}&role={role}", db.actor.account);
+    let membership_and_audit = || {
+        sqlx::query_as::<_, (bool, i64)>(
+            "SELECT EXISTS(SELECT FROM account_roles WHERE account_id=$1 AND role_id=$2),
+                    (SELECT count(*) FROM audit_log WHERE action='rbac.role.revoked' AND actor=$1)",
+        )
+        .bind(db.actor.account)
+        .bind(role)
+        .fetch_one(&db.pool)
+    };
+    let grants_on = app(&db).layer(axum::Extension(crate::web::PrivilegedGrantsEnabled));
+    for (routes, lang, enabled) in [(app(&db), "en", false), (grants_on, "pl", true)] {
+        let (cookie, csrf, html) = role_page(&db, routes.clone(), db.actor.account, lang).await?;
+        assert!(html.contains(&format!("lang=\"{lang}\"")));
+        assert!(html.contains("value=\"revoke\""));
+        assert_eq!(html.contains("value=\"request-grant\""), enabled);
+        assert_eq!(
+            post_role(routes.clone(), &cookie, &csrf, revoke()).await?,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post_role(
+                routes,
+                &cookie,
+                &csrf,
+                format!("action=revoke&account={}&role={owner}", db.actor.account)
+            )
+            .await?,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(membership_and_audit().await?, (true, 0));
+        if !enabled {
+            sqlx::query("INSERT INTO account_mfa_totp(account_id,secret) VALUES($1,$2)")
+                .bind(eligible)
+                .bind([1u8].as_slice())
+                .execute(&db.pool)
+                .await?;
+        }
+    }
+    sqlx::query("UPDATE account_mfa_totp SET confirmed=true WHERE account_id=$1")
+        .bind(eligible)
         .execute(&db.pool)
         .await?;
     assert_eq!(
-        post(
-            &db,
-            &cookie,
-            &csrf,
-            format!("action=revoke&account={}&role={role}", db.actor.account)
-        )
-        .await?,
+        post(&db, &cookie, &csrf, revoke()).await?,
         StatusCode::SEE_OTHER
     );
+    assert_eq!(membership_and_audit().await?, (false, 1));
     db.close().await?;
     eprintln!(
         "panel_refuses_last_eligible_administrator_revocation: {:?}",
@@ -866,19 +906,48 @@ async fn generic_role_revocation_requires_a_nonterminating_survivor() -> TestRes
         .bind(pending)
         .execute(&db.pool)
         .await?;
+    let revoke = || super::Change::Revoke {
+        account: target,
+        role,
+    };
+    let request = Uuid::now_v7();
+    assert!(matches!(
+        authorizer.change(context, request, revoke()).await,
+        Err(super::Error::Denied)
+    ));
+    let target_membership_and_audit = || {
+        sqlx::query_as::<_, (bool, i64)>(
+            "SELECT EXISTS(SELECT FROM account_roles WHERE account_id=$1 AND role_id=$2),
+                    (SELECT count(*) FROM audit_log WHERE request_id=$3)",
+        )
+        .bind(target)
+        .bind(role)
+        .bind(request)
+        .fetch_one(&db.pool)
+    };
+    assert_eq!(target_membership_and_audit().await?, (true, 0));
+    sqlx::query("INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES($1,$2,true)")
+        .bind(pending)
+        .bind([1u8].as_slice())
+        .execute(&db.pool)
+        .await?;
+    let mut reset = db.pool.begin().await?;
+    sqlx::query("DELETE FROM account_mfa_totp WHERE account_id=$1")
+        .bind(pending)
+        .execute(&mut *reset)
+        .await?;
+    assert!(matches!(
+        authorizer.change(context, request, revoke()).await,
+        Err(super::Error::Denied)
+    ));
+    assert_eq!(target_membership_and_audit().await?, (true, 0));
+    reset.rollback().await?;
     assert_eq!(
-        authorizer
-            .change(
-                context,
-                Uuid::now_v7(),
-                super::Change::Revoke {
-                    account: target,
-                    role
-                }
-            )
-            .await?,
+        authorizer.change(context, request, revoke()).await?,
         Some(role)
     );
+    assert_eq!(authorizer.change(context, request, revoke()).await?, None);
+    assert_eq!(target_membership_and_audit().await?, (false, 1));
     db.close().await
 }
 
@@ -1148,7 +1217,7 @@ async fn panel_protected_grant_requires_independent_live_approval() -> TestResul
         |actor| app_for(&db, actor).layer(axum::Extension(crate::web::PrivilegedGrantsEnabled));
     let requester_app = enabled(requester);
     let approver_app = enabled(approver);
-    let (cookie, csrf, _) = role_page(&db, requester_app.clone(), requester).await?;
+    let (cookie, csrf, _) = role_page(&db, requester_app.clone(), requester, "en").await?;
     let submit = |action| format!("action={action}&account={target}&role={role}");
     assert_eq!(
         post_role(requester_app.clone(), &cookie, &csrf, submit("grant")).await?,
@@ -1178,7 +1247,8 @@ async fn panel_protected_grant_requires_independent_live_approval() -> TestResul
         .await
     };
     assert!(!assigned().await?);
-    let (second_cookie, second_csrf, html) = role_page(&db, approver_app.clone(), approver).await?;
+    let (second_cookie, second_csrf, html) =
+        role_page(&db, approver_app.clone(), approver, "pl").await?;
     assert!(html.contains(&target.to_string()));
     assert!(html.contains("platform_admin"));
     let request: Uuid = html

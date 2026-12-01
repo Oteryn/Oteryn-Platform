@@ -718,6 +718,17 @@ async fn last_admin_cannot_terminate() -> TestResult {
         .bind(other)
         .execute(&db.pool)
         .await?;
+    assert!(matches!(
+        request(&s, account).await,
+        Err(Error::UnknownState)
+    ));
+    assert!(!s.has_pending(account).await?);
+    assert_eq!(events(&db).await?, 0);
+    sqlx::query("INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES($1,$2,true)")
+        .bind(other)
+        .bind([1u8].as_slice())
+        .execute(&db.pool)
+        .await?;
     db.due(request(&s, account).await?.id).await?;
     sqlx::query("DELETE FROM account_roles WHERE account_id=$1")
         .bind(other)
@@ -727,6 +738,95 @@ async fn last_admin_cannot_terminate() -> TestResult {
         s.finalize(account).await,
         Err(Error::UnknownState)
     ));
+    db.close().await
+}
+
+#[tokio::test]
+async fn closure_worker_retries_existing_request_after_survivor_confirms_totp() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL required")?;
+    let account = db.account().await?;
+    let survivor = db.account().await?;
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id)
+         SELECT holder,id FROM roles CROSS JOIN unnest($1::uuid[]) holder
+         WHERE key='platform_admin'",
+    )
+    .bind([account, survivor].as_slice())
+    .execute(&db.pool)
+    .await?;
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO account_terminations(account_id,created_at,scheduled_for)
+         VALUES($1,now()-interval '15 days',now()-interval '1 day') RETURNING id",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    sqlx::query("INSERT INTO account_mfa_totp(account_id,secret) VALUES($1,$2)")
+        .bind(survivor)
+        .bind([1u8].as_slice())
+        .execute(&db.pool)
+        .await?;
+    // Disabled intake still drains requests created by an earlier process.
+    let worker = || {
+        Terminations::new(
+            db.pool.clone(),
+            Config::default(),
+            Arc::new(BoundaryFixture::default()),
+        )
+    };
+    let lifecycle = || {
+        sqlx::query_as::<_, (String, bool)>(
+            "SELECT a.status,t.finalized_at IS NOT NULL
+             FROM accounts a JOIN account_terminations t ON t.account_id=a.id WHERE t.id=$1",
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
+    };
+    let first_worker = worker()?;
+    assert_eq!(
+        first_worker.run_worker(1).await?,
+        WorkerResult {
+            blocked: 1,
+            finalized: 0
+        }
+    );
+    assert_eq!(lifecycle().await?, ("active".into(), false));
+    assert_eq!(
+        first_worker
+            .latest_status(account)
+            .await?
+            .map(|row| row.platform),
+        Some(status::PlatformState::Pending)
+    );
+    assert_eq!(events(&db).await?, 0);
+
+    sqlx::query("UPDATE account_mfa_totp SET confirmed=true WHERE account_id=$1")
+        .bind(survivor)
+        .execute(&db.pool)
+        .await?;
+    let restarted = worker()?;
+    assert_eq!(
+        restarted.run_worker(1).await?,
+        WorkerResult {
+            blocked: 0,
+            finalized: 1
+        }
+    );
+    assert_eq!(lifecycle().await?, ("closed".into(), true));
+    let player = restarted.latest_status(account).await?;
+    assert_eq!(
+        player.as_ref().map(|row| row.platform),
+        Some(status::PlatformState::Finalized)
+    );
+    assert_eq!(
+        player,
+        status::operator_status(&db.pool, &id.to_string()).await?
+    );
+    assert_eq!(restarted.run_worker(1).await?, WorkerResult::default());
+    assert_eq!(events(&db).await?, 1);
     db.close().await
 }
 
