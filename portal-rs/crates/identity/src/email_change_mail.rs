@@ -87,16 +87,8 @@ impl Worker {
         if std::env::var("OTERYN_ACCOUNT_EMAIL_CHANGE").as_deref() != Ok("true") {
             return Ok(None);
         }
-        let env = |key| {
-            std::env::var(key).map_err(|_| "email delivery configuration unavailable".to_owned())
-        };
-        let sender = oteryn_notify::SmtpSender::new(
-            &env("OTERYN_SMTP_HOST")?,
-            env("OTERYN_SMTP_USERNAME")?,
-            env("OTERYN_SMTP_PASSWORD")?,
-            env("OTERYN_SMTP_FROM")?,
-        )
-        .map_err(|_| "email delivery configuration invalid".to_owned())?;
+        let sender = oteryn_notify::SmtpSender::configured_with_portal_sender()
+            .map_err(|_| "email delivery configuration invalid".to_owned())?;
         let mfa = crate::mfa::Mfa::configured(pool.clone())
             .map_err(|_| "email security configuration unavailable".to_owned())?;
         Ok(Some(Self {

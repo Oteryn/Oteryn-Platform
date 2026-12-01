@@ -578,3 +578,191 @@ async fn browser_email_change_and_revert_complete_with_login_disabled() -> TestR
     }
     db.close().await
 }
+
+#[tokio::test]
+async fn postgres_configured_email_change_uses_shared_sender() -> TestResult {
+    const CHILD: &str = "OTERYN_TEST_EMAIL_CHANGE_SHARED_SENDER";
+    const TEST: &str =
+        "email_change_http::tests::postgres_configured_email_change_uses_shared_sender";
+    if let Ok(expected) = std::env::var("OTERYN_TEST_EMAIL_CHANGE_SEND_COUNT") {
+        let options: sqlx::postgres::PgConnectOptions =
+            std::env::var("PORTAL_TEST_DATABASE_URL")?.parse()?;
+        let schema = std::env::var("OTERYN_TEST_EMAIL_CHANGE_SCHEMA")?;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_with(options.options([("search_path", schema)]))
+            .await?;
+        let mut worker = Worker::configured(pool)?.ok_or("email change worker disabled")?;
+        let sender = Arc::new(oteryn_notify::CaptureSender::default());
+        worker.sender = sender.clone();
+        worker.tick().await?;
+        assert_eq!(
+            sender
+                .emails
+                .lock()
+                .map_err(|_| "capture lock poisoned")?
+                .len(),
+            expected.parse::<usize>()?
+        );
+        return Ok(());
+    }
+    if std::env::var_os(CHILD).is_none() {
+        // Use process-local configuration without mutating the test runner's environment.
+        for enabled in ["false", "true"] {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .env("OTERYN_ACCOUNT_EMAIL_CHANGE", enabled)
+                .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.invalid")
+                .env("OTERYN_MFA_KEY", "07".repeat(32))
+                .env("OTERYN_MAIL_FROM", "portal@example.invalid")
+                .env("OTERYN_SMTP_HOST", "smtp.example.invalid")
+                .env("OTERYN_SMTP_USERNAME", "fixture")
+                .env("OTERYN_SMTP_PASSWORD", "fixture")
+                .env_remove("OTERYN_SMTP_FROM")
+                .env_remove("OTERYN_SMTP_TLS_MODE")
+                .env_remove("OTERYN_SMTP_PORT")
+                .status()?;
+            assert!(status.success(), "email change enabled={enabled}: {status}");
+        }
+        return Ok(());
+    }
+
+    oteryn_notify::smtp::AccountMail::configured().map_err(std::io::Error::other)?;
+    let enabled = std::env::var("OTERYN_ACCOUNT_EMAIL_CHANGE").as_deref() == Ok("true");
+    for language in ["en", "pl"] {
+        let overview = oteryn_identity::navigation::overview_actions(language, false, false);
+        assert_eq!(
+            overview
+                .iter()
+                .any(|link| link.section == "account-email-change"),
+            enabled
+        );
+    }
+    if !enabled {
+        let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+        assert!(Worker::configured(pool.clone())?.is_none());
+        let app = configured_router(pool);
+        for language in ["en", "pl"] {
+            let path = format!("/{language}/account/security/email");
+            assert_eq!(
+                app.clone()
+                    .oneshot(req("GET", &path, "", "")?)
+                    .await?
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                app.clone()
+                    .oneshot(req("POST", &path, "", "")?)
+                    .await?
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        return Ok(());
+    }
+
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let app = configured_router(db.pool.clone());
+    let password = "test-password";
+    let hash = oteryn_identity::password::hash(password)?;
+    let proof = "abcdef123456";
+    let proof_hash =
+        oteryn_identity::password::hash(&oteryn_identity::recovery_key::normalize(proof))?;
+    for (language, subject) in [
+        ("en", "Email security"),
+        ("pl", "Bezpieczeństwo adresu e-mail"),
+    ] {
+        let old = format!("old-{language}@example.invalid");
+        let new = format!("new-{language}@example.invalid");
+        let account: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+             VALUES($1,$2,'active',$3,now()) RETURNING id",
+        )
+        .bind(&old)
+        .bind(&hash)
+        .bind(language)
+        .fetch_one(&db.pool)
+        .await?;
+        sqlx::query("INSERT INTO account_recovery_keys(account_id,key_hash,confirmed_at) VALUES($1,$2,now())")
+            .bind(account).bind(&proof_hash).execute(&db.pool).await?;
+        let raw = format!("{:064x}", account.as_u128());
+        let csrf = "c".repeat(64);
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+                     VALUES(sha256($1::bytea),$2,$3,'test',now()+interval '1 hour',now()+interval '2 hours')")
+            .bind(raw.as_bytes()).bind(account).bind(&csrf).execute(&db.pool).await?;
+        let path = format!("/{language}/account/security/email");
+        let cookie = format!("{}={raw}", session::COOKIE_NAME);
+        let form = |confirmation: &str| {
+            serde_urlencoded::to_string([
+                ("email", new.as_str()),
+                ("email_confirmation", confirmation),
+                ("current_password", password),
+                ("proof", proof),
+                ("recovery", "true"),
+            ])
+        };
+        let valid = form(&new)?;
+        let bad = form(&old)?;
+        let post = |body: &str| req("POST", &path, &cookie, body);
+        assert_eq!(
+            app.clone().oneshot(post(&valid)?).await?.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(post(&format!("_csrf={csrf}&{bad}"))?)
+                .await?
+                .status(),
+            StatusCode::FOUND
+        );
+        assert!(sqlx::query_scalar::<_, bool>(
+            "SELECT used_at IS NULL AND NOT EXISTS(SELECT FROM account_email_changes WHERE account_id=$1)
+             FROM account_recovery_keys WHERE account_id=$1",
+        ).bind(account).fetch_one(&db.pool).await?);
+        assert_eq!(
+            app.clone()
+                .oneshot(post(&format!("_csrf={csrf}&{valid}"))?)
+                .await?
+                .status(),
+            StatusCode::FOUND
+        );
+        let mail: Vec<(String, String)> = sqlx::query_as(
+            "SELECT m.recipient,m.subject FROM account_email_change_mail m
+             JOIN account_email_changes c ON c.id=m.change_id WHERE c.account_id=$1
+             ORDER BY m.recipient",
+        )
+        .bind(account)
+        .fetch_all(&db.pool)
+        .await?;
+        assert_eq!(
+            mail,
+            vec![(new, subject.to_owned()), (old, subject.to_owned())]
+        );
+    }
+
+    // Start a separate worker process, then restart it against the same mail queue.
+    let schema: String = sqlx::query_scalar("SELECT current_schema()")
+        .fetch_one(&db.pool)
+        .await?;
+    for expected in ["4", "0"] {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST, "--nocapture"])
+            .env("OTERYN_TEST_EMAIL_CHANGE_SCHEMA", &schema)
+            .env("OTERYN_TEST_EMAIL_CHANGE_SEND_COUNT", expected)
+            .status()?;
+        assert!(
+            status.success(),
+            "worker expecting {expected} sends: {status}"
+        );
+    }
+    let delivered: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM account_email_change_mail WHERE delivered_at IS NOT NULL AND body=''",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(delivered, 4);
+    db.close().await
+}
