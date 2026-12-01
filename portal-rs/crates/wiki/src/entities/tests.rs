@@ -564,6 +564,7 @@ async fn postgres_ambiguous_editorial_binding_denies() {
         session_proof: None,
     };
     let repo = crate::repository::Repository::new(db.pool.clone(), Active);
+    let mut legacy_duplicate = None;
     for n in 0..2 {
         let translations = ["en", "pl"].map(|locale| domain::Translation {
             locale: locale.into(),
@@ -579,13 +580,39 @@ async fn postgres_ambiguous_editorial_binding_denies() {
         repo.transition(context, id, 1, domain::Action::Submit)
             .await
             .unwrap();
-        repo.transition(context, id, 2, domain::Action::Publish)
-            .await
-            .unwrap();
+        if n == 0 {
+            repo.transition(context, id, 2, domain::Action::Publish)
+                .await
+                .unwrap();
+        } else {
+            // Model a duplicate committed before the publication guard existed.
+            sqlx::query("UPDATE wiki_guides SET status='published',version=3,published_at=now() WHERE id=$1")
+                .bind(id)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+            legacy_duplicate = Some(id);
+        }
     }
     let (status, body) = db.get("/en/wiki/items/test", true).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(!body.contains("Uncertain prose"));
+    let (status, body) = db.get("/pl/wiki/items/test", true).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!body.contains("Uncertain prose"));
+    repo.transition(
+        context,
+        legacy_duplicate.unwrap(),
+        3,
+        domain::Action::Unpublish,
+    )
+    .await
+    .unwrap();
+    for lang in ["en", "pl"] {
+        let (status, body) = db.get(&format!("/{lang}/wiki/items/test"), true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("Uncertain prose"));
+    }
     db.close().await;
 }
 

@@ -4,6 +4,7 @@ query = Search terms
 empty = No published guides found.
 invalid = Check the input. Search requires 2–80 characters and a page from 1 to 1000.
 conflict = This article changed or the requested transition is unavailable. Reload before continuing.
+binding-conflict = This entity already has a published guide. Unpublish or archive that guide, or change this article's binding and submit it for review again.
 denied = Access denied.
 missing = Article not found.
 unavailable = Wiki is temporarily unavailable.

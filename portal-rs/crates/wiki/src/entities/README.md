@@ -31,7 +31,10 @@ the Entity binding field (for example, `creatures:dragon`). Save the draft and
 use the normal review and publish workflow. To remove the binding, clear the
 field, save, and publish again. Only the current published revision in the
 requested locale is rendered, through T13's Markdown sanitizer. Missing prose
-is explicit. Multiple published bindings are ambiguous and refuse the response.
+is explicit. Each entity can have one published guide. Unpublish or archive the
+current guide before publishing its replacement. If older data contains multiple
+published guides for one entity, the detail page refuses the ambiguous response
+until staff leave only one published guide for that binding.
 World updates never rewrite prose.
 
 The projection recognizes the pinned native source's definition/declaration,

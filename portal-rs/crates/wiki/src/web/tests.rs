@@ -717,6 +717,387 @@ async fn database_browser_create_review_publish_and_csrf() {
     db.close().await;
 }
 #[tokio::test]
+async fn database_bound_publication_refuses_duplicate_and_retries_after_unpublish() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let repo = db.repo();
+    let app = db.app();
+    let (cookie, token) = editor_session(&app).await;
+    let version = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO world_versions(id,source_commit,status) VALUES($1,repeat('a',40),'ready')",
+    )
+    .bind(version)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE world_active_version SET version_id=$1")
+        .bind(version)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO world_entities(version_id,kind,key,data,publishable) VALUES($1,'Item','fixture','{\"name\":\"Fixture item\"}',true)")
+        .bind(version)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    oteryn_world::WorldStore::new(
+        db.pool.clone(),
+        oteryn_world::WorldOptions { enabled: true },
+    )
+    .allow("Item", "fixture")
+    .await
+    .unwrap();
+    let context = db.context();
+    let incumbent = repo
+        .create(context, &input(), Some("items:fixture"), "")
+        .await
+        .unwrap();
+    let mut replacement = input();
+    for value in &mut replacement {
+        value.slug = "replacement-guide".into();
+    }
+    let candidate = repo.create(context, &replacement, None, "").await.unwrap();
+    let path = format!("/admin/wiki/articles/{candidate}");
+    let form = "lock_version=1&entity_key=items%3Afixture&pl_title=Guide+pl&pl_slug=replacement-guide&pl_summary=Opis&pl_markdown=Zastepczy+opis&en_title=Guide&en_slug=replacement-guide&en_summary=Summary&en_markdown=Replacement+prose";
+    assert_eq!(
+        post(app.clone(), &path, &cookie, &token, form)
+            .await
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    let submit = |app, id, version| {
+        let path = format!("/admin/wiki/articles/{id}/submit-review");
+        let form = format!("lock_version={version}");
+        let (cookie, token) = (&cookie, &token);
+        async move { post(app, &path, cookie, token, &form).await.status() }
+    };
+    assert_eq!(
+        submit(app.clone(), incumbent, 1).await,
+        StatusCode::SEE_OTHER
+    );
+    let publish = |app, id, version| {
+        let path = format!("/admin/wiki/articles/{id}/publish");
+        let form = format!("lock_version={version}");
+        let (cookie, token) = (&cookie, &token);
+        async move { post(app, &path, cookie, token, &form).await }
+    };
+    assert_eq!(
+        publish(app.clone(), incumbent, 2).await.status(),
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        submit(app.clone(), candidate, 2).await,
+        StatusCode::SEE_OTHER
+    );
+    let response = publish(app.clone(), candidate, 3).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(
+        body(response)
+            .await
+            .contains("already has a published guide")
+    );
+    let guide = repo.get(context, candidate).await.unwrap().0;
+    assert_eq!((guide.version, guide.status.as_str()), (3, "in_review"));
+    let count: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM wiki_reviews WHERE guide_id=$1 AND action='publish')
+              + (SELECT count(*) FROM audit_log WHERE target=$1::uuid::text AND action='wiki.publish')",
+    )
+    .bind(candidate)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 0);
+    assert_bound_public_reads(
+        &db.pool,
+        "first-guide",
+        "replacement-guide",
+        ["dragon", "dragon"],
+    )
+    .await;
+    let list = body(get(app.clone(), "/admin/wiki").await).await;
+    assert!(list.contains(&format!("{candidate}/edit")));
+    let edit = body(get(app.clone(), &format!("{path}/edit")).await).await;
+    assert!(edit.contains(&format!("{path}/publish")));
+
+    for (suffix, form) in [
+        ("return-draft", "lock_version=3"),
+        ("revisions/2/restore", "lock_version=4"),
+        ("submit-review", "lock_version=5"),
+    ] {
+        assert_eq!(
+            post(
+                app.clone(),
+                &format!("{path}/{suffix}"),
+                &cookie,
+                &token,
+                form
+            )
+            .await
+            .status(),
+            StatusCode::SEE_OTHER
+        );
+    }
+    let restarted = db.app();
+    assert_eq!(
+        publish(restarted.clone(), candidate, 6).await.status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        post(
+            restarted.clone(),
+            &format!("/admin/wiki/articles/{incumbent}/unpublish"),
+            &cookie,
+            &token,
+            "lock_version=3",
+        )
+        .await
+        .status(),
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        publish(restarted.clone(), candidate, 6).await.status(),
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        publish(restarted, candidate, 6).await.status(),
+        StatusCode::CONFLICT
+    );
+    let guide = repo.get(context, candidate).await.unwrap().0;
+    assert_eq!(
+        (guide.version, guide.revision_version, guide.status.as_str()),
+        (7, 5, "published")
+    );
+    assert_bound_public_reads(
+        &db.pool,
+        "replacement-guide",
+        "first-guide",
+        ["Zastepczy opis", "Replacement prose"],
+    )
+    .await;
+    db.close().await;
+}
+
+async fn assert_bound_public_reads(
+    pool: &PgPool,
+    published: &str,
+    unpublished: &str,
+    prose: [&str; 2],
+) {
+    for enabled in [true, false] {
+        let app = crate::entities::mount(
+            public_router(pool.clone()),
+            crate::entities::EntityState::new(pool.clone(), enabled),
+        )
+        .merge(oteryn_web::search::routes(
+            oteryn_web::search::SearchState {
+                pool: pool.clone(),
+                world: None,
+                characters: None,
+            },
+        ));
+        for (lang, prose) in ["pl", "en"].into_iter().zip(prose) {
+            let items = format!("/{lang}/wiki/items");
+            let entity = format!("{items}/fixture");
+            let article = format!("/{lang}/wiki/articles/{published}");
+            let hidden_article = format!("/{lang}/wiki/articles/{unpublished}");
+            let response = get(app.clone(), &entity).await;
+            let list = get(app.clone(), &items).await;
+            let home = get(app.clone(), &format!("/{lang}/wiki")).await;
+            assert_eq!(home.status(), StatusCode::OK);
+            let home = body(home).await;
+            assert!(home.contains(&article));
+            assert!(!home.contains(&hidden_article));
+            if enabled {
+                assert_eq!(response.status(), StatusCode::OK);
+                assert!(body(response).await.contains(prose));
+                assert_eq!(list.status(), StatusCode::OK);
+                assert!(body(list).await.contains(&entity));
+                assert!(home.contains(&entity));
+            } else {
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+                assert_eq!(list.status(), StatusCode::NOT_FOUND);
+                assert!(!home.contains(&items));
+            }
+            let response = get(app.clone(), &article).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(body(response).await.contains(prose));
+            assert_eq!(
+                get(app.clone(), &hidden_article).await.status(),
+                StatusCode::NOT_FOUND,
+            );
+            for path in [
+                format!("/{lang}/wiki/search?q=Guide"),
+                format!("/{lang}/search?kind=wiki&q=Guide"),
+            ] {
+                let response = get(app.clone(), &path).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let search = body(response).await;
+                assert!(search.contains(&article), "{path}");
+                assert!(!search.contains(&hidden_article));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn database_bound_publications_serialize_across_publishers_and_retry_after_archive() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let mut db = Database::open().await.expect("PostgreSQL required");
+    let binding = format!("items:{}", "ż".repeat(256));
+    let repo = db.repo();
+    let context = db.context();
+    let create = |slug: &'static str| {
+        let (repo, binding) = (&repo, &binding);
+        async move {
+            let mut values = input();
+            for value in &mut values {
+                value.slug = slug.into();
+            }
+            let id = repo
+                .create(context, &values, Some(binding), "")
+                .await
+                .unwrap();
+            repo.transition(context, id, 1, Action::Submit)
+                .await
+                .unwrap();
+            id
+        }
+    };
+    let first = create("first-guide").await;
+    let second = create("second-guide").await;
+    let first_app = db.app();
+    let (first_cookie, first_token) = editor_session(&first_app).await;
+    db.identity.actor = Uuid::now_v7();
+    let second_app = db.app();
+    let role: Uuid =
+        sqlx::query_scalar("INSERT INTO roles(key) VALUES('wiki_test_editor') RETURNING id")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    sqlx::query("INSERT INTO role_permissions(role_id,permission) VALUES($1,'admin.access'),($1,'wiki.access'),($1,'wiki.articles.manage')")
+        .bind(role)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES($1,$2)")
+        .bind(db.identity.actor)
+        .bind(role)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let (second_cookie, second_token) = editor_session(&second_app).await;
+    let first_publish = format!("/admin/wiki/articles/{first}/publish");
+    let second_publish = format!("/admin/wiki/articles/{second}/publish");
+    assert_eq!(
+        post(
+            second_app.clone(),
+            &second_publish,
+            &second_cookie,
+            &second_token,
+            "lock_version=2"
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(
+            first_app.clone(),
+            &first_publish,
+            &first_cookie,
+            "wrong",
+            "lock_version=2"
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(
+            first_app.clone(),
+            &first_publish,
+            &first_cookie,
+            &first_token,
+            "lock_version=bad"
+        )
+        .await
+        .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    sqlx::query("INSERT INTO role_permissions(role_id,permission) VALUES($1,'wiki.publish')")
+        .bind(role)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let (left, right) = tokio::join!(
+        post(
+            first_app.clone(),
+            &first_publish,
+            &first_cookie,
+            &first_token,
+            "lock_version=2"
+        ),
+        post(
+            second_app,
+            &second_publish,
+            &second_cookie,
+            &second_token,
+            "lock_version=2"
+        )
+    );
+    let (winner, loser) = if left.status() == StatusCode::SEE_OTHER {
+        assert_eq!(right.status(), StatusCode::CONFLICT);
+        (first, second)
+    } else {
+        assert_eq!(left.status(), StatusCode::CONFLICT);
+        assert_eq!(right.status(), StatusCode::SEE_OTHER);
+        (second, first)
+    };
+    assert_eq!(
+        repo.get(context, winner).await.unwrap().0.status,
+        "published"
+    );
+    assert_eq!(
+        repo.get(context, loser).await.unwrap().0.status,
+        "in_review"
+    );
+    assert_eq!(
+        post(
+            first_app.clone(),
+            &format!("/admin/wiki/articles/{winner}/archive"),
+            &first_cookie,
+            &first_token,
+            "lock_version=3"
+        )
+        .await
+        .status(),
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        post(
+            first_app,
+            &format!("/admin/wiki/articles/{loser}/publish"),
+            &first_cookie,
+            &first_token,
+            "lock_version=2"
+        )
+        .await
+        .status(),
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        repo.get(context, winner).await.unwrap().0.status,
+        "archived"
+    );
+    assert_eq!(
+        repo.get(context, loser).await.unwrap().0.status,
+        "published"
+    );
+    db.close().await;
+}
+
+#[tokio::test]
 async fn database_public_search_locale_pagination_and_throttling() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Some(db) = Database::open().await else {

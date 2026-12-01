@@ -217,6 +217,7 @@ fn failure(error: Error, lang: &str) -> Response {
     let (status, key) = match error {
         Error::Invalid => (StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
         Error::Conflict => (StatusCode::CONFLICT, "conflict"),
+        Error::BindingConflict => (StatusCode::CONFLICT, "binding-conflict"),
         Error::NotFound => (StatusCode::NOT_FOUND, "missing"),
         Error::Denied | Error::Authorization(oteryn_admin::rbac::Error::Denied) => {
             (StatusCode::FORBIDDEN, "denied")

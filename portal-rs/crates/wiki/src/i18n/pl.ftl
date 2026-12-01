@@ -4,6 +4,7 @@ query = Szukane słowa
 empty = Nie znaleziono opublikowanych poradników.
 invalid = Sprawdź dane. Wyszukiwanie wymaga 2–80 znaków i strony od 1 do 1000.
 conflict = Artykuł zmienił się lub ta zmiana stanu jest niedostępna. Odśwież stronę.
+binding-conflict = Dla tej encji opublikowano już poradnik. Wycofaj jego publikację lub zarchiwizuj go albo zmień powiązanie tego artykułu i ponownie przekaż go do przeglądu.
 denied = Brak dostępu.
 missing = Nie znaleziono artykułu.
 unavailable = Wiki jest chwilowo niedostępna.

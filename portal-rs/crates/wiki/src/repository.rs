@@ -374,30 +374,43 @@ impl<A: AccountStateReader> Repository<A> {
         expected: i64,
         action: Action,
     ) -> Result<(), Error> {
-        self.authorize(
-            context,
-            if action.publisher() {
-                Permission::PublishWiki
-            } else {
-                Permission::ManageWikiArticles
+        let permission = if action.publisher() {
+            Permission::PublishWiki
+        } else {
+            Permission::ManageWikiArticles
+        };
+        self.authorize(context, permission).await?;
+        let mut tx = self.pool.begin().await?;
+        oteryn_admin::rbac::authorize_mutation_with_resources(
+            &mut tx,
+            &[context.account],
+            move |connection| {
+                Box::pin(async move {
+                    sqlx::query("SELECT id,status,version,revision_version,entity_key FROM wiki_guides WHERE id=$1 FOR UPDATE")
+                        .bind(id)
+                        .execute(&mut *connection)
+                        .await?;
+                    if action.publisher() {
+                        // Serialize publication and release across guides before the RBAC fence.
+                        sqlx::query(
+                            "SELECT pg_advisory_xact_lock(hashtextextended(
+                                 'wiki-published-binding:' || COALESCE(entity_key_extended,entity_key), 0))
+                             FROM wiki_guides WHERE id=$1",
+                        )
+                        .bind(id)
+                        .execute(connection)
+                        .await?;
+                    }
+                    Ok(())
+                })
             },
+            &self.auth,
+            context,
+            &[Permission::Access, Permission::WikiAccess, permission],
         )
         .await?;
-        let mut tx = self.pool.begin().await?;
-        oteryn_admin::rbac::authorize_mutation_with_resources(&mut tx, &[context.account], move |connection| Box::pin(async move {
-            sqlx::query("SELECT id,status,version,revision_version,entity_key FROM wiki_guides WHERE id=$1 FOR UPDATE").bind(id).execute(connection).await?;
-            Ok(())
-        }), &self.auth, context, &[Permission::Access, Permission::WikiAccess, if action.publisher() { Permission::PublishWiki } else { Permission::ManageWikiArticles }]).await?;
         let guide = lock(&mut tx, id).await?;
-        for required in [
-            Permission::Access,
-            Permission::WikiAccess,
-            if action.publisher() {
-                Permission::PublishWiki
-            } else {
-                Permission::ManageWikiArticles
-            },
-        ] {
+        for required in [Permission::Access, Permission::WikiAccess, permission] {
             self.auth.check_in(&mut tx, context, required).await?;
         }
         if guide.version != expected {
@@ -409,6 +422,19 @@ impl<A: AccountStateReader> Repository<A> {
             let submitted: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM wiki_reviews WHERE guide_id=$1 AND revision_version=$2 AND action='submit-review')").bind(id).bind(guide.revision_version).fetch_one(&mut *tx).await?;
             if !submitted {
                 return Err(Error::Conflict);
+            }
+            if let Some(binding) = &guide.entity_key {
+                // A new statement sees any publication committed while the binding lock waited.
+                let occupied: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM wiki_guides
+                     WHERE status='published' AND COALESCE(entity_key_extended,entity_key)=$1)",
+                )
+                .bind(binding)
+                .fetch_one(&mut *tx)
+                .await?;
+                if occupied {
+                    return Err(Error::BindingConflict);
+                }
             }
         }
         sqlx::query("INSERT INTO wiki_reviews(id,guide_id,revision_version,actor,action) VALUES($1,$2,$3,$4,$5)").bind(Uuid::now_v7()).bind(id).bind(guide.revision_version).bind(context.account).bind(action.name()).execute(&mut *tx).await?;
@@ -422,16 +448,7 @@ impl<A: AccountStateReader> Repository<A> {
             json!({"status":target,"version":guide.version+1}),
         )
         .await?;
-        self.authorize_in(
-            &mut tx,
-            context,
-            if action.publisher() {
-                Permission::PublishWiki
-            } else {
-                Permission::ManageWikiArticles
-            },
-        )
-        .await?;
+        self.authorize_in(&mut tx, context, permission).await?;
         tx.commit().await?;
         Ok(())
     }
