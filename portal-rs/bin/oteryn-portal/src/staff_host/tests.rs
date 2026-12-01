@@ -43,6 +43,18 @@ fn public_routes(pool: PgPool) -> Router {
     .merge(oteryn_web::favicon::router())
 }
 
+fn with_minigame_navigation(app: Router, pool: PgPool) -> Router {
+    let mut registry = oteryn_ui::Registry::default();
+    oteryn_minigames::navigation::register(&mut registry);
+    app.layer(middleware::from_fn_with_state(
+        Shell {
+            registry,
+            sessions: SessionLayer::new(pool),
+        },
+        shell,
+    ))
+}
+
 #[tokio::test]
 async fn staff_host_homes_redirect_and_public_routes_keep_their_responses() -> TestResult {
     let pool = oteryn_db::lazy_pool("postgres://localhost/unreachable")?;
@@ -147,6 +159,80 @@ async fn staff_host_boundary_canonicalizes_public_origin() -> TestResult {
             .await?;
         assert_eq!(response.status(), health, "{origin}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn staff_host_keeps_disabled_season_pass_unreachable() -> TestResult {
+    const CHILD: &str = "STAFF_HOST_PASS_DISABLED_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "staff_host::tests::staff_host_keeps_disabled_season_pass_unreachable",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_ADMIN_PANEL", "true")
+            .env("OTERYN_ADMIN_HOST", STAFF)
+            .env("OTERYN_PUBLIC_ORIGIN", format!("https://{PUBLIC}"))
+            .env("OTERYN_SEASON_PASS_ENABLED", "false")
+            .status()?;
+        assert!(result.success());
+        return Ok(());
+    }
+
+    let pool = oteryn_db::lazy_pool("postgres://localhost/unreachable")?;
+    let app = public_routes(pool.clone())
+        .merge(oteryn_minigames::pass::web::configured_router(pool.clone()));
+    let app = with_minigame_navigation(app, pool);
+    let app = configured(oteryn_web::secure_public(app))?;
+    for lang in ["pl", "en"] {
+        for host in [STAFF, PUBLIC] {
+            let path = format!("/{lang}/pass/operator");
+            for method in [Method::GET, Method::POST] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        browser_request(&path, host)
+                            .method(method)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(response.status(), StatusCode::NOT_FOUND, "{host}{path}");
+            }
+        }
+        let player_path = format!("/{lang}/pass");
+        let staff = app
+            .clone()
+            .oneshot(browser_request(&player_path, STAFF).body(Body::empty())?)
+            .await?;
+        assert_eq!(staff.status(), StatusCode::NOT_FOUND);
+        let public = app
+            .clone()
+            .oneshot(browser_request(&player_path, PUBLIC).body(Body::empty())?)
+            .await?;
+        assert_eq!(public.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            public.headers()[header::LOCATION].to_str()?,
+            format!("/{lang}/login")
+        );
+        let response = app
+            .clone()
+            .oneshot(browser_request(&format!("/{lang}/"), PUBLIC).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1024 * 1024).await?;
+        let html = std::str::from_utf8(&body)?;
+        assert!(html.contains("id=\"portal-navigation\""));
+        assert!(!html.contains(&format!("href=\"/{lang}/pass\"")));
+        assert!(!html.contains(&format!("href=\"/{lang}/pass/operator\"")));
+    }
+    let response = app
+        .oneshot(browser_request("/en/", STAFF).body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[header::LOCATION], "/admin");
     Ok(())
 }
 
@@ -285,6 +371,8 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
             .env("OTERYN_ACCOUNT_LOGIN", "true")
             .env("OTERYN_ACCOUNT_MFA", "true")
             .env("OTERYN_MFA_KEY", "07".repeat(32))
+            .env("OTERYN_SEASON_PASS_ENABLED", "true")
+            .env("OTERYN_SEASON_PASS_WALLET_ENABLED", "false")
             .status()?;
         assert!(result.success());
         return Ok(());
@@ -316,6 +404,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
 
     let identity = PortalIdentity::configured(pool.clone());
     let app = public_routes(pool.clone())
+        .merge(oteryn_minigames::pass::web::configured_router(pool.clone()))
         .merge(oteryn_content::news::configured_router(pool.clone())?)
         .merge(oteryn_admin::web::router(
             pool.clone(),
@@ -325,14 +414,9 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         ))
         .merge(crate::login_http::configured_router(pool.clone()));
     let app = crate::mfa_http::configured(app, pool.clone(), None)?;
-    let app = app.layer(middleware::from_fn_with_state(
-        Shell {
-            registry: oteryn_ui::Registry::default(),
-            sessions: SessionLayer::new(pool.clone()),
-        },
-        shell,
-    ));
-    let app = configured(oteryn_web::register::configured(app))?;
+    let app = with_minigame_navigation(app, pool.clone());
+    let app = oteryn_minigames::with_browser_deadlines(oteryn_web::register::configured(app));
+    let app = configured(oteryn_web::secure_public(app))?;
 
     let response = app
         .clone()
@@ -354,11 +438,12 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         .clone()
         .oneshot(
             browser_request("/admin", STAFF)
-                .header(header::COOKIE, cookie)
+                .header(header::COOKIE, &cookie)
                 .body(Body::empty())?,
         )
         .await?;
     assert_eq!(admin.status(), StatusCode::OK);
+    assert_staff_pass_publication(&app, pool, account, &cookie).await?;
 
     let path = "/admin/roles?view=active";
     let response = app
@@ -400,6 +485,112 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         }
     }
     db.close().await?;
+    Ok(())
+}
+
+async fn assert_staff_pass_publication(
+    app: &Router,
+    pool: &PgPool,
+    account: uuid::Uuid,
+    cookie: &str,
+) -> TestResult {
+    use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
+
+    for (lang, days) in [("pl", 45), ("en", 105)] {
+        let path = format!("/{lang}/pass/operator");
+        let get = |host| browser_request(&path, host).header(header::COOKIE, cookie);
+        let response = app.clone().oneshot(get(STAFF).body(Body::empty())?).await?;
+        assert_eq!(response.status(), StatusCode::OK, "{STAFF}{path}");
+        let body = to_bytes(response.into_body(), 64 * 1024).await?;
+        let html = std::str::from_utf8(&body)?;
+        assert!(html.contains(&format!("<html lang=\"{lang}\"")));
+        let form = html
+            .split_once(&format!("method=\"post\" action=\"{path}\""))
+            .and_then(|(_, rest)| rest.split_once("</form>"))
+            .ok_or("missing season publication form")?
+            .0;
+        let csrf = csrf_token(form)?;
+
+        let response = app
+            .clone()
+            .oneshot(get(PUBLIC).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{PUBLIC}{path}");
+        let response = app
+            .clone()
+            .oneshot(browser_request(&path, STAFF).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = app
+            .clone()
+            .oneshot(
+                browser_request(&format!("/{lang}/pass"), STAFF)
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        let season = uuid::Uuid::now_v7();
+        let start = OffsetDateTime::now_utc() + Duration::days(days);
+        let definition = serde_json::json!({
+            "id": season,
+            "starts_at": start.format(&Rfc3339)?,
+            "ends_at": (start + Duration::days(42)).format(&Rfc3339)?,
+            "price": 50,
+            "challenges": [{
+                "id": uuid::Uuid::now_v7(), "source": "portal",
+                "metric": "daily_puzzles.solved", "target": 3, "xp": 5,
+            }],
+            "rewards": [{
+                "id": uuid::Uuid::now_v7(), "paid": false,
+                "xp": 5, "grant_key": "test.frame", "grant_revision": "1",
+            }],
+        })
+        .to_string();
+        let publish = |origin_host, token, definition| -> TestResult<_> {
+            let form = serde_urlencoded::to_string([("_csrf", token), ("definition", definition)])?;
+            Ok(app.clone().oneshot(
+                get(STAFF)
+                    .method(Method::POST)
+                    .header(header::ORIGIN, format!("https://{origin_host}"))
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(form))?,
+            ))
+        };
+        assert_eq!(
+            publish(STAFF, "wrong", &definition)?.await?.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            publish(PUBLIC, csrf, &definition)?.await?.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            publish(STAFF, csrf, "{}")?.await?.status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let response = publish(STAFF, csrf, &definition)?.await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()[header::LOCATION].to_str()?, path);
+        assert_eq!(
+            publish(STAFF, csrf, &definition)?.await?.status(),
+            StatusCode::CONFLICT
+        );
+
+        let response = app.clone().oneshot(get(STAFF).body(Body::empty())?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 64 * 1024).await?;
+        assert!(std::str::from_utf8(&body)?.contains(&season.to_string()));
+        let audits: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE actor=$1 AND action='pass.season.published' AND target=$2",
+        )
+        .bind(account)
+        .bind(season.to_string())
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(audits, 1);
+    }
     Ok(())
 }
 

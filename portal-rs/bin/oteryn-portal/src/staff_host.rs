@@ -71,7 +71,7 @@ async fn boundary(State(config): State<PanelConfig>, mut request: Request, next:
     {
         return Redirect::to("/admin").into_response();
     }
-    if auth_path(path) {
+    if auth_path(path) || matches!(path, "/pl/pass/operator" | "/en/pass/operator") {
         let destination = if login_path(path) && request.method() == Method::GET {
             request.uri().query().map(|query| {
                 serde_urlencoded::from_str::<LoginQuery>(query)
