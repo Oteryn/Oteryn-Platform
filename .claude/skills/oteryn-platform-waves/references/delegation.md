@@ -85,6 +85,44 @@ files instead of pasting them. Repository subagents use the definitions in
 `docs/agents/CONTEXT_ROUTING.md`, and the model for a tier comes only from
 `docs/agents/META_AGENT_POLICY_BINDING.json`.
 
+## Model tiers (owner rule 2026-12-01)
+
+Set `model` explicitly on every subagent, workflow agent and child session;
+never rely on the default.
+
+- haiku: mechanical work (lookups, listings, renames, log and check-run
+  reads, regenerating files).
+- sonnet: the default, including security and integrity audits, which run
+  as read-only Claude subagents and never in Codex Cloud.
+- opus: only risk-class design or contracts, a root cause sonnet did not
+  settle, a logic conflict, a final P0/P1 verdict, or a deep audit.
+
+Escalate one tier only after a concrete miss.
+
+## Codex Cloud (owner rules 2026-12-01)
+
+**Light checks only.** Paste this line into every Codex Cloud packet:
+
+> Codex Cloud runs light checks only: `cargo fmt`, `cargo check`, Clippy of
+> the changed crate and the named unit tests of the changed crate. No full
+> workspace build, no full nextest, no PostgreSQL tests, no node boot, no
+> heavy suite; those run only in GitHub CI.
+
+For a Codex Cloud packet this replaces the PostgreSQL step of the limits
+below: the worker reports `PG: NOT_RUN (Codex Cloud)` and names the PG tests
+that cover the change, and those tests run in GitHub CI.
+
+**Watch every Codex Cloud task every 5 minutes** with `poll <thread>` and the
+age of the branch head on GitHub (`git ls-remote`).
+
+- Real progress is a new commit or a new diff, never `IN_PROGRESS` or a step
+  count.
+- No progress for 30 minutes, or 0 steps after 15 minutes, means stalled:
+  report it and relaunch from the same packet.
+- Read a finished task at once.
+- An `IN_PROGRESS` turn has no verdict, even when the prompt text contains
+  "APPROVE".
+
 ## Limits to paste into every packet
 
 The receiving agent cannot see this skill, so paste these lines verbatim:
