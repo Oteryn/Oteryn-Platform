@@ -1110,14 +1110,17 @@ async fn native_login_attempts_child() -> TestResult {
         .clone()
         .oneshot(request("GET", "/en/login", &authenticated, "")?)
         .await?;
+    assert_eq!(resumed_checkout.status(), StatusCode::FOUND);
     assert_eq!(resumed_checkout.headers()[header::LOCATION], checkout);
-    assert_eq!(
-        app.clone()
-            .oneshot(request("GET", "/en/login", &authenticated, "")?)
-            .await?
-            .headers()[header::LOCATION],
-        "/en/"
-    );
+    // The stored checkout return is single-use across language routes.
+    for (path, home) in [("/en/login", "/en/"), ("/pl/login", "/pl/")] {
+        let replay = app
+            .clone()
+            .oneshot(request("GET", path, &authenticated, "")?)
+            .await?;
+        assert_eq!(replay.status(), StatusCode::FOUND);
+        assert_eq!(replay.headers()[header::LOCATION], home);
+    }
     let late_form = app
         .clone()
         .oneshot(request("GET", "/en/login", &guest, "")?)
@@ -1125,23 +1128,12 @@ async fn native_login_attempts_child() -> TestResult {
     assert_eq!(late_form.status(), StatusCode::CONFLICT);
     assert!(!late_form.headers().contains_key(header::SET_COOKIE));
 
-    assert_eq!(
-        sqlx::query_scalar::<_, uuid::Uuid>("SELECT account_id FROM web_sessions")
+    let (session_account, has_checkout_return): (uuid::Uuid, bool) =
+        sqlx::query_as("SELECT account_id, data ? 'oauth_return' FROM web_sessions")
             .fetch_one(&db.pool)
-            .await?,
-        account
-    );
-    let wallet = app
-        .clone()
-        .oneshot(request("GET", "/en/login", &authenticated, "")?)
-        .await?;
-    assert_eq!(wallet.status(), StatusCode::FOUND);
-    assert_eq!(wallet.headers()[header::LOCATION], checkout);
-    let consumed = app
-        .clone()
-        .oneshot(request("GET", "/en/login", &authenticated, "")?)
-        .await?;
-    assert_eq!(consumed.headers()[header::LOCATION], "/en/");
+            .await?;
+    assert_eq!(session_account, account);
+    assert!(!has_checkout_return);
 
     // Both initial requests were sent before either response supplied a session.
     let mut first = request("GET", &first_target, "", "")?;
