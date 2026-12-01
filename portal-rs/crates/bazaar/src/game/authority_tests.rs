@@ -6174,7 +6174,7 @@ async fn postgres_coin_bid_replays_share_listing_lock_and_recheck_policy() {
         Err(Error::Conflict)
     ));
 
-    sqlx::query("UPDATE accounts SET email_change_blocked_until=NULL WHERE id=$1")
+    sqlx::query("UPDATE accounts SET email_change_blocked_until=DEFAULT WHERE id=$1")
         .bind(seller)
         .execute(&db.pool)
         .await
