@@ -143,8 +143,11 @@ async fn postgres_news_lifecycle() {
         StatusCode::UNPROCESSABLE_ENTITY
     );
 
-    let app = public_router_at(pool.clone(), "https://portal.example.test/")
-        .layer(Extension(axum::extract::ConnectInfo(news_test_peer())));
+    let app = public_router_at(
+        pool.clone(),
+        PublicOrigin::new(Some("https://portal.example.test/")),
+    )
+    .layer(Extension(axum::extract::ConnectInfo(news_test_peer())));
     let (status, html) = get_public(&app, "/en/changelog?q=FIXES%20100%25").await;
     assert_eq!(status, StatusCode::OK);
     assert!(html.contains(r#"href="/en/news/release-2""#));

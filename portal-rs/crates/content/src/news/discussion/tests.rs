@@ -1,13 +1,18 @@
 use super::*;
 use axum::{
+    Extension, Router,
     body::Body,
     http::{Request, StatusCode, header},
 };
+use oteryn_web::csrf::CsrfConfig;
 use sha2::{Digest, Sha256};
 use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
 use tower::ServiceExt;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+const PUBLIC_ORIGIN: &str = "https://players.example.test";
+const CONFIGURED_ORIGIN: &str = "https://players.example.test/";
 
 #[test]
 fn plain_text_limits_and_markup() {
@@ -163,12 +168,17 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
         .await?;
 
     let app = super::super::configured_router_from(pool.clone(), &|key| match key {
-        "OTERYN_PUBLIC_ORIGIN" => Some("https://players.example.test/".into()),
+        "OTERYN_PUBLIC_ORIGIN" => Some(CONFIGURED_ORIGIN.into()),
         "OTERYN_ADMIN_PANEL" => Some("true".into()),
         "OTERYN_ADMIN_HOST" => Some("staff.example.test".into()),
         "OTERYN_MFA_KEY" => Some("11".repeat(32)),
         _ => None,
-    })?;
+    })?
+    // The portal applies register::configured after merging the news router.
+    .layer(Extension(CsrfConfig {
+        trusted_origins: vec![CONFIGURED_ORIGIN.into()],
+        ..Default::default()
+    }));
     let staff_path = format!("/admin/news/discussions/{id}?lang=pl");
     let visit_review = async |host, cookie: &str| {
         let response = app
@@ -209,6 +219,28 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
         .await?;
     assert_eq!(linked.status(), StatusCode::OK);
 
+    let without_panel = super::super::configured_router_from(pool.clone(), &|key| match key {
+        "OTERYN_PUBLIC_ORIGIN" => Some(CONFIGURED_ORIGIN.into()),
+        "OTERYN_ADMIN_HOST" => Some("staff.example.test".into()),
+        _ => None,
+    })?;
+    for path in [
+        "/admin/news",
+        "/admin/news/discussions",
+        staff_path.as_str(),
+    ] {
+        let disabled = without_panel
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header(header::HOST, "staff.example.test")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(disabled.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+
     let encoded = "A reply with 2 &#60; 3";
     for lang in ["en", "pl"] {
         let response = app
@@ -219,6 +251,12 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
         let html = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
         assert!(!String::from_utf8_lossy(&html).contains("A reply with"));
     }
+    let public_without_panel = without_panel
+        .oneshot(Request::get(&href).body(Body::empty())?)
+        .await?;
+    assert_eq!(public_without_panel.status(), StatusCode::OK);
+    browser_replies_with_trailing_slash(pool, &app, slug, &cookie).await?;
+
     let malformed = app
         .clone()
         .oneshot(Request::get("/en/news/not_a_slug/discussion").body(Body::empty())?)
@@ -422,5 +460,161 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
     .fetch_all(pool)
     .await?;
     assert_eq!(history, ["published", "published", "hidden"]);
+    Ok(())
+}
+
+async fn browser_replies_with_trailing_slash(
+    pool: &PgPool,
+    app: &Router,
+    slug: &str,
+    staff_cookie: &str,
+) -> TestResult {
+    let player = account(pool, None).await?.account;
+    let bearer = format!("{:x}", Sha256::digest(Uuid::now_v7().as_bytes()));
+    let token = "a".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,
+                                  user_agent_summary,csrf_token,authorization_generation)
+         SELECT $1,id,now()+interval '1 hour',now()+interval '1 day',
+                'discussion-player',$2,native_security_generation
+         FROM accounts WHERE id=$3",
+    )
+    .bind(Sha256::digest(bearer.as_bytes()).to_vec())
+    .bind(&token)
+    .bind(player)
+    .execute(pool)
+    .await?;
+    let cookie = format!("{}={bearer}", oteryn_web::session::COOKIE_NAME);
+    let get = async |url: &str, host: &str, cookie: &str| -> TestResult<String> {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(url)
+                    .header(header::HOST, host)
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
+        Ok(String::from_utf8(html.to_vec())?)
+    };
+    let post =
+        async |app: &Router, url: &str, origin: &str, token: &str, fields: &str| -> TestResult<_> {
+            Ok(app
+                .clone()
+                .oneshot(
+                    Request::post(url)
+                        .header(header::ORIGIN, origin)
+                        .header(header::COOKIE, &cookie)
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(format!("_csrf={token}&{fields}")))?,
+                )
+                .await?
+                .status())
+        };
+    let replies = async || -> TestResult<Vec<(Uuid, String, String, i64)>> {
+        Ok(sqlx::query_as(
+            "SELECT id,body,status,revision FROM news_discussion_replies
+             WHERE author_id=$1 ORDER BY id",
+        )
+        .bind(player)
+        .fetch_all(pool)
+        .await?)
+    };
+
+    let mut expected = Vec::new();
+    let unconfigured = super::super::configured_router_from(pool.clone(), &|_| None)?
+        .layer(Extension(CsrfConfig::default()));
+    assert_eq!(
+        post(
+            &unconfigured,
+            &format!("/en/news/{slug}/discussion"),
+            "http://localhost:3000",
+            &token,
+            "body=Refused"
+        )
+        .await?,
+        StatusCode::FORBIDDEN
+    );
+    for lang in ["en", "pl"] {
+        let path = format!("/{lang}/news/{slug}/discussion");
+        let url = format!("{PUBLIC_ORIGIN}{path}");
+        let html = get(&url, "players.example.test", &cookie).await?;
+        assert!(html.contains(&format!("action=\"{path}\"")));
+        assert!(html.contains(&format!("name=\"_csrf\" value=\"{token}\"")));
+        for (origin, token) in [
+            ("https://staff.example.test", token.as_str()),
+            (PUBLIC_ORIGIN, "invalid"),
+        ] {
+            assert_eq!(
+                post(app, &url, origin, token, "body=Refused").await?,
+                StatusCode::FORBIDDEN,
+                "{lang} submit"
+            );
+        }
+        assert_eq!(replies().await?, expected);
+        assert_eq!(
+            post(
+                app,
+                &url,
+                PUBLIC_ORIGIN,
+                &token,
+                &format!("body=Reply+{lang}")
+            )
+            .await?,
+            StatusCode::SEE_OTHER,
+            "{lang} submit from the browser's serialized origin"
+        );
+        let rows = replies().await?;
+        assert_eq!(rows.len(), expected.len() + 1);
+        let id = rows[expected.len()].0;
+        expected.push((id, format!("Reply {lang}"), "pending".into(), 1));
+        assert_eq!(rows, expected);
+
+        let edit_path = format!("{path}/{id}/edit?page=1");
+        let html = get(&url, "players.example.test", &cookie).await?;
+        assert!(html.contains(&format!("action=\"{edit_path}\"")));
+        assert!(html.contains(&format!("Reply {lang}")));
+        let edit_url = format!("{PUBLIC_ORIGIN}{edit_path}");
+        let fields = format!("body=Edited+{lang}&revision=1");
+        for (origin, token) in [
+            ("https://staff.example.test", token.as_str()),
+            (PUBLIC_ORIGIN, "invalid"),
+        ] {
+            assert_eq!(
+                post(app, &edit_url, origin, token, &fields).await?,
+                StatusCode::FORBIDDEN,
+                "{lang} edit"
+            );
+        }
+        assert_eq!(replies().await?, expected);
+        assert_eq!(
+            post(app, &edit_url, PUBLIC_ORIGIN, &token, &fields).await?,
+            StatusCode::SEE_OTHER,
+            "{lang} edit from the browser's serialized origin"
+        );
+        assert_eq!(
+            post(app, &edit_url, PUBLIC_ORIGIN, &token, &fields).await?,
+            StatusCode::CONFLICT,
+            "{lang} replay of the old revision"
+        );
+        *expected.last_mut().ok_or("created reply missing")? =
+            (id, format!("Edited {lang}"), "pending".into(), 2);
+        assert_eq!(replies().await?, expected);
+        let html = get(&url, "players.example.test", &cookie).await?;
+        assert!(html.contains(&format!("Edited {lang}")));
+
+        let queue = get(
+            "/admin/news/discussions",
+            "staff.example.test",
+            staff_cookie,
+        )
+        .await?;
+        let review_path = format!("/admin/news/discussions/{id}?lang={lang}");
+        assert!(queue.contains(&format!("/admin/news/discussions/{id}?lang=")));
+        let review = get(&review_path, "staff.example.test", staff_cookie).await?;
+        assert!(review.contains(&format!("Edited {lang}")));
+    }
     Ok(())
 }

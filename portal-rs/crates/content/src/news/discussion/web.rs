@@ -10,6 +10,7 @@ use axum::{
     routing::{get, post},
 };
 use oteryn_admin::rbac::{CheckContext, MutationAuthorization};
+use oteryn_web::csrf::CsrfConfig;
 use oteryn_web::session::{self, BrowserSession, SessionLayer};
 use serde::Deserialize;
 use sqlx::PgPool;
@@ -40,17 +41,22 @@ async fn private(request: axum::extract::Request, next: middleware::Next) -> Res
     response
 }
 
-pub(in crate::news) fn public_routes(pool: PgPool, origin: &str) -> Router {
-    let mut sessions = SessionLayer::new(pool.clone());
-    sessions.csrf.trusted_origins = vec![origin.to_owned()];
+pub(in crate::news) fn public_routes(pool: PgPool, origin: &PublicOrigin) -> Router {
+    let csrf = CsrfConfig {
+        trusted_origins: origin.configured.iter().cloned().collect(),
+        ..Default::default()
+    };
     Router::new()
         .route("/{lang}/news/{slug}/discussion", get(show).post(submit))
         .route("/{lang}/news/{slug}/discussion/{id}/edit", post(edit))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(middleware::from_fn_with_state(
-            sessions,
+            SessionLayer::new(pool.clone()),
             session::middleware,
         ))
+        // Session middleware prefers request extensions over its state. Use the
+        // news origin here so the portal-wide configuration cannot shadow it.
+        .layer(Extension(csrf))
         .layer(middleware::from_fn(private))
         .with_state(pool)
 }
@@ -369,7 +375,7 @@ async fn detail(
     };
     let discussion_url = match reply.slug.as_deref() {
         Some(slug) if reply.open && slug_valid(slug) => {
-            Some(format!("{}/en/news/{slug}/discussion", origin.0))
+            Some(format!("{}/en/news/{slug}/discussion", origin.as_str()))
         }
         _ => None,
     };

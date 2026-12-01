@@ -369,7 +369,7 @@ pub(super) async fn rss(
     )
     .await
     .map_err(unavailable)?;
-    let channel = xml(&format!("{}/{lang}/news", origin.0));
+    let channel = xml(&format!("{}/{lang}/news", origin.as_str()));
     let mut feed = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\"><channel><title>{}</title><link>{channel}</link><description>{}</description><language>{lang}</language>",
         xml(&label(&lang, "feed-title")),

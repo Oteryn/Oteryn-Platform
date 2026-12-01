@@ -204,20 +204,28 @@ impl Input {
 const DEFAULT_PUBLIC_ORIGIN: &str = "http://localhost:3000";
 
 #[derive(Clone)]
-struct PublicOrigin(String);
+struct PublicOrigin {
+    configured: Option<String>,
+}
 
 impl PublicOrigin {
-    fn new(origin: &str) -> Self {
-        Self(origin.trim_end_matches('/').to_owned())
+    fn new(origin: Option<&str>) -> Self {
+        Self {
+            configured: origin.map(|origin| origin.trim_end_matches('/').to_owned()),
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        self.configured.as_deref().unwrap_or(DEFAULT_PUBLIC_ORIGIN)
     }
 }
 
 pub fn public_router(pool: PgPool) -> Router {
-    public_router_at(pool, DEFAULT_PUBLIC_ORIGIN)
+    public_router_at(pool, PublicOrigin::new(Some(DEFAULT_PUBLIC_ORIGIN)))
 }
 
-fn public_router_at(pool: PgPool, origin: &str) -> Router {
-    let discussion = discussion::public_routes(pool.clone(), origin);
+fn public_router_at(pool: PgPool, origin: PublicOrigin) -> Router {
+    let discussion = discussion::public_routes(pool.clone(), &origin);
     Router::new()
         .route("/news", get(public::index))
         .route("/{lang}/news", get(public::local_index))
@@ -236,18 +244,17 @@ fn public_router_at(pool: PgPool, origin: &str) -> Router {
             ratelimit::supply,
         ))
         .with_state(pool)
-        .layer(Extension(PublicOrigin::new(origin)))
+        .layer(Extension(origin))
         .merge(discussion)
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
         .layer(axum::middleware::from_fn(headers))
 }
 pub fn admin_router(pool: PgPool) -> Router {
-    admin_router_at(pool, DEFAULT_PUBLIC_ORIGIN)
+    admin_router_at(pool, PublicOrigin::new(None))
 }
 
-fn admin_router_at(pool: PgPool, origin: &str) -> Router {
-    let discussions =
-        discussion::staff_routes(pool.clone()).layer(Extension(PublicOrigin::new(origin)));
+fn admin_router_at(pool: PgPool, origin: PublicOrigin) -> Router {
+    let discussions = discussion::staff_routes(pool.clone()).layer(Extension(origin));
     Router::new()
         .route("/admin/news", get(admin_index).post(create))
         .route("/admin/news/create", get(new))
@@ -270,16 +277,22 @@ fn configured_router_from(
     pool: PgPool,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Router, Box<dyn std::error::Error>> {
-    let origin = lookup("OTERYN_PUBLIC_ORIGIN").unwrap_or_else(|| DEFAULT_PUBLIC_ORIGIN.into());
-    oteryn_web::seo::Seo::new(&origin, false)?;
-    Ok(
-        public_router_at(pool.clone(), &origin).merge(oteryn_admin::web::configured_guard_from(
-            admin_router_at(pool.clone(), &origin),
+    let configured_origin = lookup("OTERYN_PUBLIC_ORIGIN");
+    oteryn_web::seo::Seo::new(
+        configured_origin
+            .as_deref()
+            .unwrap_or(DEFAULT_PUBLIC_ORIGIN),
+        false,
+    )?;
+    let origin = PublicOrigin::new(configured_origin.as_deref());
+    Ok(public_router_at(pool.clone(), origin.clone()).merge(
+        oteryn_admin::web::configured_guard_from(
+            admin_router_at(pool.clone(), origin),
             pool,
             Permission::ManageNews,
             lookup,
-        )?),
-    )
+        )?,
+    ))
 }
 fn language(lang: &str) -> Result<(), StatusCode> {
     if matches!(lang, "pl" | "en") {
