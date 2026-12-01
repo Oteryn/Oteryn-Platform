@@ -527,6 +527,221 @@ async fn postgres_close_proof_requery_finalize_and_atomic_audit() -> TestResult 
     );
     db.close().await
 }
+async fn seed_acknowledged_restore(
+    db: &Database,
+    generation: u64,
+    acknowledged_at: i64,
+) -> TestResult {
+    let event = Uuid::now_v7();
+    let notice = serde_json::json!({
+        "contract_version": 1,
+        "operation": "PublishGameRestoreNoticeV1",
+        "source_authority": "oteryn:character-authority:primary",
+        "restore_event_id": event,
+        "restored_generation": "3",
+        "new_recovery_generation": generation.to_string(),
+        "restore_point": (acknowledged_at - 10).to_string(),
+        "backup_label": "closure-test",
+    });
+    sqlx::query(
+        "INSERT INTO character_restore_notices
+             (restore_event_id,notice_json,new_recovery_generation,received_at,acknowledged_at)
+         VALUES ($1,$2,$3,to_timestamp($4),to_timestamp($4))",
+    )
+    .bind(event)
+    .bind(notice.to_string())
+    .bind(format!("{generation:020}"))
+    .bind(acknowledged_at)
+    .execute(&db.pool)
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn r4_delayed_receipt_requires_both_feeds_after_latest_restore() -> TestResult {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use oteryn_internal_api::guard::{Binding, Identity, IdentityMap, VerifiedClient};
+    use tower::ServiceExt;
+
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let mut config = runtime_config(true);
+    config.public_key = Some(seed().verifying_key());
+    let b = config
+        .boundary(Arc::new(Local), true)?
+        .ok_or("missing boundary")?;
+    let account = db.account().await?;
+    let (termination, intent) = issue(&db, &service(&db, b.clone()), account).await;
+    sqlx::query(
+        "INSERT INTO web_sessions
+             (id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+         VALUES ($1,$2,repeat('a',64),'closure-test',now()+interval '1 hour',now()+interval '1 day')",
+    )
+    .bind(digest(b"closure-test-session"))
+    .bind(account)
+    .execute(&db.pool)
+    .await?;
+    let state = || async {
+        sqlx::query_as::<_, (String, bool, bool, i64)>(
+            "SELECT a.status,a.password_hash='!closed' AND a.email='terminated+'||a.id::text,
+                t.finalized_at IS NOT NULL,
+                (SELECT count(*) FROM web_sessions WHERE account_id=a.id)
+             FROM accounts a JOIN account_terminations t ON t.account_id=a.id WHERE t.id=$1",
+        )
+        .bind(termination.id)
+        .fetch_one(&db.pool)
+        .await
+    };
+
+    let previous: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+            .fetch_one(&db.pool)
+            .await?;
+    let cut = previous.max(wire::time(&intent.issued_at_source)?);
+    seed_acknowledged_restore(&db, 4, cut - 10).await?;
+    let (receipt, mut projection, mut watermark) = publications(&intent, cut, &b.authority);
+    projection.projection_epoch = "4".into();
+    projection.source_observed_at = cut.to_string();
+    watermark.projection_epoch = "4".into();
+    let raw = serde_json::to_vec(&projection)?;
+    b.ingest_projection(&db.pool, &raw, &seed().sign(&raw).to_bytes())
+        .await?;
+    let raw = serde_json::to_vec(&watermark)?;
+    b.ingest_watermark(&db.pool, &raw, &seed().sign(&raw).to_bytes())
+        .await?;
+    publish_empty_portfolio(&db, &b, &intent, cut).await;
+    sqlx::query(
+        "UPDATE account_character_feed SET highest_epoch='4',watermark_epoch='4' WHERE id=1",
+    )
+    .execute(&db.pool)
+    .await?;
+    sqlx::query("UPDATE account_character_snapshots SET projection_epoch='4' WHERE account_id=$1")
+        .bind(account)
+        .execute(&db.pool)
+        .await?;
+    seed_acknowledged_restore(&db, 5, cut).await?;
+
+    config.recovery_generation = Some(5);
+    let restarted = config
+        .boundary(Arc::new(Local), true)?
+        .ok_or("missing boundary")?;
+    let peer = Identity::san("closure-restore-test")?;
+    let app = http::router(
+        db.pool.clone(),
+        restarted,
+        "closure-restore-test".into(),
+        Arc::new(IdentityMap::new(vec![Binding {
+            identity: peer.clone(),
+            group: http::GROUP.into(),
+        }])?),
+    );
+    let receipt_request = || {
+        Request::post("/internal/v1/game-auth/character-commands/receipt")
+            .header("content-type", "application/json")
+    };
+    assert_eq!(
+        app.clone()
+            .oneshot(receipt_request().body(Body::from(receipt.clone()))?)
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED,
+    );
+    for _ in 0..2 {
+        let request = receipt_request()
+            .extension(VerifiedClient::from_verified_tls13_http11(peer.clone()))
+            .body(Body::from(receipt.clone()))?;
+        assert_eq!(app.clone().oneshot(request).await?.status(), StatusCode::OK);
+    }
+    let worker_boundary = config
+        .boundary(Arc::new(Local), true)?
+        .ok_or("missing boundary")?;
+    let worker = service(&db, worker_boundary.clone());
+    assert_eq!(
+        worker.run_worker(100).await?.blocked,
+        1,
+        "both feeds predate the latest restore"
+    );
+    assert_eq!(state().await?, ("active".into(), false, false, 1));
+    assert_eq!(
+        worker
+            .latest_status(account)
+            .await?
+            .ok_or("missing closure")?
+            .platform,
+        PlatformState::Pending
+    );
+    assert_eq!(
+        operator_status(&db.pool, &termination.id.to_string())
+            .await?
+            .ok_or("missing closure")?
+            .platform,
+        PlatformState::Pending
+    );
+
+    // Keep the older snapshot within its freshness window while allowing a
+    // publication outside the latest acknowledgement's clock uncertainty.
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    let fresh: i64 = sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::bigint")
+        .fetch_one(&db.pool)
+        .await?;
+    projection.projection_epoch = "5".into();
+    projection.source_observed_at = fresh.to_string();
+    watermark.projection_epoch = "5".into();
+    watermark.complete_through = fresh.to_string();
+    watermark.observed_at = fresh.to_string();
+    let raw = serde_json::to_vec(&projection)?;
+    worker_boundary
+        .ingest_projection(&db.pool, &raw, &seed().sign(&raw).to_bytes())
+        .await?;
+    let raw = serde_json::to_vec(&watermark)?;
+    worker_boundary
+        .ingest_watermark(&db.pool, &raw, &seed().sign(&raw).to_bytes())
+        .await?;
+    sqlx::query("UPDATE account_character_feed SET complete_through=$1,observed_at=$1 WHERE id=1")
+        .bind(fresh)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(
+        worker.run_worker(100).await?.blocked,
+        1,
+        "a fresh portfolio watermark cannot renew an old snapshot"
+    );
+    assert_eq!(state().await?, ("active".into(), false, false, 1));
+
+    sqlx::query(
+        "UPDATE account_character_feed SET highest_epoch='5',watermark_epoch='5' WHERE id=1",
+    )
+    .execute(&db.pool)
+    .await?;
+    sqlx::query("UPDATE account_character_snapshots SET projection_epoch='5',source_observed_at=$2 WHERE account_id=$1")
+        .bind(account).bind(fresh).execute(&db.pool).await?;
+    assert_eq!(worker.run_worker(100).await?.finalized, 1);
+    assert_eq!(worker.run_worker(100).await?, WorkerResult::default());
+    assert_eq!(state().await?, ("closed".into(), true, true, 0));
+    assert_eq!(
+        worker
+            .latest_status(account)
+            .await?
+            .ok_or("missing closure")?
+            .platform,
+        PlatformState::Finalized
+    );
+    assert_eq!(
+        operator_status(&db.pool, &termination.id.to_string())
+            .await?
+            .ok_or("missing closure")?
+            .platform,
+        PlatformState::Finalized
+    );
+    let retained: Vec<Vec<u8>> = sqlx::query_scalar("SELECT receipt FROM plat3_closure_receipts")
+        .fetch_all(&db.pool)
+        .await?;
+    assert_eq!(retained, vec![receipt]);
+    db.close().await
+}
+
 #[tokio::test]
 async fn r2_first_historical_close_receipt_requires_fresh_independent_portfolio() -> TestResult {
     let db = Database::new().await?.ok_or("PostgreSQL required")?;
@@ -550,6 +765,7 @@ async fn r2_first_historical_close_receipt_requires_fresh_independent_portfolio(
     let (receipt, mut projection, mut watermark) = publications(&intent, now, &b.authority);
     publish_empty_portfolio(&db, &b, &intent, now).await;
 
+    seed_acknowledged_restore(&db, 5, wire::time(&intent.issued_at_source)? - 10).await?;
     recovery.0.store(5, Ordering::SeqCst);
     assert!(matches!(
         b.ingest_receipt(&db.pool, &receipt, &[0; 64]).await,
@@ -693,7 +909,49 @@ async fn r2_operator_releases_historical_close_only_with_fresh_matching_proof() 
         Err(Error::UnknownState | Error::Conflict)
     ));
     assert!(
-        b.reconcile_quarantine(&db.pool, actor, termination.id, &hash)
+        matches!(
+            b.reconcile_quarantine(&db.pool, actor, termination.id, &hash)
+                .await,
+            Err(Error::UnknownState)
+        ),
+        "a historical release requires an acknowledgement for the current generation"
+    );
+    seed_acknowledged_restore(&db, 5, now - 5).await?;
+    let fresh = now + 1;
+    sqlx::query("UPDATE account_character_feed SET complete_through=$1,observed_at=$1 WHERE id=1")
+        .bind(fresh)
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("UPDATE account_character_snapshots SET source_observed_at=$2 WHERE account_id=$1")
+        .bind(account)
+        .bind(fresh)
+        .execute(&db.pool)
+        .await?;
+    assert!(
+        matches!(
+            b.reconcile_quarantine(&db.pool, actor, termination.id, &hash)
+                .await,
+            Err(Error::UnknownState)
+        ),
+        "even a fresh portfolio does not establish the closure snapshot's restore cut"
+    );
+
+    projection.projection_epoch = "5".into();
+    projection.source_observed_at = fresh.to_string();
+    let raw = serde_json::to_vec(&projection)?;
+    assert!(matches!(
+        b.ingest_projection(&db.pool, &raw, &seed().sign(&raw).to_bytes())
+            .await,
+        Err(Error::UnknownState)
+    ));
+    watermark.projection_epoch = "5".into();
+    watermark.complete_through = fresh.to_string();
+    watermark.observed_at = fresh.to_string();
+    let wm = serde_json::to_vec(&watermark)?;
+    b.ingest_watermark(&db.pool, &wm, &seed().sign(&wm).to_bytes())
+        .await?;
+    assert!(
+        b.reconcile_quarantine(&db.pool, actor, termination.id, &digest(&raw))
             .await?
     );
     assert_eq!(s.run_worker(100).await?.finalized, 1);

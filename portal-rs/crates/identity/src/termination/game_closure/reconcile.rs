@@ -216,6 +216,9 @@ impl GameBoundary {
             return Err(Error::UnknownState);
         }
 
+        let proof_floor = self
+            .historical_proof_floor(tx, current, historical_close)
+            .await?;
         let (wm, now) = self.fresh_watermark(tx).await?;
         let (raw, integrity, supersedes_quarantine): (Vec<u8>, Vec<u8>, bool) = sqlx::query_as(
             "SELECT s.snapshot,s.signature,NOT EXISTS(
@@ -240,7 +243,7 @@ impl GameBoundary {
             &receipt,
             result,
             &retained.receipt_sha256,
-            historical_close,
+            proof_floor,
         )?;
         if work.resolution.is_none() {
             self.require_detached_portfolio(
@@ -249,7 +252,7 @@ impl GameBoundary {
                 &receipt,
                 result,
                 now,
-                historical_close,
+                proof_floor,
             )
             .await?;
         }
@@ -300,18 +303,19 @@ pub(super) fn require_matching_projection(
     receipt: &Receipt,
     result: &wire::ClosureResult,
     receipt_hash: &[u8],
-    historical_close: bool,
+    proof_floor: Option<i64>,
 ) -> Result<()> {
     let record = projection.closures.first().ok_or(Error::UnknownState)?;
-    let observed = wire::number(&projection.source_observed_at, false)?;
+    let observed = wire::time(&projection.source_observed_at)?;
     if projection.account_id != result.account_id
         || projection.source_authority != wm.source_authority
         || projection.projection_epoch != wm.projection_epoch
-        || (historical_close
+        || (proof_floor.is_some()
             && wire::number(&projection.projection_epoch, true)?
                 <= wire::number(&result.projection_epoch, true)?)
-        || observed > wire::number(&wm.complete_through, false)?
-        || observed < wire::number(&receipt.decided_at, false)?
+        || proof_floor.is_some_and(|floor| observed < floor)
+        || observed > wire::time(&wm.complete_through)?
+        || observed < wire::time(&receipt.decided_at)?
         || record.termination_id != result.termination_id
         || record.operation_id != receipt.operation_id
         || record.lifecycle_generation != result.lifecycle_generation

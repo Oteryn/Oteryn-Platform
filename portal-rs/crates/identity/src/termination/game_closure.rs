@@ -648,6 +648,31 @@ impl GameBoundary {
         }
         Ok(())
     }
+    async fn historical_proof_floor(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        current: u64,
+        historical_close: bool,
+    ) -> Result<Option<i64>> {
+        if !historical_close {
+            return Ok(None);
+        }
+        // The recovery fence is already held. Epochs order each feed, but
+        // neither feed carries the recovery generation. Require observations
+        // after the acknowledgement, allowing up to five seconds of source
+        // clock uncertainty and rounding to whole wire seconds.
+        let floor = sqlx::query_scalar(
+            "SELECT floor(extract(epoch FROM acknowledged_at))::bigint + 6
+             FROM character_restore_notices
+             WHERE new_recovery_generation=$1 AND acknowledged_at IS NOT NULL",
+        )
+        .bind(format!("{current:020}"))
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(Error::UnknownState)?;
+        Ok(Some(floor))
+    }
+
     async fn proof(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -686,6 +711,7 @@ impl GameBoundary {
             return Err(Error::UnknownState);
         }
         let result = receipt.result_data.as_ref().ok_or(Error::UnknownState)?;
+        let proof_floor = self.historical_proof_floor(tx, current, historical).await?;
         let (wm, now) = self.fresh_watermark(tx).await?;
         let (raw,signature,invalid):(Vec<u8>,Vec<u8>,bool)=sqlx::query_as("SELECT snapshot,signature,invalid FROM plat3_closure_snapshots WHERE account_id=$1 FOR UPDATE").bind(termination.account_id).fetch_optional(&mut **tx).await?.ok_or(Error::UnknownState)?;
         if publication_digest(&raw) != signature.as_slice() {
@@ -701,7 +727,7 @@ impl GameBoundary {
             &receipt,
             result,
             &hash,
-            historical,
+            proof_floor,
         )?;
         self.require_detached_portfolio(
             tx,
@@ -709,7 +735,7 @@ impl GameBoundary {
             &receipt,
             result,
             now,
-            historical,
+            proof_floor,
         )
         .await
     }
@@ -721,7 +747,7 @@ impl GameBoundary {
         receipt: &Receipt,
         result: &wire::ClosureResult,
         now: u64,
-        historical: bool,
+        proof_floor: Option<i64>,
     ) -> Result<()> {
         if self.portfolio_authority.is_empty() {
             return Err(Error::UnknownState);
@@ -745,7 +771,8 @@ impl GameBoundary {
                 JOIN account_character_snapshots s ON s.account_id=$1
                 WHERE f.id=1 AND f.highest_epoch=f.watermark_epoch
                     AND s.projection_epoch=f.highest_epoch
-                    AND CASE WHEN $8 THEN f.highest_epoch::numeric > $2::text::numeric
+                    AND CASE WHEN $8::bigint IS NOT NULL THEN
+                             f.highest_epoch::numeric > $2::text::numeric AND s.source_observed_at >= $8
                              ELSE f.highest_epoch=$2 AND s.projection_revision=$3 END
                     AND f.source_authority=$4 AND s.source_authority=$4 AND NOT s.invalid
                     AND f.complete_through >= s.source_observed_at AND f.complete_through >= $5
@@ -760,7 +787,7 @@ impl GameBoundary {
         .bind(wire::time(&receipt.decided_at)?)
         .bind(i64::try_from(now).map_err(|_| Error::UnknownState)?)
         .bind(i64::try_from(self.limits.stale_seconds).map_err(|_| Error::InvalidInput)?)
-        .bind(historical)
+        .bind(proof_floor)
         .fetch_one(&mut **tx)
         .await?;
         if !valid {
