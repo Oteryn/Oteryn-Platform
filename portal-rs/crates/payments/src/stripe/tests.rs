@@ -1329,6 +1329,144 @@ fn authenticated_card() -> Value {
 }
 
 #[tokio::test]
+async fn postgres_stripe_checkout_shows_status_and_only_offers_eligible_payment() -> TestResult {
+    let remote = Arc::new(QualifiedRemote::default());
+    let (h, mut provider) = Harness::qualified(remote.clone()).await?;
+    let order = h.new_order().await?;
+    let legacy = h.new_order().await?;
+    // An order written before the maturity-policy cutover has a NULL quote policy.
+    sqlx::query("UPDATE coin_purchase_quotes SET maturity_policy=NULL WHERE id=$1")
+        .bind(legacy.quote_id)
+        .execute(&h.pool)
+        .await?;
+    provider.merchant = Some("acct_replacement".into());
+    let restarted = h.service(&provider)?;
+
+    for (coins, order, reason) in [
+        (h.coins.clone(), &order, None),
+        (h.coins.clone(), &legacy, Some("purchase_requote_required")),
+        (restarted, &order, Some("purchase_requote_required")),
+        (h.coins.clone(), &order, Some("coin_purchase_hold")),
+    ] {
+        if reason == Some("coin_purchase_hold") {
+            oteryn_db::test_support::coin_chargeback_hold(&h.pool, h.payer).await?;
+        }
+        let (app, cookie) = checkout_browser(&h.pool, coins, h.payer).await?;
+        let (_, session) = cookie.split_once('=').ok_or("session cookie")?;
+        let csrf: String = sqlx::query_scalar(
+            "SELECT csrf_token FROM web_sessions WHERE account_id=$1 AND id_hash=sha256(convert_to($2,'UTF8'))",
+        )
+        .bind(h.payer)
+        .bind(session)
+        .fetch_one(&h.pool)
+        .await?;
+        for (lang, status, continue_label) in [
+            ("en", "Awaiting payment", "Continue to Stripe"),
+            ("pl", "Oczekuje na płatność", "Przejdź do Stripe"),
+        ] {
+            let path = format!("{}?lang={lang}", checkout_path(order.order_id));
+            let get = |path: &str| {
+                Request::get(path)
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+            };
+            let post = |token: &str, action: &str| {
+                Request::post(&path)
+                    .header("origin", ORIGIN)
+                    .header("cookie", &cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("_csrf={token}&action={action}")))
+            };
+            let assert_page = |html: &str, offered| {
+                assert!(html.contains(&format!("<html lang=\"{lang}\">")));
+                assert!(html.contains(&format!("data-payment-state>{status}</dd>")));
+                assert_eq!(html.contains(continue_label), offered, "{lang}: {reason:?}");
+                assert_eq!(html.contains("name=\"action\" value=\"stripe\""), offered);
+            };
+            let page = app.clone().oneshot(get(&path)?).await?;
+            assert_eq!(page.status(), StatusCode::OK);
+            let html = to_bytes(page.into_body(), 65536).await?;
+            assert_page(std::str::from_utf8(&html)?, reason.is_none());
+
+            if reason.is_none() {
+                for (token, action, refusal) in [
+                    ("invalid", "stripe", StatusCode::FORBIDDEN),
+                    (csrf.as_str(), "unknown", StatusCode::BAD_REQUEST),
+                ] {
+                    let response = app.clone().oneshot(post(token, action)?).await?;
+                    assert_eq!(response.status(), refusal);
+                }
+                for returned in ["success", "cancel"] {
+                    let url = format!("{path}&stripe_return={returned}");
+                    let page = app.clone().oneshot(get(&url)?).await?;
+                    assert_eq!(page.status(), StatusCode::OK);
+                    let html = to_bytes(page.into_body(), 65536).await?;
+                    assert_page(std::str::from_utf8(&html)?, false);
+                }
+            }
+            let response = app.clone().oneshot(post(&csrf, "stripe")?).await?;
+            if reason.is_some() {
+                assert_eq!(response.status(), StatusCode::CONFLICT);
+                let html = to_bytes(response.into_body(), 65536).await?;
+                assert_page(std::str::from_utf8(&html)?, false);
+            } else {
+                assert_eq!(response.status(), StatusCode::SEE_OTHER);
+                assert_eq!(
+                    response.headers()["location"].to_str()?,
+                    format!(
+                        "https://checkout.stripe.com/c/pay/{}",
+                        order.order_id.simple()
+                    )
+                );
+            }
+        }
+        let refusals: Vec<String> = sqlx::query_scalar(
+            "SELECT after->>'reason' FROM audit_log WHERE action='coin_purchase.payment_refused'
+             AND request_id=$1 AND after->>'stage'='checkout' ORDER BY id",
+        )
+        .bind(order.order_id)
+        .fetch_all(&h.pool)
+        .await?;
+        if let Some(reason) = reason {
+            assert_eq!(refusals.iter().filter(|entry| *entry == reason).count(), 2);
+        } else {
+            assert!(refusals.is_empty());
+        }
+        assert_eq!(
+            h.coins.order(h.payer, order.request_id).await?.state,
+            OrderState::AwaitingPayment
+        );
+    }
+
+    let bindings: Vec<(Uuid, String, String, String)> = sqlx::query_as(
+        "SELECT r.order_id,r.merchant,r.status,i.provider_reference
+         FROM stripe_checkout_requests r JOIN payment_intents i ON i.id=r.request_key",
+    )
+    .fetch_all(&h.pool)
+    .await?;
+    assert_eq!(
+        bindings,
+        [(
+            order.order_id,
+            MERCHANT.into(),
+            "bound".into(),
+            format!("cs_{}", order.order_id.simple())
+        )]
+    );
+    assert_eq!(
+        remote
+            .state
+            .lock()
+            .map_err(|_| "remote fixture lock")?
+            .requests
+            .len(),
+        1
+    );
+    assert_eq!(h.coins.balance(h.payer).await?.available_coins, 0);
+    h.close().await
+}
+
+#[tokio::test]
 async fn qualified_stripe_inbox_applies_expiry_and_reconciles_a_partial_refund() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let remote = Arc::new(QualifiedRemote::default());

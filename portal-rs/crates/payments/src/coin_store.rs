@@ -368,7 +368,7 @@ struct OrderRow {
 pub(crate) struct CheckoutStatus {
     pub(crate) order: CoinOrder,
     pub(crate) bound: bool,
-    pub(crate) sandbox_actions: bool,
+    pub(crate) can_pay: bool,
 }
 
 fn stripe_environment(environment: &str) -> bool {
@@ -1252,7 +1252,7 @@ impl CoinPurchases {
             .await
     }
 
-    /// Read the local checkout and use eligibility to decide whether to offer sandbox actions.
+    /// Read the local checkout and decide whether to offer payment actions.
     pub(crate) async fn checkout_status(
         &self,
         payer: Uuid,
@@ -1261,14 +1261,13 @@ impl CoinPurchases {
         self.enabled()?;
         let row = self.find_order(payer, order).await?;
         let bound = self.checkout_binding(&row).await?;
-        let sandbox_actions = bound
-            && self.sandbox_enabled()
+        let can_pay = bound
             && row.order.state == OrderState::AwaitingPayment
             && matches!(self.payment_eligibility(payer, order).await?, (None, _));
         Ok(CheckoutStatus {
             order: row.order,
             bound,
-            sandbox_actions,
+            can_pay,
         })
     }
 

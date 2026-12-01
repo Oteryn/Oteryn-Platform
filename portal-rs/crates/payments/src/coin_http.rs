@@ -301,10 +301,22 @@ async fn page(
         return Redirect::to(&format!("/{}/login", query.lang.as_deref().unwrap_or("pl")))
             .into_response();
     };
+    let returned = matches!(query.stripe_return.as_deref(), Some("success" | "cancel"));
+    render_checkout(&service, &session, account, order, locale, !returned).await
+}
+
+async fn render_checkout(
+    service: &CoinPurchases,
+    session: &BrowserSession,
+    account: Uuid,
+    order: Uuid,
+    locale: Locale,
+    show_stripe_action: bool,
+) -> Response {
     let CheckoutStatus {
         order,
         bound,
-        sandbox_actions,
+        can_pay,
     } = match service.checkout_status(account, order).await {
         Ok(status) => status,
         Err(error) => return refusal(error),
@@ -313,8 +325,6 @@ async fn page(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let sandbox = bound && service.sandbox_enabled();
-    let awaiting = order.state == OrderState::AwaitingPayment;
-    let returned = matches!(query.stripe_return.as_deref(), Some("success" | "cancel"));
     oteryn_web::render(&CheckoutPage {
         locale,
         browser: sandbox && order.character_id.is_none(),
@@ -324,8 +334,8 @@ async fn page(
         coins: order.coins,
         price: order.price.display(),
         state: locale.text(order.display_state()),
-        sandbox_actions,
-        start_stripe: bound && !sandbox && awaiting && !returned,
+        sandbox_actions: sandbox && can_pay,
+        start_stripe: !sandbox && can_pay && show_stripe_action,
         refundable: service.refunds_enabled()
             && order.state == OrderState::Paid
             && order.code == OrderState::Paid.code()
@@ -362,6 +372,15 @@ async fn act(
                 )
             }
             Ok(_) => Redirect::to(&query.target(order, locale)).into_response(),
+            Err(CoinError::Conflict) => {
+                // Eligibility can change after the payer opens the form.
+                let mut response =
+                    render_checkout(&service, &session, account, order, locale, false).await;
+                if response.status() == StatusCode::OK {
+                    *response.status_mut() = StatusCode::CONFLICT;
+                }
+                response
+            }
             Err(error) => refusal(error),
         };
     }
