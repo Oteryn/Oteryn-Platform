@@ -34,8 +34,8 @@ test('an ordinary player login ignores an abandoned dashboard form and links pas
   const lang = project.metadata.locale;
   const { credentials } = await seedAccount(lang);
   await visit(page, '/admin', 200);
-  await expect(page).toHaveURL('/login?return_to=/admin');
-  await expect(page.locator('main form')).toHaveAttribute('action', `/${lang}/login?return_to=/admin`);
+  await expect(page).toHaveURL('/login?next=%2Fadmin');
+  await expect(page.locator('main form')).toHaveAttribute('action', `/${lang}/login`);
 
   await visit(page, `/${lang}/login`, 200);
   await expect(page.locator('main form')).toHaveAttribute('action', `/${lang}/login`);
@@ -57,7 +57,7 @@ test('a new ordinary MFA challenge ignores an abandoned dashboard challenge', as
   const { credentials, recoveryCodes } = await seedAccount(lang, 'moderator');
 
   await visit(page, '/admin', 200);
-  await expect(page).toHaveURL('/login?return_to=/admin');
+  await expect(page).toHaveURL('/login?next=%2Fadmin');
   await waitForLoginBudget();
   await submit(page, 'main form', credentials);
   await expect(page).toHaveURL(`/${lang}/mfa/challenge`);

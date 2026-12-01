@@ -71,8 +71,9 @@ export async function loginWithRecoveryCode(page,lang,account,code){
 
 export async function expectLoginRedirect(page,path){
  const response=await page.request.get(path,{maxRedirects:0});
+ const {pathname,search}=new URL(response.url());
  expect(response.status(),`revoked session accessing ${path}`).toBe(303);
- expect(response.headers().location).toBe(`/login?next=${encodeURIComponent(path)}`);
+ expect(response.headers().location).toBe(`/login?${new URLSearchParams({next:pathname+search})}`);
 }
 
 export async function confirmStaffPassword(page,lang,password){

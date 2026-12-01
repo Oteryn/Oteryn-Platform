@@ -1,6 +1,6 @@
 import {test, expect} from '../fixtures.mjs';
-import {login, logout, pool, register, submit, waitForLoginBudget} from '../helpers.mjs';
-import {action, enrollMfa, loginWithRecoveryCode, query, unique} from '../staff-rbac-helpers.mjs';
+import {csrfRejected, login, logout, pool, register, submit, waitForLoginBudget} from '../helpers.mjs';
+import {action, enrollMfa, expectLoginRedirect, loginWithRecoveryCode, query, unique} from '../staff-rbac-helpers.mjs';
 
 async function grantRole(account, role) {
   const grants = await query(
@@ -26,7 +26,7 @@ async function enrollAndReadCodes(page, lang, account) {
 }
 
 async function finishStaffLogin(page, account, code) {
-  await expect(page).toHaveURL(staffUrl('/login?return_to=/admin'));
+  await expect(page).toHaveURL(staffUrl('/login?next=%2Fadmin'));
   await waitForLoginBudget();
   await submit(page, 'main form', {email: account.email, password: account.password});
   await expect(page).toHaveURL(url =>
@@ -80,10 +80,11 @@ test('account menu shows a localized staff link only with admin.access', async (
   await openAccountMenu(page);
   const landing = page.waitForResponse(response => response.url() === destination);
   await link.click();
+  const splitHost = new URL(destination).origin !== publicOrigin;
   if (process.env.PORTAL_E2E_SPLIT_STAFF_ORIGIN === '1') {
-    expect(new URL(destination).origin).not.toBe(publicOrigin);
+    expect(splitHost).toBe(true);
   }
-  if (new URL(destination).origin !== publicOrigin) {
+  if (splitHost) {
     expect((await landing).status()).toBe(303);
     await finishStaffLogin(page, account, staffCode);
   } else {
@@ -92,13 +93,30 @@ test('account menu shows a localized staff link only with admin.access', async (
   }
 
   await expect(page.getByRole('navigation').locator('a[href="/admin/moderation/reports"]')).toHaveCount(0);
-  expect((await page.goto(staffUrl(`/${lang}/`))).status()).toBe(200);
+  if (splitHost) {
+    expect((await page.goto(staffUrl(`/${lang}/`))).status()).toBe(200);
+    await expect(page).toHaveURL(destination);
+    // The dedicated host serves MFA settings for this session, so use its form's CSRF token.
+    expect((await page.goto(staffUrl(`/${lang}/mfa`))).status()).toBe(200);
+    const csrf = await page.locator('form[action$="/mfa/manage"] input[name="_csrf"]').inputValue();
+    const signOut = staffUrl(`/${lang}/logout`);
+    await csrfRejected(page, signOut);
+    const signedOut = await page.request.post(signOut, {
+      headers: {origin: new URL(destination).origin},
+      form: {_csrf: csrf},
+      maxRedirects: 0,
+    });
+    expect(signedOut.status()).toBe(302);
+    expect(signedOut.headers().location).toBe(`/${lang}/login`);
+    await expectLoginRedirect(page, destination);
+  }
+
+  expect((await page.goto(`${publicOrigin}/${lang}/`)).status()).toBe(200);
   await openAccountMenu(page);
+  await expect(link).toBeVisible();
   await submit(page, 'dialog form[action$="/logout"]');
   await expect(accountMenu(page)).toHaveCount(0);
-  const signedOut = await page.request.get(destination, {maxRedirects: 0});
-  expect(signedOut.status()).toBe(303);
-  expect(signedOut.headers().location).toBe('/login?return_to=/admin');
+  await expectLoginRedirect(page, destination);
 });
 
 test('cold atlas sends no-store for document and direct GET requests', async ({request}, info) => {

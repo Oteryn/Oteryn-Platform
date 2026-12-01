@@ -74,8 +74,14 @@ export function redirectDestination(url, actor, locale) {
   if (url.pathname === '/') return `/${locale}/`;
   if (selectedLocale) return `/${selectedLocale}/`;
   if (actor === 'anonymous') {
-    if (url.pathname === '/admin') return '/login?return_to=/admin';
-    if ((staffRoute(route) && !staffAnalytics(route)) || route === 'password/change') return '/login';
+    if (staffRoute(route) && !staffAnalytics(route)) {
+      const path = url.pathname;
+      const next = path === '/admin' || path.startsWith('/admin/') || /^\/(?:en|pl)\/admin\/roles\/confirm$/.test(path)
+        ? path + url.search
+        : '/admin';
+      return `/login?${new URLSearchParams({ next })}`;
+    }
+    if (route === 'password/change') return '/login';
     if (isPrivate(route) || /^(?:shop|puzzles|collection)(?:\/|$)/.test(route)) return `/${lang}/login`;
   } else {
     if (route === 'account/security') return `/${lang}/password/change`;

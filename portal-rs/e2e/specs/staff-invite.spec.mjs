@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import {execFileSync} from 'node:child_process';
 import {test,expect} from '../fixtures.mjs';
 import {csrfRejected,login,mailLink,password,register,submit} from '../helpers.mjs';
-import {audit,confirmStaffPassword,enrollMfa,loginWithRecoveryCode,query} from '../staff-rbac-helpers.mjs';
+import {audit,confirmStaffPassword,enrollMfa,expectLoginRedirect,loginWithRecoveryCode,query} from '../staff-rbac-helpers.mjs';
 import {cookie,deviceCookie,hash} from '../security/auth-fixtures.mjs';
 
 test.use({trace:'off',screenshot:'off'});
@@ -120,6 +120,73 @@ async function expectInviteQuota(page,path,form,unlimitedStatus,policy) {
   expect(after.account_denials,'the account policy refused the request').toBe(before.account_denials+1);
 }
 
+async function signInInviteManager(page,lang) {
+  const manager=seedAccount(lang);
+  // The seed CLI creates verified accounts. Assign this fixture the exact
+  // initial memberships it needs to send invitations through the real panel.
+  await query(
+    "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key IN ('platform_admin','support')",
+    [manager.id],
+  );
+  await login(page,lang,manager);
+  const recovery=await enrollMfa(page,lang,manager);
+  await loginWithRecoveryCode(page,lang,manager,recovery[0]);
+  return manager;
+}
+
+async function acceptExistingInvite(page,browser,lang,existing,existingLink) {
+  expect(await memberships(existing.email)).toEqual([]);
+  await login(page,lang,existing);
+  const existingCodes=await enrollMfa(page,lang,existing);
+  await login(page,lang,existing);
+  const mfaChallenge=new RegExp(`/${escapeRegex(lang)}/mfa/challenge$`);
+  await expect(page).toHaveURL(mfaChallenge);
+  await submit(page,'main form[action$="/mfa/challenge"]',{code:existingCodes[0],remember:true});
+  const deviceHash=hash(await cookie(page.context(),deviceCookie));
+  const remembered=await query(
+    "SELECT 1 FROM account_mfa_tokens WHERE account_id=$1 AND token_hash=$2 AND purpose='trusted'",
+    [existing.id,deviceHash],
+  );
+  expect(remembered).toHaveLength(1);
+  await visit(page,existingLink,200);
+  const copied=await browser.newContext({
+    baseURL:origin(),storageState:await page.context().storageState(),
+  });
+  try {
+    const previous=await copied.request.get('/admin',{maxRedirects:0});
+    expect(previous.status()).toBe(403);
+    await submit(page,`main form[action="/${lang}/staff-invite"]`);
+    await expect(page.getByText(lang==='pl' ? /Zaproszenie zostało przyjęte/ : /Invitation accepted/)).toBeVisible();
+    expect(await memberships(existing.email)).toEqual(['support']);
+    const beforePromotion=await copied.newPage();
+    await expectLoginRedirect(beforePromotion,'/admin');
+    await login(beforePromotion,lang,existing);
+    await expect(beforePromotion).toHaveURL(mfaChallenge);
+  } finally {
+    await copied.close();
+  }
+  expect((await page.goto('/admin')).status()).toBe(200);
+  expect((await page.goto('/admin/roles')).status()).toBe(403);
+}
+
+test('accepting a staff invite revokes the copied session and requires sign-in with MFA',async({browser,page},info)=>{
+  test.setTimeout(300_000);
+  const lang=info.project.metadata.locale;
+  const staff=await browser.newContext({baseURL:origin(),locale:lang,viewport:info.project.use.viewport});
+  try {
+    const admin=await staff.newPage();
+    const manager=await signInInviteManager(admin,lang);
+    const existing=seedAccount(lang);
+    const [support]=await query("SELECT id,key FROM roles WHERE key='support'");
+    await send(admin,existing.email,[support],lang,manager.password);
+    const existingLink=await invitation(page,existing.email,lang);
+    await visit(page,existingLink,200);
+    await acceptExistingInvite(page,browser,lang,existing,existingLink);
+  } finally {
+    await staff.close();
+  }
+});
+
 test('staff invitations reach verified registered and existing accounts through email and MFA',async({browser,page},info)=>{
   test.setTimeout(300_000);
   const lang=info.project.metadata.locale;
@@ -129,19 +196,10 @@ test('staff invitations reach verified registered and existing accounts through 
     baseURL:origin(),locale:browserLanguage,viewport:info.project.use.viewport,
   });
   try {
-    const manager=seedAccount(lang);
     const existing=seedAccount(lang);
     const [support]=await query("SELECT id,key FROM roles WHERE key='support'");
-    // The seed CLI creates verified accounts. Assign this fixture the exact
-    // initial memberships it needs to send invitations through the real panel.
-    await query(
-      "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key IN ('platform_admin','support')",
-      [manager.id],
-    );
     const admin=await staff.newPage();
-    await login(admin,lang,manager);
-    const recovery=await enrollMfa(admin,lang,manager);
-    await loginWithRecoveryCode(admin,lang,manager,recovery[0]);
+    const manager=await signInInviteManager(admin,lang);
     expect((await admin.goto(`/admin/roles?lang=${browserLanguage}`)).status()).toBe(200);
     await admin.locator(`a[href="${manage}?lang=${browserLanguage}"]`).click();
     await expect(admin.locator('html')).toHaveAttribute('lang',browserLanguage);
@@ -186,40 +244,7 @@ test('staff invitations reach verified registered and existing accounts through 
     const existingId=await send(admin,existing.email,[support],lang,manager.password);
     const existingLink=await invitation(page,existing.email,lang);
     await visit(page,existingLink,403);
-    expect(await memberships(existing.email)).toEqual([]);
-    await login(page,lang,existing);
-    const existingCodes=await enrollMfa(page,lang,existing);
-    await login(page,lang,existing);
-    const mfaChallenge=new RegExp(`/${escapeRegex(lang)}/mfa/challenge$`);
-    await expect(page).toHaveURL(mfaChallenge);
-    await submit(page,'main form[action$="/mfa/challenge"]',{code:existingCodes[0],remember:true});
-    const deviceHash=hash(await cookie(page.context(),deviceCookie));
-    const remembered=await query(
-      "SELECT 1 FROM account_mfa_tokens WHERE account_id=$1 AND token_hash=$2 AND purpose='trusted'",
-      [existing.id,deviceHash],
-    );
-    expect(remembered).toHaveLength(1);
-    await visit(page,existingLink,200);
-    const copied=await browser.newContext({
-      baseURL:origin(),storageState:await page.context().storageState(),
-    });
-    try {
-      const previous=await copied.request.get('/admin',{maxRedirects:0});
-      expect(previous.status()).toBe(403);
-      await submit(page,`main form[action="/${lang}/staff-invite"]`);
-      await expect(page.getByText(lang==='pl' ? /Zaproszenie zostało przyjęte/ : /Invitation accepted/)).toBeVisible();
-      expect(await memberships(existing.email)).toEqual(['support']);
-      const stale=await copied.request.get('/admin',{maxRedirects:0});
-      expect(stale.status()).toBe(303);
-      expect(stale.headers().location).toBe('/login?return_to=/admin');
-      const beforePromotion=await copied.newPage();
-      await login(beforePromotion,lang,existing);
-      await expect(beforePromotion).toHaveURL(mfaChallenge);
-    } finally {
-      await copied.close();
-    }
-    expect((await page.goto('/admin')).status()).toBe(200);
-    expect((await page.goto('/admin/roles')).status()).toBe(403);
+    await acceptExistingInvite(page,browser,lang,existing,existingLink);
 
     const revokedEmail=address();
     const revokedId=await send(admin,revokedEmail,[support],lang,manager.password);

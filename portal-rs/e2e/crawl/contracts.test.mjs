@@ -22,11 +22,18 @@ test('Game login history requires an explicit localized authority refusal for si
 
 test('staff audit is reachable only for a signed-in staff actor', () => {
   const audit = url('/admin/console/audit?lang=en');
-  assert.equal(redirectDestination(audit, 'anonymous', 'en'), '/login');
-  assert.equal(redirectDestination(url('/admin'), 'anonymous', 'en'), '/login?return_to=/admin');
+  assert.equal(redirectDestination(audit, 'anonymous', 'en'), '/login?next=%2Fadmin%2Fconsole%2Faudit%3Flang%3Den');
+  assert.equal(redirectDestination(url('/admin'), 'anonymous', 'en'), '/login?next=%2Fadmin');
+  assert.equal(redirectDestination(url('/admin?lang=pl'), 'anonymous', 'pl'), '/login?next=%2Fadmin%3Flang%3Dpl');
   assert.equal(redirectDestination(audit, 'player', 'en'), undefined);
   assert.equal(staffDenied('admin/console/audit', 'player'), true);
   assert.equal(staffDenied('admin/console/audit', 'platform_admin'), false);
+});
+
+test('anonymous console navigation falls back to the dashboard after sign-in', () => {
+  assert.equal(redirectDestination(url('/console/worlds?lang=en'), 'anonymous', 'en'), '/login?next=%2Fadmin');
+  assert.equal(redirectDestination(url('/pl/admin/roles/confirm'), 'anonymous', 'pl'), '/login?next=%2Fpl%2Fadmin%2Froles%2Fconfirm');
+  assert.equal(redirectDestination(url('/admin/analytics'), 'anonymous', 'en'), undefined);
 });
 
 test('privacy export requires localized password confirmation before disclosing account data', () => {
