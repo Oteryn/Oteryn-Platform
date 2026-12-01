@@ -71,3 +71,76 @@ for (const [scenario, expectedCreates, expectedExit] of [
     assert.deepEqual(dropped.sort(), created.sort());
   });
 }
+
+test('local launcher gives Atlas sprite fixtures private writable static assets on restart', t => {
+  const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'portal-local-static-test-'));
+  const workspace = path.join(temporary, 'workspace');
+  const imageStatic = path.join(temporary, 'image-static');
+  const scratch = path.join(temporary, 'scratch');
+  const portal = path.dirname(path.dirname(launcher));
+  fs.mkdirSync(workspace);
+  fs.mkdirSync(imageStatic);
+  t.after(() => {
+    fs.chmodSync(imageStatic, 0o755);
+    fs.rmSync(temporary, { recursive: true, force: true });
+  });
+  fs.writeFileSync(path.join(imageStatic, 'passkeys.js'), 'image asset');
+  fs.chmodSync(imageStatic, 0o555);
+  for (const dir of ['bin', 'crates', 'test-support']) {
+    fs.symlinkSync(path.join(portal, dir), path.join(workspace, dir));
+  }
+  fs.symlinkSync(imageStatic, path.join(workspace, 'static'));
+  const generated = new Set(['node_modules', 'test-results', 'playwright-report', '.harness']);
+  fs.cpSync(path.dirname(launcher), path.join(workspace, 'e2e'), {
+    recursive: true,
+    filter: source => !generated.has(path.basename(source)),
+  });
+
+  const probe = path.join(temporary, 'probe.cjs');
+  // Use the same static root and layout as the portal and gap-58 spec. Stop at
+  // the first portal command to exercise cleanup without a real database.
+  fs.writeFileSync(probe, `#!${process.execPath}
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+assert.equal(process.argv[2], 'migrate');
+const root = process.env.OTERYN_STATIC_DIR;
+const sprite = path.join(root, 'world-sprites', 'commit', 'manifest', 'sprite.webp');
+assert.equal(fs.readFileSync(path.join(root, 'passkeys.js'), 'utf8'), 'image asset');
+assert.equal(fs.existsSync(sprite), false);
+fs.mkdirSync(path.dirname(sprite), { recursive: true });
+fs.writeFileSync(sprite, 'test sprite');
+assert.equal(fs.readFileSync(sprite, 'utf8'), 'test sprite');
+fs.writeFileSync(process.env.STATIC_PROBE_RESULT, root);
+process.exit(1);
+`, { mode: 0o700 });
+  const result = path.join(temporary, 'static-root');
+  const env = {
+    ...process.env,
+    PORTAL_E2E_ADMIN_DATABASE_URL: 'postgresql://localhost/postgres',
+    PORTAL_E2E_BINARY: probe,
+    PORTAL_E2E_SCRATCH: scratch,
+    FIXTURE_SQL: path.join(temporary, 'sql.log'),
+    STATIC_PROBE_RESULT: result,
+  };
+  delete env.PORTAL_E2E_CATALOG_FILE;
+  let previous;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const run = spawnSync(process.execPath, [
+      '--import', 'data:text/javascript,' + encodeURIComponent(bootstrap),
+      path.join(workspace, 'e2e', 'local.mjs'),
+    ], { env, encoding: 'utf8', timeout: 30_000 });
+    assert.ifError(run.error);
+    assert.equal(run.status, 1, run.stderr);
+    assert.ok(fs.existsSync(result), run.stderr);
+    const staticRoot = fs.readFileSync(result, 'utf8');
+    fs.unlinkSync(result);
+    assert.equal(path.dirname(staticRoot), scratch);
+    assert.notEqual(staticRoot, previous);
+    assert.equal(fs.existsSync(staticRoot), false);
+    assert.deepEqual(fs.readdirSync(imageStatic), ['passkeys.js']);
+    previous = staticRoot;
+    // The staged BROWSER container gives each run a fresh scratch mount.
+    fs.rmSync(scratch, { recursive: true });
+  }
+});

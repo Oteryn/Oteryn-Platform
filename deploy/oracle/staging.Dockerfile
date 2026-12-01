@@ -70,6 +70,7 @@ COPY crates /workspace/crates
 COPY bin /workspace/bin
 COPY templates /workspace/templates
 COPY --from=contracts fixtures /docs/contracts/fixtures
+COPY --from=contracts OTERYN_V2_GAME_JOURNAL_SESSIONS_CONTRACT_PROPOSAL.md /docs/contracts/
 COPY --from=runtime /app/staging-atlas /workspace/test-support/staging-atlas
 RUN ln -s /app/static /workspace/static
 USER 10001:10001

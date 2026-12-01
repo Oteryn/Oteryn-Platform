@@ -195,6 +195,42 @@ class StagingDeploy(unittest.TestCase):
         self.assertIn("path.join(root,'test-support','staging-atlas')", launcher)
         self.assertTrue((HERE.parents[1] / 'portal-rs/test-support/staging-atlas').is_dir())
 
+    def test_browser_build_copies_candidate_hunt_contract_and_refuses_missing_or_symlinked_input(self):
+        staging = self.staging
+        name = 'OTERYN_V2_GAME_JOURNAL_SESSIONS_CONTRACT_PROPOSAL.md'
+        checkout = self.root / 'src' / SHA
+        e2e = checkout / 'portal-rs/e2e'
+        e2e.mkdir(parents=True)
+        (e2e.parent / 'Cargo.lock').write_text('package = []\n')
+        (e2e / 'package-lock.json').write_bytes(
+            (HERE.parents[1] / 'portal-rs/e2e/package-lock.json').read_bytes())
+        contracts = checkout / 'docs/contracts'
+        (contracts / 'fixtures').mkdir(parents=True)
+        contract = contracts / name
+        original = HERE.parents[1] / 'docs/contracts' / name
+        staging.build_context(checkout, browser=False)
+        with patch.object(staging, 'progress'), patch.object(staging, 'verify_image'), \
+                patch.object(staging, 'qualification_database', return_value=nullcontext()), \
+                patch.object(staging, 'playwright', return_value=(True, [])) as playwright, \
+                patch.object(staging, 'run') as run:
+            with self.assertRaisesRegex(staging.Refusal, 'hunt journal contract is missing'):
+                staging.run_qualification(self.root, checkout, SHA, '', [], '', [], [])
+            contract.symlink_to(original)
+            with self.assertRaisesRegex(staging.Refusal, 'must be within the checkout'):
+                staging.run_qualification(self.root, checkout, SHA, '', [], '', [], [])
+            run.assert_not_called()
+            playwright.assert_not_called()
+            contract.unlink()
+            contract.write_bytes(original.read_bytes())
+            for spec in ('', 'specs/gap-45.spec.mjs'):
+                with self.subTest(spec=spec):
+                    self.assertTrue(staging.run_qualification(
+                        self.root, checkout, SHA, spec, [], '', [], []))
+                    self.assertIn(f'contracts={contracts}', run.call_args.args[0])
+                    playwright.assert_called_with(self.root, spec, [])
+        browser = (HERE / 'staging.Dockerfile').read_text().split(' AS browser\n')[1]
+        self.assertIn(f'COPY --from=contracts {name} /docs/contracts/', browser)
+
     def test_builder_image_supplies_identity_compile_time_inputs(self):
         staging = self.staging
         checkout = self.root / 'src' / SHA

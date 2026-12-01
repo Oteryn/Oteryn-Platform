@@ -29,6 +29,7 @@ PROJECT = 'oteryn-staging'
 REPO = 'https://github.com/Oteryn/Oteryn-Platform.git'
 REVISION = 'org.opencontainers.image.revision'
 PLAYWRIGHT_VERSION = '1.58.2'
+HUNT_JOURNAL_CONTRACT = 'OTERYN_V2_GAME_JOURNAL_SESSIONS_CONTRACT_PROPOSAL.md'
 SHA_RE = re.compile(r'[0-9a-f]{40}')
 DEPLOY_ONLY = '--deploy-only'
 SPEC_RE = re.compile(r'specs/[A-Za-z0-9_-][A-Za-z0-9._/-]{0,199}\.spec\.mjs')
@@ -281,13 +282,15 @@ def build_context(directory, pg=False, browser=True):
     e2e = portal / 'e2e'
     lock = e2e / 'package-lock.json'
     cargo_lock = portal / 'Cargo.lock'
+    contracts = directory / 'docs/contracts'
+    hunt_journal = contracts / HUNT_JOURNAL_CONTRACT
     architecture = directory / 'docs/architecture'
     bazaar_lifecycle = architecture / 'BAZAAR_LIFECYCLE_STATE_TABLE.md'
     paths = [portal, cargo_lock]
     if browser:
-        paths += [e2e, lock, e2e / 'package.json', directory / 'docs/contracts/fixtures']
+        paths += [e2e, lock, e2e / 'package.json', contracts / 'fixtures', hunt_journal]
     if browser or pg:
-        paths += [directory / 'docs', directory / 'docs/contracts']
+        paths += [directory / 'docs', contracts]
     if pg:
         paths += [architecture, bazaar_lifecycle, directory / 'deploy', directory / 'deploy/oracle']
     if any(path.is_symlink() for path in paths):
@@ -295,6 +298,8 @@ def build_context(directory, pg=False, browser=True):
     if pg and not bazaar_lifecycle.is_file():
         raise Refusal('staging Bazaar lifecycle table is missing')
     if browser:
+        if not hunt_journal.is_file():
+            raise Refusal('staging hunt journal contract is missing')
         packages = json.loads(lock.read_text())['packages']
         if packages['node_modules/@playwright/test']['version'] != PLAYWRIGHT_VERSION:
             raise Refusal('Playwright lockfile and installed browser image versions differ')
