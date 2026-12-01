@@ -885,25 +885,34 @@ async fn with_session(
 const RESTART_SESSION_QUERY: &str = "restart_session=1";
 
 /// Show a conflict for a retired token without replacing the browser's cookie.
-/// An explicit same-origin login GET can continue with an empty session.
+/// An explicit same-origin sign-in GET can continue with an empty session.
 fn retired_navigation(request: &Request) -> Option<Response> {
     use crate::Language;
 
     let path = request.uri().path();
     let cache = [(header::CACHE_CONTROL, "private, no-store")];
-    if !matches!(
-        path,
-        "/login" | "/pl/login" | "/en/login" | "/mfa/login" | "/pl/mfa/login" | "/en/mfa/login"
-    ) {
-        let message = if path.starts_with("/en/") {
-            "Your session changed. Reload this page to continue."
-        } else {
-            "Sesja się zmieniła. Odśwież stronę, aby kontynuować."
-        };
-        return Some((StatusCode::CONFLICT, cache, message).into_response());
-    }
+    let restart_here = match path {
+        "/login"
+        | "/pl/login"
+        | "/en/login"
+        | "/mfa/login"
+        | "/pl/mfa/login"
+        | "/en/mfa/login"
+        | "/pl/account/passkeys"
+        | "/en/account/passkeys" => true,
+        "/mfa/challenge" | "/pl/mfa/challenge" | "/en/mfa/challenge" => false,
+        _ => {
+            let message = if path.starts_with("/en/") {
+                "Your session changed. Reload this page to continue."
+            } else {
+                "Sesja się zmieniła. Odśwież stronę, aby kontynuować."
+            };
+            return Some((StatusCode::CONFLICT, cache, message).into_response());
+        }
+    };
     let mut sites = request.headers().get_all("sec-fetch-site").iter();
-    if request.method() == Method::GET
+    if restart_here
+        && request.method() == Method::GET
         && request.uri().query() == Some(RESTART_SESSION_QUERY)
         && sites.next().is_some_and(|site| site == "same-origin")
         && sites.next().is_none()
@@ -917,10 +926,15 @@ fn retired_navigation(request: &Request) -> Option<Response> {
         Language::Pl => ("Sesja się zmieniła.", "Rozpocznij logowanie od nowa"),
     };
     let lang = language.code();
+    let restart_path = if restart_here {
+        String::new()
+    } else {
+        format!("/{lang}/login")
+    };
     let page = Html(format!(
         "<!doctype html><html lang=\"{lang}\"><head><meta charset=\"utf-8\">\
          <title>{message}</title></head><body><main><h1>{message}</h1>\
-         <p><a href=\"?{RESTART_SESSION_QUERY}\">{link}</a></p></main></body></html>"
+         <p><a href=\"{restart_path}?{RESTART_SESSION_QUERY}\">{link}</a></p></main></body></html>"
     ));
     Some(
         (

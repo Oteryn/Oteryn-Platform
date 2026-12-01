@@ -392,16 +392,57 @@ async fn browser_flow(
         .await?;
     assert_eq!(stale.status(), StatusCode::CONFLICT);
     assert!(!stale.headers().contains_key(header::SET_COOKIE));
-    let retry = app
-        .oneshot(
-            axum::http::Request::get("/en/login?restart_session=1")
+    for (lang, label) in [
+        ("en", "Start a new sign-in"),
+        ("pl", "Rozpocznij logowanie od nowa"),
+    ] {
+        // The browser still has the cookie it used to submit the accepted challenge.
+        let request = |uri: &str, site| {
+            axum::http::Request::get(uri)
                 .header(header::COOKIE, cookie)
-                .header("sec-fetch-site", "same-origin")
-                .body(axum::body::Body::empty())?,
+                .header("sec-fetch-site", site)
+                .body(axum::body::Body::empty())
+        };
+        let stale = app
+            .clone()
+            .oneshot(request(&format!("/{lang}/mfa/challenge"), "same-origin")?)
+            .await?;
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+        assert!(!stale.headers().contains_key(header::SET_COOKIE));
+        assert_eq!(stale.headers()[header::CONTENT_LANGUAGE], lang);
+        let bytes = axum::body::to_bytes(stale.into_body(), 32768).await?;
+        let link = format!("/{lang}/login?restart_session=1");
+        assert!(std::str::from_utf8(&bytes)?.contains(&format!("href=\"{link}\">{label}</a>")));
+
+        let refused = app.clone().oneshot(request(&link, "cross-site")?).await?;
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        assert!(!refused.headers().contains_key(header::SET_COOKIE));
+        let retry = app.clone().oneshot(request(&link, "same-origin")?).await?;
+        assert_eq!(retry.status(), StatusCode::OK);
+        let fresh = retry.headers()[header::SET_COOKIE].to_str()?;
+        let fresh = fresh.split(';').next().ok_or("fresh session cookie")?;
+        assert_ne!(fresh, cookie);
+        assert_ne!(fresh, authenticated_cookie);
+        let new_session: (Option<uuid::Uuid>, Option<String>) = sqlx::query_as(
+            "SELECT account_id, data->>'mfa_pending' FROM web_sessions
+             WHERE id_hash=sha256($1::bytea)",
         )
+        .bind(fresh.split_once('=').ok_or("cookie value")?.1.as_bytes())
+        .fetch_one(&db.pool)
         .await?;
-    assert_eq!(retry.status(), StatusCode::OK);
-    assert!(retry.headers().contains_key(header::SET_COOKIE));
+        assert_eq!(new_session, (None, None));
+        let bytes = axum::body::to_bytes(retry.into_body(), 32768).await?;
+        assert!(std::str::from_utf8(&bytes)?.contains(&format!("action=\"/{lang}/login\"")));
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT data->>'mfa_grant' FROM web_sessions WHERE account_id=$1"
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await?,
+        grant
+    );
     Ok(())
 }
 

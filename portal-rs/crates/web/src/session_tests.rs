@@ -24,6 +24,30 @@ fn retired_navigation_requires_explicit_same_origin_login_get() -> TestResult {
             true,
         ),
         (
+            Method::GET,
+            "/pl/account/passkeys?restart_session=1",
+            Some("same-origin"),
+            true,
+        ),
+        (
+            Method::GET,
+            "/en/account/passkeys?restart_session=1",
+            Some("cross-site"),
+            false,
+        ),
+        (
+            Method::GET,
+            "/en/account/passkeys?restart_session=1&native_login=x",
+            Some("same-origin"),
+            false,
+        ),
+        (
+            Method::GET,
+            "/en/mfa/challenge?restart_session=1",
+            Some("same-origin"),
+            false,
+        ),
+        (
             Method::HEAD,
             "/en/login?restart_session=1",
             Some("same-origin"),
@@ -58,6 +82,46 @@ fn retired_navigation_requires_explicit_same_origin_login_get() -> TestResult {
         if let Some(response) = response {
             assert_eq!(response.status(), StatusCode::CONFLICT);
             assert!(!response.headers().contains_key(header::SET_COOKIE));
+        }
+    }
+    let duplicate_site = HttpRequest::get("/en/account/passkeys?restart_session=1")
+        .header("sec-fetch-site", "same-origin")
+        .header("sec-fetch-site", "same-origin")
+        .body(Body::empty())?;
+    let response = retired_navigation(&duplicate_site).ok_or("duplicate sites were accepted")?;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
+    Ok(())
+}
+
+#[tokio::test]
+async fn retired_authentication_pages_link_to_localized_restart() -> TestResult {
+    for (lang, label) in [
+        ("en", "Start a new sign-in"),
+        ("pl", "Rozpocznij logowanie od nowa"),
+    ] {
+        for (page, target) in [("mfa/challenge", "/login"), ("account/passkeys", "")] {
+            let request =
+                HttpRequest::get(format!("/{lang}/{page}?ignored=1")).body(Body::empty())?;
+            let response = retired_navigation(&request).ok_or("missing conflict")?;
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "private, no-store"
+            );
+            let content_language = response.headers().get(header::CONTENT_LANGUAGE).cloned();
+            assert!(!response.headers().contains_key(header::SET_COOKIE));
+            let href = if target.is_empty() {
+                format!("?{RESTART_SESSION_QUERY}")
+            } else {
+                format!("/{lang}{target}?{RESTART_SESSION_QUERY}")
+            };
+            let body = to_bytes(response.into_body(), 4096).await?;
+            assert!(std::str::from_utf8(&body)?.contains(&format!("href=\"{href}\">{label}</a>")));
+            assert_eq!(
+                content_language.as_ref().and_then(|v| v.to_str().ok()),
+                Some(lang)
+            );
         }
     }
     Ok(())

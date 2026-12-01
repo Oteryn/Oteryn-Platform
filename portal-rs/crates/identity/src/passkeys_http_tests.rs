@@ -370,6 +370,7 @@ async fn finish_browser_login(db: &database::Database) -> (Uuid, serde_json::Val
         "clientDataJSON":b64.encode(client),"signature":b64.encode(signing.sign(&signed).unwrap())}
     }});
     let response = app
+        .clone()
         .oneshot(request(
             "authenticate/finish",
             &finish.to_string(),
@@ -379,6 +380,17 @@ async fn finish_browser_login(db: &database::Database) -> (Uuid, serde_json::Val
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    let replay = app
+        .oneshot(request(
+            "authenticate/finish",
+            &finish.to_string(),
+            CSRF,
+            true,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+    assert!(!replay.headers().contains_key(header::SET_COOKIE));
     (
         account,
         serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap(),
@@ -386,6 +398,116 @@ async fn finish_browser_login(db: &database::Database) -> (Uuid, serde_json::Val
 }
 
 const RETURN_TARGET: &str = "/oauth/authorize?response_type=code&client_id=c&state=s";
+
+#[tokio::test]
+async fn postgres_disabled_mfa_and_passkeys_have_no_retry_routes()
+-> Result<(), Box<dyn std::error::Error>> {
+    if std::env::var_os("OTERYN_TEST_DISABLED_RETRY_ROUTES").is_none() {
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "passkeys_http::tests::postgres_disabled_mfa_and_passkeys_have_no_retry_routes",
+                "--exact",
+            ])
+            .env("OTERYN_TEST_DISABLED_RETRY_ROUTES", "1")
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("OTERYN_ACCOUNT_MFA", "false")
+            .env("OTERYN_ACCOUNT_PASSKEYS", "false")
+            .status()?;
+        assert!(child.success());
+        return Ok(());
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let app = crate::login_http::configured_router(db.pool.clone())
+        .merge(configured_router(db.pool.clone())?);
+    let app = crate::mfa_http::configured(app, db.pool.clone()).await?;
+    for lang in ["en", "pl"] {
+        for path in ["mfa/challenge", "account/passkeys"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/{lang}/{path}?restart_session=1"))
+                        .header("sec-fetch-site", "same-origin")
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+        let response = app
+            .clone()
+            .oneshot(Request::get(format!("/{lang}/login")).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = to_bytes(response.into_body(), 65536).await?;
+        let html = std::str::from_utf8(&html)?;
+        assert!(!html.contains("/account/passkeys"));
+        assert!(!html.contains("/mfa/challenge"));
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_passkey_lost_cookie_restarts_from_localized_page()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let (account, _) = finish_browser_login(&db).await;
+    // A fresh router must make the same decision from the committed token rows.
+    let app = test_router(&db);
+    for (lang, label) in [
+        ("en", "Start a new sign-in"),
+        ("pl", "Rozpocznij logowanie od nowa"),
+    ] {
+        let path = format!("/{lang}/account/passkeys");
+        let get = |uri: &str, site| {
+            Request::get(uri)
+                .header(header::COOKIE, format!("{}={COOKIE}", session::COOKIE_NAME))
+                .header("sec-fetch-site", site)
+                .body(Body::empty())
+        };
+        let stale = app.clone().oneshot(get(&path, "same-origin")?).await?;
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+        assert!(!stale.headers().contains_key(header::SET_COOKIE));
+        assert_eq!(stale.headers()[header::CONTENT_LANGUAGE], lang);
+        let body = to_bytes(stale.into_body(), 65536).await?;
+        let href = "?restart_session=1";
+        assert!(std::str::from_utf8(&body)?.contains(&format!("href=\"{href}\">{label}</a>")));
+
+        let retry = format!("{path}{href}");
+        let refused = app.clone().oneshot(get(&retry, "cross-site")?).await?;
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        assert!(!refused.headers().contains_key(header::SET_COOKIE));
+        let response = app.clone().oneshot(get(&retry, "same-origin")?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let fresh = response.headers()[header::SET_COOKIE].to_str()?;
+        let (_, value) = fresh
+            .split(';')
+            .next()
+            .and_then(|v| v.split_once('='))
+            .ok_or("fresh cookie")?;
+        assert_ne!(value, COOKIE);
+        let stored: (Option<Uuid>, serde_json::Value) = sqlx::query_as(
+            "SELECT account_id, data FROM web_sessions WHERE id_hash=sha256($1::bytea)",
+        )
+        .bind(value.as_bytes())
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(stored, (None, serde_json::json!({})));
+        let body = to_bytes(response.into_body(), 65536).await?;
+        let body = std::str::from_utf8(&body)?;
+        assert!(body.contains("data-passkey=\"authenticate\""));
+        assert!(body.contains(&format!("data-base=\"{path}\"")));
+    }
+    let login_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM web_sessions WHERE account_id=$1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(login_count, 1);
+    db.close().await
+}
 
 #[tokio::test]
 async fn passkey_login_discards_pending_mfa_and_grant() {
