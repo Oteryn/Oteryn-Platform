@@ -33,11 +33,7 @@ pub(crate) async fn page<B: Backend>(
     let lines = if let Some(rows) = pending {
         let mut lines = Vec::new();
         for row in rows.into_iter().take(100) {
-            let preview = if state.backend.advertised(&row.operation).await {
-                format!("{} · {}", row.preview_digest, row.preview.join(" · "))
-            } else {
-                tr(lang, "unavailable")
-            };
+            let preview = format!("{} · {}", row.preview_digest, row.preview.join(" · "));
             lines.push(format!(
                 "R4 · {} · {} · {} · {} · {} · {}",
                 row.request_id, row.requester, row.operation, row.target, row.expires_at, preview

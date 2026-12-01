@@ -258,7 +258,7 @@ impl Store {
     pub fn new(pool: PgPool, config: Config) -> Self {
         Self { pool, config }
     }
-    fn enabled(&self) -> Result<(), Error> {
+    pub(crate) fn enabled(&self) -> Result<(), Error> {
         if self.config.enabled {
             Ok(())
         } else {

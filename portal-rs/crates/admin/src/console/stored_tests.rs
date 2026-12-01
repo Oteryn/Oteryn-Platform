@@ -1400,6 +1400,7 @@ async fn game_staff_access_respects_console_and_platform_permissions()
             ("/admin/console/audit", expected_console),
             ("/admin/roles", expected_platform),
             ("/admin/console/access", expected_platform),
+            ("/admin/console/approvals", expected_platform),
         ] {
             let response = app
                 .clone()
@@ -1411,6 +1412,130 @@ async fn game_staff_access_respects_console_and_platform_permissions()
                 .await?;
             assert_eq!(response.status(), expected, "{role} GET {path}");
         }
+
+        if role != "platform_admin" {
+            continue;
+        }
+
+        let requester: Uuid = sqlx::query_scalar(
+            "SELECT id FROM accounts WHERE email='game_master_senior@example.test'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        let request_id = Uuid::now_v7();
+        let preview_digest = "ab".repeat(32);
+        let store = control::Store::new(pool.clone(), control);
+        let owner = control::AgentHello {
+            agent_id: "agent-a".into(),
+            build: "test-build".into(),
+            catalog_digest: vec![1; 32],
+            advertised_operations: vec![control::AdvertisedOperation {
+                operation: "staff.ban".into(),
+                operation_version: 1,
+                kind: control::Kind::Command,
+            }],
+            served_worlds: vec!["world-a".into()],
+            served_nodes: vec![],
+            owner_epoch: 1,
+        };
+        store.register_agent(&owner).await?;
+        // Seed the evidence left after a successful R4 dry run.
+        sqlx::query(
+            "INSERT INTO admin_control_requests
+                (request_id,admin_operation_id,operation,operation_version,kind,target,
+                 params,params_digest,dry_run,risk_class,actor,reason,approvals,issued_at,
+                 expires_at,nonce,signer_key_id,canonical_envelope,signature,status,agent_id,delivered_at)
+             VALUES ($1,$2,'staff.ban',1,'command',$3,'{}',$4,true,'R4',$5,$6,'[]',now(),
+                     now()+interval '5 minutes',$7,'test-key',$8,$9,'succeeded',$10,now())",
+        )
+        .bind(request_id)
+        .bind(Uuid::now_v7())
+        .bind(json!({"world_id": "world-a", "account_ref": Uuid::now_v7()}))
+        .bind(vec![0_u8; 32])
+        .bind(requester)
+        .bind(json!({"code": "SUPPORT", "text": "Reviewed report", "ticket_ref": "T-1"}))
+        .bind(vec![0_u8; 16])
+        .bind(vec![0_u8])
+        .bind(vec![0_u8; 64])
+        .bind(&owner.agent_id)
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO admin_control_previews
+                (id,requester,operation,permission,intent_digest,preview_digest,preview,reason)
+             SELECT request_id,actor,operation,'game.sanction.ban',$2,$3,$4,reason
+             FROM admin_control_requests WHERE request_id=$1",
+        )
+        .bind(request_id)
+        .bind("cd".repeat(32))
+        .bind(&preview_digest)
+        .bind(json!({
+            "digest": "game-preview-digest",
+            "effects": [{
+                "aggregate": "sanction", "id": "test-permanent-ban",
+                "before_revision": "1", "after_revision": "2"
+            }]
+        }))
+        .execute(&pool)
+        .await?;
+
+        let path = "/admin/console/approvals?lang=en";
+        let request_label = request_id.to_string();
+        let effect = "sanction · test-permanent-ban · 1 → 2";
+        let denied = browser_get(&app, "", path).await?;
+        assert!(
+            !denied.contains(&request_label),
+            "reviewer lacks ban permission"
+        );
+        assert!(!denied.contains(&preview_digest));
+        assert!(!denied.contains(effect));
+
+        sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_master_senior'")
+            .bind(actor)
+            .execute(&pool)
+            .await?;
+        let qualified = browser_get(&app, "", path).await?;
+        assert!(
+            qualified.contains(&request_label),
+            "qualified preview row missing"
+        );
+        assert!(
+            qualified.contains(&format!("{preview_digest} · {effect}")),
+            "qualified preview lacks its stored digest and effect"
+        );
+
+        let disabled = access::StoredMetadata::new(
+            pool.clone(),
+            flags,
+            web::PortalIdentity::configured(pool.clone()),
+            control::Config::default(),
+        );
+        let reviewer = CheckContext {
+            mfa_verified: true,
+            ..CheckContext::new(actor)
+        };
+        assert!(
+            matches!(
+                access::Backend::approvals(&disabled, reviewer).await,
+                Ok(None)
+            ),
+            "disabled control must hide the preview"
+        );
+
+        store
+            .register_agent(&control::AgentHello {
+                agent_id: "agent-b".into(),
+                owner_epoch: 2,
+                ..owner
+            })
+            .await?;
+        let superseded = browser_get(&app, "", path).await?;
+        assert!(
+            !superseded.contains(&request_label),
+            "preview owner lost the target"
+        );
+        assert!(!superseded.contains(&preview_digest));
+        assert!(!superseded.contains(effect));
     }
     pool.close().await;
     sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
