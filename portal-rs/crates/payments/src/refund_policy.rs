@@ -304,36 +304,39 @@ impl Dispatch {
         {
             return Err(Refusal::UnavailablePurchase);
         }
+        let pre_credit_request: Option<Uuid> = sqlx::query_scalar(
+            "SELECT request_id FROM stripe_pre_credit_refunds WHERE order_id=$1",
+        )
+        .bind(purchase.id)
+        .fetch_optional(&mut *tx)
+        .await?;
         if let Some(merchant) = self.stripe.as_ref().and_then(StripeProvider::merchant)
             && payer.is_none()
             && coins.is_none()
-        {
-            let booked: Option<Uuid> = sqlx::query_scalar(
-                "SELECT request_id FROM stripe_pre_credit_refunds WHERE order_id=$1",
-            )
-            .bind(purchase.id)
-            .fetch_optional(&mut *tx)
-            .await?;
-            if booked == Some(request_id)
-                || (booked.is_none()
+            && (pre_credit_request == Some(request_id)
+                || (pre_credit_request.is_none()
                     && state == "succeeded"
-                    && verified_pre_credit(tx, purchase.id, merchant).await?)
-            {
-                return Ok(Refund {
-                    request_id,
-                    intent,
-                    order: purchase.id,
-                    coins: 0,
-                    amount: Amount {
-                        minor_units: purchase.minor_units,
-                        currency: purchase.currency,
-                    },
-                });
-            }
+                    && verified_pre_credit(tx, purchase.id, merchant).await?))
+        {
+            return Ok(Refund {
+                request_id,
+                intent,
+                order: purchase.id,
+                coins: 0,
+                amount: Amount {
+                    minor_units: purchase.minor_units,
+                    currency: purchase.currency,
+                },
+            });
         }
         let coins = coins.unwrap_or(purchase.coins);
         if coins <= 0 {
             return Err(Refusal::InvalidAmount);
+        }
+        // A pre-credit booking owns the order's job and the intent's Stripe
+        // refund key even if the provider refused it and the payer reconciled.
+        if pre_credit_request.is_some() {
+            return Err(Refusal::AlreadyRequested);
         }
         match booked_in(tx, purchase.id).await? {
             Some(binding) if binding == (request_id, coins) => (),
