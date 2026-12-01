@@ -329,7 +329,17 @@ impl Recovery {
                 Ok(Err(error)) => return Err(error),
             }
         }
-        self.0.recover_event(merchant).await
+        self.0.recover_event(merchant).await?;
+        // Leave the retry scheduled if Stripe is slow or the worker is stopped.
+        if let Ok(result) = sqlx::__rt::timeout(
+            std::time::Duration::from_secs(10),
+            self.0.reconcile_booked_refund(merchant),
+        )
+        .await
+        {
+            result?;
+        }
+        Ok(())
     }
 }
 

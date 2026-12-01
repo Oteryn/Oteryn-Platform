@@ -70,6 +70,7 @@ pub async fn check_in(
 }
 
 pub const JOB_KIND: &str = "payments.coin_refund";
+pub(crate) const DELIVERY_ATTEMPTS: i32 = 10;
 pub const RECOVERY_JOB: &str = "payments.coin_refund_recovery";
 pub(crate) const QUEUED_CODE: &str = "COIN_ORDER_REFUND_QUEUED";
 pub(crate) const REFUSED_CODE: &str = "COIN_ORDER_REFUND_REFUSED";
@@ -151,7 +152,8 @@ impl Dispatch {
         if CoinSettings::from_lookup(&lookup).enabled {
             return None;
         }
-        Self::configured_stripe(pool, lookup)
+        let (settings, stripe) = StripeProvider::configured_settlement(pool.clone(), lookup)?;
+        Some(Self::for_checkout(pool, settings.environment, Some(stripe)))
     }
 
     fn configured_stripe(pool: PgPool, lookup: impl Fn(&str) -> Option<String>) -> Option<Self> {
@@ -229,7 +231,7 @@ impl Dispatch {
             &payload,
             &refund.order.to_string(),
             outbox::OffsetDateTime::now_utc(),
-            10,
+            DELIVERY_ATTEMPTS,
         )
         .await?;
         sqlx::query("UPDATE coin_purchase_orders SET code=$2,revision=revision+1,updated_at=now() WHERE id=$1")
@@ -563,6 +565,40 @@ async fn lock_delivery_in(
         return Err(Error::InvalidInput);
     }
     Ok(purchase)
+}
+
+/// Recheck the original booking and exact reserved Wallet debit after provider
+/// readback, under the same payment locks used by delivery and reversals.
+pub(crate) async fn verify_booked_debit_in(
+    tx: &mut PgConnection,
+    refund: &Refund,
+    environment: &str,
+) -> Result<bool, Error> {
+    if refund.coins <= 0 || refund.request_id.get_version_num() != 7 {
+        return Ok(false);
+    }
+    refund.amount.validate()?;
+    let purchase = lock_delivery_in(tx, refund, environment).await?;
+    if payout_in(tx, refund.request_id).await?.is_some() {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT FROM wallet_incoming_capacity c
+             JOIN wallet_operations w ON w.id=c.id AND w.account_id=c.account_id
+             JOIN wallet_purchase_lots l ON l.purchase_id=$4 AND l.account_id=c.account_id
+             WHERE c.id=$1 AND c.account_id=$2 AND c.amount=$3 AND w.amount=-c.amount
+               AND w.kind='adjustment' AND w.reference_id=$4 AND w.reason='coin-purchase-refund'
+               AND l.credit_operation_id=$5
+         )",
+    )
+    .bind(refund.request_id)
+    .bind(purchase.payer_account_id)
+    .bind(refund.coins)
+    .bind(refund.order)
+    .bind(refund.intent)
+    .fetch_one(tx)
+    .await?)
 }
 
 async fn verified_pre_credit(

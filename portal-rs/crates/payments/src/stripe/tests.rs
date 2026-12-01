@@ -1,3 +1,5 @@
+mod legacy_refund;
+
 use std::{
     collections::BTreeMap,
     sync::{
@@ -225,6 +227,8 @@ async fn checkout_posts_only_the_expected_form_fields() -> TestResult {
 
 #[tokio::test]
 async fn stripe_configuration_is_off_until_every_input_is_valid() -> TestResult {
+    use crate::refund_policy::Dispatch;
+
     let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
     let dir = std::env::temp_dir().join(format!("stripe-config-{}", Uuid::now_v7()));
     std::fs::create_dir(&dir)?;
@@ -295,6 +299,8 @@ async fn stripe_configuration_is_off_until_every_input_is_valid() -> TestResult 
         }
         let lookup = |name: &str| vars.get(name).cloned();
         assert!(StripeProvider::configured_checkout(pool.clone(), lookup).is_none());
+        assert!(Dispatch::configured(pool.clone(), lookup).is_none());
+        assert!(Dispatch::configured_recovery(pool.clone(), lookup).is_some());
         let (settlement, stripe) = StripeProvider::configured_settlement(pool.clone(), lookup)
             .ok_or("Stripe settlement survives checkout pause")?;
         assert!(settlement.packages.is_empty());
@@ -326,6 +332,7 @@ async fn stripe_configuration_is_off_until_every_input_is_valid() -> TestResult 
     vars.insert("PORTAL_COIN_PACKAGES", PACKAGE.into());
     vars.insert("OTERYN_STRIPE_ENABLED", "false".into());
     assert!(Reconciliation::configured(pool.clone(), |name| vars.get(name).cloned()).is_none());
+    assert!(Dispatch::configured_recovery(pool.clone(), |name| vars.get(name).cloned()).is_none());
     vars.insert("OTERYN_STRIPE_ENABLED", "true".into());
     std::fs::write(&key, "sk_test_wrong_mode_for_production_123")?;
     assert!(StripeProvider::configured(pool.clone(), |name| vars.get(name).cloned()).is_none());
