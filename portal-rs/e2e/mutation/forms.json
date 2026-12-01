@@ -2923,7 +2923,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/commerce/panels/catalog.html:13",
+      "source": "crates/admin/src/commerce/panels/catalog.html:14",
       "ordinal": 1,
       "action": "?lang={{ chrome.lang }}",
       "actionVariants": [
@@ -2934,6 +2934,7 @@
         "current",
         "generation",
         "revision",
+        "request",
         "reason"
       ],
       "submits": [
@@ -2941,7 +2942,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/commerce/panels/catalog.html:35",
+      "source": "crates/admin/src/commerce/panels/catalog.html:39",
       "ordinal": 1,
       "action": "?lang={{ chrome.lang }}",
       "actionVariants": [
