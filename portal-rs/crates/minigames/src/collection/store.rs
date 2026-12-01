@@ -180,6 +180,7 @@ impl Collection {
         card: &Card,
     ) -> Result<()> {
         card.validate()?;
+        oteryn_db::mutation_budget(tx).await?;
         let entity = self
             .world
             .get_entity_locked(tx, &card.kind, &card.key)

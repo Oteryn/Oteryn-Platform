@@ -709,7 +709,7 @@ impl CoinPurchases {
         if let Some(character) = character {
             self.owned(payer, character).await?;
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         if browser_package.is_some() && self.restriction(&mut tx, payer).await?.is_some() {
             return Err(CoinError::Conflict);
         }
@@ -1065,7 +1065,7 @@ impl CoinPurchases {
         payer: Uuid,
         request: &CoinOrderRequest,
     ) -> Result<Created, CoinError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         if let Some(reason) = self.restriction(&mut tx, payer).await? {
             tx.rollback().await?;
             self.refused(payer, request.request_id, "order", &reason)
@@ -2298,6 +2298,42 @@ pub(super) mod cutover_tests {
                 character_id: None,
             })
         }
+    }
+
+    #[tokio::test]
+    async fn postgres_catalogue_and_order_shed_held_payer_claim() -> TestResult {
+        if std::env::var_os("PORTAL_TEST_DATABASE_URL").is_none() {
+            eprintln!("SKIPPED coin payer claim test: PORTAL_TEST_DATABASE_URL is unset");
+            return Ok(());
+        }
+        let fixture = Fixture::open().await?;
+        let payer = fixture.payer;
+        let request = fixture.request().await?;
+        let mut blocker = fixture.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 90105))")
+            .bind(payer)
+            .execute(&mut *blocker)
+            .await?;
+
+        let (catalogue, order) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                fixture.service.catalogue(payer, None),
+                fixture.service.insert_order(payer, &request)
+            )
+        })
+        .await?;
+        assert!(matches!(catalogue, Err(CoinError::Unavailable)));
+        assert!(matches!(order, Err(CoinError::Unavailable)));
+        let counts: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM coin_purchase_quotes WHERE consumed_at IS NULL),
+                    (SELECT count(*) FROM coin_purchase_orders)",
+        )
+        .fetch_one(&fixture.pool)
+        .await?;
+        assert_eq!(counts, (1, 0));
+        blocker.rollback().await?;
+        fixture.service.create_order(payer, &request).await?;
+        fixture.close().await
     }
 
     #[tokio::test]

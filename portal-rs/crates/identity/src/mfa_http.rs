@@ -1153,7 +1153,9 @@ async fn remove_device(
     }
     let input = form.map(|v| v.0).unwrap_or_default();
     let actor = MutationActor::browser(id, session.csrf_token().await.map_err(unavailable)?);
-    let mut tx = context.mfa.pool().begin().await.map_err(unavailable)?;
+    let mut tx = oteryn_db::transaction::begin_mutation(context.mfa.pool())
+        .await
+        .map_err(unavailable)?;
     let removed = context
         .mfa
         .remove_device_in_transaction(&mut tx, actor, &input.device)

@@ -801,6 +801,40 @@ async fn db_receipts_decide_outcome_and_expiry_alone_stays_pending() -> TestResu
 }
 
 #[tokio::test]
+async fn db_create_sheds_held_issuer_lock_and_retains_admission_charge() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let account = db.account("active").await?;
+    let world = db.world().await?;
+    let service = Creation::new(db.pool.clone(), settings());
+    let mut blocker = db.admin.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(22005160000)")
+        .execute(&mut *blocker)
+        .await?;
+
+    let submission = input(world);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        service.submit(account, submission.clone()),
+    )
+    .await?;
+    assert!(matches!(result, Err(Error::Unavailable)), "{result:?}");
+    let counts: (i64, i32) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM character_commands WHERE account_id=$1), requests
+         FROM character_create_web_limits WHERE account_id=$1 AND surface='create'",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(counts, (0, 1));
+    blocker.rollback().await?;
+    service.submit(account, submission).await?;
+    db.close().await
+}
+
+#[tokio::test]
 async fn db_all_pool_connections_can_submit_concurrently() -> TestResult {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
     let started = std::time::Instant::now();

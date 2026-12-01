@@ -451,6 +451,54 @@ async fn postgres_staff_totp_verifier_consumes_only_fresh_totp()
 }
 
 #[tokio::test]
+async fn postgres_mfa_enrollment_sheds_held_account_lock() -> Result<(), Box<dyn std::error::Error>>
+{
+    use sqlx::Connection;
+
+    let Some(db) = database::Database::open().await? else {
+        return Ok(());
+    };
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let id = account(&db.pool, "synthetic-budget-account").await?;
+    let schema: String = sqlx::query_scalar("SELECT current_schema()")
+        .fetch_one(&db.pool)
+        .await?;
+    let mut connection =
+        sqlx::PgConnection::connect(&std::env::var("PORTAL_TEST_DATABASE_URL")?).await?;
+    let mut blocker = connection.begin().await?;
+    sqlx::query("SELECT set_config('search_path',$1,true)")
+        .bind(schema)
+        .execute(&mut *blocker)
+        .await?;
+    sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *blocker)
+        .await?;
+
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        mfa.enroll(id, "test password"),
+    )
+    .await?;
+    assert!(
+        outcome
+            .as_ref()
+            .err()
+            .and_then(sqlx::Error::as_database_error)
+            .and_then(|error| error.code())
+            .is_some_and(|code| matches!(code.as_ref(), "55P03" | "57014"))
+    );
+    let enrollments: i64 = sqlx::query_scalar("SELECT count(*) FROM account_mfa_totp")
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(enrollments, 0);
+    blocker.rollback().await?;
+    assert!(mfa.enroll(id, "test password").await?.is_some());
+    connection.close().await?;
+    db.close().await
+}
+
+#[tokio::test]
 async fn postgres_grant_verifier_is_read_only_and_holds_revocation_lock()
 -> Result<(), Box<dyn std::error::Error>> {
     let Some(db) = database::Database::open().await? else {

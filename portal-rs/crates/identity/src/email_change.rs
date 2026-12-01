@@ -256,7 +256,7 @@ impl Service {
         input: Request,
     ) -> Result<Outcome, sqlx::Error> {
         let new = normalize_email(&input.email);
-        let mut tx = self.pool.begin().await?;
+        let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         // The address claim precedes the account row, as on registration.
         crate::accounts::claim_lock(&mut tx, &new).await?;
         let (account, current_email) = match &requester {
@@ -367,7 +367,7 @@ impl Service {
         if !self.ready() || !valid_token(token) {
             return Ok(Outcome::Refused);
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         let id: Option<(Uuid, String)> = sqlx::query_as("SELECT account_id,CASE WHEN $2 THEN old_email ELSE new_email END FROM account_email_changes WHERE (NOT $2 AND confirmation_hash=$1) OR ($2 AND revert_hash=$1)").bind(token_hash(token)).bind(revert).fetch_optional(&mut *tx).await?;
         let Some((account, address)) = id else {
             return Ok(Outcome::Refused);

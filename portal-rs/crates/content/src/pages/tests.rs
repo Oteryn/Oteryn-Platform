@@ -1,3 +1,5 @@
+mod editorial_editions;
+
 use super::staff::{LegalEdition, PageForm, SaveError, persist, publish_legal_edition};
 use super::*;
 use axum::{
