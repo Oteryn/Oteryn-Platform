@@ -96,11 +96,13 @@ impl Database {
         Ok(())
     }
 }
+const PASSWORD: &str = "registration test password";
+
 fn input() -> Registration {
     Registration {
         email: "New@Example.test".into(),
-        password: "registration test password".into(),
-        password_confirmation: "registration test password".into(),
+        password: PASSWORD.into(),
+        password_confirmation: PASSWORD.into(),
         terms: Some(oteryn_identity::consents::DEFAULT_LEGAL_VERSION.into()),
         privacy: Some(oteryn_identity::consents::DEFAULT_LEGAL_VERSION.into()),
     }
@@ -485,6 +487,132 @@ async fn missing_csrf_is_refused() -> Result {
     db.close().await
 }
 #[tokio::test]
+async fn verification_requires_the_signup_password_in_a_separate_browser() -> Result {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let app = db.app();
+    let (signup_cookie, signup_csrf, _) = credentials(&app).await?;
+    let registered = submit(&app, &signup_cookie, &signup_csrf, &[]).await?;
+    assert_eq!(registered.status(), StatusCode::SEE_OTHER);
+    let signup_cookie = session_cookie(&registered)?;
+
+    // A fresh router and a separate guest session use the persisted signup and link.
+    let app = db.app();
+    let raw = token(&db).await?;
+    let preview = app
+        .clone()
+        .oneshot(Request::get(format!("/pl/verify-email?token={raw}")).body(Body::empty())?)
+        .await?;
+    assert_eq!(preview.status(), StatusCode::OK);
+    let mailbox_cookie = session_cookie(&preview)?.to_owned();
+    assert_ne!(signup_cookie, mailbox_cookie);
+    let html = String::from_utf8(to_bytes(preview.into_body(), 65536).await?.to_vec())?;
+    let csrf = html
+        .split_once("name=\"_csrf\" value=\"")
+        .and_then(|(_, s)| s.split_once('"'))
+        .ok_or("missing confirmation CSRF")?
+        .0;
+
+    let post = |lang: &str, cookie: &str, csrf: &str, password: &str| -> Result<Request<Body>> {
+        Ok(Request::post(format!("/{lang}/verify-email?token={raw}"))
+            .header(header::COOKIE, cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(serde_urlencoded::to_string([
+                ("_csrf", csrf),
+                ("password", password),
+            ])?))?)
+    };
+    let state = || async {
+        sqlx::query_as::<_, (String, bool, bool)>(
+            "SELECT a.status,a.email_verified_at IS NOT NULL,t.used_at IS NOT NULL
+             FROM accounts a JOIN account_email_tokens t ON t.account_id=a.id
+             WHERE t.token_hash=$1",
+        )
+        .bind(verify::token_hash(&raw))
+        .fetch_one(&db.pool)
+        .await
+    };
+    let signup_password = input().password;
+    let oversized = "a".repeat(1025);
+    for (lang, csrf, password, expected) in [
+        ("pl", "", signup_password.as_str(), StatusCode::FORBIDDEN),
+        ("pl", csrf, "", StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            "en",
+            csrf,
+            "incorrect test password",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "en",
+            csrf,
+            oversized.as_str(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(post(lang, &mailbox_cookie, csrf, password)?)
+            .await?;
+        assert_eq!(response.status(), expected);
+        if expected == StatusCode::UNPROCESSABLE_ENTITY {
+            let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+            assert!(html.contains(if lang == "pl" {
+                "Wpisz poprawne hasło do konta"
+            } else {
+                "Enter the correct account password"
+            }));
+            assert!(password.is_empty() || !html.contains(password));
+        }
+        assert_eq!(
+            state().await?,
+            ("pending_verification".into(), false, false)
+        );
+    }
+    assert!(html.contains("Hasło do konta"));
+    assert!(html.contains(r#"type="password" name="password" autocomplete="current-password""#));
+    let english = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/en/verify-email?token={raw}"))
+                .header(header::COOKIE, &mailbox_cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(english.status(), StatusCode::OK);
+    assert!(
+        String::from_utf8(to_bytes(english.into_body(), 65536).await?.to_vec())?
+            .contains("Account password")
+    );
+    let login_credentials = || oteryn_identity::login::Credentials {
+        email: input().email,
+        password: signup_password.clone(),
+    };
+    assert!(
+        oteryn_identity::login::authenticate_authorized(&db.pool, login_credentials())
+            .await?
+            .is_none()
+    );
+    let response = app
+        .clone()
+        .oneshot(post("pl", &mailbox_cookie, csrf, &signup_password)?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(state().await?, ("active".into(), true, true));
+    assert!(
+        oteryn_identity::login::authenticate_authorized(&db.pool, login_credentials())
+            .await?
+            .is_some()
+    );
+    let (new_cookie, new_csrf, _) = credentials(&app).await?;
+    let replay = app
+        .oneshot(post("en", &new_cookie, &new_csrf, &signup_password)?)
+        .await?;
+    assert_eq!(replay.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(state().await?, ("active".into(), true, true));
+    db.close().await
+}
+
+#[tokio::test]
 async fn valid_verification_activates_account_and_used_token_is_generic_error() -> Result {
     let Some(db) = Database::new().await? else {
         return Ok(());
@@ -510,7 +638,10 @@ async fn valid_verification_activates_account_and_used_token_is_generic_error() 
             Request::post(format!("/en/verify-email?token={raw}"))
                 .header(header::COOKIE, cookie)
                 .header("content-type", "application/x-www-form-urlencoded")
-                .body(Body::from(format!("_csrf={csrf}")))?,
+                .body(Body::from(serde_urlencoded::to_string([
+                    ("_csrf", csrf),
+                    ("password", PASSWORD),
+                ])?))?,
         )
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
@@ -542,7 +673,7 @@ async fn expired_unknown_and_malformed_tokens_have_identical_error() -> Result {
         .execute(&db.pool)
         .await?;
     for raw in [raw, "f".repeat(64), "bad".into()] {
-        assert!(verify::consume(&db.pool, &raw).await?.is_none());
+        assert!(verify::consume(&db.pool, &raw, PASSWORD).await?.is_none());
         let response = db
             .app()
             .oneshot(Request::get(format!("/pl/verify-email?token={raw}")).body(Body::empty())?)
@@ -607,10 +738,10 @@ async fn resend_replaces_expired_token_and_requires_anonymous_csrf() -> Result {
         )
         .await?;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
-    assert!(verify::consume(&db.pool, &old).await?.is_none());
+    assert!(verify::consume(&db.pool, &old, PASSWORD).await?.is_none());
     let new = token(&db).await?;
     assert_ne!(old, new);
-    assert_eq!(verify::consume(&db.pool, &new).await?, Some(id));
+    assert_eq!(verify::consume(&db.pool, &new, PASSWORD).await?, Some(id));
     db.close().await
 }
 #[tokio::test]
@@ -621,12 +752,55 @@ async fn concurrent_verification_consumes_token_once() -> Result {
     create(&db).await?;
     let raw = token(&db).await?;
     let (a, b) = tokio::join!(
-        verify::consume(&db.pool, &raw),
-        verify::consume(&db.pool, &raw)
+        verify::consume(&db.pool, &raw, PASSWORD),
+        verify::consume(&db.pool, &raw, PASSWORD)
     );
     assert_ne!(a?, b?);
     db.close().await
 }
+#[tokio::test]
+async fn verification_refuses_password_changed_while_waiting_for_account_lock() -> Result {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let id = create(&db).await?;
+    let raw = token(&db).await?;
+    let replacement = "replacement test password";
+    let mut tx = db.pool.begin().await?;
+    let pid: i32 = sqlx::query_scalar(
+        "UPDATE accounts SET password_hash=$2 WHERE id=$1 RETURNING pg_backend_pid()",
+    )
+    .bind(id)
+    .bind(password::hash(replacement)?)
+    .fetch_one(&mut *tx)
+    .await?;
+    let pool = db.pool.clone();
+    let verification_token = raw.clone();
+    let attempt =
+        tokio::spawn(async move { verify::consume(&pool, &verification_token, PASSWORD).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(&db.pool)
+            .await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    tx.commit().await?;
+    assert!(attempt.await??.is_none());
+    assert!(verify::available(&db.pool, &raw).await?);
+    assert_eq!(
+        verify::consume(&db.pool, &raw, replacement).await?,
+        Some(id)
+    );
+    db.close().await
+}
+
 #[test]
 fn password_hash_verify_and_rehash() -> Result {
     let hash = password::hash("registration test password")?;
@@ -705,7 +879,10 @@ async fn verification_keeps_pending_referral_code_in_fresh_session() -> Result {
             Request::post(format!("/en/verify-email?token={raw}"))
                 .header("x-csrf-token", &registration_csrf)
                 .header(header::COOKIE, cookie)
-                .body(Body::empty())?,
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(serde_urlencoded::to_string([(
+                    "password", PASSWORD,
+                )])?))?,
         )
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
@@ -738,7 +915,10 @@ async fn verification_from_registration_session_rotates_revoked_session() -> Res
             Request::post(format!("/en/verify-email?token={raw}"))
                 .header("x-csrf-token", &registration_csrf)
                 .header(header::COOKIE, cookie)
-                .body(Body::empty())?,
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(serde_urlencoded::to_string([(
+                    "password", PASSWORD,
+                )])?))?,
         )
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
@@ -806,7 +986,7 @@ async fn resend_queues_existing_unexpired_link() -> Result {
     assert_eq!(count, 2, "both deliveries must carry the existing link");
     assert!(!verify::resend(&db.pool, id).await?);
     assert_eq!(
-        verify::consume(&db.pool, &token(&db).await?).await?,
+        verify::consume(&db.pool, &token(&db).await?, PASSWORD).await?,
         Some(id)
     );
     db.close().await
@@ -1143,8 +1323,11 @@ async fn resend_queues_fresh_link_when_existing_link_is_near_expiry() -> Result 
     assert!(verify::available(&db.pool, &original).await?);
     assert!(verify::available(&db.pool, &replacement).await?);
     assert!(!verify::resend(&db.pool, id).await?);
-    assert_eq!(verify::consume(&db.pool, &replacement).await?, Some(id));
-    assert_eq!(verify::consume(&db.pool, &original).await?, None);
+    assert_eq!(
+        verify::consume(&db.pool, &replacement, PASSWORD).await?,
+        Some(id)
+    );
+    assert_eq!(verify::consume(&db.pool, &original, PASSWORD).await?, None);
     db.close().await
 }
 

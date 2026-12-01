@@ -573,6 +573,12 @@ fn named_policies_match_the_existing_portal_limits() -> TestResult {
     assert_eq!(challenge.window_seconds(), 60);
     for (policy, name, limit, period) in [
         (
+            NamedPolicy::IdentityVerificationPassword,
+            "identity-verification-password",
+            10,
+            60,
+        ),
+        (
             NamedPolicy::IdentityDataExport,
             "identity-data-export",
             3,

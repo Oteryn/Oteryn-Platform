@@ -53,22 +53,64 @@ pub async fn available(pool: &PgPool, token: &str) -> Result<bool, sqlx::Error> 
     sqlx::query_scalar("SELECT EXISTS(SELECT FROM account_email_tokens t JOIN accounts a ON a.id=t.account_id WHERE t.token_hash=$1 AND t.purpose='verify_email' AND t.used_at IS NULL AND t.expires_at>clock_timestamp() AND a.status='pending_verification' AND a.email_verified_at IS NULL)")
         .bind(token_hash(token)).fetch_one(pool).await
 }
-pub async fn consume(pool: &PgPool, token: &str) -> Result<Option<AccountId>, sqlx::Error> {
-    if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+/// Activate only when the same request proves mailbox and credential possession.
+pub async fn consume(
+    pool: &PgPool,
+    token: &str,
+    password: &str,
+) -> Result<Option<AccountId>, sqlx::Error> {
+    if token.len() != 64
+        || !token.bytes().all(|b| b.is_ascii_hexdigit())
+        || password.is_empty()
+        || password.len() > 1024
+    {
         return Ok(None);
     }
     let hash = token_hash(token);
-    let mut tx = pool.begin().await?;
-    let id:Option<AccountId>=sqlx::query_scalar("SELECT account_id FROM account_email_tokens WHERE token_hash=$1 AND purpose='verify_email'").bind(&hash).fetch_optional(&mut *tx).await?;
-    let Some(id) = id else {
+    let pending: Option<(AccountId, String)> = sqlx::query_as(
+        "SELECT a.id,a.password_hash FROM account_email_tokens t JOIN accounts a ON a.id=t.account_id
+         WHERE t.token_hash=$1 AND t.purpose='verify_email' AND t.used_at IS NULL
+         AND t.expires_at>clock_timestamp() AND a.status='pending_verification'
+         AND a.email_verified_at IS NULL",
+    )
+    .bind(&hash)
+    .fetch_optional(pool)
+    .await?;
+    let Some((id, password_hash)) = pending else {
         return Ok(None);
     };
-    // Same lock order as resend. The token is checked again after acquiring the lock.
-    sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-    let used=sqlx::query("UPDATE account_email_tokens SET used_at=now(),updated_at=now() WHERE token_hash=$1 AND used_at IS NULL AND expires_at>clock_timestamp() AND purpose='verify_email'").bind(hash).execute(&mut *tx).await?.rows_affected();
+    let password = password.to_owned();
+    let candidate = password_hash.clone();
+    let verified =
+        tokio::task::spawn_blocking(move || crate::password::verify(&password, &candidate))
+            .await
+            .map_err(|_| sqlx::Error::Protocol("password verification unavailable".into()))?;
+    if !verified {
+        return Ok(None);
+    }
+
+    let mut tx = pool.begin().await?;
+    // Lock the account before the token, as resend does. Refuse if the
+    // credential changed during verification, including while awaiting the lock.
+    let current: Option<AccountId> =
+        sqlx::query_scalar("SELECT id FROM accounts WHERE id=$1 AND password_hash=$2 FOR UPDATE")
+            .bind(id)
+            .bind(password_hash)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if current.is_none() {
+        return Ok(None);
+    }
+    let used = sqlx::query(
+        "UPDATE account_email_tokens SET used_at=now(),updated_at=now()
+         WHERE token_hash=$1 AND account_id=$2 AND purpose='verify_email'
+         AND used_at IS NULL AND expires_at>clock_timestamp()",
+    )
+    .bind(hash)
+    .bind(id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
     if used != 1 || !Accounts::mark_verified(&mut tx, id).await? {
         return Ok(None);
     }

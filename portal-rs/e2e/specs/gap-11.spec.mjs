@@ -90,7 +90,7 @@ test('staff find a player and correct account details', async ({ page, browser }
       `https://localhost:18443/${editedLocale}/verify-email\\?token=[a-f0-9]+`,
     ));
     expect((await page.goto(link)).status()).toBe(200);
-    await submit(page, 'main form');
+    await submit(page, 'main form', { password: account.password });
     await seededLogin(page, lang, { ...account, email });
     expect((await page.goto(`/${lang}/account/sessions`)).status()).toBe(200);
     await expect(page).toHaveURL(new RegExp(`/${lang}/account/sessions$`));

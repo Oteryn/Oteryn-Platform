@@ -180,6 +180,67 @@ async fn enabled_signup_queues_one_create_v2_for_the_new_account()
             .await?,
         1
     );
+    let token: String =
+        sqlx::query_scalar("SELECT payload->>'token' FROM outbox WHERE kind='email.verify'")
+            .fetch_one(&db.pool)
+            .await?;
+    let url = format!("/en/verify-email?token={token}");
+    let preview = app
+        .clone()
+        .oneshot(Request::get(&url).body(Body::empty())?)
+        .await?;
+    assert_eq!(preview.status(), StatusCode::OK);
+    let cookie = preview.headers()["set-cookie"]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("verification session")?
+        .to_owned();
+    let html = String::from_utf8(
+        axum::body::to_bytes(preview.into_body(), 65536)
+            .await?
+            .to_vec(),
+    )?;
+    let csrf = html
+        .split_once("name=\"_csrf\" value=\"")
+        .and_then(|(_, text)| text.split_once('"'))
+        .ok_or("verification CSRF")?
+        .0;
+    for (password, status) in [
+        ("", StatusCode::UNPROCESSABLE_ENTITY),
+        ("long-test-password99", StatusCode::OK),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(&url)
+                    .header("cookie", &cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(serde_urlencoded::to_string([
+                        ("_csrf", csrf),
+                        ("password", password),
+                    ])?))?,
+            )
+            .await?;
+        assert_eq!(response.status(), status);
+        let verified: bool = sqlx::query_scalar(
+            "SELECT a.status='active' AND a.email_verified_at IS NOT NULL AND t.used_at IS NOT NULL
+             FROM accounts a JOIN account_email_tokens t ON t.account_id=a.id
+             WHERE a.id=$1 AND t.token_hash=$2",
+        )
+        .bind(account)
+        .bind(oteryn_identity::verify::token_hash(&token))
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(verified, status == StatusCode::OK);
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT intent_json FROM character_commands WHERE id=$1")
+            .bind(operation)
+            .fetch_one(&db.pool)
+            .await?,
+        raw
+    );
     db.close().await
 }
 
@@ -423,7 +484,8 @@ async fn native_signup_verification_resumes_the_registered_attempt()
         Request::post(format!("/en/verify-email?token={token}"))
             .header("cookie", registered)
             .header("x-csrf-token", csrf)
-            .body(Body::empty())
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from("password=long-test-password99"))
     };
     let refused = app.clone().oneshot(verification("bad")?).await?;
     assert_eq!(refused.status(), StatusCode::FORBIDDEN);

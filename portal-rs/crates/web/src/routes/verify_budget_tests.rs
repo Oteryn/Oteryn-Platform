@@ -4,6 +4,18 @@ use axum::{body::Body, extract::ConnectInfo, http::Request};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
+const VERIFICATION_PASSWORD: &str = "verification-test-password";
+const VERIFICATION_BODY: &str = "password=verification-test-password";
+
+fn verification_hash() -> Result<String, String> {
+    password::PasswordConfig {
+        memory_kib: 64,
+        iterations: 1,
+        parallelism: 1,
+    }
+    .hash(VERIFICATION_PASSWORD)
+}
+
 #[tokio::test]
 async fn audit02_resend_locales_share_source_budget_and_cooldown()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -83,8 +95,8 @@ async fn verify_session_ownership(rotated: bool) -> Result<(), Box<dyn std::erro
     let db = database::Database::open()
         .await?
         .ok_or("PostgreSQL required")?;
-    let a: oteryn_identity::AccountId = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,locale) VALUES('verify-a@example.test','unused','en') RETURNING id").fetch_one(&db.pool).await?;
-    let b: oteryn_identity::AccountId = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,locale) VALUES('verify-b@example.test','unused','en') RETURNING id").fetch_one(&db.pool).await?;
+    let a: oteryn_identity::AccountId = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,locale) VALUES('verify-a@example.test',$1,'en') RETURNING id").bind(verification_hash()?).fetch_one(&db.pool).await?;
+    let b: oteryn_identity::AccountId = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,locale) VALUES('verify-b@example.test',$1,'en') RETURNING id").bind(verification_hash()?).fetch_one(&db.pool).await?;
     let raw = "c".repeat(64);
     let hash = Sha256::digest(raw.as_bytes()).to_vec();
     sqlx::query("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at) VALUES($1,$2,'regression',repeat('d',64),now()+interval '1 hour',now()+interval '1 day')").bind(&hash).bind((!rotated).then_some(a)).execute(&db.pool).await?;
@@ -120,7 +132,8 @@ async fn verify_session_ownership(rotated: bool) -> Result<(), Box<dyn std::erro
                 Request::post(format!("/en/verify-email?token={token}"))
                     .header("x-csrf-token", "d".repeat(64))
                     .header("cookie", format!("{}={raw}", crate::session::COOKIE_NAME))
-                    .body(Body::empty())?,
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(VERIFICATION_BODY))?,
             )
             .await?;
         assert_eq!(response.status(), StatusCode::OK);
@@ -429,7 +442,10 @@ async fn pending_signup_email_correction_replaces_the_link()
                 Request::post(format!("/en/verify-email?token={token}"))
                     .header("cookie", &cookie)
                     .header("x-csrf-token", &csrf)
-                    .body(Body::empty())?,
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(serde_urlencoded::to_string([(
+                        "password", password,
+                    )])?))?,
             )
             .await?;
         assert_eq!(response.status(), status);
@@ -553,10 +569,12 @@ async fn verification_carries_only_valid_anonymous_native_return()
         (5, other, false, Some(other)),
     ] {
         let account: oteryn_identity::AccountId = sqlx::query_scalar(
-            "INSERT INTO accounts(email,password_hash,locale) VALUES($1,'unused','en') RETURNING id",
+            "INSERT INTO accounts(email,password_hash,locale) VALUES($1,$2,'en') RETURNING id",
         )
         .bind(format!("oauth-signup-{index}@example.test"))
-        .fetch_one(&db.pool).await?;
+        .bind(verification_hash()?)
+        .fetch_one(&db.pool)
+        .await?;
         let token = format!("{index:064x}");
         let raw = format!("{index:064x}").chars().rev().collect::<String>();
         let csrf = "f".repeat(64);
@@ -589,7 +607,8 @@ async fn verification_carries_only_valid_anonymous_native_return()
                 Request::post(format!("/en/verify-email?token={token}"))
                     .header("x-csrf-token", &csrf)
                     .header("cookie", format!("{}={raw}", crate::session::COOKIE_NAME))
-                    .body(Body::empty())?,
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(VERIFICATION_BODY))?,
             )
             .await?;
         assert_eq!(response.status(), StatusCode::OK);
@@ -627,8 +646,9 @@ async fn verification_test_app(
         "192.0.2.83:1234".parse::<std::net::SocketAddr>()?,
     )));
     let id = sqlx::query_scalar(
-        "INSERT INTO accounts(email,password_hash,locale) VALUES('verify-target@example.test','unused','en') RETURNING id",
+        "INSERT INTO accounts(email,password_hash,locale) VALUES('verify-target@example.test',$1,'en') RETURNING id",
     )
+    .bind(verification_hash()?)
     .fetch_one(&db.pool)
     .await?;
     let raw = "a".repeat(64);
@@ -652,6 +672,51 @@ async fn verification_test_app(
         id,
         token,
     ))
+}
+
+#[tokio::test]
+async fn verification_password_budget_is_shared_across_sources_and_locales()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let (app, cookie, csrf, _, token) = verification_test_app(&db).await?;
+    let other = crate::router(
+        AppState {
+            db: db.pool.clone(),
+        },
+        "static",
+    )
+    .layer(Extension(ConnectInfo(
+        "192.0.2.84:1234".parse::<std::net::SocketAddr>()?,
+    )));
+    let budget = NamedPolicy::IdentityVerificationPassword.limit();
+    for attempt in 0..=budget {
+        let (router, lang) = if attempt % 2 == 0 {
+            (&app, "en")
+        } else {
+            (&other, "pl")
+        };
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post(format!("/{lang}/verify-email?token={token}"))
+                    .header("cookie", &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from("password=incorrect-test-password"))?,
+            )
+            .await?;
+        let expected = if attempt < budget {
+            StatusCode::UNPROCESSABLE_ENTITY
+        } else {
+            assert!(response.headers().contains_key("retry-after"));
+            StatusCode::TOO_MANY_REQUESTS
+        };
+        assert_eq!(response.status(), expected);
+    }
+    assert!(verify::available(&db.pool, &token).await?);
+    db.close().await
 }
 
 #[tokio::test]
@@ -686,7 +751,8 @@ async fn verification_accepts_browser_origin_with_configured_trailing_slash()
                     .header("cookie", &cookie)
                     .header("x-csrf-token", csrf)
                     .header("origin", origin)
-                    .body(Body::empty())?,
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(VERIFICATION_BODY))?,
             )
             .await?;
         assert_eq!(response.status(), status, "{origin}");
@@ -722,7 +788,8 @@ async fn verification_reports_committed_success_when_session_flash_write_fails()
                 Request::post(format!("/en/verify-email?token={token}"))
                     .header("cookie", &cookie)
                     .header("x-csrf-token", csrf)
-                    .body(Body::empty())?,
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(VERIFICATION_BODY))?,
             )
             .await?;
         assert_eq!(response.status(), expected);
@@ -840,8 +907,9 @@ async fn verification_language_switch_keeps_pending_confirmation()
         .await?
         .ok_or("PostgreSQL required")?;
     let account: oteryn_identity::AccountId = sqlx::query_scalar(
-        "INSERT INTO accounts(email,password_hash,locale) VALUES('verify-switch@example.test','unused','pl') RETURNING id",
+        "INSERT INTO accounts(email,password_hash,locale) VALUES('verify-switch@example.test',$1,'pl') RETURNING id",
     )
+    .bind(verification_hash()?)
     .fetch_one(&db.pool)
     .await?;
     let token = "a1".repeat(32);
@@ -909,7 +977,8 @@ async fn verification_language_switch_keeps_pending_confirmation()
             Request::post(&en)
                 .header("cookie", &cookie)
                 .header("x-csrf-token", &csrf)
-                .body(Body::empty())?,
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(VERIFICATION_BODY))?,
         )
         .await?;
     assert_eq!(accepted.status(), StatusCode::OK);

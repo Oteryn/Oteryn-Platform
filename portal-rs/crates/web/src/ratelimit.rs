@@ -64,6 +64,7 @@ policies! {
     IdentityEmailChange, "identity-email-change", 3, 3600, AccountSource;
     IdentityAnonymousSource, "identity-anonymous-source", 10, 60, Source;
     IdentityVerificationSource, "identity-verification-source", 10, 60, Source;
+    IdentityVerificationPassword, "identity-verification-password", 10, 60, Credential;
     IdentityEmailToken, "identity-email-token", 10, 60, TokenSource;
     IdentitySessionRevoke, "identity-session-revoke", 10, 60, AccountSource;
     IdentitySecurityMutation, "identity-security-mutation", 10, 60, AccountSource;

@@ -532,9 +532,14 @@ async fn audit02_verification_and_session_expire_while_waiting_for_account_lock(
     };
     let id = account(&db.pool).await?;
     sqlx::query(
-        "UPDATE accounts SET status='pending_verification',email_verified_at=NULL WHERE id=$1",
+        "UPDATE accounts SET status='pending_verification',email_verified_at=NULL,password_hash=$2 WHERE id=$1",
     )
     .bind(id)
+    .bind(crate::password::PasswordConfig {
+        memory_kib: 64,
+        iterations: 1,
+        parallelism: 1,
+    }.hash("verification test password")?)
     .execute(&db.pool)
     .await?;
     let token = "a".repeat(64);
@@ -545,7 +550,9 @@ async fn audit02_verification_and_session_expire_while_waiting_for_account_lock(
         .execute(&mut *lock)
         .await?;
     let pool = db.pool.clone();
-    let consume = tokio::spawn(async move { crate::verify::consume(&pool, &token).await });
+    let consume = tokio::spawn(async move {
+        crate::verify::consume(&pool, &token, "verification test password").await
+    });
     tokio::time::sleep(std::time::Duration::from_millis(450)).await;
     assert!(!consume.is_finished());
     lock.commit().await?;

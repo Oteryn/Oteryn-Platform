@@ -61,7 +61,7 @@ test('registration gives the same confirmation for a new and an existing email',
     /https:\/\/localhost:18443\/(?:pl|en)\/verify-email\?token=[a-f0-9]+/);
   expect((await page.goto(verificationLink)).status()).toBe(200);
   await csrfRejected(page, `/${lang}/verify-email/resend`);
-  await submit(page, 'main form');
+  await submit(page, 'main form', { password: pass });
   const [verified] = await query('SELECT status FROM accounts WHERE id=$1', [created.id]);
   expect(verified?.status).toBe('active');
 });
