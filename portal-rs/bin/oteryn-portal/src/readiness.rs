@@ -139,7 +139,7 @@ pub fn issuer_routes(
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Router {
     let mut router = Router::new();
-    if lookup("PORTAL_NATIVE_ADMISSIONS_ENABLED").as_deref() != Some("true") {
+    if lookup(oteryn_gameauth::admission::ADMISSIONS_ENABLED).as_deref() != Some("true") {
         return router;
     }
     let budget = lookup("PORTAL_NATIVE_ADMISSION_REQUESTS_PER_MINUTE")

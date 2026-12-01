@@ -72,6 +72,9 @@ async fn security_revocation_export_disabled_503() -> TestResult {
                 "GAME_AUTH_NATIVE_RECOVERY_LOCATOR_IDENTITIES".into(),
                 r#"{"peer.example":[]}"#.into(),
             ),
+            ("OTERYN_ENV".into(), "testing".into()),
+            ("PORTAL_NATIVE_PROTOCOL3_ENABLED".into(), "true".into()),
+            ("PORTAL_NATIVE_RECOVERY_ENABLED".into(), "true".into()),
         ],
     ] {
         assert!(identities(vars).is_err());
@@ -841,5 +844,50 @@ async fn retention_future_suspension_read_after_expiry() -> TestResult {
     assert_eq!(result["items"][0]["cause"], 3);
     page(&db, Some(1), 500).await?;
     assert_eq!(db.records().await?, vec![(1, account, 1, 3)]);
+    db.cleanup().await
+}
+
+#[tokio::test]
+async fn inactive_locator_settings_preserve_security_revocation_export() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let peer = "revocations.game.example.invalid";
+    for locator in ["{", r#"{"revocations.game.example.invalid":[]}"#] {
+        let mut vars = vec![
+            (
+                "PORTAL_SECURITY_REVOCATION_EXPORT_IDENTITY".into(),
+                peer.into(),
+            ),
+            ("OTERYN_ENV".into(), "testing".into()),
+            ("PORTAL_NATIVE_PROTOCOL3_ENABLED".into(), "true".into()),
+            (
+                oteryn_internal_api::identity_config::RECOVERY_LOCATOR_IDENTITIES.into(),
+                locator.into(),
+            ),
+        ];
+        let app = router(
+            db.pool.clone(),
+            Settings { enabled: true },
+            Arc::new(identities(vars.clone())?),
+        );
+        for (identity, body, expected) in [
+            (Some(peer), REQUEST, StatusCode::OK),
+            (Some(peer), b"{}".as_slice(), StatusCode::BAD_REQUEST),
+            (
+                Some("wrong-purpose.example"),
+                REQUEST,
+                StatusCode::UNAUTHORIZED,
+            ),
+        ] {
+            assert_eq!(
+                app.clone()
+                    .oneshot(request(body, identity)?)
+                    .await?
+                    .status(),
+                expected
+            );
+        }
+        vars.push(("PORTAL_NATIVE_RECOVERY_ENABLED".into(), "true".into()));
+        assert!(identities(vars).is_err());
+    }
     db.cleanup().await
 }

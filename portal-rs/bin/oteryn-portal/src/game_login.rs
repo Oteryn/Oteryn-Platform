@@ -146,12 +146,11 @@ pub fn admission_authority(
 /// the existing unavailable state in place.
 fn startup_signer(
     result: Result<Option<Arc<dyn admission::GrantSigner>>, KeyError>,
-    purpose: &str,
 ) -> Result<Option<Arc<dyn admission::GrantSigner>>, KeyError> {
     match result {
         Err(error @ KeyError::SecretFile(..)) => Err(error),
         Err(error) => {
-            tracing::warn!(%error, %purpose, "native grant signer unavailable");
+            tracing::warn!(%error, "native admission signer unavailable");
             Ok(None)
         }
         Ok(signer) => Ok(signer),
@@ -163,10 +162,7 @@ pub fn issuance(
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<admission::Issuance, KeyError> {
     let mut issuance = admission::Issuance::configured(&lookup);
-    issuance.signer = startup_signer(
-        admission::configured_signer(pool, &issuance, lookup),
-        "admission",
-    )?;
+    issuance.signer = startup_signer(admission::configured_signer(pool, &issuance, lookup))?;
     Ok(issuance)
 }
 
@@ -187,21 +183,28 @@ pub fn recovery_issuer(
     protocol3: Option<&admission::Protocol3>,
     projection: &lcfa::Settings,
     lookup: impl Fn(&str) -> Option<String>,
-) -> Result<Option<admission::RecoveryIssuer>, KeyError> {
-    if !matches!(
-        protocol3.map(|settings| settings.handles),
-        Some(admission::Handles::On { .. })
-    ) {
-        return Ok(None);
-    }
-    let Ok(clock_uncertainty_seconds) = admission::clock_uncertainty(&lookup) else {
-        return Ok(None);
+) -> Option<admission::RecoveryIssuer> {
+    let Some(admission::Handles::On {
+        require_device_binding,
+        devices_enabled,
+        ..
+    }) = protocol3.map(|settings| settings.handles)
+    else {
+        return None;
     };
-    let signer = startup_signer(
-        admission::configured_recovery_signer(pool, issuance, lookup),
-        "recovery",
-    )?;
-    Ok(Some(admission::RecoveryIssuer {
+    let clock_uncertainty_seconds = admission::clock_uncertainty(&lookup).ok()?;
+    let signer = if require_device_binding && !devices_enabled {
+        None
+    } else {
+        match admission::configured_recovery_signer(pool, issuance, lookup) {
+            Ok(signer) => signer,
+            Err(error) => {
+                tracing::warn!(%error, "native recovery signer unavailable");
+                None
+            }
+        }
+    };
+    Some(admission::RecoveryIssuer {
         signer,
         projection_authority: if projection.enabled {
             projection.source_authority.clone()
@@ -210,7 +213,7 @@ pub fn recovery_issuer(
         },
         ttl_seconds: issuance.ttl_seconds,
         clock_uncertainty_seconds,
-    }))
+    })
 }
 
 pub fn admission_accounts() -> AdmissionAccounts {
@@ -229,28 +232,41 @@ pub fn player_router(pool: PgPool) -> Router {
 /// Loopback `native-admissions` listener for the login gateway.
 pub async fn start_admission_listener(
     pool: PgPool,
-) -> Result<tokio::task::JoinHandle<std::io::Result<()>>, Box<dyn std::error::Error>> {
-    let issuance = issuance(pool.clone(), |key| std::env::var(key).ok())?;
-    let signer = issuance.signer.clone();
-    let protocol3 = protocol3(&issuance, |key| std::env::var(key).ok());
-    let projection = overview::configured_projection();
-    let recovery = recovery_issuer(
-        pool.clone(),
-        &issuance,
-        protocol3.as_ref(),
-        &projection,
-        |key| std::env::var(key).ok(),
-    )?;
+) -> Result<Option<tokio::task::JoinHandle<std::io::Result<()>>>, Box<dyn std::error::Error>> {
+    let lookup = |key: &str| std::env::var(key).ok();
+    let enabled = lookup(admission::ADMISSIONS_ENABLED).as_deref() == Some("true");
+    let (issuance, protocol3, projection, recovery) = if enabled {
+        let issuance = issuance(pool.clone(), lookup)?;
+        let protocol3 = protocol3(&issuance, lookup);
+        let projection = overview::configured_projection();
+        let recovery = recovery_issuer(
+            pool.clone(),
+            &issuance,
+            protocol3.as_ref(),
+            &projection,
+            lookup,
+        );
+        (issuance, protocol3, projection, recovery)
+    } else {
+        (
+            admission::Issuance::default(),
+            None,
+            lcfa::Settings::default(),
+            None,
+        )
+    };
     let readiness = crate::readiness::issuer_routes(
         pool.clone(),
         &issuance,
         &projection,
         protocol3.as_ref(),
         recovery.as_ref(),
-        |key| std::env::var(key).ok(),
+        lookup,
     );
+    let signer = issuance.signer.clone();
     let app = admission::configured_router(
         pool,
+        enabled,
         Arc::new(admission_accounts()),
         Arc::new(admission_authority(&projection, issuance)),
         signer,
@@ -260,7 +276,14 @@ pub async fn start_admission_listener(
     .merge(readiness);
     #[cfg(test)]
     crate::record_route_registrations("admission", &app)?;
-    admission::start_private_listener(app).await
+    match admission::start_private_listener(app).await {
+        Ok(listener) => Ok(Some(listener)),
+        Err(error) if !enabled => {
+            tracing::warn!(%error, "disabled native admission listener unavailable");
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// LCFA snapshot and watermark ingestion for the internal mTLS listener, keyed

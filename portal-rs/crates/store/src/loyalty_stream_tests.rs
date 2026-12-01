@@ -1311,3 +1311,50 @@ async fn testing_consumed_premium_days_publish_at_once_and_keep_premium_usable()
     assert_eq!(snapshot["entitlement_state"], "ACTIVE");
     db.close().await;
 }
+
+#[tokio::test]
+async fn inactive_locator_settings_preserve_loyalty_stream() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::create().await.expect("PostgreSQL required");
+    for locator in ["{", r#"{"loyalty-stream.test":[]}"#] {
+        let mut values = std::collections::BTreeMap::from([
+            (
+                "PRODUCTS_ENTITLEMENTS_LOYALTY_STREAM_ENABLED".into(),
+                "true".into(),
+            ),
+            (
+                "PRODUCTS_ENTITLEMENTS_LOYALTY_STREAM_MTLS_CLIENT_IDENTITY".into(),
+                "loyalty-stream.test".into(),
+            ),
+            ("OTERYN_ENV".into(), "testing".into()),
+            ("PORTAL_NATIVE_PROTOCOL3_ENABLED".into(), "true".into()),
+            (
+                oteryn_internal_api::identity_config::RECOVERY_LOCATOR_IDENTITIES.into(),
+                locator.into(),
+            ),
+        ]);
+        let app = http::configured_with_values(db.pool.clone(), &values);
+        assert_failure(app.clone(), body(), Some("wrong-purpose.test"), 401).await;
+        assert_failure(
+            app.clone(),
+            b"{}".to_vec(),
+            Some("loyalty-stream.test"),
+            400,
+        )
+        .await;
+        let response = app
+            .oneshot(request(body(), Some("loyalty-stream.test")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        values.insert("PORTAL_NATIVE_RECOVERY_ENABLED".into(), "true".into());
+        assert_failure(
+            http::configured_with_values(db.pool.clone(), &values),
+            body(),
+            Some("loyalty-stream.test"),
+            503,
+        )
+        .await;
+    }
+    db.close().await;
+}

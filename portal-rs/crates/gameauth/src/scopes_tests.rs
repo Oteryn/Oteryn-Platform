@@ -584,6 +584,11 @@ fn wave2_04_locator_authority_overlap_refuses_both_builders() {
         "GAME_AUTH_NATIVE_RUNTIME_STATUS_IDENTITIES" => {
             Some(peers.replace("shared.example.test", "node.example.test"))
         }
+        "OTERYN_ENV" => Some("testing".into()),
+        crate::admission::PROTOCOL3_ENABLED
+        | crate::admission::RECOVERY_ENABLED
+        | "GAME_AUTH_NATIVE_SCOPE_ASSIGNMENT_ENABLED"
+        | "GAME_AUTH_NATIVE_RUNTIME_STATUS_ENABLED" => Some("true".into()),
         _ => None,
     };
     let isolated = |key: &str| {
@@ -597,4 +602,93 @@ fn wave2_04_locator_authority_overlap_refuses_both_builders() {
     assert!(crate::runtime::configuration(isolated).is_some());
     assert!(configuration(lookup).is_none());
     assert!(crate::runtime::configuration(lookup).is_none());
+}
+
+#[tokio::test]
+async fn db_disabled_locator_config_preserves_scope_and_runtime_ingress() -> TestResult {
+    let db = Database::new()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL required")?;
+    let raw = ASSIGN.replace(
+        "<certificate subject of the assigned node host's runtime-status identity>",
+        "node",
+    );
+    let assignment = Publication::decode(&canonical::decode(raw.as_bytes(), 2048, 2)?, false)?;
+    let scope = format!("{}/{}", assignment.world, assignment.channel);
+    let authority = serde_json::json!({"authority": [&scope]}).to_string();
+    let node = serde_json::json!({"node": [&scope]}).to_string();
+    for (peers, nodes) in [
+        ("{", "{}"),
+        (authority.as_str(), "{}"),
+        (node.as_str(), "{}"),
+        (r#"{"locator":[]}"#, "{"),
+    ] {
+        let lookup = |key: &str| match key {
+            "OTERYN_ENV" => Some("testing".into()),
+            crate::admission::PROTOCOL3_ENABLED
+            | "GAME_AUTH_NATIVE_SCOPE_ASSIGNMENT_ENABLED"
+            | "GAME_AUTH_NATIVE_RUNTIME_STATUS_ENABLED" => Some("true".into()),
+            "GAME_AUTH_NATIVE_SCOPE_ASSIGNMENT_IDENTITIES" => Some(authority.clone()),
+            "GAME_AUTH_NATIVE_RUNTIME_STATUS_IDENTITIES" => Some(node.clone()),
+            crate::locator::IDENTITIES => Some(peers.into()),
+            crate::locator::NODES => Some(nodes.into()),
+            "GAME_AUTH_NATIVE_EVIDENCE_ENABLED" => Some("true".into()),
+            "GAME_AUTH_NATIVE_EVIDENCE_MTLS_CLIENT_IDENTITY" => Some("evidence".into()),
+            _ => None,
+        };
+        assert!(runtime::configured_settings(lookup).enabled);
+        let scopes: Router = configured_routes(db.pool.clone(), lookup);
+        let runtime: Router = runtime::configured_routes(db.pool.clone(), lookup);
+        for (app, path, san, body) in [
+            (scopes, ASSIGN_PATH, "authority", raw.as_bytes().to_vec()),
+            (
+                runtime.clone(),
+                RUNTIME_PATH,
+                "node",
+                runtime_report(&assignment, runtime::now()?)?,
+            ),
+        ] {
+            for (peer, expected) in [
+                (Some("stranger"), StatusCode::UNAUTHORIZED),
+                (Some(san), StatusCode::OK),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(request(path, peer, body.clone())?)
+                    .await?;
+                assert_eq!(response.status(), expected, "{path}, {peers}, {nodes}");
+            }
+        }
+        for (peer, expected) in [
+            ("evidence", StatusCode::BAD_REQUEST),
+            ("node", StatusCode::UNAUTHORIZED),
+        ] {
+            assert_eq!(
+                runtime
+                    .clone()
+                    .oneshot(request(
+                        "/internal/v1/game-auth/native-evidence",
+                        Some(peer),
+                        b"{}".to_vec()
+                    )?)
+                    .await?
+                    .status(),
+                expected
+            );
+        }
+        assert_eq!(
+            runtime
+                .oneshot(request(crate::locator::PATH, Some("node"), b"{}".to_vec())?)
+                .await?
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+    let stored: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM native_scope_assignments), (SELECT count(*) FROM native_runtime_status_reports)",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(stored, (1, 1));
+    db.close().await
 }

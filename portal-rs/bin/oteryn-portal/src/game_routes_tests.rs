@@ -1059,7 +1059,15 @@ async fn recovery_locator_metadata_preserves_unrelated_purpose_admission() -> Te
         }
         assert_eq!(status(&app, identity, path).await?, expected, "{path}");
     }
-    // Authentication scopes still participate in cross-purpose overlap rejection.
+    // Enabled authentication scopes participate in cross-purpose overlap rejection.
+    values.insert(
+        oteryn_gameauth::admission::PROTOCOL3_ENABLED.into(),
+        "true".into(),
+    );
+    values.insert(
+        oteryn_gameauth::admission::RECOVERY_ENABLED.into(),
+        "true".into(),
+    );
     values.insert(PREMIUM_IDENTITY.into(), "locator.oteryn.internal".into());
     assert!(bindings(&values).is_err());
     Ok(())
@@ -1304,4 +1312,42 @@ impl restore::EnforcementReconciliation for TestEnforcementReconciliation {
             u64::try_from(pending).map_err(|_| restore::Error::Unavailable)
         })
     }
+}
+
+#[tokio::test]
+async fn inactive_locator_binding_preserves_internal_guards() -> TestResult {
+    let mut values = enabled();
+    values.remove("PORTAL_GAME_RESTORE_NOTICE_ENABLED");
+    values.insert(
+        oteryn_gameauth::admission::PROTOCOL3_ENABLED.into(),
+        "true".into(),
+    );
+    let overlap = format!(
+        r#"{{"{PREMIUM}":["019c0000-0000-7000-8000-000000000001/019c0000-0000-7000-8000-000000000002"]}}"#
+    );
+    for raw in ["{", &overlap] {
+        values.insert(oteryn_gameauth::locator::IDENTITIES.into(), raw.into());
+        let router = app_without_lcfa(&values).await?;
+        for (path, identity, _, expected) in surfaces() {
+            if path != RESTORE_PATH {
+                assert_eq!(status(&router, identity, path).await?, expected, "{path}");
+                assert_eq!(
+                    status(&router, "stranger.oteryn.internal", path).await?,
+                    StatusCode::UNAUTHORIZED,
+                    "{path}"
+                );
+            }
+        }
+        let mut active = values.clone();
+        active.insert(
+            oteryn_gameauth::admission::RECOVERY_ENABLED.into(),
+            "true".into(),
+        );
+        let unavailable = app_without_lcfa(&active).await?;
+        assert_eq!(
+            status(&unavailable, PREMIUM, PREMIUM_PATH).await?,
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
+    }
+    Ok(())
 }

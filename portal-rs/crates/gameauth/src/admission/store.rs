@@ -445,35 +445,63 @@ async fn final_validity(
     response: &[u8],
     expires: i64,
 ) -> Result<PreparedResponse, Error> {
-    let recovery_expires = if request.protocol == 3 {
-        sqlx::query_scalar::<_, Option<i64>>("SELECT max(expires_at) FROM native_recovery_handles WHERE attempt_ref=$1 AND revoked_at IS NULL")
-            .bind(request.attempt_ref).fetch_one(&mut *db).await.map_err(|_| Error::Unavailable)?
+    let recovery = if request.protocol == 3 {
+        // The freshly minted or replaced handle and its family are already
+        // locked. Its idle lease can end before the handle's advertised expiry.
+        sqlx::query_as::<_, (i64, Option<i64>)>(
+            "SELECT h.expires_at, LEAST(d.absolute_expires_at, d.idle_expires_at)
+             FROM native_recovery_handles h LEFT JOIN device_sessions d ON d.id=h.device_family_id
+             WHERE h.attempt_ref=$1 AND h.revoked_at IS NULL ORDER BY h.expires_at DESC LIMIT 1",
+        )
+        .bind(request.attempt_ref)
+        .fetch_optional(&mut *db)
+        .await
+        .map_err(|_| Error::Unavailable)?
+        .map_or(RecoveryDeadline::Absent, |(expires, device_expires)| {
+            RecoveryDeadline::AdvertiseHandle {
+                expires,
+                device_expires,
+            }
+        })
     } else {
-        None
+        RecoveryDeadline::Absent
     };
-    let at = now(db).await?;
-    PreparedResponse::new(response, expires, at, recovery_expires)
+    PreparedResponse::new(db, response, expires, recovery).await
 }
+
+pub(super) enum RecoveryDeadline {
+    Absent,
+    AdvertiseHandle {
+        expires: i64,
+        device_expires: Option<i64>,
+    },
+    AuthorizeUntil(i64),
+}
+
 pub(super) struct PreparedResponse {
     response: Vec<u8>,
     expires: i64,
     at: i64,
-    recovery_expires: Option<i64>,
+    recovery: RecoveryDeadline,
     measured: std::time::Instant,
 }
 impl PreparedResponse {
-    pub(super) fn new(
+    pub(super) async fn new(
+        db: &mut PgConnection,
         response: &[u8],
         expires: i64,
-        at: i64,
-        recovery_expires: Option<i64>,
+        recovery: RecoveryDeadline,
     ) -> Result<Self, Error> {
+        // Start elapsed-time measurement before reading the database clock so
+        // the result also accounts for transit and commit acknowledgement.
+        let measured = std::time::Instant::now();
+        let at = now(db).await?;
         let prepared = Self {
             response: response.to_vec(),
             expires,
             at,
-            recovery_expires,
-            measured: std::time::Instant::now(),
+            recovery,
+            measured,
         };
         prepared.finish()?;
         Ok(prepared)
@@ -481,11 +509,18 @@ impl PreparedResponse {
     pub(super) fn finish(&self) -> Result<Vec<u8>, Error> {
         let elapsed =
             i64::try_from(self.measured.elapsed().as_millis()).map_err(|_| Error::Unavailable)?;
-        wire::refresh_validity(
-            &self.response,
-            self.expires,
-            self.at.saturating_add(elapsed),
-            self.recovery_expires,
-        )
+        let now = self.at.saturating_add(elapsed);
+        let seconds = now.div_euclid(1000);
+        let recovery_expires = match self.recovery {
+            RecoveryDeadline::AuthorizeUntil(deadline) if seconds >= deadline => {
+                return Err(Error::TicketRejected);
+            }
+            RecoveryDeadline::AdvertiseHandle {
+                expires,
+                device_expires,
+            } if device_expires.is_none_or(|deadline| seconds < deadline) => Some(expires),
+            _ => None,
+        };
+        wire::refresh_validity(&self.response, self.expires, now, recovery_expires)
     }
 }

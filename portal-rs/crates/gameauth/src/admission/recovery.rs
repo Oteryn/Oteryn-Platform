@@ -428,6 +428,7 @@ struct Bound {
     world: Uuid,
     channel: Uuid,
     security_generation: i64,
+    authorized_until: i64,
 }
 async fn serialize_identity(
     tx: &mut PgConnection,
@@ -513,21 +514,14 @@ async fn authenticate(
         {
             return Err(RecoveryError::HandleRejected);
         }
-        family_expires = Some(
-            current
-                .try_get::<i64, _>("absolute_expires_at")
-                .map_err(get)?
-                .min(current.try_get::<i64, _>("idle_expires_at").map_err(get)?),
-        );
-        let now = store::now(tx).await?.div_euclid(1000);
-        if now
-            >= current
-                .try_get::<i64, _>("absolute_expires_at")
-                .map_err(get)?
-            || now >= current.try_get::<i64, _>("idle_expires_at").map_err(get)?
-        {
+        let deadline = current
+            .try_get::<i64, _>("absolute_expires_at")
+            .map_err(get)?
+            .min(current.try_get::<i64, _>("idle_expires_at").map_err(get)?);
+        if store::now(tx).await?.div_euclid(1000) >= deadline {
             return Err(RecoveryError::HandleRejected);
         }
+        family_expires = Some(deadline);
         if let Some(proof) = &request.proof {
             let key: Option<Vec<u8>> = current.try_get("device_public_key").map_err(get)?;
             let thumbprint: Option<String> =
@@ -566,8 +560,9 @@ async fn authenticate(
         )
         .map_err(|_| RecoveryError::DeviceProofRejected)?;
     }
+    let authorized_until = family_expires.map_or(expires, |family| expires.min(family));
     let now = store::now(tx).await?.div_euclid(1000);
-    if now >= expires || family_expires.is_some_and(|expiry| now >= expiry) {
+    if now >= authorized_until {
         return Err(RecoveryError::HandleRejected);
     }
     Ok(Bound {
@@ -575,6 +570,7 @@ async fn authenticate(
         world: row.try_get("world_id").map_err(get)?,
         channel: row.try_get("channel_id").map_err(get)?,
         security_generation,
+        authorized_until,
     })
 }
 
@@ -697,7 +693,7 @@ pub(super) async fn prepare_recovery(
             return Err(RecoveryError::AttemptConflict.into());
         }
         // A retry authenticates exactly like a first request (§19.4 step 1).
-        authenticate(&mut tx, request, accounts, now).await?;
+        let bound = authenticate(&mut tx, request, accounts, now).await?;
         let digest: Vec<u8> = row.try_get("request_digest").map_err(get)?;
         if !bool::from(digest.ct_eq(&request.digest)) {
             return Err(RecoveryError::AttemptConflict.into());
@@ -736,7 +732,13 @@ pub(super) async fn prepare_recovery(
         }
         success.grant.valid_for_seconds = (expires - at) / 1000;
         let response = encode(&success)?;
-        let response = store::PreparedResponse::new(&response, expires, at, None)?;
+        let response = store::PreparedResponse::new(
+            &mut tx,
+            &response,
+            expires,
+            store::RecoveryDeadline::AuthorizeUntil(bound.authorized_until),
+        )
+        .await?;
         tx.commit().await.map_err(|_| Error::Unavailable)?;
         return Ok(store::PreparedAttempt {
             commit: None,
@@ -847,14 +849,19 @@ pub(super) async fn prepare_recovery(
         (expires_ms - at) / 1000,
     )?;
     let retires_ms = expires_ms + (5 + i64::from(issuer.clock_uncertainty_seconds)) * 1000;
-    // The feed row is share-locked, but its watermark can age while signing.
-    tickets::require_live_feed(&mut tx, &issuer.projection_authority).await?;
     sqlx::query("INSERT INTO native_recoveries (attempt_ref, handle_hash, request_digest, account_id, response_body, expires_at_ms, retires_at_ms) VALUES ($1,$2,$3,$4,$5,$6,$7)")
         .bind(request.attempt_ref).bind(&request.handle_hash[..]).bind(&request.digest[..])
         .bind(bound.account).bind(&record).bind(expires_ms).bind(retires_ms)
         .execute(&mut *tx).await.map_err(|_| Error::Unavailable)?;
-    let response =
-        store::PreparedResponse::new(&response, expires_ms, store::now(&mut tx).await?, None)?;
+    // The feed row is share-locked, but its watermark can age while signing.
+    tickets::require_live_feed(&mut tx, &issuer.projection_authority).await?;
+    let response = store::PreparedResponse::new(
+        &mut tx,
+        &response,
+        expires_ms,
+        store::RecoveryDeadline::AuthorizeUntil(bound.authorized_until),
+    )
+    .await?;
     Ok(store::PreparedAttempt {
         commit: Some(tx),
         response,
@@ -917,6 +924,7 @@ pub(super) async fn test_target(
         world,
         channel,
         security_generation: 1,
+        authorized_until: i64::MAX,
     };
     target(db, &issuer, runtime, &request, &bound, now)
         .await

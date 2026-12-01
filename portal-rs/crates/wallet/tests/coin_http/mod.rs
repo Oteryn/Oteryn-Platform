@@ -687,7 +687,10 @@ async fn flags_transport_and_peer_provenance_fail_closed_without_database() {
             (
                 "GAME_AUTH_NATIVE_RECOVERY_LOCATOR_IDENTITIES".into(),
                 "{\"coins.test.invalid\":[]}".into()
-            )
+            ),
+            ("OTERYN_ENV".into(), "testing".into()),
+            ("PORTAL_NATIVE_PROTOCOL3_ENABLED".into(), "true".into()),
+            ("PORTAL_NATIVE_RECOVERY_ENABLED".into(), "true".into()),
         ])
         .is_err()
     );
@@ -1376,4 +1379,49 @@ async fn postgres_v1_market_receipts_survive_pending_inventory_and_rollback() {
         assert_eq!(legacy.balance(buyer).await.unwrap().available, 10);
         db.close().await;
     }
+}
+
+#[tokio::test]
+async fn inactive_locator_settings_preserve_coin_guards() {
+    let db = Database::open().await.expect("PostgreSQL required");
+    let (account, _, _, _) = ids();
+    let balance = format!("/internal/v1/coins/accounts/{account}/balance");
+    for locator in ["{", r#"{"coins.test.invalid":[]}"#] {
+        let mut vars = vec![
+            (
+                "PORTAL_GAME_COINS_IDENTITIES".into(),
+                r#"{"coins.test.invalid":[]}"#.into(),
+            ),
+            ("OTERYN_ENV".into(), "testing".into()),
+            ("PORTAL_NATIVE_PROTOCOL3_ENABLED".into(), "true".into()),
+            (
+                oteryn_internal_api::identity_config::RECOVERY_LOCATOR_IDENTITIES.into(),
+                locator.into(),
+            ),
+        ];
+        let app = wire::router(
+            db.ledger(&[account]),
+            enabled(),
+            wire::identities(vars.clone()).unwrap(),
+        );
+        assert_eq!(
+            call(app.clone(), &balance, None, false).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(
+                app.clone(),
+                "/internal/v1/coins/transfers",
+                Some(b"{}".to_vec()),
+                true
+            )
+            .await
+            .0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(call(app, &balance, None, true).await.0, StatusCode::OK);
+        vars.push(("PORTAL_NATIVE_RECOVERY_ENABLED".into(), "true".into()));
+        assert!(wire::identities(vars).is_err());
+    }
+    db.close().await;
 }

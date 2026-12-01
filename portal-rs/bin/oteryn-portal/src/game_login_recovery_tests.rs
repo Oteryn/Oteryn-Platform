@@ -135,7 +135,7 @@ impl Database {
                 (admission::RECOVERY_KEY_CUSTODY_FILE, &fresh),
                 (admission::RECOVERY_KEY_WRAPPING_FILE, &wrapping),
             ]),
-        )?
+        )
         .ok_or("issuer")?;
         assert!(same.signer.is_none());
         let lookup = grants.lookup(&[
@@ -154,7 +154,7 @@ impl Database {
                 Some(&off),
                 &Self::projection_settings(),
                 &lookup,
-            )?
+            )
             .is_none()
         );
         let issuer = recovery_issuer(
@@ -163,7 +163,7 @@ impl Database {
             Some(protocol3),
             &Self::projection_settings(),
             lookup,
-        )?
+        )
         .ok_or("issuer")?;
         assert!(issuer.signer.is_some(), "recovery custody must open");
         Ok((dir, issuer))
@@ -1120,13 +1120,27 @@ async fn pg_recovery_binding_without_devices_keeps_logins_and_refuses_recovery()
         }),
         Some(r.issuer.clone()),
     )?;
-    let off = r.app_with(
-        Some(admission::Protocol3 {
-            handles: handles(false),
-            ..r.protocol3.clone()
-        }),
-        Some(r.issuer.clone()),
-    )?;
+    let off_policy = admission::Protocol3 {
+        handles: handles(false),
+        ..r.protocol3.clone()
+    };
+    let lookup = r.grants.lookup(&[]);
+    let off_issuer = recovery_issuer(
+        r.db.pool.clone(),
+        &r.grants.issuance,
+        Some(&off_policy),
+        &Database::projection_settings(),
+        |key| {
+            assert!(!matches!(
+                key,
+                admission::RECOVERY_KEY_CUSTODY_FILE | admission::RECOVERY_KEY_WRAPPING_FILE
+            ));
+            lookup(key)
+        },
+    )
+    .ok_or("recovery refusal policy")?;
+    assert!(off_issuer.signer.is_none());
+    let off = r.app_with(Some(off_policy), Some(off_issuer))?;
     let (key, kid, family, _) = keyed_family(&r).await?;
     let native = bound_ticket(&r, family).await?;
     let raw = login3(&native, Uuid::now_v7(), None);
@@ -1174,5 +1188,246 @@ async fn pg_recovery_binding_without_devices_keeps_logins_and_refuses_recovery()
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     assert!(success3(&body, &raw)?.recovery.is_none());
     assert_eq!(handles_of().await?, before);
+    r.close().await
+}
+
+#[tokio::test]
+async fn pg_missing_recovery_key_refuses_recovery_and_preserves_fresh_login() -> TestResult {
+    let r = Recovery::open().await?.ok_or("PostgreSQL required")?;
+    let custody = r._dir.path().join("custody");
+    let missing = r._dir.path().join("missing");
+    let insecure = r._dir.path().join("insecure");
+    std::fs::copy(r._dir.path().join("wrapping"), &insecure)?;
+    std::fs::set_permissions(
+        &insecure,
+        std::os::unix::fs::PermissionsExt::from_mode(0o644),
+    )?;
+    for wrapping in [&missing, &insecure] {
+        let lookup = r.grants.lookup(&[
+            (
+                admission::RECOVERY_KEY_CUSTODY_FILE,
+                custody.to_str().ok_or("custody")?,
+            ),
+            (
+                admission::RECOVERY_KEY_WRAPPING_FILE,
+                wrapping.to_str().ok_or("wrapping")?,
+            ),
+        ]);
+        let recovery = recovery_issuer(
+            r.db.pool.clone(),
+            &r.grants.issuance,
+            Some(&r.protocol3),
+            &Database::projection_settings(),
+            lookup,
+        )
+        .ok_or("recovery issuer policy")?;
+        assert!(recovery.signer.is_none());
+        let app = r.app_with(Some(r.protocol3.clone()), Some(recovery))?;
+        let native = r.db.native_ticket(r.account).await?;
+        let raw = login3(&native, Uuid::now_v7(), None);
+        let (status, body) = admit(app.clone(), SERVICE, raw.clone()).await?;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert!(r.db.ticket_used(&native).await?);
+        let handle = success3(&body, &raw)?.recovery.ok_or("handle")?.handle;
+        let attempt = Uuid::now_v7();
+        let request = recover_body(&handle, attempt, CHARACTER);
+        assert_eq!(
+            post(app.clone(), RECOVER, "bad-credential", &request)
+                .await?
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_refused(
+            &r.send(app.clone(), request).await?,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "NATIVE_LOGIN_UNAVAILABLE",
+            "TEMPORARILY_UNAVAILABLE",
+            attempt,
+        );
+        let revoke = format!(r#"{{"protocol_version":3,"recovery_handle":"{handle}"}}"#);
+        assert_eq!(
+            post(app, REVOKE, SERVICE, &revoke).await?.status,
+            StatusCode::OK
+        );
+        assert!(r.db.handle_row(&handle).await?.0.is_some());
+        assert_eq!(r.attempts().await?, 0);
+    }
+    r.close().await
+}
+
+/// Pause the INSERT until the same database clock used by the issuer reaches
+/// either the handle expiry or the device idle deadline.
+async fn wait_on_insert(db: &Database, deferred: bool, table: &str) -> TestResult {
+    db.execute(
+        "CREATE FUNCTION wait_for_recovery_lease() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           PERFORM pg_sleep_until(
+             (SELECT to_timestamp(LEAST(h.expires_at, d.idle_expires_at))
+              FROM native_recovery_handles h LEFT JOIN device_sessions d ON d.id=h.device_family_id
+              WHERE h.handle_hash=NEW.handle_hash));
+           RETURN NEW;
+         END $$",
+    )
+    .await?;
+    db.execute(match (deferred, table) {
+        (false, "native_recoveries") => "CREATE TRIGGER wait_for_lease BEFORE INSERT ON native_recoveries FOR EACH ROW EXECUTE FUNCTION wait_for_recovery_lease()",
+        (true, "native_recoveries") => "CREATE CONSTRAINT TRIGGER wait_for_lease AFTER INSERT ON native_recoveries DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION wait_for_recovery_lease()",
+        (false, "native_recovery_handles") => "CREATE TRIGGER wait_for_lease AFTER INSERT ON native_recovery_handles FOR EACH ROW EXECUTE FUNCTION wait_for_recovery_lease()",
+        _ => return Err("unsupported test trigger".into()),
+    })
+    .await
+}
+
+async fn recovery_crosses_handle_expiry(deferred: bool) -> TestResult {
+    let r = Recovery::open().await?.ok_or("PostgreSQL required")?;
+    wait_on_insert(&r.db, deferred, "native_recoveries").await?;
+    sqlx::query(
+        "UPDATE native_recovery_handles SET expires_at=floor(extract(epoch FROM clock_timestamp()))::bigint+2 WHERE revoked_at IS NULL",
+    )
+    .execute(&r.db.pool)
+    .await?;
+    let attempt = Uuid::now_v7();
+    assert_authentication(&r.recover(r.app()?, attempt).await?, attempt);
+    assert_eq!(r.attempts().await?, i64::from(deferred));
+    // Recomposition reads the same durable state and still refuses the attempt.
+    assert_authentication(&r.recover(r.app()?, attempt).await?, attempt);
+    r.close().await
+}
+
+#[tokio::test]
+async fn pg_recovery_rolls_back_when_handle_expires_during_insert() -> TestResult {
+    recovery_crosses_handle_expiry(false).await
+}
+
+#[tokio::test]
+async fn pg_recovery_withholds_grant_when_handle_expires_during_commit() -> TestResult {
+    recovery_crosses_handle_expiry(true).await
+}
+
+#[derive(Debug)]
+struct WaitForReplayLease {
+    signer: Arc<dyn admission::GrantSigner>,
+    pool: PgPool,
+    expires: i64,
+}
+impl admission::GrantSigner for WaitForReplayLease {
+    fn prepare(&self) -> admission::Future<'_, ()> {
+        self.signer.prepare()
+    }
+    fn prepare_on<'a>(&'a self, tx: &'a mut sqlx::PgConnection) -> admission::Future<'a, ()> {
+        self.signer.prepare_on(tx)
+    }
+    fn sign(&self, payload: &[u8], exp: u64, now: u64) -> Result<String, admission::Error> {
+        self.signer.sign(payload, exp, now)
+    }
+    fn resign(&self, input: &str, exp: u64, now: u64) -> Result<String, admission::Error> {
+        self.signer.resign(input, exp, now)
+    }
+    fn resign_async<'a>(
+        &'a self,
+        input: &'a str,
+        exp: u64,
+        now: u64,
+    ) -> admission::Future<'a, String> {
+        Box::pin(async move {
+            let token = self.signer.resign_async(input, exp, now).await?;
+            sqlx::query("SELECT pg_sleep_until(to_timestamp($1))")
+                .bind(self.expires)
+                .execute(&self.pool)
+                .await
+                .map_err(|_| admission::Error::Unavailable)?;
+            Ok(token)
+        })
+    }
+}
+
+#[tokio::test]
+async fn pg_recovery_replay_refuses_when_device_idle_lease_expires_during_signing() -> TestResult {
+    let r = Recovery::open().await?.ok_or("PostgreSQL required")?;
+    let bound = admission::Protocol3 {
+        handles: admission::Handles::On {
+            lifetime_seconds: 43200,
+            require_device_binding: true,
+            devices_enabled: true,
+        },
+        ..r.protocol3.clone()
+    };
+    let app = r.app_with(Some(bound.clone()), Some(r.issuer.clone()))?;
+    let (key, kid, family, _) = keyed_family(&r).await?;
+    let native = bound_ticket(&r, family).await?;
+    let raw = login3(&native, Uuid::now_v7(), None);
+    let (status, body) = admit(app.clone(), SERVICE, raw.clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    let handle = success3(&body, &raw)?
+        .recovery
+        .ok_or("bound handle")?
+        .handle;
+    let attempt = Uuid::now_v7();
+    let request = with_proof(
+        &recover_body(&handle, attempt, CHARACTER),
+        &device_proof(&key, &kid, &handle, attempt),
+    );
+    let first = r.send(app.clone(), request.clone()).await?;
+    assert_eq!(first.status, StatusCode::OK);
+    let stored = || {
+        sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT response_body FROM native_recoveries WHERE attempt_ref=$1",
+        )
+        .bind(attempt)
+        .fetch_one(&r.db.pool)
+    };
+    let before = stored().await?;
+    let expires = sqlx::query_scalar::<_, i64>(
+        "UPDATE device_sessions SET idle_expires_at=floor(extract(epoch FROM clock_timestamp()))::bigint+2 WHERE id=$1 RETURNING idle_expires_at",
+    ).bind(family).fetch_one(&r.db.pool).await?;
+    let mut issuer = r.issuer.clone();
+    issuer.signer = Some(Arc::new(WaitForReplayLease {
+        signer: issuer.signer.take().ok_or("signer")?,
+        pool: r.db.pool.clone(),
+        expires,
+    }));
+    let restarted = r.app_with(Some(bound), Some(issuer))?;
+    assert_authentication(&r.send(restarted, request.clone()).await?, attempt);
+    assert_eq!(stored().await?, before);
+    assert_eq!(r.attempts().await?, 1);
+    assert_authentication(&r.send(app, request).await?, attempt);
+    r.close().await
+}
+
+#[tokio::test]
+async fn pg_fresh_login_omits_handle_when_idle_lease_expires_after_mint() -> TestResult {
+    let r = Recovery::open().await?.ok_or("PostgreSQL required")?;
+    wait_on_insert(&r.db, false, "native_recovery_handles").await?;
+    let (_, _, family, _) = keyed_family(&r).await?;
+    let native = bound_ticket(&r, family).await?;
+    sqlx::query("UPDATE device_sessions SET idle_expires_at=floor(extract(epoch FROM clock_timestamp()))::bigint+2 WHERE id=$1")
+        .bind(family).execute(&r.db.pool).await?;
+    let raw = login3(&native, Uuid::now_v7(), None);
+    let (status, body) = admit(r.app()?, SERVICE, raw.clone()).await?;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert!(success3(&body, &raw)?.recovery.is_none());
+    assert!(r.db.ticket_used(&native).await?);
+    r.close().await
+}
+
+#[tokio::test]
+async fn pg_fresh_replay_omits_handle_when_idle_lease_expires_during_replacement() -> TestResult {
+    let r = Recovery::open().await?.ok_or("PostgreSQL required")?;
+    let (_, _, family, _) = keyed_family(&r).await?;
+    let native = bound_ticket(&r, family).await?;
+    let raw = login3(&native, Uuid::now_v7(), None);
+    let (status, body) = admit(r.app()?, SERVICE, raw.clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    let first = success3(&body, &raw)?;
+    let handle = first.recovery.ok_or("handle")?.handle;
+    wait_on_insert(&r.db, false, "native_recovery_handles").await?;
+    sqlx::query("UPDATE device_sessions SET idle_expires_at=floor(extract(epoch FROM clock_timestamp()))::bigint+2 WHERE id=$1")
+        .bind(family).execute(&r.db.pool).await?;
+    let (status, body) = admit(r.app()?, SERVICE, raw.clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    let replay = success3(&body, &raw)?;
+    assert!(replay.recovery.is_none());
+    assert_eq!(replay.grant.token, first.grant.token);
+    assert!(r.db.handle_row(&handle).await?.0.is_some());
     r.close().await
 }

@@ -21,6 +21,7 @@ use std::{
 };
 use subtle::{Choice, ConstantTimeEq};
 
+pub const ADMISSIONS_ENABLED: &str = "PORTAL_NATIVE_ADMISSIONS_ENABLED";
 const CURRENT_HASH_FILE: &str = "PORTAL_GATEWAY_TOKEN_SHA256_FILE";
 const PREVIOUS_HASH_FILE: &str = "PORTAL_GATEWAY_PREVIOUS_TOKEN_SHA256_FILE";
 
@@ -379,22 +380,28 @@ async fn revoke(State(app): State<App>, request: Request) -> Response {
 /// are configured.
 pub fn configured_router(
     db: PgPool,
+    enabled: bool,
     accounts: Arc<dyn AccountStateLookup>,
     authority: Arc<dyn AdmissionAuthority>,
     signer: Option<Arc<dyn GrantSigner>>,
     protocol3: Option<Protocol3>,
     recovery: Option<RecoveryIssuer>,
 ) -> io::Result<Router> {
-    let enabled = std::env::var("PORTAL_NATIVE_ADMISSIONS_ENABLED").is_ok_and(|v| v == "true");
-    let current = std::env::var_os(CURRENT_HASH_FILE);
-    let previous = std::env::var_os(PREVIOUS_HASH_FILE);
-    let tokens = match (
-        current.as_deref().map(Path::new),
-        previous.as_deref().map(Path::new),
-    ) {
-        (Some(current), previous) => Some(ServiceTokens::from_files(current, previous)?),
-        (None, Some(_)) => return Err(io::Error::new(io::ErrorKind::NotFound, CURRENT_HASH_FILE)),
-        (None, None) => None,
+    let tokens = if enabled {
+        let current = std::env::var_os(CURRENT_HASH_FILE);
+        let previous = std::env::var_os(PREVIOUS_HASH_FILE);
+        match (
+            current.as_deref().map(Path::new),
+            previous.as_deref().map(Path::new),
+        ) {
+            (Some(current), previous) => Some(ServiceTokens::from_files(current, previous)?),
+            (None, Some(_)) => {
+                return Err(io::Error::new(io::ErrorKind::NotFound, CURRENT_HASH_FILE));
+            }
+            (None, None) => None,
+        }
+    } else {
+        None
     };
     Ok(router(
         db,

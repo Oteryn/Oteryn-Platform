@@ -138,11 +138,20 @@ async fn check_schema_and_worker(
 }
 
 fn get(address: SocketAddr, path: &str, headers: &str) -> std::io::Result<String> {
+    exchange(address, "GET", path, headers)
+}
+
+fn exchange(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &str,
+) -> std::io::Result<String> {
     let mut connection = TcpStream::connect_timeout(&address, Duration::from_secs(2))?;
     connection.set_read_timeout(Some(Duration::from_secs(3)))?;
     write!(
         connection,
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{headers}\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{headers}\r\n"
     )?;
     let mut response = String::new();
     connection.read_to_string(&mut response)?;
@@ -269,5 +278,86 @@ async fn release_gateway_uses_the_flagged_issuer_readiness_and_times_out()
     assert!(start.elapsed() < Duration::from_secs(2));
     assert!(!check("http://example.invalid", &enabled)?.status.success());
     server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn disabled_admissions_keep_serve_available_with_stale_settings()
+-> Result<(), Box<dyn std::error::Error>> {
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let occupied = TcpListener::bind("127.0.0.1:0")?;
+    let free = TcpListener::bind("127.0.0.1:0")?;
+    let occupied_address = occupied.local_addr()?;
+    let free_address = free.local_addr()?;
+    drop(free);
+    let dir = tempfile::tempdir()?;
+    let missing = dir.path().join("missing");
+    for issuer in [free_address, occupied_address] {
+        let public = TcpListener::bind("127.0.0.1:0")?;
+        let address = public.local_addr()?;
+        drop(public);
+        let mut serve = Role(
+            Command::new(env!("CARGO_BIN_EXE_oteryn-portal"))
+                .env_clear()
+                .env("OTERYN_ENV", "testing")
+                .env("OTERYN_DATABASE_URL", &url)
+                .env("OTERYN_BIND", address.to_string())
+                .env("OTERYN_PUBLIC_ORIGIN", format!("http://{address}"))
+                .env("PORTAL_NATIVE_ADMISSION_BIND", issuer.to_string())
+                .env("PORTAL_NATIVE_ADMISSIONS_ENABLED", "false")
+                .env("PORTAL_NATIVE_ADMISSION_GRANTS_ENABLED", "true")
+                .env("PORTAL_NATIVE_PROTOCOL3_ENABLED", "true")
+                .env("PORTAL_NATIVE_RECOVERY_ENABLED", "true")
+                .env("PORTAL_GATEWAY_TOKEN_SHA256_FILE", &missing)
+                .env("PORTAL_GATEWAY_PREVIOUS_TOKEN_SHA256_FILE", &missing)
+                .env(
+                    "PORTAL_NATIVE_ADMISSION_KEY_CUSTODY_FILE",
+                    dir.path().join("custody"),
+                )
+                .env("PORTAL_NATIVE_ADMISSION_KEY_WRAPPING_KEY_FILE", &missing)
+                .env("GAME_AUTH_NATIVE_EVIDENCE_HIGH_WATER_DIRECTORY", dir.path())
+                .env("PORTAL_NATIVE_ADMISSION_CLOCK_UNCERTAINTY_SECONDS", "1")
+                .arg("serve")
+                .stdout(Stdio::null())
+                .spawn()?,
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(status) = serve.0.try_wait()? {
+                    return Err(format!("serve stopped: {status}").into());
+                }
+                if get(address, "/healthz", "")
+                    .is_ok_and(|response| response.starts_with("HTTP/1.1 200"))
+                {
+                    return Ok::<_, Box<dyn std::error::Error>>(());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await??;
+        for path in [
+            "/internal/v1/game-auth/native-admissions",
+            "/internal/v1/game-auth/native-recoveries",
+            "/internal/v1/game-auth/native-recoveries/revoke",
+        ] {
+            assert!(
+                exchange(address, "POST", path, "Content-Length: 0\r\n")?
+                    .starts_with("HTTP/1.1 404")
+            );
+            if issuer == free_address {
+                let refusal = exchange(issuer, "POST", path, "Content-Length: 0\r\n")?;
+                assert!(refusal.starts_with("HTTP/1.1 503"), "{refusal}");
+                assert!(
+                    refusal.ends_with(r#"{"error":"service_unavailable"}"#),
+                    "{refusal}"
+                );
+            }
+        }
+        if issuer == free_address {
+            assert!(get(issuer, "/health", "")?.starts_with("HTTP/1.1 200"));
+            assert!(get(issuer, "/release/health", "")?.starts_with("HTTP/1.1 404"));
+            assert!(get(issuer, "/release-protocol3/health", "")?.starts_with("HTTP/1.1 404"));
+        }
+    }
     Ok(())
 }

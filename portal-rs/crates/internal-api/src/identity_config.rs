@@ -4,6 +4,32 @@ pub enum Shape {
     Map,
     Single,
 }
+pub const RECOVERY_LOCATOR_IDENTITIES: &str = "GAME_AUTH_NATIVE_RECOVERY_LOCATOR_IDENTITIES";
+
+/// The locator route and every SAN registry use the same deployment policy.
+pub fn recovery_locator_enabled<T: AsRef<str>>(lookup: impl Fn(&str) -> Option<T>) -> bool {
+    lookup("PORTAL_NATIVE_PROTOCOL3_ENABLED")
+        .as_ref()
+        .map(AsRef::as_ref)
+        == Some("true")
+        && lookup("PORTAL_NATIVE_RECOVERY_ENABLED")
+            .as_ref()
+            .map(AsRef::as_ref)
+            == Some("true")
+        && matches!(
+            lookup("OTERYN_ENV").as_ref().map(AsRef::as_ref),
+            Some("testing" | "preprod")
+        )
+}
+
+/// The purpose binding applies only while the locator can be served.
+pub fn active_shape(key: &str, locator_enabled: bool) -> Option<Shape> {
+    if key == RECOVERY_LOCATOR_IDENTITIES && !locator_enabled {
+        return None;
+    }
+    shape(key)
+}
+
 /// Add new authentication settings here when wiring a purpose. Do not register
 /// metadata maps merely because their names end in `_IDENTITIES`.
 pub fn shape(key: &str) -> Option<Shape> {
@@ -11,7 +37,7 @@ pub fn shape(key: &str) -> Option<Shape> {
         "GAME_AUTH_CHARACTER_BOOTSTRAP_INTENT_MTLS_CLIENT_IDENTITY" => Some(Shape::Single),
         "GAME_AUTH_NATIVE_EVIDENCE_IDENTITIES" => Some(Shape::Map),
         "GAME_AUTH_NATIVE_EVIDENCE_MTLS_CLIENT_IDENTITY" => Some(Shape::Single),
-        "GAME_AUTH_NATIVE_RECOVERY_LOCATOR_IDENTITIES" => Some(Shape::Map),
+        RECOVERY_LOCATOR_IDENTITIES => Some(Shape::Map),
         "GAME_AUTH_NATIVE_RUNTIME_STATUS_IDENTITIES" => Some(Shape::Map),
         "GAME_AUTH_NATIVE_SCOPE_ASSIGNMENT_IDENTITIES" => Some(Shape::Map),
         "OTERYN_ADMIN_ANALYTICS_PEER_SAN" => Some(Shape::Single),
@@ -49,5 +75,31 @@ mod tests {
             Some(Shape::Map)
         );
         assert_eq!(shape("PORTAL_NATIVE_RECOVERY_LOCATOR_IDENTITIES"), None);
+    }
+
+    #[test]
+    fn locator_binding_requires_both_flags_and_a_qualified_environment() {
+        for env in ["testing", "preprod", "production"] {
+            for (protocol, recovery) in [("true", "false"), ("false", "true"), ("true", "true")] {
+                let enabled = recovery_locator_enabled(|key| match key {
+                    "PORTAL_NATIVE_PROTOCOL3_ENABLED" => Some(protocol),
+                    "PORTAL_NATIVE_RECOVERY_ENABLED" => Some(recovery),
+                    "OTERYN_ENV" => Some(env),
+                    _ => None,
+                });
+                assert_eq!(
+                    enabled,
+                    env != "production" && protocol == "true" && recovery == "true"
+                );
+                assert_eq!(
+                    active_shape(RECOVERY_LOCATOR_IDENTITIES, enabled),
+                    enabled.then_some(Shape::Map)
+                );
+                assert_eq!(
+                    active_shape("GAME_AUTH_NATIVE_RUNTIME_STATUS_IDENTITIES", enabled),
+                    Some(Shape::Map)
+                );
+            }
+        }
     }
 }
