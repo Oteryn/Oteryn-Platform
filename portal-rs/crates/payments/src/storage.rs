@@ -21,6 +21,7 @@ pub struct Payments<P, A> {
     provider: P,
     accounts: A,
     flags: PaymentFlags,
+    browser_topup_recovery: bool,
     browser_refunds: bool,
     native_refunds: bool,
 }
@@ -51,12 +52,14 @@ pub(crate) async fn prepare_intent_account(
 
 impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
     pub fn new(pool: PgPool, provider: P, accounts: A, flags: PaymentFlags) -> Self {
+        let browser_topup_recovery = browser_topups_enabled();
         Self {
             pool,
             provider,
             accounts,
             flags,
-            browser_refunds: browser_refunds_enabled(),
+            browser_topup_recovery,
+            browser_refunds: browser_topup_recovery && oteryn_wallet::coin_maturity_enabled(),
             native_refunds: native_test_refunds_enabled(),
         }
     }
@@ -281,8 +284,9 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
         Err(Error::IllegalTransition)
     }
 
-    /// A duplicate event is a no-op, including concurrent deliveries. Validation, state change,
-    /// invoice and outbox enqueue either all commit or all roll back.
+    /// Validation, state change, invoice and outbox enqueue commit together.
+    /// Duplicate captures can recover an interrupted browser checkout without
+    /// creating another invoice or delivery job.
     pub async fn webhook(&self, body: &[u8], signature: &[u8]) -> Result<WebhookOutcome, Error> {
         self.enabled()?;
         if body.len() > 65536 {
@@ -333,6 +337,15 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
                 .fetch_one(&mut *tx).await?;
             if !same {
                 return Err(Error::InvalidInput);
+            }
+            if self.browser_topup_recovery
+                && self.provider.name() == "test"
+                && event.state == IntentState::Succeeded
+                && IntentState::parse(row.try_get("state")?)? == IntentState::Succeeded
+                && !approved_refund_in(&mut tx, event.intent_id).await?
+            {
+                recover_dead_browser_topup(&mut tx, event.intent_id, account_id, amount, &currency)
+                    .await?;
             }
             tx.commit().await?;
             return Ok(WebhookOutcome::Replay);
@@ -419,9 +432,59 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
     }
 }
 
-fn browser_refunds_enabled() -> bool {
-    oteryn_wallet::coin_maturity_enabled()
-        && std::env::var("OTERYN_ENV").as_deref() == Ok("testing")
+/// The caller holds the intent lock shared by delivery and refunds. Repair
+/// and requeue together, once, using the original job and its wallet key.
+async fn recover_dead_browser_topup(
+    db: &mut sqlx::PgConnection,
+    intent: Uuid,
+    account: Uuid,
+    amount: i64,
+    currency: &str,
+) -> Result<(), Error> {
+    // Keep the claim counter monotonic so an expired claim cannot finish a
+    // revived job. The existing wallet worker still authorizes the credit.
+    sqlx::query(
+        "WITH dead_job AS (
+             SELECT id FROM outbox
+             WHERE kind='wallet.top_up' AND idempotency_key=$1::uuid::text
+               AND state='dead' AND attempts < 100
+               AND payload=jsonb_build_object(
+                   'intent_id',$1::uuid,'account_id',$2::uuid,'amount',$3::bigint,'currency',$4::text)
+             FOR UPDATE
+         ), linked AS (
+             UPDATE store_web_topups AS checkout
+             SET payment_intent_id=$1, updated_at=now()
+             FROM dead_job
+             WHERE checkout.intended_payment_intent_id=$1 AND checkout.payment_intent_id IS NULL
+               AND checkout.account_id=$2 AND checkout.minor_units=$3 AND checkout.currency=$4
+               AND NOT EXISTS (SELECT 1 FROM store_web_topups WHERE payment_intent_id=$1)
+               AND NOT EXISTS (SELECT 1 FROM wallet_operations WHERE id=$1)
+             RETURNING checkout.operation_id, dead_job.id AS job_id
+         ), revived AS (
+             UPDATE outbox AS job
+             SET state='pending', run_after=now(), updated_at=now(),
+                 max_attempts=LEAST(job.attempts + job.max_attempts, 100)
+             FROM linked WHERE job.id=linked.job_id
+             RETURNING job.id, linked.operation_id
+         )
+         INSERT INTO audit_log(actor,action,target,before,after,request_id)
+         SELECT NULL,'wallet.top_up.recovered',$1::uuid::text,
+                jsonb_build_object('job',id,'state','dead'),
+                jsonb_build_object('job',id,'state','pending','checkout',operation_id),
+                id
+         FROM revived",
+    )
+    .bind(intent)
+    .bind(account)
+    .bind(amount)
+    .bind(currency)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+fn browser_topups_enabled() -> bool {
+    std::env::var("OTERYN_ENV").as_deref() == Ok("testing")
         && std::env::var("OTERYN_SHOP_TEST_PAYMENTS_ENABLED").as_deref() == Ok("true")
         && std::env::var("OTERYN_WALLET_ENABLED").as_deref() == Ok("true")
 }
@@ -596,12 +659,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn verified_browser_refund_binds_receipt_and_recovers_spent_credit_as_debt()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn browser_test_pool(
+        prefix: &str,
+    ) -> Result<(PgPool, PgPool, String), Box<dyn std::error::Error>> {
         let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
         let admin = PgPool::connect(&url).await?;
-        let schema = format!("browser_reversal_{}", Uuid::now_v7().simple());
+        let schema = format!("{prefix}_{}", Uuid::now_v7().simple());
         sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await?;
@@ -622,6 +685,125 @@ mod tests {
             .connect(&url)
             .await?;
         oteryn_db::migrate(&pool).await?;
+        Ok((pool, admin, schema))
+    }
+
+    #[tokio::test]
+    async fn signed_browser_capture_replay_revives_the_original_dead_topup()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (pool, admin, schema) = browser_test_pool("browser_topup_replay").await?;
+        let provider = TestProvider::new(&[42; 32])?;
+        let mut payments = Payments::new(
+            pool.clone(),
+            provider.clone(),
+            Active,
+            PaymentFlags { enabled: true },
+        );
+        payments.browser_topup_recovery = false;
+        let payer = Uuid::now_v7();
+        let amount = Amount {
+            minor_units: 149,
+            currency: "EUR".to_owned(),
+        };
+        let intent = payments.create_intent(payer, amount.clone()).await?;
+        sqlx::query(
+            "INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,
+                 minor_units,currency,intended_payment_intent_id) VALUES($1,$2,'test-package',25,$3,$4,$1)",
+        )
+        .bind(intent.id)
+        .bind(payer)
+        .bind(amount.minor_units)
+        .bind(&amount.currency)
+        .execute(&pool)
+        .await?;
+        let mut event = PaymentEvent {
+            event_id: "test-capture".to_owned(),
+            intent_id: intent.id,
+            provider_reference: intent.provider_reference,
+            amount,
+            state: IntentState::Succeeded,
+        };
+        let body = serde_json::to_vec(&event)?;
+        let signature = provider.sign(&body)?;
+        assert_eq!(
+            payments.webhook(&body, &signature).await?,
+            WebhookOutcome::Applied
+        );
+
+        sqlx::query("UPDATE outbox SET attempts=max_attempts-1 WHERE kind='wallet.top_up'")
+            .execute(&pool)
+            .await?;
+        let original = outbox::claim(&pool, 1, 30).await?.remove(0);
+        assert!(outbox::finish(&pool, &original, Some("top-up checkout missing"), false).await?);
+        assert_eq!(
+            payments.webhook(&body, &signature).await?,
+            WebhookOutcome::Replay
+        );
+        assert!(outbox::claim(&pool, 1, 30).await?.is_empty());
+
+        payments.browser_topup_recovery = true;
+        assert!(matches!(
+            payments.webhook(&body, &[0; 32]).await,
+            Err(Error::BadSignature)
+        ));
+        event.amount.minor_units += 1;
+        let wrong = serde_json::to_vec(&event)?;
+        assert!(matches!(
+            payments.webhook(&wrong, &provider.sign(&wrong)?).await,
+            Err(Error::InvalidInput)
+        ));
+        assert!(outbox::claim(&pool, 1, 30).await?.is_empty());
+        let link: Option<Uuid> = sqlx::query_scalar(
+            "SELECT payment_intent_id FROM store_web_topups WHERE operation_id=$1",
+        )
+        .bind(intent.id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(link, None);
+
+        let (first, second) = tokio::join!(
+            payments.webhook(&body, &signature),
+            payments.webhook(&body, &signature)
+        );
+        assert_eq!(first?, WebhookOutcome::Replay);
+        assert_eq!(second?, WebhookOutcome::Replay);
+        let link: Option<Uuid> = sqlx::query_scalar(
+            "SELECT payment_intent_id FROM store_web_topups WHERE operation_id=$1",
+        )
+        .bind(intent.id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(link, Some(intent.id));
+        let revived = outbox::claim(&pool, 1, 30).await?.remove(0);
+        assert_eq!(revived.id, original.id);
+        assert_eq!(revived.payload, original.payload);
+        assert_eq!(revived.attempts, original.attempts + 1);
+        assert!(!outbox::finish(&pool, &original, None, false).await?);
+        assert!(outbox::finish(&pool, &revived, None, false).await?);
+        assert_eq!(
+            payments.webhook(&body, &signature).await?,
+            WebhookOutcome::Replay
+        );
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM invoices), (SELECT count(*) FROM outbox),
+                    (SELECT count(*) FROM audit_log WHERE action='wallet.top_up.recovered')",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(counts, (1, 1, 1));
+        assert!(outbox::claim(&pool, 1, 30).await?.is_empty());
+
+        pool.close().await;
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&admin)
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn verified_browser_refund_binds_receipt_and_recovers_spent_credit_as_debt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (pool, admin, schema) = browser_test_pool("browser_reversal").await?;
         let provider = TestProvider::new(&[42; 32])?;
         let mut payments = Payments::new(
             pool.clone(),
