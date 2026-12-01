@@ -343,7 +343,12 @@ async fn checkout_and_webhook_routes_absent_outside_testing_gate() -> TestResult
     use tower::ServiceExt;
     let pool = oteryn_db::lazy_pool("postgres://unused:unused@127.0.0.1:1/unused")?;
     for (testing, enabled) in [(false, false), (false, true), (true, false)] {
-        let app = router_for(pool.clone(), testing, enabled);
+        let app = router_for(pool.clone(), |name| match name {
+            "OTERYN_ENV" => Some(if testing { "testing" } else { "production" }.into()),
+            "OTERYN_SHOP_TEST_PAYMENTS_ENABLED" => Some(enabled.to_string()),
+            "OTERYN_SHOP_TEST_PAYMENT_KEY" => Some("checkout-route-gate-test-fixture".into()),
+            _ => None,
+        });
         for method in [axum::http::Method::GET, axum::http::Method::POST] {
             let response = app
                 .clone()
@@ -429,6 +434,283 @@ async fn test_webhook_answers_unavailable_for_storage_failure_and_bad_request_fo
         call(Some(header(provider.sign(&malformed)?)?), malformed).await,
         axum::http::StatusCode::BAD_REQUEST
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_signed_sandbox_success_defers_until_wallet_delivery_returns() -> TestResult {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use oteryn_payments::{IntentState, PaymentEvent};
+    use tower::ServiceExt;
+
+    const WORKER_SCHEMA: &str = "OTERYN_TEST_SIGNED_SANDBOX_WORKER_SCHEMA";
+    if let Ok(schema) = std::env::var(WORKER_SCHEMA) {
+        let options = std::env::var("PORTAL_TEST_DATABASE_URL")?
+            .parse::<sqlx::postgres::PgConnectOptions>()?
+            .options([("search_path", schema)]);
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_with(options)
+            .await?;
+        let worker = crate::worker::configured(pool.clone()).await?;
+        assert_eq!(worker.batch(&pool).await?, 1);
+        return Ok(());
+    }
+
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (pool, admin, schema) = database().await?.ok_or("test database required")?;
+    let account = Uuid::now_v7();
+    sqlx::query("INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale) VALUES($1,'webhook-gate@example.invalid',now(),'unused-test-hash','active','en')")
+        .bind(account).execute(&pool).await?;
+    let (cookie, csrf) = browser_session(&pool, account).await?;
+    const KEY: &str = "signed-sandbox-webhook-test-fixture";
+    let provider = TestProvider::new(KEY.as_bytes())?;
+    let app = |wallet| {
+        router_for(pool.clone(), |name| match name {
+            "OTERYN_ENV" => Some("testing".into()),
+            "OTERYN_SHOP_ENABLED"
+            | "OTERYN_SHOP_TOP_UPS_ENABLED"
+            | "OTERYN_SHOP_TEST_PAYMENTS_ENABLED"
+            | "OTERYN_PAYMENTS_ENABLED" => Some("true".into()),
+            "OTERYN_WALLET_ENABLED" => Some(if wallet { "true" } else { "false" }.into()),
+            "OTERYN_SHOP_TEST_PAYMENT_KEY" => Some(KEY.into()),
+            "OTERYN_SHOP_TOP_UP_PACKAGES" => {
+                Some(r#"[{"key":"fixture","coins":100,"minor_units":250,"currency":"PLN"}]"#.into())
+            }
+            "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.example".into()),
+            _ => None,
+        })
+        .merge(oteryn_payments::account::router(
+            pool.clone(),
+            oteryn_payments::account::Flags {
+                panel_premium_payments: true,
+            },
+        ))
+    };
+    let get = |uri: &str| {
+        Request::get(uri)
+            .header("cookie", &cookie)
+            .body(Body::empty())
+    };
+    let checkout_form = || format!("_csrf={csrf}&operation={}&package=fixture", Uuid::now_v7());
+    let start = app(true)
+        .oneshot(browser_post("/en/shop/coins", &cookie, checkout_form())?)
+        .await?;
+    assert_eq!(start.status(), StatusCode::SEE_OTHER);
+    let id = Uuid::parse_str(
+        start.headers()["location"]
+            .to_str()?
+            .rsplit('/')
+            .next()
+            .ok_or("missing intent")?,
+    )?;
+    assert_eq!(
+        start.headers()["location"],
+        format!("/en/shop/test-checkout/{id}")
+    );
+    // Exercise a pending checkout still linked via the original column.
+    sqlx::query(
+        "UPDATE store_web_topups SET intended_payment_intent_id=NULL WHERE payment_intent_id=$1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await?;
+    let reference =
+        sqlx::query_scalar("SELECT provider_reference FROM payment_intents WHERE id=$1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await?;
+    let event = PaymentEvent {
+        event_id: "wallet-gate-success".into(),
+        intent_id: id,
+        provider_reference: reference,
+        amount: Amount {
+            minor_units: 250,
+            currency: "PLN".into(),
+        },
+        state: IntentState::Succeeded,
+    };
+    let body = serde_json::to_vec(&event)?;
+    let signature = provider.sign(&body)?;
+    let webhook = |body: &[u8], signature: &[u8]| {
+        Request::post("/__test/payments/webhook")
+            .header("x-test-payment-signature", STANDARD.encode(signature))
+            .body(Body::from(body.to_vec()))
+    };
+    let snapshot = || async {
+        sqlx::query_as::<_, (String, i64, i64, i64, i64)>(
+            "SELECT state,
+             (SELECT count(*) FROM payment_events WHERE intent_id=$1),
+             (SELECT count(*) FROM invoices WHERE intent_id=$1),
+             (SELECT count(*) FROM outbox WHERE kind='wallet.top_up' AND idempotency_key=$1::uuid::text),
+             (SELECT count(*) FROM wallet_entries WHERE operation_id=$1)
+             FROM payment_intents WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+    };
+    let off = app(false);
+    let mut mismatch = event.clone();
+    mismatch.amount.minor_units += 1;
+    let mismatch = serde_json::to_vec(&mismatch)?;
+    for request in [
+        webhook(&body, &[0; 32])?,
+        webhook(&mismatch, &provider.sign(&mismatch)?)?,
+    ] {
+        assert_eq!(
+            off.clone().oneshot(request).await?.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    for _ in 0..2 {
+        let response = off.clone().oneshot(webhook(&body, &signature)?).await?;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(snapshot().await?, ("pending".into(), 0, 0, 0, 0));
+    }
+    for (lang, pending_payment) in [("en", "Pending"), ("pl", "Oczekująca")] {
+        let checkout = format!("/{lang}/shop/test-checkout/{id}");
+        let coins = format!("/{lang}/shop/coins");
+        for request in [
+            get(&checkout)?,
+            browser_post(&checkout, &cookie, format!("_csrf={csrf}&action=pay"))?,
+        ] {
+            assert_eq!(
+                off.clone().oneshot(request).await?.status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        assert_eq!(
+            off.clone()
+                .oneshot(browser_post(&coins, &cookie, checkout_form())?)
+                .await?
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let status = off
+            .clone()
+            .oneshot(get(&format!("{coins}?checkout={id}"))?)
+            .await?;
+        assert_eq!(status.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(status.into_body(), 65536).await?.to_vec())?;
+        let pending = if lang == "en" {
+            "Choose a test payment result."
+        } else {
+            "Wybierz wynik płatności testowej."
+        };
+        assert!(html.contains(pending));
+        assert!(!html.contains(&format!("action=\"{coins}\"")));
+        assert!(!html.contains(&checkout));
+
+        let payments = off
+            .clone()
+            .oneshot(get(&format!("/{lang}/panel/payments"))?)
+            .await?;
+        assert_eq!(payments.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(payments.into_body(), 65536).await?.to_vec())?;
+        assert!(html.contains(pending_payment));
+        assert!(html.contains(&id.to_string()));
+        assert!(!html.contains("/panel/payments/receipts/"));
+    }
+    drop(off);
+    let intents: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM payment_intents WHERE account_id=$1")
+            .bind(account)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(intents, 1);
+
+    let on = app(true);
+    for lang in ["en", "pl"] {
+        let checkout = on
+            .clone()
+            .oneshot(get(&format!("/{lang}/shop/test-checkout/{id}"))?)
+            .await?;
+        assert_eq!(checkout.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(checkout.into_body(), 65536).await?.to_vec())?;
+        assert!(html.contains("value=\"pay\""));
+    }
+    for _ in 0..2 {
+        let response = on.clone().oneshot(webhook(&body, &signature)?).await?;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(snapshot().await?, ("succeeded".into(), 1, 1, 1, 0));
+    }
+    let receipt: Uuid = sqlx::query_scalar("SELECT id FROM invoices WHERE intent_id=$1")
+        .bind(id)
+        .fetch_one(&pool)
+        .await?;
+    for retry in [false, true] {
+        // Run delivery in a separate process, including outbox acknowledgement.
+        if retry {
+            sqlx::query("UPDATE outbox SET state='pending',run_after=now(),leased_until=NULL WHERE kind='wallet.top_up' AND idempotency_key=$1")
+                .bind(id.to_string()).execute(&pool).await?;
+        }
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "shop_web::tests::postgres_signed_sandbox_success_defers_until_wallet_delivery_returns", "--nocapture"])
+            .env_clear()
+            .env(WORKER_SCHEMA, &schema)
+            .env("PORTAL_TEST_DATABASE_URL", std::env::var("PORTAL_TEST_DATABASE_URL")?)
+            .env("OTERYN_ENV", "testing")
+            .env("OTERYN_PAYMENTS_ENABLED", "true")
+            .env("OTERYN_WALLET_ENABLED", "true")
+            .status()?;
+        assert!(status.success());
+        let job_state: String = sqlx::query_scalar(
+            "SELECT state FROM outbox WHERE kind='wallet.top_up' AND idempotency_key=$1",
+        )
+        .bind(id.to_string())
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(job_state, "done");
+        assert_eq!(snapshot().await?, ("succeeded".into(), 1, 1, 1, 1));
+    }
+    let credited: i64 = sqlx::query_scalar(
+        "SELECT available_delta FROM wallet_entries WHERE account_id=$1 AND operation_id=$2",
+    )
+    .bind(account)
+    .bind(id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(credited, 100);
+    for (lang, credited) in [
+        ("en", "Payment accepted; coins have been credited."),
+        ("pl", "Płatność przyjęta, coiny zostały zaksięgowane."),
+    ] {
+        for (path, expected) in [
+            (
+                format!("/{lang}/shop/coins?checkout={id}"),
+                credited.to_owned(),
+            ),
+            (
+                format!("/{lang}/shop/history"),
+                format!("data-wallet-operation=\"{id}\""),
+            ),
+            (
+                format!("/{lang}/panel/payments"),
+                format!("/{lang}/panel/payments/receipts/{receipt}"),
+            ),
+            (
+                format!("/{lang}/panel/payments/receipts/{receipt}"),
+                id.to_string(),
+            ),
+        ] {
+            let response = on.clone().oneshot(get(&path)?).await?;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+            assert!(html.contains(&expected), "{path} should contain {expected}");
+        }
+    }
+    let replay = app(false).oneshot(webhook(&body, &signature)?).await?;
+    assert_eq!(replay.status(), StatusCode::NO_CONTENT);
+    assert_eq!(snapshot().await?, ("succeeded".into(), 1, 1, 1, 1));
+
+    drop(on);
+    pool.close().await;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
+    admin.close().await;
     Ok(())
 }
 

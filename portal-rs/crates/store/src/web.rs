@@ -246,7 +246,7 @@ pub fn configured_router_with_topups(pool: PgPool, topups: Option<Arc<dyn TopUps
     configured_router_from_lookup(pool, topups, |name| std::env::var(name).ok())
 }
 
-fn configured_router_from_lookup(
+pub fn configured_router_from_lookup(
     pool: PgPool,
     topups: Option<Arc<dyn TopUps>>,
     get: impl Fn(&str) -> Option<String>,

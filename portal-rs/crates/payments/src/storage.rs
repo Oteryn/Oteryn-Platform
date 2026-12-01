@@ -21,6 +21,7 @@ pub struct Payments<P, A> {
     provider: P,
     accounts: A,
     flags: PaymentFlags,
+    wallet_delivery_enabled: bool,
     browser_refunds: bool,
     native_refunds: bool,
 }
@@ -56,9 +57,16 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             provider,
             accounts,
             flags,
+            wallet_delivery_enabled: true,
             browser_refunds: browser_refunds_enabled(),
             native_refunds: native_test_refunds_enabled(),
         }
+    }
+
+    /// Bind success settlement to the caller's wallet delivery configuration.
+    pub fn with_wallet_delivery_enabled(mut self, enabled: bool) -> Self {
+        self.wallet_delivery_enabled = enabled;
+        self
     }
 
     fn enabled(&self) -> Result<(), Error> {
@@ -352,6 +360,10 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             Err(_) => return Err(Error::Unavailable),
         }
         if event.state == IntentState::Succeeded {
+            if !self.wallet_delivery_enabled {
+                // Roll back the fresh event with settlement so the sender can retry it.
+                return Err(Error::Unavailable);
+            }
             let coins: Option<i64> = sqlx::query_scalar(
                 "SELECT coins FROM store_web_topups WHERE COALESCE(payment_intent_id,intended_payment_intent_id)=$1 AND account_id=$2 FOR SHARE",
             )
