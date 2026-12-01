@@ -88,10 +88,13 @@ async fn postgres_sudo_rotation_csrf_refusal_and_expiry() -> Result<(), Box<dyn 
         }),
     };
     let cookie = format!("{}={raw}", session::COOKIE_NAME);
-    let disabled = router(Credentials {
-        enabled: false,
-        ..service.clone()
-    });
+    let disabled = router(
+        Credentials {
+            enabled: false,
+            ..service.clone()
+        },
+        false,
+    );
     for prefix in ["", "/pl", "/en"] {
         let path = format!("{prefix}/account/security/native-devices");
         for method in ["GET", "POST"] {
@@ -102,7 +105,7 @@ async fn postgres_sudo_rotation_csrf_refusal_and_expiry() -> Result<(), Box<dyn 
             assert_eq!(response.status(), StatusCode::NOT_FOUND);
         }
     }
-    let app = router(service.clone());
+    let app = router(service.clone(), false);
     let malformed = "/en/account/sudo?return_to=https%3A%2F%2Fexample.invalid";
     for method in ["GET", "POST"] {
         let response = app
@@ -239,7 +242,7 @@ async fn postgres_sudo_rotation_csrf_refusal_and_expiry() -> Result<(), Box<dyn 
         StatusCode::TOO_MANY_REQUESTS
     );
     service.revoker = Arc::new(TestRevoker);
-    let success = router(service);
+    let success = router(service, false);
     // A breached new password is refused with its own message and changes nothing.
     let response = success.clone().oneshot(request("POST","/en/password/change",&rotated,&next_csrf,"current_password=test+password&password=breached+password&password_confirmation=breached+password")?).await?;
     assert_eq!(response.status(), StatusCode::FOUND);
@@ -377,7 +380,7 @@ async fn audit02_sudo_uses_one_connection_and_preserves_retry_after()
                 .map_err(|e| e.to_string())?,
         ),
     };
-    let app = router(service);
+    let app = router(service, false);
     let cookie = format!("{}={raw}", session::COOKIE_NAME);
     let response = tokio::time::timeout(
         std::time::Duration::from_secs(3),
@@ -471,7 +474,7 @@ async fn audit02_sudo_succeeds_when_sixteen_requests_fill_pool()
                 .map_err(|e| e.to_string())?,
         ),
     };
-    let app = router(service);
+    let app = router(service, false);
     let password = oteryn_identity::password::hash("test password")?;
     let mut requests = Vec::new();
     for n in 1..=16 {
@@ -547,7 +550,7 @@ async fn audit3_sudo_trusted_proxy_shares_client_security_budget()
         .execute(&db.pool)
         .await?;
     sqlx::query("INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count) SELECT limiter_name,key_hash,window_start+interval '60 seconds',count FROM web_rate_limits ON CONFLICT DO NOTHING").execute(&db.pool).await?;
-    let app = router(service).layer(Extension(limiter));
+    let app = router(service, false).layer(Extension(limiter));
     for (method, path, body) in [
         ("POST", "/en/account/sudo", "current_password=wrong"),
         ("POST", "/en/password/change", "current_password=wrong"),
@@ -578,4 +581,187 @@ async fn audit3_sudo_trusted_proxy_shares_client_security_budget()
         started.elapsed()
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn closure_sudo_works_without_credentials_for_intake_and_pending_cancellation()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::account_lifecycle_http;
+    use oteryn_identity::termination::{self, Terminations};
+
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let mut service = configured_service(pool.clone()).ok_or("credentials service unavailable")?;
+    service.enabled = false;
+    let closure_path = "/en/account/privacy/delete";
+    let sudo_path = "/en/account/sudo?return_to=closure";
+    let csrf = "b".repeat(64);
+
+    for intake in [true, false] {
+        let account: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+             VALUES($1,$2,'active','en',now()) RETURNING id",
+        )
+        .bind(format!("closure-sudo-{intake}@example.test"))
+        .bind(oteryn_identity::password::hash("test password")?)
+        .fetch_one(pool)
+        .await?;
+        let raw = oteryn_identity::mfa::random_token()?;
+        let hash = Sha256::digest(raw.as_bytes()).to_vec();
+        sqlx::query(
+            "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+             VALUES($1,$2,$3,'closure sudo',now()+interval '1 hour',now()+interval '1 day')",
+        )
+        .bind(&hash)
+        .bind(account)
+        .bind(&csrf)
+        .execute(pool)
+        .await?;
+        let cookie = format!("{}={raw}", session::COOKIE_NAME);
+        let terminations = Terminations::new(
+            pool.clone(),
+            termination::Config {
+                enabled: intake,
+                ..Default::default()
+            },
+            Arc::new(account_lifecycle_http::TerminationBoundary),
+        )?;
+        let app = router(service.clone(), intake).merge(account_lifecycle_http::router(
+            pool.clone(),
+            terminations.clone(),
+            intake,
+        ));
+
+        if !intake {
+            for (method, path, body) in [
+                ("GET", closure_path, ""),
+                ("GET", sudo_path, ""),
+                ("POST", sudo_path, "current_password=test+password"),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(request(method, path, &cookie, &csrf, body)?)
+                    .await?;
+                assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
+            }
+            sqlx::query(
+                "INSERT INTO account_terminations(account_id,scheduled_for)
+                 VALUES($1,now()+interval '7 days')",
+            )
+            .bind(account)
+            .execute(pool)
+            .await?;
+        }
+
+        let response = app
+            .clone()
+            .oneshot(request("GET", sudo_path, &cookie, &csrf, "")?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK, "closure sudo GET");
+
+        let page = app
+            .clone()
+            .oneshot(request("GET", closure_path, &cookie, &csrf, "")?)
+            .await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = axum::body::to_bytes(page.into_body(), 65536).await?;
+        assert!(std::str::from_utf8(&html)?.contains(&format!("href=\"{sudo_path}\"")));
+
+        for (method, path, proof, body, expected) in [
+            (
+                "GET",
+                "/en/password/change",
+                csrf.as_str(),
+                "",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "GET",
+                "/en/account/sudo?return_to=export",
+                csrf.as_str(),
+                "",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "POST",
+                "/en/account/sudo?return_to=export",
+                csrf.as_str(),
+                "current_password=test+password",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "POST",
+                sudo_path,
+                "",
+                "current_password=test+password",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "POST",
+                sudo_path,
+                csrf.as_str(),
+                "current_password=wrong",
+                StatusCode::FOUND,
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(request(method, path, &cookie, proof, body)?)
+                .await?;
+            assert_eq!(response.status(), expected, "{method} {path}");
+            if body == "current_password=wrong" {
+                assert_eq!(response.headers()[header::LOCATION], sudo_path);
+            }
+        }
+
+        let unconfirmed: bool =
+            sqlx::query_scalar("SELECT sudo_until IS NULL FROM web_sessions WHERE id_hash=$1")
+                .bind(&hash)
+                .fetch_one(pool)
+                .await?;
+        assert!(unconfirmed);
+        let response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                sudo_path,
+                &cookie,
+                &csrf,
+                "current_password=test+password",
+            )?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(response.headers()[header::LOCATION], closure_path);
+        let (confirmed, next_csrf): (bool, String) = sqlx::query_as(
+            "SELECT sudo_until>clock_timestamp() AND id_hash<>$2, csrf_token
+             FROM web_sessions WHERE account_id=$1",
+        )
+        .bind(account)
+        .bind(&hash)
+        .fetch_one(pool)
+        .await?;
+        assert!(confirmed);
+        assert_ne!(next_csrf, csrf);
+        if !intake {
+            let rotated = response.headers()[header::SET_COOKIE]
+                .to_str()?
+                .split(';')
+                .next()
+                .ok_or("missing rotated session cookie")?;
+            let mut cancellation = request(
+                "POST",
+                "/en/account/privacy/delete/cancel",
+                rotated,
+                "",
+                &format!("_csrf={next_csrf}&current_password=test+password"),
+            )?;
+            cancellation.headers_mut().remove("x-csrf-token");
+            let response = app.oneshot(cancellation).await?;
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            assert!(!terminations.has_pending(account).await?);
+        }
+    }
+    db.close().await
 }

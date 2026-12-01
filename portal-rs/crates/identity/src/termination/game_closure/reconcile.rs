@@ -187,7 +187,18 @@ impl GameBoundary {
         .ok_or(Error::UnknownState)?;
         let intent = Intent::parse(&retained.intent)?;
         let receipt = Receipt::parse(&retained.receipt)?;
-        receipt.bind(&intent, current)?;
+        let decided_generation = wire::number(&receipt.recovery_generation, true)?;
+        let historical_close = work.resolution.is_none()
+            && receipt.outcome == "COMMITTED"
+            && decided_generation < current;
+        receipt.bind(
+            &intent,
+            if historical_close {
+                decided_generation
+            } else {
+                current
+            },
+        )?;
         let result = receipt.result_data.as_ref().ok_or(Error::UnknownState)?;
         if digest(&retained.intent) != retained.intent_sha256
             || digest(&retained.receipt) != retained.receipt_sha256
@@ -223,10 +234,24 @@ impl GameBoundary {
             return Err(Error::UnknownState);
         }
         let projection = Projection::parse(&raw)?;
-        require_matching_projection(&projection, &wm, &receipt, result, &retained.receipt_sha256)?;
+        require_matching_projection(
+            &projection,
+            &wm,
+            &receipt,
+            result,
+            &retained.receipt_sha256,
+            historical_close,
+        )?;
         if work.resolution.is_none() {
-            self.require_detached_portfolio(tx, work.account_id, &receipt, result, now)
-                .await?;
+            self.require_detached_portfolio(
+                tx,
+                work.account_id,
+                &receipt,
+                result,
+                now,
+                historical_close,
+            )
+            .await?;
         }
         Ok(json!({
             "operation_id": operation,
@@ -275,12 +300,16 @@ pub(super) fn require_matching_projection(
     receipt: &Receipt,
     result: &wire::ClosureResult,
     receipt_hash: &[u8],
+    historical_close: bool,
 ) -> Result<()> {
     let record = projection.closures.first().ok_or(Error::UnknownState)?;
     let observed = wire::number(&projection.source_observed_at, false)?;
     if projection.account_id != result.account_id
         || projection.source_authority != wm.source_authority
         || projection.projection_epoch != wm.projection_epoch
+        || (historical_close
+            && wire::number(&projection.projection_epoch, true)?
+                <= wire::number(&result.projection_epoch, true)?)
         || observed > wire::number(&wm.complete_through, false)?
         || observed < wire::number(&receipt.decided_at, false)?
         || record.termination_id != result.termination_id

@@ -186,6 +186,8 @@ pub fn overview_actions(
         .entries
 }
 
+pub const GAME_ENFORCEMENT_CONFIRMATION: &str = "admin/moderation/enforcement/confirm";
+
 #[derive(Clone, Copy, Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SudoReturn {
@@ -228,7 +230,7 @@ impl SudoReturn {
     pub fn sudo_path(self, lang: &str) -> String {
         match self {
             Self::StaffRoles => format!("/{lang}/admin/roles/confirm"),
-            Self::StaffEnforcement => format!("/{lang}/admin/moderation/enforcement/confirm"),
+            Self::StaffEnforcement => format!("/{lang}/{GAME_ENFORCEMENT_CONFIRMATION}"),
             _ => format!("/{lang}/account/sudo{}", self.query()),
         }
     }
@@ -285,6 +287,7 @@ mod tests {
         for value in [
             "",
             "unknown",
+            "staffgameenforcement",
             "/account",
             "//example.invalid",
             "https://example.invalid",

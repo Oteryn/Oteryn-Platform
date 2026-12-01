@@ -10,6 +10,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
+use oteryn_identity::navigation::SudoReturn;
 use oteryn_web::session::{BrowserSession, SessionMutationDeadline, with_post_deadline};
 use std::sync::Arc;
 
@@ -1044,7 +1045,7 @@ struct GameSanctionForm<'a> {
 
 impl GameSanctionForm<'_> {
     fn confirmation_path(&self) -> String {
-        oteryn_identity::navigation::SudoReturn::StaffEnforcement.sudo_path(self.lang)
+        SudoReturn::StaffEnforcement.sudo_path(self.lang)
     }
 
     fn t(&self, key: &str) -> String {
@@ -1171,6 +1172,25 @@ async fn change<A: AccountStateReader, B: Backend>(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn game_sanction_form_links_to_localized_staff_confirmation() -> askama::Result<()> {
+        for lang in ["en", "pl"] {
+            let rendered = GameSanctionForm {
+                lang,
+                path: base(Area::Enforcement),
+                request_key: Uuid::now_v7(),
+                version: 1,
+                profiles: &[GameSanctionProfile::Mute],
+                csrf: "test-csrf",
+            }
+            .render()?;
+            assert!(rendered.contains(&format!(
+                "href=\"/{lang}/admin/moderation/enforcement/confirm\""
+            )));
+        }
+        Ok(())
+    }
     #[test]
     fn browser_form_decodes_and_rejects_unknown_fields() {
         let input: Input = serde_urlencoded::from_str(

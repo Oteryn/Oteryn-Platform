@@ -48,7 +48,7 @@ async fn browser_export_mounting_is_independent_of_password_confirmation() -> Te
         (true, true, true),
     ] {
         assert_eq!(
-            router(
+            configured_router(
                 pool.clone(),
                 ExportConfig { enabled },
                 password_confirmation
@@ -61,21 +61,95 @@ async fn browser_export_mounting_is_independent_of_password_confirmation() -> Te
 }
 
 #[tokio::test]
-async fn configured_export_requires_mounted_password_confirmation() -> TestResult {
+async fn disabled_browser_export_routes_return_not_found() -> TestResult {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
     let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
-    for enabled in [false, true] {
-        for password_confirmation in [false, true] {
-            assert_eq!(
-                configured_router(
-                    pool.clone(),
-                    ExportConfig { enabled },
-                    password_confirmation
-                )
-                .has_routes(),
-                enabled && password_confirmation,
-            );
+    for password_confirmation in [false, true] {
+        let app = configured_router(pool.clone(), ExportConfig::default(), password_confirmation);
+        for locale in ["en", "pl"] {
+            for method in ["GET", "POST"] {
+                let request = Request::builder()
+                    .method(method)
+                    .uri(format!("/{locale}/account/privacy/export"))
+                    .body(Body::empty())?;
+                assert_eq!(
+                    app.clone().oneshot(request).await?.status(),
+                    StatusCode::NOT_FOUND
+                );
+            }
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_browser_export_without_password_confirmation() -> TestResult {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let (pool, admin, schema) = deadline_database::database(&url).await?;
+    let (owner, token) = journal_owner(&pool, "browser-export-owner", 'a').await?;
+    let app = configured_router(pool.clone(), ExportConfig { enabled: true }, false);
+    let cookie = format!("__Host-oteryn_session={token}");
+    let get = |locale: &str, query: &str| {
+        Request::get(format!("/{locale}/account/privacy/export{query}"))
+            .header(header::COOKIE, &cookie)
+            .header(header::ACCEPT, "text/html")
+            .header("sec-fetch-site", "same-origin")
+            .body(Body::empty())
+    };
+    let peer = ConnectInfo("192.0.2.1:1000".parse::<SocketAddr>()?);
+    let post = |form: String| {
+        Request::post("/en/account/privacy/export")
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .extension(peer)
+            .body(Body::from(form))
+    };
+    let csrf = "c".repeat(64);
+    for locale in ["en", "pl"] {
+        let response = app.clone().oneshot(get(locale, "")?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+        assert!(html.contains(&format!("name=\"_csrf\" value=\"{csrf}\"")));
+    }
+
+    let refused = app.clone().oneshot(post(String::new())?).await?;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert!(!refused.headers().contains_key(header::CONTENT_DISPOSITION));
+
+    let form = format!("_csrf={csrf}");
+    let download = app.clone().oneshot(post(form.clone())?).await?;
+    assert_eq!(download.status(), StatusCode::OK);
+    assert_eq!(
+        download.headers()[header::CONTENT_DISPOSITION],
+        "attachment; filename=\"account-data.json\""
+    );
+    let document: Value =
+        serde_json::from_slice(&to_bytes(download.into_body(), 1024 * 1024).await?)?;
+    assert_eq!(document["account"]["id"], owner.to_string());
+
+    sqlx::query("UPDATE web_sessions SET sudo_until=now()-interval '1 minute' WHERE account_id=$1")
+        .bind(owner)
+        .execute(&pool)
+        .await?;
+    for locale in ["en", "pl"] {
+        for query in ["", "?start=true"] {
+            let refused = app.clone().oneshot(get(locale, query)?).await?;
+            assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+            assert!(!refused.headers().contains_key(header::LOCATION));
+        }
+    }
+    let refused = app.oneshot(post(form)?).await?;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert!(!refused.headers().contains_key(header::CONTENT_DISPOSITION));
+    deadline_database::close(pool, admin, schema).await?;
     Ok(())
 }
 

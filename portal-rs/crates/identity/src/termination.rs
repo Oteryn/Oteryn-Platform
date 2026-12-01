@@ -208,8 +208,8 @@ async fn check_role_survivors(
 }
 
 /// Read the same open lifecycle record that the closure page uses.
-pub async fn pending_closure(
-    pool: &PgPool,
+pub async fn pending_closure<'a>(
+    db: impl sqlx::PgExecutor<'a>,
     account: Uuid,
 ) -> std::result::Result<bool, sqlx::Error> {
     sqlx::query_scalar(
@@ -217,7 +217,7 @@ pub async fn pending_closure(
          WHERE account_id=$1 AND cancelled_at IS NULL AND finalized_at IS NULL)",
     )
     .bind(account)
-    .fetch_one(pool)
+    .fetch_one(db)
     .await
 }
 
@@ -234,11 +234,6 @@ impl Terminations {
     }
     pub async fn has_pending(&self, account: AccountId) -> Result<bool> {
         Ok(pending_closure(&self.pool, account).await?)
-    }
-    /// A pending owner can open the cancellation page when intake is paused.
-    pub async fn deletion_page(&self, account: AccountId) -> Result<Option<bool>> {
-        let pending = self.has_pending(account).await?;
-        Ok((pending || self.accepts_requests()).then_some(pending))
     }
     fn enabled(&self) -> Result<()> {
         if !self.config.enabled {

@@ -9,7 +9,10 @@ use sqlx::{
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// Embedded migrations from `portal-rs/migrations`.
+mod display_name_cutover;
+
+/// Embedded migrations from `portal-rs/migrations`. Use [`migrate`] to apply
+/// them with the upgrade guards on an existing database.
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
 
 /// Creates a lazily connecting pool, so the web process starts without a reachable database.
@@ -223,6 +226,12 @@ pub async fn migrate(pool: &PgPool) -> Result<(), MigrateError> {
             }
             None => {}
         }
+    }
+    if !applied
+        .iter()
+        .any(|migration| migration.version == display_name_cutover::CANONICAL_DISPLAY_NAME)
+    {
+        display_name_cutover::apply(connection, &migrator).await?;
     }
     migrator.run_direct(None, connection, false).await?;
     connection.unlock().await?;

@@ -212,8 +212,10 @@ fn staff_return_path_stays_inside_admin_after_url_normalization() {
         "/admin",
         "/admin/roles?view=active",
         "/admin/items/caf%C3%A9",
+        "/pl/admin/roles/confirm",
+        "/en/admin/roles/confirm?view=active",
     ] {
-        assert_eq!(admin_return_path(target), Some(target));
+        assert_eq!(admin_return_path(target), Some(target), "{target}");
     }
     for target in [
         "/en/",
@@ -229,6 +231,13 @@ fn staff_return_path_stays_inside_admin_after_url_normalization() {
         r"/admin/..\en/",
         "/admin#fragment",
         "/admin/ bad",
+        "/en/admin/roles",
+        "/fr/admin/roles/confirm",
+        "/pl/admin/roles/confirm/",
+        "https://staff.example.test/en/admin/roles/confirm",
+        "//outside.example.test/pl/admin/roles/confirm",
+        "/en/admin/roles/../roles/confirm",
+        "/pl/admin/roles/%2e%2e/roles/confirm",
     ] {
         assert_eq!(admin_return_path(target), None, "{target}");
     }
@@ -496,6 +505,39 @@ async fn database_navigation_authorization_csrf_and_owner() {
         .unwrap();
     oteryn_db::migrate(&pool).await.unwrap();
     portal_identity_lifecycle(&pool).await;
+    let confirmation = configured_guard_from(
+        Router::new().route(
+            "/{locale}/admin/roles/confirm",
+            get(|| async { StatusCode::OK }),
+        ),
+        pool.clone(),
+        Permission::GrantRoles,
+        &|key| match key {
+            "OTERYN_ADMIN_PANEL" => Some("true".into()),
+            "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+            _ => None,
+        },
+    )
+    .unwrap();
+    let stale_cookie = format!("{}={}", oteryn_web::session::COOKIE_NAME, "0".repeat(64));
+    for locale in ["pl", "en"] {
+        let response = confirmation
+            .clone()
+            .oneshot(
+                Request::get(format!("/{locale}/admin/roles/confirm"))
+                    .header(header::HOST, "staff.test")
+                    .header(header::COOKIE, &stale_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            format!("/login?next=%2F{locale}%2Fadmin%2Froles%2Fconfirm"),
+        );
+    }
     let actor = Uuid::now_v7();
     sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'synthetic','active','en',now())")
         .bind(actor).bind(format!("{actor}@example.test")).execute(&pool).await.unwrap();

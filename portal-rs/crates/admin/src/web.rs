@@ -263,31 +263,19 @@ pub fn configured_guard_from(
     configured_guard_with_permissions(routes, pool, &[permission], lookup)
 }
 
-/// Guard the staff password confirmation with the permissions required for Support issuance.
+/// Protect game sanction confirmation with the permissions required for Support issuance.
 pub fn configured_enforcement_confirmation_guard(
     routes: Router,
     pool: PgPool,
 ) -> Result<Router, Box<dyn std::error::Error>> {
-    let identity = PortalIdentity::configured(pool.clone());
-    let auth = Authorizer::new(pool.clone(), identity.clone()).with_game_flags(
-        crate::rbac::GamePermissionFlags {
-            enabled: true,
-            deploy: false,
-        },
-    );
-    Ok(guarded_with_authorizer(
-        routes,
-        pool,
-        PanelConfig::configured()?,
-        identity,
-        auth,
-        &[
-            Permission::ManageSupportEnforcement,
-            Permission::GameSanctionRead,
-            Permission::GameSanctionEnforce,
-        ],
-    ))
+    configured_guard_all(routes, pool, GAME_ENFORCEMENT_CONFIRMATION_PERMISSIONS)
 }
+
+const GAME_ENFORCEMENT_CONFIRMATION_PERMISSIONS: &[Permission] = &[
+    Permission::ManageSupportEnforcement,
+    Permission::GameSanctionRead,
+    Permission::GameSanctionEnforce,
+];
 
 /// Bound the preliminary session check for a native media form. The normal
 /// staff guard still validates the full CSRF token and audits rejected writes.
@@ -403,8 +391,10 @@ fn configured_guard_with_permissions(
     let identity = PortalIdentity::configured_from(pool.clone(), lookup);
     let auth = Authorizer::new(pool.clone(), identity.clone()).with_game_flags(
         crate::rbac::GamePermissionFlags {
-            enabled: permissions == [Permission::GameWorldRead]
-                && lookup("OTERYN_ADMIN_CONSOLE").as_deref() == Some("true"),
+            enabled: (permissions == [Permission::GameWorldRead]
+                && lookup("OTERYN_ADMIN_CONSOLE").as_deref() == Some("true"))
+                || (permissions == GAME_ENFORCEMENT_CONFIRMATION_PERMISSIONS
+                    && lookup("PORTAL_GAME_ENFORCEMENT_ENABLED").as_deref() == Some("true")),
             deploy: false,
         },
     );
@@ -736,7 +726,7 @@ pub(crate) async fn host_guard(
     }
     response
 }
-/// Accept only origin-relative admin paths that stay under /admin after URL normalization.
+/// Accept origin-relative paths under `/admin` and localized staff role confirmation routes.
 pub fn admin_return_path(target: &str) -> Option<&str> {
     // Keep the session value within its storage budget even after JSON escaping.
     if target.len() > 4096
@@ -749,7 +739,11 @@ pub fn admin_return_path(target: &str) -> Option<&str> {
     let path = uri.path();
     if uri.scheme().is_some()
         || uri.authority().is_some()
-        || !(path == "/admin" || path.starts_with("/admin/"))
+        || !(path.starts_with("/admin/")
+            || matches!(
+                path,
+                "/admin" | "/en/admin/roles/confirm" | "/pl/admin/roles/confirm"
+            ))
     {
         return None;
     }

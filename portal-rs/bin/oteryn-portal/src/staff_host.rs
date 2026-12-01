@@ -2,7 +2,7 @@
 use axum::{
     Router,
     extract::{Request, State},
-    http::{Method, StatusCode},
+    http::{Method, StatusCode, Uri},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
 };
@@ -12,6 +12,7 @@ use oteryn_web::{
     chrome::Shell,
     csrf::CsrfConfig,
     session::{BrowserSession, SessionKey},
+    staff_host::canonical_authority,
 };
 use serde::Deserialize;
 
@@ -31,22 +32,28 @@ struct LoginQuery {
 pub(crate) fn configured(app: Router) -> Result<Router, Box<dyn std::error::Error>> {
     let config = PanelConfig::configured()?;
     let public = std::env::var("OTERYN_PUBLIC_ORIGIN").ok();
-    if shares_public_host(&config.host, public.as_deref()) {
-        // The panel on the public host is not a dedicated staff host.
-        return Ok(app);
-    }
-    Ok(layer(app, config))
+    Ok(layer(app, config, public.as_deref()))
 }
 
 fn shares_public_host(host: &str, public_origin: Option<&str>) -> bool {
-    public_origin
-        .and_then(|origin| origin.split_once("://"))
-        .map(|(_, authority)| authority.trim_end_matches('/'))
-        .is_some_and(|authority| !host.is_empty() && authority.eq_ignore_ascii_case(host))
+    // Uri discards fragments when parsing, so reject those from the raw origin.
+    let Some(origin) = public_origin
+        .filter(|origin| !origin.contains('#'))
+        .and_then(|origin| origin.parse::<Uri>().ok())
+    else {
+        return false;
+    };
+    matches!(origin.scheme_str(), Some("https" | "http"))
+        && origin.path() == "/"
+        && origin.query().is_none()
+        && origin
+            .authority()
+            .and_then(|authority| canonical_authority(authority.as_str()))
+            .is_some_and(|authority| authority.eq_ignore_ascii_case(host))
 }
 
-fn layer(app: Router, config: PanelConfig) -> Router {
-    if !config.admin_panel {
+fn layer(app: Router, config: PanelConfig, public_origin: Option<&str>) -> Router {
+    if !config.admin_panel || shares_public_host(&config.host, public_origin) {
         return app;
     }
     app.layer(middleware::from_fn_with_state(config, boundary))
