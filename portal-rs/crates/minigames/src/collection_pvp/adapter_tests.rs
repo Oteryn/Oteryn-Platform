@@ -116,6 +116,15 @@ async fn publish_cut(pool: &PgPool, owner: Uuid) -> TestResult<Uuid> {
 #[tokio::test]
 async fn postgres_t90_decks_complete_tournament_only_with_current_eligible_evidence() -> TestResult
 {
+    journal_test_database(play_tournament).await
+}
+
+#[tokio::test]
+async fn postgres_tournaments_can_close_after_pinned_decks_lose_qualification() -> TestResult {
+    journal_test_database(recover_tournaments).await
+}
+
+async fn journal_test_database(test: impl AsyncFnOnce(&PgPool) -> TestResult) -> TestResult {
     let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
         eprintln!("SKIPPED T90 PvP PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
         return Ok(());
@@ -140,12 +149,49 @@ async fn postgres_t90_decks_complete_tournament_only_with_current_eligible_evide
         })
         .connect(&url)
         .await?;
-    let result = play_tournament(&pool).await;
+    let result = test(&pool).await;
     pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)
         .await?;
     result
+}
+
+fn catalogue(pool: &PgPool, collection: bool, source: Option<&str>) -> Collection {
+    Collection::with_journal(
+        pool.clone(),
+        WorldStore::new(pool.clone(), WorldOptions { enabled: true }),
+        source.map(str::to_owned),
+        Flags { collection },
+    )
+}
+
+async fn journal_decks(pool: &PgPool, card: Uuid, actors: [Uuid; 2]) -> TestResult<[Uuid; 2]> {
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',
+                 source_authority=$1,complete_through=floor(extract(epoch FROM clock_timestamp()))::bigint,
+                 observed_at=floor(extract(epoch FROM clock_timestamp()))::bigint WHERE id=1")
+        .bind(SOURCE)
+        .execute(pool)
+        .await?;
+    let mut decks = [Uuid::nil(); 2];
+    let now = u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000)?;
+    for (actor, deck) in actors.into_iter().zip(&mut decks) {
+        let character = publish_cut(pool, actor).await?;
+        *deck = Uuid::now_v7();
+        catalogue(pool, true, Some(SOURCE))
+            .save_deck(
+                actor,
+                Deck {
+                    id: *deck,
+                    character,
+                    name: "Fox".to_owned(),
+                    cards: vec![card],
+                },
+                now,
+            )
+            .await?;
+    }
+    Ok(decks)
 }
 
 async fn play_tournament(pool: &PgPool) -> TestResult {
@@ -154,46 +200,12 @@ async fn play_tournament(pool: &PgPool) -> TestResult {
     let right = account(pool).await?;
     let spectator = account(pool).await?;
     let card = published_card(pool).await?;
-    sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',
-                 source_authority=$1,complete_through=floor(extract(epoch FROM clock_timestamp()))::bigint,
-                 observed_at=floor(extract(epoch FROM clock_timestamp()))::bigint WHERE id=1")
-        .bind(SOURCE)
-        .execute(pool)
-        .await?;
-    let catalogue = |collection| {
-        Collection::with_journal(
-            pool.clone(),
-            WorldStore::new(pool.clone(), WorldOptions { enabled: true }),
-            Some(SOURCE.to_owned()),
-            Flags { collection },
-        )
-    };
-    let mut decks = Vec::new();
-    let now = u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000)?;
-    for actor in [left, right] {
-        let character = publish_cut(pool, actor).await?;
-        let id = Uuid::now_v7();
-        catalogue(true)
-            .save_deck(
-                actor,
-                Deck {
-                    id,
-                    character,
-                    name: "Fox".to_owned(),
-                    cards: vec![card],
-                },
-                now,
-            )
-            .await?;
-        decks.push(id);
-    }
-    let left_deck = decks[0];
-    let right_deck = decks[1];
+    let [left_deck, right_deck] = journal_decks(pool, card, [left, right]).await?;
     let service = |collection, pvp| {
         Service::new(
             pool.clone(),
             pvp::Flags { pvp, sets: false },
-            PlatformCollection::new(catalogue(collection), true),
+            PlatformCollection::new(catalogue(pool, collection, Some(SOURCE)), true),
             Unavailable,
         )
     };
@@ -314,5 +326,270 @@ async fn play_tournament(pool: &PgPool) -> TestResult {
             .iter()
             .any(|row| row.id == tournament && row.status == "completed")
     );
+    Ok(())
+}
+
+async fn recover_tournaments(pool: &PgPool) -> TestResult {
+    use axum::{
+        Router,
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
+        response::Response,
+    };
+    use oteryn_web::csrf::CsrfConfig;
+    use tower::ServiceExt;
+
+    oteryn_db::migrate(pool).await?;
+    let organizer = account(pool).await?;
+    let entrant = account(pool).await?;
+    let card = published_card(pool).await?;
+    let [left, right] = journal_decks(pool, card, [organizer, entrant]).await?;
+    let (cookie, csrf) = pvp::tests::browser_login(pool, organizer).await?;
+    let (entrant_cookie, entrant_csrf) = pvp::tests::browser_login(pool, entrant).await?;
+    let mut registry = oteryn_ui::Registry::default();
+    crate::navigation::register(&mut registry);
+    let flags = pvp::http::configured_flags();
+    let origin = "https://portal.example.invalid";
+    let service = |pool: &PgPool, pvp, sets, source| {
+        Service::new(
+            pool.clone(),
+            pvp::Flags { pvp, sets },
+            PlatformCollection::new(catalogue(pool, true, source), true),
+            Unavailable,
+        )
+    };
+    let csrf_config = || CsrfConfig {
+        trusted_origins: vec![origin.into()],
+        ..CsrfConfig::default()
+    };
+    let send = async |app: &Router,
+                      path: &str,
+                      cookie: &str,
+                      form: Option<String>|
+           -> TestResult<Response> {
+        let request = if let Some(form) = form {
+            Request::post(path)
+                .header(header::ORIGIN, origin)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(form))
+        } else {
+            Request::get(path).body(Body::empty())
+        }?;
+        let mut request = request;
+        request
+            .headers_mut()
+            .insert(header::COOKIE, cookie.parse()?);
+        Ok(app.clone().oneshot(request).await?)
+    };
+    let get_html = async |app: &Router, path: &str| -> TestResult<String> {
+        let page = send(app, path, &cookie, None).await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        Ok(String::from_utf8(
+            to_bytes(page.into_body(), 65536).await?.to_vec(),
+        )?)
+    };
+    let schema: String = sqlx::query_scalar("SELECT current_schema()")
+        .fetch_one(pool)
+        .await?;
+    // A fresh service and connection pool see the same pinned rows and browser sessions.
+    let reopened = PgPoolOptions::new()
+        .connect_with(
+            pool.connect_options()
+                .as_ref()
+                .clone()
+                .options([("search_path", schema)]),
+        )
+        .await?;
+    let healthy = service(pool, true, false, Some(SOURCE));
+    let healthy_app = pvp::http::router(healthy.clone(), csrf_config());
+    for (lang, withdraw, cancel_label, cancelled, standings) in [
+        (
+            "en",
+            true,
+            "Cancel unavailable tournament",
+            "Cancelled",
+            "Tournament standings",
+        ),
+        (
+            "pl",
+            false,
+            "Anuluj niedostępny turniej",
+            "Anulowano",
+            "Wyniki turnieju",
+        ),
+    ] {
+        let path = format!("/{lang}/collection-pvp");
+        let chrome = registry.chrome(
+            lang,
+            &path,
+            oteryn_ui::Account::SignedIn {
+                csrf: csrf.clone(),
+                passkeys_eligible: false,
+            },
+        );
+        assert_eq!(
+            chrome.link("collection-pvp").is_some(),
+            flags.pvp || flags.sets
+        );
+        let registration = healthy.create_tournament(organizer, 2).await?;
+        let active = healthy.create_tournament(organizer, 2).await?;
+        for tournament in [registration, active] {
+            healthy.join(organizer, tournament, left).await?;
+            healthy.join(entrant, tournament, right).await?;
+        }
+        healthy.start(organizer, active).await?;
+        let fixture: Uuid =
+            sqlx::query_scalar("SELECT id FROM collection_pvp_battles WHERE tournament_id=$1")
+                .bind(active)
+                .fetch_one(pool)
+                .await?;
+        healthy.play(organizer, fixture, 0, json!("strike")).await?;
+        let cancel = |id, token: &str| Some(format!("op=cancel-tournament&id={id}&_csrf={token}"));
+        assert_eq!(
+            send(&healthy_app, &path, &cookie, cancel(active, &csrf))
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let visibility = WorldStore::new(pool.clone(), WorldOptions { enabled: true });
+        let source = if withdraw {
+            visibility.deny("Creature", "fox").await?;
+            Some(SOURCE)
+        } else {
+            None
+        };
+        let recovery = service(&reopened, true, false, source);
+        let app = pvp::http::router(recovery.clone(), csrf_config());
+        let start = format!("op=start&id={registration}&_csrf={csrf}");
+        let play =
+            format!("op=play&id={fixture}&revision=1&action=%22strike%22&_csrf={entrant_csrf}");
+        let post = async |app: &Router, session: &str, form: &str| -> TestResult<StatusCode> {
+            Ok(send(app, &path, session, Some(form.to_owned()))
+                .await?
+                .status())
+        };
+        assert_eq!(
+            post(&app, &cookie, &start).await?,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            post(&app, &entrant_cookie, &play).await?,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            post(
+                &app,
+                &entrant_cookie,
+                &format!("op=cancel-tournament&id={active}&_csrf={entrant_csrf}")
+            )
+            .await?,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post(&app, &cookie, &format!("op=cancel-tournament&id={active}")).await?,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post(
+                &app,
+                &cookie,
+                &format!("op=cancel-tournament&id=bad-id&_csrf={csrf}")
+            )
+            .await?,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+
+        let off = pvp::http::router(service(pool, false, false, source), csrf_config());
+        assert_eq!(
+            send(&off, &path, &cookie, None).await?.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            send(&off, &path, &cookie, cancel(active, &csrf))
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        let sets_only = pvp::http::router(service(pool, false, true, source), csrf_config());
+        let html = get_html(&sets_only, &path).await?;
+        assert!(!html.contains("data-tournament="));
+        assert!(html.contains(r#"id="sets""#));
+        assert_eq!(
+            send(&sets_only, &path, &cookie, cancel(active, &csrf))
+                .await?
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        let html = get_html(&app, &path).await?;
+        let older = get_html(&app, &format!("{path}?tournaments_before={active}")).await?;
+        if withdraw {
+            // A stale form cannot cancel after staff restore the card.
+            visibility.allow("Creature", "fox").await?;
+            assert_eq!(
+                send(&app, &path, &cookie, cancel(active, &csrf))
+                    .await?
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+            visibility.deny("Creature", "fox").await?;
+        }
+        for (tournament, page) in [(registration, &older), (active, &html)] {
+            let response = send(&app, &path, &cookie, cancel(tournament, &csrf)).await?;
+            assert_eq!(
+                response.status(),
+                StatusCode::SEE_OTHER,
+                "{lang} tournament {tournament}"
+            );
+            assert_eq!(response.headers()[header::LOCATION], path);
+            let panel = page
+                .split_once(&format!(r#"data-tournament="{tournament}""#))
+                .and_then(|(_, body)| body.split_once("</article>"))
+                .ok_or("missing tournament panel")?
+                .0;
+            assert!(panel.contains(cancel_label));
+            assert!(!panel.contains(r#"name="op" value="start""#));
+        }
+        assert_eq!(
+            send(&app, &path, &cookie, cancel(active, &csrf))
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post(&app, &entrant_cookie, &play).await?,
+            StatusCode::FORBIDDEN
+        );
+        let stored = recovery.battle(entrant, fixture).await?;
+        assert_eq!(stored.status, "cancelled");
+        assert_eq!(stored.revision, 2);
+        assert_eq!(stored.state, json!({}));
+        assert_eq!(stored.winner, None);
+        assert!(recovery.rankings(Some(active)).await?.is_empty());
+        let rows = recovery.tournaments(organizer).await?;
+        for id in [active, registration] {
+            let row = rows
+                .iter()
+                .find(|row| row.id == id)
+                .ok_or("missing tournament")?;
+            assert_eq!(row.status, "cancelled");
+            assert_eq!(row.entrants, 2);
+        }
+        let html = get_html(&app, &format!("{path}?standings={active}")).await?;
+        assert!(html.contains(cancelled));
+        assert!(html.contains(standings));
+        assert!(!html.contains(cancel_label));
+        if withdraw {
+            visibility.allow("Creature", "fox").await?;
+        }
+        assert_eq!(
+            send(&healthy_app, &path, &cookie, cancel(active, &csrf))
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    reopened.close().await;
     Ok(())
 }

@@ -132,7 +132,7 @@ pub struct Tournament {
     pub status: String,
     organizer: Uuid,
     joined: bool,
-    catalogue_rotated: bool,
+    catalogue_unqualified: bool,
 }
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct PublishedSet {
@@ -382,15 +382,11 @@ impl<C: Collection, P: SetPayment> Service<C, P> {
         self.enabled()?;
         let mut tx = crate::browser::begin(&self.pool).await?;
         Self::active(&mut tx, actor).await?;
-        let rows = sqlx::query_as(
+        let mut rows: Vec<Tournament> = sqlx::query_as(
             "SELECT t.id,t.capacity,t.status,t.organizer,
                     EXISTS(SELECT 1 FROM collection_pvp_entries e WHERE e.tournament_id=t.id AND e.account_id=$1) AS joined,
                     (SELECT count(*) FROM collection_pvp_entries e WHERE e.tournament_id=t.id) AS entrants,
-                    EXISTS(SELECT 1 FROM collection_pvp_entries e
-                           CROSS JOIN world_active_version a
-                           WHERE e.tournament_id=t.id AND a.singleton
-                             AND CASE WHEN pg_input_is_valid(e.deck->>'world','uuid')
-                                      THEN (e.deck->>'world')::uuid <> a.version_id END) AS catalogue_rotated
+                    false AS catalogue_unqualified
              FROM collection_pvp_tournaments t
              WHERE (t.status='registration' OR t.organizer=$1 OR EXISTS(
                  SELECT 1 FROM collection_pvp_entries e WHERE e.tournament_id=t.id AND e.account_id=$1
@@ -402,8 +398,67 @@ impl<C: Collection, P: SetPayment> Service<C, P> {
         .bind(limit)
         .fetch_all(&mut *tx)
         .await?;
+        let open: Vec<_> = rows
+            .iter()
+            .filter(|row| matches!(row.status.as_str(), "registration" | "active"))
+            .map(|row| row.id)
+            .collect();
+        let unqualified = self.unqualified_tournaments(&mut tx, &open).await?;
+        for row in &mut rows {
+            row.catalogue_unqualified = unqualified.contains(&row.id);
+        }
         tx.commit().await?;
         Ok(rows)
+    }
+
+    /// Check pinned decks for a definite loss of catalogue qualification. Live
+    /// journal evidence and account eligibility are still checked for start/play.
+    async fn unqualified_tournaments(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        ids: &[Uuid],
+    ) -> Result<Vec<Uuid>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(sqlx::query_scalar(
+            "WITH pinned AS (
+                 SELECT t.id, e.deck FROM collection_pvp_tournaments t
+                 JOIN collection_pvp_entries e ON e.tournament_id=t.id
+                 WHERE t.id=ANY($1) AND t.status='registration'
+                 UNION
+                 SELECT t.id, p.deck FROM collection_pvp_tournaments t
+                 JOIN collection_pvp_battles b ON b.tournament_id=t.id AND b.status='active'
+                 CROSS JOIN LATERAL (VALUES (b.left_deck), (b.right_deck)) p(deck)
+                 WHERE t.id=ANY($1) AND t.status='active'
+             )
+             SELECT DISTINCT p.id FROM pinned p
+             JOIN world_active_version a ON a.singleton AND a.version_id IS NOT NULL
+             WHERE CASE WHEN pg_input_is_valid(p.deck->>'world','uuid') THEN
+                 (p.deck->>'world')::uuid <> a.version_id OR ($2 AND (
+                     (NOT $3 AND pg_input_is_valid(p.deck->>'character','uuid'))
+                     OR EXISTS (
+                         SELECT 1 FROM jsonb_array_elements_text(
+                             CASE WHEN jsonb_typeof(p.deck->'cards')='array' THEN p.deck->'cards' END
+                         ) AS card(id)
+                         WHERE CASE WHEN pg_input_is_valid(card.id,'uuid') THEN NOT EXISTS (
+                             SELECT 1 FROM collection_cards c
+                             JOIN world_entities e ON e.version_id=a.version_id
+                                 AND e.kind=c.definition->>'kind' AND e.key=c.definition->>'key'
+                                 AND e.publishable
+                             JOIN world_visibility v ON v.kind=e.kind AND v.key=e.key AND v.allowed
+                             WHERE c.id=card.id::uuid
+                                 AND c.definition->>'world_version'=a.version_id::text
+                         ) END
+                     )
+                 ))
+             END",
+        )
+        .bind(ids)
+        .bind(self.collection.catalogue_required())
+        .bind(self.collection.journal_available())
+        .fetch_all(&mut **tx)
+        .await?)
     }
     pub async fn create_tournament(&self, organizer: Uuid, capacity: i32) -> Result<Uuid> {
         self.enabled()?;
@@ -505,8 +560,8 @@ impl<C: Collection, P: SetPayment> Service<C, P> {
         tx.commit().await?;
         Ok(())
     }
-    /// Close an unfinished tournament whose pinned catalogue is no longer active.
-    async fn cancel_rotated_tournament(&self, actor: Uuid, tournament: Uuid) -> Result<()> {
+    /// Close an unfinished tournament whose pinned decks have lost catalogue qualification.
+    async fn cancel_unqualified_tournament(&self, actor: Uuid, tournament: Uuid) -> Result<()> {
         self.enabled()?;
         let mut tx = crate::browser::begin(&self.pool).await?;
         Self::active(&mut tx, actor).await?;
@@ -522,22 +577,15 @@ impl<C: Collection, P: SetPayment> Service<C, P> {
         if open.is_none() {
             return Err(Error::Refused);
         }
-        // Retain the active pointer until commit, including across a concurrent rollback.
-        let current: Option<Uuid> = sqlx::query_scalar(
-            "SELECT version_id FROM world_active_version WHERE singleton FOR SHARE",
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        let rotated: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM collection_pvp_entries e WHERE e.tournament_id=$1
-             AND CASE WHEN pg_input_is_valid(e.deck->>'world','uuid')
-                      THEN (e.deck->>'world')::uuid <> $2 END)",
-        )
-        .bind(tournament)
-        .bind(current.ok_or(Error::Refused)?)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !rotated {
+        // Staff publication, rollback and visibility changes all take this fence.
+        sqlx::query("SELECT version_id FROM world_active_version WHERE singleton FOR SHARE")
+            .execute(&mut *tx)
+            .await?;
+        if self
+            .unqualified_tournaments(&mut tx, &[tournament])
+            .await?
+            .is_empty()
+        {
             return Err(Error::Refused);
         }
         // Discard unfinished state, including any hidden submitted move. Completed
@@ -710,7 +758,7 @@ impl SetPayment for Unavailable {
 }
 pub mod http;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Fixed sets have bounded, positive integral quantities and explicit card keys.
 fn validate_cards(cards: &Value) -> Result<()> {

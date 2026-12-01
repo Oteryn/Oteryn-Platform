@@ -358,7 +358,7 @@ fn fixed_contents_reject_unknown_random_and_bad_quantities() {
     assert!(validate_cards(&json!({"rat":2,"wolf":1})).is_ok());
 }
 
-async fn browser_login(
+pub(crate) async fn browser_login(
     pool: &PgPool,
     actor: Uuid,
 ) -> std::result::Result<(String, String), Box<dyn std::error::Error>> {
@@ -1091,7 +1091,7 @@ async fn assert_tournaments_can_close_after_catalogue_rotation(
         .await?;
     assert_eq!(page.status(), StatusCode::OK);
     let html = String::from_utf8(to_bytes(page.into_body(), 65536).await?.to_vec())?;
-    assert!(html.contains("Cancel after catalogue rotation"));
+    assert!(html.contains("Cancel unavailable tournament"));
     assert!(!html.contains(r#"name="op" value="create""#));
     assert!(!html.contains(r#"name="op" value="play""#));
 
