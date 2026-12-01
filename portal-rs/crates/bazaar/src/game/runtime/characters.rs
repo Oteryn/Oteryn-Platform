@@ -677,6 +677,62 @@ pub(crate) fn rejected_receipt(
     )
 }
 
+/// An older worker cached Bind expiry as a refusal. Retire only the audited,
+/// unpublished settlement attempt for this sale before clearing that cache.
+pub(super) async fn retire_legacy_settlement_bind(
+    a: &Authority,
+    db: &mut PgConnection,
+    listing: Uuid,
+) -> Result<bool, Error> {
+    let Some(sale) = a.delivery_sale_id(db, listing).await? else {
+        return Ok(false);
+    };
+    if a.return_started(db, listing).await? {
+        return Ok(false);
+    }
+    sqlx::query("SELECT pg_advisory_xact_lock(22005160000)")
+        .execute(&mut *db)
+        .await?;
+    let candidate: Option<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT t.operation_id, b.operation_id
+         FROM (SELECT operation_id FROM bazaar_current_transfers
+               WHERE listing_id=$1 AND purpose='BAZAAR_SETTLEMENT'
+               ORDER BY source_revision DESC LIMIT 1) t
+         JOIN LATERAL (
+             SELECT operation_id FROM bazaar_game_outbox
+             WHERE listing_id=$1 AND command='BindBazaarCharacterTransfer'
+               AND intent::jsonb->>'transfer_operation_id'=t.operation_id::text
+             ORDER BY source_revision DESC LIMIT 1
+         ) b ON true
+         WHERE NOT EXISTS (SELECT 1 FROM character_commands c WHERE c.id=t.operation_id)",
+    )
+    .bind(listing)
+    .fetch_optional(&mut *db)
+    .await?;
+    let Some((transfer, bind)) = candidate else {
+        return Ok(false);
+    };
+    let Some((intent, receipt)) = a.retained(db, bind).await? else {
+        return Ok(false);
+    };
+    if intent.command() != Command::Bind
+        || receipt.committed
+        || text(&receipt.value, "result_code")? != "CHAR_CMD_INTENT_EXPIRED"
+        || text(&intent.value, "purpose")? != "BAZAAR_SETTLEMENT"
+        || id(text(&intent.value, "listing_id")?)? != listing
+        || id(text(&intent.value, "sale_id")?)? != sale
+    {
+        return Ok(false);
+    }
+    let transfer_intent = staged(a, db, transfer).await?;
+    let raw = canonical::encode(&transfer_intent).map_err(|_| Error::Invalid)?;
+    if text(&intent.value, "transfer_binding_digest")? != digest(&raw) {
+        return Ok(false);
+    }
+    crate::lifecycle::retire_transfer(db, transfer, bind, a.fence.recovery_generation).await?;
+    Ok(true)
+}
+
 pub(crate) async fn reconcile_transfer(
     a: &Authority,
     db: &mut PgConnection,

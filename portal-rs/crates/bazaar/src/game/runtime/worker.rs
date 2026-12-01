@@ -356,9 +356,21 @@ impl Runtime {
         // A recorded settlement refusal drives only the return leg; the normal
         // path below would otherwise stage a fresh settlement transfer.
         if l.kind == Kind::Character && l.state == State::AwaitingDelivery && refusal.is_some() {
-            self.compensate_bind(&mut tx, &l).await?;
-            tx.commit().await?;
-            return Ok(());
+            if refusal.as_deref() == Some("CHAR_CMD_INTENT_EXPIRED")
+                && super::characters::retire_legacy_settlement_bind(self.authority(), &mut tx, id)
+                    .await?
+            {
+                sqlx::query(
+                    "UPDATE bazaar_authority_assets SET refusal_code=NULL WHERE listing_id=$1",
+                )
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                self.compensate_bind(&mut tx, &l).await?;
+                tx.commit().await?;
+                return Ok(());
+            }
         }
         if l.state == State::AwaitingDelivery {
             // Retire a hold only with proof of an irreversible handoff. The row

@@ -3602,17 +3602,31 @@ async fn reject_expired(db: &BrowserFixture, intent: &PreparedIntent) {
 async fn reject(db: &BrowserFixture, intent: &PreparedIntent, code: &str) {
     let mut tx = db.pool.begin().await.unwrap();
     let now = runtime::now(&mut tx).await.unwrap();
+    let receipt = receive_rejection(db.runtime.authority(), &mut tx, intent, code, now).await;
+    assert_eq!(
+        audit(db.runtime.authority(), &mut tx, intent, &receipt, now).await,
+        ReceiptResult::Stored
+    );
+    tx.commit().await.unwrap();
+}
+async fn receive_rejection(
+    authority: &Authority,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    intent: &PreparedIntent,
+    code: &str,
+    now: u64,
+) -> String {
     let operation = text(&intent.value, "operation_id").unwrap();
+    let generation = authority.fence.recovery_generation;
     let receipt = format!(
-        r#"{{"contract_version":2,"operation":"PublishCharacterCommandReceiptV1","source_authority":"oteryn:character-authority:primary","command":"{}","operation_id":"{operation}","outcome":"REJECTED","result_code":"{code}","result_data":null,"recovery_generation":"3","decided_at":"{now}"}}"#,
+        r#"{{"contract_version":2,"operation":"PublishCharacterCommandReceiptV1","source_authority":"oteryn:character-authority:primary","command":"{}","operation_id":"{operation}","outcome":"REJECTED","result_code":"{code}","result_data":null,"recovery_generation":"{generation}","decided_at":"{now}"}}"#,
         intent.command().wire()
     );
     assert_eq!(
-        db.runtime
-            .authority()
+        authority
             .receive(
-                &mut tx,
-                &authority().config.receipt_authority,
+                tx,
+                &authority.config.receipt_authority,
                 receipt.as_bytes(),
                 now
             )
@@ -3620,11 +3634,7 @@ async fn reject(db: &BrowserFixture, intent: &PreparedIntent, code: &str) {
             .unwrap(),
         ReceiptResult::Stored
     );
-    assert_eq!(
-        audit(db.runtime.authority(), &mut tx, intent, &receipt, now).await,
-        ReceiptResult::Stored
-    );
-    tx.commit().await.unwrap();
+    receipt
 }
 async fn newest_intent(db: &BrowserFixture, listing: Uuid, command: Command) -> PreparedIntent {
     let raw: String = sqlx::query_scalar("SELECT intent FROM bazaar_game_outbox WHERE listing_id=$1 AND command=$2 ORDER BY source_revision DESC LIMIT 1")
@@ -4209,65 +4219,185 @@ async fn postgres_older_generation_settlement_bind_refusal_never_returns_the_cha
     db.end().await;
 }
 
-async fn assert_character_settlement_activity(db: &BrowserFixture, refused: bool) {
+async fn character_sale_session(db: &BrowserFixture, account: Uuid) -> String {
+    let token = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+         VALUES($1,$2,repeat('c',64),'test',now()+interval '1 hour',now()+interval '1 day')",
+    )
+    .bind(Sha256::digest(token.as_bytes()).to_vec())
+    .bind(account)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    format!("{}={token}", oteryn_web::session::COOKIE_NAME)
+}
+
+async fn character_sale_get(
+    app: &axum::Router,
+    path: String,
+    cookie: &str,
+) -> (axum::http::StatusCode, String) {
     use axum::{
         body::{Body, to_bytes},
-        http::{Request, StatusCode, header},
+        http::{Request, header},
     };
     use tower::ServiceExt;
 
-    let app = crate::activity::router(db.pool.clone(), true);
-    for (role, account) in [("seller", uid("11")), ("buyer", uid("13"))] {
-        let token = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
-        sqlx::query(
-            "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
-             VALUES($1,$2,repeat('c',64),'test',now()+interval '1 hour',now()+interval '1 day')",
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(path)
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap(),
         )
-        .bind(Sha256::digest(token.as_bytes()).to_vec())
-        .bind(account)
-        .execute(&db.pool)
         .await
         .unwrap();
+    let status = response.status();
+    let html = String::from_utf8(
+        to_bytes(response.into_body(), 32768)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    (status, html)
+}
+
+async fn assert_character_settlement_activity(db: &BrowserFixture, refused: bool) {
+    use axum::http::StatusCode;
+
+    let app = crate::activity::router(db.pool.clone(), true);
+    for (role, account) in [("seller", uid("11")), ("buyer", uid("13"))] {
+        let cookie = character_sale_session(db, account).await;
         for (lang, pending, rejected) in [
             ("en", "Settlement pending", "Delivery refused"),
             ("pl", "Oczekuje na rozliczenie", "Dostawa odrzucona"),
         ] {
-            let response = app
-                .clone()
-                .oneshot(
-                    Request::get(format!(
-                        "/{lang}/account/bazaar/activity?listing={}",
-                        uid("30")
-                    ))
-                    .header(
-                        header::COOKIE,
-                        format!("{}={token}", oteryn_web::session::COOKIE_NAME),
-                    )
-                    .body(Body::empty())
-                    .unwrap(),
+            for query in [String::new(), format!("?listing={}", uid("30"))] {
+                let (status, html) = character_sale_get(
+                    &app,
+                    format!("/{lang}/account/bazaar/activity{query}"),
+                    &cookie,
                 )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let html = String::from_utf8(
-                to_bytes(response.into_body(), 32768)
-                    .await
-                    .unwrap()
-                    .to_vec(),
-            )
-            .unwrap();
-            assert_eq!(
-                html.contains(rejected),
-                refused,
-                "{role} ({lang}): {rejected}"
-            );
-            assert_eq!(
-                html.contains(pending),
-                !refused,
-                "{role} ({lang}): {pending}"
-            );
+                .await;
+                assert_eq!(status, StatusCode::OK);
+                assert!(html.contains(&format!(r#"href="?listing={}""#, uid("30"))));
+                assert_eq!(
+                    html.contains(rejected),
+                    refused,
+                    "{role} ({lang}): {rejected}"
+                );
+                assert_eq!(
+                    html.contains(pending),
+                    !refused,
+                    "{role} ({lang}): {pending}"
+                );
+            }
         }
     }
+}
+
+async fn assert_character_settlement_panels(db: &BrowserFixture) {
+    use axum::http::StatusCode;
+
+    let app = db
+        .runtime
+        .browser_router()
+        .merge(crate::activity::router(db.pool.clone(), false));
+    let seller = character_sale_session(db, uid("11")).await;
+    let buyer = character_sale_session(db, uid("13")).await;
+    for (lang, pending) in [
+        ("en", "Waiting for verified Game authority evidence."),
+        ("pl", "Oczekiwanie na potwierdzone dane z gry."),
+    ] {
+        let detail = format!("/{lang}/bazaar/{}", uid("30"));
+        for (path, cookie) in [
+            (format!("/{lang}/bazaar"), seller.as_str()),
+            (format!("/{lang}/account/bazaar"), seller.as_str()),
+            (detail.clone(), seller.as_str()),
+            (detail.clone(), buyer.as_str()),
+        ] {
+            let (status, html) = character_sale_get(&app, path, cookie).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(html.contains(&format!(r#"href="{detail}""#)));
+            assert!(html.contains(pending));
+            assert!(!html.contains("/account/bazaar/activity"));
+        }
+        let (status, _) =
+            character_sale_get(&app, format!("/{lang}/account/bazaar/activity"), &seller).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+}
+
+async fn record_legacy_settlement_expiry(db: &BrowserFixture) {
+    sqlx::query("UPDATE bazaar_authority_assets SET refusal_code='CHAR_CMD_INTENT_EXPIRED' WHERE listing_id=$1")
+        .bind(uid("30")).execute(&db.pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn postgres_legacy_settlement_bind_expiry_requires_current_audit() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = settling_character_fixture("coins").await;
+    db.runtime.tick().await.unwrap();
+    let first = newest_intent(&db, uid("30"), Command::Bind).await;
+    record_legacy_settlement_expiry(&db).await;
+    assert_character_settlement_activity(&db, true).await;
+
+    let mut tx = db.pool.begin().await.unwrap();
+    let now = runtime::now(&mut tx).await.unwrap();
+    let receipt = receive_rejection(
+        db.runtime.authority(),
+        &mut tx,
+        &first,
+        "CHAR_CMD_INTENT_EXPIRED",
+        now,
+    )
+    .await;
+    tx.commit().await.unwrap();
+    assert_character_settlement_activity(&db, true).await;
+    db.runtime.tick().await.unwrap();
+    assert_eq!(outbox_count(&db, Command::Bind).await, 2);
+
+    let mut tx = db.pool.begin().await.unwrap();
+    assert_eq!(
+        audit(db.runtime.authority(), &mut tx, &first, &receipt, now).await,
+        ReceiptResult::Stored
+    );
+    Outbox::reopen(&mut tx, 3, 4).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut config = (*db.runtime.config).clone();
+    config.fence.recovery_generation = 4;
+    config.authority.fence.recovery_generation = 4;
+    std::fs::write(
+        &config.fence_file,
+        serde_json::to_vec(&serde_json::json!({
+            "projection_epoch": 3,
+            "recovery_generation": 4,
+            "incarnation": config.fence.incarnation,
+            "character_history_complete_since": null,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let recovered = runtime::Runtime {
+        pool: db.pool.clone(),
+        config: config.into(),
+    };
+    recovered.tick().await.unwrap();
+    assert_character_settlement_activity(&db, true).await;
+    let marker: Option<String> =
+        sqlx::query_scalar("SELECT refusal_code FROM bazaar_authority_assets WHERE listing_id=$1")
+            .bind(uid("30"))
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(marker.as_deref(), Some("CHAR_CMD_INTENT_EXPIRED"));
+    assert_eq!(outbox_count(&db, Command::Bind).await, 2);
+    assert_eq!(outbox_count(&db, Command::Release).await, 0);
+    assert_eq!(coin_refunds(&db).await, (0, 0));
+    db.end().await;
 }
 
 #[tokio::test]
@@ -4281,13 +4411,76 @@ async fn postgres_expired_character_settlement_bind_still_retries_both_currencie
         assert_eq!(text(&first.value, "purpose").unwrap(), "BAZAAR_SETTLEMENT");
         reject_expired(&db, &first).await;
         assert_character_settlement_activity(&db, false).await;
-        db.runtime.tick().await.unwrap();
+        record_legacy_settlement_expiry(&db).await;
+        assert_character_settlement_activity(&db, false).await;
+        let mut disabled_config = (*db.runtime.config).clone();
+        disabled_config.authority.config.enabled = false;
+        let disabled_worker = runtime::Runtime {
+            pool: db.pool.clone(),
+            config: disabled_config.into(),
+        };
+        assert!(matches!(
+            disabled_worker.tick().await,
+            Err(Error::Unavailable)
+        ));
+        assert_eq!(outbox_count(&db, Command::Bind).await, 2);
+
+        let worker = runtime::Runtime {
+            pool: db.pool.clone(),
+            config: db.runtime.config.clone(),
+        };
+        worker.tick().await.unwrap();
         let retry = newest_intent(&db, uid("30"), Command::Bind).await;
         assert_eq!(text(&retry.value, "purpose").unwrap(), "BAZAAR_SETTLEMENT");
         assert_ne!(
             text(&retry.value, "transfer_operation_id").unwrap(),
             text(&first.value, "transfer_operation_id").unwrap()
         );
+        let retired: (Uuid, String) = sqlx::query_as(
+            "SELECT evidence_operation_id,recovery_generation::text FROM bazaar_authority_transfer_retirements WHERE operation_id=$1",
+        )
+        .bind(id(text(&first.value, "transfer_operation_id").unwrap()).unwrap())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            retired,
+            (
+                id(text(&first.value, "operation_id").unwrap()).unwrap(),
+                "3".into()
+            )
+        );
+        let mut tx = db.pool.begin().await.unwrap();
+        let expiry: String = sqlx::query_scalar(
+            "SELECT receipt FROM bazaar_authority_receipts WHERE operation_id=$1 AND recovery_generation=3",
+        )
+        .bind(retired.0)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        let now = runtime::now(&mut tx).await.unwrap();
+        let authority = worker.authority();
+        assert_eq!(
+            authority
+                .receive(
+                    &mut tx,
+                    &authority.config.receipt_authority,
+                    expiry.as_bytes(),
+                    now
+                )
+                .await
+                .unwrap(),
+            ReceiptResult::Duplicate
+        );
+        tx.commit().await.unwrap();
+        worker.tick().await.unwrap();
+        assert_eq!(
+            newest_intent(&db, uid("30"), Command::Bind).await.bytes(),
+            retry.bytes()
+        );
+        assert_eq!(outbox_count(&db, Command::Bind).await, 3);
+        assert_character_settlement_activity(&db, false).await;
+        assert_character_settlement_panels(&db).await;
         let refusal: Option<String> = sqlx::query_scalar(
             "SELECT refusal_code FROM bazaar_authority_assets WHERE listing_id=$1",
         )

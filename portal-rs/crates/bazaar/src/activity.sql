@@ -17,10 +17,55 @@ WITH owned_listings AS (
     SELECT id, listing_id, 'gold', gross_amount, completed_at, NULL
     FROM bazaar_authority_gold_sales
     WHERE (buyer = $1 OR seller = $1) AND ($2 IS NULL OR listing_id = $2)
+), legacy_settlement_expiries AS (
+    -- Reconcile the old marker even when the live Game worker is unavailable.
+    SELECT s.listing_id, s.id AS sale_id
+    FROM settlements s
+    JOIN bazaar_listings l ON l.id=s.listing_id AND l.kind='character'
+        AND l.state='awaiting_delivery' AND l.currency::text=s.currency
+    JOIN bazaar_authority_assets a ON a.listing_id=l.id
+        AND a.refusal_code='CHAR_CMD_INTENT_EXPIRED'
+    JOIN LATERAL (
+        SELECT t.operation_id, t.intent_digest, t.intent, t.projection_epoch, t.recovery_generation
+        FROM bazaar_current_transfers t
+        WHERE t.listing_id=l.id AND t.purpose='BAZAAR_SETTLEMENT'
+        ORDER BY t.source_revision DESC LIMIT 1
+    ) transfer ON true
+    JOIN LATERAL (
+        SELECT o.operation_id, o.intent, o.binding_digest
+        FROM bazaar_game_outbox o
+        WHERE o.listing_id=l.id AND o.command='BindBazaarCharacterTransfer'
+            AND o.intent::jsonb->>'transfer_operation_id'=transfer.operation_id::text
+        ORDER BY o.source_revision DESC LIMIT 1
+    ) bind ON true
+    JOIN bazaar_authority_receipts r ON r.operation_id=bind.operation_id
+    JOIN bazaar_game_issuer issuer ON issuer.singleton AND issuer.recovery_generation=r.recovery_generation
+    WHERE s.completed_at IS NULL AND r.outcome='REJECTED'
+        AND r.receipt::jsonb->>'result_code'=a.refusal_code
+        AND bind.intent::jsonb->>'purpose'='BAZAAR_SETTLEMENT'
+        AND bind.intent::jsonb->>'listing_id'=l.id::text
+        AND bind.intent::jsonb->>'sale_id'=s.id::text
+        AND bind.intent::jsonb->>'transfer_binding_digest'=transfer.intent_digest
+        AND transfer.projection_epoch<=issuer.projection_epoch
+        AND transfer.recovery_generation<=issuer.recovery_generation
+        AND transfer.intent_digest=encode(sha256(convert_to(transfer.intent,'UTF8')),'hex')
+        AND r.intent_digest=bind.binding_digest
+        AND bind.binding_digest=encode(sha256(convert_to(bind.intent,'UTF8')),'hex')
+        AND r.receipt_digest=encode(sha256(convert_to(r.receipt,'UTF8')),'hex')
+        AND EXISTS (SELECT 1 FROM bazaar_command_receipt_heads h
+                    WHERE h.operation_id=r.operation_id AND h.audited_generation=r.recovery_generation)
+        AND NOT EXISTS (SELECT 1 FROM character_commands c WHERE c.id=transfer.operation_id)
+        AND NOT EXISTS (SELECT 1 FROM character_restore_notices n
+                        WHERE n.new_recovery_generation>lpad(issuer.recovery_generation::text,20,'0'))
+        AND NOT EXISTS (SELECT 1 FROM bazaar_game_outbox o WHERE o.listing_id=l.id
+                        AND (o.command='ReturnBazaarItem' OR (o.command='BindBazaarCharacterTransfer'
+                             AND o.intent::jsonb->>'purpose'='BAZAAR_ESCROW_RETURN')))
 ), activity AS (
     SELECT 0 AS section, l.id, l.id AS listing, l.kind::text AS kind,
            l.currency::text AS currency, l.price AS amount,
-           CASE WHEN a.refusal_code IS NOT NULL THEN 'refused'
+           CASE WHEN a.refusal_code IS NOT NULL AND NOT EXISTS (
+                    SELECT 1 FROM legacy_settlement_expiries expiry WHERE expiry.listing_id=l.id
+                ) THEN 'refused'
                 WHEN a.cancel_requested AND l.state NOT IN ('completed', 'cancelled', 'expired')
                     THEN 'cancel_requested'
                 WHEN h.listing_id IS NOT NULL AND l.state IN ('draft', 'active')
@@ -71,12 +116,14 @@ WITH owned_listings AS (
                 WHEN l.state = 'cancelled' THEN 'settlement_cancelled'
                 WHEN refusal.command = 'PayoutBazaarGold' THEN 'settlement_payout_refused'
                 WHEN l.state = 'awaiting_delivery'
-                     AND (refusal.command IS NOT NULL OR a.refusal_code IS NOT NULL)
+                     AND (refusal.command IS NOT NULL
+                          OR (a.refusal_code IS NOT NULL AND expiry.sale_id IS NULL))
                     THEN 'settlement_refused'
                 ELSE 'settlement_pending' END,
            greatest(s.updated_at, s.completed_at, l.updated_at, refusal.updated_at)
     FROM settlements s JOIN bazaar_listings l ON l.id = s.listing_id
     LEFT JOIN bazaar_authority_assets a ON a.listing_id = s.listing_id
+    LEFT JOIN legacy_settlement_expiries expiry ON expiry.sale_id = s.id AND expiry.listing_id = s.listing_id
     LEFT JOIN LATERAL (
         -- Use the latest operation for each phase of this sale, in the current recovery generation.
         SELECT command.command, greatest(r.created_at, decision.created_at) AS updated_at
