@@ -200,7 +200,7 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                     .extensions_mut()
                     .remove::<oteryn_gameauth::oauth::PendingLogin>()
                     && session
-                        .store_native_login(pending.id, &pending.target)
+                        .store_native_login(pending.id, &pending.target, pending.step_up)
                         .await
                         .is_err()
                 {

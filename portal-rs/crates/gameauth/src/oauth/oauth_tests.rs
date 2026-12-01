@@ -896,16 +896,35 @@ async fn postgres_mfa_account_without_mfa_session_steps_up_without_a_code() -> T
         ("//evil.example/x", None, "/pl/login"),
     ] {
         let app = browser_app(&db, account, language, mfa).await?;
-        let r = app
+        let response = app
             .clone()
             .oneshot(Request::get(format!("/oauth/authorize?{fields}")).body(Body::empty())?)
             .await?;
-        assert_eq!(r.status(), StatusCode::SEE_OTHER, "{language}");
-        assert_eq!(r.headers()["location"], expected);
-        assert_eq!(r.headers()["cache-control"], "no-store");
-        let r = approve_post(&app, &fields).await?;
-        assert_eq!(r.status(), StatusCode::SEE_OTHER, "{language}");
-        assert_eq!(r.headers()["location"], expected);
+        for r in [response, approve_post(&app, &fields).await?] {
+            assert_eq!(r.status(), StatusCode::SEE_OTHER, "{language}");
+            assert_eq!(r.headers()["cache-control"], "no-store");
+            let pending = r
+                .extensions()
+                .get::<PendingLogin>()
+                .ok_or("pending MFA login")?;
+            assert_eq!(
+                r.headers()["location"],
+                format!("{expected}?native_login={}", pending.id)
+            );
+            assert_eq!(pending.step_up, Some(account));
+            let query = pending
+                .target
+                .strip_prefix("/oauth/authorize?")
+                .ok_or("authorize path")?;
+            assert_eq!(
+                url::form_urlencoded::parse(query.as_bytes())
+                    .into_owned()
+                    .collect::<std::collections::BTreeMap<_, _>>(),
+                url::form_urlencoded::parse(fields.as_bytes())
+                    .into_owned()
+                    .collect::<std::collections::BTreeMap<_, _>>(),
+            );
+        }
     }
     // A client-supplied MFA or return claim is never accepted.
     let app = browser_app(&db, account, "en", None).await?;

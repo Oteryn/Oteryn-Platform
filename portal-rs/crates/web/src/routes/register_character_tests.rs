@@ -362,3 +362,100 @@ async fn character_signup_skips_closed_recipient() -> Result<(), Box<dyn std::er
     );
     db.close().await
 }
+
+#[tokio::test]
+async fn native_signup_verification_resumes_the_registered_attempt()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (db, app) = setup(Settings::default()).await?;
+    let selected = sqlx::types::Uuid::now_v7();
+    let newer = sqlx::types::Uuid::now_v7();
+    let first = "/oauth/authorize?state=first";
+    let second = "/oauth/authorize?state=second";
+    let data = serde_json::json!({"native_login_attempts":[{"id":selected,"target":first}], "native_oauth_return":first});
+    let guest = "a".repeat(64);
+    let csrf = "b".repeat(64);
+    sqlx::query("INSERT INTO web_sessions(id_hash,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at,data) VALUES($1,'test',$2,now()+interval '1 hour',now()+interval '1 day',$3)")
+        .bind(Sha256::digest(guest.as_bytes()).to_vec()).bind(&csrf).bind(data).execute(&db.pool).await?;
+    let cookie = format!("{}={guest}", crate::session::COOKIE_NAME);
+    let register = format!("/en/register?native_login={selected}");
+    let refused = app
+        .clone()
+        .oneshot(Request::get(&register).body(Body::empty())?)
+        .await?;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    let page = app
+        .clone()
+        .oneshot(
+            Request::get(&register)
+                .header("cookie", &cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        axum::body::to_bytes(page.into_body(), 65536)
+            .await?
+            .to_vec(),
+    )?;
+    assert!(html.contains(&format!("action=\"{register}\"")));
+
+    let work = oteryn_identity::abuse::issue(&db.pool, &csrf).await?;
+    let nonce = (0..5_000_000)
+        .map(|nonce| nonce.to_string())
+        .find(|nonce| oteryn_identity::abuse::valid_solution(&work, nonce))
+        .ok_or("work solution")?;
+    let registration = app.clone().oneshot(Request::post(register)
+        .header("cookie", &cookie).header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(format!("_csrf={csrf}&work_token={work}&work_nonce={nonce}&email=native%40example.test&password=long-test-password99&password_confirmation=long-test-password99&terms={VERSION}&privacy={VERSION}")))?).await?;
+    assert_eq!(registration.status(), StatusCode::SEE_OTHER);
+    let registered = registration.headers()["set-cookie"]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("signup session cookie")?;
+    let (token, csrf): (String, String) = sqlx::query_as(
+        "SELECT (SELECT payload->>'token' FROM outbox WHERE kind='email.verify'), csrf_token FROM web_sessions",
+    ).fetch_one(&db.pool).await?;
+    sqlx::query("UPDATE web_sessions SET data=data || jsonb_build_object('native_oauth_return',$2::text,
+        'native_login_attempts', (data->'native_login_attempts') || jsonb_build_array(jsonb_build_object('id',$1::uuid,'target',$2::text)))")
+        .bind(newer).bind(second).execute(&db.pool).await?;
+    let verification = |csrf: &str| -> Result<_, axum::http::Error> {
+        Request::post(format!("/en/verify-email?token={token}"))
+            .header("cookie", registered)
+            .header("x-csrf-token", csrf)
+            .body(Body::empty())
+    };
+    let refused = app.clone().oneshot(verification("bad")?).await?;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let verified = app.oneshot(verification(&csrf)?).await?;
+    assert_eq!(verified.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        axum::body::to_bytes(verified.into_body(), 65536)
+            .await?
+            .to_vec(),
+    )?;
+    let selector = html
+        .split("href=\"/en/login?native_login=")
+        .nth(1)
+        .and_then(|link| link.split('"').next())
+        .ok_or("verification login selector")?;
+    let attempts: serde_json::Value =
+        sqlx::query_scalar("SELECT data->'native_login_attempts' FROM web_sessions")
+            .fetch_one(&db.pool)
+            .await?;
+    assert!(
+        attempts
+            .as_array()
+            .ok_or("native attempt list")?
+            .iter()
+            .any(|item| item["id"] == selector && item["target"] == first)
+    );
+    assert!(
+        attempts
+            .as_array()
+            .ok_or("native attempt list")?
+            .iter()
+            .any(|item| item["id"] == newer.to_string() && item["target"] == second)
+    );
+    db.close().await
+}

@@ -21,7 +21,7 @@ use oteryn_identity::{
 use serde::Deserialize;
 const FLASH: SessionKey<String> = SessionKey::new("identity.verification_flash");
 /// Pending referral code set by the community referral link (anonymous browsers).
-const REFERRAL: SessionKey<String> = SessionKey::new("referral.code");
+const REFERRAL: SessionKey<serde_json::Value> = SessionKey::new("referral.code");
 const CORRECTION_FEATURE: &str = "pending-signup-email-correction";
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -64,6 +64,7 @@ struct VerifyPage {
     csrf: String,
     authenticated: bool,
     correction_enabled: bool,
+    native_query: String,
 }
 impl VerifyPage {
     fn text(&self, key: &str) -> String {
@@ -79,12 +80,23 @@ pub(crate) async fn message(
     key: &'static str,
     status: StatusCode,
 ) -> Result<Response, StatusCode> {
+    message_with_login(language, session, key, status, String::new()).await
+}
+
+async fn message_with_login(
+    language: Language,
+    session: &BrowserSession,
+    key: &'static str,
+    status: StatusCode,
+    native_query: String,
+) -> Result<Response, StatusCode> {
     let page = VerifyPage {
         lang: language.code(),
         language,
         key,
         authenticated: session.account_id().await.is_some(),
         correction_enabled: correction_enabled(),
+        native_query,
         csrf: session
             .csrf_token()
             .await
@@ -176,59 +188,90 @@ async fn verification(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if let Some(id) = valid {
-        // Carry the native continuation from an anonymous signup session only.
-        let oauth_key =
-            crate::session::SessionKey::<Option<String>>::new(oteryn_identity::login::RETURN_KEY);
-        let native_key = crate::session::SessionKey::<Option<String>>::new(
-            oteryn_identity::login::NATIVE_RETURN_KEY,
-        );
-        let (return_key, oauth) = if session.account_id().await.is_none() {
-            let native = session
-                .native_signup_target(id)
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-                .filter(|target| oteryn_identity::login::authorize_return(target));
-            if native.is_some() {
-                (native_key, native)
-            } else {
-                let legacy = session
-                    .get(oauth_key.clone())
-                    .await
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-                    .flatten()
-                    .filter(|target| oteryn_identity::login::authorize_return(target));
-                (oauth_key, legacy)
-            }
-        } else {
-            (native_key, None)
-        };
-        let referral = session
-            .get(REFERRAL)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        if !crate::session::logout_for_verification(&session, id)
+        let Some(mut data) = crate::session::logout_for_verification(&session, id)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        {
+        else {
             return message(language, &session, "verify-success", StatusCode::OK).await;
+        };
+        if let Some(code) = data.remove("referral.code") {
+            session.set(REFERRAL, &code).await.map_err(storage)?;
         }
-        if let Some(code) = referral {
+        let id_text = id.to_string();
+        let mut signups = data
+            .remove("native_signups")
+            .and_then(|value| value.as_array().cloned())
+            .unwrap_or_default();
+        let mut target = None;
+        signups.retain(|signup| {
+            if signup["account"].as_str() != Some(&id_text) {
+                return true;
+            }
+            target = signup["target"]
+                .as_str()
+                .filter(|target| oteryn_identity::login::authorize_return(target))
+                .map(str::to_owned);
+            false
+        });
+        if !signups.is_empty() {
             session
-                .set(REFERRAL, &code)
+                .set(SessionKey::new("native_signups"), &signups)
                 .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                .map_err(storage)?;
         }
-        if oauth.is_some() {
+        if let Some(attempts) = data.remove("native_login_attempts") {
             session
-                .set(return_key, &oauth)
+                .set(SessionKey::new("native_login_attempts"), &attempts)
                 .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                .map_err(storage)?;
+        } else {
+            // Compatibility for a signup started before selectors were issued.
+            for key in [
+                oteryn_identity::login::NATIVE_RETURN_KEY,
+                oteryn_identity::login::RETURN_KEY,
+            ] {
+                if let Some(value) = data
+                    .get(key)
+                    .and_then(|value| value.as_str())
+                    .filter(|target| oteryn_identity::login::authorize_return(target))
+                {
+                    session
+                        .set(SessionKey::new(key), &value)
+                        .await
+                        .map_err(storage)?;
+                    break;
+                }
+            }
         }
+        let native_query = if let Some(target) = target {
+            session
+                .set(
+                    SessionKey::new(oteryn_identity::login::NATIVE_RETURN_KEY),
+                    &target,
+                )
+                .await
+                .map_err(storage)?;
+            let selector = sqlx::types::Uuid::now_v7();
+            session
+                .store_native_login(selector, &target, None)
+                .await
+                .map_err(storage)?;
+            format!("?native_login={selector}")
+        } else {
+            String::new()
+        };
         session
             .set(FLASH, &language.text("verify-success"))
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        message(language, &session, "verify-success", StatusCode::OK).await
+            .map_err(storage)?;
+        message_with_login(
+            language,
+            &session,
+            "verify-success",
+            StatusCode::OK,
+            native_query,
+        )
+        .await
     } else {
         message(
             language,
@@ -239,6 +282,10 @@ async fn verification(
         .await
     }
 }
+fn storage(_: sqlx::Error) -> StatusCode {
+    StatusCode::INTERNAL_SERVER_ERROR
+}
+
 #[derive(Template)]
 #[template(
     ext = "html",

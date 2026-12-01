@@ -122,9 +122,11 @@ struct Record {
     csrf: String,
     account_id: Option<Uuid>,
 }
+#[derive(Default)]
 struct Inner {
     record: Option<Record>,
     cookie: Option<String>,
+    native_cookie: Option<String>,
 }
 /// Request extension shared with the response middleware. Debug omits all bearer material.
 #[derive(Clone)]
@@ -133,8 +135,8 @@ pub struct BrowserSession {
     config: SessionConfig,
     ip: Option<IpAddr>,
     agent: String,
-    native_target: Option<(Uuid, String)>,
     retired: bool,
+    incoming_cookies: HeaderMap,
     inner: Arc<Mutex<Inner>>,
 }
 impl std::fmt::Debug for BrowserSession {
@@ -148,17 +150,14 @@ impl BrowserSession {
             pool,
             config,
             ip,
-            native_target: None,
             retired: false,
             agent: agent
                 .chars()
                 .filter(|c| !c.is_control())
                 .take(256)
                 .collect(),
-            inner: Arc::new(Mutex::new(Inner {
-                record: None,
-                cookie: None,
-            })),
+            incoming_cookies: HeaderMap::new(),
+            inner: Arc::new(Mutex::new(Inner::default())),
         }
     }
     async fn ensure(&self, inner: &mut Inner) -> Result<(), sqlx::Error> {
@@ -291,68 +290,158 @@ impl BrowserSession {
             .map(|v| serde_json::from_str(&v).map_err(|e| sqlx::Error::Decode(Box::new(e))))
             .transpose()
     }
-    /// Append a validated authorize request without losing concurrent attempts.
+    /// Store each validated request. A first visit or step-up uses a separate,
+    /// short-lived proof so its response cannot replace the browser session cookie.
     pub(crate) async fn store_native_login(
         &self,
         id: Uuid,
         target: &str,
+        step_up: Option<Uuid>,
     ) -> Result<(), sqlx::Error> {
         let mut inner = self.inner.lock().await;
-        let first_use = inner.record.is_none();
-        self.ensure(&mut inner).await?;
-        if first_use {
-            inner.cookie = None;
-        }
-        let record = inner.record.as_ref().ok_or(sqlx::Error::RowNotFound)?;
+        // A step-up can outlive a concurrent revocation of the authenticated
+        // row. Keep its request on a separate guest row and issue only the
+        // continuation proof. The browser's authentication cookie is unchanged.
+        let mut detached = Inner::default();
+        let pending = if step_up.is_some() || inner.record.is_none() {
+            &mut detached
+        } else {
+            &mut inner
+        };
+        self.ensure(pending).await?;
+        let record = pending.record.as_ref().ok_or(sqlx::Error::RowNotFound)?;
+        let proof = pending.cookie.is_some().then(random_token).transpose()?;
+        let attempt = serde_json::json!({
+            "id": id, "target": target, "step_up": step_up,
+            "proof": proof.as_ref().map(|raw| proof_digest(raw)),
+        });
         let changed = sqlx::query(
             "UPDATE web_sessions SET data=data || jsonb_build_object(
                 'native_login_attempts', jsonb_path_query_array(
-                    jsonb_build_array(jsonb_build_object('id',$3::uuid,'target',$2::text))
+                    jsonb_build_array($3::jsonb || jsonb_build_object(
+                        'proof_expires', clock_timestamp() + interval '5 minutes'))
                     || COALESCE(data->'native_login_attempts', '[]'::jsonb), '$[0 to 7]'
-                )
+                ),
+                'native_oauth_return', CASE
+                    WHEN $4::uuid IS NULL AND NOT data ? 'native_login_attempts'
+                        THEN COALESCE(data->>'native_oauth_return', $2)
+                    ELSE data->>'native_oauth_return'
+                END,
+                'oauth_return', CASE
+                    WHEN data->>'oauth_return' IS NOT NULL
+                         AND NOT starts_with(data->>'oauth_return', '/oauth/authorize?')
+                         AND NOT starts_with(data->>'oauth_return', '/oauth/challenge?')
+                        THEN data->'oauth_return'
+                    WHEN $4::uuid IS NULL AND NOT data ? 'native_login_attempts'
+                         AND (data->>'oauth_return' IS NULL OR data->>'oauth_return'=$2)
+                        THEN to_jsonb($2::text)
+                    ELSE NULL
+                END
              ), updated_at=clock_timestamp()
              WHERE id_hash=$1 AND account_id IS NULL
                AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()",
         )
         .bind(hash(&record.id))
         .bind(target)
-        .bind(id)
+        .bind(attempt)
+        .bind(step_up)
         .execute(&self.pool)
         .await?;
         if changed.rows_affected() != 1 {
             return Err(sqlx::Error::RowNotFound);
         }
-        if first_use {
-            // Each concurrent first authorize response has its own browser proof.
-            // A delayed authorize response cannot overwrite the main browser cookie.
-            let name = native_cookie_name(id);
-            let raw = &record.id;
-            inner.cookie = Some(format!(
-                "{name}={raw}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=300"
+        if let Some(proof) = proof {
+            let session_id = record.session_id;
+            inner.native_cookie = Some(format!(
+                "{}={}.{}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=300",
+                native_cookie_name(id),
+                session_id,
+                proof
             ));
         }
         Ok(())
     }
 
-    pub(crate) async fn remember_native_signup_in(
-        &self,
-        connection: &mut sqlx::PgConnection,
-        account: Uuid,
-        target: &str,
-    ) -> Result<(), sqlx::Error> {
-        let inner = self.inner.lock().await;
-        let record = inner.record.as_ref().ok_or(sqlx::Error::RowNotFound)?;
-        let changed = sqlx::query(
-            "UPDATE web_sessions SET data=jsonb_set(data, '{native_signups}', jsonb_path_query_array(
-                 jsonb_build_array(jsonb_build_object('account',$2::uuid,'target',$3::text))
-                 || COALESCE(data->'native_signups','[]'::jsonb), '$[0 to 7]'))
-             WHERE id_hash=$1 AND account_id IS NULL
-               AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()",
+    async fn native_login(&self, id: Uuid) -> Result<Option<NativeLogin>, sqlx::Error> {
+        let token_hash = self.inner.lock().await.record.as_ref().map(|r| hash(&r.id));
+        let id_text = id.to_string();
+        if let Some(token_hash) = token_hash {
+            let attempt = sqlx::query_scalar::<_, sqlx::types::Json<NativeLogin>>(
+                "SELECT attempt FROM web_sessions,
+                     jsonb_array_elements(data->'native_login_attempts') AS attempt
+                 WHERE id_hash=$1 AND attempt->>'id'=$2
+                    AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()",
+            )
+            .bind(token_hash)
+            .bind(&id_text)
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some(attempt) = attempt {
+                return Ok(Some(attempt.0));
+            }
+        }
+        let cookie = native_cookie_name(id);
+        let mut values = cookies(&self.incoming_cookies)
+            .filter_map(|(name, value)| (name == cookie).then_some(value));
+        let Some((session_id, proof)) = values.next().and_then(|value| value.split_once('.'))
+        else {
+            return Ok(None);
+        };
+        let Ok(session_id) = Uuid::parse_str(session_id) else {
+            return Ok(None);
+        };
+        if !valid_id(proof) || values.next().is_some() {
+            return Ok(None);
+        }
+        // This proof selects only an authorization request. It never resolves
+        // the anonymous row as the browser's session or supplies its CSRF token.
+        let attempt = sqlx::query_scalar::<_, sqlx::types::Json<NativeLogin>>(
+            "SELECT attempt FROM web_sessions,
+                 jsonb_array_elements(data->'native_login_attempts') AS attempt
+             WHERE session_id=$1 AND account_id IS NULL AND attempt->>'id'=$2
+                 AND attempt->>'proof'=$3
+                 AND (attempt->>'proof_expires')::timestamptz>clock_timestamp()
+                 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()",
         )
-        .bind(hash(&record.id))
+        .bind(session_id)
+        .bind(id_text)
+        .bind(proof_digest(proof))
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(attempt.map(|attempt| attempt.0))
+    }
+
+    /// Bind the selected authorization to the account created by this signup.
+    /// The account and its verification email commit with the binding.
+    pub(crate) async fn record_native_signup(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        account: Uuid,
+        target: Option<&str>,
+    ) -> Result<(), sqlx::Error> {
+        let Some(target) = target else {
+            return Ok(());
+        };
+        let token_hash = self
+            .inner
+            .lock()
+            .await
+            .record
+            .as_ref()
+            .map(|r| hash(&r.id))
+            .ok_or(sqlx::Error::RowNotFound)?;
+        let changed = sqlx::query(
+            "UPDATE web_sessions SET data=jsonb_set(data, '{native_signups}',
+                 jsonb_path_query_array(
+                     jsonb_build_array(jsonb_build_object('account',$2::uuid,'target',$3::text))
+                     || COALESCE(data->'native_signups', '[]'::jsonb), '$[0 to 7]'))
+             WHERE id_hash=$1 AND account_id IS NULL
+                AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()",
+        )
+        .bind(token_hash)
         .bind(account)
         .bind(target)
-        .execute(connection)
+        .execute(conn)
         .await?;
         if changed.rows_affected() != 1 {
             return Err(sqlx::Error::RowNotFound);
@@ -360,45 +449,32 @@ impl BrowserSession {
         Ok(())
     }
 
-    pub(crate) async fn native_signup_target(
-        &self,
-        account: Uuid,
-    ) -> Result<Option<String>, sqlx::Error> {
-        let inner = self.inner.lock().await;
-        let Some(record) = &inner.record else {
-            return Ok(None);
-        };
-        sqlx::query_scalar(
-            "SELECT signup->>'target' FROM web_sessions,
-                 jsonb_array_elements(data->'native_signups') AS signup
-             WHERE id_hash=$1 AND account_id IS NULL AND signup->>'account'=$2
-               AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()
-             LIMIT 1",
-        )
-        .bind(hash(&record.id))
-        .bind(account.to_string())
-        .fetch_optional(&self.pool)
-        .await
+    pub async fn checked_native_login(&self, id: Uuid) -> Result<NativeLogin, StatusCode> {
+        self.native_login(id)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            .filter(|attempt| oteryn_identity::login::authorize_return(&attempt.target))
+            .ok_or(StatusCode::BAD_REQUEST)
     }
 
-    pub async fn native_login_target(&self, id: Uuid) -> Result<Option<String>, sqlx::Error> {
-        if let Some((selected, target)) = &self.native_target
-            && *selected == id
-        {
-            return Ok(Some(target.clone()));
-        }
+    pub async fn take_signed_in_return(&self, prefix: &str) -> Result<Option<String>, sqlx::Error> {
         let inner = self.inner.lock().await;
         let Some(record) = &inner.record else {
             return Ok(None);
         };
         sqlx::query_scalar(
-            "SELECT attempt->>'target' FROM web_sessions,
-                 jsonb_array_elements(data->'native_login_attempts') AS attempt
-             WHERE id_hash=$1 AND attempt->>'id'=$2
-               AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()",
+            "WITH pending AS MATERIALIZED (
+                SELECT data->>'oauth_return' AS target FROM web_sessions
+                WHERE id_hash=$1 AND account_id IS NOT NULL FOR UPDATE
+             )
+             UPDATE web_sessions SET data=data-'oauth_return', updated_at=clock_timestamp()
+             FROM pending WHERE id_hash=$1
+                AND starts_with(pending.target, $2)
+                AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()
+             RETURNING pending.target",
         )
         .bind(hash(&record.id))
-        .bind(id.to_string())
+        .bind(prefix)
         .fetch_optional(&self.pool)
         .await
     }
@@ -430,6 +506,26 @@ impl BrowserSession {
             .transpose()
     }
 
+    /// Clear only compatibility slots that refer to the completed attempt.
+    pub async fn clear_native_login_return(&self, target: &str) -> Result<(), sqlx::Error> {
+        let inner = self.inner.lock().await;
+        let Some(record) = &inner.record else {
+            return Ok(());
+        };
+        sqlx::query(
+            "UPDATE web_sessions SET data=data - array_remove(ARRAY[
+                CASE WHEN data->>'oauth_return'=$2 THEN 'oauth_return' END,
+                CASE WHEN data->>'native_oauth_return'=$2 THEN 'native_oauth_return' END
+             ], NULL)
+             WHERE id_hash=$1 AND (data->>'oauth_return'=$2 OR data->>'native_oauth_return'=$2)",
+        )
+        .bind(hash(&record.id))
+        .bind(target)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn set<T: Serialize>(
         &self,
         key: SessionKey<T>,
@@ -454,15 +550,32 @@ impl BrowserSession {
     }
 }
 
-/// Replace the anonymous cookie, CSRF token and data together when beginning MFA.
-pub async fn rotate_anonymous(
+#[derive(serde::Deserialize)]
+pub struct NativeLogin {
+    pub target: String,
+    pub step_up: Option<Uuid>,
+}
+
+impl std::fmt::Debug for NativeLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NativeLogin([redacted])")
+    }
+}
+
+fn proof_digest(raw: &str) -> String {
+    format!("{:x}", Sha256::digest(raw.as_bytes()))
+}
+
+/// Replace the cookie, CSRF token and data together when beginning MFA.
+pub async fn rotate_for_mfa(
     session: &BrowserSession,
     data: serde_json::Map<String, serde_json::Value>,
+    step_up: Option<Uuid>,
 ) -> Result<(), sqlx::Error> {
     let mut inner = session.inner.lock().await;
     session.ensure(&mut inner).await?;
     let record = inner.record.as_ref().ok_or(sqlx::Error::RowNotFound)?;
-    if record.account_id.is_some() {
+    if record.account_id.is_some() && record.account_id != step_up {
         return Err(sqlx::Error::RowNotFound);
     }
     let id = random_token()?;
@@ -471,17 +584,19 @@ pub async fn rotate_anonymous(
         "UPDATE web_sessions SET id_hash=$2,csrf_token=$3,
              data=jsonb_strip_nulls(jsonb_build_object(
                  'native_login_attempts', data->'native_login_attempts',
-                 'oauth_return', data->'oauth_return',
+                 'native_signups', data->'native_signups',
+                 'oauth_return', COALESCE(data->>'oauth_return', $4::jsonb->>'mfa_native_return'),
                  'native_oauth_return', data->'native_oauth_return')) || $4,
-             sudo_until=NULL,
+             account_id=NULL, authorization_generation=NULL, sudo_until=NULL,
              updated_at=clock_timestamp()
-         WHERE id_hash=$1 AND account_id IS NULL
+         WHERE id_hash=$1 AND account_id IS NOT DISTINCT FROM $5
            AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()",
     )
     .bind(hash(&record.id))
     .bind(hash(&id))
     .bind(&csrf)
     .bind(sqlx::types::Json(data))
+    .bind(record.account_id)
     .execute(&session.pool)
     .await?;
     if changed.rows_affected() != 1 {
@@ -636,24 +751,26 @@ impl BrowserSession {
 pub(crate) async fn logout_for_verification(
     session: &BrowserSession,
     verified_account: Uuid,
-) -> Result<bool, sqlx::Error> {
+) -> Result<Option<serde_json::Map<String, serde_json::Value>>, sqlx::Error> {
     let mut inner = session.inner.lock().await;
     let Some(record) = &inner.record else {
-        return Ok(false);
+        return Ok(None);
     };
     if record.account_id.is_some_and(|id| id != verified_account) {
-        return Ok(false);
+        return Ok(None);
     }
-    let deleted = sqlx::query(
-        "DELETE FROM web_sessions WHERE id_hash=$1 AND (account_id IS NULL OR account_id=$2)",
+    let deleted = sqlx::query_scalar::<_, sqlx::types::Json<serde_json::Map<String, serde_json::Value>>>(
+        "DELETE FROM web_sessions WHERE id_hash=$1 AND (account_id IS NULL OR account_id=$2)
+         RETURNING CASE WHEN account_id IS NULL THEN data
+             ELSE jsonb_strip_nulls(jsonb_build_object('referral.code', data->'referral.code')) END",
     )
     .bind(hash(&record.id))
     .bind(verified_account)
-    .execute(&session.pool)
+    .fetch_optional(&session.pool)
     .await?;
     // Verification can already have revoked the session when it activated the
     // account. An existing row with the stable ID means the session survived.
-    if deleted.rows_affected() == 0
+    if deleted.is_none()
         && sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM web_sessions WHERE session_id=$1)",
         )
@@ -661,10 +778,10 @@ pub(crate) async fn logout_for_verification(
         .fetch_one(&session.pool)
         .await?
     {
-        return Ok(false);
+        return Ok(None);
     }
     inner.record = None;
-    Ok(true)
+    Ok(Some(deleted.map(|data| data.0).unwrap_or_default()))
 }
 
 pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result<(), sqlx::Error> {
@@ -878,11 +995,14 @@ async fn with_session(
                     .record
                     .as_ref()
                     .is_some_and(|record| record.account_id.is_some());
-            if let Some(cookie) = inner.cookie.take()
-                && !failed_authentication
-                && let Ok(value) = HeaderValue::from_str(&cookie)
+            for cookie in [inner.cookie.take(), inner.native_cookie.take()]
+                .into_iter()
+                .flatten()
+                .filter(|_| !failed_authentication)
             {
-                response.headers_mut().append(header::SET_COOKIE, value);
+                if let Ok(value) = HeaderValue::from_str(&cookie) {
+                    response.headers_mut().append(header::SET_COOKIE, value);
+                }
             }
             response
         }
@@ -910,6 +1030,11 @@ async fn run(
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
     let mut session = BrowserSession::new(layer.pool.clone(), layer.config, ip, agent);
+    for value in request.headers().get_all(header::COOKIE) {
+        session
+            .incoming_cookies
+            .append(header::COOKIE, value.clone());
+    }
     if let Some(id) = cookie_id(request.headers())? {
         let row: Option<(Uuid, String, Option<Uuid>)> = if refresh {
             sqlx::query_as(
@@ -952,81 +1077,21 @@ async fn run(
             .await?;
         }
     }
-    if let Some(attempt) = NativeLoginSelector::from_uri(request.uri())
-        && let Some(raw) = named_cookie(request.headers(), &native_cookie_name(attempt))?
-    {
-        let row: Option<(Uuid, String, String)> = sqlx::query_as(
-            "SELECT session_id,csrf_token,attempt->>'target' FROM web_sessions,
-                 jsonb_array_elements(data->'native_login_attempts') AS attempt
-             WHERE id_hash=$1 AND account_id IS NULL AND attempt->>'id'=$2
-               AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()",
-        )
-        .bind(hash(raw))
-        .bind(attempt.to_string())
-        .fetch_optional(&layer.pool)
-        .await?;
-        if let Some((session_id, csrf, target)) = row {
-            session.native_target = Some((attempt, target));
-            let mut inner = session.inner.lock().await;
-            if inner.record.as_ref().and_then(|r| r.account_id).is_none() {
-                inner.record = Some(Record {
-                    session_id,
-                    id: raw.to_owned(),
-                    csrf,
-                    account_id: None,
-                });
-                session.retired = false;
-            }
-        }
-    }
     Ok(session)
 }
 
-/// The query selector never authorizes access without its browser proof.
-#[derive(Clone, Copy, Default, serde::Deserialize)]
-pub(crate) struct NativeLoginSelector {
-    pub native_login: Option<Uuid>,
-}
-
-impl NativeLoginSelector {
-    fn from_uri(uri: &axum::http::Uri) -> Option<Uuid> {
-        let path = uri.path();
-        let path = path
-            .strip_prefix("/en/")
-            .or_else(|| path.strip_prefix("/pl/"))
-            .unwrap_or_else(|| path.trim_start_matches('/'));
-        if !matches!(
-            path,
-            "login"
-                | "mfa/login"
-                | "register"
-                | "account/passkeys"
-                | "account/passkeys/authenticate/start"
-                | "account/passkeys/authenticate/finish"
-        ) {
-            return None;
-        }
-        serde_urlencoded::from_str::<Self>(uri.query()?)
-            .ok()?
-            .native_login
-    }
-}
-
-fn cookie_id(headers: &HeaderMap) -> Result<Option<&str>, sqlx::Error> {
-    named_cookie(headers, COOKIE_NAME)
-}
-
-fn named_cookie<'a>(
-    headers: &'a HeaderMap,
-    cookie_name: &str,
-) -> Result<Option<&'a str>, sqlx::Error> {
-    let mut identifiers = headers
+fn cookies(headers: &HeaderMap) -> impl Iterator<Item = (&str, &str)> {
+    headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .filter_map(|v| v.trim().split_once('='))
-        .filter(|(name, _)| *name == cookie_name)
+}
+
+fn cookie_id(headers: &HeaderMap) -> Result<Option<&str>, sqlx::Error> {
+    let mut identifiers = cookies(headers)
+        .filter(|(name, _)| *name == COOKIE_NAME)
         .map(|(_, value)| value);
     let id = identifiers.next();
     if id.is_some_and(|id| !valid_id(id)) || identifiers.next().is_some() {

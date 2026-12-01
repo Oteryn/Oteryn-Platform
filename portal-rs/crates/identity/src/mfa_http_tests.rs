@@ -16,6 +16,7 @@ fn challenge_links_localized_retry_guidance_to_the_code_field() -> Result<(), as
             failed: true,
             recovery_notice: String::new(),
             native_query: String::new(),
+            step_up: false,
             passkeys_enabled: false,
             recovery_enabled: false,
             secret: String::new(),
@@ -65,6 +66,25 @@ async fn grant_write_failure_withholds_login() -> Result<(), Box<dyn std::error:
 #[tokio::test]
 async fn r3_native_mfa_return_survives_concurrent_checkout()
 -> Result<(), Box<dyn std::error::Error>> {
+    const CHILD: &str = "OTERYN_R3_MFA_CHECKOUT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "mfa_http::tests::r3_native_mfa_return_survives_concurrent_checkout",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{stderr}"
+        );
+        return Ok(());
+    }
     let db = database::Database::open()
         .await?
         .ok_or("PostgreSQL required")?;
@@ -142,6 +162,7 @@ async fn browser_flow(
     // A stored authorize target survives the challenge rotation and is the
     // post-MFA destination, consumed once.
     let target = "/oauth/authorize?response_type=code&client_id=c&state=s";
+    let native = uuid::Uuid::now_v7();
     let reject_grant = flow == BrowserFlow::RejectGrant;
     if flow != BrowserFlow::Standard {
         login_path.push_str(&format!("?native_login={native}"));
@@ -290,7 +311,7 @@ async fn browser_flow(
             .execute(&db.pool)
             .await?;
     }
-    if flow == BrowserFlow::NativeWithCheckout {
+    let concurrent_checkout = if flow == BrowserFlow::NativeWithCheckout {
         use oteryn_characters::{lcfa, overview::Accounts};
         use oteryn_payments::{TestProvider, coin::CoinSettings, coin_store::CoinPurchases};
         use std::sync::Arc;
@@ -336,7 +357,10 @@ async fn browser_flow(
         .fetch_one(&db.pool)
         .await?;
         assert_eq!(stored_checkout, checkout);
-    }
+        Some(checkout)
+    } else {
+        None
+    };
     let accepted = app.clone().oneshot(challenge_request(&codes[0])?).await?;
     assert_eq!(accepted.status(), StatusCode::FOUND);
     assert_eq!(
@@ -344,14 +368,15 @@ async fn browser_flow(
         target
     );
     assert_eq!(stored().await?, None);
-    if reject_grant {
-        let remaining: String =
-            sqlx::query_scalar("SELECT data->>'oauth_return' FROM web_sessions WHERE account_id=$1")
-                .bind(id)
-                .fetch_one(&db.pool)
-                .await?;
-        assert_eq!(remaining, fallback);
-    }
+    let remaining: Option<String> =
+        sqlx::query_scalar("SELECT data->>'oauth_return' FROM web_sessions WHERE account_id=$1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(
+        remaining,
+        concurrent_checkout.or_else(|| reject_grant.then_some(fallback))
+    );
     assert!(
         accepted
             .headers()
@@ -1346,5 +1371,141 @@ async fn r3_mfa_rollback_ignores_only_closed_accounts() -> Result<(), Box<dyn st
         mfa_required(&db.pool, true, false).await,
         Err(sqlx::Error::Protocol(_))
     ));
+    db.close().await
+}
+
+#[tokio::test]
+async fn native_step_up_requires_the_owners_fresh_mfa_and_preserves_checkout()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axum::{body::Body, http::Request};
+
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let owner: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('native-step-up@example.test',$1,'active','en',now()) RETURNING id",
+    )
+    .bind(oteryn_identity::password::hash("test password")?)
+    .fetch_one(&db.pool)
+    .await?;
+    let enrollment = mfa
+        .enroll(owner, "test password")
+        .await?
+        .ok_or("enrollment")?;
+    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
+    let code =
+        totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?.generate_current()?;
+    let codes = mfa
+        .confirm(owner, "test password", &code)
+        .await?
+        .ok_or("confirm")?;
+    let challenge = mfa
+        .begin_login(&Credentials {
+            email: "native-step-up@example.test".into(),
+            password: "test password".into(),
+        })
+        .await?
+        .ok_or("device challenge")?;
+    let trusted = mfa
+        .complete(
+            &challenge.token,
+            codes.first().ok_or("recovery code")?,
+            true,
+        )
+        .await?
+        .ok_or("device grant")?
+        .trusted
+        .ok_or("trusted device")?;
+    let app = compose(
+        Router::new(),
+        db.pool.clone(),
+        mfa,
+        SessionLayer::new(db.pool.clone()),
+    );
+    let raw = "a".repeat(64);
+    let csrf = "b".repeat(64);
+    let selected = uuid::Uuid::now_v7();
+    let target = "/oauth/authorize?state=step-up";
+    let checkout = oteryn_payments::coin::checkout_path(uuid::Uuid::now_v7());
+    let data = serde_json::json!({"oauth_return": checkout,
+        "native_login_attempts": [{"id": selected, "target": target, "step_up": owner}]});
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,data)
+        VALUES(sha256(convert_to($1,'UTF8')),$2,$3,'native login test',now()+interval '1 hour',now()+interval '2 hours',$4)")
+        .bind(&raw).bind(owner).bind(&csrf).bind(data).execute(&db.pool).await?;
+    let cookie = format!("{}={raw}; {TRUSTED}={trusted}", session::COOKIE_NAME);
+    let login = format!("/en/login?native_login={selected}");
+    let form = app
+        .clone()
+        .oneshot(
+            Request::get(&login)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(form.status(), StatusCode::OK);
+    let peer = ConnectInfo("192.0.2.81:1234".parse::<SocketAddr>()?);
+    let password = |csrf: &str, password: &str| -> Result<_, Box<dyn std::error::Error>> {
+        Ok(Request::post(&login)
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .extension(peer)
+            .body(Body::from(serde_urlencoded::to_string([
+                ("_csrf", csrf),
+                ("email", "native-step-up@example.test"),
+                ("password", password),
+            ])?))?)
+    };
+    let refused = app
+        .clone()
+        .oneshot(password("wrong", "test password")?)
+        .await?;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let refused = app.clone().oneshot(password(&csrf, "wrong")?).await?;
+    assert_eq!(refused.headers()[header::LOCATION], login);
+    let challenge = app
+        .clone()
+        .oneshot(password(&csrf, "test password")?)
+        .await?;
+    assert_eq!(challenge.headers()[header::LOCATION], "/en/mfa/challenge");
+    let staged: (Option<uuid::Uuid>, String, String) =
+        sqlx::query_as("SELECT account_id, csrf_token, data->>'oauth_return' FROM web_sessions")
+            .fetch_one(&db.pool)
+            .await?;
+    assert!(staged.0.is_none());
+    assert_eq!(staged.2, checkout);
+    let challenge_cookie = challenge.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("challenge cookie")?;
+    let complete = app
+        .clone()
+        .oneshot(
+            Request::post("/en/mfa/challenge")
+                .header(header::COOKIE, challenge_cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .extension(peer)
+                .body(Body::from(serde_urlencoded::to_string([
+                    ("_csrf", &staged.1),
+                    ("code", codes.get(1).ok_or("second recovery code")?),
+                ])?))?,
+        )
+        .await?;
+    assert_eq!(complete.headers()[header::LOCATION], target);
+    let authenticated = complete.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("signed-in cookie")?;
+    let wallet = app
+        .oneshot(
+            Request::get("/en/login")
+                .header(header::COOKIE, authenticated)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(wallet.headers()[header::LOCATION], checkout);
     db.close().await
 }

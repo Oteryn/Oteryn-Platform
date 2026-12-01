@@ -249,6 +249,7 @@ struct Page {
     failed: bool,
     recovery_notice: String,
     native_query: String,
+    step_up: bool,
     passkeys_enabled: bool,
     recovery_enabled: bool,
     secret: String,
@@ -267,6 +268,7 @@ impl Page {
             failed: false,
             recovery_notice: String::new(),
             native_query: String::new(),
+            step_up: false,
             passkeys_enabled: false,
             recovery_enabled: false,
             secret: String::new(),
@@ -350,9 +352,15 @@ async fn show_login(
     staff: Option<Extension<StaffHost>>,
 ) -> Result<Response, StatusCode> {
     let attempt = LoginAttempt::parse(&uri, staff.is_some())?;
-    let target = attempt.target(&session).await?;
-    if staff.is_none() && session.account_id().await.is_some() {
-        return crate::login_http::complete_return(language, &session, target).await;
+    let native = attempt.resolve(&session).await?;
+    let step_up = native.as_ref().and_then(|attempt| attempt.step_up);
+    if staff.is_none() && step_up.is_none() && session.account_id().await.is_some() {
+        return crate::login_http::signed_in_return(
+            language,
+            &session,
+            native.map(|attempt| attempt.target),
+        )
+        .await;
     }
     let rejected = rejection.is_some();
     if !rejected
@@ -369,7 +377,9 @@ async fn show_login(
             } else {
                 crate::login_http::take_recovery_notice(&session, language).await?
             },
+            step_up: step_up.is_some(),
             passkeys_enabled: staff.is_none()
+                && step_up.is_none()
                 && crate::passkeys_http::sign_in_available(&uri, &headers),
             recovery_enabled: recovery_enabled(flags.as_deref()),
             turnstile: Widget::new(
@@ -577,6 +587,22 @@ async fn establish(
                 .await
                 .map_err(unavailable)?;
         }
+        if let Some(target) = target
+            .as_deref()
+            .filter(|target| data["mfa_native_return"].as_str() == Some(*target))
+        {
+            for key in [
+                oteryn_identity::login::RETURN_KEY,
+                oteryn_identity::login::NATIVE_RETURN_KEY,
+            ] {
+                if data[key].as_str() == Some(target) {
+                    rotation
+                        .remove_data(&mut tx, key)
+                        .await
+                        .map_err(unavailable)?;
+                }
+            }
+        }
         crate::login_http::login_destination(language, target)
     };
     if let Some(device) = auth.trusted {
@@ -655,13 +681,19 @@ async fn login(
         record_password_submission(&pool, source, None).await?;
         return Ok(error.response(language, false));
     }
-    let native_target = attempt.target(&session).await?;
-    if session.account_id().await.is_some() {
+    let native = attempt.resolve(&session).await?;
+    let step_up = native.as_ref().and_then(|attempt| attempt.step_up);
+    let native_target = native.map(|attempt| attempt.target);
+    let current = session.account_id().await;
+    if current.is_some() && current != step_up {
         record_password_submission(&pool, source, None).await?;
         if let Some(staff) = &staff {
             return Ok(staff_host::login_destination(staff.destination()));
         }
-        return crate::login_http::complete_return(language, &session, native_target).await;
+        if step_up.is_some() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        return crate::login_http::signed_in_return(language, &session, native_target).await;
     }
     let Some(Form(input)) = form.ok().filter(|Form(input)| input.valid()) else {
         record_password_submission(&pool, source, None).await?;
@@ -674,10 +706,18 @@ async fn login(
         return Ok(error.response(language, false));
     }
     let challenge = context.mfa.begin_login(&input).await;
-    if !matches!(challenge, Ok(None)) {
-        record_password_submission(&pool, source, None).await?;
+    match &challenge {
+        Ok(None) if step_up.is_some() => {
+            crate::login_http::record_failure(&pool).await;
+            record_password_submission(&pool, source, Some(&email)).await?;
+        }
+        Ok(None) => {}
+        _ => record_password_submission(&pool, source, None).await?,
     }
-    if let Some(challenge) = challenge.map_err(unavailable)? {
+    if let Some(challenge) = challenge
+        .map_err(unavailable)?
+        .filter(|challenge| step_up.is_none_or(|account| challenge.account == account))
+    {
         let mut data = serde_json::Map::new();
         if let Some(staff) = &staff {
             if let Some(target) = staff.destination() {
@@ -685,7 +725,10 @@ async fn login(
             }
         } else {
             let (target, key) = match native_target {
-                Some(target) => (Some(target), None),
+                Some(target) => {
+                    data.insert("mfa_native_return".into(), target.clone().into());
+                    (Some(target), None)
+                }
                 None => crate::login_http::pending_return(&session)
                     .await
                     .map_err(unavailable)?,
@@ -699,10 +742,12 @@ async fn login(
             data.insert("referral.code".into(), code.into());
         }
         data.insert("mfa_pending".into(), challenge.token.clone().into());
-        session::rotate_anonymous(&session, data)
+        session::rotate_for_mfa(&session, data, step_up)
             .await
             .map_err(unavailable)?;
-        if let Some(device) = device_cookie(&headers) {
+        if step_up.is_none()
+            && let Some(device) = device_cookie(&headers)
+        {
             let mut tx = pool.begin().await.map_err(unavailable)?;
             if let Some(auth) = context
                 .mfa
@@ -724,6 +769,9 @@ async fn login(
             tx.commit().await.map_err(unavailable)?;
         }
         return Ok(redirect(language, CHALLENGE_PATH));
+    }
+    if step_up.is_some() {
+        return refusal(language, &session, &retry).await;
     }
     let authorization = context.mfa.password_session(input).await;
     let refused = matches!(authorization, Ok(None));

@@ -1046,7 +1046,12 @@ async fn native_login_attempts_child() -> TestResult {
             .oneshot(request("GET", &action, &guest, "")?)
             .await?;
         assert_eq!(form.status(), StatusCode::OK);
-        assert!(body(form).await?.contains(&format!("action=\"{action}\"")));
+        let html = body(form).await?;
+        assert!(html.contains(&format!("action=\"{action}\"")));
+        assert!(html.contains(&format!(
+            "href=\"{}\"",
+            action.replace("/login?", "/register?")
+        )));
         actions.push(action);
     }
     assert_ne!(actions[0], actions[1]);
@@ -1126,6 +1131,90 @@ async fn native_login_attempts_child() -> TestResult {
             .await?,
         account
     );
+    let wallet = app
+        .clone()
+        .oneshot(request("GET", "/en/login", &authenticated, "")?)
+        .await?;
+    assert_eq!(wallet.status(), StatusCode::FOUND);
+    assert_eq!(wallet.headers()[header::LOCATION], checkout);
+    let consumed = app
+        .clone()
+        .oneshot(request("GET", "/en/login", &authenticated, "")?)
+        .await?;
+    assert_eq!(consumed.headers()[header::LOCATION], "/en/");
+
+    // Both initial requests were sent before either response supplied a session.
+    let mut first = request("GET", &first_target, "", "")?;
+    let mut second = request("GET", &second_target, "", "")?;
+    for req in [&mut first, &mut second] {
+        req.headers_mut()
+            .insert(header::ACCEPT_LANGUAGE, "en".parse()?);
+    }
+    let (first, second) = tokio::join!(app.clone().oneshot(first), app.clone().oneshot(second));
+    let (first, second) = (first?, second?);
+    assert_eq!(first.status(), StatusCode::SEE_OTHER);
+    assert_eq!(second.status(), StatusCode::SEE_OTHER);
+    let first_login = first.headers()[header::LOCATION].to_str()?;
+    let second_login = second.headers()[header::LOCATION].to_str()?;
+    let first_proof = cookie(&first)?;
+    let second_proof = cookie(&second)?;
+    let second_form = app
+        .clone()
+        .oneshot(request("GET", second_login, &second_proof, "")?)
+        .await?;
+    assert_eq!(second_form.status(), StatusCode::OK);
+    let latest = cookie(&second_form)?;
+    let proof = &first_proof;
+    let tampered = format!(
+        "{latest}; {}",
+        proof.replace(
+            proof.rsplit_once('.').ok_or("proof secret")?.1,
+            &"a".repeat(64),
+        )
+    );
+    let refused = app
+        .clone()
+        .oneshot(request("GET", first_login, &tampered, "")?)
+        .await?;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    let jar = format!("{latest}; {proof}");
+    let form = app
+        .clone()
+        .oneshot(request("GET", first_login, &jar, "")?)
+        .await?;
+    assert_eq!(form.status(), StatusCode::OK);
+    let html = body(form).await?;
+    let csrf = self::csrf(&html)?;
+    let signed = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            first_login,
+            &jar,
+            &format!("_csrf={csrf}&{password}"),
+        )?)
+        .await?;
+    assert_eq!(signed.headers()[header::LOCATION], first_target);
+    let signed_cookie = format!("{}; {second_proof}", cookie(&signed)?);
+    let second_form = app
+        .clone()
+        .oneshot(request("GET", second_login, &signed_cookie, "")?)
+        .await?;
+    assert_eq!(second_form.headers()[header::LOCATION], second_target);
+    let (proof_session, _) = proof
+        .split_once('=')
+        .and_then(|(_, value)| value.split_once('.'))
+        .ok_or("first proof session")?;
+    let legacy: Option<String> =
+        sqlx::query_scalar("SELECT data->>'oauth_return' FROM web_sessions WHERE session_id=$1")
+            .bind(uuid::Uuid::parse_str(proof_session)?)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(
+        legacy.as_deref(),
+        Some(first_target.as_str()),
+        "the rollback binary reads oauth_return"
+    );
     let begin = |target: &str| {
         let mut req = request("GET", target, "", "")?;
         req.headers_mut()
@@ -1142,6 +1231,19 @@ async fn native_login_attempts_child() -> TestResult {
         first_cookie.split_once('=').map(|pair| pair.0),
         second_cookie.split_once('=').map(|pair| pair.0)
     );
+    for response in [&first, &second] {
+        assert!(
+            response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .all(|value| {
+                    value
+                        .to_str()
+                        .is_ok_and(|value| value.starts_with("__Host-oteryn_native_"))
+                })
+        );
+    }
     let jar = format!("{first_cookie}; {second_cookie}");
     let second_path = second.headers()[header::LOCATION].to_str()?.to_owned();
     for (response, target, foreign_cookie) in [
@@ -1156,6 +1258,7 @@ async fn native_login_attempts_child() -> TestResult {
         assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
         let form = app.clone().oneshot(request("GET", path, &jar, "")?).await?;
         assert_eq!(form.status(), StatusCode::OK);
+        let form_jar = format!("{jar}; {}", cookie(&form)?);
         let html = body(form).await?;
         assert!(html.contains(&format!(
             "href=\"{}\"",
@@ -1167,7 +1270,7 @@ async fn native_login_attempts_child() -> TestResult {
             .oneshot(request(
                 "POST",
                 path,
-                &jar,
+                &form_jar,
                 &format!("_csrf={token}&{password}"),
             )?)
             .await?;
