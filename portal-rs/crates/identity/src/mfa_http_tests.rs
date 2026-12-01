@@ -101,10 +101,16 @@ async fn browser_flow(
         .nth(1)
         .and_then(|v| v.split('"').next())
         .ok_or("csrf")?;
+    let native = uuid::Uuid::now_v7();
+    let post_path = if reject_grant {
+        format!("/en/login?native_login={native}")
+    } else {
+        "/en/login".into()
+    };
     let request = |token: &str| -> Result<_, Box<dyn std::error::Error>> {
         Ok(axum::http::Request::builder()
             .method("POST")
-            .uri("/en/login")
+            .uri(&post_path)
             .header(header::COOKIE, &cookie)
             .header(header::ORIGIN, "https://portal.example.test")
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
@@ -119,10 +125,21 @@ async fn browser_flow(
     // A stored authorize target survives the challenge rotation and is the
     // post-MFA destination, consumed once.
     let target = "/oauth/authorize?response_type=code&client_id=c&state=s";
-    sqlx::query("UPDATE web_sessions SET data=data||jsonb_build_object('oauth_return',$1::text,'referral.code','invite-code') WHERE account_id IS NULL")
-        .bind(target)
-        .execute(&db.pool)
-        .await?;
+    let fallback = if reject_grant {
+        oteryn_payments::coin::checkout_path(uuid::Uuid::now_v7())
+    } else {
+        target.to_owned()
+    };
+    sqlx::query(
+        "UPDATE web_sessions SET data=data||jsonb_build_object('oauth_return',$1::text,
+        'referral.code','invite-code','native_login_attempts',jsonb_build_array(
+            jsonb_build_object('id',$2::uuid,'target',$3::text))) WHERE account_id IS NULL",
+    )
+    .bind(&fallback)
+    .bind(native)
+    .bind(target)
+    .execute(&db.pool)
+    .await?;
     let stored = || {
         sqlx::query_scalar::<_, Option<String>>(
             "SELECT string_agg(data->>'oauth_return', ',') FROM web_sessions",
@@ -206,16 +223,17 @@ async fn browser_flow(
             .method("POST")
             .uri("/en/mfa/challenge")
             .header(header::COOKIE, cookie)
+            .header(header::USER_AGENT, "Completing browser")
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .extension(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>()?))
             .body(axum::body::Body::from(format!(
                 "_csrf={csrf}&code={code}&remember=yes"
             )))?)
     };
-    assert_eq!(stored().await?.as_deref(), Some(target));
+    assert_eq!(stored().await?.as_deref(), Some(fallback.as_str()));
     let refused = app.clone().oneshot(challenge_request("bad")?).await?;
     assert_eq!(refused.status(), StatusCode::FOUND);
-    assert_eq!(stored().await?.as_deref(), Some(target));
+    assert_eq!(stored().await?.as_deref(), Some(fallback.as_str()));
     let audited: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_log WHERE actor=$1 AND action='mfa.refused'",
     )
@@ -224,10 +242,10 @@ async fn browser_flow(
     .await?;
     assert_eq!(audited, 1);
     if reject_grant {
-        sqlx::query("ALTER TABLE web_sessions ADD CHECK (COALESCE(data->>'mfa_grant','') = '')")
+        sqlx::query("ALTER TABLE web_sessions ADD CONSTRAINT refuse_mfa_grant CHECK (COALESCE(data->>'mfa_grant','') = '')")
             .execute(&db.pool)
             .await?;
-        let response = app.oneshot(challenge_request(&codes[0])?).await?;
+        let response = app.clone().oneshot(challenge_request(&codes[0])?).await?;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         let authenticated: i64 =
             sqlx::query_scalar("SELECT count(*) FROM web_sessions WHERE account_id=$1")
@@ -244,7 +262,9 @@ async fn browser_flow(
                 "failed login must withhold new cookies"
             );
         }
-        return Ok(());
+        sqlx::query("ALTER TABLE web_sessions DROP CONSTRAINT refuse_mfa_grant")
+            .execute(&db.pool)
+            .await?;
     }
     let accepted = app.clone().oneshot(challenge_request(&codes[0])?).await?;
     assert_eq!(accepted.status(), StatusCode::FOUND);
@@ -252,7 +272,7 @@ async fn browser_flow(
         accepted.headers().get(header::LOCATION).ok_or("location")?,
         target
     );
-    assert_eq!(stored().await?, None);
+    assert_eq!(stored().await?, reject_grant.then_some(fallback));
     assert!(
         accepted
             .headers()
@@ -295,6 +315,10 @@ async fn browser_flow(
         .await?,
         1
     );
+    let metadata: (String, String) = sqlx::query_as(
+        "SELECT device,host(ip) FROM security_events WHERE account_id=$1 AND kind='login_succeeded'")
+        .bind(id).fetch_one(&db.pool).await?;
+    assert_eq!(metadata, ("Completing browser".into(), "127.0.0.1".into()));
     let authenticated_cookie = accepted
         .headers()
         .get_all(header::SET_COOKIE)

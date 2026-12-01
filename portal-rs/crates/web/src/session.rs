@@ -20,6 +20,10 @@ use tokio::sync::Mutex;
 
 pub const COOKIE_NAME: &str = "__Host-oteryn_session";
 
+fn native_cookie_name(id: Uuid) -> String {
+    format!("__Host-oteryn_native_{id}")
+}
+
 fn referral_activity_enabled() -> bool {
     std::env::var("PORTAL_REFERRALS_ENABLED").as_deref() == Ok("true")
 }
@@ -129,6 +133,8 @@ pub struct BrowserSession {
     config: SessionConfig,
     ip: Option<IpAddr>,
     agent: String,
+    native_target: Option<(Uuid, String)>,
+    retired: bool,
     inner: Arc<Mutex<Inner>>,
 }
 impl std::fmt::Debug for BrowserSession {
@@ -142,6 +148,8 @@ impl BrowserSession {
             pool,
             config,
             ip,
+            native_target: None,
+            retired: false,
             agent: agent
                 .chars()
                 .filter(|c| !c.is_control())
@@ -235,6 +243,22 @@ impl BrowserSession {
         .fetch_one(connection)
         .await
     }
+    /// Expiry already refreshed by the request's session middleware.
+    pub async fn usable_until(&self) -> Result<Option<OffsetDateTime>, sqlx::Error> {
+        let inner = self.inner.lock().await;
+        let Some(record) = &inner.record else {
+            return Ok(None);
+        };
+        sqlx::query_scalar(
+            "SELECT LEAST(idle_expires_at,absolute_expires_at) FROM web_sessions
+             WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
+               AND absolute_expires_at>clock_timestamp()",
+        )
+        .bind(hash(&record.id))
+        .fetch_optional(&self.pool)
+        .await
+    }
+
     pub async fn get<T: DeserializeOwned>(
         &self,
         key: SessionKey<T>,
@@ -268,18 +292,20 @@ impl BrowserSession {
             .transpose()
     }
     /// Append a validated authorize request without losing concurrent attempts.
-    /// The legacy target is still used by the signup and verification flow.
     pub(crate) async fn store_native_login(
         &self,
         id: Uuid,
         target: &str,
     ) -> Result<(), sqlx::Error> {
         let mut inner = self.inner.lock().await;
+        let first_use = inner.record.is_none();
         self.ensure(&mut inner).await?;
+        if first_use {
+            inner.cookie = None;
+        }
         let record = inner.record.as_ref().ok_or(sqlx::Error::RowNotFound)?;
         let changed = sqlx::query(
             "UPDATE web_sessions SET data=data || jsonb_build_object(
-                $4::text, $2::text,
                 'native_login_attempts', jsonb_path_query_array(
                     jsonb_build_array(jsonb_build_object('id',$3::uuid,'target',$2::text))
                     || COALESCE(data->'native_login_attempts', '[]'::jsonb), '$[0 to 7]'
@@ -291,8 +317,42 @@ impl BrowserSession {
         .bind(hash(&record.id))
         .bind(target)
         .bind(id)
-        .bind(oteryn_identity::login::NATIVE_RETURN_KEY)
         .execute(&self.pool)
+        .await?;
+        if changed.rows_affected() != 1 {
+            return Err(sqlx::Error::RowNotFound);
+        }
+        if first_use {
+            // Each concurrent first authorize response has its own browser proof.
+            // A delayed authorize response cannot overwrite the main browser cookie.
+            let name = native_cookie_name(id);
+            let raw = &record.id;
+            inner.cookie = Some(format!(
+                "{name}={raw}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=300"
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn remember_native_signup_in(
+        &self,
+        connection: &mut sqlx::PgConnection,
+        account: Uuid,
+        target: &str,
+    ) -> Result<(), sqlx::Error> {
+        let inner = self.inner.lock().await;
+        let record = inner.record.as_ref().ok_or(sqlx::Error::RowNotFound)?;
+        let changed = sqlx::query(
+            "UPDATE web_sessions SET data=jsonb_set(data, '{native_signups}', jsonb_path_query_array(
+                 jsonb_build_array(jsonb_build_object('account',$2::uuid,'target',$3::text))
+                 || COALESCE(data->'native_signups','[]'::jsonb), '$[0 to 7]'))
+             WHERE id_hash=$1 AND account_id IS NULL
+               AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()",
+        )
+        .bind(hash(&record.id))
+        .bind(account)
+        .bind(target)
+        .execute(connection)
         .await?;
         if changed.rows_affected() != 1 {
             return Err(sqlx::Error::RowNotFound);
@@ -300,7 +360,33 @@ impl BrowserSession {
         Ok(())
     }
 
+    pub(crate) async fn native_signup_target(
+        &self,
+        account: Uuid,
+    ) -> Result<Option<String>, sqlx::Error> {
+        let inner = self.inner.lock().await;
+        let Some(record) = &inner.record else {
+            return Ok(None);
+        };
+        sqlx::query_scalar(
+            "SELECT signup->>'target' FROM web_sessions,
+                 jsonb_array_elements(data->'native_signups') AS signup
+             WHERE id_hash=$1 AND account_id IS NULL AND signup->>'account'=$2
+               AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()
+             LIMIT 1",
+        )
+        .bind(hash(&record.id))
+        .bind(account.to_string())
+        .fetch_optional(&self.pool)
+        .await
+    }
+
     pub async fn native_login_target(&self, id: Uuid) -> Result<Option<String>, sqlx::Error> {
+        if let Some((selected, target)) = &self.native_target
+            && *selected == id
+        {
+            return Ok(Some(target.clone()));
+        }
         let inner = self.inner.lock().await;
         let Some(record) = &inner.record else {
             return Ok(None);
@@ -315,6 +401,33 @@ impl BrowserSession {
         .bind(id.to_string())
         .fetch_optional(&self.pool)
         .await
+    }
+
+    /// Atomically read and remove a continuation so only one request can use it.
+    pub async fn take<T: DeserializeOwned>(
+        &self,
+        key: SessionKey<T>,
+    ) -> Result<Option<T>, sqlx::Error> {
+        let inner = self.inner.lock().await;
+        let Some(record) = &inner.record else {
+            return Ok(None);
+        };
+        let value: Option<String> = sqlx::query_scalar(
+            "WITH previous AS (
+                 SELECT data->$2 AS value FROM web_sessions WHERE id_hash=$1
+                   AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()
+                   AND jsonb_exists(data,$2) FOR UPDATE
+             )
+             UPDATE web_sessions SET data=data-$2,updated_at=clock_timestamp()
+             FROM previous WHERE id_hash=$1 RETURNING previous.value::text",
+        )
+        .bind(hash(&record.id))
+        .bind(key.name)
+        .fetch_optional(&self.pool)
+        .await?;
+        value
+            .map(|v| serde_json::from_str(&v).map_err(|e| sqlx::Error::Decode(Box::new(e))))
+            .transpose()
     }
 
     pub async fn set<T: Serialize>(
@@ -357,7 +470,9 @@ pub async fn rotate_anonymous(
     let changed = sqlx::query(
         "UPDATE web_sessions SET id_hash=$2,csrf_token=$3,
              data=jsonb_strip_nulls(jsonb_build_object(
-                 'native_login_attempts', data->'native_login_attempts')) || $4,
+                 'native_login_attempts', data->'native_login_attempts',
+                 'oauth_return', data->'oauth_return',
+                 'native_oauth_return', data->'native_oauth_return')) || $4,
              sudo_until=NULL,
              updated_at=clock_timestamp()
          WHERE id_hash=$1 AND account_id IS NULL
@@ -402,6 +517,77 @@ pub struct CommittedRotation {
     csrf: String,
     account: Option<Uuid>,
 }
+impl CommittedRotation {
+    pub fn identity_hash(&self) -> Vec<u8> {
+        hash(&self.id)
+    }
+
+    pub async fn remove_data(
+        &self,
+        connection: &mut sqlx::PgConnection,
+        key: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE web_sessions SET data=data-$2::text WHERE id_hash=$1")
+            .bind(self.identity_hash())
+            .bind(key)
+            .execute(connection)
+            .await?;
+        Ok(())
+    }
+}
+
+/// The caller holds the account lock acquired while validating the MFA factor.
+/// Install the grant and rotate the exact anonymous challenge on that transaction.
+pub async fn finish_mfa_in(
+    session: &BrowserSession,
+    connection: &mut sqlx::PgConnection,
+    account: Uuid,
+    challenge: &str,
+    grant: &str,
+) -> Result<(CommittedRotation, serde_json::Value), sqlx::Error> {
+    let inner = session.inner.lock().await;
+    let record = inner
+        .record
+        .as_ref()
+        .filter(|record| record.account_id.is_none())
+        .ok_or(sqlx::Error::RowNotFound)?;
+    let id = random_token()?;
+    let csrf = random_token()?;
+    let data = sqlx::query_scalar(
+        "WITH previous AS (
+             SELECT data FROM web_sessions
+             WHERE id_hash=$1 AND account_id IS NULL AND data->>'mfa_pending'=$2
+               AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()
+             FOR UPDATE
+         )
+         UPDATE web_sessions SET id_hash=$3, csrf_token=$4, account_id=$5,
+             authorization_generation=(SELECT native_security_generation FROM accounts WHERE id=$5),
+             sudo_until=NULL, data=(previous.data-'mfa_pending'-'identity.staff_return'-'mfa_native_return')
+                 || jsonb_build_object('mfa_grant',$6::text),
+             updated_at=clock_timestamp(), ip=$7::text::inet, user_agent_summary=$8
+         FROM previous WHERE id_hash=$1 RETURNING previous.data",
+    )
+    .bind(hash(&record.id))
+    .bind(challenge)
+    .bind(hash(&id))
+    .bind(&csrf)
+    .bind(account)
+    .bind(grant)
+    .bind(session.ip.map(|ip| ip.to_string()))
+    .bind(&session.agent)
+    .fetch_one(connection)
+    .await?;
+    Ok((
+        CommittedRotation {
+            session_id: record.session_id,
+            id,
+            csrf,
+            account: Some(account),
+        },
+        data,
+    ))
+}
+
 pub async fn rotate_in_transaction(
     session: &BrowserSession,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -489,7 +675,6 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
     ) {
         // Revoke the token this request resolved. Keep its cookie on a storage
         // error so the browser can retry the same revocation.
-        let mut clear_cookie = true;
         if let Some(previous) = &inner.record {
             let previous_hash = hash(&previous.id);
             let deleted = sqlx::query("DELETE FROM web_sessions WHERE id_hash=$1")
@@ -500,18 +685,22 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
             if matches!(change, PrivilegeChange::LogoutUnlessRotated)
                 && deleted.rows_affected() == 0
             {
-                clear_cookie = !sqlx::query_scalar::<_, bool>(
+                let replaced = sqlx::query_scalar::<_, bool>(
                     "SELECT EXISTS(SELECT 1 FROM web_sessions WHERE session_id=$1 AND id_hash<>$2)",
                 )
                 .bind(previous.session_id)
                 .bind(previous_hash)
                 .fetch_one(&session.pool)
                 .await?;
+                if replaced {
+                    return Err(sqlx::Error::RowNotFound);
+                }
             }
         }
         inner.record = None;
-        inner.cookie = clear_cookie
-            .then(|| format!("{COOKIE_NAME}=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"));
+        inner.cookie = Some(format!(
+            "{COOKIE_NAME}=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
+        ));
         return Ok(());
     }
     session.ensure(&mut inner).await?;
@@ -551,8 +740,8 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
     let id = random_token()?;
     let csrf = random_token()?;
     let result = if let PrivilegeChange::AuthorizedLogin(_, generation) = change {
-        sqlx::query("UPDATE web_sessions SET id_hash=$2,csrf_token=$3,account_id=$4,sudo_until=$5,authorization_generation=$6,updated_at=clock_timestamp() WHERE id_hash=$1 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()")
-            .bind(hash(&previous_id)).bind(hash(&id)).bind(&csrf).bind(account).bind(sudo).bind(generation).execute(&mut *tx).await?
+        sqlx::query("UPDATE web_sessions SET id_hash=$2,csrf_token=$3,account_id=$4,sudo_until=$5,authorization_generation=$6,updated_at=clock_timestamp(),ip=$7::text::inet,user_agent_summary=$8 WHERE id_hash=$1 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()")
+            .bind(hash(&previous_id)).bind(hash(&id)).bind(&csrf).bind(account).bind(sudo).bind(generation).bind(session.ip.map(|ip| ip.to_string())).bind(&session.agent).execute(&mut *tx).await?
     } else {
         sqlx::query("UPDATE web_sessions SET id_hash=$2, csrf_token=$3, account_id=$4, sudo_until=$5, updated_at=now() WHERE id_hash=$1 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()")
         .bind(hash(&previous_id)).bind(hash(&id)).bind(&csrf).bind(account).bind(sudo).execute(&mut *tx).await?
@@ -653,6 +842,23 @@ async fn with_session(
         !refresh && matches!(cookie_id(request.headers()), Ok(Some(_)));
     match run(&layer, &mut request, refresh).await {
         Ok(session) => {
+            if session.retired
+                && matches!(
+                    *request.method(),
+                    axum::http::Method::GET | axum::http::Method::HEAD
+                )
+            {
+                return (
+                    StatusCode::CONFLICT,
+                    [(header::CACHE_CONTROL, "private, no-store")],
+                    if request.uri().path().starts_with("/en/") {
+                        "Your session changed. Reload this page to continue."
+                    } else {
+                        "Sesja się zmieniła. Odśwież stronę, aby kontynuować."
+                    },
+                )
+                    .into_response();
+            }
             if stale_cookie_must_not_rotate && session.existing_csrf_token().await.is_none() {
                 return (
                     StatusCode::NO_CONTENT,
@@ -665,7 +871,15 @@ async fn with_session(
                 return status.into_response();
             }
             let mut response = next.run(request).await;
-            if let Some(cookie) = session.inner.lock().await.cookie.take()
+            let mut inner = session.inner.lock().await;
+            let failed_authentication = (response.status().is_client_error()
+                || response.status().is_server_error())
+                && inner
+                    .record
+                    .as_ref()
+                    .is_some_and(|record| record.account_id.is_some());
+            if let Some(cookie) = inner.cookie.take()
+                && !failed_authentication
                 && let Ok(value) = HeaderValue::from_str(&cookie)
             {
                 response.headers_mut().append(header::SET_COOKIE, value);
@@ -695,7 +909,7 @@ async fn run(
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
-    let session = BrowserSession::new(layer.pool.clone(), layer.config, ip, agent);
+    let mut session = BrowserSession::new(layer.pool.clone(), layer.config, ip, agent);
     if let Some(id) = cookie_id(request.headers())? {
         let row: Option<(Uuid, String, Option<Uuid>)> = if refresh {
             sqlx::query_as(
@@ -726,19 +940,93 @@ async fn run(
                 csrf,
                 account_id,
             });
+        } else if refresh {
+            session.retired = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM web_retired_session_tokens retired
+                 JOIN web_sessions active USING (session_id)
+                 WHERE retired.id_hash=$1 AND active.idle_expires_at>clock_timestamp()
+                   AND active.absolute_expires_at>clock_timestamp())",
+            )
+            .bind(hash(id))
+            .fetch_one(&layer.pool)
+            .await?;
+        }
+    }
+    if let Some(attempt) = NativeLoginSelector::from_uri(request.uri())
+        && let Some(raw) = named_cookie(request.headers(), &native_cookie_name(attempt))?
+    {
+        let row: Option<(Uuid, String, String)> = sqlx::query_as(
+            "SELECT session_id,csrf_token,attempt->>'target' FROM web_sessions,
+                 jsonb_array_elements(data->'native_login_attempts') AS attempt
+             WHERE id_hash=$1 AND account_id IS NULL AND attempt->>'id'=$2
+               AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()",
+        )
+        .bind(hash(raw))
+        .bind(attempt.to_string())
+        .fetch_optional(&layer.pool)
+        .await?;
+        if let Some((session_id, csrf, target)) = row {
+            session.native_target = Some((attempt, target));
+            let mut inner = session.inner.lock().await;
+            if inner.record.as_ref().and_then(|r| r.account_id).is_none() {
+                inner.record = Some(Record {
+                    session_id,
+                    id: raw.to_owned(),
+                    csrf,
+                    account_id: None,
+                });
+                session.retired = false;
+            }
         }
     }
     Ok(session)
 }
 
+/// The query selector never authorizes access without its browser proof.
+#[derive(Clone, Copy, Default, serde::Deserialize)]
+pub(crate) struct NativeLoginSelector {
+    pub native_login: Option<Uuid>,
+}
+
+impl NativeLoginSelector {
+    fn from_uri(uri: &axum::http::Uri) -> Option<Uuid> {
+        let path = uri.path();
+        let path = path
+            .strip_prefix("/en/")
+            .or_else(|| path.strip_prefix("/pl/"))
+            .unwrap_or_else(|| path.trim_start_matches('/'));
+        if !matches!(
+            path,
+            "login"
+                | "mfa/login"
+                | "register"
+                | "account/passkeys"
+                | "account/passkeys/authenticate/start"
+                | "account/passkeys/authenticate/finish"
+        ) {
+            return None;
+        }
+        serde_urlencoded::from_str::<Self>(uri.query()?)
+            .ok()?
+            .native_login
+    }
+}
+
 fn cookie_id(headers: &HeaderMap) -> Result<Option<&str>, sqlx::Error> {
+    named_cookie(headers, COOKIE_NAME)
+}
+
+fn named_cookie<'a>(
+    headers: &'a HeaderMap,
+    cookie_name: &str,
+) -> Result<Option<&'a str>, sqlx::Error> {
     let mut identifiers = headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .filter_map(|v| v.trim().split_once('='))
-        .filter(|(name, _)| *name == COOKIE_NAME)
+        .filter(|(name, _)| *name == cookie_name)
         .map(|(_, value)| value);
     let id = identifiers.next();
     if id.is_some_and(|id| !valid_id(id)) || identifiers.next().is_some() {

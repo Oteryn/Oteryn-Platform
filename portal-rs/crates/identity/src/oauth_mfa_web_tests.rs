@@ -489,12 +489,12 @@ async fn challenge_flow(db: &Database) -> Result {
     // to return to (`login_http_tests`: the login side of the same target).
     let guest = set_cookie(&r)?;
     let stored: Option<String> = sqlx::query_scalar(
-        "SELECT data->>'native_oauth_return' FROM web_sessions WHERE account_id IS NULL",
+        "SELECT data->'native_login_attempts'->0->>'target' FROM web_sessions WHERE account_id IS NULL",
     )
     .fetch_one(&db.pool)
     .await?;
     assert_eq!(stored.as_deref(), Some(target.as_str()));
-    assert!(guest.starts_with("__Host-oteryn_session="));
+    assert!(guest.starts_with("__Host-oteryn_native_"));
     let signed_in = cookie;
     let r = app
         .clone()

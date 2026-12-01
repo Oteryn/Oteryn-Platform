@@ -804,3 +804,60 @@ async fn r2_mfa_email_and_challenge_share_deadline() -> Result<(), Box<dyn std::
     );
     db.close().await
 }
+
+#[tokio::test]
+async fn postgres_mfa_email_respects_browser_deadline() -> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let email = "browser-deadline@example.test";
+    let id = account(&db.pool, email).await?;
+    ready(&mfa, id).await?;
+    let challenge = mfa
+        .begin_login(&credentials(email, "test password"))
+        .await?
+        .ok_or("challenge")?;
+    let (expired, deadline): (
+        sqlx::types::time::OffsetDateTime,
+        sqlx::types::time::OffsetDateTime,
+    ) = sqlx::query_as(
+        "SELECT clock_timestamp()-interval '1 second',clock_timestamp()+interval '40 seconds'",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(
+        mfa.email_code_until(&challenge.token, Some(expired))
+            .await?
+            .is_none()
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM account_mfa_tokens WHERE purpose='email'"
+        )
+        .fetch_one(&db.pool)
+        .await?,
+        0
+    );
+    let (_, code) = mfa
+        .email_code_until(&challenge.token, Some(deadline))
+        .await?
+        .ok_or("code")?;
+    let (challenge_expiry, code_expiry): (
+        sqlx::types::time::OffsetDateTime,
+        sqlx::types::time::OffsetDateTime,
+    ) = sqlx::query_as(
+        "SELECT p.expires_at,c.expires_at FROM account_mfa_tokens p
+            JOIN account_mfa_tokens c ON c.parent_hash=p.token_hash WHERE p.token_hash=$1",
+    )
+    .bind(digest(&challenge.token))
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!((challenge_expiry, code_expiry), (deadline, deadline));
+    assert!(
+        mfa.complete(&challenge.token, &code, false)
+            .await?
+            .is_some()
+    );
+    db.close().await
+}

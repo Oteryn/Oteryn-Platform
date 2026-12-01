@@ -530,7 +530,7 @@ async fn audit02_paused_password_completion_refuses_reset_even_after_anonymous_g
                 let pool = pool.clone();
                 async move {
                     let proof = proof.lock().await.take().ok_or(StatusCode::UNAUTHORIZED)?;
-                    establish(&pool, Language::En, &session, proof, false, None).await
+                    establish(&pool, Language::En, &session, proof, None, None).await
                 }
             }),
         )
@@ -639,8 +639,8 @@ async fn stale_logout_response_order(logout_first: bool) -> TestResult {
         .send(())
         .map_err(|()| "logout stopped before sudo committed")?;
     let logout = tokio::time::timeout(Duration::from_secs(5), logout).await???;
-    assert_eq!(logout.status(), StatusCode::FOUND);
-    assert_eq!(logout.headers()[header::LOCATION], "/en/");
+    assert_eq!(logout.status(), StatusCode::CONFLICT);
+    assert!(!logout.headers().contains_key(header::LOCATION));
     assert!(
         sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM web_sessions WHERE account_id=$1 AND sudo_until>now())",
@@ -1096,15 +1096,91 @@ async fn native_login_attempts_child() -> TestResult {
     assert_eq!(signed_in.headers()[header::LOCATION], first_target);
     let authenticated = cookie(&signed_in)?;
     let resumed_second = app
+        .clone()
         .oneshot(request("GET", &actions[1], &authenticated, "")?)
         .await?;
     assert_eq!(resumed_second.status(), StatusCode::FOUND);
     assert_eq!(resumed_second.headers()[header::LOCATION], second_target);
+    let resumed_checkout = app
+        .clone()
+        .oneshot(request("GET", "/en/login", &authenticated, "")?)
+        .await?;
+    assert_eq!(resumed_checkout.headers()[header::LOCATION], checkout);
+    assert_eq!(
+        app.clone()
+            .oneshot(request("GET", "/en/login", &authenticated, "")?)
+            .await?
+            .headers()[header::LOCATION],
+        "/en/"
+    );
+    let late_form = app
+        .clone()
+        .oneshot(request("GET", "/en/login", &guest, "")?)
+        .await?;
+    assert_eq!(late_form.status(), StatusCode::CONFLICT);
+    assert!(!late_form.headers().contains_key(header::SET_COOKIE));
+
     assert_eq!(
         sqlx::query_scalar::<_, uuid::Uuid>("SELECT account_id FROM web_sessions")
             .fetch_one(&db.pool)
             .await?,
         account
     );
+    let begin = |target: &str| {
+        let mut req = request("GET", target, "", "")?;
+        req.headers_mut()
+            .insert(header::ACCEPT_LANGUAGE, "en".parse()?);
+        Ok::<_, Box<dyn std::error::Error>>(req)
+    };
+    let (first, second) = tokio::try_join!(
+        app.clone().oneshot(begin(&first_target)?),
+        app.clone().oneshot(begin(&second_target)?),
+    )?;
+    let first_cookie = cookie(&first)?;
+    let second_cookie = cookie(&second)?;
+    assert_ne!(
+        first_cookie.split_once('=').map(|pair| pair.0),
+        second_cookie.split_once('=').map(|pair| pair.0)
+    );
+    let jar = format!("{first_cookie}; {second_cookie}");
+    let second_path = second.headers()[header::LOCATION].to_str()?.to_owned();
+    for (response, target, foreign_cookie) in [
+        (first, &first_target, &second_cookie),
+        (second, &second_target, &first_cookie),
+    ] {
+        let path = response.headers()[header::LOCATION].to_str()?;
+        let refused = app
+            .clone()
+            .oneshot(request("GET", path, foreign_cookie, "")?)
+            .await?;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        let form = app.clone().oneshot(request("GET", path, &jar, "")?).await?;
+        assert_eq!(form.status(), StatusCode::OK);
+        let html = body(form).await?;
+        assert!(html.contains(&format!(
+            "href=\"{}\"",
+            path.replacen("/login", "/register", 1)
+        )));
+        let token = self::csrf(&html)?;
+        let logged_in = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                path,
+                &jar,
+                &format!("_csrf={token}&{password}"),
+            )?)
+            .await?;
+        assert_eq!(logged_in.status(), StatusCode::FOUND);
+        assert_eq!(logged_in.headers()[header::LOCATION], target);
+        if target == &first_target {
+            let jar_after_login = format!("{jar}; {}", cookie(&logged_in)?);
+            let resume = app
+                .clone()
+                .oneshot(request("GET", &second_path, &jar_after_login, "")?)
+                .await?;
+            assert_eq!(resume.headers()[header::LOCATION], second_target);
+        }
+    }
     db.close().await
 }
