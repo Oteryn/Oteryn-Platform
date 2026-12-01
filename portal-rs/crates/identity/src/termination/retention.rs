@@ -1,15 +1,29 @@
 //! Scheduled disposal of Platform account records after verified closure.
 use super::{Error, Result};
+use crate::reset::DeliveryKey;
 use sqlx::PgPool;
 use uuid::Uuid;
 
 #[derive(Debug)]
-pub struct Retention(pub PgPool);
+pub struct Retention(pub PgPool, pub Option<DeliveryKey>);
+
+#[derive(sqlx::FromRow)]
+struct UnboundInvite {
+    id: Uuid,
+    invited_by: Uuid,
+    request_key: Uuid,
+    email: String,
+    role_ids: Vec<Uuid>,
+    locale: String,
+}
 
 impl Retention {
     pub async fn run(&self, limit: i64) -> Result<()> {
         if !(1..=1000).contains(&limit) {
             return Err(Error::InvalidInput);
+        }
+        if let Some(key) = &self.1 {
+            self.bind_legacy_requests(limit, key).await?;
         }
         let due: Vec<Uuid> = sqlx::query_scalar(
             "SELECT t.id FROM account_terminations t JOIN accounts a ON a.id = t.account_id
@@ -58,15 +72,45 @@ impl Retention {
             .bind(limit)
             .execute(&self.0)
             .await?;
-        sqlx::query("SELECT platform_redact_expired_staff_invite_recipients($1)")
+        sqlx::query("SELECT platform_redact_expired_staff_invite_recipients($1,$2)")
             .bind(limit)
+            .bind(self.1.is_some())
             .execute(&self.0)
             .await?;
         failure.map_or(Ok(()), |error| Err(error.into()))
     }
+    async fn bind_legacy_requests(&self, limit: i64, key: &DeliveryKey) -> sqlx::Result<()> {
+        let mut tx = self.0.begin().await?;
+        let invites = sqlx::query_as::<_, UnboundInvite>(
+            "SELECT i.id,i.invited_by,i.request_key,i.email,i.role_ids,i.locale
+             FROM staff_invites i JOIN accounts a ON a.id=i.invited_by
+             WHERE i.request_key IS NOT NULL AND i.request_proof IS NULL
+               AND i.email <> '[redacted]' AND a.status <> 'closed'
+             ORDER BY i.id LIMIT $1 FOR UPDATE OF i SKIP LOCKED",
+        )
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await?;
+        for invite in invites {
+            let proof = key.staff_invite_request_proof(
+                invite.invited_by,
+                invite.request_key,
+                &invite.email,
+                &invite.role_ids,
+                &invite.locale,
+            )?;
+            sqlx::query("UPDATE staff_invites SET request_proof=$2 WHERE id=$1")
+                .bind(invite.id)
+                .bind(proof.as_slice())
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await
+    }
     async fn dispose(&self, closure: Uuid) -> sqlx::Result<()> {
-        sqlx::query("SELECT platform_dispose_account($1)")
+        sqlx::query("SELECT platform_dispose_account_with_staff_invites($1,NULL,$2)")
             .bind(closure)
+            .bind(self.1.is_some())
             .execute(&self.0)
             .await?;
         Ok(())

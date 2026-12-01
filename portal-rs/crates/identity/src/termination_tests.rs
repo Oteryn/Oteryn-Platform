@@ -815,7 +815,7 @@ async fn postgres_disposal_waits_for_closure_and_expires_only_due_tax_rows() -> 
     let account = db.account().await?;
     let other = db.account().await?;
     let service = service(&db, Arc::new(BoundaryFixture::default()))?;
-    let retention = retention::Retention(db.pool.clone());
+    let retention = retention::Retention(db.pool.clone(), None);
     let closure = request(&service, account).await?;
     let finalized = || {
         sqlx::query_scalar::<_, bool>(
@@ -1077,7 +1077,7 @@ async fn disposal_retains_surviving_inviter_rewards_and_qualification() -> TestR
     .bind(closure.id)
     .execute(&db.pool)
     .await?;
-    let retention = retention::Retention(db.pool.clone());
+    let retention = retention::Retention(db.pool.clone(), None);
     retention.run(10).await?;
     retention.run(10).await?;
 
@@ -1128,7 +1128,7 @@ async fn residual_signup_mail_survives_a_live_delivery_lease() -> TestResult {
     assert_eq!(service.run_worker(10).await?.finalized, 1);
     sqlx::query("UPDATE account_terminations SET finalized_at=now()-interval '31 days', disposal_addresses=NULL WHERE id=$1")
         .bind(closure.id).execute(&db.pool).await?;
-    let retention = retention::Retention(db.pool.clone());
+    let retention = retention::Retention(db.pool.clone(), None);
     retention.run(10).await?;
 
     let job: Uuid = sqlx::query_scalar(
@@ -1224,7 +1224,7 @@ async fn postgres_disposal_erases_attributable_staff_invites() -> TestResult {
     let issuer = db.account().await?;
     let cancelled = db.account().await?;
     let service = service(&db, Arc::new(BoundaryFixture::default()))?;
-    let retention = retention::Retention(db.pool.clone());
+    let retention = retention::Retention(db.pool.clone(), None);
     let address: String = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1")
         .bind(subject)
         .fetch_one(&db.pool)
@@ -1247,9 +1247,9 @@ async fn postgres_disposal_erases_attributable_staff_invites() -> TestResult {
     let retained = [
         staff_invite_for_disposal(&db, "unrelated@example.test", issuer, None, 32).await?,
         staff_invite_for_disposal(&db, &address, issuer, None, 30).await?,
-        staff_invite_for_disposal(&db, &address, issuer, Some(cancelled), 32).await?,
         staff_invite_for_disposal(&db, "cancelled@example.test", cancelled, None, 32).await?,
     ];
+    let cross_owner = staff_invite_for_disposal(&db, &address, issuer, Some(cancelled), 32).await?;
     let closure = request(&service, subject).await?;
     let cancelled_closure = request(&service, cancelled).await?;
     db.due(cancelled_closure.id).await?;
@@ -1266,10 +1266,23 @@ async fn postgres_disposal_erases_attributable_staff_invites() -> TestResult {
     assert!(matches!(retention.run(0).await, Err(Error::InvalidInput)));
     retention.run(10).await?;
     assert_staff_invites(&db, &attributable, true).await?;
+    assert_staff_invites(&db, &[cross_owner], true).await?;
     make_disposal_due(&db, closure.id).await?;
     retention.run(10).await?;
     assert_staff_invites(&db, &attributable, false).await?;
     assert_staff_invites(&db, &retained, true).await?;
+    let surviving_acceptance: (Uuid, String, bool) = sqlx::query_as(
+        "SELECT i.accepted_by,i.email,
+             EXISTS(SELECT FROM outbox o WHERE o.kind='email.staff-invite' AND o.idempotency_key=i.id::text)
+         FROM staff_invites i WHERE i.id=$1 AND i.accepted_at IS NOT NULL",
+    )
+    .bind(cross_owner)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(
+        surviving_acceptance,
+        (cancelled, "[redacted]".into(), false)
+    );
     assert!(
         sqlx::query_scalar::<_, bool>(
             "SELECT t.disposed_at IS NOT NULL AND t.disposal_addresses IS NULL
@@ -1302,7 +1315,7 @@ async fn postgres_disposal_defers_for_staff_invite_delivery_lease() -> TestResul
     .bind(invite.to_string())
     .fetch_one(&db.pool)
     .await?;
-    let retention = retention::Retention(db.pool.clone());
+    let retention = retention::Retention(db.pool.clone(), None);
     let mut lock = db.pool.begin().await?;
     sqlx::query("SELECT id FROM outbox WHERE id=$1 FOR UPDATE")
         .bind(job)
@@ -1356,7 +1369,7 @@ async fn postgres_legacy_staff_invite_erasure_requires_verified_ids() -> TestRes
 
     // Simulate an earlier disposal that left these invites behind. The
     // fixture addresses cannot be attributed using the closure's digests.
-    let retention = retention::Retention(db.pool.clone());
+    let retention = retention::Retention(db.pool.clone(), None);
     retention.run(10).await?;
     let audit_id: Uuid = sqlx::query_scalar(
         "SELECT disposal_audit_id FROM account_terminations
@@ -1544,7 +1557,7 @@ async fn postgres_reassigned_address_disposal_uses_invite_issuance_owner() -> Te
                 .clone()
                 .options([("search_path", db.schema.as_str())]);
             let worker_pool = PgPool::connect_with(options).await?;
-            let retention = retention::Retention(worker_pool.clone());
+            let retention = retention::Retention(worker_pool.clone(), None);
             retention.clean().await?;
             retention.clean().await?;
             worker_pool.close().await;
@@ -1622,7 +1635,7 @@ async fn postgres_older_and_ambiguous_staff_invites_need_independent_attribution
     db.due(closure.id).await?;
     assert_eq!(terminations.run_worker(10).await?.finalized, 1);
     make_disposal_due(&db, closure.id).await?;
-    let retention = retention::Retention(db.pool.clone());
+    let retention = retention::Retention(db.pool.clone(), None);
     retention.run(10).await?;
     assert_staff_invites(&db, &[older, ambiguous], true).await?;
 
@@ -1745,7 +1758,7 @@ async fn postgres_retention_redacts_expired_staff_invite_for_later_verified_reci
         .bind(invite)
         .execute(&db.pool)
         .await?;
-        retention::Retention(db.pool.clone()).run(1).await?;
+        retention::Retention(db.pool.clone(), None).run(1).await?;
         assert!(
             sqlx::query_scalar::<_, bool>(
                 "SELECT disposed_at IS NOT NULL AND disposal_audit_id IS NOT NULL
@@ -1784,7 +1797,9 @@ async fn postgres_retention_redacts_expired_staff_invite_for_later_verified_reci
             .clone()
             .options([("search_path", db.schema.as_str())]);
         let worker_pool = PgPool::connect_with(options.clone()).await?;
-        retention::Retention(worker_pool.clone()).clean().await?;
+        retention::Retention(worker_pool.clone(), None)
+            .clean()
+            .await?;
         worker_pool.close().await;
         assert_eq!(
             state(invite).await?,
@@ -1795,7 +1810,7 @@ async fn postgres_retention_redacts_expired_staff_invite_for_later_verified_reci
 
         // A restarted worker can retry from durable state after delivery is done.
         let worker_pool = PgPool::connect_with(options).await?;
-        let retention = retention::Retention(worker_pool.clone());
+        let retention = retention::Retention(worker_pool.clone(), None);
         retention.clean().await?;
         let redacted = state(invite).await?;
         assert_eq!(
@@ -1845,4 +1860,227 @@ async fn postgres_retention_redacts_expired_staff_invite_for_later_verified_reci
         db.close().await?;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn postgres_finalization_cutoff_follows_the_issuance_fence() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let recipient = db.account().await?;
+    let issuer = db.account().await?;
+    let service = service(&db, Arc::new(BoundaryFixture::default()))?;
+    let closure = request(&service, recipient).await?;
+    db.due(closure.id).await?;
+
+    let mut issuance = db.pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(71010)")
+        .execute(&mut *issuance)
+        .await?;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *issuance)
+        .await?;
+    let (finalized, issued) = tokio::join!(service.run_worker(1), async {
+        // Bind the barrier to the exact backend holding the issuance fence.
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT FROM pg_stat_activity
+                     WHERE query='SELECT pg_advisory_xact_lock(71010)'
+                       AND $1=ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(pid)
+                .fetch_one(&db.pool)
+                .await?;
+                if waiting {
+                    return Ok::<_, sqlx::Error>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await??;
+
+        // Same INSERT timestamp and ownership trigger as the admin producer.
+        let (invite, owner): (Uuid, Option<Uuid>) = sqlx::query_as(
+            "INSERT INTO staff_invites(id,email,role_ids,invited_by,token_hash,locale,created_at,expires_at)
+             SELECT $1,email,ARRAY[uuidv7()],$2,sha256(uuid_send($1)),'pl',
+                    statement_timestamp(),statement_timestamp()+interval '48 hours'
+             FROM accounts WHERE id=$3 RETURNING id,recipient_at_issuance",
+        )
+        .bind(Uuid::now_v7())
+        .bind(issuer)
+        .bind(recipient)
+        .fetch_one(&mut *issuance)
+        .await?;
+        assert_eq!(owner, Some(recipient));
+        issuance.commit().await?;
+        Ok::<_, Box<dyn std::error::Error>>(invite)
+    });
+    let invite = issued?;
+    assert_eq!(finalized?.finalized, 1);
+    let ordered: bool = sqlx::query_scalar(
+        "SELECT i.created_at <= t.finalized_at FROM staff_invites i
+         JOIN account_terminations t ON t.account_id=i.recipient_at_issuance WHERE i.id=$1",
+    )
+    .bind(invite)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(ordered, "closure cutoff predates the serialized issuance");
+    let mut age = db.pool.begin().await?;
+    sqlx::query(
+        "UPDATE staff_invites SET created_at=created_at-interval '31 days',
+         expires_at=expires_at-interval '31 days' WHERE id=$1",
+    )
+    .bind(invite)
+    .execute(&mut *age)
+    .await?;
+    sqlx::query(
+        "UPDATE account_terminations SET finalized_at=finalized_at-interval '31 days' WHERE id=$1",
+    )
+    .bind(closure.id)
+    .execute(&mut *age)
+    .await?;
+    age.commit().await?;
+    retention::Retention(db.pool.clone(), None).run(1).await?;
+    assert_staff_invites(&db, &[invite], false).await?;
+    // An invite that survived a pre-fix cutoff is still attributable after
+    // its expiry retention window, even when the disposal marker already exists.
+    let historical =
+        staff_invite_fixture(&db, "older@example.test", issuer, None, 39, "en").await?;
+    sqlx::query("UPDATE staff_invites SET recipient_at_issuance=$2 WHERE id=$1")
+        .bind(historical)
+        .bind(recipient)
+        .execute(&db.pool)
+        .await?;
+    sqlx::query(
+        "UPDATE account_terminations SET finalized_at=now()-interval '40 days' WHERE id=$1",
+    )
+    .bind(closure.id)
+    .execute(&db.pool)
+    .await?;
+    assert_staff_invites(&db, &[historical], true).await?;
+    retention::Retention(db.pool.clone(), None).run(1).await?;
+    assert_staff_invites(&db, &[historical], false).await?;
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_retention_reconciles_accepted_invites_after_upgrade() -> TestResult {
+    use oteryn_db::outbox::{self, Cleanup};
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::open().await?.ok_or("PostgreSQL required")?;
+    let before_invite_disposal = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            oteryn_db::MIGRATOR
+                .iter()
+                .filter(|migration| migration.version < 20261207100130)
+                .cloned()
+                .collect(),
+        ),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    before_invite_disposal.run(&db.pool).await?;
+    let issuer = db.account().await?;
+    let acceptor = db.account().await?;
+    let survivor = db.account().await?;
+    let doomed = staff_invite_fixture(
+        &db,
+        "former-address@example.test",
+        issuer,
+        Some(acceptor),
+        39,
+        "pl",
+    )
+    .await?;
+    let retained = staff_invite_fixture(
+        &db,
+        "former-address@example.test",
+        issuer,
+        Some(survivor),
+        39,
+        "en",
+    )
+    .await?;
+    let legacy: Uuid = sqlx::query_scalar(
+        "INSERT INTO staff_invitations(inviter,email,role_id,locale,token_hash,created_at,expires_at,accepted_at)
+         SELECT $1,'legacy-former@example.test',id,'pl',sha256(uuid_send(uuidv7())),
+                now()-interval '39 days',now()-interval '37 days',now()-interval '38 days'
+         FROM roles WHERE key='support' RETURNING id",
+    )
+    .bind(issuer)
+    .fetch_one(&db.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+         VALUES($1,'rbac.invitation.accepted',$2,'{}','{}',uuidv7())",
+    )
+    .bind(acceptor)
+    .bind(legacy.to_string())
+    .execute(&db.pool)
+    .await?;
+    let legacy_exists = || {
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM staff_invitations WHERE id=$1)")
+            .bind(legacy)
+            .fetch_one(&db.pool)
+    };
+    let terminations = service(&db, Arc::new(BoundaryFixture::default()))?;
+    let closure = request(&terminations, acceptor).await?;
+    db.due(closure.id).await?;
+    assert_eq!(terminations.run_worker(10).await?.finalized, 1);
+    make_disposal_due(&db, closure.id).await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT platform_dispose_account($1)")
+            .bind(closure.id)
+            .fetch_one(&db.pool)
+            .await?
+    );
+    let marker = || {
+        sqlx::query_as::<_, (OffsetDateTime, Uuid)>(
+            "SELECT disposed_at,disposal_audit_id FROM account_terminations WHERE id=$1",
+        )
+        .bind(closure.id)
+        .fetch_one(&db.pool)
+    };
+    let before = marker().await?;
+    assert_staff_invites(&db, &[doomed, retained], true).await?;
+
+    assert!(legacy_exists().await?);
+    oteryn_db::migrate(&db.pool).await?;
+    let job: Uuid = sqlx::query_scalar(
+        "UPDATE outbox SET run_after='-infinity' WHERE kind='email.staff-invite'
+         AND idempotency_key=$1 RETURNING id",
+    )
+    .bind(doomed.to_string())
+    .fetch_one(&db.pool)
+    .await?;
+    let claims = outbox::claim(&db.pool, 1, 600).await?;
+    assert_eq!(claims[0].id, job);
+    let connect = || {
+        PgPool::connect_with(
+            (*db.pool.connect_options())
+                .clone()
+                .options([("search_path", db.schema.as_str())]),
+        )
+    };
+    let worker = connect().await?;
+    retention::Retention(worker.clone(), None).clean().await?;
+    worker.close().await;
+    assert_staff_invites(&db, &[doomed, retained], true).await?;
+
+    // Lease expiry lets the restarted worker reconcile the same durable rows.
+    sqlx::query("UPDATE outbox SET leased_until=clock_timestamp()-interval '1 second' WHERE id=$1")
+        .bind(job)
+        .execute(&db.pool)
+        .await?;
+    let worker = connect().await?;
+    let retention = retention::Retention(worker.clone(), None);
+    retention.clean().await?;
+    retention.clean().await?;
+    worker.close().await;
+    assert_staff_invites(&db, &[doomed], false).await?;
+    assert_staff_invites(&db, &[retained], true).await?;
+    assert!(!legacy_exists().await?);
+    assert_eq!(marker().await?, before);
+    assert!(!outbox::finish(&db.pool, &claims[0], None, false).await?);
+    db.close().await
 }

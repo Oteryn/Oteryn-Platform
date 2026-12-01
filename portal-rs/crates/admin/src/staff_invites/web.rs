@@ -3,7 +3,9 @@ use super::{
 };
 use crate::{
     rbac::{Authorizer, CheckContext, Error, Permission},
-    web::{PortalIdentity, StaffSession, configured_guard, selected_language, staff_context, text},
+    web::{
+        PortalIdentity, StaffSession, configured_guard_from, selected_language, staff_context, text,
+    },
 };
 use askama::Template;
 use axum::{
@@ -38,11 +40,18 @@ pub fn router(
     pool: PgPool,
     key: Option<DeliveryKey>,
 ) -> Result<Router, Box<dyn std::error::Error>> {
-    let enabled = std::env::var("OTERYN_ADMIN_PANEL").as_deref() == Ok("true");
-    let identity = PortalIdentity::configured(pool.clone());
+    router_from(pool, key, &|name| std::env::var(name).ok())
+}
+
+pub(super) fn router_from(
+    pool: PgPool,
+    key: Option<DeliveryKey>,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    let enabled = lookup("OTERYN_ADMIN_PANEL").as_deref() == Some("true");
+    let identity = PortalIdentity::configured_from(pool.clone(), lookup);
     let mut sessions = SessionLayer::new(pool.clone());
-    sessions.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
-        .ok()
+    sessions.csrf.trusted_origins = lookup("OTERYN_PUBLIC_ORIGIN")
         .map(|origin| origin.trim_end_matches('/').to_owned())
         .into_iter()
         .collect();
@@ -76,7 +85,7 @@ pub fn router(
         ))
         .route_layer(middleware::map_response(private_link))
         .with_state(state);
-    Ok(configured_guard(management, pool, Permission::ManageRoles)?.merge(public))
+    Ok(configured_guard_from(management, pool, Permission::ManageRoles, lookup)?.merge(public))
 }
 
 async fn private_link(mut response: Response) -> Response {

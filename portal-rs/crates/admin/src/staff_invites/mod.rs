@@ -295,18 +295,25 @@ impl<A: AccountStateReader> Invites<A> {
         rbac::mutation_budget(&mut tx).await?;
         rbac::authorize_mutation(&mut tx, &[], &self.auth, actor, &ISSUE).await?;
         require_recent_password(&mut tx, actor).await?;
-        if let Some((id, original_email, original_roles, original_locale)) = sqlx::query_as::<
-            _,
-            (Uuid, String, Vec<Uuid>, String),
-        >(
-            "SELECT id,email,role_ids,locale FROM staff_invites WHERE invited_by=$1 AND request_key=$2",
+        let proof =
+            key.staff_invite_request_proof(actor.account, request_key, &email, &roles, locale)?;
+        if let Some((id, matches)) = sqlx::query_as::<_, (Uuid, bool)>(
+            "SELECT invite_id, coalesce(request_proof = $3, false)
+             FROM staff_invite_erased_requests WHERE invited_by=$1 AND request_key=$2
+             UNION ALL
+             SELECT id, coalesce(request_proof = $3, false) OR (email=$4 AND role_ids=$5 AND locale=$6)
+             FROM staff_invites WHERE invited_by=$1 AND request_key=$2",
         )
         .bind(actor.account)
         .bind(request_key)
+        .bind(proof.as_slice())
+        .bind(&email)
+        .bind(&roles)
+        .bind(locale)
         .fetch_optional(&mut *tx)
         .await?
         {
-            if original_email != email || original_roles != roles || original_locale != locale {
+            if !matches {
                 return Err(Error::InvalidInput);
             }
             tx.commit().await?;
@@ -318,12 +325,12 @@ impl<A: AccountStateReader> Invites<A> {
         let ciphertext = key.seal(&token)?;
         let id = Uuid::now_v7();
         let (created, expires): (time::OffsetDateTime, time::OffsetDateTime) = sqlx::query_as(
-            "INSERT INTO staff_invites(id,email,role_ids,invited_by,token_hash,locale,created_at,expires_at,request_key,requires_approval)
-             VALUES ($1,$2,$3,$4,$5,$6,statement_timestamp(),statement_timestamp()+interval '48 hours',$7,$8)
+            "INSERT INTO staff_invites(id,email,role_ids,invited_by,token_hash,locale,created_at,expires_at,request_key,requires_approval,request_proof)
+             VALUES ($1,$2,$3,$4,$5,$6,statement_timestamp(),statement_timestamp()+interval '48 hours',$7,$8,$9)
              RETURNING created_at,expires_at",
         )
         .bind(id).bind(email).bind(&roles).bind(actor.account).bind(token_hash(&token))
-        .bind(locale).bind(request_key).bind(requires_approval).fetch_one(&mut *tx).await?;
+        .bind(locale).bind(request_key).bind(requires_approval).bind(proof.as_slice()).fetch_one(&mut *tx).await?;
         oteryn_db::outbox::enqueue(
             &mut tx,
             MAIL_KIND,

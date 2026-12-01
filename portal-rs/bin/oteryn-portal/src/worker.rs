@@ -731,6 +731,9 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         3600,
         Arc::new(oteryn_identity::termination::retention::Retention(
             pool.clone(),
+            std::env::var("OTERYN_RESET_DELIVERY_KEY")
+                .ok()
+                .and_then(|key| oteryn_identity::reset::DeliveryKey::parse(&key)),
         )),
     )?;
     register_security_notifications(&mut registry, pool.clone())?;

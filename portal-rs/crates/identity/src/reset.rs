@@ -54,6 +54,32 @@ impl DeliveryKey {
         }
         Some(Self(bytes))
     }
+    /// Bind a normalized invite request without retaining a guessable email digest.
+    pub fn staff_invite_request_proof(
+        &self,
+        issuer: uuid::Uuid,
+        request: uuid::Uuid,
+        email: &str,
+        roles: &[uuid::Uuid],
+        locale: &str,
+    ) -> Result<[u8; 32], sqlx::Error> {
+        use hmac::{Hmac, Mac};
+
+        let mut mac =
+            <Hmac<sha2::Sha256> as Mac>::new_from_slice(&self.0).map_err(|_| unavailable())?;
+        mac.update(b"oteryn.staff-invite.request.v1\0");
+        mac.update(issuer.as_bytes());
+        mac.update(request.as_bytes());
+        mac.update(&(email.len() as u64).to_be_bytes());
+        mac.update(email.as_bytes());
+        mac.update(&(roles.len() as u64).to_be_bytes());
+        for role in roles {
+            mac.update(role.as_bytes());
+        }
+        mac.update(locale.as_bytes());
+        Ok(mac.finalize().into_bytes().into())
+    }
+
     /// Encrypt a one-use token for storage in a mail delivery job.
     pub fn seal(&self, token: &str) -> Result<Vec<u8>, sqlx::Error> {
         let mut nonce = [0; 12];

@@ -411,6 +411,135 @@ async fn invites_validate_scope_lifetime_and_recipient() {
     db.close().await;
 }
 
+#[tokio::test]
+async fn legacy_acceptance_survives_disposal_of_reassigned_address() {
+    use crate::rbac::Authorizer;
+    use oteryn_identity::{export, termination::retention::Retention};
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let pool = &db.pool;
+    let issuer = account(pool, "issuer@example.invalid", "active", true).await;
+    let email = "reassigned@example.invalid";
+    let support = db.role("support").await;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(issuer).execute(pool).await.unwrap();
+    let auth = MutationAuthorization::new(Arc::new(Authorizer::new(
+        pool.clone(),
+        PortalIdentity::configured(pool.clone()),
+    )));
+    let mut actor = verified(issuer);
+    actor.session_proof = Some(crate::test_staff::proof(pool, issuer).await.unwrap());
+    let key = InvitationKey::from_secret(&"12".repeat(32)).unwrap();
+
+    for locale in ["en", "pl"] {
+        let acceptor = account(pool, email, "active", true).await;
+        let proof = crate::test_staff::proof(pool, acceptor).await.unwrap();
+        let id = staff::create(
+            pool,
+            &auth,
+            actor,
+            &key,
+            NewInvitation {
+                email,
+                role: support,
+                days: 2,
+                locale,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(staff::pending(pool, issuer).await.unwrap()[0].0, id);
+        let token = key.token(id);
+        assert!(matches!(
+            staff::accept(
+                pool,
+                issuer,
+                &actor.session_proof.unwrap().session_hash,
+                &token
+            )
+            .await,
+            Err(InviteError::Unavailable)
+        ));
+        staff::accept(pool, acceptor, &proof.session_hash, &token)
+            .await
+            .unwrap();
+        assert!(staff::pending(pool, issuer).await.unwrap().is_empty());
+        sqlx::query("UPDATE accounts SET email=$2 WHERE id=$1")
+            .bind(acceptor)
+            .bind(format!("changed-{locale}@example.invalid"))
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE staff_invitations SET created_at=now()-interval '34 days', expires_at=now()-interval '32 days', accepted_at=now()-interval '34 days' WHERE id=$1")
+            .bind(id).execute(pool).await.unwrap();
+        let later = account(pool, email, "active", true).await;
+        let close = |subject, address: String| async move {
+            sqlx::query_scalar::<_, Uuid>(
+                "WITH closed AS (
+                    UPDATE accounts SET email='closed-'||id::text,status='closed',
+                        email_verified_at=NULL WHERE id=$1 RETURNING id
+                 )
+                 INSERT INTO account_terminations(account_id,created_at,scheduled_for,finalized_at,disposal_addresses)
+                 SELECT id,now()-interval '50 days',now()-interval '36 days',
+                           now()-interval '31 days',ARRAY[sha256($2::bytea)]
+                 FROM closed RETURNING id",
+            ).bind(subject).bind(address).fetch_one(pool).await.unwrap()
+        };
+        let closure = close(later, email.to_owned()).await;
+        let worker = Retention(pool.clone(), None);
+        worker.run(10).await.unwrap();
+        worker.run(10).await.unwrap();
+        let removed: i64 =
+            sqlx::query_scalar("SELECT platform_erase_legacy_invitations($1,'{}'::uuid[],$2)")
+                .bind(closure)
+                .bind([id])
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(removed, 0);
+        let (_, export_cookie) = crate::test_staff::proof_with_cookie(pool, acceptor)
+            .await
+            .unwrap();
+        crate::test_staff::recent_password(pool, &export_cookie)
+            .await
+            .unwrap();
+        let (_, bearer) = export_cookie.split_once('=').unwrap();
+        let stream = export::stream_download(pool, &export::ExportConfig { enabled: true }, bearer)
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(stream, 10_000_000).await.unwrap();
+        let exported: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(exported["staff_invitations"][0]["id"], id.to_string());
+        assert_eq!(exported["staff_invitations"][0]["locale"], locale);
+        assert!(exported["staff_invitations"][0]["email"].is_null());
+        assert!(
+            staff::mail(pool, &key, id, "https://portal.example.invalid")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            staff::accept(pool, acceptor, &proof.session_hash, &token).await,
+            Err(InviteError::Unavailable)
+        ));
+
+        close(acceptor, format!("changed-{locale}@example.invalid")).await;
+        worker.run(10).await.unwrap();
+        let retained: (bool, bool) = sqlx::query_as(
+            "SELECT EXISTS(SELECT 1 FROM staff_invitations WHERE id=$1),
+                    EXISTS(SELECT 1 FROM outbox WHERE kind=$2 AND idempotency_key=$1::text)",
+        )
+        .bind(id)
+        .bind(staff::MAIL_JOB)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(retained, (false, false));
+    }
+    db.close().await;
+}
+
 #[test]
 fn i18n_parity_includes_each_invitation_message() {
     let sources = [
