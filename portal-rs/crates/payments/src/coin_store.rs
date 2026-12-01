@@ -3069,6 +3069,243 @@ pub(super) mod cutover_tests {
     }
 
     #[tokio::test]
+    async fn postgres_sandbox_recovery_settles_or_restores_exact_lot_after_final_lease()
+    -> TestResult {
+        use crate::refund_policy::{Dispatch, JOB_KIND, PARTIAL_CODE, REFUSED_CODE};
+        use axum::{
+            body::{Body, to_bytes},
+            http::{Request, StatusCode, header},
+        };
+        use oteryn_db::outbox::{self, Cleanup};
+        use tower::ServiceExt;
+
+        for (environment, eligible) in [("testing", true), ("preprod", false)] {
+            let mut db = Fixture::open().await?;
+            db.service.settings.environment = environment.into();
+            db.service.coin_maturity = true;
+            let (order, _, ledger) = db.paid_with_captured_service().await?;
+            let (owner, token) = checkout_session(&db.pool, db.payer).await?;
+            let other: Uuid = sqlx::query_scalar(
+                "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
+                 VALUES(uuidv7(),'other@example.invalid',now(),'unused','active','pl') RETURNING id",
+            )
+            .fetch_one(&db.pool)
+            .await?;
+            let (stranger, stranger_token) = checkout_session(&db.pool, other).await?;
+            let settings = db.service.settings.clone();
+            let site = |enabled| -> TestResult<_> {
+                let mut service = crate::coin_store::CoinPurchases::new(
+                    db.pool.clone(),
+                    settings.clone(),
+                    TestProvider::new(&[9; 32])?,
+                    Arc::new(Host(db.pool.clone())),
+                );
+                if enabled {
+                    service = service.with_test_refunds(environment);
+                }
+                Ok(crate::coin_http::router(
+                    db.pool.clone(),
+                    Some(Arc::new(service)),
+                ))
+            };
+            let path = crate::coin::checkout_path(order.order_id);
+            let request = Uuid::now_v7();
+            let post = |cookie: &str, csrf: &str, coins| {
+                Request::post(format!("{path}?lang=pl"))
+                    .header(header::COOKIE, cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header("sec-fetch-site", "same-origin")
+                    .body(Body::from(format!(
+                        "action=refund&coins={coins}&refund_request={request}&_csrf={csrf}"
+                    )))
+            };
+            let detail = |lang| {
+                Request::get(format!("{path}?lang={lang}"))
+                    .header(header::COOKIE, &owner)
+                    .body(Body::empty())
+            };
+            for lang in ["pl", "en"] {
+                for enabled in [false, true] {
+                    let response = site(enabled)?.oneshot(detail(lang)?).await?;
+                    assert_eq!(response.status(), StatusCode::OK);
+                    let body = to_bytes(response.into_body(), 65536).await?;
+                    assert_eq!(
+                        String::from_utf8(body.to_vec())?.contains("name=\"refund_request\""),
+                        enabled
+                    );
+                }
+            }
+            assert_eq!(
+                site(false)?
+                    .oneshot(post(&owner, &token, 40)?)
+                    .await?
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+            let app = site(true)?;
+            assert_eq!(
+                app.clone()
+                    .oneshot(post(&owner, "invalid", 40)?)
+                    .await?
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                app.clone()
+                    .oneshot(post(&stranger, &stranger_token, 40)?)
+                    .await?
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                app.clone()
+                    .oneshot(post(&owner, &token, 41)?)
+                    .await?
+                    .status(),
+                StatusCode::CONFLICT
+            );
+            assert_eq!(
+                app.clone()
+                    .oneshot(post(&owner, &token, 40)?)
+                    .await?
+                    .status(),
+                StatusCode::SEE_OTHER
+            );
+            assert_eq!(ledger.balance(db.payer).await?.available, 0);
+
+            sqlx::query("UPDATE outbox SET max_attempts=1 WHERE kind=$1")
+                .bind(JOB_KIND)
+                .execute(&db.pool)
+                .await?;
+            let jobs = outbox::claim(&db.pool, 5, 60).await?;
+            let [job] = jobs.as_slice() else {
+                return Err("expected a single refund job".into());
+            };
+            sqlx::query("UPDATE outbox SET leased_until=now()-interval '1 second' WHERE id=$1")
+                .bind(job.id)
+                .execute(&db.pool)
+                .await?;
+            assert!(outbox::claim(&db.pool, 5, 60).await?.is_empty());
+
+            let lookup = |env, enabled| {
+                move |key: &str| match key {
+                    "OTERYN_ENV" => Some(String::from(env)),
+                    "PORTAL_COIN_PURCHASES_ENABLED" => Some("true".into()),
+                    "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.example".into()),
+                    "OTERYN_REFUNDS_ENABLED" => Some(String::from(enabled)),
+                    _ => None,
+                }
+            };
+            let restart = PgPoolOptions::new()
+                .connect_with(
+                    (*db.pool.connect_options())
+                        .clone()
+                        .options([("search_path", db.schema.as_str())]),
+                )
+                .await?;
+            assert!(
+                Dispatch::configured_recovery(restart.clone(), lookup(environment, "false"))
+                    .is_none()
+            );
+            let recovery =
+                Dispatch::configured_recovery(restart.clone(), lookup(environment, "true"))
+                    .ok_or("expected sandbox cleanup")?;
+            Dispatch::configured_recovery(
+                restart.clone(),
+                lookup(
+                    if environment == "testing" {
+                        "preprod"
+                    } else {
+                        "testing"
+                    },
+                    "true",
+                ),
+            )
+            .ok_or("other environment cleanup")?
+            .clean()
+            .await?;
+            let disposition = || {
+                sqlx::query_as::<_, (String, bool)>(
+                "SELECT state,EXISTS(SELECT FROM wallet_incoming_capacity WHERE id=$2) FROM outbox WHERE id=$1"
+            ).bind(job.id).bind(request).fetch_one(&db.pool)
+            };
+            assert_eq!(disposition().await?, ("dead".into(), true));
+
+            sqlx::query("UPDATE outbox SET payload=jsonb_set(payload,'{coins}','39') WHERE id=$1")
+                .bind(job.id)
+                .execute(&db.pool)
+                .await?;
+            assert_eq!(recovery.clean().await, Err(Error::InvalidInput.to_string()));
+            assert_eq!(disposition().await?, ("dead".into(), true));
+            sqlx::query("UPDATE outbox SET payload=$2,run_after=now() WHERE id=$1")
+                .bind(job.id)
+                .bind(serde_json::from_str::<Value>(&job.payload)?)
+                .execute(&db.pool)
+                .await?;
+            if !eligible {
+                sqlx::query("UPDATE coin_purchase_orders SET review_required=true WHERE id=$1")
+                    .bind(order.order_id)
+                    .execute(&db.pool)
+                    .await?;
+            }
+            let (a, b) = tokio::join!(recovery.clean(), recovery.clean());
+            a?;
+            b?;
+            Dispatch::configured_delivery(restart.clone(), lookup(environment, "true"))
+                .ok_or("expected sandbox delivery")?
+                .deliver(job)
+                .await?;
+            assert_eq!(disposition().await?, ("done".into(), false));
+            let (remaining, code): (i64, String) = sqlx::query_as(
+                "SELECT l.remaining,o.code FROM wallet_purchase_lots l
+                 JOIN coin_purchase_orders o ON o.id=l.purchase_id WHERE o.id=$1",
+            )
+            .bind(order.order_id)
+            .fetch_one(&db.pool)
+            .await?;
+            assert_eq!(remaining, if eligible { 0 } else { 40 });
+            assert_eq!(code, if eligible { PARTIAL_CODE } else { REFUSED_CODE });
+            assert_eq!(ledger.balance(db.payer).await?.available, remaining);
+            for (lang, label) in if eligible {
+                [
+                    ("pl", "Zwrócono część płatności"),
+                    ("en", "Partially refunded"),
+                ]
+            } else {
+                [
+                    ("pl", "Monety wróciły do portfela."),
+                    ("en", "Coins returned."),
+                ]
+            } {
+                for (router, query) in [
+                    (app.clone(), detail(lang)?),
+                    (
+                        crate::account::router(
+                            db.pool.clone(),
+                            crate::account::Flags {
+                                panel_premium_payments: true,
+                            },
+                        ),
+                        Request::get(format!("/{lang}/panel/payments"))
+                            .header(header::COOKIE, &owner)
+                            .body(Body::empty())?,
+                    ),
+                ] {
+                    let res = router.oneshot(query).await?;
+                    assert_eq!(res.status(), StatusCode::OK);
+                    let body = to_bytes(res.into_body(), 65536).await?;
+                    let html = String::from_utf8(body.to_vec())?;
+                    assert!(html.contains(label), "{lang}: {label}");
+                    assert!(!html.contains("name=\"refund_request\""));
+                }
+            }
+            restart.close().await;
+            db.close().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn voluntary_refund_policy_counts_only_unspent_coins_from_the_purchase() -> TestResult {
         use crate::refund_policy::{Refusal as RefundRefusal, check_in};
 

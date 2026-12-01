@@ -551,6 +551,12 @@ struct Refund {
     payment_intent: String,
 }
 
+pub(crate) enum RefundHistory {
+    Unresolved,
+    Ambiguous,
+    Resolved(i64, RefundOutcome),
+}
+
 impl StripeProvider {
     /// Read the authenticated refund list for the captured charge. An
     /// untagged historical request is attributable only by its original
@@ -561,7 +567,7 @@ impl StripeProvider {
         refund: &crate::refund_policy::Refund,
         tagged: bool,
         closed_dispute: Option<String>,
-    ) -> Result<(i64, Option<RefundOutcome>), Error> {
+    ) -> Result<RefundHistory, Error> {
         let merchant = self.merchant().ok_or(Error::Disabled)?;
         self.verify_merchant(merchant).await?;
         #[derive(Deserialize)]
@@ -639,7 +645,7 @@ impl StripeProvider {
                         Some(RefundOutcome::Superseded(reference))
                     }
                     (Some(outcome), _, _) => Some(outcome),
-                    (None, true, _) => return Err(Error::Unavailable),
+                    (None, true, _) => return Ok(RefundHistory::Ambiguous),
                     (None, false, Some(reference)) if full => {
                         Some(RefundOutcome::Superseded(reference))
                     }
@@ -651,7 +657,10 @@ impl StripeProvider {
                     (None, false, None) => closed_dispute.map(RefundOutcome::Refused),
                     _ => None,
                 };
-                return Ok((succeeded, outcome));
+                return Ok(match outcome {
+                    Some(outcome) => RefundHistory::Resolved(succeeded, outcome),
+                    None => RefundHistory::Unresolved,
+                });
             }
             if cursor.is_none() {
                 return Err(Error::Unavailable);
