@@ -412,17 +412,19 @@ async fn page(
             }
             body += "<ul>";
             for p in s.spawns {
-                body += &format!(
-                    "<li><a href=\"/{lang}/atlas?x={}&amp;y={}&amp;z={}&amp;version={}\">{} ({}, {}, {})</a></li>",
-                    p.x,
-                    p.y,
-                    p.floor,
-                    data.version,
-                    t.text("map"),
-                    p.x,
-                    p.y,
-                    p.floor
-                );
+                let coordinates = format!("({}, {}, {})", p.x, p.y, p.floor);
+                if service.atlas_directory.is_some() {
+                    body += &format!(
+                        "<li><a href=\"/{lang}/atlas?x={}&amp;y={}&amp;z={}&amp;version={}\">{} {coordinates}</a></li>",
+                        p.x,
+                        p.y,
+                        p.floor,
+                        data.version,
+                        t.text("map"),
+                    );
+                } else {
+                    body += &format!("<li>{coordinates}</li>");
+                }
             }
             body += "</ul></article>";
         }

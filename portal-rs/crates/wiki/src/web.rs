@@ -313,14 +313,23 @@ async fn article(
         Err(e) => return failure(e, "en"),
     };
     let slug = uri.path().rsplit('/').next().unwrap_or_default();
-    match repo.article(lang, slug).await {
-        Ok(value) => {
+    match repo.article_with_alternate(lang, slug).await {
+        Ok((value, alternate_slug)) => {
             let rendered = domain::render(&value.markdown);
-            page(Article {
+            let mut response = page(Article {
                 lang,
                 value,
                 rendered,
-            })
+            });
+            let other = if lang == "en" { "pl" } else { "en" };
+            let alternate = match alternate_slug.filter(|slug| domain::slug(slug)) {
+                Some(slug) => format!("/{other}/wiki/articles/{slug}"),
+                None => format!("/{other}/wiki"),
+            };
+            response
+                .extensions_mut()
+                .insert(oteryn_web::chrome::AlternateUrl(alternate));
+            response
         }
         Err(e) => failure(e, lang),
     }

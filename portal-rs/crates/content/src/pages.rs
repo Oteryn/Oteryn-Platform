@@ -95,48 +95,101 @@ struct Page {
     unpublished_notice: String,
     preview_notice: String,
     help_links: bool,
+    tickets_enabled: bool,
+    password_reset_enabled: bool,
     tickets_label: String,
     password_label: String,
     faq_label: String,
 }
+#[derive(Clone, Copy, Default)]
+struct PublicActions {
+    tickets: bool,
+    worlds: bool,
+    password_reset: bool,
+}
+
+impl PublicActions {
+    fn configured() -> Self {
+        Self {
+            password_reset: std::env::var("OTERYN_ACCOUNT_PASSWORD_RESET").as_deref() == Ok("true")
+                && std::env::var("OTERYN_RESET_DELIVERY_KEY")
+                    .is_ok_and(|key| oteryn_identity::reset::DeliveryKey::parse(&key).is_some()),
+            tickets: std::env::var("OTERYN_SUPPORT_TICKETS").as_deref() == Ok("true"),
+            worlds: std::env::var("PORTAL_WORLDS_ENABLED").as_deref() == Ok("true")
+                && std::env::var("PORTAL_WORLDS_FRESHNESS_SECONDS").map_or(true, |value| {
+                    value.parse::<u64>().is_ok_and(|seconds| seconds > 0)
+                }),
+        }
+    }
+
+    fn allows(self, href: &str) -> bool {
+        let path = href.split(['?', '#']).next().unwrap_or_default();
+        let local = path
+            .strip_prefix("/en/")
+            .or_else(|| path.strip_prefix("/pl/"))
+            .or_else(|| path.strip_prefix('/'))
+            .unwrap_or(path);
+        if local == "support/tickets" || local.starts_with("support/tickets/") {
+            self.tickets
+        } else if local == "worlds" || local.starts_with("worlds/") {
+            self.worlds
+        } else if local == "forgot-password" {
+            self.password_reset
+        } else {
+            true
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PublicPages {
+    pool: PgPool,
+    actions: PublicActions,
+}
+
 pub fn router(pool: PgPool) -> Router {
+    router_with_actions(pool, PublicActions::configured())
+}
+
+fn router_with_actions(pool: PgPool, actions: PublicActions) -> Router {
     let mut app = Router::new();
     for lang in ["pl", "en"] {
         app = app.route(&format!("/{lang}/pages/{{slug}}"), get(custom));
         app = app
             .route(
                 &format!("/{lang}/faq"),
-                get(move |State(pool): State<PgPool>, Query(query)| async move {
-                    faq_index(&pool, lang, query).await
-                }),
+                get(
+                    move |State(state): State<PublicPages>, Query(query)| async move {
+                        faq_index(&state.pool, lang, query).await
+                    },
+                ),
             )
             .route(
                 &format!("/{lang}/faq/{{slug}}"),
                 get(
-                    move |State(pool): State<PgPool>, Path(slug): Path<String>| async move {
+                    move |State(state): State<PublicPages>, Path(slug): Path<String>| async move {
                         if !valid_slug(&slug) || slug.len() > MAX_SLUG_LENGTH - FAQ_PREFIX.len() {
                             return StatusCode::NOT_FOUND.into_response();
                         }
-                        show(&pool, lang, &format!("{FAQ_PREFIX}{slug}")).await
+                        show(&state, lang, &format!("{FAQ_PREFIX}{slug}")).await
                     },
                 ),
             );
-        app =
-            app.route(
-                &format!("/{lang}/start"),
-                get(
-                    move |State(pool): State<PgPool>,
-                          chrome: Option<Extension<oteryn_ui::Chrome>>| async move {
-                        show_page(
-                            &pool,
-                            lang,
-                            "getting-started",
-                            chrome.map(|Extension(chrome)| chrome),
-                        )
-                        .await
-                    },
-                ),
-            );
+        app = app.route(
+            &format!("/{lang}/start"),
+            get(
+                move |State(state): State<PublicPages>,
+                      chrome: Option<Extension<oteryn_ui::Chrome>>| async move {
+                    show_page(
+                        &state,
+                        lang,
+                        "getting-started",
+                        chrome.map(|Extension(chrome)| chrome),
+                    )
+                    .await
+                },
+            ),
+        );
         for (route, slug) in [
             ("rules", "rules"),
             ("help", "support"),
@@ -149,11 +202,13 @@ pub fn router(pool: PgPool) -> Router {
         ] {
             app = app.route(
                 &format!("/{lang}/{route}"),
-                get(move |State(pool): State<PgPool>| async move { show(&pool, lang, slug).await }),
+                get(move |State(state): State<PublicPages>| async move {
+                    show(&state, lang, slug).await
+                }),
             );
         }
     }
-    app.with_state(pool)
+    app.with_state(PublicPages { pool, actions })
         .layer(axum::middleware::from_fn(public_headers))
 }
 
@@ -220,7 +275,7 @@ async fn faq_index(pool: &PgPool, lang: &str, query: FaqQuery) -> Response {
 }
 
 async fn custom(
-    State(pool): State<PgPool>,
+    State(state): State<PublicPages>,
     Path(slug): Path<String>,
     uri: axum::http::Uri,
 ) -> Response {
@@ -232,7 +287,7 @@ async fn custom(
     } else {
         "pl"
     };
-    show(&pool, lang, &slug).await
+    show(&state, lang, &slug).await
 }
 #[derive(Template)]
 #[template(path = "pages/start.html", config = "src/pages/askama.toml")]
@@ -242,17 +297,17 @@ struct StartPage {
     body: String,
 }
 
-async fn show(pool: &PgPool, lang: &str, slug: &str) -> Response {
-    show_page(pool, lang, slug, None).await
+async fn show(state: &PublicPages, lang: &str, slug: &str) -> Response {
+    show_page(state, lang, slug, None).await
 }
 
 async fn show_page(
-    pool: &PgPool,
+    state: &PublicPages,
     lang: &str,
     slug: &str,
     chrome: Option<oteryn_ui::Chrome>,
 ) -> Response {
-    let result = sqlx::query("SELECT e.title,e.body,COALESCE(e.legal_version,'') AS version,COALESCE(e.legal_effective_date::text,'') AS effective FROM pages p JOIN editorial_pages e ON e.page_id=p.id JOIN editorial_pages source ON source.page_id=p.id AND source.locale='en' WHERE p.slug=$1 AND e.locale=$2 AND e.published_at<=now() AND source.published_at<=now() AND (e.expires_at IS NULL OR now()<e.expires_at) AND (source.expires_at IS NULL OR now()<source.expires_at) AND (e.locale='en' OR e.source_revision=source.revision) AND (p.slug NOT IN ('terms-of-service','privacy-policy','cookie-policy') OR (e.legal_version IS NOT NULL AND e.legal_effective_date IS NOT NULL))").bind(slug).bind(lang).fetch_optional(pool).await;
+    let result = sqlx::query("SELECT e.title,e.body,COALESCE(e.legal_version,'') AS version,COALESCE(e.legal_effective_date::text,'') AS effective FROM pages p JOIN editorial_pages e ON e.page_id=p.id JOIN editorial_pages source ON source.page_id=p.id AND source.locale='en' WHERE p.slug=$1 AND e.locale=$2 AND e.published_at<=now() AND source.published_at<=now() AND (e.expires_at IS NULL OR now()<e.expires_at) AND (source.expires_at IS NULL OR now()<source.expires_at) AND (e.locale='en' OR e.source_revision=source.revision) AND (p.slug NOT IN ('terms-of-service','privacy-policy','cookie-policy') OR (e.legal_version IS NOT NULL AND e.legal_effective_date IS NOT NULL))").bind(slug).bind(lang).fetch_optional(&state.pool).await;
     let nav_title = match slug {
         "rules" => Some("shell-rules"),
         "server-information" => Some("shell-server"),
@@ -267,10 +322,15 @@ async fn show_page(
             let title: String = row.get("title");
             let version: String = row.get("version");
             let draft_notice = legal_notice(lang, slug, &version, &title, &body);
+            let rendered = match slug {
+                "support" | "report-a-bug" | "server-information" | "faq-account-access"
+                | "faq-ticket-replies" => render_public_markdown(&body, state.actions),
+                _ => render_markdown(&body),
+            };
             (
                 StatusCode::OK,
                 title,
-                render_markdown(&body),
+                rendered,
                 edition_line(&version, &row.get::<String, _>("effective")),
                 draft_notice,
             )
@@ -331,7 +391,9 @@ async fn show_page(
             String::new()
         },
         preview_notice: String::new(),
-        help_links,
+        help_links: help_links && (state.actions.tickets || state.actions.password_reset),
+        password_reset_enabled: state.actions.password_reset,
+        tickets_enabled: state.actions.tickets,
         tickets_label: text(lang, "help-tickets"),
         password_label: text(lang, "help-password"),
         faq_label: if slug.starts_with(FAQ_PREFIX) {
@@ -369,6 +431,45 @@ fn render_markdown(markdown: &str) -> String {
     let mut html = String::new();
     pulldown_cmark::html::push_html(&mut html, pulldown_cmark::Parser::new(markdown));
     ammonia::clean(&html)
+}
+
+/// Omit instructions containing a disabled action at the paragraph or list
+/// item boundary. Keep the stored edition intact so enabling the route restores
+/// the same copy. Also strip disabled hrefs from sanitized inline HTML.
+fn render_public_markdown(markdown: &str, actions: PublicActions) -> String {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+
+    let mut events = Vec::new();
+    let mut blocks = Vec::new();
+    for event in Parser::new(markdown) {
+        match &event {
+            Event::Start(Tag::Paragraph | Tag::Item) => {
+                blocks.push((events.len(), false));
+            }
+            Event::Start(Tag::Link { dest_url, .. }) if !actions.allows(dest_url) => {
+                if let Some((_, blocked)) = blocks.last_mut() {
+                    *blocked = true;
+                }
+            }
+            Event::End(TagEnd::Paragraph | TagEnd::Item) => {
+                if let Some((start, true)) = blocks.pop() {
+                    events.truncate(start);
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        events.push(event);
+    }
+
+    let mut html = String::new();
+    pulldown_cmark::html::push_html(&mut html, events.into_iter());
+    ammonia::Builder::default()
+        .attribute_filter(move |_, attr, value| {
+            (attr != "href" || actions.allows(value)).then_some(value.into())
+        })
+        .clean(&html)
+        .to_string()
 }
 
 pub(crate) async fn public_headers(
