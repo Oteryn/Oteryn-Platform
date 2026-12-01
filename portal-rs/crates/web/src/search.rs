@@ -19,11 +19,42 @@ use sqlx::{PgPool, Row};
 pub type SearchFuture = Pin<Box<dyn Future<Output = Result<Vec<Hit>, StatusCode>> + Send>>;
 pub type Provider = Arc<dyn Fn(String, String, i64) -> SearchFuture + Send + Sync>;
 
+pub type LocalizedWorldReader =
+    Arc<dyn Fn(String, String, String) -> VisibilityFuture + Send + Sync>;
+
+/// World queries and the form use the same source-bound publication selection.
+#[derive(Clone)]
+pub struct WorldProvider {
+    pub selection: SelectionReader,
+    pub reader: LocalizedWorldReader,
+}
+
+impl std::fmt::Debug for WorldProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorldProvider").finish_non_exhaustive()
+    }
+}
+
+impl WorldProvider {
+    async fn search(
+        &self,
+        pool: &PgPool,
+        lang: &str,
+        query: &str,
+        page: i64,
+    ) -> Result<Vec<Hit>, StatusCode> {
+        let reader = self.reader.clone();
+        let locale = lang.to_owned();
+        let reader = Arc::new(move |kind, key| reader(locale.clone(), kind, key));
+        world_search_selected(pool, lang, query, page, reader, self.selection.clone()).await
+    }
+}
+
 #[derive(Clone)]
 pub struct SearchState {
     pub pool: PgPool,
     /// Public world API adapter, supplied by the composition root to avoid cycles.
-    pub world: Option<Provider>,
+    pub world: Option<WorldProvider>,
     /// Public character directory adapter, supplied by the composition root.
     pub characters: Option<Provider>,
 }
@@ -234,20 +265,16 @@ async fn show(
     let mut hits = vec![];
     let mut unavailable = false;
     if !filters.q.is_empty() {
+        let page = filters.page.unwrap_or(1);
         let result = match filters.kind.as_str() {
-            "world" | "characters" => {
-                let provider = if filters.kind == "world" {
-                    &state.world
-                } else {
-                    &state.characters
-                };
-                match provider {
-                    Some(provider) => {
-                        provider(lang.into(), filters.q.clone(), filters.page.unwrap_or(1)).await
-                    }
-                    None => Err(StatusCode::SERVICE_UNAVAILABLE),
-                }
-            }
+            "world" => match &state.world {
+                Some(world) => world.search(&state.pool, lang, &filters.q, page).await,
+                None => Err(StatusCode::SERVICE_UNAVAILABLE),
+            },
+            "characters" => match &state.characters {
+                Some(provider) => provider(lang.into(), filters.q.clone(), page).await,
+                None => Err(StatusCode::SERVICE_UNAVAILABLE),
+            },
             _ => editorial(&state.pool, lang, &filters)
                 .await
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE),
@@ -263,8 +290,16 @@ async fn show(
     let more = hits.len() > 20;
     hits.truncate(20);
     let next = filters.page.unwrap_or(1) + 1;
+    let world_available = match &state.world {
+        // A successful World search has already rechecked the active selection.
+        Some(_) if filters.kind == "world" && !filters.q.is_empty() && !unavailable => true,
+        Some(world) => matches!((world.selection)().await, Ok(Some(_))),
+        None => false,
+    };
     let mut kinds = vec!["news", "pages", "events", "wiki"];
-    kinds.extend(state.world.as_ref().map(|_| "world"));
+    if world_available {
+        kinds.push("world");
+    }
     kinds.extend(state.characters.as_ref().map(|_| "characters"));
     let mut response = crate::render(&Page {
         lang,

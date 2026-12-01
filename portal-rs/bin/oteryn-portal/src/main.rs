@@ -443,72 +443,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_playerdata::progress::web::router(db.clone()));
             let app = owner_surfaces::mount(app, db.clone());
             let app = mfa_http::configured(app, db.clone())?;
-            let world_search_enabled =
-                std::env::var("PORTAL_WIKI_ENTITIES_ENABLED").as_deref() == Ok("true");
-            let app = app.merge(oteryn_web::search::routes(
-                oteryn_web::search::SearchState {
-                    pool: db.clone(),
-                    characters: oteryn_community::profiles::configured_search(db.clone()),
-                    world: world_search_enabled.then(|| -> oteryn_web::search::Provider {
-                        let pool = db.clone();
-                        let catalog = oteryn_world::catalog::publication_enabled().then(||
-                            oteryn_world::catalog::CatalogStore::configured(pool.clone(), catalog_ready.clone()));
-                        std::sync::Arc::new(move |lang, query, page| {
-                            let pool = pool.clone();
-                            let catalog = catalog.clone();
-                            Box::pin(async move {
-                                let world = oteryn_world::WorldStore::new(
-                                    pool.clone(),
-                                    oteryn_world::WorldOptions { enabled: true },
-                                );
-                                let selection: oteryn_web::search::SelectionReader = std::sync::Arc::new({
-                                    let catalog = catalog.clone();
-                                    let world = world.clone();
-                                    move || {
-                                        let catalog = catalog.clone();
-                                        let world = world.clone();
-                                        Box::pin(async move {
-                                            let version = match catalog {
-                                                Some(c) => c.active_version_id().await.map_err(|_| axum::http::StatusCode::SERVICE_UNAVAILABLE)?,
-                                                None => world.active_version_id().await.map_err(|_| axum::http::StatusCode::SERVICE_UNAVAILABLE)?,
-                                            };
-                                            Ok(version.map(|v| v.to_string()))
-                                        })
-                                    }
-                                });
-                                oteryn_web::search::world_search_selected(
-                                    &pool,
-                                    &lang,
-                                    &query,
-                                    page,
-                                    std::sync::Arc::new({
-                                        let lang = lang.clone();
-                                        move |kind, key| {
-                                            let world = world.clone();
-                                            let catalog = catalog.clone();
-                                            let lang = lang.clone();
-                                            Box::pin(async move {
-                                                let entity = match catalog {
-                                                    Some(c) => {
-                                                        if !c.available(&kind).await.map_err(|_| axum::http::StatusCode::SERVICE_UNAVAILABLE)? { return Ok(None); }
-                                                        c.get_entity(&kind, &key).await.map_err(|_| axum::http::StatusCode::SERVICE_UNAVAILABLE)?
-                                                    }
-                                                    None => world.get_entity(&kind, &key).await.map_err(|_| axum::http::StatusCode::SERVICE_UNAVAILABLE)?,
-                                                };
-                                                Ok(entity.map(|e| {
-                                                    oteryn_web::search::world_title(&e.data, &e.key, &lang)
-                                                }))
-                                            })
-                                        }
-                                    }),
-                                    selection,
-                                )
-                                .await
-                            })
-                        })
-                    }),
-                },
-            ));
+            let app = app.merge(search_routes::configured(db.clone(), catalog_ready.clone()));
             let app = app.merge(oteryn_bazaar::moderation::web::configured_router(
                 db.clone(),
                 bazaar.clone(),
@@ -892,6 +827,7 @@ mod internal_tls;
 mod operator_routes;
 mod owner_surfaces;
 mod readiness;
+mod search_routes;
 mod seed;
 mod wallet_topup;
 mod worker;

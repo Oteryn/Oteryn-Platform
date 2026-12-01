@@ -259,6 +259,18 @@ async fn postgres_search_offers_only_configured_providers() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
+    let version: sqlx::types::Uuid = sqlx::query_scalar(
+        "INSERT INTO world_versions (id,source_commit,status) VALUES (uuidv7(),repeat('a',40),'ready') RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    sqlx::query("INSERT INTO world_entities (version_id,kind,key,data,publishable) VALUES ($1,'Item','dragon','{}',true)")
+        .bind(version)
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("INSERT INTO world_visibility (kind,key,allowed) VALUES ('Item','dragon',true)")
+        .execute(&db.pool)
+        .await?;
     let provider = |kind: &'static str, path: &'static str| -> Provider {
         Arc::new(move |lang, query, _| {
             Box::pin(async move {
@@ -273,7 +285,10 @@ async fn postgres_search_offers_only_configured_providers() -> TestResult {
     for (world, characters) in [(false, false), (true, false), (false, true), (true, true)] {
         let app = routes(SearchState {
             pool: db.pool.clone(),
-            world: world.then(|| provider("world", "wiki/items/dragon")),
+            world: world.then(|| WorldProvider {
+                selection: Arc::new(move || Box::pin(async move { Ok(Some(version.to_string())) })),
+                reader: Arc::new(|_, _, key| Box::pin(async move { Ok(Some(key)) })),
+            }),
             characters: characters.then(|| provider("characters", "characters/dragon")),
         });
         for (lang, world_label, character_label) in [
