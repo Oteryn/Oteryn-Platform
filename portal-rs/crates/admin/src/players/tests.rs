@@ -1150,19 +1150,93 @@ async fn postgres_http_kick_csrf_permission_and_mfa() {
     );
     db.close().await;
 }
-/// A hold on `db.target` for a synthetic processing order (no wallet effect).
-async fn coin_hold_fixture(db: &Db) -> Uuid {
+async fn coin_reversal_fixture(db: &Db, coins: i64, partial: bool) -> (Uuid, Uuid) {
     let quote = Uuid::now_v7();
     let order = Uuid::now_v7();
     sqlx::query("INSERT INTO coin_purchase_quotes(id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at,consumed_at) VALUES($1,$2,$3,500,499,'EUR',2,'testing',now(),now())")
         .bind(quote).bind(db.target).bind(Uuid::now_v7()).execute(&db.pool).await.unwrap();
     sqlx::query("INSERT INTO coin_purchase_orders(id,payer_account_id,request_id,quote_id,package_id,coins,minor_units,currency,exponent,environment,payment_intent_id,state,review_required,code) VALUES($1,$2,$3,$4,$5,500,499,'EUR',2,'testing',$6,'processing',true,'COIN_ORDER_REVERSAL_REVIEW_REQUIRED')")
         .bind(order).bind(db.target).bind(Uuid::now_v7()).bind(quote).bind(Uuid::now_v7()).bind(Uuid::now_v7()).execute(&db.pool).await.unwrap();
-    sqlx::query("INSERT INTO coin_purchase_reversals(id,order_id,payer_account_id,kind,provider,provider_event_id,coins,debited,outcome) VALUES($1,$2,$3,'chargeback','testing','evt-hold',500,0,'held')")
-        .bind(Uuid::now_v7()).bind(order).bind(db.target).execute(&db.pool).await.unwrap();
+    let reversal = Uuid::now_v7();
+    let kind = if partial { "refund" } else { "chargeback" };
+    sqlx::query("INSERT INTO coin_purchase_reversals(id,order_id,payer_account_id,kind,provider,provider_event_id,coins,debited,outcome,partial) VALUES($1,$2,$3,$4,'testing',$5,$6,0,'held',$7)")
+        .bind(reversal).bind(order).bind(db.target).bind(kind).bind(reversal.to_string()).bind(coins).bind(partial).execute(&db.pool).await.unwrap();
+    (order, reversal)
+}
+
+/// A hold on `db.target` for a synthetic processing order (no wallet effect).
+async fn coin_hold_fixture(db: &Db) -> Uuid {
+    let (order, _) = coin_reversal_fixture(db, 500, false).await;
+    put_coin_hold(db, order).await;
+    order
+}
+
+async fn put_coin_hold(db: &Db, order: Uuid) {
     sqlx::query("INSERT INTO coin_purchase_holds(account_id,order_id,reason) VALUES($1,$2,'reversal_insufficient_balance')")
         .bind(db.target).bind(order).execute(&db.pool).await.unwrap();
+}
+
+async fn partial_coin_hold_fixture(db: &Db) -> Uuid {
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,'payer@example.invalid','synthetic-hash','active','en',now())")
+        .bind(db.target).execute(&db.pool).await.unwrap();
+    let (order, first) = coin_reversal_fixture(db, 100, true).await;
+    sqlx::query(
+        "WITH intent AS (
+             INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+             SELECT payment_intent_id,payer_account_id,'stripe','pi_hold',minor_units,currency,'succeeded'
+             FROM coin_purchase_orders WHERE id=$1 RETURNING id,account_id,amount,currency
+         ), receipt AS (
+             INSERT INTO invoices(id,intent_id,account_id,amount,currency)
+             SELECT uuidv7(),id,account_id,amount,currency FROM intent RETURNING id
+         )
+         UPDATE coin_purchase_orders SET state='paid',receipt_id=(SELECT id FROM receipt) WHERE id=$1",
+    )
+    .bind(order)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES($1)")
+        .bind(db.target)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    for (id, minor_units, coins) in [(first, 100_i64, 100_i64), (Uuid::now_v7(), 250, 150)] {
+        sqlx::query(
+            "WITH stripe AS (
+                 INSERT INTO stripe_events(event_id,body_sha256,outcome)
+                 VALUES($1,decode(repeat('00',32),'hex'),'applied') RETURNING event_id
+             )
+             INSERT INTO coin_capture_reversals(id,order_id,event_id,payer,phase,minor_units,coins,allocated,debited,dispute_debit_proven)
+             SELECT $2,$3,event_id,$4,'refund',$5,$6,0,0,false FROM stripe",
+        )
+        .bind(id.to_string()).bind(id).bind(order).bind(db.target).bind(minor_units).bind(coins)
+        .execute(&db.pool).await.unwrap();
+    }
+    // An account-wide total would incorrectly include this other order.
+    coin_reversal_fixture(db, 500, false).await;
+    put_coin_hold(db, order).await;
     order
+}
+
+async fn credit_coin_debt(db: &Db, tx: &mut sqlx::PgConnection, coins: i64) {
+    sqlx::query("SELECT account_id FROM wallet_accounts WHERE account_id=$1 FOR UPDATE")
+        .bind(db.target)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let credit = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO wallet_operations(id,kind,account_id,amount) VALUES($1,'reward',$2,$3)",
+    )
+    .bind(credit)
+    .bind(db.target)
+    .bind(coins)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    oteryn_wallet::credit_in(tx, credit, db.target, coins)
+        .await
+        .unwrap();
 }
 async fn hold_identity(db: &Db) -> Uuid {
     sqlx::query_scalar("SELECT hold_id FROM coin_purchase_holds WHERE account_id=$1 UNION ALL SELECT hold_id FROM coin_purchase_hold_releases WHERE account_id=$1 LIMIT 1")
@@ -1387,13 +1461,20 @@ async fn postgres_coin_hold_release_audit_failure_keeps_the_hold() {
     db.close().await;
 }
 async fn coin_hold_page(app: axum::Router, path: &str) -> String {
+    coin_hold_page_in_language(app, path, None).await
+}
+
+async fn coin_hold_page_in_language(
+    app: axum::Router,
+    path: &str,
+    language: Option<&str>,
+) -> String {
+    let mut request = Request::get(path).header("host", "staff.test");
+    if let Some(language) = language {
+        request = request.header("accept-language", language);
+    }
     let response = app
-        .oneshot(
-            Request::get(path)
-                .header("host", "staff.test")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(request.body(Body::empty()).unwrap())
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -1404,6 +1485,176 @@ async fn coin_hold_page(app: axum::Router, path: &str) -> String {
             .to_vec(),
     )
     .unwrap()
+}
+
+#[tokio::test]
+async fn postgres_coin_hold_reads_all_outstanding_order_debt() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open().await.expect("PostgreSQL required");
+    let order = partial_coin_hold_fixture(&db).await;
+    let s = db.service();
+    let actor = context(db.approver);
+    let hold = s.coin_hold(actor, db.target).await.unwrap().unwrap();
+    assert_eq!((hold.order_id, hold.debt_coins), (order, 250));
+    assert_eq!(s.coin_debt(actor, db.target).await.unwrap(), 750);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_http_coin_hold_release_snapshots_partial_debt_after_credit() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open().await.expect("PostgreSQL required");
+    let order = partial_coin_hold_fixture(&db).await;
+    let path = format!("/admin/players/{}", db.target);
+    let app = |coin_holds| {
+        http::router(
+            db.pool.clone(),
+            Flags {
+                players: true,
+                coin_holds,
+                ..Flags::default()
+            },
+            PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            KickBrowser {
+                account: db.approver,
+                mfa: true,
+            },
+            Staff,
+            Backend { id: db.target },
+        )
+    };
+    let (cookie, csrf) = kick_session(app(true), &path).await;
+    let hold = hold_identity(&db).await;
+    let body = format!("_csrf={csrf}&action=release-coin-hold&hold={hold}&reason=Reviewed");
+    for (language, debt_label) in [
+        (
+            "pl",
+            "Zaległy dług w monetach (spłacany najpierw z każdego zasilenia)",
+        ),
+        ("en", "Outstanding coin debt (paid first from every credit)"),
+    ] {
+        let off = coin_hold_page_in_language(app(false), &path, Some(language)).await;
+        assert!(!off.contains("release-coin-hold"));
+        assert!(off.contains(&db.target.to_string()));
+        let on = coin_hold_page_in_language(app(true), &path, Some(language)).await;
+        assert!(on.contains("value=\"release-coin-hold\""));
+        assert!(on.contains(&format!("{debt_label}: 750")));
+    }
+    assert_eq!(
+        coin_hold_post(app(false), &path, &cookie, body.clone())
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(coin_hold_state(&db).await, (1, 0, 0));
+
+    // Pay the first reversal before release, leaving debt only on the increment.
+    let mut credit = db.pool.begin().await.unwrap();
+    credit_coin_debt(&db, &mut credit, 100).await;
+    credit.commit().await.unwrap();
+
+    // A wallet-only writer repays part of the increment during the staff request.
+    let mut credit = db.pool.begin().await.unwrap();
+    let credit_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *credit)
+        .await
+        .unwrap();
+    credit_coin_debt(&db, &mut credit, 25).await;
+    let release = coin_hold_post(app(true), &path, &cookie, body.clone());
+    tokio::pin!(release);
+    let wait_for_wallet =
+        async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+            ).bind(credit_pid).fetch_one(&db.pool).await.unwrap();
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+    let early_reply = tokio::select! {
+        reply = &mut release => Some(reply),
+        result = tokio::time::timeout(std::time::Duration::from_secs(2), wait_for_wallet) => {
+            result.unwrap();
+            None
+        }
+    };
+    credit.commit().await.unwrap();
+    let released = format!("{path}?coin_hold=released");
+    let waited_for_credit = early_reply.is_none();
+    let reply = match early_reply {
+        Some(reply) => reply,
+        None => release.await,
+    };
+    assert_eq!(reply, (StatusCode::SEE_OTHER, released.clone()));
+    let receipt: (Uuid, i64) = sqlx::query_as(
+        "SELECT order_id,debt_coins FROM coin_purchase_hold_releases WHERE hold_id=$1",
+    )
+    .bind(hold)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(receipt, (order, 125));
+    assert!(waited_for_credit);
+
+    let mut credit = db.pool.begin().await.unwrap();
+    credit_coin_debt(&db, &mut credit, 125).await;
+    credit.commit().await.unwrap();
+    // A new router sees the committed state and replays the stored receipt.
+    assert_eq!(
+        coin_hold_post(app(true), &path, &cookie, body).await,
+        (StatusCode::SEE_OTHER, released.clone())
+    );
+    assert_eq!(coin_hold_state(&db).await, (0, 1, 1));
+    let audit: serde_json::Value =
+        sqlx::query_scalar("SELECT after FROM audit_log WHERE action='players.coin_hold.released'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(audit["order_id"], json!(order));
+    assert_eq!(audit["debt_coins"], json!(125));
+    // The detail page continues showing all of the account's remaining debt.
+    assert!(
+        coin_hold_page_in_language(app(true), &released, Some("en"))
+            .await
+            .contains("Outstanding coin debt (paid first from every credit): 500")
+    );
+
+    // The owner export projects the same release snapshot after debt changes.
+    let bearer = "b".repeat(64);
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES($1,$2,repeat('a',64),'test',now()+interval '1 hour',now()+interval '1 day')")
+        .bind(oteryn_identity::mfa::digest(&bearer)).bind(db.target).execute(&db.pool).await.unwrap();
+    let export = oteryn_identity::export::ExportConfig { enabled: true };
+    assert!(matches!(
+        oteryn_identity::export::stream_download(&db.pool, &export, &bearer).await,
+        Err(StatusCode::FORBIDDEN)
+    ));
+    sqlx::query(
+        "UPDATE web_sessions SET sudo_until=now()+interval '5 minutes' WHERE account_id=$1",
+    )
+    .bind(db.target)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let data = oteryn_identity::export::stream_download(&db.pool, &export, &bearer)
+        .await
+        .unwrap();
+    let data: serde_json::Value =
+        serde_json::from_slice(&to_bytes(data, 100000).await.unwrap()).unwrap();
+    assert_eq!(
+        data["coin_purchase_hold_releases"][0]["order_id"],
+        json!(order)
+    );
+    assert_eq!(
+        data["coin_purchase_hold_releases"][0]["debt_coins"],
+        json!(125)
+    );
+    db.close().await;
 }
 async fn coin_hold_post(
     app: axum::Router,
