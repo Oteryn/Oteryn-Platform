@@ -1,6 +1,7 @@
 //! Accepted G-9 revision 3. A separate closed codec; G-10 bytes are unchanged.
 use super::*;
 
+pub const GROUP: &str = "playerdata-journal-sessions";
 pub const ISSUER: &str = "OTERYN_PLATFORM_GAME_JOURNAL";
 pub const AUDIENCE: &str = "OTERYN_GAME_GAME_JOURNAL";
 #[derive(Debug, Clone)]
