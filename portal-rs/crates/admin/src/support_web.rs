@@ -874,7 +874,7 @@ async fn render_record(
                     "revoked" => &["revoked"],
                     _ => &["active", "expired", "revoked"],
                 },
-                ("appeal_status", _) => &["accepted", "rejected"],
+                ("appeal_status", _) => &["reviewing", "accepted", "rejected"],
                 ("category", _) => &["warning", "restriction", "suspension"],
                 ("profile", _) => &["MUTE", "JAIL"],
                 _ => &[],
