@@ -892,21 +892,26 @@ async fn reinstate_dispute(
     .bind(dispute)
     .fetch_one(&mut *tx)
     .await?;
-    let restore = totals
+    // The capture can be underfunded by both booked reversals and coins
+    // withheld from the original top-up. Keep the amount still lost.
+    let excess = totals
         .reversed_coins
-        .saturating_sub(surviving.saturating_sub(withheld).max(0))
-        .max(0)
-        .min(dispute_reversed);
+        .saturating_add(withheld)
+        .saturating_sub(surviving)
+        .max(0);
+    let restore = excess.min(dispute_reversed);
+    let restore_withheld = (excess - restore).min(withheld.max(0));
     let key = oteryn_core::new_id();
     let inserted = sqlx::query(
-        "INSERT INTO stripe_dispute_reinstatements(id,order_id,dispute_id,event_id,coins)
-         VALUES($1,$2,$3,$4,$5) ON CONFLICT(order_id,dispute_id) DO NOTHING",
+        "INSERT INTO stripe_dispute_reinstatements(id,order_id,dispute_id,event_id,coins,withheld_coins)
+         VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(order_id,dispute_id) DO NOTHING",
     )
     .bind(key)
     .bind(order.id)
     .bind(dispute)
     .bind(&event.event_id)
-    .bind(restore)
+    .bind(restore + restore_withheld)
+    .bind(restore_withheld)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -1009,6 +1014,10 @@ async fn reinstate_dispute(
         return Err(Error::InvalidInput);
     }
 
+    if restore_withheld > 0 {
+        credit_withheld_dispute_coins(tx, order, key, restore_withheld).await?;
+    }
+
     let target = (order.intent_state == "chargeback").then_some(if refunded >= order.minor_units {
         OrderState::Refunded
     } else if covered == order.minor_units {
@@ -1062,10 +1071,74 @@ async fn reinstate_dispute(
         &order.id.to_string(),
         key,
         Value::Null,
-        json!({"event_id":event.event_id,"dispute":dispute,"coins":restore}),
+        json!({"event_id":event.event_id,"dispute":dispute,"coins":restore + restore_withheld}),
     )
     .await?;
     Ok(Some(Outcome::Applied))
+}
+
+async fn credit_withheld_dispute_coins(
+    tx: &mut PgConnection,
+    order: &ReversalOrder,
+    reinstatement: Uuid,
+    coins: i64,
+) -> Result<(), Error> {
+    // The payer's wallet is already locked. Project the ordinary credit's
+    // debt settlement so its snapshot includes the net on the original lot.
+    let repaid = oteryn_wallet::outstanding_debt(tx, order.payer)
+        .await
+        .map_err(wallet_error)?
+        .min(coins);
+    let updated = sqlx::query(
+        "UPDATE wallet_purchase_lots SET credited=credited+$3,remaining=remaining+$4
+         WHERE purchase_id=$1 AND account_id=$2 AND provider='stripe' AND $3<=$5-credited",
+    )
+    .bind(order.id)
+    .bind(order.payer)
+    .bind(coins)
+    .bind(coins - repaid)
+    .bind(order.coins)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if updated != 1 {
+        return Err(Error::InvalidInput);
+    }
+    let operation = oteryn_core::new_id();
+    sqlx::query(
+        "INSERT INTO wallet_operations(id,kind,account_id,amount,reference_id,reason)
+         VALUES($1,'adjustment',$2,$3,$4,'stripe-dispute-reinstatement')",
+    )
+    .bind(operation)
+    .bind(order.payer)
+    .bind(coins)
+    .bind(reinstatement)
+    .execute(&mut *tx)
+    .await?;
+    oteryn_wallet::credit_in(tx, operation, order.payer, coins)
+        .await
+        .map_err(wallet_error)?;
+    if repaid > 0 {
+        // The debt settlement consumed part of this lot's new gross credit.
+        // Retain that debit as lot history for inventory reconciliation.
+        let inserted = sqlx::query(
+            "INSERT INTO wallet_lot_allocations(operation_id,position,purchase_id,coins,was_pending)
+             SELECT d.id,1,l.purchase_id,d.amount,l.matures_at>d.created_at
+             FROM wallet_operations d JOIN wallet_purchase_lots l ON l.purchase_id=$2
+             WHERE d.kind='debt_settlement' AND d.reference_id=$1
+               AND d.account_id=l.account_id AND d.amount=$3",
+        )
+        .bind(operation)
+        .bind(order.id)
+        .bind(repaid)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if inserted != 1 {
+            return Err(Error::InvalidInput);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn capture_principal_in(

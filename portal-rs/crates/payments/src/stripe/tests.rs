@@ -4662,6 +4662,135 @@ fn qualified_dispute(order: &CoinOrder, id: &str, status: &str, timestamp: i64) 
 }
 
 #[tokio::test]
+async fn postgres_late_win_credits_coins_withheld_before_purchase_credit() -> TestResult {
+    let (h, provider) =
+        Harness::qualified_at(Arc::new(QualifiedRemote::default()), Some(20261206103040)).await?;
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, true).await?;
+    let now = webhook::now()?;
+    let loss = partial_reversal(&order, "withheld_loss", true, now - 3, true);
+    h.deliver(&loss, StatusCode::ACCEPTED).await?;
+    h.deliver(
+        &charge_capture(&order, "withheld_capture", now - 4, authenticated_card()),
+        StatusCode::OK,
+    )
+    .await?;
+    h.assert_state(&order, OrderState::Processing, 0).await?;
+    h.run_recovery(&provider).await?;
+    assert_eq!(h.journal_status("evt_withheld_loss").await?, "applied");
+    let booked: (i64, i64) = sqlx::query_as(
+        "SELECT coins,debited FROM coin_capture_reversals WHERE order_id=$1 AND phase='lost'",
+    )
+    .bind(order.order_id)
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(booked, (0, 0));
+    let paid = h.coins.reconcile(h.payer, order.request_id).await?;
+    h.assert_state(&order, OrderState::Paid, 75).await?;
+    let before = oteryn_wallet::view::read_balance(&h.pool, h.payer).await?;
+    let (maturity, pending) = *before
+        .pending_by_maturity
+        .first()
+        .ok_or("purchase maturity")?;
+    assert_eq!(pending, 75);
+    oteryn_db::migrate(&h.pool).await?;
+
+    let bad_win = qualified_dispute(&order, "withheld_bad_win", "won", now - 2);
+    h.deliver(&bad_win, StatusCode::UNPROCESSABLE_ENTITY)
+        .await?;
+    h.run_recovery(&provider).await?;
+    assert_eq!(h.journal_status("evt_withheld_bad_win").await?, "rejected");
+    h.assert_state(&order, OrderState::Paid, 75).await?;
+
+    let mut win = qualified_dispute(&order, "withheld_win", "won", now - 1);
+    win["data"]["object"]["amount"] = json!(125);
+    h.deliver(&win, StatusCode::ACCEPTED).await?;
+    h.run_recovery(&provider).await?;
+    assert_eq!(h.journal_status("evt_withheld_win").await?, "applied");
+    h.assert_state(&order, OrderState::Paid, 100).await?;
+
+    assert_eq!(h.deliver(&win, StatusCode::OK).await?["replay"], true);
+    win["id"] = json!("evt_withheld_repeat_win");
+    h.deliver(&win, StatusCode::ACCEPTED).await?;
+    h.run_recovery(&provider).await?;
+    assert_eq!(
+        h.journal_status("evt_withheld_repeat_win").await?,
+        "ignored"
+    );
+    let retried = h.coins.reconcile(h.payer, order.request_id).await?;
+    assert_eq!(retried.receipt_id, paid.receipt_id);
+    h.assert_state(&order, OrderState::Paid, 100).await?;
+    let lot: (i64, i64, i64) = sqlx::query_as(
+        "SELECT o.amount,l.credited,l.remaining FROM wallet_purchase_lots l
+         JOIN wallet_operations o ON o.id=l.credit_operation_id WHERE l.purchase_id=$1",
+    )
+    .bind(order.order_id)
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(lot, (75, 100, 100));
+    let wallet = oteryn_wallet::view::read_balance(&h.pool, h.payer).await?;
+    assert_eq!(wallet.pending_by_maturity, [(maturity, 100)]);
+    assert_eq!(wallet.transferable, 0);
+    let journal: (i64, i64, i64) = sqlx::query_as(
+        "SELECT r.coins,o.amount,m.pending
+         FROM stripe_dispute_reinstatements r JOIN wallet_operations o ON o.reference_id=r.id
+         JOIN wallet_maturity_receipts m ON m.operation_id=o.id
+         WHERE r.order_id=$1 AND o.reason='stripe-dispute-reinstatement'",
+    )
+    .bind(order.order_id)
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(journal, (25, 25, 100));
+    let unsupported =
+        sqlx::query("UPDATE wallet_purchase_lots SET credited=credited+1 WHERE purchase_id=$1")
+            .bind(order.order_id)
+            .execute(&h.pool)
+            .await
+            .err()
+            .ok_or("lot credit needs an immutable reinstatement")?;
+    let refusal = unsupported.as_database_error().ok_or("database refusal")?;
+    assert_eq!(refusal.code().as_deref(), Some("55000"));
+
+    let mut tx = h.pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    let staff_wallet = oteryn_wallet::admin_view::read_in(&mut tx, h.payer, None)
+        .await?
+        .ok_or("staff wallet snapshot")?;
+    assert_eq!(staff_wallet.balance.pending, 100);
+    assert_eq!(staff_wallet.lots.len(), 1);
+    assert_eq!(staff_wallet.lots[0].purchase_id, order.order_id);
+    assert_eq!(staff_wallet.lots[0].remaining, 100);
+    tx.commit().await?;
+
+    let cookie = crate::account::test_session_cookie(&h.pool, h.payer).await?;
+    let checkout = crate::coin_http::router(h.pool.clone(), Some(h.coins.clone()));
+    for lang in ["pl", "en"] {
+        let path = format!("{}?lang={lang}", checkout_path(order.order_id));
+        let response = checkout
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header("cookie", &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        assert!(html.contains("max=\"100\""), "{lang}");
+    }
+
+    // Follow-up refunds must recover the reinstated coins from this same lot.
+    let mut refund = partial_reversal(&order, "withheld_final_refund", false, now, true);
+    refund["data"]["object"]["amount_refunded"] = json!(499);
+    h.deliver(&refund, StatusCode::OK).await?;
+    h.assert_state(&order, OrderState::Refunded, 0).await?;
+    h.close().await
+}
+
+#[tokio::test]
 async fn postgres_late_win_restores_wallet_debit_and_waives_only_its_debt() -> TestResult {
     for (spent, refunded) in [(0_i64, 0), (70, 0), (0, 25)] {
         let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
