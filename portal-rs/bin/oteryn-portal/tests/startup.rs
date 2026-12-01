@@ -1,4 +1,4 @@
-//! Starts the real binary with the admin panel disabled and checks that it serves.
+//! Starts the real binary and checks that the assembled router serves requests.
 //! Router assembly happens at startup, so an overlapping route between two
 //! modules only shows up as a panic here, not in per-crate tests.
 use std::io::{Read, Write};
@@ -15,12 +15,12 @@ impl Drop for Server {
     }
 }
 
-fn get(port: u16, path: &str) -> Option<String> {
+fn get(port: u16, host: &str, path: &str) -> Option<String> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
     write!(
         stream,
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
     )
     .ok()?;
     let mut response = String::new();
@@ -28,25 +28,40 @@ fn get(port: u16, path: &str) -> Option<String> {
     Some(response)
 }
 
-#[test]
-fn serve_starts_and_answers_health_and_legacy_redirects() -> Result<(), Box<dyn std::error::Error>>
-{
+fn start_server(
+    admin_panel: bool,
+    admin_host: &str,
+    public_origin: Option<&str>,
+    database_url: &str,
+) -> Result<(Server, u16), Box<dyn std::error::Error>> {
     let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let local_origin = format!("http://127.0.0.1:{port}");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_oteryn-portal"));
+    command.env_clear();
+    if admin_panel {
+        command
+            .env(
+                "OTERYN_NOTIFY_UNSUBSCRIBE_KEY",
+                "portal-startup-test-key-0123456789",
+            )
+            .env(
+                "OTERYN_NOTIFY_UNSUBSCRIBE_URL",
+                format!("https://{admin_host}/en/unsubscribe"),
+            );
+    }
     let mut server = Server(
-        Command::new(env!("CARGO_BIN_EXE_oteryn-portal"))
+        command
             .arg("serve")
-            .env_clear()
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .env("OTERYN_ENV", "testing")
             .env("OTERYN_BIND", format!("127.0.0.1:{port}"))
-            .env("OTERYN_PUBLIC_ORIGIN", format!("http://127.0.0.1:{port}"))
-            .env("OTERYN_ADMIN_PANEL", "false")
-            .env("OTERYN_ADMIN_HOST", "https://staff.example")
-            // Pools are lazy; startup must not need a reachable database.
             .env(
-                "OTERYN_DATABASE_URL",
-                "postgres://startup-test@127.0.0.1:1/startup_test",
+                "OTERYN_PUBLIC_ORIGIN",
+                public_origin.unwrap_or(&local_origin),
             )
+            .env("OTERYN_ADMIN_PANEL", admin_panel.to_string())
+            .env("OTERYN_ADMIN_HOST", admin_host)
+            .env("OTERYN_DATABASE_URL", database_url)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()?,
@@ -60,7 +75,7 @@ fn serve_starts_and_answers_health_and_legacy_redirects() -> Result<(), Box<dyn 
             }
             return Err(format!("server exited early ({status}): {stderr}").into());
         }
-        if let Some(response) = get(port, "/healthz") {
+        if let Some(response) = get(port, "127.0.0.1", "/healthz") {
             break response;
         }
         if Instant::now() > deadline {
@@ -69,14 +84,86 @@ fn serve_starts_and_answers_health_and_legacy_redirects() -> Result<(), Box<dyn 
         std::thread::sleep(Duration::from_millis(200));
     };
     assert!(health.starts_with("HTTP/1.1 200"), "{health}");
-    let legacy = get(port, "/servers").ok_or("no response for /servers")?;
+    Ok((server, port))
+}
+
+#[test]
+fn serve_starts_and_answers_health_and_legacy_redirects() -> Result<(), Box<dyn std::error::Error>>
+{
+    // Pools are lazy; startup must not need a reachable database.
+    let (_server, port) = start_server(
+        false,
+        "https://staff.example",
+        None,
+        "postgres://startup-test@127.0.0.1:1/startup_test",
+    )?;
+    let legacy = get(port, "127.0.0.1", "/servers").ok_or("no response for /servers")?;
     assert!(legacy.starts_with("HTTP/1.1 301"), "{legacy}");
     assert!(
         legacy.to_ascii_lowercase().contains("location: /pl/worlds"),
         "{legacy}"
     );
-    let unknown = get(port, "/no-such-page").ok_or("no response")?;
+    let unknown = get(port, "127.0.0.1", "/no-such-page").ok_or("no response")?;
     assert!(unknown.starts_with("HTTP/1.1 404"), "{unknown}");
+    Ok(())
+}
+
+#[test]
+fn serve_routes_http_public_origin_by_its_default_port() -> Result<(), Box<dyn std::error::Error>> {
+    // The real home handlers read the public feed.
+    let database_url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let host = "staff.example.test";
+    for (panel, origin, public) in [
+        (true, "http://staff.example.test:80", true),
+        (true, "http://staff.example.test:443", false),
+        (false, "http://staff.example.test:443", true),
+    ] {
+        let (_server, port) = start_server(panel, host, Some(origin), &database_url)?;
+        let response = get(port, host, "/").ok_or("no response for /")?;
+        let landing = if public { "/pl/" } else { "/admin" };
+        assert!(response.starts_with("HTTP/1.1 303"), "{origin}: {response}");
+        assert!(
+            response
+                .to_ascii_lowercase()
+                .contains(&format!("location: {landing}\r\n")),
+            "{origin}: {response}"
+        );
+        for (path, lang) in [("/en/", "en"), ("/pl/", "pl")] {
+            let response = get(port, host, path).ok_or("no localized home response")?;
+            if public {
+                assert!(response.starts_with("HTTP/1.1 200"), "{origin}{path}");
+                assert!(
+                    response.contains(&format!("<html lang=\"{lang}\"")),
+                    "{origin}{path}"
+                );
+            } else {
+                assert!(response.starts_with("HTTP/1.1 303"), "{origin}: {response}");
+                assert!(
+                    response
+                        .to_ascii_lowercase()
+                        .contains("location: /admin\r\n"),
+                    "{origin}: {response}"
+                );
+            }
+        }
+        let response = get(port, host, "/healthz").ok_or("no response for /healthz")?;
+        let status = if public {
+            "HTTP/1.1 200"
+        } else {
+            "HTTP/1.1 404"
+        };
+        assert!(response.starts_with(status), "{origin}: {response}");
+        let response = get(port, host, "/admin").ok_or("no response for /admin")?;
+        if panel {
+            assert!(response.starts_with("HTTP/1.1 303"), "{origin}: {response}");
+            assert!(
+                response.to_ascii_lowercase().contains("location: /login?"),
+                "{origin}: {response}"
+            );
+        } else {
+            assert!(response.starts_with("HTTP/1.1 404"), "{origin}: {response}");
+        }
+    }
     Ok(())
 }
 

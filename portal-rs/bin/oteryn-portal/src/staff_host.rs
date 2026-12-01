@@ -12,7 +12,7 @@ use oteryn_web::{
     chrome::Shell,
     csrf::CsrfConfig,
     session::{BrowserSession, SessionKey},
-    staff_host::canonical_authority,
+    staff_host::canonical_authority_for_scheme,
 };
 use serde::Deserialize;
 
@@ -43,12 +43,14 @@ fn shares_public_host(host: &str, public_origin: Option<&str>) -> bool {
     else {
         return false;
     };
-    matches!(origin.scheme_str(), Some("https" | "http"))
-        && origin.path() == "/"
+    origin.path() == "/"
         && origin.query().is_none()
         && origin
             .authority()
-            .and_then(|authority| canonical_authority(authority.as_str()))
+            .zip(origin.scheme())
+            .and_then(|(authority, scheme)| {
+                canonical_authority_for_scheme(authority.as_str(), scheme)
+            })
             .is_some_and(|authority| authority.eq_ignore_ascii_case(host))
 }
 

@@ -108,6 +108,12 @@ async fn staff_host_boundary_canonicalizes_public_origin() -> TestResult {
     let routes = public_routes(pool);
     for (origin, home, health) in [
         ("https://staff.example.test:443/", "/en/", StatusCode::OK),
+        ("http://staff.example.test:80", "/en/", StatusCode::OK),
+        (
+            "http://staff.example.test:443",
+            "/admin",
+            StatusCode::NOT_FOUND,
+        ),
         (
             "https://staff.example.test:8443",
             "/admin",
@@ -120,6 +126,11 @@ async fn staff_host_boundary_canonicalizes_public_origin() -> TestResult {
         ),
         (
             "https://staff.example.test:443/#fragment",
+            "/admin",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "http://user@staff.example.test:80",
             "/admin",
             StatusCode::NOT_FOUND,
         ),
