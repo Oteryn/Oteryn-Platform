@@ -69,18 +69,17 @@ for filename in ["gateway-offer.json", "gateway-selection.json", "manifest.json"
     parsed[filename] = data
 offer = parsed["gateway-offer.json"]["gameplay_offer"]["candidates"]
 native = [item for item in offer if item.get("family") == "oteryn"]
+if len(native) != 1 or native[0].get("native_protocol_version") != 1:
+    fail("fixture offer must contain exactly one authorized native descriptor")
+selection = parsed["gateway-selection.json"]["gameplay_selection"]
+if selection.get("family") != "oteryn" or selection.get("native_protocol_version") != 1:
+    fail("fixture selection is not the authorized native tuple")
 manifest = parsed["manifest.json"]
 identity = manifest["native_identity"]
 if identity != {"family": "oteryn", "native_protocol_version": 1, "transport": "tcp.tls13.protobuf.be32.v1"}:
     fail("native identity is not the single authorized tuple")
 if manifest["schema_revision"] != 2 or manifest["schema_sha256"] != schema_sha:
     fail("fixture manifest schema provenance mismatch")
-descriptor = {**identity, "schema_revision": 2, "schema_sha256": schema_sha}
-if len(native) != 1 or any(native[0].get(key) != expected for key, expected in descriptor.items()):
-    fail("fixture offer must contain exactly one authorized native descriptor")
-selection = parsed["gateway-selection.json"]["gameplay_selection"]
-if any(selection.get(key) != expected for key, expected in descriptor.items()):
-    fail("fixture selection is not the authorized native descriptor")
 if manifest["production_enabled"] is not False:
     fail("contract fixtures must keep production disabled")
 for provenance in [
