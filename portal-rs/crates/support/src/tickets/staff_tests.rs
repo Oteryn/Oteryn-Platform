@@ -1721,6 +1721,23 @@ async fn check_report_sanction_links(
     ] {
         assert_eq!(post(app, other_report, link(id, version)).await?, expected);
     }
+    assert_eq!(
+        staff_post(
+            enabled.clone(),
+            "staff.test",
+            cookie,
+            csrf,
+            "moderation/enforcement",
+            pending,
+            "action=cancel_sanction&lock_version=1&reason=Unconfirmed+proposal",
+        )
+        .await?,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        post(enabled.clone(), other_report, link(pending, 2)).await?,
+        StatusCode::NOT_FOUND
+    );
     let audit = |report: Uuid| {
         sqlx::query_scalar::<_, serde_json::Value>(
             "SELECT after FROM audit_log WHERE target=$1 AND action='support.report_sanction_linked'",

@@ -304,7 +304,12 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
     /// The kick view for staff who may only kick: it proves the target exists
     /// and discloses nothing else about the account or its tickets.
     pub async fn kick_view(&self, context: CheckContext, id: Uuid) -> Result<(), Error> {
-        self.check(context, Permission::KickAccountSessions).await?;
+        self.check_kick(context, id)
+            .await
+            .map_err(|error| match error {
+                Error::Unavailable => Error::NotFound,
+                error => error,
+            })?;
         self.target(id).await?;
         self.record(context, "players.kick.view", id).await
     }
@@ -439,9 +444,22 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
     /// cause 4 on the security revocation stream; device sessions are revoked by
     /// the existing trigger). No status, sanction or credential changes. The
     /// audit row (actor, target, time, reason) commits in the same transaction.
-    pub async fn kick(&self, context: CheckContext, id: Uuid, reason: &str) -> Result<i64, Error> {
+    pub async fn kick(
+        &self,
+        context: CheckContext,
+        id: Uuid,
+        submission: Option<Uuid>,
+        reason: &str,
+    ) -> Result<i64, Error> {
+        use sha2::{Digest, Sha256};
+
         self.check_kick(context, id).await?;
+        let submission = submission.ok_or(Error::BadInput)?;
+        if submission.get_variant() != uuid::Variant::RFC4122 || submission.get_version_num() != 7 {
+            return Err(Error::BadInput);
+        }
         valid_text(reason, 500)?;
+        let reason_digest: [u8; 32] = Sha256::digest(reason.trim().as_bytes()).into();
         self.target(id).await?;
         let mut tx = self.pool.begin().await?;
         crate::rbac::mutation_budget(&mut tx).await?;
@@ -455,6 +473,20 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
         .await?;
         self.check_in(&mut tx, context, Permission::KickAccountSessions)
             .await?;
+        // The canonical account locks serialize retries of the same action.
+        let receipt: Option<(Uuid, Uuid, Vec<u8>, i64)> = sqlx::query_as(
+            "SELECT actor_id, target_id, reason_digest, generation
+             FROM admin_player_kick_receipts WHERE id=$1",
+        )
+        .bind(submission)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((actor, target, digest, generation)) = receipt {
+            if actor != context.account || target != id || digest != reason_digest.as_slice() {
+                return Err(Error::Conflict);
+            }
+            return Ok(generation);
+        }
         // A self-kick intentionally advances the generation in the retained proof.
         let expiry = if id == context.account {
             Some(crate::rbac::SessionExpiry::capture(&mut tx, context).await?)
@@ -471,6 +503,21 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
                 oteryn_identity::security_revocations::Error::Encoding => Error::Unavailable,
             })?
             .ok_or(Error::NotFound)?;
+        let inserted = sqlx::query(
+            "INSERT INTO admin_player_kick_receipts (id, actor_id, target_id, reason_digest, generation)
+             VALUES ($1,$2,$3,$4,$5) ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(submission)
+        .bind(context.account)
+        .bind(id)
+        .bind(reason_digest.as_slice())
+        .bind(generation)
+        .execute(&mut *tx)
+        .await?;
+        if inserted.rows_affected() == 0 {
+            // A concurrent request for different accounts used this submission.
+            return Err(Error::Conflict);
+        }
         if expiry.is_none() {
             self.check_in(&mut tx, context, Permission::KickAccountSessions)
                 .await?;

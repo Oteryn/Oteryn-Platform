@@ -281,7 +281,9 @@ impl Service {
         let creator: Uuid = row.try_get("created_by")?;
         if approve
             && (status != "pending" || !independent_approver(context.account, creator, target))
-            || !approve && !matches!(status.as_str(), "pending" | "active" | "expired")
+            || !approve
+                && (!matches!(status.as_str(), "pending" | "active" | "expired")
+                    || (status == "pending" && context.account == target))
         {
             return Err(Error::Denied);
         }
@@ -295,6 +297,8 @@ impl Service {
             id,
             if approve {
                 "support.enforcement_approved"
+            } else if status == "pending" {
+                "support.enforcement_proposal_cancelled"
             } else {
                 "support.enforcement_revoked"
             },
@@ -764,12 +768,18 @@ impl Service {
                     status.clone()
                 }
             }
-            Command::RevokeSanction { .. } => {
+            Command::RevokeSanction { .. } | Command::CancelSanction => {
                 let row = current.as_ref().ok_or(StaffError::NotFound)?;
                 if row.enforcement_profile.is_some() {
                     return Err(StaffError::Conflict);
                 }
                 command.transition(&row.status)?;
+                if matches!(command, Command::CancelSanction) {
+                    if actor == target {
+                        return Err(StaffError::Denied);
+                    }
+                    notify_player = false;
+                }
                 sqlx::query("UPDATE sanctions SET status='revoked',lock_version=lock_version+1,updated_at=clock_timestamp() WHERE id=$1")
                     .bind(id).execute(&mut **tx).await.map_err(|_| StaffError::Unavailable)?;
                 "revoked".to_owned()
@@ -838,6 +848,7 @@ impl Service {
             Command::Sanction { public_reason, .. } | Command::RevokeSanction { public_reason } => {
                 public_reason.trim().to_owned()
             }
+            Command::CancelSanction => String::new(),
             Command::ApproveSanction => current
                 .as_ref()
                 .ok_or(StaffError::NotFound)?

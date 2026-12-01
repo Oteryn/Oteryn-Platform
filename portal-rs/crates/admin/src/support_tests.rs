@@ -454,6 +454,7 @@ async fn postgres_support_atomic_audit_and_refusal() {
         mfa_verified: true,
         session_proof: Some(proof),
     };
+    enforcement_authorization_uses_request_deadline(&pool, actor).await;
     assert_game_issuance_dispatch(&pool, &auth, context).await;
     let command = Command::Reply {
         body: "private".into(),
@@ -780,4 +781,114 @@ async fn disabled_routes_hide_all_support_surfaces() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
+}
+
+/// Stall after session refresh in each of the three authorization phases.
+async fn enforcement_authorization_uses_request_deadline(pool: &PgPool, actor: Uuid) {
+    use crate::web::{PanelConfig, StaffIdentity, StaffSession};
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    #[derive(Clone)]
+    struct Identity {
+        actor: Uuid,
+        stall: bool,
+    }
+    impl StaffSession for Identity {
+        async fn resolve(&self, _: &oteryn_web::session::BrowserSession) -> Option<StaffIdentity> {
+            if self.stall {
+                std::future::pending::<()>().await;
+            }
+            Some(StaffIdentity {
+                account: self.actor,
+                mfa_satisfied: true,
+            })
+        }
+    }
+    #[derive(Clone)]
+    struct Accounts {
+        check: Arc<AtomicUsize>,
+        stall_at: usize,
+    }
+    impl AccountStateReader for Accounts {
+        async fn state(&self, _: Uuid) -> Result<AccountState, AccountStateUnavailable> {
+            if self.check.fetch_add(1, Ordering::SeqCst) == self.stall_at {
+                std::future::pending::<()>().await;
+            }
+            Ok(AccountState::Active)
+        }
+    }
+
+    let (proof, cookie) = crate::test_staff::proof_with_cookie(pool, actor)
+        .await
+        .unwrap();
+    let csrf: String = sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+        .bind(proof.session_hash.as_slice())
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let request = |phase, lang| {
+        let app = web::with_browser_deadline(web::router(
+            pool.clone(),
+            PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            Identity {
+                actor,
+                stall: phase == "identity",
+            },
+            Accounts {
+                check: Arc::new(AtomicUsize::new(0)),
+                stall_at: match phase {
+                    "guard" => 0,
+                    "handler" => 2,
+                    _ => usize::MAX,
+                },
+            },
+            TestBackend::default(),
+        ));
+        let path = format!("/admin/moderation/enforcement/{}", Uuid::now_v7());
+        let form = format!(
+            "action=sanction&create=true&status=active&lock_version=1&target={actor}&category=warning&public_reason=Reason&moderator_notes=&effective_at=1900000000&expires_at=1900000060"
+        );
+        let request = Request::post(path)
+            .header("host", "staff.test")
+            .header("origin", "https://staff.test")
+            .header("cookie", &cookie)
+            .header("accept-language", lang)
+            .header("x-csrf-token", &csrf)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(form))
+            .unwrap();
+        async move {
+            tokio::time::timeout(Duration::from_millis(4500), app.oneshot(request))
+                .await
+                .unwrap()
+                .unwrap()
+                .status()
+        }
+    };
+    let (identity, guard, handler) = tokio::join!(
+        request("identity", "en"),
+        request("guard", "pl"),
+        request("handler", "en"),
+    );
+    assert_eq!(
+        [identity, guard, handler],
+        [StatusCode::SERVICE_UNAVAILABLE; 3]
+    );
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM support_probe")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
 }

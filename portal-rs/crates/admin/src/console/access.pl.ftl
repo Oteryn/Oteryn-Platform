@@ -59,6 +59,7 @@ sanctions-game-evidence = Stan i potwierdzenia z gry
 sanctions-qualification = Oczekuje na kwalifikację po stronie gry. Decyzje Platformy nie nakładają ani nie znoszą sankcji w grze.
 sanctions-propose = Zgłoś nałożenie do weryfikacji
 sanctions-propose-lift = Zgłoś zniesienie do weryfikacji
+sanctions-restart-lift = Rozpocznij ponownie weryfikację zniesienia
 sanctions-approve = Zatwierdź decyzję Platformy
 sanctions-confirm = Potwierdź hasło, aby weryfikować sankcje przez pięć minut.
 sanctions-no-targets = Nie masz przypisanych celów do weryfikacji.

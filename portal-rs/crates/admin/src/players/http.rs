@@ -11,7 +11,7 @@ use axum::{
     routing::get,
 };
 use oteryn_identity::{
-    security_revocations::{RecentRevocation, Settings},
+    security_revocations::{RecentRevocation, qualified_settings},
     staff_account::Field,
 };
 use oteryn_web::session::BrowserSession;
@@ -19,24 +19,32 @@ use serde::Deserialize;
 use std::sync::Arc;
 
 pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
-    configured_router_from(pool, &|key| std::env::var(key).ok(), |pool| {
-        let worker = oteryn_identity::email_change::Worker::configured(pool)
-            .ok()
-            .flatten()?;
-        worker.service.ready().then_some(worker.service.origin)
-    })
+    configured_router_from(
+        pool,
+        &|key| std::env::var(key).ok(),
+        std::env::vars().collect(),
+        |pool| {
+            let worker = oteryn_identity::email_change::Worker::configured(pool)
+                .ok()
+                .flatten()?;
+            worker.service.ready().then_some(worker.service.origin)
+        },
+    )
 }
 
 /// [`configured_router`] with injectable settings and mail delivery configuration.
 pub(crate) fn configured_router_from(
     pool: PgPool,
     lookup: &dyn Fn(&str) -> Option<String>,
+    vars: Vec<(String, String)>,
     delivery_origin: impl FnOnce(PgPool) -> Option<String>,
 ) -> Result<Router, Box<dyn std::error::Error>> {
     let flags = Flags {
         players: lookup("OTERYN_ADMIN_PLAYERS").is_some_and(|v| v == "true"),
         characters: lookup("OTERYN_ADMIN_PLAYER_CHARACTERS").is_some_and(|v| v == "true"),
-        game_revocation_export: Settings::from_lookup(lookup).enabled,
+        game_revocation_export: lookup("OTERYN_INTERNAL_TLS_BIND")
+            .is_some_and(|value| value.parse::<std::net::SocketAddr>().is_ok())
+            && qualified_settings(vars).0.enabled,
         coin_holds: oteryn_payments::coin::CoinSettings::from_lookup(lookup).enabled,
     };
     if !flags.players {
@@ -158,6 +166,7 @@ struct Page {
     csrf: String,
     add_note: String,
     note_submission: Uuid,
+    kick_submission: Uuid,
     support_reason: String,
     request_email: String,
     email_help: String,
@@ -276,6 +285,7 @@ impl Page {
             csrf: String::new(),
             add_note: text(lang, "add-note"),
             note_submission: Uuid::now_v7(),
+            kick_submission: Uuid::now_v7(),
             request_email: text(lang, "request-email"),
             email_help: text(lang, "email-help"),
             email_label: text(lang, "new-email"),
@@ -388,7 +398,7 @@ async fn detail<A: AccountStateReader, I: Accounts>(
         Err(Error::Authorization(crate::rbac::Error::Denied)) => {
             s.kick_view(context, id).await?;
             page.kick_target = Some(id.to_string());
-            page.can_kick = s.can_kick(context, id).await?;
+            page.can_kick = true;
             page.csrf = session.csrf_token().await?;
             return Ok(oteryn_web::render(&page));
         }
@@ -626,7 +636,7 @@ async fn change<A: AccountStateReader, I: Accounts>(
     match form.action.as_str() {
         "logout" => s.logout_all(context, id, &form.reason).await?,
         "kick" => {
-            s.kick(context, id, &form.reason).await?;
+            s.kick(context, id, form.submission, &form.reason).await?;
             location.push_str("#game-revocations");
         }
         "release-coin-hold" => {

@@ -79,6 +79,30 @@ async fn security_revocation_export_disabled_503() -> TestResult {
     Ok(())
 }
 #[tokio::test]
+async fn security_revocation_export_requires_qualified_reader() -> TestResult {
+    let mut vars = vec![(
+        "PORTAL_SECURITY_REVOCATION_EXPORT_ENABLED".into(),
+        "true".into(),
+    )];
+    for expected in [
+        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::BAD_REQUEST,
+        StatusCode::SERVICE_UNAVAILABLE,
+    ] {
+        let (settings, identities) = qualified_settings(vars.clone());
+        let response = router(lazy_pool()?, settings, Arc::new(identities))
+            .oneshot(request("{}", Some(SAN))?)
+            .await?;
+        assert_eq!(response.status(), expected);
+        if vars.len() == 1 {
+            vars.push((IDENTITY_KEY.into(), SAN.into()));
+        } else {
+            vars.push(("OTERYN_GATEWAY_SAN".into(), SAN.into()));
+        }
+    }
+    Ok(())
+}
+#[tokio::test]
 async fn security_revocation_export_wrong_identity_refused() -> TestResult {
     for identity in [None, Some("other.game.example.invalid")] {
         let mut req = request(REQUEST, identity)?;

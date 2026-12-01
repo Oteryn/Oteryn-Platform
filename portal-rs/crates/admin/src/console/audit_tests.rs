@@ -331,3 +331,46 @@ async fn postgres_platform_audit_diff_and_game_ledger_permissions() -> TestResul
     }
     cleanup(pool, root, schema).await
 }
+
+#[tokio::test]
+async fn postgres_platform_audit_renders_pending_sanction_cancellation() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (pool, root, schema) = with_db().await?.ok_or("test database required")?;
+    let request = Uuid::now_v7();
+    let (app, actor) = app(
+        &pool,
+        BackendFixture {
+            platform: true,
+            game: false,
+            request,
+        },
+    )
+    .await?;
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+         VALUES ($1,'support.enforcement_proposal_cancelled',$2,$3,$4,$5)",
+    )
+    .bind(actor)
+    .bind(Uuid::now_v7().to_string())
+    .bind(json!({"status":"pending","lock_version":1}))
+    .bind(json!({"status":"revoked","lock_version":2}))
+    .bind(request)
+    .execute(&pool)
+    .await?;
+    for (lang, field, before, after) in [
+        ("en", "Status", "Pending", "Revoked"),
+        ("pl", "Status", "Oczekuje", "Cofnięta"),
+    ] {
+        let (status, html) = get(
+            &app,
+            &format!("/admin/console/audit?lang={lang}&request_id={request}"),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("support.enforcement_proposal_cancelled"));
+        assert!(html.contains(&format!(
+            "<th scope=\"row\">{field}</th><td>{before}</td><td>{after}</td>"
+        )));
+    }
+    cleanup(pool, root, schema).await
+}

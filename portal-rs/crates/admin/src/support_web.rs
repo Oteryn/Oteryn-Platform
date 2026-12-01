@@ -902,6 +902,7 @@ async fn render_record(
                     actions.push(("sanction", SANCTION_FIELDS));
                 } else if record.status == "pending" {
                     actions.push(("approve_sanction", &[][..]));
+                    actions.push(("cancel_sanction", &["reason"][..]));
                 } else {
                     actions.push(("sanction", SANCTION_FIELDS));
                     if record.status == "active" {
@@ -1020,6 +1021,8 @@ async fn render_record(
                     "<p><label>{}<br><input class=\"op-input\" type=\"number\" name=\"duration_hours\" min=\"1\" max=\"{}\" required></label></p>",
                     text(lang, field), super::MAX_SANCTION_DURATION_HOURS
                 ));
+            } else if *action == "cancel_sanction" && *field == "reason" {
+                body.push_str(&format!("<p><label>{}<br><textarea class=\"op-input\" name=\"reason\" maxlength=\"500\" minlength=\"8\" required></textarea></label></p>", text(lang, field)));
             } else if choices.is_empty() {
                 body.push_str(&format!("<p><label>{}<br><textarea class=\"op-input\" name=\"{field}\" rows=\"3\" cols=\"24\" maxlength=\"8000\">{}</textarea></label></p>",text(lang,field),escape(&value)));
             } else {

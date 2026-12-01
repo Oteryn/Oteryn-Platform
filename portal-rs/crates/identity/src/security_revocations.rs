@@ -93,11 +93,22 @@ fn dns_name(name: &str) -> bool {
         })
 }
 
-pub fn configured_router(pool: PgPool) -> Router {
-    let identities = identities(std::env::vars().collect());
-    let mut settings = Settings::from_lookup(|key| std::env::var(key).ok());
+/// Qualify the flag against the same dedicated reader binding for the export
+/// router and for producers that require a readable stream.
+pub fn qualified_settings(vars: Vec<(String, String)>) -> (Settings, IdentityMap) {
+    let mut settings = Settings::from_lookup(|key| {
+        vars.iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.clone())
+    });
+    let identities = identities(vars);
     settings.enabled &= identities.is_ok();
-    router(pool, settings, Arc::new(identities.unwrap_or_default()))
+    (settings, identities.unwrap_or_default())
+}
+
+pub fn configured_router(pool: PgPool) -> Router {
+    let (settings, identities) = qualified_settings(std::env::vars().collect());
+    router(pool, settings, Arc::new(identities))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

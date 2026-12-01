@@ -966,3 +966,154 @@ async fn restored_replacement_refusal(pool: PgPool, upgrade_after_refusal: bool)
     assert_eq!(timers().await?, [(None, Some(*replacement)), (None, None)]);
     Ok(())
 }
+
+#[tokio::test]
+async fn postgres_staff_cancels_pending_sanction_without_player_or_game_effects() -> TestResult {
+    with_schema(async |pool| {
+        use axum::{
+            body::{Body, to_bytes},
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+
+        oteryn_db::MIGRATOR.run_to(20261215001409, &pool).await?;
+        let proposer = Uuid::now_v7();
+        let reviewer = Uuid::now_v7();
+        let owner = Uuid::now_v7();
+        for id in [proposer, reviewer, owner] {
+            sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at)
+                         VALUES($1,$2,'fixture','active','en',now())")
+                .bind(id).bind(format!("{id}@example.invalid")).execute(&pool).await?;
+        }
+        sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT unnest($1::uuid[]),id FROM roles WHERE key='moderator'")
+            .bind(&[proposer, reviewer, owner][..]).execute(&pool).await?;
+        let credentials = async |account| -> Result<_, sqlx::Error> {
+            let (proof, cookie) = crate::test_staff::proof_with_cookie(&pool, account).await?;
+            let csrf: String = sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+                .bind(proof.session_hash.as_slice()).fetch_one(&pool).await?;
+            Ok((proof, cookie, csrf))
+        };
+        let proposer_auth = credentials(proposer).await?;
+        let reviewer_auth = credentials(reviewer).await?;
+        let owner_auth = credentials(owner).await?;
+        let app = || -> Result<axum::Router, Box<dyn std::error::Error>> {
+            Ok(oteryn_admin::support::web::with_browser_deadline(
+                crate::tickets::staff::configured_staff_router_from(pool.clone(), &|key| match key {
+                    "OTERYN_ADMIN_PANEL" => Some("true".into()),
+                    "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+                    "OTERYN_MFA_KEY" => Some("12".repeat(32)),
+                    "OTERYN_NOTIFY_UNSUBSCRIBE_KEY" => Some("f".repeat(32)),
+                    "OTERYN_NOTIFY_UNSUBSCRIBE_URL" => Some("https://portal.example.test/unsubscribe".into()),
+                    _ => None,
+                })?
+            ))
+        };
+        // Apply the new migrations with unapproved decisions from the preceding release.
+        let mut pending = Vec::new();
+        for (lang, actor) in [("en", &reviewer_auth), ("pl", &proposer_auth)] {
+            let sanction: Uuid = sqlx::query_scalar(
+                "INSERT INTO sanctions(account_id,category,status,public_reason,effective_at,created_by)
+                 VALUES($1,'suspension','pending','Pending proposal',clock_timestamp(),$2) RETURNING id"
+            ).bind(owner).bind(proposer).fetch_one(&pool).await?;
+            pending.push((lang, actor, sanction));
+        }
+        oteryn_db::migrate(&pool).await?;
+        for (lang, actor, sanction) in pending {
+            let path = format!("/admin/moderation/enforcement/{sanction}");
+            let get = |path: &str| {
+                Request::get(path).header("host", "staff.test").header("accept-language", lang)
+                    .header("cookie", &actor.1).body(Body::empty())
+            };
+            let page = app()?.oneshot(get(&path)?).await?;
+            assert_eq!(page.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(page.into_body(), 100000).await?.to_vec())?;
+            assert!(html.contains("value=\"cancel_sanction\""));
+            let label = match lang {
+                "pl" => "Odrzuć lub wycofaj propozycję kary bezterminowej",
+                _ => "Decline or withdraw permanent sanction",
+            };
+            assert!(html.contains(label));
+            let post = |cookies: &(oteryn_admin::rbac::SessionProof, String, String), form: &str| {
+                Request::post(&path)
+                    .header("host", "staff.test").header("origin", "https://staff.test")
+                    .header("accept-language", lang).header("cookie", &cookies.1)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("_csrf={}&{form}", cookies.2)))
+            };
+            assert_eq!(app()?.oneshot(post(actor, "action=cancel_sanction&lock_version=1")?).await?.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let cancel = "action=cancel_sanction&lock_version=1&reason=Proposal+withdrawn";
+            assert_eq!(app()?.oneshot(post(&owner_auth, cancel)?).await?.status(), StatusCode::FORBIDDEN);
+            if lang == "en" {
+                sqlx::query("ALTER TABLE audit_log ADD CONSTRAINT mock_cancel_audit_failure
+                             CHECK (action <> 'support.enforcement_proposal_cancelled')")
+                    .execute(&pool).await?;
+                assert_eq!(app()?.oneshot(post(actor, cancel)?).await?.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let still_pending: bool = sqlx::query_scalar("SELECT status='pending' AND lock_version=1 FROM sanctions WHERE id=$1")
+                    .bind(sanction).fetch_one(&pool).await?;
+                assert!(still_pending);
+                sqlx::query("ALTER TABLE audit_log DROP CONSTRAINT mock_cancel_audit_failure")
+                    .execute(&pool).await?;
+            }
+            assert_eq!(app()?.oneshot(post(actor, cancel)?).await?.status(), StatusCode::SEE_OTHER);
+            assert_eq!(app()?.oneshot(post(actor, cancel)?).await?.status(), StatusCode::CONFLICT);
+            assert_eq!(app()?.oneshot(post(&reviewer_auth, "action=approve_sanction&lock_version=2")?).await?.status(), StatusCode::CONFLICT);
+            let page = app()?.oneshot(get(&path)?).await?;
+            let html = String::from_utf8(to_bytes(page.into_body(), 100000).await?.to_vec())?;
+            assert!(!html.contains("value=\"cancel_sanction\"") && !html.contains("value=\"approve_sanction\""));
+            let list = app()?.oneshot(get("/admin/moderation/enforcement")?).await?;
+            assert_eq!(list.status(), StatusCode::OK);
+            assert!(String::from_utf8(to_bytes(list.into_body(), 100000).await?.to_vec())?.contains(&sanction.to_string()));
+            let player_app = crate::appeals::router(pool.clone(), "https://portal.test").layer(
+                axum::Extension(axum::extract::ConnectInfo(std::net::SocketAddr::from(([127,0,0,1], 1234))))
+            );
+            let player_path = format!("/{lang}/account/sanctions/{sanction}");
+            let player = Request::get(&player_path).header("host", "portal.test")
+                .header("cookie", &owner_auth.1).body(Body::empty())?;
+            assert_eq!(player_app.clone().oneshot(player).await?.status(), StatusCode::NOT_FOUND);
+            let ack = Request::post(format!("{player_path}/acknowledge"))
+                .header("host", "portal.test").header("origin", "https://portal.test")
+                .header("cookie", &owner_auth.1).header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("version=2&_csrf={}", owner_auth.2)))?;
+            assert_eq!(player_app.oneshot(ack).await?.status(), StatusCode::NOT_FOUND);
+            let result: (String, i64, Option<Uuid>) = sqlx::query_as(
+                "SELECT status,lock_version,approved_by FROM sanctions WHERE id=$1"
+            ).bind(sanction).fetch_one(&pool).await?;
+            assert_eq!(result, ("revoked".into(),2,None));
+            let audit: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM audit_log WHERE target=$1 AND action='support.enforcement_proposal_cancelled'"
+            ).bind(sanction.to_string()).fetch_one(&pool).await?;
+            assert_eq!(audit, 1);
+        }
+        // Account data exports retain the cancelled status without exposing staff audit or Game output.
+        crate::test_staff::recent_password(&pool, &owner_auth.1).await?;
+        let (_, session) = owner_auth.1.split_once('=').ok_or("missing session cookie")?;
+        let body = oteryn_identity::export::stream_download(
+            &pool, &oteryn_identity::export::ExportConfig { enabled: true }, session,
+        ).await.map_err(|status| status.to_string())?;
+        let exported: Value = serde_json::from_slice(&to_bytes(body, 100000).await?)?;
+        let sanctions = exported["sanctions"].as_array().ok_or("missing exported sanctions")?;
+        assert_eq!(sanctions.len(), 2);
+        assert!(sanctions.iter().all(|sanction| sanction["status"] == "revoked"));
+        assert_eq!(exported["support_sanction_export_revisions"], serde_json::json!([]));
+
+        let service = super::Service::new(pool.clone(), crate::sanctions::Features {sanctions: true, game_access: false});
+        let context = CheckContext {
+            account: reviewer, require_staff_mfa: true, mfa_verified: true, session_proof: Some(reviewer_auth.0),
+        };
+        let decision = crate::sanctions::Decision {
+            account: owner, category: crate::sanctions::Category::Warning, public_reason: "Never confirmed".into(),
+            moderator_notes: None, effective_at_ms: 1794000000000, expires_at_ms: None,
+        };
+        let prior = service.create(context, Uuid::now_v7(), decision).await?;
+        assert!(prior.pending);
+        assert!(!service.revoke(context, Uuid::now_v7(), prior.id, prior.version).await?.pending);
+        let effects: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM support_sanction_export_revisions)
+                  + (SELECT count(*) FROM identity_security_revocation_suspensions)
+                  + (SELECT count(*) FROM support_enforcement_commands)
+                  + (SELECT count(*) FROM support_appeal_workflows)"
+        ).fetch_one(&pool).await?;
+        assert_eq!(effects, 0);
+        Ok(())
+    }).await
+}

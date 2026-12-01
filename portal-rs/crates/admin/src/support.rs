@@ -175,6 +175,7 @@ pub enum Command {
         expires_at: i64,
     },
     ApproveSanction,
+    CancelSanction,
     IssueGameSanction(GameSanction),
     Appeal {
         appeal_status: String,
@@ -211,6 +212,7 @@ impl Command {
             | Self::ApplySanction { .. }
             | Self::RevokeSanction { .. }
             | Self::ApproveSanction
+            | Self::CancelSanction
             | Self::IssueGameSanction(_)
             | Self::CharacterSanction { .. }
             | Self::Appeal { .. } => Area::Enforcement,
@@ -325,7 +327,7 @@ impl Command {
                     && expires_at > effective_at
                     && time::OffsetDateTime::from_unix_timestamp(*expires_at).is_ok()
             }
-            Self::ApproveSanction => true,
+            Self::ApproveSanction | Self::CancelSanction => true,
             Self::IssueGameSanction(sanction) => sanction.valid(),
             Self::Appeal {
                 appeal_status,
@@ -365,7 +367,7 @@ impl Command {
             Self::Sanction { .. } | Self::CharacterSanction { .. } => {
                 matches!(current, "active" | "expired" | "revoked")
             }
-            Self::ApproveSanction => current == "pending",
+            Self::ApproveSanction | Self::CancelSanction => current == "pending",
             Self::IssueGameSanction(_) => current == "absent",
             Self::Appeal { .. } => matches!(current, "requested" | "reviewing"),
         };
@@ -387,6 +389,7 @@ impl Command {
             }
             Self::Sanction { .. } | Self::CharacterSanction { .. } => "support.enforcement_updated",
             Self::ApproveSanction => "support.enforcement_approved",
+            Self::CancelSanction => "support.enforcement_proposal_cancelled",
             Self::IssueGameSanction(_) => return None,
             Self::Appeal { .. } => "support.enforcement_appeal_updated",
         })
@@ -690,20 +693,28 @@ async fn execute_with_deadline<A: AccountStateReader, B: Backend>(
         return Err(Error::Invalid);
     }
     command.validate()?;
+    if matches!(command, Command::CancelSanction) && reason.is_none() {
+        return Err(Error::Invalid);
+    }
     if !context.require_staff_mfa || !context.mfa_verified {
         return Err(Error::Denied);
     }
     let permissions = command.permissions();
-    for &permission in permissions {
-        auth.check(context, permission)
-            .await
-            .map_err(authorization_error)?;
-    }
-    if matches!(command, Command::Moderate { .. }) {
-        auth.check_any(context, Area::Reports.permissions())
-            .await
-            .map_err(authorization_error)?;
-    }
+    crate::web::read_request(deadline, async {
+        for &permission in permissions {
+            auth.check(context, permission)
+                .await
+                .map_err(authorization_error)?;
+        }
+        if matches!(command, Command::Moderate { .. }) {
+            auth.check_any(context, Area::Reports.permissions())
+                .await
+                .map_err(authorization_error)?;
+        }
+        Ok::<_, Error>(())
+    })
+    .await
+    .map_err(|_| Error::Unavailable)??;
     let issuance = if let Command::IssueGameSanction(sanction) = command {
         let issuer = backend
             .game_sanction_issuer()

@@ -8,7 +8,7 @@
   <h3>{{ self.t("revocation-game-status") }}</h3><p>{{ unavailable }}</p>
   {% if can_kick %}
   <p>{{ self.t("revocation-kick-help") }}</p>
-  <form method="post" action="/admin/players/{{ id }}" class="op-stack"><input type="hidden" name="_csrf" value="{{ csrf }}"><div class="op-field"><label for="kick-reason">{{ reason }}</label><textarea class="op-input" id="kick-reason" name="reason" maxlength="500" required></textarea></div><button class="op-button" name="action" value="kick">{{ self.t("kick") }}</button></form>
+  <form method="post" action="/admin/players/{{ id }}" class="op-stack"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="submission" value="{{ kick_submission }}"><div class="op-field"><label for="kick-reason">{{ reason }}</label><textarea class="op-input" id="kick-reason" name="reason" maxlength="500" required></textarea></div><button class="op-button" name="action" value="kick">{{ self.t("kick") }}</button></form>
   {% endif %}
 </section>
 {% else %}
@@ -132,7 +132,7 @@
   {% else %}<p>{{ unavailable }}</p>{% endif %}
   {% if can_kick %}
   <p>{{ self.t("revocation-kick-help") }}</p>
-  <form method="post" action="/admin/players/{{ row.id }}" class="op-stack"><input type="hidden" name="_csrf" value="{{ csrf }}"><div class="op-field"><label for="kick-reason">{{ reason }}</label><textarea class="op-input" id="kick-reason" name="reason" maxlength="500" required></textarea></div><button class="op-button" name="action" value="kick">{{ self.t("kick") }}</button></form>
+  <form method="post" action="/admin/players/{{ row.id }}" class="op-stack"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="submission" value="{{ kick_submission }}"><div class="op-field"><label for="kick-reason">{{ reason }}</label><textarea class="op-input" id="kick-reason" name="reason" maxlength="500" required></textarea></div><button class="op-button" name="action" value="kick">{{ self.t("kick") }}</button></form>
   {% endif %}
 </section>
 <form method="post" action="/admin/players/{{ row.id }}" class="op-stack"><input type="hidden" name="_csrf" value="{{ csrf }}"><label for="verification-ticket">{% if lang == "pl" %}Zweryfikowano tożsamość właściciela zgłoszenia konta{% else %}Identity verified for the account ticket owner{% endif %}</label><input class="op-input" id="verification-ticket" name="ticket" required><button class="op-button" name="action" value="verify-identity">{% if lang == "pl" %}Potwierdź weryfikację{% else %}Attest verification{% endif %}</button></form>

@@ -763,7 +763,15 @@ async fn authenticate<I: StaffSession, A: AccountStateReader + 'static>(
     let Some(session) = request.extensions().get::<BrowserSession>() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let Some(identity) = s.identity.resolve(session).await else {
+    let deadline = request
+        .extensions()
+        .get::<oteryn_web::session::SessionMutationDeadline>()
+        .cloned();
+    let identity = match read_request(deadline.as_ref(), s.identity.resolve(session)).await {
+        Ok(identity) => identity,
+        Err(status) => return status.into_response(),
+    };
+    let Some(identity) = identity else {
         let target = request.uri().path_and_query().map(|value| value.as_str());
         if matches!(*request.method(), Method::GET | Method::HEAD)
             && let Some(target) = target.and_then(admin_return_path)
@@ -777,10 +785,6 @@ async fn authenticate<I: StaffSession, A: AccountStateReader + 'static>(
         let lang = language(request.headers());
         return (StatusCode::FORBIDDEN, axum::response::Html(format!("<html lang=\"{lang}\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><main><h1>{}</h1></main></html>", text(lang, "mfa")))).into_response();
     }
-    let deadline = request
-        .extensions()
-        .get::<oteryn_web::session::SessionMutationDeadline>()
-        .cloned();
     let grant = match read_request(
         deadline.as_ref(),
         session.get(oteryn_web::session::SessionKey::<String>::new(
@@ -792,7 +796,11 @@ async fn authenticate<I: StaffSession, A: AccountStateReader + 'static>(
         Ok(grant) => grant,
         Err(status) => return status.into_response(),
     };
-    let proof = match (session.identity_hash().await, grant) {
+    let hash = match read_request(deadline.as_ref(), session.identity_hash()).await {
+        Ok(hash) => hash,
+        Err(status) => return status.into_response(),
+    };
+    let proof = match (hash, grant) {
         (Some(hash), Ok(Some(grant))) => {
             use sha2::{Digest, Sha256};
             hash.try_into()
@@ -848,7 +856,7 @@ async fn authenticate<I: StaffSession, A: AccountStateReader + 'static>(
     } else {
         configured_permissions
     };
-    let authorization = async {
+    let authorization = read_request(deadline.as_ref(), async {
         s.auth.check(context, Permission::Access).await?;
         if s.use_any_permission {
             s.auth.check_any(context, permissions).await?;
@@ -858,8 +866,12 @@ async fn authenticate<I: StaffSession, A: AccountStateReader + 'static>(
             }
         }
         Ok::<_, Error>(())
-    }
+    })
     .await;
+    let authorization = match authorization {
+        Ok(authorization) => authorization,
+        Err(status) => return status.into_response(),
+    };
     if let Err(error) = authorization {
         if matches!(error, Error::Storage(_)) {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();

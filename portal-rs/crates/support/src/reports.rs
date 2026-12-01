@@ -367,7 +367,7 @@ mod tests;
 pub(crate) struct ReportSanction {
     pub(crate) account_id: Uuid,
     profile: Option<String>,
-    pending: bool,
+    unconfirmed: bool,
     typed: bool,
 }
 
@@ -424,7 +424,8 @@ impl Reports {
         id: Uuid,
     ) -> Result<ReportSanction, StaffError> {
         let mut matches: Vec<ReportSanction> = sqlx::query_as(
-            "SELECT account_id, enforcement_profile AS profile, status='pending' AS pending, false AS typed
+            "SELECT account_id, enforcement_profile AS profile,
+                    (status='pending' OR (expires_at IS NULL AND approved_by IS NULL)) AS unconfirmed, false AS typed
              FROM sanctions WHERE id=$1
              UNION ALL
              SELECT account_id, profile, false, true FROM support_enforcement_decisions WHERE id=$1",
@@ -567,7 +568,7 @@ impl Reports {
             // Preparation holds a share lock on the selected decision and an
             // update lock on this report. Re-read the decision under those locks.
             let sanction = self.report_sanction(tx, id).await?;
-            if sanction.pending {
+            if sanction.unconfirmed {
                 return Err(StaffError::NotFound);
             }
             if before.verified_target_account_id != Some(sanction.account_id) {

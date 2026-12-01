@@ -118,7 +118,8 @@ pub(super) async fn change(
     require_account(&mut tx, owner).await?;
     let (sanction_version, acknowledged_at): (i64, Option<OffsetDateTime>) = sqlx::query_as(
         "SELECT lock_version, acknowledged_at FROM sanctions
-         WHERE id = $1 AND account_id = $2 AND status <> 'pending' FOR UPDATE",
+         WHERE id = $1 AND account_id = $2 AND status <> 'pending'
+           AND (expires_at IS NOT NULL OR approved_by IS NOT NULL) FOR UPDATE",
     )
     .bind(id)
     .bind(owner)

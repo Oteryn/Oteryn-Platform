@@ -55,6 +55,7 @@ none = Brak odwołania
 permanent = Bezterminowo
 expiry_hint = Pozostaw pole końca puste, aby zapisać karę bezterminową. Musi ją zatwierdzić inny członek zespołu.
 approve_sanction = Zatwierdź karę bezterminową
+cancel_sanction = Odrzuć lub wycofaj propozycję kary bezterminowej
 appeal_queue = Kolejka odwołań
 appeal_queue_empty = Brak odwołań oczekujących na rozpatrzenie.
 issue_game_sanction = Nałóż karę w grze

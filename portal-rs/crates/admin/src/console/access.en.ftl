@@ -57,6 +57,7 @@ sanctions-game-evidence = Game state and receipts
 sanctions-qualification = Awaiting Game qualification. Platform review decisions do not apply or lift Game sanctions.
 sanctions-propose = Request an apply review
 sanctions-propose-lift = Request a lift review
+sanctions-restart-lift = Restart lift review
 sanctions-approve = Approve Platform review
 sanctions-confirm = Confirm your password to review sanctions for the next five minutes.
 sanctions-no-targets = No review targets are assigned to you.

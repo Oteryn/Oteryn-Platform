@@ -123,7 +123,7 @@
                 <option value="correction">{{ self.text("sanctions-lift-correction") }}</option>
                 <option value="review">{{ self.text("sanctions-lift-review") }}</option>
               </select>
-              <button class="op-button" type="submit">{{ self.text("sanctions-propose-lift") }}</button>
+              <button class="op-button" type="submit">{% if review.restart_lift %}{{ self.text("sanctions-restart-lift") }}{% else %}{{ self.text("sanctions-propose-lift") }}{% endif %}</button>
             </form>
           {% endif %}
         </article>

@@ -55,6 +55,7 @@ none = No appeal
 permanent = No expiry
 expiry_hint = Leave the expiry blank for a permanent sanction. A second staff member must approve it.
 approve_sanction = Approve permanent sanction
+cancel_sanction = Decline or withdraw permanent sanction
 appeal_queue = Appeal queue
 appeal_queue_empty = No appeals awaiting review.
 issue_game_sanction = Issue Game sanction

@@ -327,6 +327,7 @@ const ACTION_FIELDS: &[(&[&str], &[&str])] = &[
         &[
             "support.enforcement_approved",
             "support.enforcement_revoked",
+            "support.enforcement_proposal_cancelled",
         ],
         &["status", "lock_version"],
     ),

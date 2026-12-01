@@ -891,7 +891,13 @@ async fn postgres_kick_permission_mfa_bad_input_audit_and_stream() {
     let s = db.service();
     // Support staff lack the dedicated permission.
     assert!(matches!(
-        s.kick(context(db.support), db.target, "Reason").await,
+        s.kick(
+            context(db.support),
+            db.target,
+            Some(Uuid::now_v7()),
+            "Reason"
+        )
+        .await,
         Err(Error::Authorization(crate::rbac::Error::Denied))
     ));
     // Confirmed staff MFA is mandatory even outside HTTP.
@@ -905,7 +911,8 @@ async fn postgres_kick_permission_mfa_bad_input_audit_and_stream() {
         },
     ] {
         assert!(matches!(
-            s.kick(unverified, db.target, "Reason").await,
+            s.kick(unverified, db.target, Some(Uuid::now_v7()), "Reason")
+                .await,
             Err(Error::Denied)
         ));
     }
@@ -920,12 +927,19 @@ async fn postgres_kick_permission_mfa_bad_input_audit_and_stream() {
         ),
     ] {
         assert!(matches!(
-            s.kick(context(kicker), target, reason).await,
+            s.kick(context(kicker), target, Some(Uuid::now_v7()), reason)
+                .await,
             Err(Error::BadInput)
         ));
     }
     assert!(matches!(
-        s.kick(context(kicker), Uuid::now_v7(), "Reason").await,
+        s.kick(
+            context(kicker),
+            Uuid::now_v7(),
+            Some(Uuid::now_v7()),
+            "Reason"
+        )
+        .await,
         Err(Error::NotFound)
     ));
     assert_eq!(
@@ -933,9 +947,14 @@ async fn postgres_kick_permission_mfa_bad_input_audit_and_stream() {
         (1, "active".into(), "synthetic-hash".into(), 0)
     );
     assert_eq!(
-        s.kick(context(kicker), db.target, " Abusive session ")
-            .await
-            .unwrap(),
+        s.kick(
+            context(kicker),
+            db.target,
+            Some(Uuid::now_v7()),
+            " Abusive session "
+        )
+        .await
+        .unwrap(),
         2
     );
     // Only the generation advanced; one cause-4 record carries the new value.
@@ -983,7 +1002,7 @@ async fn postgres_kick_audit_failure_rolls_back_generation_and_stream() {
     sqlx::query("CREATE TRIGGER reject_test_audit BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION reject_test_audit()").execute(&db.pool).await.unwrap();
     assert!(
         db.service()
-            .kick(context(kicker), db.target, "Reason")
+            .kick(context(kicker), db.target, Some(Uuid::now_v7()), "Reason")
             .await
             .is_err()
     );
@@ -1088,7 +1107,10 @@ async fn postgres_http_kick_csrf_permission_and_mfa() {
             app(db.support, true, true),
             &path,
             &cookie,
-            format!("_csrf={csrf}&action=kick&reason=Reason")
+            format!(
+                "_csrf={csrf}&action=kick&reason=Reason&submission={}",
+                Uuid::now_v7()
+            )
         )
         .await,
         StatusCode::FORBIDDEN
@@ -1100,7 +1122,10 @@ async fn postgres_http_kick_csrf_permission_and_mfa() {
             StatusCode::FORBIDDEN,
         ),
         (
-            format!("_csrf={csrf}&action=kick&reason="),
+            format!(
+                "_csrf={csrf}&action=kick&reason=&submission={}",
+                Uuid::now_v7()
+            ),
             StatusCode::BAD_REQUEST,
         ),
     ] {
@@ -1115,7 +1140,10 @@ async fn postgres_http_kick_csrf_permission_and_mfa() {
             app(kicker, false, true),
             &path,
             &cookie,
-            format!("_csrf={csrf}&action=kick&reason=Reason")
+            format!(
+                "_csrf={csrf}&action=kick&reason=Reason&submission={}",
+                Uuid::now_v7()
+            )
         )
         .await,
         StatusCode::FORBIDDEN
@@ -1125,7 +1153,10 @@ async fn postgres_http_kick_csrf_permission_and_mfa() {
             app(kicker, true, false),
             &path,
             &cookie,
-            format!("_csrf={csrf}&action=kick&reason=Reason")
+            format!(
+                "_csrf={csrf}&action=kick&reason=Reason&submission={}",
+                Uuid::now_v7()
+            )
         )
         .await,
         StatusCode::SERVICE_UNAVAILABLE
@@ -1139,7 +1170,10 @@ async fn postgres_http_kick_csrf_permission_and_mfa() {
             app(kicker, true, true),
             &path,
             &cookie,
-            format!("_csrf={csrf}&action=kick&reason=Abusive+session")
+            format!(
+                "_csrf={csrf}&action=kick&reason=Abusive+session&submission={}",
+                Uuid::now_v7()
+            )
         )
         .await,
         StatusCode::SEE_OTHER
@@ -1690,7 +1724,7 @@ async fn postgres_identity_adapter_sessions_logout_and_two_person_reset() {
         "OTERYN_MFA_KEY" => Some("ab".repeat(32)),
         _ => None,
     };
-    let app = http::configured_router_from(db.pool.clone(), &lookup, |_| None).unwrap();
+    let app = http::configured_router_from(db.pool.clone(), &lookup, Vec::new(), |_| None).unwrap();
     let staff_cookie = staff_security_cookie(&db.pool, db.support, 'b').await;
     let approver_cookie = staff_security_cookie(&db.pool, db.approver, 'c').await;
     let path = format!("/admin/players/{}", db.target);
@@ -2029,9 +2063,10 @@ async fn postgres_http_staff_assisted_email_change() {
         "OTERYN_MFA_KEY" => Some("ab".repeat(32)),
         _ => None,
     };
-    let app =
-        http::configured_router_from(db.pool.clone(), &lookup, |_| lookup("OTERYN_PUBLIC_ORIGIN"))
-            .unwrap();
+    let app = http::configured_router_from(db.pool.clone(), &lookup, Vec::new(), |_| {
+        lookup("OTERYN_PUBLIC_ORIGIN")
+    })
+    .unwrap();
     let cookie = staff_security_cookie(&db.pool, db.approver, 'b').await;
     let csrf = "a".repeat(64);
     for (locale, subject, intro) in [
@@ -2447,7 +2482,11 @@ async fn drc_kick_rechecks_grant_after_revocation_counter_wait() {
     sqlx::query("UPDATE account_mfa_tokens SET expires_at=clock_timestamp()+interval '1500 milliseconds' WHERE account_id=$1").bind(kicker).execute(&db.pool).await.unwrap();
     let service = db.service();
     let target = db.target;
-    let task = tokio::spawn(async move { service.kick(context, target, "counter wait").await });
+    let task = tokio::spawn(async move {
+        service
+            .kick(context, target, Some(Uuid::now_v7()), "counter wait")
+            .await
+    });
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
             let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND $1=ANY(pg_blocking_pids(pid)))").bind(pid).fetch_one(&db.pool).await.unwrap();
@@ -2632,16 +2671,14 @@ async fn postgres_http_kick_only_moderator_sees_only_the_kick_view() {
     .await
     .unwrap();
     assert_eq!(views, 1);
-    assert_eq!(
-        kick_post(
-            app(moderator),
-            &path,
-            &cookie,
-            format!("_csrf={csrf}&action=kick&reason=Abusive+session")
-        )
-        .await,
-        StatusCode::SEE_OTHER
-    );
+    let submission = kick_submission(&body);
+    let form = format!("_csrf={csrf}&action=kick&reason=Abusive+session&submission={submission}");
+    for _ in 0..2 {
+        assert_eq!(
+            kick_post(app(moderator), &path, &cookie, form.clone()).await,
+            StatusCode::SEE_OTHER
+        );
+    }
     assert_eq!(
         kick_state(&db).await,
         (2, "active".into(), "synthetic-hash".into(), 1)
@@ -2698,7 +2735,12 @@ async fn self_kick_commits_with_live_session() {
     let before = kick_state(&db).await.0;
     let result = db
         .service()
-        .kick(actor, db.target, "Own native sessions")
+        .kick(
+            actor,
+            db.target,
+            Some(Uuid::now_v7()),
+            "Own native sessions",
+        )
         .await;
     assert_eq!(result.expect("authorized self kick"), before + 1);
     assert_eq!(kick_state(&db).await.0, before + 1);
@@ -3115,5 +3157,192 @@ async fn backlog_pg_mfa_approval_rolls_back_when_evidence_expires_during_audit()
         .approve_reset(context(db.approver), db.target, request)
         .await
         .unwrap();
+    db.close().await;
+}
+
+fn kick_submission(html: &str) -> Uuid {
+    let html = html.split("id=\"game-revocations\"").nth(1).unwrap();
+    html.split("name=\"submission\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn postgres_http_kick_qualifies_export_and_replays_after_reconnect() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open().await.unwrap();
+    let kicker = kick_fixture(&db).await;
+    sqlx::query(
+        "INSERT INTO accounts (id,email,password_hash,status,email_verified_at,locale)
+         VALUES ($1,'qualified-staff@example.invalid','fixture','active',now(),'en')",
+    )
+    .bind(kicker)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let (proof, cookie) = crate::test_staff::proof_with_cookie(&db.pool, kicker)
+        .await
+        .unwrap();
+    let csrf: String = sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+        .bind(proof.session_hash.as_slice())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let path = format!("/admin/players/{}", db.target);
+    let app = |listener: bool, mode: &str| {
+        let mut vars = Vec::new();
+        if mode != "off" {
+            vars.push((
+                "PORTAL_SECURITY_REVOCATION_EXPORT_ENABLED".into(),
+                "true".into(),
+            ));
+        }
+        if mode != "missing" {
+            vars.push((
+                "PORTAL_SECURITY_REVOCATION_EXPORT_IDENTITY".into(),
+                "reader.test".into(),
+            ));
+        }
+        if mode == "overlap" {
+            vars.push(("OTERYN_GATEWAY_SAN".into(), "reader.test".into()));
+        }
+        http::configured_router_from(
+            db.pool.clone(),
+            &|key| match key {
+                "OTERYN_ADMIN_PANEL" | "OTERYN_ADMIN_PLAYERS" => Some("true".into()),
+                "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+                "OTERYN_MFA_KEY" => Some("12".repeat(32)),
+                "OTERYN_INTERNAL_TLS_BIND" if listener => Some("127.0.0.1:8443".into()),
+                _ => None,
+            },
+            vars,
+            |_| None,
+        )
+        .unwrap()
+    };
+    let get = |app: axum::Router, lang: &str| {
+        app.oneshot(
+            Request::get(&path)
+                .header("host", "staff.test")
+                .header("accept-language", lang)
+                .header("cookie", &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    for (listener, mode) in [
+        (true, "off"),
+        (true, "missing"),
+        (true, "overlap"),
+        (false, "ready"),
+    ] {
+        let router = app(listener, mode);
+        for lang in ["pl", "en"] {
+            let response = get(router.clone(), lang).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(
+                to_bytes(response.into_body(), 100000)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(html.contains(&format!("<html lang=\"{lang}\"")));
+            assert!(!html.contains("value=\"kick\""));
+        }
+        assert_eq!(
+            kick_post(
+                router,
+                &path,
+                &cookie,
+                format!(
+                    "_csrf={csrf}&action=kick&reason=Reason&submission={}",
+                    Uuid::now_v7()
+                )
+            )
+            .await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+    assert_eq!(kick_state(&db).await.3, 0);
+    for lang in ["pl", "en"] {
+        let html = get(app(true, "ready"), lang).await.unwrap();
+        assert_eq!(html.status(), StatusCode::OK);
+        let html =
+            String::from_utf8(to_bytes(html.into_body(), 100000).await.unwrap().to_vec()).unwrap();
+        assert!(html.contains(&format!("<html lang=\"{lang}\"")));
+        assert!(html.contains("value=\"kick\""));
+        let submission = kick_submission(&html);
+        if lang == "pl" {
+            continue;
+        }
+        assert_eq!(
+            kick_post(
+                app(true, "ready"),
+                &path,
+                &cookie,
+                format!("_csrf={csrf}&action=kick&reason=Reason")
+            )
+            .await,
+            StatusCode::BAD_REQUEST
+        );
+        let form = format!("_csrf={csrf}&action=kick&reason=Reason&submission={submission}");
+        // Separate router instances race using the same durable submission.
+        let (first, duplicate) = tokio::join!(
+            kick_post(app(true, "ready"), &path, &cookie, form.clone()),
+            kick_post(app(true, "ready"), &path, &cookie, form.clone()),
+        );
+        assert_eq!(
+            (first, duplicate),
+            (StatusCode::SEE_OTHER, StatusCode::SEE_OTHER)
+        );
+        let generation = kick_state(&db).await.0;
+        let device: Uuid = sqlx::query_scalar(
+            "INSERT INTO device_sessions(id,account_id,client_id,enrollment_token_id,game_generation,native_generation,absolute_expires_at,idle_expires_at)
+             VALUES(uuidv7(),$1,uuidv7(),'post-kick-enrollment',1,$2,extract(epoch FROM now()+interval '1 hour')::bigint,extract(epoch FROM now()+interval '1 hour')::bigint) RETURNING id"
+        ).bind(db.target).bind(generation).fetch_one(&db.pool).await.unwrap();
+        // A fresh admission uses this generation. Rebuilding the router and
+        // replaying the POST must leave it current, with one exported event.
+        assert_eq!(
+            kick_post(app(true, "ready"), &path, &cookie, form.clone()).await,
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(
+            kick_post(
+                app(true, "ready"),
+                &path,
+                &cookie,
+                form.replace("reason=Reason", "reason=Changed")
+            )
+            .await,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            kick_state(&db).await,
+            (generation, "active".into(), "synthetic-hash".into(), 1)
+        );
+        let page = get(app(true, "ready"), lang).await.unwrap();
+        let html =
+            String::from_utf8(to_bytes(page.into_body(), 100000).await.unwrap().to_vec()).unwrap();
+        assert!(html.contains("Staff requested Game sign-out"));
+        let device_live: bool =
+            sqlx::query_scalar("SELECT revoked_at IS NULL FROM device_sessions WHERE id=$1")
+                .bind(device)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert!(device_live);
+        let audits: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action='players.kick'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(audits, 1);
+    }
     db.close().await;
 }
