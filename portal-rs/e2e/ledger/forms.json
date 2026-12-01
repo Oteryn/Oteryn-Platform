@@ -2848,6 +2848,8 @@
     "crate": "wiki",
     "fields": [
       "_csrf",
+      "confirm_binding",
+      "historical_entity_key",
       "lock_version"
     ],
     "buttons": [

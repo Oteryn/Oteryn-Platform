@@ -10,6 +10,16 @@ else:
 
 
 class InventoryTest(unittest.TestCase):
+    def test_checked_in_form_inventories_match_source(self):
+        for script in ("mutation/generate.py", "ledger/forms.py"):
+            with self.subTest(script=script):
+                result = subprocess.run(
+                    [sys.executable, script, "--check"],
+                    cwd=Path(__file__).resolve().parents[1],
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_template_delimiters_keep_quoted_attributes_together(self):
         match = TAG.search(
             """<form method="post" action="{% if a > b %}/{{ path("en") }}{% endif %}">"""

@@ -1027,7 +1027,9 @@
       "actionVariants": [],
       "fields": [
         "_csrf",
-        "lock_version"
+        "lock_version",
+        "historical_entity_key",
+        "confirm_binding"
       ],
       "submits": [
         {}
