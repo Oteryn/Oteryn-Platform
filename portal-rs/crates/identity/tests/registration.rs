@@ -247,9 +247,13 @@ async fn assert_anonymous_rotation(
     Ok(())
 }
 async fn credentials(app: &Router) -> Result<(String, String, String)> {
+    form_credentials(app, "/en/register").await
+}
+
+async fn form_credentials(app: &Router, path: &str) -> Result<(String, String, String)> {
     let response = app
         .clone()
-        .oneshot(Request::get("/en/register").body(Body::empty())?)
+        .oneshot(Request::get(path).body(Body::empty())?)
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
     let cookie = response.headers()[header::SET_COOKIE]
@@ -267,6 +271,153 @@ async fn credentials(app: &Router) -> Result<(String, String, String)> {
         .to_owned();
     Ok((cookie, csrf, html))
 }
+
+async fn seed_retained_staff_proposals(db: &Database) -> Result {
+    // These columns and rows are retained when rolling back integration-19.
+    sqlx::raw_sql(
+        "ALTER TABLE account_email_changes
+             ADD COLUMN initiated_by_staff boolean NOT NULL DEFAULT false,
+             ADD COLUMN owner_approved_at timestamptz CHECK (owner_approved_at IS NULL OR initiated_by_staff);
+         WITH proposers AS (
+             INSERT INTO accounts(email,password_hash,locale,status,email_verified_at)
+             SELECT 'proposer-'||n||'@example.test','fixture','en','active',now()
+             FROM generate_series(1, 2) n RETURNING id,email
+         )
+         INSERT INTO account_email_changes(account_id,kind,old_email,new_email,confirmation_hash,
+             revert_hash,immediate,apply_after,expires_at,revert_until,initiated_by_staff,owner_approved_at)
+         SELECT id,'primary',email,
+             CASE WHEN email LIKE 'proposer-1%' THEN 'new@example.test' ELSE 'approved@example.test' END,
+             sha256(email::bytea),sha256(('revert-'||email)::bytea),false,
+             now()+interval '7 days',now()+interval '8 days',now()+interval '30 days',true,
+             CASE WHEN email LIKE 'proposer-2%' THEN now() END
+         FROM proposers",
+    )
+    .execute(&db.pool)
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn signup_accepts_unapproved_staff_target_and_refuses_approved_claim() -> Result {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    seed_retained_staff_proposals(&db).await?;
+    let app = db.app();
+    for (email, expected) in [
+        ("APPROVED@example.test", false),
+        ("New@Example.test", true),
+        ("NEW@example.test", true),
+    ] {
+        let (cookie, csrf, _) = credentials(&app).await?;
+        let response = submit(&app, &cookie, &csrf, &[("email", email)]).await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            "/en/register/check-inbox"
+        );
+        let pending_signup: Option<(String, i64, i64)> = sqlx::query_as(
+            "SELECT a.locale, (SELECT count(*) FROM account_consents WHERE account_id=a.id),
+                    (SELECT count(*) FROM outbox WHERE kind='email.verify'
+                        AND payload->>'account_id'=a.id::text)
+             FROM accounts a WHERE a.email=lower($1) AND a.status='pending_verification'",
+        )
+        .bind(email)
+        .fetch_optional(&db.pool)
+        .await?;
+        assert_eq!(pending_signup, expected.then(|| ("en".to_owned(), 2, 1)));
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn correction_accepts_unapproved_staff_target_and_refuses_approved_claim() -> Result {
+    use oteryn_identity::consents::FeatureFlags;
+
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    seed_retained_staff_proposals(&db).await?;
+    let mut registration = input();
+    registration.email = "typo@example.test".into();
+    let account = register::register(
+        &db.pool,
+        registration,
+        &ConsentConfig::default(),
+        "pl",
+        None,
+    )
+    .await?
+    .ok_or("missing pending account")?;
+    let old_token = token(&db).await?;
+    let path = "/pl/verify-email/correct";
+    let app = db.app().layer(axum::Extension(FeatureFlags::from([
+        "pending-signup-email-correction".to_owned(),
+    ])));
+    let (cookie, csrf, _) = form_credentials(&app, path).await?;
+    for (new_email, password, csrf, status) in [
+        (
+            "new@example.test",
+            "registration test password",
+            "",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "new@example.test",
+            "wrong password",
+            csrf.as_str(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "approved@example.test",
+            "registration test password",
+            csrf.as_str(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "NEW@example.test",
+            "registration test password",
+            csrf.as_str(),
+            StatusCode::SEE_OTHER,
+        ),
+    ] {
+        let body = serde_urlencoded::to_string([
+            ("email", "typo@example.test"),
+            ("new_email", new_email),
+            ("password", password),
+            ("_csrf", csrf),
+        ])?;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(path)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(body))?,
+            )
+            .await?;
+        assert_eq!(response.status(), status);
+        let state: (String, i64) = sqlx::query_as(
+            "SELECT email, (SELECT count(*) FROM outbox WHERE kind='email.verify'
+                AND payload->>'account_id'=a.id::text AND payload->>'locale'='pl')
+             FROM accounts a WHERE a.id=$1 AND a.status='pending_verification'",
+        )
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await?;
+        if status == StatusCode::SEE_OTHER {
+            assert_eq!(
+                response.headers()[header::LOCATION],
+                "/pl/register/check-inbox"
+            );
+            assert_eq!(state, ("new@example.test".to_owned(), 2));
+        } else {
+            assert_eq!(state, ("typo@example.test".to_owned(), 1));
+        }
+    }
+    assert_eq!(verify::consume(&db.pool, &old_token).await?, None);
+    let new_token = token(&db).await?;
+    assert_eq!(verify::consume(&db.pool, &new_token).await?, Some(account));
+    assert_eq!(verify::consume(&db.pool, &new_token).await?, None);
+    db.close().await
+}
+
 async fn submit(
     app: &Router,
     cookie: &str,

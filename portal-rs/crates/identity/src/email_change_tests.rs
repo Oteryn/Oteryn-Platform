@@ -835,6 +835,141 @@ async fn rollback_worker_delivers_pending_staff_email_notices() -> TestResult {
 }
 
 #[tokio::test]
+async fn owner_and_staff_changes_respect_only_approved_staff_claims() -> TestResult {
+    use crate::mutation_actor::MutationActor;
+    use crate::staff_account::{self, Edit, Field};
+
+    let (db, service, owner) = setup().await?.ok_or("PostgreSQL is required")?;
+    sqlx::raw_sql(
+        "ALTER TABLE account_email_changes
+             ADD COLUMN initiated_by_staff boolean NOT NULL DEFAULT false,
+             ADD COLUMN owner_approved_at timestamptz CHECK (owner_approved_at IS NULL OR initiated_by_staff);
+         WITH proposers AS (
+             INSERT INTO accounts(email,password_hash,locale,status,email_verified_at)
+             VALUES ('proposer@example.invalid','fixture','en','active',now()),
+                    ('approver@example.invalid','fixture','en','active',now()),
+                    ('staff-proposer@example.invalid','fixture','pl','active',now())
+             RETURNING id,email
+         )
+         INSERT INTO account_email_changes(account_id,kind,old_email,new_email,confirmation_hash,
+             revert_hash,immediate,apply_after,expires_at,revert_until,initiated_by_staff,owner_approved_at)
+         SELECT id,'primary',email,
+             CASE email
+                 WHEN 'proposer@example.invalid' THEN 'new@example.invalid'
+                 WHEN 'approver@example.invalid' THEN 'approved@example.invalid'
+                 ELSE 'staff-target@example.invalid'
+             END,
+             sha256(email::bytea),sha256(('revert-'||email)::bytea),false,
+             now()-interval '1 day',now()+interval '1 day',now()+interval '30 days',true,
+             CASE WHEN email='approver@example.invalid' THEN now() END
+         FROM proposers",
+    )
+    .execute(&db.pool)
+    .await?;
+
+    let binding = "a".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token)
+         VALUES($1,$2,now()+interval '1 hour',now()+interval '1 day','test',$3)",
+    )
+    .bind(vec![0u8; 32])
+    .bind(owner)
+    .bind(&binding)
+    .execute(&db.pool)
+    .await?;
+    let actor = || MutationActor::browser(owner, binding.clone());
+    let mut approved = input(false, false);
+    approved.email = "APPROVED@example.invalid".into();
+    approved.email_confirmation = approved.email.clone();
+    assert_eq!(service.request(actor(), approved).await?, Outcome::Refused);
+    let mut bad_proof = input(false, false);
+    bad_proof.proof = "wrong-proof".into();
+    assert_eq!(service.request(actor(), bad_proof).await?, Outcome::Refused);
+    assert_eq!(
+        service.request(actor(), input(false, false)).await?,
+        Outcome::Requested
+    );
+    let (confirm, _) = tokens(&db.pool).await?;
+    assert_eq!(service.confirm(&confirm).await?, Outcome::Confirmed);
+    assert_eq!(service.confirm(&confirm).await?, Outcome::Refused);
+    sqlx::query("UPDATE account_email_changes SET apply_after=now() WHERE account_id=$1")
+        .bind(owner)
+        .execute(&db.pool)
+        .await?;
+
+    db.pool.acquire().await?.close().await?;
+    let worker = Service {
+        pool: db.pool.clone(),
+        enabled: true,
+        origin: service.origin.clone(),
+        security: Arc::new(Authority),
+    };
+    assert_eq!(worker.apply_due().await?, 1);
+    assert_eq!(worker.apply_due().await?, 0);
+    let state: (String, i64, i64) = sqlx::query_as(
+        "SELECT email, (SELECT count(*) FROM account_email_changes
+             WHERE initiated_by_staff AND applied_at IS NULL AND cancelled_at IS NULL),
+             (SELECT count(*) FROM web_sessions WHERE account_id=a.id)
+         FROM accounts a WHERE id=$1",
+    )
+    .bind(owner)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(state, ("new@example.invalid".to_owned(), 3, 0));
+
+    let staff_target: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,locale,status,email_verified_at)
+         VALUES ('player@example.invalid','fixture','pl','active',now()) RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(matches!(
+        Edit::parse(Field::Email, "bad"),
+        Err(staff_account::Error::BadInput)
+    ));
+    for (email, expected) in [
+        ("approved@example.invalid", false),
+        ("STAFF-TARGET@example.invalid", true),
+    ] {
+        let edit = Edit::parse(Field::Email, email)?;
+        let mut tx = db.pool.begin().await?;
+        edit.lock_address(&mut tx).await?;
+        sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+            .bind(staff_target)
+            .execute(&mut *tx)
+            .await?;
+        let current = staff_account::details(&mut tx, staff_target)
+            .await?
+            .ok_or("missing staff edit target")?;
+        let result = edit.apply(&mut tx, staff_target, &current).await;
+        if expected {
+            assert!(result?);
+            tx.commit().await?;
+        } else {
+            assert!(matches!(result, Err(staff_account::Error::Conflict)));
+            tx.rollback().await?;
+        }
+    }
+    let state: (String, String, bool) = sqlx::query_as(
+        "SELECT email,status, EXISTS(SELECT 1 FROM outbox WHERE kind='email.verify'
+            AND payload->>'account_id'=a.id::text AND payload->>'locale'='pl')
+         FROM accounts a WHERE id=$1 AND email_verified_at IS NULL",
+    )
+    .bind(staff_target)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(
+        state,
+        (
+            "staff-target@example.invalid".into(),
+            "pending_verification".into(),
+            true
+        )
+    );
+    db.close().await
+}
+
+#[tokio::test]
 async fn bzb_failed_email_does_not_starve_later_delivery() -> TestResult {
     let started = std::time::Instant::now();
     let Some((db, service, account)) = setup().await? else {
