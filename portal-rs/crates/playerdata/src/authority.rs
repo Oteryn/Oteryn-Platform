@@ -63,6 +63,23 @@ fn uuid(s: &str) -> Result<Uuid> {
     Uuid::parse_str(s).map_err(|_| Error::Unavailable)
 }
 
+/// Take the shared restore fence before locking an account for login history.
+async fn shared_restore_fence(tx: &mut PgConnection) -> Result<()> {
+    sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR SHARE")
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::Unavailable)?;
+    Ok(())
+}
+
+async fn shared_issuance_fence(tx: &mut PgConnection) -> Result<()> {
+    // Same advisory key as character command publication and restore disposition.
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(22005160000)")
+        .execute(&mut *tx)
+        .await?;
+    Ok(())
+}
+
 /// The newest restore generation the platform accepted; a restore that is not
 /// acknowledged yet is ambiguous and denies.
 async fn restore_generation(tx: &mut PgConnection) -> Result<u64> {

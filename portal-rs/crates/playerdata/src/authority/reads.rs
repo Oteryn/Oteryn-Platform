@@ -3,7 +3,8 @@
 //! transaction with [`super::ownership`]; journal rows are never ownership.
 use super::{
     LiveFeed, Ownership, OwnershipCut, account, account_epoch_with_feed, live_feed, ownership,
-    ownership_with_feed, restore_generation, shared_fences,
+    ownership_with_feed, restore_generation, shared_fences, shared_issuance_fence,
+    shared_restore_fence,
 };
 use crate::items::{
     model::{self as item_model, Cut as ItemCut, Item},
@@ -66,9 +67,10 @@ impl JournalLoginAuthority {
         character: Option<Uuid>,
         feed: Option<&LiveFeed>,
     ) -> Result<Option<Cut>, Error> {
-        // Account (hierarchy level 3) precedes the shared issuance fence.
+        // Match restore disposition and receipt publication before taking the feed.
+        shared_restore_fence(tx).await?;
         account(tx, account_id).await?;
-        shared_fences(tx).await?;
+        shared_issuance_fence(tx).await?;
         let restored = restore_generation(tx).await?;
         let checked_feed;
         let feed = match feed {
