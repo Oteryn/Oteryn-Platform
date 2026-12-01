@@ -495,6 +495,12 @@ def guard_for(files, file, url, method, permission, permissions):
         return "public", {"kind": "logged-in"}
     if path.startswith(("/admin", "/console/")) or path == "/console":
         if group == "admin/src/analytics/web.rs":
+            # The economy read handler requires platform analytics after the shared guard.
+            if path.startswith("/admin/analytics/economy"):
+                return "public", {
+                    "kind": "staff",
+                    "all": [permissions["Access"], permissions["AdminAnalyticsView"]],
+                }
             policy = section(files[file], r'async fn view_permission.*?\{(.*?)\n\}')
             platform, game = policy.split("else if", 1)
             return "public", {

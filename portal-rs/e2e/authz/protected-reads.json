@@ -123,7 +123,7 @@
     "target": "/admin/analytics/economy",
     "status": 200,
     "anonymousStatus": 403,
-    "source": "crates/admin/src/analytics/web.rs:129",
+    "source": "crates/admin/src/analytics/web.rs:308",
     "deniedStatus": 403
   },
   {
@@ -131,7 +131,7 @@
     "target": "/admin/analytics/economy/data",
     "status": 200,
     "anonymousStatus": 403,
-    "source": "crates/admin/src/analytics/web.rs:130",
+    "source": "crates/admin/src/analytics/web.rs:308",
     "deniedStatus": 403
   },
   {

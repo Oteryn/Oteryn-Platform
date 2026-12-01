@@ -39,6 +39,30 @@ class AuthorizationInventory(unittest.TestCase):
         self.assertEqual(routes["POST", "/internal/v2/coins/intents"], {"kind": "mtls"})
         self.assertNotIn(("GET", "/internal/v2/coins/intents"), routes)
 
+    def test_economy_reads_require_platform_analytics(self):
+        _, permissions = role_catalog()
+        routes = {
+            (row["method"], row["path"]): row["registrations"][0]["guard"]
+            for row in inventory(dict(sources()), permissions)
+            if row["listener"] == "public"
+        }
+        for method in ("GET", "HEAD"):
+            for path in ("/admin/analytics/economy", "/admin/analytics/economy/data"):
+                with self.subTest(method=method, path=path):
+                    self.assertEqual(
+                        routes[method, path],
+                        {"kind": "staff", "all": ["admin.access", "admin.analytics.view"]},
+                    )
+            with self.subTest(method=method, path="/admin/analytics"):
+                self.assertEqual(
+                    routes[method, "/admin/analytics"],
+                    {
+                        "kind": "staff",
+                        "all": ["admin.access"],
+                        "anyAll": [["admin.analytics.view"], ["game.analytics.read", "game.analytics.player"]],
+                    },
+                )
+
     def test_listener_and_guard_are_independent(self):
         _, permissions = role_catalog()
         routes = {

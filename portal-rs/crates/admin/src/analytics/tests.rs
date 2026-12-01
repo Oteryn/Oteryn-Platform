@@ -2,7 +2,7 @@
 use super::*;
 use axum::{
     body::{Body, to_bytes},
-    http::Request,
+    http::{Method, Request},
 };
 use serde_json::Value;
 use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
@@ -375,8 +375,18 @@ async fn get(app: Router, path: &str) -> axum::response::Response {
     get_in_language(app, path, "en").await
 }
 async fn get_in_language(app: Router, path: &str, lang: &str) -> axum::response::Response {
+    request_in_language(app, Method::GET, path, lang).await
+}
+async fn request_in_language(
+    app: Router,
+    method: Method,
+    path: &str,
+    lang: &str,
+) -> axum::response::Response {
     app.oneshot(
-        Request::get(path)
+        Request::builder()
+            .method(method)
+            .uri(path)
             .header("host", "staff.test")
             .header("accept-language", lang)
             .body(Body::empty())
@@ -405,48 +415,103 @@ async fn postgres_economy_routes_and_navigation_require_platform_analytics() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let (pool, root, name) = database().await.expect("PostgreSQL required");
     let analyst = staff(&pool, "game_analyst").await;
+    let security = staff(&pool, "game_security").await;
     let admin = staff(&pool, "platform_admin").await;
     let economy_link = r#"href="/admin/analytics/economy""#;
+    let economy_routes = ["/admin/analytics/economy", "/admin/analytics/economy/data"];
+    let analytics_pages = [
+        "/admin/analytics",
+        "/admin/analytics/creatures",
+        "/admin/analytics/activity",
+        "/admin/analytics/levels",
+        "/admin/analytics/health",
+    ];
 
-    for path in ["/admin/analytics/economy", "/admin/analytics/economy/data"] {
-        let denied = get(panel(pool.clone(), Some(analyst), true), path).await;
-        assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{path}");
-        let request_id: Uuid = denied.headers()["x-request-id"]
-            .to_str()
-            .unwrap()
-            .parse()
-            .unwrap();
-        let audit: (Uuid, String, String) =
-            sqlx::query_as("SELECT actor, action, target FROM audit_log WHERE request_id=$1")
-                .bind(request_id)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(
-            audit,
-            (
-                analyst.account,
-                "admin.analytics.denied".into(),
-                path.into()
-            )
-        );
-
-        let app = panel(pool.clone(), Some(admin), true);
-        assert_eq!(get(app.clone(), path).await.status(), StatusCode::OK);
-        assert_eq!(
-            get(app, &format!("{path}?invalid=1")).await.status(),
-            StatusCode::BAD_REQUEST
-        );
+    let disabled = panel(pool.clone(), Some(admin), false);
+    for lang in ["en", "pl"] {
+        for method in [Method::GET, Method::HEAD] {
+            for path in analytics_pages.into_iter().chain(economy_routes) {
+                let response =
+                    request_in_language(disabled.clone(), method.clone(), path, lang).await;
+                assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
+                assert!(!response.headers().contains_key("x-request-id"));
+                let body = to_bytes(response.into_body(), 200000).await.unwrap();
+                assert!(!String::from_utf8_lossy(&body).contains(economy_link));
+            }
+        }
     }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_log")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
 
-    for (actor, show_link) in [(analyst, false), (admin, true)] {
-        let overview = get(panel(pool.clone(), Some(actor), true), "/admin/analytics").await;
-        assert_eq!(overview.status(), StatusCode::OK);
-        let body = to_bytes(overview.into_body(), 200000).await.unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&body).contains(economy_link),
-            show_link
-        );
+    for (actor, allowed) in [(analyst, false), (security, false), (admin, true)] {
+        let app = panel(pool.clone(), Some(actor), true);
+        let valid_status = if allowed {
+            StatusCode::OK
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        let invalid_status = if allowed {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::FORBIDDEN
+        };
+
+        for lang in ["en", "pl"] {
+            for path in analytics_pages {
+                let response = get_in_language(app.clone(), path, lang).await;
+                assert_eq!(response.status(), StatusCode::OK, "{path}");
+                let body = to_bytes(response.into_body(), 200000).await.unwrap();
+                assert_eq!(
+                    String::from_utf8_lossy(&body).contains(economy_link),
+                    allowed,
+                    "{path} ({lang})"
+                );
+            }
+            for path in economy_routes {
+                let invalid = format!("{path}?invalid=1");
+                for (method, target, status) in [
+                    (Method::GET, path, valid_status),
+                    (Method::HEAD, path, valid_status),
+                    (Method::GET, invalid.as_str(), invalid_status),
+                    (Method::HEAD, invalid.as_str(), invalid_status),
+                ] {
+                    let response =
+                        request_in_language(app.clone(), method.clone(), target, lang).await;
+                    assert_eq!(response.status(), status, "{method} {target} ({lang})");
+                    let request_id: Uuid = response.headers()["x-request-id"]
+                        .to_str()
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    if method == Method::HEAD {
+                        assert!(
+                            to_bytes(response.into_body(), 200000)
+                                .await
+                                .unwrap()
+                                .is_empty()
+                        );
+                    }
+                    let audit: (Uuid, String, String) = sqlx::query_as(
+                        "SELECT actor, action, target FROM audit_log WHERE request_id=$1",
+                    )
+                    .bind(request_id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                    let action = if status == StatusCode::OK {
+                        "admin.analytics.read"
+                    } else {
+                        "admin.analytics.denied"
+                    };
+                    assert_eq!(audit, (actor.account, action.into(), path.into()));
+                }
+            }
+        }
     }
     clean(pool, root, name).await;
 }

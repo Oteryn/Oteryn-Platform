@@ -3502,7 +3502,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/analytics/web.rs:174",
+          "source": "crates/admin/src/analytics/web.rs:175",
           "guard": {
             "kind": "staff",
             "all": [
@@ -3527,7 +3527,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/analytics/web.rs:174",
+          "source": "crates/admin/src/analytics/web.rs:175",
           "guard": {
             "kind": "staff",
             "all": [
@@ -3553,7 +3553,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/analytics/web.rs:174",
+          "source": "crates/admin/src/analytics/web.rs:175",
           "guard": {
             "kind": "staff",
             "all": [
@@ -3578,7 +3578,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/analytics/web.rs:174",
+          "source": "crates/admin/src/analytics/web.rs:175",
           "guard": {
             "kind": "staff",
             "all": [
@@ -3604,7 +3604,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/analytics/web.rs:175",
+          "source": "crates/admin/src/analytics/web.rs:176",
           "guard": {
             "kind": "staff",
             "all": [
@@ -3629,7 +3629,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/analytics/web.rs:175",
+          "source": "crates/admin/src/analytics/web.rs:176",
           "guard": {
             "kind": "staff",
             "all": [
@@ -3655,7 +3655,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/analytics/web.rs:174",
+          "source": "crates/admin/src/analytics/web.rs:175",
           "guard": {
             "kind": "staff",
             "all": [
@@ -3680,7 +3680,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/analytics/web.rs:174",
+          "source": "crates/admin/src/analytics/web.rs:175",
           "guard": {
             "kind": "staff",
             "all": [
@@ -3706,7 +3706,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/analytics/web.rs:175",
+          "source": "crates/admin/src/analytics/web.rs:176",
           "guard": {
             "kind": "staff",
             "all": [
@@ -3731,7 +3731,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/analytics/web.rs:175",
+          "source": "crates/admin/src/analytics/web.rs:176",
           "guard": {
             "kind": "staff",
             "all": [
@@ -3757,7 +3757,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/analytics/web.rs:175",
+          "source": "crates/admin/src/analytics/web.rs:176",
           "guard": {
             "kind": "staff",
             "all": [
@@ -3782,7 +3782,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/analytics/web.rs:175",
+          "source": "crates/admin/src/analytics/web.rs:176",
           "guard": {
             "kind": "staff",
             "all": [
@@ -3808,20 +3808,12 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/analytics/web.rs:174",
+          "source": "crates/admin/src/analytics/web.rs:175",
           "guard": {
             "kind": "staff",
             "all": [
-              "admin.access"
-            ],
-            "anyAll": [
-              [
-                "admin.analytics.view"
-              ],
-              [
-                "game.analytics.read",
-                "game.analytics.player"
-              ]
+              "admin.access",
+              "admin.analytics.view"
             ]
           }
         }
@@ -3833,20 +3825,12 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/analytics/web.rs:174",
+          "source": "crates/admin/src/analytics/web.rs:175",
           "guard": {
             "kind": "staff",
             "all": [
-              "admin.access"
-            ],
-            "anyAll": [
-              [
-                "admin.analytics.view"
-              ],
-              [
-                "game.analytics.read",
-                "game.analytics.player"
-              ]
+              "admin.access",
+              "admin.analytics.view"
             ]
           },
           "implicitFrom": "GET"
@@ -3856,6 +3840,41 @@
     {
       "listener": "public",
       "path": "/admin/analytics/economy/data",
+      "method": "GET",
+      "registrations": [
+        {
+          "source": "crates/admin/src/analytics/web.rs:176",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "admin.analytics.view"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/admin/analytics/economy/data",
+      "method": "HEAD",
+      "registrations": [
+        {
+          "source": "crates/admin/src/analytics/web.rs:176",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "admin.analytics.view"
+            ]
+          },
+          "implicitFrom": "GET"
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/admin/analytics/health",
       "method": "GET",
       "registrations": [
         {
@@ -3880,62 +3899,11 @@
     },
     {
       "listener": "public",
-      "path": "/admin/analytics/economy/data",
+      "path": "/admin/analytics/health",
       "method": "HEAD",
       "registrations": [
         {
           "source": "crates/admin/src/analytics/web.rs:175",
-          "guard": {
-            "kind": "staff",
-            "all": [
-              "admin.access"
-            ],
-            "anyAll": [
-              [
-                "admin.analytics.view"
-              ],
-              [
-                "game.analytics.read",
-                "game.analytics.player"
-              ]
-            ]
-          },
-          "implicitFrom": "GET"
-        }
-      ]
-    },
-    {
-      "listener": "public",
-      "path": "/admin/analytics/health",
-      "method": "GET",
-      "registrations": [
-        {
-          "source": "crates/admin/src/analytics/web.rs:174",
-          "guard": {
-            "kind": "staff",
-            "all": [
-              "admin.access"
-            ],
-            "anyAll": [
-              [
-                "admin.analytics.view"
-              ],
-              [
-                "game.analytics.read",
-                "game.analytics.player"
-              ]
-            ]
-          }
-        }
-      ]
-    },
-    {
-      "listener": "public",
-      "path": "/admin/analytics/health",
-      "method": "HEAD",
-      "registrations": [
-        {
-          "source": "crates/admin/src/analytics/web.rs:174",
           "guard": {
             "kind": "staff",
             "all": [
@@ -3961,7 +3929,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/analytics/web.rs:175",
+          "source": "crates/admin/src/analytics/web.rs:176",
           "guard": {
             "kind": "staff",
             "all": [
@@ -3986,7 +3954,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/analytics/web.rs:175",
+          "source": "crates/admin/src/analytics/web.rs:176",
           "guard": {
             "kind": "staff",
             "all": [
@@ -4012,7 +3980,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/analytics/web.rs:174",
+          "source": "crates/admin/src/analytics/web.rs:175",
           "guard": {
             "kind": "staff",
             "all": [
@@ -4037,7 +4005,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/analytics/web.rs:174",
+          "source": "crates/admin/src/analytics/web.rs:175",
           "guard": {
             "kind": "staff",
             "all": [
@@ -4063,7 +4031,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/analytics/web.rs:175",
+          "source": "crates/admin/src/analytics/web.rs:176",
           "guard": {
             "kind": "staff",
             "all": [
@@ -4088,7 +4056,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/analytics/web.rs:175",
+          "source": "crates/admin/src/analytics/web.rs:176",
           "guard": {
             "kind": "staff",
             "all": [
