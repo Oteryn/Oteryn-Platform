@@ -174,7 +174,24 @@ impl Configuration {
             .and_then(|value| Environment::parse(value).ok())
             .is_some_and(qualified_environment);
         let mut exchange = character_command_settings(&config.values, qualified, &config.registry);
-        exchange.enabled &= crate::internal_tls::Config::from_env().is_ok_and(|tls| tls.is_some());
+        let listener = crate::internal_tls::Config::from_env().is_ok_and(|tls| tls.is_some());
+        let bindings = config.registry.as_ref().is_ok_and(|bindings| {
+            bindings
+                .iter()
+                .any(|binding| binding.group == commands::GROUP)
+        });
+        let service_exchange = receipt_settings(
+            &config.values,
+            bindings,
+            qualified && listener,
+            exchange.source_authority.clone(),
+        );
+        oteryn_web::configure_character_services_exchange(
+            service_exchange
+                .exchange_ready()
+                .then_some(service_exchange.command_authority),
+        );
+        exchange.enabled &= listener;
         create_web::Settings::configure_exchange(exchange);
         Ok(config)
     }

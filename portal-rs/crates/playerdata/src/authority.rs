@@ -80,16 +80,21 @@ fn uuid(s: &str) -> Result<Uuid> {
     Uuid::parse_str(s).map_err(|_| Error::Unavailable)
 }
 
-/// Shared fences against transfer issuance and restore, in the issuer's order.
-async fn shared_fences(tx: &mut PgConnection) -> Result<()> {
-    sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
-        .bind(ISSUANCE_LOCK)
-        .execute(&mut *tx)
-        .await?;
+/// Match character receipt publication and staff disposition: restore, account,
+/// then issuance. Take the restore fence before locking any account row.
+async fn shared_restore_fence(tx: &mut PgConnection) -> Result<()> {
     sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR SHARE")
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Error::Unavailable)?;
+    Ok(())
+}
+
+async fn shared_issuance_fence(tx: &mut PgConnection) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+        .bind(ISSUANCE_LOCK)
+        .execute(&mut *tx)
+        .await?;
     Ok(())
 }
 
@@ -369,8 +374,9 @@ fn opt_uuid(s: Option<&str>) -> Result<Uuid> {
 pub async fn admit(tx: &mut PgConnection, scope: &Scope) -> Result<Admission> {
     let account_id = uuid(&scope.account).map_err(|_| Error::Conflict)?;
     let items = ITEM_FAMILIES.contains(&scope.family.as_str());
+    shared_restore_fence(tx).await?;
     account(tx, account_id).await?;
-    shared_fences(tx).await?;
+    shared_issuance_fence(tx).await?;
     let restored = restore_generation(tx).await?;
     let recovery = counter(&scope.recovery).map_err(|_| Error::Conflict)?;
     // Zero denotes no restore notice. Once acknowledged, the generation
@@ -611,8 +617,9 @@ mod tests;
 /// G-9 uses the same issuance, closure and restore fence as the other private
 /// journals; UUID stream admission alone cannot prove a reconciled restore.
 pub(crate) async fn session_fence(tx: &mut PgConnection, subject: Uuid) -> Result<u64> {
+    shared_restore_fence(tx).await?;
     account(tx, subject).await?;
-    shared_fences(tx).await?;
+    shared_issuance_fence(tx).await?;
     restore_generation(tx).await
 }
 

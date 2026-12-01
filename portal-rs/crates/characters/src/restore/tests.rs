@@ -285,8 +285,17 @@ async fn cleanup(pool: PgPool, admin: PgPool, schema: String) {
         .unwrap();
     admin.close().await;
 }
+const RETIRED_CREATE: &str = include_str!("../commands/fixtures/create-intent.json");
+
+pub(super) const CURRENT_CREATE: &str = include_str!(
+    "../../../../../docs/contracts/fixtures/character-create-v2/create-intent-knight.json"
+);
+
 async fn seed(pool: &PgPool) {
-    let intent = include_str!("../commands/fixtures/create-intent.json");
+    seed_create(pool, CURRENT_CREATE).await;
+}
+
+async fn seed_create(pool: &PgPool, intent: &str) {
     let v: serde_json::Value = serde_json::from_str(intent).unwrap();
     let binding = format!(
         "{{\"account_id\":{},\"target_world_id\":{},\"requested_name\":{}}}",
@@ -850,15 +859,15 @@ async fn audit_a210_rate_admission_precedes_body_validation_v1_and_restore() {
             commands::router(Commands::new(pool.clone(), cs), identities(true))
         };
         let path = "/internal/v1/game-auth/character-commands/pending";
-        assert_eq!(
-            response(app.clone(), path, "{", Some(2)).await.0,
-            StatusCode::BAD_REQUEST
-        );
         for path in [
             path,
             RECEIPT_PATH,
             "/internal/v1/game-auth/character-commands/read",
         ] {
+            assert_eq!(
+                response(app.clone(), path, "{", Some(2)).await.0,
+                StatusCode::BAD_REQUEST
+            );
             for body in ["{".to_owned(), "x".repeat(4096)] {
                 assert_eq!(
                     response(app.clone(), path, &body, Some(2)).await.0,
@@ -927,7 +936,7 @@ async fn db_retired_create_leaves_room_for_v2_and_still_reconciles() {
     let Some((pool, admin, schema)) = database().await else {
         return;
     };
-    seed(&pool).await;
+    seed_create(&pool, RETIRED_CREATE).await;
     let retired = Uuid::parse_str(OP).unwrap();
     let commands = Commands::new(
         pool.clone(),
@@ -977,9 +986,45 @@ async fn db_retired_create_leaves_room_for_v2_and_still_reconciles() {
     );
     let event = wire::decode(NOTICE.as_bytes()).unwrap().id;
     assert_eq!(
-        response(app.clone(), PATH, NOTICE, Some(1)).await,
-        (StatusCode::OK, wire::status(event, 1, 1))
+        response(app.clone(), PATH, NOTICE, Some(1)).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
     );
+    assert_eq!(
+        commands
+            .status(retired)
+            .await
+            .unwrap()
+            .receipt_json
+            .as_deref(),
+        Some(first.as_str())
+    );
+    let queued: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM character_restore_queue WHERE restore_event_id=$1
+                        AND operation_id=$2 AND reason='character_authority.restore_retired_create_unavailable')",
+    ).bind(event).bind(retired).fetch_one(&pool).await.unwrap();
+    assert!(queued);
+    // Simulate an already-open restore from before the upgrade. Game may still
+    // have the old result and can replace its receipt without a new intent.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation,reopened_count)
+         VALUES ($1,$2,'00000000000000000004',1)",
+    ).bind(event).bind(NOTICE).execute(&mut *tx).await.unwrap();
+    sqlx::query(
+        "INSERT INTO character_restore_reopens(restore_event_id,operation_id,superseded_receipt_id)
+         SELECT $1,operation_id,id FROM character_restore_receipts WHERE operation_id=$2",
+    )
+    .bind(event)
+    .bind(retired)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE character_commands SET state='PENDING', receipt_json=NULL WHERE id=$1")
+        .bind(retired)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
     let replacement = receipt(4);
     assert_eq!(
         response(app.clone(), RECEIPT_PATH, &replacement, Some(2))
@@ -1015,7 +1060,7 @@ async fn db_owner_sees_retired_create_awaiting_reconciliation() {
     let Some((pool, admin, schema)) = database().await else {
         return;
     };
-    seed(&pool).await;
+    seed_create(&pool, RETIRED_CREATE).await;
     sqlx::raw_sql(concat!(
         include_str!("../../../../migrations/20261105155256_t03_accounts.sql"),
         include_str!(
@@ -1125,6 +1170,114 @@ async fn db_missing_intent_receipt_alarms_once_after_validation() {
     assert_eq!(
         queued[0].reason,
         "character_authority.command_receipt_without_intent"
+    );
+    cleanup(pool, admin, schema).await;
+}
+
+#[tokio::test]
+async fn round2_v1_restore_without_services_exchange() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (pool, admin, schema) = database().await.expect("test PostgreSQL required");
+    seed(&pool).await;
+    let compose = |identities| {
+        crate::services::router_with_restore(
+            crate::services::Services::new(pool.clone(), crate::services::Settings::default()),
+            settings(),
+            None,
+            None,
+            command_settings(),
+            identities,
+        )
+    };
+    let app = compose(identities(true)).await;
+    assert_eq!(
+        response(app.clone(), RECEIPT_PATH, &receipt(3), Some(2))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let refused = compose(identities(false)).await;
+    assert_eq!(
+        response(refused, PATH, NOTICE, Some(1)).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let event = wire::decode(NOTICE.as_bytes()).unwrap().id;
+    assert_eq!(
+        response(app.clone(), PATH, NOTICE, Some(1)).await,
+        (StatusCode::OK, wire::status(event, 1, 1))
+    );
+
+    let pending = include_str!("../commands/fixtures/pending-request.json")
+        .replace("oteryn:character-authority:primary", "oteryn-game-eu1");
+    let read = include_str!("../commands/fixtures/read-request.json")
+        .replace("oteryn:character-authority:primary", "oteryn-game-eu1");
+    const LIST_PATH: &str = "/internal/v1/game-auth/character-commands/pending";
+    const READ_PATH: &str = "/internal/v1/game-auth/character-commands/read";
+    let (status, list) = response(app.clone(), LIST_PATH, &pending, Some(2)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(list.contains(OP));
+    assert_eq!(
+        response(app.clone(), READ_PATH, &read, Some(2)).await,
+        (StatusCode::OK, CURRENT_CREATE.to_owned())
+    );
+    assert_eq!(
+        response(app.clone(), RECEIPT_PATH, &receipt(4), Some(2))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        response(app, PATH, NOTICE, Some(1)).await,
+        (StatusCode::OK, wire::status(event, 1, 0))
+    );
+    cleanup(pool, admin, schema).await;
+}
+
+#[tokio::test]
+async fn round2_v1_poll_budget_preserves_receipt_and_other_publisher() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (pool, admin, schema) = database().await.expect("test PostgreSQL required");
+    seed(&pool).await;
+    let identities = Arc::new(
+        IdentityMap::new(
+            [2, 4]
+                .into_iter()
+                .map(|peer| Binding {
+                    identity: Identity::spki_sha256([peer; 32]),
+                    group: commands::GROUP.into(),
+                })
+                .collect(),
+        )
+        .unwrap(),
+    );
+    let app = router(
+        Restore::new(pool.clone(), settings()),
+        commands::Settings {
+            requests_per_minute: 1,
+            ..command_settings()
+        },
+        identities,
+    );
+    let path = "/internal/v1/game-auth/character-commands/pending";
+    let pending = include_str!("../commands/fixtures/pending-request.json")
+        .replace("oteryn:character-authority:primary", "oteryn-game-eu1");
+    for (peer, status) in [
+        (Some(3), StatusCode::UNAUTHORIZED),
+        (Some(2), StatusCode::OK),
+        (Some(2), StatusCode::TOO_MANY_REQUESTS),
+        (Some(4), StatusCode::OK),
+    ] {
+        assert_eq!(response(app.clone(), path, &pending, peer).await.0, status);
+    }
+    assert_eq!(
+        response(app.clone(), RECEIPT_PATH, &receipt(3), Some(2))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        response(app, RECEIPT_PATH, "{", Some(4)).await.0,
+        StatusCode::BAD_REQUEST
     );
     cleanup(pool, admin, schema).await;
 }

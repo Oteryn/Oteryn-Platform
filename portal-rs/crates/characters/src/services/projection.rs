@@ -193,8 +193,25 @@ impl Services {
         let Ok(mut tx) = self.pool.begin().await else {
             return false;
         };
-        let available = self.owner_state(&mut tx, account, character).await.is_ok();
+        let available = self.owner_view(&mut tx, account, character).await.is_ok();
         tx.rollback().await.is_ok() && available
+    }
+
+    pub(super) async fn owner_view(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        account: Uuid,
+        character: Uuid,
+    ) -> Result<State, Error> {
+        let active: Option<bool> =
+            sqlx::query_scalar("SELECT status='active' FROM accounts WHERE id=$1 FOR SHARE")
+                .bind(account)
+                .fetch_optional(&mut **tx)
+                .await?;
+        if active != Some(true) {
+            return Err(Error::Denied);
+        }
+        self.owner_state(tx, account, character).await
     }
 
     pub(super) async fn owner_state(
@@ -258,7 +275,7 @@ impl Services {
             return Err(Error::Unavailable);
         }
         let recovering: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM character_restore_notices n CROSS JOIN account_character_feed f CROSS JOIN character_service_feed w WHERE n.acknowledged_at IS NULL OR f.updated_at<n.received_at OR w.updated_at<n.received_at)").fetch_one(&mut **tx).await?;
-        if recovering {
+        if recovering || crate::restore::enforcement_outstanding(tx, None).await? {
             return Err(Error::Unavailable);
         }
         let raw: String = row.try_get("snapshot_json")?;

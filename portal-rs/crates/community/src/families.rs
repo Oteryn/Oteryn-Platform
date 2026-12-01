@@ -22,7 +22,8 @@ mod storage;
 mod web;
 mod wire;
 pub use web::{
-    DenySkills, PrivacyFuture, ServingConfig, SkillsPrivacy, Unavailable, configured_router, router,
+    DenySkills, PrivacyFuture, ServingConfig, SkillsPrivacy, Unavailable, configured_outfit_link,
+    configured_router, router,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

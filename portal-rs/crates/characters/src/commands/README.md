@@ -18,8 +18,8 @@ a changed binding, command or authorization decision conflicts.
 identity guard, with the dedicated `OTERYN_GAME_CHARACTER_COMMANDS` group, canonical
 JSON and body limits. Mount it on the private TLS listener when that listener is
 composed; do not mount it on the public router. HTTP headers cannot establish peer
-identity. The group has a shared bounded request budget and all responses use
-`Cache-Control: no-store, private`. Failures have empty bodies.
+identity. Each route has a bounded request budget per authenticated publisher.
+All responses use `Cache-Control: no-store, private`. Failures have empty bodies.
 
 Receipts lock the command row, check the command and committed subject bindings,
 and atomically make it terminal. Exact byte replay succeeds without a write;

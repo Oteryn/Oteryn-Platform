@@ -62,6 +62,7 @@ impl Database {
 fn config() -> Config {
     Config {
         enabled: true,
+        game_ticket_enabled: true,
         clients: vec![Client {
             client_id: "native-test".into(),
             redirect_uris: vec!["http://127.0.0.1:43210/callback".into()],
@@ -1311,6 +1312,134 @@ async fn r2_native_authorize_when_browser_login_is_unavailable() -> TestResult {
             .await?;
         assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
         assert!(!invalid.headers().contains_key("location"));
+    }
+    db.close().await
+}
+
+#[test]
+fn game_ticket_scope_follows_native_deployment_settings() -> TestResult {
+    let enabled = |pairs: &[(&str, &str)]| {
+        game_ticket_enabled(|key| {
+            pairs
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| (*value).into())
+        })
+    };
+    assert!(!enabled(&[
+        ("OTERYN_ENV", "testing"),
+        ("APP_ENV", "testing")
+    ]));
+    assert!(enabled(&[
+        ("OTERYN_ENV", "testing"),
+        ("PORTAL_GAME_TICKETS_ENABLED", "true"),
+    ]));
+    assert!(enabled(&[
+        ("OTERYN_ENV", "preprod"),
+        ("APP_ENV", "preproduction"),
+        ("OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED", "true"),
+    ]));
+    assert!(!enabled(&[
+        ("OTERYN_ENV", "testing"),
+        ("APP_ENV", "testing"),
+        ("OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED", "true"),
+        ("OTERYN_NATIVE_REMEMBERED_DEVICES_IDLE_SECONDS", "0"),
+    ]));
+    assert!(!enabled(&[
+        ("OTERYN_ENV", "production"),
+        ("APP_ENV", "testing"),
+        ("PORTAL_GAME_TICKETS_ENABLED", "true"),
+        ("OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED", "true"),
+    ]));
+    assert!(
+        !serde_json::from_str::<Config>(r#"{"enabled":true,"clients":[]}"#)?.game_ticket_enabled
+    );
+    assert!(
+        serde_json::from_str::<Config>(
+            r#"{"enabled":true,"clients":[],"game_ticket_enabled":true}"#
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_disabled_game_ticket_scope_refuses_consent_and_minting() -> TestResult {
+    let db = Database::open().await?.ok_or("test PostgreSQL required")?;
+    let account = db.account().await?;
+    let csrf = "a".repeat(64);
+    let disabled = Config {
+        game_ticket_enabled: false,
+        ..config()
+    };
+    let app = browser_routes_with(db.pool.clone(), disabled.clone(), Default::default())
+        .layer(Extension(Browser {
+            account: Some(account),
+            csrf: csrf.clone(),
+            language: "en".into(),
+            login_enabled: true,
+        }))
+        .layer(Extension(browser_proof(&db, account, None).await?));
+    let read_fields = query_fields(Authorization {
+        scope: ACCOUNT_READ_SCOPE.into(),
+        ..authorization()
+    });
+    for (fields, show_status, approve_status) in [
+        (
+            authorize_query(),
+            StatusCode::BAD_REQUEST,
+            StatusCode::BAD_REQUEST,
+        ),
+        (read_fields, StatusCode::OK, StatusCode::FOUND),
+    ] {
+        let shown = app
+            .clone()
+            .oneshot(Request::get(format!("/oauth/authorize?{fields}")).body(Body::empty())?)
+            .await?;
+        assert_eq!(shown.status(), show_status);
+        let approved = app
+            .clone()
+            .oneshot(
+                Request::post("/oauth/authorize")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "{fields}&_csrf={csrf}&decision=approve"
+                    )))?,
+            )
+            .await?;
+        assert_eq!(approved.status(), approve_status);
+        if approve_status == StatusCode::FOUND {
+            let url = url::Url::parse(approved.headers()["location"].to_str()?)?;
+            let (_, value) = url
+                .query_pairs()
+                .find(|(key, _)| key == "code")
+                .ok_or("missing code")?;
+            let input = TokenRequest {
+                code: value.into_owned(),
+                ..code_request()
+            };
+            let tokens = exchange(&db.pool, &disabled, &input).await?;
+            assert_eq!(tokens.scope, ACCOUNT_READ_SCOPE);
+            let rotated =
+                exchange(&db.pool, &disabled, &refresh_input(&tokens.refresh_token)).await?;
+            assert_eq!(rotated.scope, ACCOUNT_READ_SCOPE);
+        }
+    }
+    assert_eq!(codes(&db, account).await?, 1);
+    let existing_ticket_tokens = exchange(&db.pool, &config(), &code(&db, account).await?).await?;
+    let pending_ticket_code = code(&db, account).await?;
+    for input in [
+        pending_ticket_code,
+        refresh_input(&existing_ticket_tokens.refresh_token),
+    ] {
+        assert!(matches!(
+            exchange(&db.pool, &disabled, &input).await,
+            Err(Error::InvalidGrant)
+        ));
+        assert_eq!(
+            exchange(&db.pool, &config(), &input).await?.scope,
+            TICKET_SCOPE
+        );
     }
     db.close().await
 }

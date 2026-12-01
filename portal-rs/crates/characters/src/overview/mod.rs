@@ -22,11 +22,16 @@ use uuid::Uuid;
 type FactReader<T> =
     Arc<dyn Fn(Uuid) -> Pin<Box<dyn Future<Output = Option<T>> + Send>> + Send + Sync>;
 
+type CharacterLinkReader =
+    Arc<dyn Fn(Uuid, String) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
 /// Host-owned, read-only evidence for the authenticated overview account.
 #[derive(Clone, Default)]
 pub struct Readers {
     pub game_login: Option<FactReader<String>>,
     pub premium_days: Option<FactReader<i32>>,
+    pub outfit: Option<CharacterLinkReader>,
+    pub public_profile: Option<CharacterLinkReader>,
 }
 
 impl std::fmt::Debug for Readers {
@@ -232,7 +237,7 @@ async fn load(
         .ok()
         .and_then(|v| i64::try_from(v.as_secs()).ok());
     let view = match now {
-        Some(now) => projection.overview(id, now).await.ok(),
+        Some(now) => projection.list_unique_characters(id, now).await.ok(),
         None => None,
     };
     if view.as_ref().is_some_and(|v| v.state == ReadState::Denied) {
@@ -359,6 +364,15 @@ async fn load(
                     label: t("character-services"),
                 });
             }
+            if available
+                && let Some(outfit) = readers.and_then(|readers| readers.outfit.as_ref())
+                && outfit(account, c.name.clone()).await
+            {
+                links.push(Link {
+                    url: format!("/{lang}/account/characters/{name}/outfit"),
+                    label: t("character-outfit"),
+                });
+            }
             if items && available {
                 links.push(Link {
                     url: format!("/{lang}/panel/items/{world}/{character}"),
@@ -385,6 +399,15 @@ async fn load(
                 .as_ref()
                 .and_then(|p| p.vocation.as_deref())
                 .and_then(game::vocation_key);
+            let profile_link = if public_profiles
+                && available
+                && let Some(lookup) = readers.and_then(|readers| readers.public_profile.as_ref())
+                && lookup(character, c.name.clone()).await
+            {
+                Some(format!("/{lang}/characters/{name}"))
+            } else {
+                None
+            };
             characters.push(Character {
                 name: c.name,
                 world: world_names
@@ -397,8 +420,7 @@ async fn load(
                     "unavailable"
                 }),
                 main: main == Some(character),
-                profile: (public_profiles && available)
-                    .then(|| format!("/{lang}/characters/{name}")),
+                profile: profile_link,
                 level: level.map_or_else(|| t("unavailable"), |n| n.to_string()),
                 vocation: t(vocation.unwrap_or("unavailable")),
                 observed: profile

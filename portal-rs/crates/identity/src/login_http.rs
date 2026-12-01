@@ -195,6 +195,14 @@ async fn show(
         }
         return signed_in_return(language, &session, target).await;
     }
+    if staff.is_none() && uri.query() == Some(oteryn_characters::create_web::LOGIN_CONTINUATION) {
+        let target = format!("/{}/account/characters/new", language.code());
+        if create_return(&target) {
+            session.set(RETURN, &Some(target))
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        }
+    }
     let failed = session
         .get(LOGIN_FAILED)
         .await
@@ -510,7 +518,7 @@ async fn take_return(session: &BrowserSession) -> Result<Option<String>, sqlx::E
         .take(RETURN)
         .await?
         .flatten()
-        .filter(|t| login::authorize_return(t) || oteryn_payments::coin::is_checkout_return(t))
+        .filter(|t| accepted_return(t))
     {
         return Ok(Some(target));
     }
@@ -521,7 +529,14 @@ async fn take_return(session: &BrowserSession) -> Result<Option<String>, sqlx::E
         .filter(|t| login::authorize_return(t)))
 }
 fn accepted_return(target: &str) -> bool {
-    login::authorize_return(target) || oteryn_payments::coin::is_checkout_return(target)
+    login::authorize_return(target) || oteryn_payments::coin::is_checkout_return(target) || create_return(target)
+}
+
+fn create_return(target: &str) -> bool {
+    matches!(
+        target,
+        "/en/account/characters/new" | "/pl/account/characters/new"
+    ) && oteryn_characters::create_web::Settings::configured().exchange_ready()
 }
 
 pub(crate) async fn pending_return(
@@ -567,7 +582,7 @@ pub(crate) fn mfa_return(data: &serde_json::Value) -> (Option<String>, Option<&'
     for key in [login::RETURN_KEY, login::NATIVE_RETURN_KEY] {
         if let Some(target) = data[key].as_str().filter(|target| {
             login::authorize_return(target)
-                || (key == login::RETURN_KEY && oteryn_payments::coin::is_checkout_return(target))
+                || (key == login::RETURN_KEY && accepted_return(target))
         }) {
             return (Some(target.to_owned()), Some(key));
         }

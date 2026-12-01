@@ -56,6 +56,18 @@ pub struct Settings {
     /// Native bootstrap is restricted to testing and preproduction.
     pub nonproduction: bool,
 }
+impl Settings {
+    pub fn configured(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        Self {
+            enabled: lookup("PORTAL_GAME_TICKETS_ENABLED").as_deref() == Some("true"),
+            nonproduction: matches!(lookup("OTERYN_ENV").as_deref(), Some("testing" | "preprod")),
+        }
+    }
+
+    pub fn available(&self) -> bool {
+        self.enabled && self.nonproduction
+    }
+}
 #[derive(Debug, Clone)]
 pub struct Tickets {
     pool: PgPool,
@@ -77,7 +89,7 @@ impl Tickets {
         }
     }
     pub fn available(&self) -> bool {
-        self.settings.enabled && self.settings.nonproduction
+        self.settings.available()
     }
     /// The transaction also rolls back token consumption if persistence fails.
     pub async fn issue(&self, bearer: &str) -> Result<Issued, Error> {
@@ -104,16 +116,24 @@ impl Tickets {
     }
     /// Durable per-bearer, per-purpose budget shared by all API processes.
     pub async fn budget(&self, bearer: &str, issuance: bool) -> Result<(), Error> {
+        let (purpose, limit) = if issuance {
+            ("ticket", 5)
+        } else {
+            ("characters", 10)
+        };
+        self.charge_budget(bearer, purpose, limit).await
+    }
+    pub async fn directory_budget(&self, bearer: &str) -> Result<(), Error> {
+        self.charge_budget(bearer, "directory", 10).await
+    }
+    async fn charge_budget(&self, bearer: &str, purpose: &str, limit: i64) -> Result<(), Error> {
         if !self.available() {
             return Err(Error::Unavailable);
         }
-        let key = Sha256::digest(format!(
-            "{}:{bearer}",
-            if issuance { "ticket" } else { "characters" }
-        ));
+        let key = Sha256::digest(format!("{purpose}:{bearer}"));
         let count: i64 = sqlx::query_scalar("INSERT INTO game_ticket_budgets (credential_hash, window_start, requests) VALUES ($1,clock_timestamp(),1) ON CONFLICT (credential_hash) DO UPDATE SET requests = CASE WHEN game_ticket_budgets.window_start <= clock_timestamp() - interval '60 seconds' THEN 1 ELSE game_ticket_budgets.requests + 1 END, window_start = CASE WHEN game_ticket_budgets.window_start <= clock_timestamp() - interval '60 seconds' THEN clock_timestamp() ELSE game_ticket_budgets.window_start END RETURNING requests")
             .bind(&key[..]).fetch_one(&self.pool).await.map_err(|_| Error::Unavailable)?;
-        if count > if issuance { 5 } else { 10 } {
+        if count > limit {
             Err(Error::RateLimited)
         } else {
             Ok(())

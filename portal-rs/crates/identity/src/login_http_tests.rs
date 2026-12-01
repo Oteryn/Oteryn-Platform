@@ -1287,3 +1287,79 @@ async fn native_login_attempts_child() -> TestResult {
     }
     db.close().await
 }
+
+#[tokio::test]
+async fn postgres_login_returns_only_to_the_localized_create_form() -> TestResult {
+    const TEST: &str =
+        "login_http::tests::postgres_login_returns_only_to_the_localized_create_form";
+    const CHILD: &str = "OTERYN_TEST_CREATE_LOGIN_CHILD";
+    const SOURCE: &str = "oteryn:character-authority:primary";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("OTERYN_CHARACTER_CREATE_WEB_ENABLED", "true")
+            .env("OTERYN_CHARACTER_COMMANDS_ENABLED", "true")
+            .env("OTERYN_CHARACTER_COMMAND_CREATE_ENABLED", "true")
+            .env("OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY", SOURCE)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+    let Some(database) = database::Database::open().await? else {
+        return Ok(());
+    };
+    let pool = database.pool.clone();
+    let mut settings = oteryn_characters::create_web::Settings::configured();
+    settings.commands.source_authority = SOURCE.into();
+    oteryn_characters::create_web::Settings::configure_exchange(settings.commands);
+    let app = oteryn_web::router_with_portal_entry_points(
+        oteryn_web::AppState { db: pool.clone() },
+        "static",
+    )
+    .merge(router(pool.clone(), true, SessionLayer::new(pool.clone())));
+    let create = "/pl/account/characters/new";
+    let response = app.clone().oneshot(request("GET", create, "", "")?).await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    let location = response.headers()[header::LOCATION].to_str()?;
+    assert_eq!(location, "/pl/login?continue=character-create");
+
+    for (entry, lang, target) in [
+        ("/en/login?continue=//example.invalid", "en", "/en/"),
+        (location, "pl", create),
+    ] {
+        let email = format!("create-{}@example.test", uuid::Uuid::now_v7());
+        let hash = oteryn_identity::password::hash("test password")?;
+        sqlx::query(
+            "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+                     VALUES($1,$2,'active',$3,now())",
+        )
+        .bind(&email)
+        .bind(hash)
+        .bind(lang)
+        .execute(&pool)
+        .await?;
+        let response = app.clone().oneshot(request("GET", entry, "", "")?).await?;
+        let guest = cookie(&response)?;
+        let html = body(response).await?;
+        let token = csrf(&html)?;
+        let response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &format!("/{lang}/login"),
+                &guest,
+                &format!("_csrf={token}&email={email}&password=test+password"),
+            )?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(response.headers()[header::LOCATION], target);
+    }
+    database.close().await?;
+    Ok(())
+}

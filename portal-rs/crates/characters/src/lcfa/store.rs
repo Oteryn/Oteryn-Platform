@@ -158,8 +158,9 @@ impl Projection {
         self.read(account, now, false).await
     }
 
-    /// The private overview requires unambiguous character claims for display.
-    pub(crate) async fn overview(
+    /// Owner-facing rosters require unambiguous character claims in the live feed.
+    /// The caller must bind the account to its authenticated principal.
+    pub async fn list_unique_characters(
         &self,
         account: AccountId,
         now: i64,
@@ -217,18 +218,50 @@ impl Projection {
                    SELECT FROM account_characters c
                    JOIN account_characters other ON other.character_id=c.character_id AND other.account_id<>c.account_id
                    JOIN accounts owner ON owner.id=other.account_id AND owner.status='active'
-                   WHERE c.account_id=$1
+                   JOIN account_character_snapshots other_snapshot ON other_snapshot.account_id=other.account_id
+                   WHERE c.account_id=$1 AND NOT other_snapshot.invalid
+                     AND other_snapshot.projection_epoch=$2 AND other_snapshot.source_authority=$3
                  )",
             )
             .bind(account.0)
+            .bind(highest)
+            .bind(&self.settings.source_authority)
             .fetch_one(&mut *tx)
             .await?;
             if ambiguous {
                 return Ok(AccountView::empty(ReadState::Invalid));
             }
         }
-        let rows = sqlx::query("SELECT character_id, world_id, name, availability FROM account_characters WHERE account_id = $1 ORDER BY character_id")
-            .bind(account.0).fetch_all(&mut *tx).await?;
+        // A committed transfer can arrive before either account republishes.
+        // Keep the row only once the current buyer's snapshot covers the receipt.
+        let rows = sqlx::query(
+            "SELECT c.character_id,c.world_id,c.name,c.availability
+             FROM account_characters c JOIN account_character_snapshots s USING(account_id)
+             LEFT JOIN LATERAL (
+                 SELECT t.id,t.target_account_id,
+                        (t.receipt_json::jsonb->>'projection_epoch')::numeric AS epoch,
+                        (t.receipt_json::jsonb->>'to_projection_revision')::numeric AS revision
+                 FROM character_commands t
+                 WHERE $2 AND t.command='TransferCharacterOwnership' AND t.state='TERMINAL'
+                   AND t.binding_json::jsonb->>'character_id'=c.character_id::text
+                   AND t.receipt_json::jsonb->>'character_id'=c.character_id::text
+                   AND t.receipt_json::jsonb->>'outcome'='COMMITTED'
+                 ORDER BY epoch DESC,(t.receipt_json::jsonb->>'character_revision')::numeric DESC,
+                          t.source_revision DESC
+                 LIMIT 1
+             ) transfer ON true
+             WHERE c.account_id=$1 AND (
+                 transfer.id IS NULL OR (
+                     transfer.target_account_id=c.account_id
+                     AND (s.projection_epoch::numeric,s.projection_revision::numeric)
+                         >= (transfer.epoch,transfer.revision)
+                 )
+             ) ORDER BY c.character_id",
+        )
+        .bind(account.0)
+        .bind(require_unique)
+        .fetch_all(&mut *tx)
+        .await?;
         let mut characters = Vec::with_capacity(rows.len());
         for row in rows {
             characters.push(CharacterSummary {

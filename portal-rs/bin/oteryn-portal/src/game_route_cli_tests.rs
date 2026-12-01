@@ -386,3 +386,126 @@ async fn publish_qualifies_legacy_channel_with_registry_key() -> TestResult {
     assert_eq!(db.audits().await?, 2);
     db.close().await
 }
+
+#[tokio::test]
+async fn round2_directory_publication_refuses_world_and_channel_overflow() -> TestResult {
+    let db = Database::new().await?.ok_or("test PostgreSQL required")?;
+    sqlx::query(
+        "INSERT INTO world_status(id,name)
+        SELECT uuidv7(),'Existing World' FROM generate_series(1,$1)",
+    )
+    .bind(i32::from(oteryn_player_api::MAX_DIRECTORY_WORLDS) - 1)
+    .execute(&db.pool)
+    .await?;
+    let mut last = input();
+    let metadata = json!({"name":"Main","pvpType":"OPEN_PVP","region":"EU"});
+    last["directory"] = metadata.clone();
+    execute(&db.pool, db.actor, &last).await?;
+    let world = Uuid::parse_str(WORLD)?;
+    sqlx::query("INSERT INTO game_channels(world_id,channel_id,directory_name,directory_pvp_type,directory_region)
+        SELECT $1,uuidv7(),'Existing Channel','OPEN_PVP','EU' FROM generate_series(1,$2)")
+        .bind(world).bind(i32::from(oteryn_player_api::MAX_DIRECTORY_CHANNELS) - 1)
+        .execute(&db.pool).await?;
+    let before: i64 = sqlx::query_scalar("SELECT revision FROM client_directory_epoch")
+        .fetch_one(&db.pool)
+        .await?;
+    let mut extra_channel = last.clone();
+    extra_channel["channelId"] = json!(Uuid::now_v7());
+    let mut extra_world = extra_channel.clone();
+    extra_world["worldId"] = json!(Uuid::now_v7());
+    for candidate in [&extra_channel, &extra_world] {
+        assert!(matches!(
+            execute(&db.pool, db.actor, candidate).await,
+            Err(PublishError::Seed(SeedError::Conflict(_)))
+        ));
+    }
+    assert_eq!(
+        db.count("SELECT count(*) FROM world_status").await?,
+        i64::from(oteryn_player_api::MAX_DIRECTORY_WORLDS)
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM game_channels").await?,
+        i64::from(oteryn_player_api::MAX_DIRECTORY_CHANNELS)
+    );
+    assert_eq!(
+        db.count("SELECT revision FROM client_directory_epoch")
+            .await?,
+        before
+    );
+    assert_eq!(db.audits().await?, 1);
+    assert_eq!(
+        execute(&db.pool, db.actor, &last).await?["directory"],
+        metadata
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_publication_preserves_directory_wire_budget() -> TestResult {
+    let db = Database::new().await?.ok_or("test PostgreSQL required")?;
+    // With JSON escaping, 2,943 channels bring 24 worlds close to the public
+    // ceiling while each individual world stays within its channel cap.
+    sqlx::raw_sql(
+        "INSERT INTO world_status(id,name)
+           SELECT uuidv7(),'World' FROM generate_series(1,24);
+         INSERT INTO game_channels(world_id,channel_id,directory_name,directory_pvp_type,directory_region)
+           SELECT id,uuidv7(),repeat(chr(34),96),'OPTIONAL_PVP',repeat(chr(92),32)
+           FROM (
+             SELECT w.id FROM world_status w CROSS JOIN generate_series(1,123)
+             ORDER BY w.id LIMIT 2943
+           ) c;",
+    )
+    .execute(&db.pool)
+    .await?;
+    let mut last = input();
+    last["directory"] = json!({
+        "name": "\"".repeat(96),
+        "region": "\\".repeat(32),
+        "pvpType": "OPTIONAL_PVP",
+    });
+    execute(&db.pool, db.actor, &last).await?;
+    let max = oteryn_player_api::MAX_PUBLIC_DIRECTORY_BYTES;
+    let size = {
+        let mut conn = db.pool.acquire().await?;
+        oteryn_player_api::public_directory_size(&mut conn).await?
+    };
+    assert!(size <= max && max - size < 100);
+    let revision = db
+        .count("SELECT revision FROM client_directory_epoch")
+        .await?;
+
+    let mut extra = last.clone();
+    extra["channelId"] = json!(Uuid::now_v7());
+    assert!(matches!(
+        execute(&db.pool, db.actor, &extra).await,
+        Err(PublishError::Seed(SeedError::Conflict(reason)))
+            if reason == "client directory response size limit reached"
+    ));
+    let mut extra_world = input();
+    extra_world["worldId"] = json!(Uuid::now_v7());
+    extra_world["channelId"] = json!(Uuid::now_v7());
+    extra_world["name"] = json!("\\".repeat(96));
+    assert!(matches!(
+        execute(&db.pool, db.actor, &extra_world).await,
+        Err(PublishError::Seed(SeedError::Conflict(reason)))
+            if reason == "client directory response size limit reached"
+    ));
+
+    assert_eq!(db.count("SELECT count(*) FROM world_status").await?, 25);
+    assert_eq!(db.count("SELECT count(*) FROM game_channels").await?, 2944);
+    assert_eq!(
+        db.count("SELECT revision FROM client_directory_epoch")
+            .await?,
+        revision
+    );
+    assert_eq!(db.audits().await?, 1);
+    assert_eq!(
+        execute(&db.pool, db.actor, &last).await?["directory"],
+        last["directory"]
+    );
+    last["directory"] = Value::Null;
+    execute(&db.pool, db.actor, &last).await?;
+    execute(&db.pool, db.actor, &extra).await?;
+    assert_eq!(db.audits().await?, 3);
+    db.close().await
+}

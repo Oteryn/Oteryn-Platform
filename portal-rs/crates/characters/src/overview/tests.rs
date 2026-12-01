@@ -124,6 +124,7 @@ async fn postgres_overview_success_and_denial() -> Result<(), Box<dyn std::error
     for sql in [
         include_str!("../../../../migrations/20261105155256_t03_accounts.sql"),
         include_str!("../../../../migrations/20261105220202_t04_login_guard.sql"),
+        include_str!("../../../../migrations/20261105160001_t22_character_commands.sql"),
         include_str!("../../../../migrations/20261105220225_t09b_account_terminations.sql"),
         include_str!("../../../../migrations/20261105144852_t02_web_sessions.sql"),
         include_str!("../../../../migrations/20261105220221_t08_sessions.sql"),
@@ -222,6 +223,12 @@ async fn postgres_overview_success_and_denial() -> Result<(), Box<dyn std::error
         source_authority: authority.into(),
         ..Settings::default()
     };
+    let visible_profile = Readers {
+        public_profile: Some(Arc::new(move |id, name| {
+            Box::pin(async move { id == character && name == "Aldric" })
+        })),
+        ..Default::default()
+    };
     let response = load(
         &pool,
         Some(id),
@@ -229,7 +236,7 @@ async fn postgres_overview_success_and_denial() -> Result<(), Box<dyn std::error
         true,
         settings.clone(),
         Some(authority),
-        None,
+        Some(&visible_profile),
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -243,6 +250,27 @@ async fn postgres_overview_success_and_denial() -> Result<(), Box<dyn std::error
         html.contains("/en/characters/Aldric"),
         std::env::var("PORTAL_PUBLIC_PROFILES_ENABLED").as_deref() == Ok("true")
     );
+    let hidden_profile = Readers {
+        public_profile: Some(Arc::new(|_, _| Box::pin(async { false }))),
+        ..Default::default()
+    };
+    let hidden = load(
+        &pool,
+        Some(id),
+        "en",
+        true,
+        settings.clone(),
+        Some(authority),
+        Some(&hidden_profile),
+    )
+    .await;
+    let hidden = String::from_utf8(
+        axum::body::to_bytes(hidden.into_body(), 65536)
+            .await?
+            .to_vec(),
+    )?;
+    assert!(hidden.contains("Aldric"));
+    assert!(!hidden.contains("/en/characters/Aldric"));
     assert!(html.contains("Current game connection"));
     assert!(html.contains("data-roster-verified"));
     assert!(html.contains("<dt>World</dt><dd>Amber Reach</dd>"));
@@ -262,6 +290,8 @@ async fn postgres_overview_success_and_denial() -> Result<(), Box<dyn std::error
     );
     sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,'Aldric','AVAILABLE')")
         .bind(other).bind(character).bind(world).execute(&pool).await?;
+    sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,$2,'1','1',0,$3)")
+        .bind(other).bind(authority).bind(vec![0u8;32]).execute(&pool).await?;
     let ambiguous = load(
         &pool,
         Some(id),
@@ -279,10 +309,146 @@ async fn postgres_overview_success_and_denial() -> Result<(), Box<dyn std::error
     )?;
     assert!(ambiguous.contains("Game connection could not be verified"));
     assert!(!ambiguous.contains("Aldric"));
+    // Old owner rows survive an epoch advance, but their snapshot is outside the verified cut.
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='2',watermark_epoch='2'")
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE account_character_snapshots SET projection_epoch='2' WHERE account_id=$1")
+        .bind(id)
+        .execute(&pool)
+        .await?;
+    let readers = Readers {
+        outfit: Some(Arc::new(move |owner, name| {
+            Box::pin(async move { owner == id && name == "Aldric" })
+        })),
+        ..Default::default()
+    };
+    for (lang, readers) in [("en", Some(&readers)), ("pl", Some(&readers)), ("en", None)] {
+        let response = load(
+            &pool,
+            Some(id),
+            lang,
+            true,
+            settings.clone(),
+            Some(authority),
+            readers,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            axum::body::to_bytes(response.into_body(), 65536)
+                .await?
+                .to_vec(),
+        )?;
+        assert!(html.contains("Aldric"));
+        assert!(html.contains("<dd>412</dd>"));
+        assert_eq!(
+            html.contains(&format!(
+                "href=\"/{lang}/account/characters/Aldric/outfit\""
+            )),
+            readers.is_some()
+        );
+    }
+    assert!(
+        game::profiles(&pool, other, &settings, authority)
+            .await?
+            .is_empty()
+    );
     sqlx::query("DELETE FROM account_characters WHERE account_id=$1")
         .bind(other)
         .execute(&pool)
         .await?;
+    // A terminal rejection leaves the owner visible, while a committed receipt
+    // fences both the seller and a buyer snapshot behind the transfer.
+    let operation = Uuid::now_v7();
+    let evidence = serde_json::json!({
+        "character_id": character, "outcome": "COMMITTED",
+        "projection_epoch": "2", "to_projection_revision": "6", "character_revision": "8"
+    });
+    sqlx::query(
+        r#"INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,
+            target_account_id,binding_json,intent_json,receipt_json,state)
+         VALUES($1,$1,'overview-transfer','TransferCharacterOwnership',$2,$3,
+                jsonb_build_object('character_id',$4::uuid)::text,'{}','{"outcome":"REJECTED"}','TERMINAL')"#,
+    ).bind(operation).bind(id).bind(other).bind(character).execute(&pool).await?;
+    let projection = Projection::new(
+        pool.clone(),
+        settings.clone(),
+        Arc::new(Accounts(pool.clone())),
+    );
+    let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+    let seller = AccountId::parse(&id.to_string())?;
+    let buyer = AccountId::parse(&other.to_string())?;
+    assert_eq!(
+        projection
+            .list_unique_characters(seller, now)
+            .await?
+            .characters
+            .len(),
+        1
+    );
+    sqlx::query("UPDATE character_commands SET receipt_json=$2 WHERE id=$1")
+        .bind(operation)
+        .bind(evidence.to_string())
+        .execute(&pool)
+        .await?;
+    let sold = load(
+        &pool,
+        Some(id),
+        "en",
+        true,
+        settings.clone(),
+        Some(authority),
+        None,
+    )
+    .await;
+    let sold = String::from_utf8(
+        axum::body::to_bytes(sold.into_body(), 65536)
+            .await?
+            .to_vec(),
+    )?;
+    assert!(!sold.contains("Aldric"));
+    sqlx::query("DELETE FROM account_characters WHERE account_id=$1")
+        .bind(id)
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE account_character_snapshots SET projection_epoch='2',projection_revision='5' WHERE account_id=$1")
+        .bind(other).execute(&pool).await?;
+    sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,'Aldric','AVAILABLE')")
+        .bind(other).bind(character).bind(world).execute(&pool).await?;
+    assert!(
+        projection
+            .list_unique_characters(buyer, now)
+            .await?
+            .characters
+            .is_empty()
+    );
+    sqlx::query(
+        "UPDATE account_character_snapshots SET projection_revision='6' WHERE account_id=$1",
+    )
+    .bind(other)
+    .execute(&pool)
+    .await?;
+    assert_eq!(
+        projection
+            .list_unique_characters(buyer, now)
+            .await?
+            .characters
+            .len(),
+        1
+    );
+
+    // Continue the existing projection tests with their original owner fixture.
+    sqlx::query("DELETE FROM character_commands WHERE id=$1")
+        .bind(operation)
+        .execute(&pool)
+        .await?;
+    sqlx::query("DELETE FROM account_characters WHERE account_id=$1")
+        .bind(other)
+        .execute(&pool)
+        .await?;
+    sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,'Aldric','AVAILABLE')")
+        .bind(id).bind(character).bind(world).execute(&pool).await?;
     sqlx::query("UPDATE public_snapshots SET payload=jsonb_set(payload,'{profile,0,world_id}',to_jsonb($1::text)) WHERE NOT is_watermark")
         .bind(foreign_world.to_string())
         .execute(&pool)
