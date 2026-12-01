@@ -68,6 +68,10 @@ fn discovery_joins_and_filters() {
     let src = &d.sources[0];
     assert_eq!(src.tier, Some(1));
     assert_eq!(src.spawns[0].floor, 7);
+    assert_eq!(
+        serde_json::to_value(&src.spawns).unwrap()[0]["respawn_ms"],
+        60000
+    );
     assert_eq!(src.estimate.as_ref().unwrap().expected_kills, 40.0);
     assert!(d.requirements[1].item.is_none());
     for f in [
@@ -99,6 +103,40 @@ fn discovery_joins_and_filters() {
                 .is_empty()
         );
     }
+}
+#[test]
+fn discovery_keeps_spawn_locations_without_respawn_timers() {
+    let mut s = snapshot();
+    let spawn = s
+        .entities
+        .get_mut(&("Spawn.Source".into(), "spawn:one".into()))
+        .unwrap();
+    spawn["points"] = json!([
+        {"cell":{"x":10,"y":20,"floor":7},"creature":"creature:rat","respawn_ms":null},
+        {"cell":{"x":11,"y":20,"floor":7},"creature":"creature:rat"},
+        {"cell":{"x":12,"y":20,"floor":7},"creature":"creature:rat","respawn_ms":0},
+        {"cell":{"x":13,"y":20,"floor":7},"creature":"creature:rat","respawn_ms":"60000"},
+        {"cell":{"x":-1,"y":20,"floor":7},"creature":"creature:rat","respawn_ms":null},
+        {"cell":{"x":14,"y":20,"floor":8},"creature":"creature:rat","respawn_ms":60000}
+    ]);
+    let delivery = s
+        .discover(
+            Options { enabled: true },
+            &Filters {
+                floor: Some(7),
+                city: Some("Town".into()),
+                ..filters()
+            },
+        )
+        .unwrap();
+    assert_eq!(delivery.sources.len(), 1);
+    assert_eq!(
+        serde_json::to_value(&delivery.sources[0].spawns).unwrap(),
+        json!([
+            {"x":10,"y":20,"floor":7,"respawn_ms":null,"city":"Town"},
+            {"x":11,"y":20,"floor":7,"respawn_ms":null,"city":"Town"}
+        ])
+    );
 }
 #[test]
 fn refusal_and_bad_input() {
@@ -631,7 +669,7 @@ async fn postgres_delivery_overlay_uses_ranked_sources_and_matching_tiles() {
             "Spawn.Source",
             "spawn:lower",
             json!({"city":"Town","points":[
-                {"cell":{"x":30,"y":40,"floor":8},"creature":"creature:weaker","respawn_ms":60000},
+                {"cell":{"x":30,"y":40,"floor":8},"creature":"creature:weaker","respawn_ms":null},
                 {"cell":{"x":50,"y":60,"floor":8},"creature":"creature:unrelated","respawn_ms":60000}
             ]}),
         ),
@@ -691,7 +729,7 @@ async fn postgres_delivery_overlay_uses_ranked_sources_and_matching_tiles() {
         world,
         "static".into(),
         Some(directory.path().into()),
-        false,
+        true,
     )
     .merge(crate::web::router(crate::web::Viewer {
         enabled: true,
@@ -800,6 +838,9 @@ async fn postgres_delivery_overlay_uses_ranked_sources_and_matching_tiles() {
     }
     assert_eq!(filtered.matches("class=\"delivery-map\"").count(), 1);
     assert!(filtered.contains("<circle cx=\"30\" cy=\"40\""));
+    assert!(filtered.contains(&format!(
+        "/en/atlas?x=30&amp;y=40&amp;z=8&amp;version={version}"
+    )));
     assert!(!filtered.contains("<circle cx=\"10\" cy=\"20\""));
     assert!(!unselected.contains("class=\"delivery-map\""));
     assert!(!mismatched.contains("class=\"delivery-map\""));
