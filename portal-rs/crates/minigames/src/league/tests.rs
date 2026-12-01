@@ -1410,6 +1410,22 @@ async fn postgres_league_empty_samples_preserve_stale_feed_unavailable() -> Test
     let stale = app(NOW - 30, true);
     let empty = stale.clone().oneshot(request()?).await?;
 
+    seed_sample_standings(&db.pool, NOW).await?;
+
+    let populated = stale.oneshot(request()?).await?;
+    let disabled = app(NOW - 30, false).oneshot(request()?).await?;
+    db.close().await?;
+
+    assert_eq!(fresh.status(), StatusCode::OK);
+    assert_eq!(empty.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(disabled.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(populated.status(), StatusCode::OK);
+    let body = to_bytes(populated.into_body(), 64 * 1024).await?;
+    assert!(std::str::from_utf8(&body)?.contains("Aldric Guild"));
+    Ok(())
+}
+
+async fn seed_sample_standings(pool: &PgPool, finalized_at: u64) -> TestResult {
     let schema::Snapshot::Season(mut season) =
         schema::Snapshot::decode(&wire("tied_guilds_frozen")?, true, NOW)?
     else {
@@ -1431,21 +1447,215 @@ async fn postgres_league_empty_samples_preserve_stale_feed_unavailable() -> Test
     .bind(&wire)
     .bind(schema::hash(&wire))
     .bind(schema::hash(&schema::Snapshot::Season(season).record()?))
-    .bind(NOW as i64)
+    .bind(i64::try_from(finalized_at)?)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[test]
+fn league_navigation_follows_feature_flag() {
+    let mut navigation = oteryn_ui::Registry::default();
+    crate::navigation::register(&mut navigation);
+    for lang in ["en", "pl"] {
+        let chrome = navigation.chrome(lang, "/", oteryn_ui::Account::Anonymous);
+        let path = format!("/{lang}/league");
+        assert_eq!(
+            chrome.entries.iter().any(|link| link.url == path),
+            config::enabled(),
+        );
+    }
+}
+
+#[tokio::test]
+async fn postgres_retained_samples_do_not_block_verified_league_routes() -> TestResult {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
+    };
+    use oteryn_identity::export::{ExportConfig, stream_download};
+    use tower::ServiceExt;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Db::new().await? else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let c = real_config(dir.path());
+    write_recovery(&c, "1")?;
+    let now = runtime::now()?;
+    seed_sample_standings(&db.pool, now - 86400).await?;
+    let schema::Snapshot::Season(mut season) =
+        schema::Snapshot::decode(&wire("tied_guilds_frozen")?, true, now)?
+    else {
+        return Err("missing guild standings fixture".into());
+    };
+    season.source_observed_at = now.to_string();
+    season.season[0].standings[0].guild_name = "Verified Game Guild".into();
+    season.season[0].standings[1].guild_name = "Other Game Guild".into();
+    let season = publication(&c, admission::SEASON, serde_json::to_vec(&season)?)?;
+    assert!(!enqueue_publication(&db, &c, &season).await?);
+
+    let schema::Snapshot::Event(mut event) =
+        schema::Snapshot::decode(&wire("advance_schedule")?, false, now)?
+    else {
+        return Err("missing scheduled event fixture".into());
+    };
+    event.source_observed_at = now.to_string();
+    event.event[0].lock_at = (now + 60).to_string();
+    event.event[0].scheduled_start = (now + 61).to_string();
+    event.event[0].scheduled_end = (now + 62).to_string();
+    let schedule = publication(&c, admission::EVENT, serde_json::to_vec(&event)?)?;
+    assert!(!enqueue_publication(&db, &c, &schedule).await?);
+    advance_watermarks(&db, &c, "3").await?;
+    assert!(enqueue_publication(&db, &c, &season).await?);
+    assert!(enqueue_publication(&db, &c, &schedule).await?);
+
+    let account: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+         VALUES('league-route@example.invalid','unused','active',now(),'en') RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let token = "a".repeat(64);
+    let csrf = "b".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+         VALUES($1,$2,$3,'league route test',now()+interval '1 hour',now()+interval '1 day')",
+    )
+    .bind(Sha256::digest(token.as_bytes()).to_vec())
+    .bind(account)
+    .bind(&csrf)
     .execute(&db.pool)
     .await?;
+    let cookie = format!("{}={token}", oteryn_web::session::COOKIE_NAME);
+    let get = |lang| {
+        Request::get(format!("/{lang}/league"))
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+    };
+    let post = |lang: &str, token: &str, choice: &str| {
+        Request::post(format!("/{lang}/league/prediction"))
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "_csrf={token}&world={}&event={}&epoch=3&generation=1&revision=1&choice={choice}",
+                event.world_id, event.event_id
+            )))
+    };
+    let app = |flags, sample| {
+        web::public_router(
+            League::new(
+                db.pool.clone(),
+                flags,
+                runtime::GameAuthority::new(c.clone()),
+            ),
+            || time::OffsetDateTime::now_utc().unix_timestamp(),
+            sample,
+        )
+    };
+    let live = app(flags(), false);
+    let samples = app(flags(), true);
+    let disabled = app(Flags::default(), true);
+    for lang in ["en", "pl"] {
+        for request in [get(lang)?, post(lang, &csrf, "completed")?] {
+            let response = disabled.clone().oneshot(request).await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+        for (router, sample) in [(&live, false), (&samples, true)] {
+            let response = router.clone().oneshot(get(lang)?).await?;
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "GET {lang}, sample={sample}"
+            );
+            let body = to_bytes(response.into_body(), 64 * 1024).await?;
+            let html = std::str::from_utf8(&body)?;
+            assert!(html.contains(&format!("<html lang=\"{lang}\">")));
+            assert!(html.contains("Verified Game Guild"));
+            assert_eq!(html.contains("Aldric Guild"), sample);
+            assert!(html.contains(&format!("action=\"/{lang}/league/prediction\"")));
+        }
+    }
 
-    let populated = stale.oneshot(request()?).await?;
-    let disabled = app(NOW - 30, false).oneshot(request()?).await?;
-    db.close().await?;
+    for (lang, token, choice, status) in [
+        ("en", "invalid", "completed", StatusCode::FORBIDDEN),
+        (
+            "pl",
+            csrf.as_str(),
+            "not-an-option",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        ("pl", csrf.as_str(), "completed", StatusCode::SEE_OTHER),
+        ("en", csrf.as_str(), "timed-out", StatusCode::CONFLICT),
+    ] {
+        let router = if lang == "pl" { &live } else { &samples };
+        let response = router.clone().oneshot(post(lang, token, choice)?).await?;
+        assert_eq!(response.status(), status, "POST {lang}, choice={choice}");
+        if status == StatusCode::SEE_OTHER {
+            assert_eq!(response.headers()[header::LOCATION], "/pl/league");
+        }
+    }
 
-    assert_eq!(fresh.status(), StatusCode::OK);
-    assert_eq!(empty.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(disabled.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(populated.status(), StatusCode::OK);
-    let body = to_bytes(populated.into_body(), 64 * 1024).await?;
-    assert!(std::str::from_utf8(&body)?.contains("Aldric Guild"));
-    Ok(())
+    let restarted = app(flags(), false);
+    let response = restarted.clone().oneshot(get("en")?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 64 * 1024).await?;
+    let html = std::str::from_utf8(&body)?;
+    assert!(html.contains("data-prediction-choice") && html.contains("completed"));
+    assert!(!html.contains("action=\"/en/league/prediction\""));
+
+    // A decision lacking audit evidence under the configured authority still fences both routes.
+    assert_eq!(
+        sqlx::query("DELETE FROM league_audit WHERE authority=$1")
+            .bind(&c.authority)
+            .execute(&db.pool)
+            .await?
+            .rows_affected(),
+        1
+    );
+    for request in [get("en")?, post("pl", &csrf, "completed")?] {
+        let response = restarted.clone().oneshot(request).await?;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let stored: Vec<(Uuid, String, Uuid, Uuid, String)> = sqlx::query_as(
+        "SELECT account_id,authority,world_id,event_id,choice FROM league_predictions",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(
+        stored,
+        [(
+            account,
+            c.authority.clone(),
+            schema::id(&event.world_id)?,
+            schema::id(&event.event_id)?,
+            "completed".into()
+        )]
+    );
+
+    let export = ExportConfig { enabled: true };
+    assert_eq!(
+        stream_download(&db.pool, &export, &token).await.err(),
+        Some(StatusCode::FORBIDDEN)
+    );
+    sqlx::query("UPDATE web_sessions SET sudo_until=now()+interval '1 minute' WHERE account_id=$1")
+        .bind(account)
+        .execute(&db.pool)
+        .await?;
+    let body = stream_download(&db.pool, &export, &token)
+        .await
+        .map_err(|status| format!("account export returned {status}"))?;
+    let body = to_bytes(body, 64 * 1024).await?;
+    let document: serde_json::Value = serde_json::from_slice(&body)?;
+    let exported = document["league_predictions"]
+        .as_array()
+        .ok_or("missing prediction export")?;
+    assert_eq!(exported.len(), 1);
+    assert_eq!(exported[0]["authority"], c.authority);
+    assert_eq!(exported[0]["event_id"], event.event_id);
+    assert_eq!(exported[0]["choice"], "completed");
+    db.close().await
 }
 
 #[tokio::test]

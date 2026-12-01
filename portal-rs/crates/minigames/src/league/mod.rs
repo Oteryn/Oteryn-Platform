@@ -115,6 +115,12 @@ impl Fence {
 /// Native ANL envelopes remain Game-owned and are not part of the HTTP wire.
 /// Internal Delivery payloads are local adapter records, never native provenance.
 pub trait Authority: Send + Sync {
+    /// Restrict completeness and decision reads to the source covered by the
+    /// serving fence. Adapters whose fence covers all sources can leave this unset.
+    fn serving_authority(&self) -> Result<Option<&str>> {
+        Ok(None)
+    }
+
     fn verify_served(
         &self,
         _tx: &mut Transaction<'_, Postgres>,

@@ -73,6 +73,11 @@ impl GameAuthority {
     }
 }
 impl Authority for GameAuthority {
+    fn serving_authority(&self) -> Result<Option<&str>> {
+        let config = self.config.as_ref().ok_or(Error::Unavailable)?;
+        Ok(Some(&config.authority))
+    }
+
     async fn verify_served(
         &self,
         tx: &mut Transaction<'_, Postgres>,
