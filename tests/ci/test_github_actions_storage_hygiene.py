@@ -2,6 +2,8 @@
 import datetime as dt
 import importlib.util
 import sys
+import unittest
+from unittest.mock import Mock, call, patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -37,12 +39,14 @@ artifacts = [
     {
         "id": 10,
         "created_at": "2026-07-27T06:59:59Z",
+        "expires_at": "2026-08-10T06:59:59Z",
         "size_in_bytes": 100,
         "workflow_run": {"id": 20},
     },
     {
         "id": 11,
         "created_at": "2026-07-28T07:00:00Z",
+        "expires_at": "2026-08-11T07:00:00Z",
         "size_in_bytes": 200,
         "workflow_run": {"id": 21},
     },
@@ -158,3 +162,83 @@ for forbidden in (
     assert forbidden not in source, f"unexpected broad/destructive marker: {forbidden}"
 
 print("github actions storage hygiene contract: PASS")
+
+
+class StorageHygieneTests(unittest.TestCase):
+    def test_closure_artifact_is_kept_until_its_expiration(self):
+        closure = {
+            "id": 12,
+            "name": "oteryn-edge-gate-closure",
+            "created_at": "2026-07-22T07:00:00Z",
+            "expires_at": "2026-08-21T07:00:00Z",
+        }
+        self.assertEqual([], MODULE.old_artifact_candidates([closure], now, 14))
+        expiration = MODULE.parse_time(closure["expires_at"])
+        candidates = MODULE.old_artifact_candidates([closure], expiration, 14)
+        self.assertEqual([12], [candidate.resource_id for candidate in candidates])
+
+    def test_cleanup_keeps_old_run_with_unexpired_artifact(self):
+        # A recent rerun can publish an artifact long after the run was created.
+        today = dt.datetime.now(dt.timezone.utc)
+        retained = {
+            "id": 12,
+            "created_at": (today - dt.timedelta(days=1)).isoformat(),
+            "expires_at": (today + dt.timedelta(days=29)).isoformat(),
+            "workflow_run": {"id": 20},
+        }
+        old_creation = (today - dt.timedelta(days=31)).isoformat()
+        completed = [
+            {"id": run_id, "status": "completed", "created_at": old_creation}
+            for run_id in (20, 23)
+        ]
+        args = MODULE.build_parser().parse_args(
+            ["--mode", "cleanup", "--delete-delay-seconds", "0"]
+        )
+        api = Mock(rate_remaining=None)
+        api.request.return_value = {}
+        with (
+            patch.object(MODULE, "list_open_pr_numbers", return_value=set()),
+            patch.object(MODULE, "list_caches", return_value=[]),
+            patch.object(MODULE, "list_artifacts", return_value=[retained]),
+            patch.object(MODULE, "list_old_completed_runs", return_value=completed),
+            patch.object(MODULE, "write_summary"),
+        ):
+            self.assertEqual(0, MODULE.run_audit_or_cleanup(args, api))
+        deletes = [entry for entry in api.request.call_args_list if entry.args[0] == "DELETE"]
+        self.assertEqual([call("DELETE", "actions/runs/23", tolerate_not_found=True)], deletes)
+
+    def test_closed_pr_cleanup_preserves_reopened_pr_cache(self):
+        args = MODULE.build_parser().parse_args(
+            ["--mode", "closed-pr", "--closed-pr-number", "495", "--delete-delay-seconds", "0"]
+        )
+        api = Mock(rate_remaining=None)
+        api.request.return_value = {"state": "open"}
+        with (
+            patch.object(MODULE, "list_caches", side_effect=[[caches[0]], []]),
+            patch.object(MODULE, "write_summary"),
+        ):
+            self.assertEqual(0, MODULE.run_closed_pr_cleanup(args, api))
+        self.assertEqual([call("GET", "pulls/495")], api.request.call_args_list)
+
+    def test_closed_pr_cleanup_deletes_cache_for_still_closed_pr(self):
+        args = MODULE.build_parser().parse_args(
+            ["--mode", "closed-pr", "--closed-pr-number", "495", "--delete-delay-seconds", "0"]
+        )
+        api = Mock(rate_remaining=None)
+        api.request.side_effect = [{"state": "closed"}, None]
+        with (
+            patch.object(MODULE, "list_caches", side_effect=[[caches[0]], []]),
+            patch.object(MODULE, "write_summary"),
+        ):
+            self.assertEqual(0, MODULE.run_closed_pr_cleanup(args, api))
+        self.assertEqual(
+            [call("GET", "pulls/495"), call("DELETE", "actions/caches/1", tolerate_not_found=True)],
+            api.request.call_args_list,
+        )
+
+
+if __name__ == "__main__":
+    # The workflow trigger check also runs this file with runpy.
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(StorageHygieneTests)
+    if not unittest.TextTestRunner().run(suite).wasSuccessful():
+        raise SystemExit(1)

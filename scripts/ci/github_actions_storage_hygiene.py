@@ -2,8 +2,8 @@
 """Bounded, ownership-scoped GitHub Actions storage hygiene.
 
 The script intentionally does not touch releases, packages, GHCR, secrets,
-environments, branches or repository content. It only uses Actions artifact,
-cache and workflow-run endpoints for the current repository.
+environments, branches or repository content. It reads repository and pull
+request metadata and deletes only Actions artifacts, caches and workflow runs.
 """
 
 from __future__ import annotations
@@ -188,6 +188,11 @@ def artifact_parent_run_id(artifact: dict[str, Any]) -> int | None:
     return int(raw_id) if raw_id is not None else None
 
 
+def artifact_is_expired(artifact: dict[str, Any], now: dt.datetime) -> bool:
+    expires_at = artifact.get("expires_at")
+    return isinstance(expires_at, str) and parse_time(expires_at) <= now
+
+
 def old_artifact_candidates(
     artifacts: Iterable[dict[str, Any]], now: dt.datetime, retention_days: int
 ) -> list[Candidate]:
@@ -195,14 +200,14 @@ def old_artifact_candidates(
     candidates: list[Candidate] = []
     for artifact in artifacts:
         created = parse_time(str(artifact["created_at"]))
-        if created >= threshold:
+        if created >= threshold or not artifact_is_expired(artifact, now):
             continue
         candidates.append(
             Candidate(
                 kind="artifact",
                 resource_id=int(artifact["id"]),
                 size_in_bytes=int(artifact.get("size_in_bytes", 0)),
-                reason=f"artifact older than {retention_days} days",
+                reason=f"expired artifact older than {retention_days} days",
                 parent_run_id=artifact_parent_run_id(artifact),
             )
         )
@@ -425,19 +430,30 @@ def run_audit_or_cleanup(args: argparse.Namespace, api: GitHubApi) -> int:
     open_prs = list_open_pr_numbers(api)
     caches = list_caches(api)
     cache_usage = api.request("GET", "actions/cache/usage")
-    artifacts = list_artifacts(api)
     old_runs = list_old_completed_runs(api, now, args.run_retention_days)
+    artifacts = list_artifacts(api)
 
     cache_candidates = closed_pr_cache_candidates(caches, open_prs)
     artifact_candidates = old_artifact_candidates(
         artifacts, now, args.artifact_retention_days
     )
-    run_artifact_bytes = artifact_bytes_by_run(artifacts)
+    retained_run_ids = {
+        artifact_parent_run_id(artifact)
+        for artifact in artifacts
+        if not artifact_is_expired(artifact, now)
+    }
+    # Deleting a run also deletes its artifacts. An unattributed retained
+    # artifact makes every run a possible parent.
+    deletable_runs = (
+        run
+        for run in old_runs
+        if None not in retained_run_ids and int(run["id"]) not in retained_run_ids
+    )
     run_candidates = old_completed_run_candidates(
-        old_runs,
+        deletable_runs,
         now,
         args.run_retention_days,
-        run_artifact_bytes,
+        artifact_bytes_by_run(artifacts),
     )
 
     all_candidates = cache_candidates + artifact_candidates + run_candidates
@@ -554,6 +570,20 @@ def run_closed_pr_cleanup(args: argparse.Namespace, api: GitHubApi) -> int:
     ref = f"refs/pull/{args.closed_pr_number}/merge"
     caches = list_caches(api, ref=ref)
     candidates = exact_pr_cache_candidates(caches, args.closed_pr_number)
+    state = api.request("GET", f"pulls/{args.closed_pr_number}").get("state")
+    if state == "open":
+        write_summary(
+            {
+                "mode": "closed-pr",
+                "closed_pr_number": args.closed_pr_number,
+                "pull_request_state": state,
+                "deleted_cache_count": 0,
+            }
+        )
+        return 0
+    if state != "closed":
+        raise RuntimeError(f"could not confirm PR #{args.closed_pr_number} is closed")
+
     budget = compute_delete_budget(api, args.delete_budget)
     if len(candidates) > budget:
         raise RuntimeError(
