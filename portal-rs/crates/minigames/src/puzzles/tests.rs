@@ -982,6 +982,71 @@ async fn postgres_hidden_inactive_or_disabled_sources_fail_closed() -> TestResul
 }
 
 #[tokio::test]
+async fn postgres_landing_pages_hide_only_the_puzzle_with_a_withdrawn_source() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    sqlx::query("INSERT INTO world_entities (version_id,kind,key,data,publishable) VALUES ($1,'synthetic-creature','hare','{}',true)")
+        .bind(db.version)
+        .execute(&db.pool)
+        .await?;
+    db.world.allow("synthetic-creature", "hare").await?;
+    let monster = db.publish(Kind::Monster).await?;
+    let mut quiz = definition(db.version, Kind::Quiz);
+    quiz.question = text("Which creature has long ears?");
+    quiz.choices[1].label = text("hare");
+    quiz.choices[1].source.key = "hare".into();
+    let quiz_id = db.service.publish(db.today, quiz, None).await?;
+    assert_eq!(db.service.today(db.account).await?.len(), 2);
+
+    db.world.deny("synthetic-creature", "wolf").await?;
+    let (cookie, csrf) = db.login().await?;
+    let app = db.router();
+    for lang in ["en", "pl"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/{lang}/puzzles"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK, "{lang} landing page");
+        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        assert!(html.contains(&format!("/{lang}/puzzles/{quiz_id}/answer")));
+        assert!(!html.contains(&monster.to_string()));
+        assert!(!html.contains("Which creature lives here?"));
+    }
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/en/puzzles/{monster}/image"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    for (id, expected) in [
+        (monster, StatusCode::SERVICE_UNAVAILABLE),
+        (quiz_id, StatusCode::SEE_OTHER),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/en/puzzles/{id}/answer"))
+                    .header(header::COOKIE, &cookie)
+                    .header(header::ORIGIN, "https://portal.example.invalid")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("choice=1&_csrf={csrf}")))?,
+            )
+            .await?;
+        assert_eq!(response.status(), expected);
+    }
+    db.close().await
+}
+
+#[tokio::test]
 async fn postgres_browser_flow_localization_csrf_bad_input_and_replay() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());

@@ -427,7 +427,10 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_support::tickets::configured_staff_router(
                 db.clone(),
             )?);
-            let app = app.merge(oteryn_atlas::spawns::configured_router(db.clone()));
+            let app = app.merge(oteryn_atlas::spawns::configured_router(
+                db.clone(),
+                wiki_entities_enabled,
+            ));
             let app = app.layer(axum::middleware::from_fn(
                 oteryn_atlas::spawns::viewer_policy,
             ));

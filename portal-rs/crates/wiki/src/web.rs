@@ -916,6 +916,11 @@ async fn response_policy(mut request: Request, next: Next) -> Response {
     } else {
         oteryn_web::Language::En
     });
+    let vary = if request.uri().path().split('/').nth(1) == Some("wiki") {
+        "Accept-Language, Cookie"
+    } else {
+        "Accept-Language"
+    };
     let mut response = next.run(request).await;
     for (name, value) in [
         (
@@ -932,7 +937,7 @@ async fn response_policy(mut request: Request, next: Next) -> Response {
             "strict-transport-security",
             "max-age=63072000; includeSubDomains",
         ),
-        ("vary", "Cookie, Accept-Language"),
+        ("vary", vary),
     ] {
         response
             .headers_mut()

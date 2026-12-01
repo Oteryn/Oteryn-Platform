@@ -37,7 +37,23 @@ impl Default for Policy {
     }
 }
 pub fn owner_flags(on: bool) -> Flags {
-    let policy = match std::env::var("OTERYN_LEAGUE_POLICY") {
+    owner_policy(on).flags
+}
+
+pub(super) struct OwnerPolicy {
+    pub(super) flags: Flags,
+    pub(super) invalid: bool,
+}
+
+pub(super) fn owner_policy(on: bool) -> OwnerPolicy {
+    owner_policy_from(on, std::env::var("OTERYN_LEAGUE_POLICY"))
+}
+
+pub(super) fn owner_policy_from(
+    on: bool,
+    setting: std::result::Result<String, std::env::VarError>,
+) -> OwnerPolicy {
+    let policy = match setting {
         Ok(s) => serde_json::from_str::<Policy>(&s).ok(),
         Err(std::env::VarError::NotPresent) => Some(Policy::default()),
         Err(_) => None,
@@ -48,13 +64,14 @@ pub fn owner_flags(on: bool) -> Flags {
         public: on,
         ..Flags::default()
     };
+    let invalid = policy.is_none();
     if let Some(p) = policy {
         flags.accepted_sources = p.accepted_sources;
         flags.accepted_season_rules = p.accepted_season_rules;
         flags.accepted_final_freeze = p.accepted_final_freeze;
         flags.accepted_pki = p.accepted_pki;
     }
-    flags
+    OwnerPolicy { flags, invalid }
 }
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -94,8 +111,13 @@ pub(super) fn unhex(s: &str) -> Result<Vec<u8>> {
 }
 impl Config {
     pub fn from_env() -> Result<Self> {
+        let authority = match std::env::var("OTERYN_LEAGUE_SOURCE_AUTHORITY") {
+            Ok(authority) if !authority.is_empty() => authority,
+            Ok(_) | Err(std::env::VarError::NotPresent) => return Err(Error::MissingGameData),
+            Err(std::env::VarError::NotUnicode(_)) => return Err(Error::Invalid),
+        };
         let config = Self {
-            authority: value("OTERYN_LEAGUE_SOURCE_AUTHORITY")?,
+            authority,
             audience: value("OTERYN_LEAGUE_BASE_URL")?,
             // The standalone transport API still owns these settings. The
             // portal's shared listener supplies its own address and trust.

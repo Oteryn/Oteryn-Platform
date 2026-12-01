@@ -1769,6 +1769,25 @@ async fn wiki_article_footer_follows_published_translation_slug() {
                 .contains(&format!(r#"<html lang="{saved}""#))
         );
     }
+    let legacy = |path| {
+        Request::get(path)
+            .header(header::COOKIE, "portal_language=pl")
+            .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let response = app
+        .clone()
+        .oneshot(legacy("/wiki/articles/pierwsze-kroki"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::VARY], "Accept-Language, Cookie");
+    assert!(body(response).await.contains(r#"<html lang="pl""#));
+    assert_eq!(
+        app.clone().oneshot(legacy(en)).await.unwrap().status(),
+        StatusCode::OK
+    );
     for (path, alternate, other) in [(en, pl, "pl"), (pl, en, "en")] {
         let response = get(app.clone(), path).await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -1796,6 +1815,13 @@ async fn wiki_article_footer_follows_published_translation_slug() {
     repo.transition(actor, id, 3, Action::Unpublish)
         .await
         .unwrap();
-    assert_eq!(get(app, pl).await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(get(app.clone(), pl).await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        app.oneshot(legacy("/wiki/articles/pierwsze-kroki"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
     db.close().await;
 }

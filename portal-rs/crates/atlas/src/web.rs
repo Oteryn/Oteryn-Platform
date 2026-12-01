@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use crate::tiles::{Manifest, NpcMarker};
+use crate::tiles::{Bounds, Manifest, NpcMarker};
 use askama::Template;
 use axum::{
     Extension, Router,
@@ -19,6 +19,7 @@ use fluent_bundle::{FluentBundle, FluentResource};
 use oteryn_world::{Entity, WorldOptions, WorldStore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::{fs::File, io::AsyncReadExt};
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -97,15 +98,15 @@ impl Coordinates {
         let zoom = self
             .zoom
             .unwrap_or_else(|| m.levels.last().map_or(0, |l| l.z));
-        if !contains(m, x, y) || !m.levels.iter().any(|l| l.z == zoom) {
+        if !contains(&m.bounds, x, y) || !m.levels.iter().any(|l| l.z == zoom) {
             return Err(StatusCode::BAD_REQUEST);
         }
         Ok((x, y, zoom))
     }
 }
 
-pub(crate) fn contains(m: &Manifest, x: u32, y: u32) -> bool {
-    (m.bounds.min_x..m.bounds.max_x).contains(&x) && (m.bounds.min_y..m.bounds.max_y).contains(&y)
+pub(crate) fn contains(bounds: &Bounds, x: u32, y: u32) -> bool {
+    (bounds.min_x..bounds.max_x).contains(&x) && (bounds.min_y..bounds.max_y).contains(&y)
 }
 
 pub(crate) async fn active_world(world: &WorldStore) -> Result<(Uuid, String), StatusCode> {
@@ -125,7 +126,8 @@ pub(crate) async fn active_world(world: &WorldStore) -> Result<(Uuid, String), S
     Ok((id, report.source_commit))
 }
 pub(crate) async fn manifest(directory: &FsPath, version: &str, floor: u8) -> Option<Manifest> {
-    let bytes = tokio::fs::read(
+    const MAX_BYTES: u64 = 8 * 1024 * 1024;
+    let file = File::open(
         directory
             .join(version)
             .join(floor.to_string())
@@ -133,7 +135,12 @@ pub(crate) async fn manifest(directory: &FsPath, version: &str, floor: u8) -> Op
     )
     .await
     .ok()?;
-    if bytes.len() > 8 * 1024 * 1024 {
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .ok()?;
+    if bytes.len() as u64 > MAX_BYTES {
         return None;
     }
     let m: Manifest = serde_json::from_slice(&bytes).ok()?;
@@ -311,7 +318,7 @@ async fn render_page(
             npcs.contains_key(marker.entity_key.as_str())
                 && manifests
                     .iter()
-                    .any(|m| m.floor == marker.floor && contains(m, marker.x, marker.y))
+                    .any(|m| m.floor == marker.floor && contains(&m.bounds, marker.x, marker.y))
         })
         .collect();
     let cell_order = |a: &NpcMarker, b: &NpcMarker| {

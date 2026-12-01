@@ -1,4 +1,5 @@
 use super::*;
+use crate::{tiles::Bounds, web};
 use axum::{
     Router,
     extract::{Path, Query, State},
@@ -95,6 +96,31 @@ fn escape(s: &str) -> String {
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
 }
+
+async fn viewer_bounds(service: &Service, data: &Delivery) -> BTreeMap<u8, Bounds> {
+    let mut bounds = BTreeMap::new();
+    let Some(directory) = &service.atlas_directory else {
+        return bounds;
+    };
+    let floors: BTreeSet<_> = data
+        .sources
+        .iter()
+        .flat_map(|source| &source.spawns)
+        .filter_map(|spawn| u8::try_from(spawn.floor).ok())
+        .collect();
+    if !floors.is_empty()
+        && let Ok((version, commit)) = web::active_world(&service.store).await
+        && version == data.version
+    {
+        for floor in floors {
+            if let Some(manifest) = web::manifest(directory, &commit, floor).await {
+                bounds.insert(floor, manifest.bounds);
+            }
+        }
+    }
+    bounds
+}
+
 struct Messages(FluentBundle<FluentResource>);
 impl Messages {
     fn new(lang: &str) -> Option<Self> {
@@ -378,6 +404,7 @@ async fn page(
                 None => body += &format!("<p>{}</p>", t.text("source-map-unavailable")),
             }
         }
+        let bounds = viewer_bounds(&service, &data).await;
         if !creature_only {
             body += &format!("<section><h2>{}</h2>", t.text("shops"));
             if data.shops.is_empty() {
@@ -461,7 +488,12 @@ async fn page(
             body += "<ul>";
             for p in s.spawns {
                 let coordinates = format!("({}, {}, {})", p.x, p.y, p.floor);
-                if service.atlas_directory.is_some() {
+                if let (Ok(floor), Ok(x), Ok(y)) = (
+                    u8::try_from(p.floor),
+                    u32::try_from(p.x),
+                    u32::try_from(p.y),
+                ) && bounds.get(&floor).is_some_and(|b| web::contains(b, x, y))
+                {
                     body += &format!(
                         "<li><a href=\"/{lang}/atlas?x={}&amp;y={}&amp;z={}&amp;version={}\">{} {coordinates}</a></li>",
                         p.x,

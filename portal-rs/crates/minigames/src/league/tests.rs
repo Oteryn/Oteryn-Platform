@@ -491,7 +491,18 @@ async fn unavailable_defaults_and_http() -> TestResult {
         },
         Unavailable,
     ));
-    for lang in ["pl", "en"] {
+    for (lang, heading, message) in [
+        (
+            "pl",
+            "Wydarzenia świata i sezony gildii",
+            "Autorytatywne wyniki są obecnie niedostępne.",
+        ),
+        (
+            "en",
+            "World events and guild seasons",
+            "Authoritative results are currently unavailable.",
+        ),
+    ] {
         let response = app
             .clone()
             .oneshot(
@@ -501,12 +512,96 @@ async fn unavailable_defaults_and_http() -> TestResult {
             )
             .await?;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.headers().get("x-oteryn-game-data"),
+            Some(&axum::http::HeaderValue::from_static("unavailable"))
+        );
         assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(
+            response.headers()["content-type"],
+            "text/html; charset=utf-8"
+        );
         let body = to_bytes(response.into_body(), 100000).await?;
-        assert!(String::from_utf8(body.to_vec())?.contains(&format!("lang=\"{lang}\"")));
+        let html = std::str::from_utf8(&body)?;
+        assert!(html.contains(&format!("<html lang=\"{lang}\">")));
+        let (_, main) = html
+            .split_once("<main id=\"main\">")
+            .ok_or("missing main landmark")?;
+        let (main, _) = main.split_once("</main>").ok_or("unclosed main landmark")?;
+        assert!(main.contains(&format!("<h1>{heading}</h1>")));
+        assert!(main.contains(&format!("<p role=\"status\">{message}</p>")));
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn invalid_owner_policy_is_not_marked_as_missing_game_data() -> TestResult {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
+    let policy = config::owner_policy_from(true, Ok("{".into()));
+    let league = League::from_owner_policy(pool, policy, Unavailable);
+    assert!(matches!(league.read(NOW).await, Err(Error::InvalidPolicy)));
+    let response = web::router(league)
+        .oneshot(Request::get("/en/league").body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert!(!response.headers().contains_key("x-oteryn-game-data"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_league_missing_feed_response_requires_working_database() -> TestResult {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Db::new().await? else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let config = real_config(dir.path());
+    write_recovery(&config, "1")?;
+    let app = web::public_router(
+        League::new(
+            db.pool.clone(),
+            flags(),
+            runtime::GameAuthority::new(config.clone()),
+        ),
+        || NOW as i64,
+        true,
+    );
+    let request = || Request::get("/en/league").body(Body::empty());
+
+    let missing = app.clone().oneshot(request()?).await?;
+    assert_eq!(missing.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(missing.headers()["x-oteryn-game-data"], "unavailable");
+
+    std::fs::write(&config.recovery_file, "{")?;
+    let invalid_recovery = app.clone().oneshot(request()?).await?;
+    assert_eq!(invalid_recovery.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        !invalid_recovery
+            .headers()
+            .contains_key("x-oteryn-game-data")
+    );
+
+    write_recovery(&config, "1")?;
+    db.pool.close().await;
+    let failed_read = app.oneshot(request()?).await?;
+    assert_eq!(failed_read.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!failed_read.headers().contains_key("x-oteryn-game-data"));
+    db.close().await
+}
+
 #[tokio::test]
 async fn database_bad_evidence_rolls_back_and_pair_conflict_quarantines() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
@@ -1381,6 +1476,175 @@ async fn postgres_league_lock_contention_has_a_deadline_and_releases_pool() -> T
     blocker.rollback().await?;
     assert!(league.read(NOW).await?.is_empty());
     db.close().await
+}
+
+async fn block_publication(db: &Db) -> Result<Transaction<'_, Postgres>> {
+    let mut writer = db.admin.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1::regclass::oid::int, 94000003)")
+        .bind(format!("{}.league_subjects", db.schema))
+        .execute(&mut *writer)
+        .await?;
+    Ok(writer)
+}
+
+async fn wait_for_league_readers(writer: &mut Transaction<'_, Postgres>, count: i64) -> TestResult {
+    use std::time::Duration;
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_locks WHERE locktype='advisory'
+                 AND mode='ShareLock' AND NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))",
+            )
+            .fetch_one(&mut **writer)
+            .await?;
+            if waiting == count {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_league_browser_waits_for_brief_publication() -> TestResult {
+    use axum::{body::Body, http::Request, http::StatusCode};
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Db::new().await?.ok_or("PostgreSQL required")?;
+    let app = web::router(frozen_league(
+        db.pool.clone(),
+        Trusted {
+            generation: 1,
+            complete: NOW,
+        },
+    ));
+    let mut writer = block_publication(&db).await?;
+    let release = async {
+        let waiting = wait_for_league_readers(&mut writer, 1).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        writer.rollback().await?;
+        waiting
+    };
+    let request = Request::get("/en/league").body(Body::empty())?;
+    let (response, released) = tokio::join!(app.oneshot(request), release);
+    released?;
+    db.close().await?;
+    assert_eq!(response?.status(), StatusCode::OK);
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_league_browser_waits_for_read_slot() -> TestResult {
+    use axum::{body::Body, http::Request, http::StatusCode};
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Db::new().await?.ok_or("PostgreSQL required")?;
+    let app = web::router(
+        frozen_league(
+            db.pool.clone(),
+            Trusted {
+                generation: 1,
+                complete: NOW,
+            },
+        )
+        // Keep the four active requests waiting while we exercise admission.
+        .with_read_lock_timeout("1500ms"),
+    );
+    let request = || Request::get("/en/league").body(Body::empty());
+    let mut writer = block_publication(&db).await?;
+    let mut active = tokio::task::JoinSet::new();
+    for _ in 0..4 {
+        active.spawn(app.clone().oneshot(request()?));
+    }
+    wait_for_league_readers(&mut writer, 4).await?;
+    let saturated =
+        tokio::time::timeout(Duration::from_secs(1), app.clone().oneshot(request()?)).await??;
+    assert_eq!(saturated.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        writer.rollback().await
+    };
+    let (queued, released) = tokio::join!(app.oneshot(request()?), release);
+    released?;
+    while let Some(response) = active.join_next().await {
+        assert_eq!(response??.status(), StatusCode::OK);
+    }
+    db.close().await?;
+    assert_eq!(queued?.status(), StatusCode::OK);
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_league_empty_samples_preserve_stale_feed_unavailable() -> TestResult {
+    use axum::{body::Body, body::to_bytes, http::Request, http::StatusCode};
+    use tower::ServiceExt;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Db::new().await? else {
+        return Ok(());
+    };
+    let app = |complete, sample| {
+        web::public_router(
+            frozen_league(
+                db.pool.clone(),
+                Trusted {
+                    generation: 1,
+                    complete,
+                },
+            ),
+            || NOW as i64,
+            sample,
+        )
+    };
+    let request = || Request::builder().uri("/en/league").body(Body::empty());
+    let fresh = app(NOW, true).oneshot(request()?).await?;
+    let stale = app(NOW - 30, true);
+    let empty = stale.clone().oneshot(request()?).await?;
+
+    let schema::Snapshot::Season(mut season) =
+        schema::Snapshot::decode(&wire("tied_guilds_frozen")?, true, NOW)?
+    else {
+        return Err("missing frozen guild standings fixture".into());
+    };
+    season.source_authority = "staging-sample".into();
+    let wire = serde_json::to_vec(&season)?;
+    sqlx::query(
+        "INSERT INTO league_subjects
+         (authority, family, world_id, subject_id, epoch, revision, recovery_generation,
+          wire, content_hash, record_hash, final_state, finalized_at)
+         VALUES ('staging-sample', 'guild_season', $1, $2, $3::numeric, $4::numeric,
+                 1, $5, $6, $7, true, $8)",
+    )
+    .bind(schema::id(&season.world_id)?)
+    .bind(schema::id(&season.season_id)?)
+    .bind(&season.projection_epoch)
+    .bind(&season.projection_revision)
+    .bind(&wire)
+    .bind(schema::hash(&wire))
+    .bind(schema::hash(&schema::Snapshot::Season(season).record()?))
+    .bind(NOW as i64)
+    .execute(&db.pool)
+    .await?;
+
+    let populated = stale.oneshot(request()?).await?;
+    let disabled = app(NOW - 30, false).oneshot(request()?).await?;
+    db.close().await?;
+
+    assert_eq!(fresh.status(), StatusCode::OK);
+    assert_eq!(empty.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(disabled.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(populated.status(), StatusCode::OK);
+    let body = to_bytes(populated.into_body(), 64 * 1024).await?;
+    assert!(std::str::from_utf8(&body)?.contains("Aldric Guild"));
+    Ok(())
 }
 
 #[tokio::test]

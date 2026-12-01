@@ -562,7 +562,7 @@ fn filter_options_must_belong_to_the_qualified_catalogue() {
 }
 
 #[tokio::test]
-async fn landing_exposes_the_signed_out_state_even_with_the_feed_disabled() {
+async fn landing_offers_sign_in_only_when_bestiary_and_login_are_enabled() {
     use axum::{
         body::{Body, to_bytes},
         http::{Request, StatusCode, header},
@@ -573,46 +573,69 @@ async fn landing_exposes_the_signed_out_state_even_with_the_feed_disabled() {
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy("postgres://localhost/unused")
         .expect("lazy pool");
-    for places_enabled in [false, true] {
-        let mut registry = oteryn_ui::Registry::default();
-        registry.login = true;
-        registry.section(
-            places_enabled,
-            "wiki-places",
-            "shell-wiki-places",
-            "wiki/places",
-            oteryn_ui::Group::World,
-            false,
-        );
-        let chrome = registry.chrome("en", "/en/atlas/bestiary", oteryn_ui::Account::Anonymous);
-        let response = web::router(
-            pool.clone(),
-            false,
-            Arc::new(Source {
-                owner: Uuid::now_v7(),
-                character: Uuid::now_v7(),
-                observed: 1000,
-                world_observed: 1000,
-            }),
-        )
-        .layer(axum::Extension(chrome))
-        .oneshot(
-            Request::builder()
-                .uri("/en/atlas/bestiary")
-                .body(Body::empty())
-                .expect("request"),
-        )
-        .await
-        .expect("landing");
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.headers()[header::CACHE_CONTROL],
-            "private, no-store"
-        );
-        let body = to_bytes(response.into_body(), 100_000).await.expect("body");
-        let html = std::str::from_utf8(&body).expect("html");
-        assert!(html.contains("href=\"/en/login\""));
-        assert_eq!(html.contains("href=\"/en/wiki/places\""), places_enabled);
+    for lang in ["en", "pl"] {
+        for (enabled, login_mounted, status) in [
+            (true, true, StatusCode::OK),
+            (false, true, StatusCode::SERVICE_UNAVAILABLE),
+            (true, false, StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            for places_enabled in [false, true] {
+                let mut registry = oteryn_ui::Registry::default();
+                registry.login = login_mounted;
+                registry.section(
+                    places_enabled, "wiki-places", "shell-wiki-places", "wiki/places",
+                    oteryn_ui::Group::World, false,
+                );
+                let chrome = registry.chrome(lang, "/en/atlas/bestiary", oteryn_ui::Account::Anonymous);
+            let app = web::router(
+                pool.clone(),
+                enabled,
+                Arc::new(Source {
+                    owner: Uuid::now_v7(),
+                    character: Uuid::now_v7(),
+                    observed: 1000,
+                    world_observed: 1000,
+                }),
+            )
+            .layer(axum::Extension(chrome));
+            let path = format!("/{lang}/atlas/bestiary");
+            let response = app
+                .clone()
+                .oneshot(Request::get(&path).body(Body::empty()).expect("request"))
+                .await
+                .expect("landing");
+            assert_eq!(response.status(), status);
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "private, no-store"
+            );
+            let body = to_bytes(response.into_body(), 100_000).await.expect("body");
+            let html = std::str::from_utf8(&body).expect("html");
+            assert_eq!(
+                html.contains(&format!("href=\"/{lang}/login\"")),
+                enabled && login_mounted
+            );
+            assert_eq!(html.contains(&format!("href=\"/{lang}/wiki/places\"")), places_enabled);
+            if status == StatusCode::SERVICE_UNAVAILABLE {
+                let unavailable = if lang == "en" {
+                    "No supported data is available."
+                } else {
+                    "Brak dostępnych, potwierdzonych danych."
+                };
+                assert!(html.contains(unavailable));
+            }
+
+            let bad = app
+                .oneshot(
+                    Request::get(format!("{path}?invalid=1"))
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("bad query");
+            assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+            }
+        }
     }
 }
 

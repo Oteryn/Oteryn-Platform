@@ -51,6 +51,11 @@ const assert = require('node:assert/strict');
         await page.waitForFunction(() => document.querySelector('.spawn-panel>p')?.textContent.includes(': 2;'));
         const groups = page.locator('.spawn-panel>ul').first().locator(':scope >li');
         assert.equal(await groups.count(), 1);
+        const spawnDetails = groups.first().locator('details');
+        await spawnDetails.locator('summary').click();
+        assert.match(await spawnDetails.locator('p').first().textContent(), /^visible;/);
+        assert.equal(await spawnDetails.locator('a[href*="/wiki/creatures/"]').count(), 0);
+        await spawnDetails.locator('summary').click();
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
         const place = page.getByRole('link', { name: labels.place });
         assert.match(await place.getAttribute('href'), /x=100.*y=200.*z=7.*zoom=0/);
@@ -104,8 +109,17 @@ const assert = require('node:assert/strict');
       }
     }
     await page.setViewportSize({ width: 390, height: 900 });
+    const spawnTextPath = '**/atlas/spawns-text/en';
+    await page.route(spawnTextPath, async route => {
+      const response = await route.fetch();
+      await route.fulfill({ response, headers: {...response.headers(), 'x-atlas-wiki-creatures': 'true'} });
+    });
     await page.goto(`${origin}/en/atlas?x=100&y=200&z=7&zoom=0`);
     await page.waitForFunction(() => document.querySelector('.spawn-panel>p')?.textContent.includes(': 2;'));
+    const linkedSpawn = page.locator('.spawn-panel details').first();
+    await linkedSpawn.locator('summary').click();
+    assert.equal(await linkedSpawn.getByRole('link', { name: 'visible' }).first().getAttribute('href'), '/en/wiki/creatures/visible');
+    await page.unroute(spawnTextPath);
     await page.evaluate(() => {
       window.historyThrottleAttempts = 0;
       history.replaceState = () => {
