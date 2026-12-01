@@ -181,6 +181,33 @@ async fn postgres_staff_appeal_queue_pages_only_open_owned_workflows()
             .bind(id).bind(workflow_owner).bind(state).bind(title.trim_start_matches("Appeal ").parse::<i32>()?)
             .execute(&pool).await?;
     }
+    let typed_appeal = Uuid::now_v7();
+    let foreign_typed_appeal = Uuid::now_v7();
+    for (id, workflow_owner) in [(typed_appeal, owner), (foreign_typed_appeal, visitor)] {
+        sqlx::query(
+            "INSERT INTO support_enforcement_decisions
+                 (id, account_id, character_id, profile, revision, local_only, revoked,
+                  effective_at_ms, expires_at_ms, policy_revision, reason_code, public_reason)
+             VALUES ($1, $2, $3, 'MUTE', 1, true, false,
+                     (extract(epoch FROM now()) * 1000)::bigint,
+                     (extract(epoch FROM now() + interval '1 hour') * 1000)::bigint,
+                     1, 1, 'Typed appeal reason')",
+        )
+        .bind(id)
+        .bind(owner)
+        .bind(Uuid::now_v7())
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO support_appeal_workflows
+                 (sanction_id, owner_id, status, message, created_at, typed_enforcement)
+             VALUES ($1, $2, 'requested', 'Player reason', now() - interval '40 seconds', true)",
+        )
+        .bind(id)
+        .bind(workflow_owner)
+        .execute(&pool)
+        .await?;
+    }
     let (appeal_id, title) = rows
         .iter()
         .find(|(_, title)| title == "Appeal 31")
@@ -251,6 +278,12 @@ async fn postgres_staff_appeal_queue_pages_only_open_owned_workflows()
             );
             assert_eq!(second.contains(&link), title == "Appeal 31");
         }
+        let typed_link = format!("/admin/moderation/enforcement/{typed_appeal}");
+        let foreign_typed_link = format!("/admin/moderation/enforcement/{foreign_typed_appeal}");
+        assert!(!first.contains(&typed_link));
+        assert!(second.contains(&typed_link));
+        assert!(!first.contains(&foreign_typed_link));
+        assert!(!second.contains(&foreign_typed_link));
         assert!(second.contains("Appeal under review"));
         assert!(!second.contains("?page=3"));
 
