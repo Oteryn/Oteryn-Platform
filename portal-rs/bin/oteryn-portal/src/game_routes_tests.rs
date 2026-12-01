@@ -884,7 +884,6 @@ async fn global_registry_refuses_analytics_and_public_before_dispatch() -> TestR
         "OTERYN_ADMIN_ANALYTICS_PEER_SAN".into(),
         "game-admin-analytics".into(),
     );
-    values.insert(PUBLIC_IDENTITY.into(), "game-admin-analytics".into());
     let analytics = oteryn_admin::analytics::router(
         pool()?,
         oteryn_admin::analytics::Config {
@@ -912,7 +911,30 @@ async fn global_registry_refuses_analytics_and_public_before_dispatch() -> TestR
         StatusCode::BAD_REQUEST,
         "the independent analytics guard would accept this overlapping identity"
     );
+    let configuration = Configuration::new(values.clone())?;
+    assert!(configuration.identities_valid());
+    let app = mount(
+        analytics.clone(),
+        pool()?,
+        oteryn_core::Environment::Testing,
+        configuration,
+    )
+    .await;
+    let path = "/internal/v1/admin-analytics/page";
+    assert_eq!(
+        call(&app, "game-admin-analytics", path, "not json")
+            .await?
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        call(&app, PUBLIC, path, "not json").await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    values.insert(PUBLIC_IDENTITY.into(), "game-admin-analytics".into());
     let configuration = Configuration::new(values)?;
+    assert!(!configuration.identities_valid());
     let app = mount(
         analytics,
         pool()?,

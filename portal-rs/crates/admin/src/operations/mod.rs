@@ -21,6 +21,10 @@ type Rows = Vec<Vec<String>>;
 #[derive(Clone, Copy, Debug)]
 pub struct InternalListenerRunning(pub bool);
 
+/// Whether the shared internal routing registry accepted its identity configuration.
+#[derive(Clone, Copy, Debug)]
+pub struct InternalRoutingAccepted(pub bool);
+
 /// Availability of an export with its required password-confirmation route.
 #[derive(Clone, Copy, Debug)]
 pub struct AccountExportReachable(pub bool);
@@ -433,14 +437,16 @@ fn flag_rows(enabled: impl Fn(&str) -> bool) -> Rows {
 async fn effective_flags(
     Extension(ingest): Extension<IngestAvailability>,
     listener: Option<Extension<InternalListenerRunning>>,
+    routing: Option<Extension<InternalRoutingAccepted>>,
     export: Option<Extension<AccountExportReachable>>,
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
     chrome: Option<Extension<oteryn_ui::Chrome>>,
 ) -> ReadResult {
     no_query(raw.as_deref())?;
-    let ingest_available =
-        ingest.0 && matches!(listener, Some(Extension(InternalListenerRunning(true))));
+    let ingest_available = ingest.0
+        && matches!(listener, Some(Extension(InternalListenerRunning(true))))
+        && matches!(routing, Some(Extension(InternalRoutingAccepted(true))));
     Page::new(
         web::page_language(&headers, chrome.as_deref()),
         "ops-flags",
