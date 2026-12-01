@@ -487,6 +487,24 @@ impl StripeProvider {
         if payout.livemode != self.live || payout.status != "paid" {
             return Err(Error::Unavailable);
         }
+        let payout = if payout.automatic && payout.reconciliation_status == "in_progress" {
+            // A checkpoint preserves pagination, but Stripe can finish the
+            // statement before the scan uses this payout. Recheck on every attempt.
+            let refreshed = self
+                .lookup::<Payout>("payouts", &payout.id)
+                .await?
+                .ok_or(Error::Unavailable)?;
+            if refreshed.id != payout.id
+                || refreshed.livemode != self.live
+                || refreshed.status != "paid"
+                || !refreshed.automatic
+            {
+                return Err(Error::Unavailable);
+            }
+            refreshed
+        } else {
+            payout
+        };
         let status = match (payout.automatic, payout.reconciliation_status.as_str()) {
             (false, _) => "manual",
             (true, "completed") => "completed",

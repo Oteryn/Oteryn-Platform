@@ -1083,6 +1083,231 @@ async fn postgres_reconciliation_revisits_old_open_dispute_by_id() -> TestResult
     Ok(())
 }
 
+fn pending_payout() -> Value {
+    json!({
+        "id": "po_resumed", "livemode": false, "amount": 490, "currency": "pln",
+        "status": "paid", "automatic": true, "reconciliation_status": "in_progress",
+        "balance_transaction": "txn_payout"
+    })
+}
+
+#[derive(Default)]
+struct PayoutTransport {
+    stop_at_continuation: Option<Arc<tokio::sync::Notify>>,
+    detail_barrier: Option<tokio::sync::Barrier>,
+    resume: bool,
+    detail: Option<Value>,
+    list_reads: AtomicUsize,
+    statement_reads: AtomicUsize,
+}
+
+impl Transport for PayoutTransport {
+    fn send(&self, request: Request<String>) -> Reply<'_> {
+        Box::pin(async move {
+            assert_eq!(request.method(), "GET");
+            assert!(request.body().is_empty());
+            assert!(request.headers()["authorization"].is_sensitive());
+            let query: BTreeMap<_, _> =
+                form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes()).collect();
+            let empty = json!({"data": [], "has_more": false});
+            let reply = match request.uri().path() {
+                "/v1/account" => json!({"id": MERCHANT}),
+                "/v1/charges" | "/v1/refunds" | "/v1/disputes" => empty,
+                "/v1/payouts" if query.contains_key("starting_after") => {
+                    assert_eq!(query["starting_after"], "po_resumed");
+                    if let Some(stopped) = &self.stop_at_continuation {
+                        stopped.notify_one();
+                        return std::future::pending().await;
+                    }
+                    empty
+                }
+                "/v1/payouts" => {
+                    assert!(!self.resume, "worker must reuse the saved payout page");
+                    assert_eq!(query["status"], "paid");
+                    self.list_reads.fetch_add(1, Ordering::Relaxed);
+                    json!({"data": [pending_payout()], "has_more": self.stop_at_continuation.is_some()})
+                }
+                "/v1/payouts/po_resumed" => {
+                    if let Some(barrier) = &self.detail_barrier {
+                        barrier.wait().await;
+                    }
+                    self.detail.clone().ok_or(Error::NotFound)?
+                }
+                "/v1/balance_transactions" => {
+                    assert_eq!(query["payout"], "po_resumed");
+                    self.statement_reads.fetch_add(1, Ordering::Relaxed);
+                    json!({"data": [
+                        {"id": "txn_capture", "amount": 499, "fee": 9, "net": 490, "currency": "pln"},
+                        {"id": "txn_payout", "amount": -490, "fee": 0, "net": -490, "currency": "pln"}
+                    ], "has_more": false})
+                }
+                _ => return Err(Error::InvalidInput),
+            };
+            serde_json::to_vec(&reply).map_err(|_| Error::Unavailable)
+        })
+    }
+}
+
+#[tokio::test]
+async fn postgres_reconciliation_resumes_payout_with_completed_statement() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = reconciliation_database().await?;
+    let stopped = Arc::new(tokio::sync::Notify::new());
+    let first = Reconciliation(mock_provider(
+        pool.clone(),
+        Arc::new(PayoutTransport {
+            stop_at_continuation: Some(stopped.clone()),
+            ..PayoutTransport::default()
+        }),
+    ));
+    tokio::select! {
+        result = first.clean() => panic!("worker finished before payout checkpoint: {result:?}"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(5), stopped.notified()) => result?,
+    }
+    let start: OffsetDateTime = sqlx::query_scalar(
+        "SELECT window_start FROM stripe_reconciliation_pages
+         WHERE resource LIKE 'payouts?%' AND page->'data'->0->>'reconciliation_status'='in_progress'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM payment_reconciliation_runs")
+            .fetch_one(&pool)
+            .await?,
+        0
+    );
+
+    let restarted_pool = pool
+        .options()
+        .clone()
+        .connect_with((*pool.connect_options()).clone())
+        .await?;
+    pool.close().await;
+    let pool = restarted_pool;
+    let mut completed = pending_payout();
+    completed["reconciliation_status"] = json!("completed");
+    let transport = Arc::new(PayoutTransport {
+        resume: true,
+        detail: Some(completed),
+        detail_barrier: Some(tokio::sync::Barrier::new(2)),
+        ..PayoutTransport::default()
+    });
+    let worker = Reconciliation(mock_provider(pool.clone(), transport.clone()));
+    let replica = Reconciliation(mock_provider(pool.clone(), transport.clone()));
+    let (left, right) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(worker.clean(), replica.clean())
+    })
+    .await?;
+    left.map_err(std::io::Error::other)?;
+    right.map_err(std::io::Error::other)?;
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM payment_reconciliation_runs WHERE window_start=$1),
+                (SELECT count(*) FROM payment_reconciliation_discrepancies),
+                (SELECT count(*) FROM audit_log
+                 WHERE action='stripe.payment_reconciliation.completed'
+                   AND after @> '{\"provider_records\":1,\"discrepancies\":0}')",
+    )
+    .bind(start)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(counts, (1, 0, 1));
+    let statement_reads = transport.statement_reads.load(Ordering::Relaxed);
+    assert!(statement_reads > 0);
+
+    worker
+        .scan(Window {
+            start,
+            end: start + Duration::days(3),
+        })
+        .await?;
+    assert_eq!(
+        transport.statement_reads.load(Ordering::Relaxed),
+        statement_reads
+    );
+    pool.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_reconciliation_refuses_invalid_payout_refresh_and_reports_still_pending()
+-> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = reconciliation_database().await?;
+    let worker = |detail| {
+        Reconciliation(mock_provider(
+            pool.clone(),
+            Arc::new(PayoutTransport {
+                detail,
+                ..PayoutTransport::default()
+            }),
+        ))
+    };
+    for (field, value) in [
+        ("id", json!("po_other")),
+        ("livemode", json!(true)),
+        ("status", json!("failed")),
+        ("automatic", json!(false)),
+        ("reconciliation_status", json!("unknown")),
+    ] {
+        let mut wrong = pending_payout();
+        wrong[field] = value;
+        assert_eq!(
+            worker(Some(wrong)).clean().await,
+            Err(Error::Unavailable.to_string())
+        );
+    }
+    assert_eq!(
+        worker(None).clean().await,
+        Err(Error::Unavailable.to_string())
+    );
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM payment_reconciliation_runs),
+                (SELECT count(*) FROM payment_reconciliation_discrepancies)",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(counts, (0, 0));
+
+    sqlx::query(
+        "UPDATE stripe_reconciliation_pages SET observed_at=clock_timestamp()-interval '7 hours'
+         WHERE resource LIKE 'payouts?%'",
+    )
+    .execute(&pool)
+    .await?;
+    let transport = Arc::new(PayoutTransport {
+        detail: Some(pending_payout()),
+        ..PayoutTransport::default()
+    });
+    Reconciliation(mock_provider(pool.clone(), transport.clone()))
+        .clean()
+        .await
+        .map_err(std::io::Error::other)?;
+    assert_eq!(transport.list_reads.load(Ordering::Relaxed), 1);
+    assert_eq!(transport.statement_reads.load(Ordering::Relaxed), 0);
+    let findings: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT reference,reason,provider_evidence->'fact'->>'status'
+         FROM payment_reconciliation_discrepancies",
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        findings,
+        [(
+            "po_resumed".into(),
+            "payout_unverifiable".into(),
+            "in_progress".into()
+        )]
+    );
+    pool.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
+    Ok(())
+}
+
 fn mock_provider(pool: PgPool, transport: Arc<impl Transport + 'static>) -> StripeProvider {
     StripeProvider {
         pool,
