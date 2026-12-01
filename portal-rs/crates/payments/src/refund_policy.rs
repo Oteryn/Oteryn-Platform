@@ -85,7 +85,7 @@ pub struct Dispatch {
 
 enum StripePost {
     Retry,
-    FirstAttempt,
+    Recovery,
     ReadOnly,
 }
 
@@ -314,19 +314,23 @@ impl Dispatch {
         let mut tagged = true;
         let mut may_post = send && !matches!(post, StripePost::ReadOnly);
         if self.stripe.is_some() {
-            // Only normal delivery can retry a prior POST within the key
-            // window. Preserve the original metadata for historical attempts.
-            let attempted: Option<(bool, bool)> = sqlx::query_as(
+            // Recovery can retry attempts it started within the original key
+            // window. Older audit rows lack that provenance. Preserve the
+            // original Stripe metadata for every retry.
+            let attempted: Option<(bool, bool, bool)> = sqlx::query_as(
                 "SELECT created_at > clock_timestamp() - interval '23 hours',
-                        COALESCE(after->>'tagged' = 'true',false)
+                        COALESCE(after->>'tagged' = 'true',false),
+                        COALESCE(after->'recovery_started' = 'true'::jsonb,false)
                  FROM audit_log WHERE request_id=$1 AND action='coin_purchase.refund_attempted'",
             )
             .bind(refund.request_id)
             .fetch_optional(&mut *tx)
             .await?;
             match attempted {
-                Some((within_window, recorded_tag)) => {
-                    may_post &= matches!(post, StripePost::Retry) && within_window;
+                Some((within_window, recorded_tag, recovery_started)) => {
+                    may_post &= within_window
+                        && (matches!(post, StripePost::Retry)
+                            || (matches!(post, StripePost::Recovery) && recovery_started));
                     tagged = recorded_tag;
                 }
                 None if may_post => {
@@ -337,7 +341,7 @@ impl Dispatch {
                         &refund.order.to_string(),
                         refund.request_id,
                         Value::Null,
-                        json!({"tagged": tagged}),
+                        json!({"tagged": tagged, "recovery_started": matches!(post, StripePost::Recovery)}),
                     )
                     .await?;
                 }
@@ -680,8 +684,8 @@ impl Dispatch {
         let Some(stripe) = &self.stripe else {
             return Ok(());
         };
-        // Back off before releasing the claim. Recovery may send the first
-        // POST for the booking, but never resets the existing POST budget.
+        // Back off before releasing the claim. Any replay of a recovery POST
+        // uses the window measured from the original audit row.
         let job: Option<(Uuid, Uuid, String)> = sqlx::query_as(
             "WITH due AS (
                  SELECT j.id,o.id AS order_id FROM outbox j
@@ -713,7 +717,7 @@ impl Dispatch {
             return Err(Error::InvalidInput);
         }
         let post = if self.recovery_post_enabled {
-            StripePost::FirstAttempt
+            StripePost::Recovery
         } else {
             StripePost::ReadOnly
         };
