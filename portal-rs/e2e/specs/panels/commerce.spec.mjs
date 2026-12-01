@@ -252,10 +252,10 @@ test('payment review supports scoped search, reconciliation, and four-eyes refun
       await query("INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state) VALUES($1,$2,'test',$3,250,'EUR',$4)",
         [reversed, account, `test-${reversed}`, state]);
       await query("INSERT INTO invoices(id,intent_id,account_id,amount,currency) VALUES($1,$2,$3,250,'EUR')", [invoice, reversed, account]);
-      await query("INSERT INTO coin_purchase_quotes(id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at) VALUES($1,$2,$3,25,250,'EUR',3,'test',now())",
+      await query("INSERT INTO coin_purchase_quotes(id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at) VALUES($1,$2,$3,25,250,'EUR',3,'testing',now())",
         [quote, account, packageId]);
       await query(`INSERT INTO coin_purchase_orders(id,payer_account_id,request_id,quote_id,package_id,coins,minor_units,currency,exponent,environment,payment_intent_id,state,receipt_id,review_required,code)
-        VALUES($1,$2,$3,$4,$5,25,250,'EUR',3,'test',$6,$7,$8,$9,'review')`,
+        VALUES($1,$2,$3,$4,$5,25,250,'EUR',3,'testing',$6,$7,$8,$9,'review')`,
         [order, account, uuid7(), quote, packageId, reversed, state === 'succeeded' ? 'paid' : state,
           invoice, state !== 'succeeded']);
       if (state !== 'succeeded') {
@@ -265,21 +265,78 @@ test('payment review supports scoped search, reconciliation, and four-eyes refun
       return {reversed, order};
     }
     const nativeRefund = await createCoinOrder('succeeded');
+    // Seed the paid lot. The staff approval must book the debit and enqueue its job.
+    await query(`WITH wallet AS (
+        INSERT INTO wallet_accounts(account_id) VALUES($1) RETURNING account_id
+      ), credit AS (
+        INSERT INTO wallet_operations(id,kind,account_id,amount)
+        SELECT $2,'top_up',account_id,25 FROM wallet RETURNING id,account_id,amount
+      ), entry AS (
+        INSERT INTO wallet_entries(id,operation_id,account_id,available_delta,reserved_delta)
+        SELECT uuidv7(),id,account_id,amount,0 FROM credit
+      )
+      INSERT INTO wallet_purchase_lots(purchase_id,account_id,credit_operation_id,provider,capture_id,
+        method_code,sandbox,purchased_at,matures_at,hold_days,policy_revision,credited,remaining)
+      SELECT $3,account_id,id,'test',id::text,'test:sandbox',true,now(),now(),0,'fixture',amount,amount
+      FROM credit`, [account, nativeRefund.reversed, nativeRefund.order]);
     const refundOperation = uuid7();
-    await query(`INSERT INTO commerce_operations(id,actor_id,target_id,command,reason_sha256,requires_approval,review)
-      VALUES($1,$2,$3,'{"kind":"refund_coins","coins":25}',repeat('a',64),true,'{"amount":250,"currency":"EUR"}')`,
-      [refundOperation, reviewerId, nativeRefund.reversed]);
+    const nativeRequest = '/admin/commerce/refund-coins';
+    const nativeFields = {
+      _csrf: csrf, target: nativeRefund.reversed, request_id: refundOperation, amount: '25', reason: 'refund_requested',
+    };
+    await csrfRejected(admin, nativeRequest, nativeFields);
+    await post(admin, nativeRequest, {...nativeFields, amount: '0'}, 422);
+    await post(page, nativeRequest, {...nativeFields, _csrf: refusedCsrf}, 403);
+    await post(admin, nativeRequest, nativeFields, 303);
     await open(admin, `${base}&id=${nativeRefund.reversed}`);
     await expect(admin.locator('main')).toContainText(lang === 'pl' ? 'Oczekuje na drugą osobę zatwierdzającą' : 'Awaiting second reviewer');
     const exactVersion = await admin.locator('input[name=version]').inputValue();
-    await query(`INSERT INTO outbox(kind,idempotency_key,state,attempts,payload)
-      VALUES('payments.coin_refund',$1,'dead',3,jsonb_build_object('order',$1::text,'intent',$2::uuid,
-        'request_id',$3::uuid,'coins',25,'amount',jsonb_build_object('minor_units',250,'currency','EUR')))`,
-      [nativeRefund.order, nativeRefund.reversed, refundOperation]);
+    const nativeApproval = `/admin/commerce/approvals/${refundOperation}`;
+    const nativeDecision = {reason: 'refund_verified', _csrf: reviewerCsrf};
+    await open(second, '/admin/commerce');
+    await csrfRejected(second, nativeApproval, nativeDecision);
+    await post(admin, nativeApproval, {...nativeDecision, _csrf: csrf}, 403);
+    // Defer only this order's new job before it can be claimed by the separate worker.
+    expect(nativeRefund.order).toMatch(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+    const schedule = `coin_refund_${nativeRefund.order.replaceAll('-', '')}`;
+    let queuedVersion;
+    try {
+      await query(`
+        CREATE FUNCTION ${schedule}() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          NEW.run_after := 'infinity'::timestamptz;
+          RETURN NEW;
+        END;
+        $$;
+        CREATE TRIGGER ${schedule} BEFORE INSERT ON outbox FOR EACH ROW
+        WHEN (NEW.kind='payments.coin_refund' AND NEW.idempotency_key='${nativeRefund.order}')
+        EXECUTE FUNCTION ${schedule}();
+      `);
+      await post(second, nativeApproval, nativeDecision, 303);
+      await post(second, nativeApproval, nativeDecision, 303);
+      await open(admin, `${base}&id=${nativeRefund.reversed}`);
+      queuedVersion = await admin.locator('input[name=version]').inputValue();
+      await open(admin, `${base}&queue=true`);
+      await expect(admin.getByRole('link', {name: nativeRefund.reversed})).toHaveCount(0);
+      expect(await query(`UPDATE outbox AS job
+        SET state='dead',attempts=job.max_attempts,run_after=now(),updated_at=now()
+        FROM wallet_operations AS booking JOIN wallet_lot_allocations AS allocation
+          ON allocation.operation_id=booking.id
+        WHERE job.kind='payments.coin_refund' AND job.idempotency_key=$1::uuid::text
+          AND job.state='pending' AND job.attempts=0
+          AND job.payload->>'request_id'=booking.id::text AND allocation.purchase_id=$1::uuid
+          AND booking.id=$2 AND booking.account_id=$3 AND booking.reason='coin-purchase-refund'
+        RETURNING booking.amount::int AS debit, allocation.coins::int AS coins`,
+      [nativeRefund.order, refundOperation, account])).toEqual([{debit: -25, coins: 25}]);
+    } finally {
+      await query(`DROP TRIGGER IF EXISTS ${schedule} ON outbox; DROP FUNCTION IF EXISTS ${schedule}();`);
+    }
     await open(admin, `${base}&queue=true`);
     await admin.getByRole('link', {name: nativeRefund.reversed}).click();
     await expect(admin.locator('main')).toContainText(lang === 'pl' ? 'Wyczerpano próby przekazania zwrotu operatorowi' : 'Provider delivery attempts exhausted');
-    expect(await admin.locator('input[name=version]').inputValue()).not.toBe(exactVersion);
+    const exhaustedVersion = await admin.locator('input[name=version]').inputValue();
+    expect(exhaustedVersion).not.toBe(exactVersion);
+    expect(exhaustedVersion).not.toBe(queuedVersion);
     const firstReversal = await createCoinOrder(state);
     const {reversed, order} = await createCoinOrder(state);
     const [{hold_id: hold}] = await query("INSERT INTO coin_purchase_holds(account_id,order_id,reason) VALUES($1,$2,'reversal_insufficient_balance') RETURNING hold_id", [account, firstReversal.order]);
