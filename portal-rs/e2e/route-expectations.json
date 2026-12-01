@@ -1588,8 +1588,8 @@
     "route": "/{lang}/account/journal/reports/email",
     "actor": "player",
     "method": "POST",
-    "status": 403,
-    "reason": "missing CSRF is refused before mutation"
+    "status": 204,
+    "reason": "valid opt-in persists with SMTP delivery configured"
   },
   {
     "crate": "stats",
@@ -2542,5 +2542,384 @@
     "method": "GET",
     "status": 503,
     "reason": "authority or projection unavailable"
+  },
+  {
+    "crate": "atlas",
+    "route": "/{lang}/atlas/bestiary",
+    "actor": "player",
+    "method": "GET",
+    "status": 503,
+    "reason": "signed-in character evidence is unavailable"
+  },
+  {
+    "crate": "atlas",
+    "route": "/{lang}/atlas/bestiary",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "guest can see the sign-in entry point"
+  },
+  {
+    "crate": "atlas",
+    "route": "/{lang}/atlas/{floor}/{x}/{y}",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 503,
+    "reason": "no map publication in the cold fixture"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/hunts/journal/{character}",
+    "actor": "player",
+    "method": "GET",
+    "status": 503,
+    "reason": "qualified hunt source is unavailable"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/admin/hunt-journal",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "staff can view hunt journal configuration"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/admin/hunt-journal",
+    "actor": "player-mfa",
+    "method": "GET",
+    "status": 403,
+    "reason": "authenticated MFA player lacks the staff permission"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal",
+    "actor": "player",
+    "method": "GET",
+    "status": 200,
+    "reason": "planner loads without qualified producer observations"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal",
+    "actor": "player",
+    "method": "POST",
+    "status": 403,
+    "reason": "missing CSRF is refused before mutation"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal/goals/{goal}",
+    "actor": "player",
+    "method": "POST",
+    "status": 403,
+    "reason": "missing CSRF is refused before mutation"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal/status",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "staff with MFA can see producer status"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal/status",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "player lacks the staff grant"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal/items",
+    "actor": "player",
+    "method": "GET",
+    "status": 200,
+    "reason": "item journal shows readiness without a game feed"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal/reminders",
+    "actor": "player",
+    "method": "GET",
+    "status": 200,
+    "reason": "local VAPID configuration exposes subscription settings"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal/reminders",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 303,
+    "reason": "anonymous request is redirected to localized login",
+    "loginRedirect": true
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal/reminders",
+    "actor": "player",
+    "method": "POST",
+    "status": 403,
+    "reason": "missing CSRF is refused before mutation",
+    "json": true
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal/reminders",
+    "actor": "player",
+    "method": "DELETE",
+    "status": 403,
+    "reason": "missing CSRF is refused before mutation",
+    "json": true
+  },
+  {
+    "crate": "playerdata",
+    "route": "/journal-reminders/worker.js",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "local reminder profile serves the JavaScript worker"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal/reports/weekly-note",
+    "actor": "player",
+    "method": "GET",
+    "status": 200,
+    "reason": "private weekly-note editor"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal/reports/weekly-note",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 303,
+    "reason": "anonymous request is redirected to localized login",
+    "loginRedirect": true
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal/reports/weekly-note",
+    "actor": "player",
+    "method": "POST",
+    "status": 403,
+    "reason": "missing CSRF is refused before mutation"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal/reports/weekly-note/export",
+    "actor": "player",
+    "method": "GET",
+    "status": 200,
+    "reason": "owner receives the private JSON download"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal/reports/weekly-note/export",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 303,
+    "reason": "anonymous request is redirected to localized login",
+    "loginRedirect": true
+  },
+  {
+    "crate": "wiki",
+    "route": "/admin/wiki/game-evidence",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "staff can see Game evidence readiness"
+  },
+  {
+    "crate": "wiki",
+    "route": "/admin/wiki/game-evidence",
+    "actor": "player-mfa",
+    "method": "GET",
+    "status": 403,
+    "reason": "authenticated MFA player lacks the staff permission"
+  },
+  {
+    "crate": "atlas",
+    "route": "/atlas/private-markers",
+    "actor": "player",
+    "method": "POST",
+    "status": 403,
+    "reason": "missing CSRF is refused before mutation",
+    "json": true
+  },
+  {
+    "crate": "bazaar",
+    "route": "/{lang}/account/bazaar/{listing}/promote",
+    "actor": "player",
+    "method": "POST",
+    "status": 403,
+    "reason": "missing CSRF is refused before mutation"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/atlas/places/participation",
+    "actor": "player",
+    "method": "POST",
+    "status": 403,
+    "reason": "missing CSRF is refused before mutation"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal/reports/notes",
+    "actor": "player",
+    "method": "POST",
+    "status": 403,
+    "reason": "missing CSRF is refused before mutation"
+  },
+  {
+    "crate": "wiki",
+    "route": "/admin/wiki/articles",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "missing CSRF is refused before mutation"
+  },
+  {
+    "crate": "world",
+    "route": "/admin/world",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "missing CSRF is refused before mutation"
+  },
+  {
+    "crate": "world",
+    "route": "/admin/world/catalog/authorize",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "missing CSRF is refused before mutation"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/hunts/{id}/share",
+    "actor": "player",
+    "method": "POST",
+    "status": 503,
+    "reason": "G-9 v1 disables sharing writes"
+  },
+  {
+    "crate": "atlas",
+    "route": "/{lang}/atlas/{floor}/{x}/{y}",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 404,
+    "reason": "feature-off profile leaves the route unmounted",
+    "profile": "feature-off"
+  },
+  {
+    "crate": "atlas",
+    "route": "/{lang}/atlas/bestiary/{character}",
+    "actor": "player",
+    "method": "GET",
+    "status": 404,
+    "reason": "feature-off profile leaves the route unmounted",
+    "profile": "feature-off"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal/reminders",
+    "actor": "player",
+    "method": "GET",
+    "status": 404,
+    "reason": "feature-off profile leaves the route unmounted",
+    "profile": "feature-off"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal/reminders",
+    "actor": "player",
+    "method": "POST",
+    "status": 404,
+    "reason": "feature-off profile leaves the route unmounted",
+    "profile": "feature-off"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal/reminders",
+    "actor": "player",
+    "method": "DELETE",
+    "status": 404,
+    "reason": "feature-off profile leaves the route unmounted",
+    "profile": "feature-off"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/journal-reminders/worker.js",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 404,
+    "reason": "feature-off profile leaves the route unmounted",
+    "profile": "feature-off"
+  },
+  {
+    "crate": "world",
+    "route": "/admin/world",
+    "actor": "staff",
+    "method": "GET",
+    "status": 404,
+    "reason": "feature-off profile leaves the route unmounted",
+    "profile": "feature-off"
+  },
+  {
+    "crate": "world",
+    "route": "/admin/world",
+    "actor": "staff",
+    "method": "POST",
+    "status": 404,
+    "reason": "feature-off profile leaves the route unmounted",
+    "profile": "feature-off"
+  },
+  {
+    "crate": "world",
+    "route": "/admin/world/catalog/authorize",
+    "actor": "staff",
+    "method": "POST",
+    "status": 404,
+    "reason": "feature-off profile leaves the route unmounted",
+    "profile": "feature-off"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal/reports/email",
+    "actor": "player",
+    "method": "POST",
+    "status": 503,
+    "reason": "disabled delivery refuses opt-in with a valid session and token",
+    "profile": "feature-off"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/hunts/journal/{character}",
+    "actor": "player",
+    "method": "GET",
+    "status": 503,
+    "reason": "hunts refuses requests while disabled",
+    "profile": "feature-off"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/atlas/places/participation",
+    "actor": "player",
+    "method": "GET",
+    "status": 503,
+    "reason": "places aggregation refuses requests while disabled",
+    "profile": "feature-off"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/atlas/places/participation",
+    "actor": "player",
+    "method": "POST",
+    "status": 503,
+    "reason": "places aggregation refuses requests while disabled",
+    "profile": "feature-off"
   }
 ]

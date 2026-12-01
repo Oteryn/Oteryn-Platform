@@ -47,6 +47,7 @@ export async function csrfRejected(page, action, fields={}) {
   }
   const response=await page.request.post(target.href,{...payload,headers:{origin:new URL(page.url()).origin},maxRedirects:0});
   expect(response.status(), `missing authorization token: ${target.pathname}`).toBe(signedMail?422:403);
+  return response.status();
 }
 export async function submit(page, selector='main form', values={}) {
   const form=page.locator(selector).first();

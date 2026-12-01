@@ -8,10 +8,6 @@ export function isHome(page) {
 }
 
 const registry = JSON.parse(fs.readFileSync(new URL('./inventory.json', import.meta.url), 'utf8')).sections;
-const additionalDestinations = [
-  '/account/security/email', '/account/privacy/delete', '/account/privacy/export',
-  '/account/dashboard', '/account/journal', '/account/badges', '/atlas/bestiary', '/wiki/places',
-];
 const shellLinks = 'header#portal-header a, #podglad-konta a, footer.foot a';
 const pathKey = path => path.replace(/^\/(pl|en)(?=\/|$)/, '').replace(/\/$/, '');
 
@@ -24,7 +20,7 @@ async function assertModuleNavigation(page) {
   const destinations = await page.locator(shellLinks).evaluateAll(nodes => nodes.map(n => n.pathname));
   const available = new Set(destinations.map(pathKey));
   const current = pathKey(new URL(page.url()).pathname);
-  const matches = [...registry.map(s => '/' + s.path.replace(/^\//, '')), ...additionalDestinations].map(pathKey)
+  const matches = registry.map(s => pathKey('/' + s.path.replace(/^\//, '')))
     .filter(path => available.has(path) && (current === path || current.startsWith(path + '/')))
     .sort((a, b) => b.length - a.length);
   if (matches.length) {
@@ -32,7 +28,7 @@ async function assertModuleNavigation(page) {
   }
 }
 
-export async function assertShell(page, {accessibility=true,status=200}={}) {
+export async function assertShell(page, {accessibility=true,status=200,coverage}={}) {
   const home = isHome(page);
   if (home) {
     await expect(page.locator('header a.om-brand')).toHaveAttribute('aria-current','page');
@@ -51,9 +47,17 @@ export async function assertShell(page, {accessibility=true,status=200}={}) {
   expect(focus,'visible keyboard focus').toBe(true);
   await page.keyboard.press('Enter');
   await expect(page.locator('#main'),'skip link reaches the framed page content').toBeFocused();
-  for(const form of await page.locator('form[method=post i]').evaluateAll(nodes=>nodes.map(f=>({action:f.getAttribute('action')||location.pathname,fields:Object.fromEntries(new FormData(f))})))) {
+  const forms = await page.locator('form[method=post i]').evaluateAll(nodes =>
+    nodes.map(f => ({action: f.action, fields: Object.fromEntries(new FormData(f))})));
+  const actions = forms.map(form => new URL(form.action).pathname.replace(/^\/(pl|en)(?=\/)/, '/{lang}'));
+  for (const action of coverage?.forms ?? []) expect(actions, 'expected rendered POST form').toContain(action);
+  for (const [index, form] of forms.entries()) {
     const {csrfRejected}=await import('./helpers.mjs');
-    await csrfRejected(page,form.action,form.fields);
+    const refusal = await csrfRejected(page,form.action,form.fields);
+    if (coverage) await test.info().attach('form-csrf', {
+      body: JSON.stringify({method:'POST',action:actions[index],actor:coverage.actor,profile:coverage.profile,status:refusal}),
+      contentType:'application/json',
+    });
   }
   const links=await page.locator('main a[href], footer a[hreflang]').evaluateAll(nodes=>nodes.map(n=>({href:n.getAttribute('href'),language:n.hasAttribute('hreflang')})).filter(n=>n.href.startsWith('/')&&!n.href.startsWith('//')));
   for(const link of links) {

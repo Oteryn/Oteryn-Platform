@@ -28,6 +28,7 @@ const admin=new pg.Client({connectionString:adminURL});await admin.connect();
 for(const name of [dbName,testName]) await admin.query(`CREATE DATABASE "${name}"`);
 const databaseURL=name=>{const url=new URL(adminURL);url.pathname=`/${name}`;return url.toString();};
 const env={...process.env};
+const {privateKey:vapid}=crypto.generateKeyPairSync('ec',{namedCurve:'prime256v1'});
 function walk(directory){return fs.readdirSync(directory,{withFileTypes:true}).flatMap(e=>e.isDirectory()?walk(path.join(directory,e.name)):[path.join(directory,e.name)]);}
 for(const file of [...walk(path.join(root,'crates')),...walk(path.join(root,'bin'))].filter(p=>p.endsWith('.rs'))){
  for(const [,key] of fs.readFileSync(file,'utf8').matchAll(/"([A-Z][A-Z0-9_]+_ENABLED)"/g)) env[key]='true';
@@ -51,6 +52,8 @@ Object.assign(env,{
  OTERYN_STATIC_DIR:path.join(root,'static'),OTERYN_DATABASE_URL:databaseURL(dbName),PORTAL_E2E_DATABASE_URL:databaseURL(dbName),PORTAL_TEST_DATABASE_URL:databaseURL(testName),
  OTERYN_SMTP_HOST:'localhost',OTERYN_SMTP_USERNAME:'local',OTERYN_SMTP_PASSWORD:crypto.randomBytes(24).toString('hex'),OTERYN_MAIL_FROM:'portal@local.test',OTERYN_SMTP_FROM:'portal@local.test',
  OTERYN_WEBAUTHN_RP_ID:'localhost',OTERYN_MFA_KEY:crypto.randomBytes(32).toString('hex'),OTERYN_RESET_DELIVERY_KEY:crypto.randomBytes(32).toString('hex'),
+ OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY:'smtp',
+ OTERYN_JOURNAL_PUSH_VAPID_PRIVATE_KEY:vapid.export({format:'jwk'}).d,
  OTERYN_NOTIFY_UNSUBSCRIBE_KEY:crypto.randomBytes(32).toString('hex'),OTERYN_NOTIFY_UNSUBSCRIBE_URL:'https://localhost:18443/en/unsubscribe',
  OTERYN_ACTIVE_CHARACTER_LIMIT:'10',OTERYN_TOTAL_CHARACTER_LIMIT:'20',OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY:characterSourceAuthority,PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY:characterSourceAuthority,OTERYN_LCFA_SOURCE_AUTHORITY:characterSourceAuthority,OTERYN_ACCOUNT_CHARACTERS_AUTHORITY:characterSourceAuthority,
  PORTAL_PUBLIC_PROJECTIONS_AUTHORITY:'e2e-local',PORTAL_PUBLIC_PROJECTIONS_SAN:'e2e-local',PORTAL_WORLD_DAILY_WORLDS:'019b0760-0000-7000-8000-000000000001',PORTAL_ATLAS_DELIVERY_ENABLED:'1',PORTAL_WORLD_ENABLED:'1',
@@ -141,6 +144,11 @@ await bazaarSeed.query("UPDATE referral_campaign_settings SET enabled=true WHERE
 await bazaarSeed.end();
 const bazaarGame=startBazaarProducer({...bazaarConfig,publishCharacter:gameProducer.publishCharacter});
 const tls={key:fs.readFileSync(`${scratch}/key.pem`),cert:fs.readFileSync(`${scratch}/cert.pem`)};
+// Chromium's service worker fetch does not inherit Playwright's HTTPS
+// override. Trust only this disposable HTTPS proxy's public key.
+env.PORTAL_E2E_HTTPS_SPKI=crypto.createHash('sha256')
+ .update(new crypto.X509Certificate(tls.cert).publicKey.export({type:'spki',format:'der'}))
+ .digest('base64');
 const messages=[];
 const smtp=new SMTPServer({...tls,secure:true,onAuth(auth,session,callback){callback(null,{user:'local'});},onData(stream,session,callback){let raw='';stream.on('data',chunk=>raw+=chunk);stream.on('end',()=>{messages.push({to:session.envelope.rcptTo.map(r=>r.address),raw});callback();});}});
 smtp.on('error',error=>console.error('Local SMTP error:',error.code));
@@ -167,6 +175,21 @@ const proxy=https.createServer({...tls,keepAliveTimeout:120_000},(req,res)=>{
 });
 proxy.listen(18443,'127.0.0.1');
 const children=['serve','worker'].map(role=>spawn(binary,[role],{cwd:root,env,stdio:['ignore',fs.openSync(`${scratch}/${role}.log`,'a'),fs.openSync(`${scratch}/${role}.log`,'a')]}));
+// A second loopback listener exercises disabled features against the same
+// accounts and persisted preferences with no producers or worker attached.
+const disabledEnv=Object.fromEntries([
+ 'PATH', 'OTERYN_ENV', 'OTERYN_DATABASE_URL', 'OTERYN_PUBLIC_ORIGIN', 'OTERYN_STATIC_DIR',
+ 'OTERYN_ACCOUNT_LOGIN', 'OTERYN_ACCOUNT_MFA', 'OTERYN_ACCOUNT_CREDENTIALS', 'OTERYN_MFA_KEY',
+ 'OTERYN_ADMIN_HOST', 'OTERYN_ADMIN_PANEL', 'OTERYN_JOURNAL_REPORTS_ENABLED',
+ 'OTERYN_NOTIFY_UNSUBSCRIBE_KEY', 'OTERYN_NOTIFY_UNSUBSCRIBE_URL',
+].map(key=>[key,env[key]]).filter(([,value])=>value!==undefined));
+Object.assign(disabledEnv,{
+ OTERYN_BIND:'127.0.0.1:18081', PORTAL_NATIVE_ADMISSION_BIND:'127.0.0.1:0',
+});
+const disabledLog=fs.openSync(`${scratch}/serve-feature-off.log`,'a');
+children.push(spawn(binary,['serve'],{cwd:root,env:disabledEnv,stdio:['ignore',disabledLog,disabledLog]}));
+fs.closeSync(disabledLog);
+env.PORTAL_E2E_FEATURE_OFF_ORIGIN='http://127.0.0.1:18081';
 league.start();
 await gameProducer.start();
 const outbox = startLocalOutbox(scratch, binary);

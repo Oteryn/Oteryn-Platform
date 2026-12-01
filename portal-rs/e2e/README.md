@@ -355,12 +355,11 @@ webhook and outbox replays must leave exactly one classified credit.
 The original flow specs remain. `inventory.py` scans module route declarations,
 expands locale/prefix aliases and records module-owned navigation in startup order.
 `inventory.json` retains sources, flags and methods. `route-expectations.json`
-records the explicit actor, status and refusal reason for each executed route.
-`routes.spec.mjs` exercises every inventory row; `navigation.spec.mjs` checks all
-48 registry destinations, exact group links/labels, current section and keyboard
-and touch activation. `content.spec.mjs` additionally publishes bilingual news,
-events and Wiki articles and exercises media upload/read/delete. `oauth.spec.mjs`
-proves the browser consent/PKCE/refresh path. Staff storage states stay in the
+records the actor, profile, method, status and reason for each matrix case.
+`navigation.spec.mjs` checks the registry destinations, their labels and
+current-page state, plus keyboard and touch activation. The editorial and
+OAuth flow specs also exercise their state changes through the browser.
+Staff storage states stay in the
 private per-run auth directory and are created by the existing admin flow.
 
 Every full HTML destination receives the same framed shell, single h1, working
@@ -376,7 +375,12 @@ After adding or changing a router, from `portal-rs/`:
 python3 e2e/inventory.py
 ```
 
-Review its provisional inventory and update the explicit route expectations.
+Review the provisional inventory and add an expectation for each route method.
+Add separate cases where actors or profiles receive different results. The
+local launcher explicitly selects SMTP delivery using the loopback mail fixture.
+It also starts a feature-off listener against the same disposable database so
+the matrix can check that disabled delivery refuses opt-in and that previously
+stored consent can still be withdrawn.
 Run the complete existing `node run.mjs ... test` command in all four projects.
 Do not select one project for acceptance. After that run, from `portal-rs/e2e/`:
 
@@ -384,9 +388,12 @@ Do not select one project for acceptance. After that run, from `portal-rs/e2e/`:
 node summarize.mjs
 ```
 
-The summarizer writes sanitized qualification.json and COVERAGE.md and fails if
-any route or registry section lacks a passing case in any project, any case was
-skipped/interrupted, any test failed, or any retry occurred. REPORT.md records
+The summarizer rescans source to detect stale inventories. It writes sanitized
+qualification.json and COVERAGE.md and fails if any method, required profile,
+applicable form or registry section lacks passing evidence in any project. A
+skip, interruption, failure or retry also fails qualification. The focused CLI
+regressions can run without services with `node --test e2e/qualification.test.mjs`
+from `portal-rs/`. REPORT.md records
 Rust acceptance and the concrete source fixes. The qualification source digest
 excludes only REPORT.md, qualification.json and COVERAGE.md so that a subsequent
 evidence-only commit can refer to the immutable tested source candidate.
