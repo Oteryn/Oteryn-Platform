@@ -1095,6 +1095,12 @@ async fn typed_decision_publishes_atomically_and_never_backfills() -> TestResult
         current: first,
         terms: rescheduled,
     };
+    assert!(matches!(
+        local
+            .decide_enforcement(context, Uuid::now_v7(), replace)
+            .await,
+        Err(DecisionError::Conflict)
+    ));
     let second = enabled
         .decide_enforcement(context, Uuid::now_v7(), replace)
         .await?;
@@ -1185,15 +1191,18 @@ async fn typed_decision_publishes_atomically_and_never_backfills() -> TestResult
         support::{self, Area, Backend, Command},
         web::PortalIdentity,
     };
-    let staff =
-        crate::tickets::staff::StaffSupport::configured_from(db.pool.clone(), &|key| match key {
+    let staff = crate::tickets::staff::StaffSupport::configured_with_exchange(
+        db.pool.clone(),
+        &|key| match key {
             "OTERYN_ADMIN_PANEL" | "PORTAL_GAME_ENFORCEMENT_ENABLED" => Some("true".into()),
             "PORTAL_GAME_ENFORCEMENT_PROFILES" => Some(r#"["MUTE","JAIL"]"#.into()),
             "OTERYN_NOTIFY_UNSUBSCRIBE_KEY" => Some("x".repeat(32)),
             "OTERYN_NOTIFY_UNSUBSCRIBE_URL" => Some("https://portal.test/unsubscribe".into()),
             _ => None,
-        })
-        .map_err(|error| error.to_string())?;
+        },
+        true,
+    )
+    .map_err(|error| error.to_string())?;
     let auth = Authorizer::new(db.pool.clone(), PortalIdentity::configured(db.pool.clone()));
     let local_record = staff
         .load(Area::Enforcement, jail.sanction_stream_id, None)
@@ -1252,15 +1261,18 @@ async fn typed_decision_publishes_atomically_and_never_backfills() -> TestResult
         .await,
         Err(support::Error::Conflict)
     );
-    let paused =
-        crate::tickets::staff::StaffSupport::configured_from(db.pool.clone(), &|key| match key {
+    let paused = crate::tickets::staff::StaffSupport::configured_with_exchange(
+        db.pool.clone(),
+        &|key| match key {
             "OTERYN_ADMIN_PANEL" | "PORTAL_GAME_ENFORCEMENT_ENABLED" => Some("true".into()),
             "PORTAL_GAME_ENFORCEMENT_PROFILES" => Some(r#"["JAIL"]"#.into()),
             "OTERYN_NOTIFY_UNSUBSCRIBE_KEY" => Some("x".repeat(32)),
             "OTERYN_NOTIFY_UNSUBSCRIBE_URL" => Some("https://portal.test/unsubscribe".into()),
             _ => None,
-        })
-        .map_err(|error| error.to_string())?;
+        },
+        true,
+    )
+    .map_err(|error| error.to_string())?;
     let notice_count = || {
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM notifications WHERE account_id=$1")
             .bind(db.owner)

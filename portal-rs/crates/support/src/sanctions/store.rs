@@ -614,6 +614,29 @@ impl Service {
         if !matches!(state.as_deref(), Some("active" | "suspended")) {
             return Err(StaffError::Denied);
         }
+        // Typed streams may also have an N009 row. Resolve their identity
+        // before consulting the legacy tables that project the same stream.
+        let typed = enforcement_decisions::enforcement_owner(tx, id)
+            .await
+            .map_err(crate::tickets::staff::enforcement_error)?;
+        if typed.is_some() {
+            let Command::RevokeTypedSanction = command else {
+                return Err(StaffError::Conflict);
+            };
+            let (before, after, public_reason) = self
+                .staff_revoke_enforcement(tx, context, (id, target, version))
+                .await
+                .map_err(crate::tickets::staff::enforcement_error)?;
+            notify(tx, notifications, target, |locale| {
+                let locale = crate::reports::web::Locale::from(locale);
+                format!("{}: {public_reason}", locale.text("revoked"))
+            })
+            .await?;
+            return Ok((before, after));
+        }
+        if matches!(command, Command::RevokeTypedSanction) {
+            return Err(StaffError::Conflict);
+        }
         let current: Option<StaffSanction> = sqlx::query_as(
             "SELECT status,lock_version,category,
                     floor(extract(epoch FROM effective_at)*1000)::bigint AS effective_at_ms,
@@ -684,10 +707,6 @@ impl Service {
                 decision.validate().map_err(|_| StaffError::Invalid)?;
                 if *create {
                     if current.is_some()
-                        || enforcement_decisions::enforcement_owner(tx, id)
-                            .await
-                            .map_err(|_| StaffError::Unavailable)?
-                            .is_some()
                         || sqlx::query_scalar::<_, bool>(
                             "SELECT EXISTS(SELECT 1 FROM support_sanction_export_revisions WHERE sanction_stream_id=$1)",
                         )

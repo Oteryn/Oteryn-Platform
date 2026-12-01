@@ -55,6 +55,7 @@ expiry_hint = Pozostaw pole końca puste, aby zapisać karę bezterminową. Musi
 approve_sanction = Zatwierdź karę bezterminową
 appeal_queue = Kolejka odwołań
 appeal_queue_empty = Brak odwołań oczekujących na rozpatrzenie.
+revoke_typed_sanction = Uchyl karę
 issue_game_sanction = Nałóż karę w grze
 game_profile = Rodzaj kary w grze
 MUTE = Wyciszenie

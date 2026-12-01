@@ -42,6 +42,7 @@ struct AreaConfig {
 struct RecordView {
     create: bool,
     character_cases: bool,
+    typed_revocation_available: bool,
     character_enabled: bool,
     character: Option<CharacterEnforcement>,
 }
@@ -443,6 +444,9 @@ async fn show<A: AccountStateReader, B: Backend>(
             .await,
             Ok(true)
         );
+    let typed_revocation_available = record.enforcement.as_ref().is_some_and(|details| {
+        typed_profile(details).is_some_and(|profile| s.backend.typed_revocation_available(profile))
+    });
     render_record(
         area,
         record,
@@ -450,6 +454,7 @@ async fn show<A: AccountStateReader, B: Backend>(
         headers,
         RecordView {
             character_cases,
+            typed_revocation_available,
             character_enabled,
             character,
             ..Default::default()
@@ -491,6 +496,14 @@ async fn create_page<A: AccountStateReader, B: Backend>(
     )
     .await
 }
+fn typed_profile(details: &EnforcementDetails) -> Option<EnforcementProfile> {
+    match details.category.as_str() {
+        "MUTE" => Some(EnforcementProfile::Mute),
+        "JAIL" => Some(EnforcementProfile::Jail),
+        _ => None,
+    }
+}
+
 async fn render_record(
     area: Area,
     record: Record,
@@ -502,6 +515,7 @@ async fn render_record(
     let RecordView {
         create,
         character_cases,
+        typed_revocation_available,
         character_enabled,
         character,
     } = view;
@@ -624,14 +638,25 @@ async fn render_record(
         Area::Reports => vec![("moderate", &["status", "public_outcome", "moderator_notes"])],
         Area::Enforcement => {
             let mut actions = Vec::new();
-            if character.is_none() {
+            let typed = record
+                .enforcement
+                .as_ref()
+                .and_then(typed_profile)
+                .is_some();
+            if typed {
+                if typed_revocation_available
+                    && matches!(record.status.as_str(), "active" | "expired")
+                {
+                    actions.push(("revoke_typed_sanction", &[][..]));
+                }
+            } else if character.is_none() {
                 if record.status == "pending" {
                     actions.push(("approve_sanction", &[][..]));
                 } else {
                     actions.push(("sanction", SANCTION_FIELDS));
                 }
             }
-            if character_enabled && (create || character.is_some()) {
+            if !typed && character_enabled && (create || character.is_some()) {
                 actions.push(("character_sanction", CHARACTER_SANCTION_FIELDS));
             }
             if record.status != "pending"
@@ -960,6 +985,18 @@ mod tests {
                 assert_eq!(input.command.validate(), Err(Error::Invalid));
             }
         }
+        Ok(())
+    }
+    #[test]
+    fn typed_revocation_form_decodes_a_version_bound_action()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let input: Input =
+            serde_urlencoded::from_str("lock_version=2&action=revoke_typed_sanction")?;
+        assert_eq!(input.lock_version, 2);
+        assert!(matches!(input.command, Command::RevokeTypedSanction));
+        assert_eq!(input.command.area(), Area::Enforcement);
+        assert_eq!(input.command.transition("active"), Ok(()));
+        assert_eq!(input.command.transition("revoked"), Err(Error::Conflict));
         Ok(())
     }
     #[test]

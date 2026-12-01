@@ -11,7 +11,10 @@ use uuid::Uuid;
 
 pub(crate) mod staff;
 pub(super) mod web;
-pub use staff::{StaffSupport, configured_staff_router, configured_staff_router_from};
+pub use staff::{
+    StaffSupport, configured_staff_router, configured_staff_router_from,
+    configured_staff_router_with_exchange,
+};
 pub(crate) use web::private as private_headers;
 pub use web::{configured_router, router, staff_router};
 #[cfg(test)]

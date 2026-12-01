@@ -107,14 +107,20 @@ async fn appeal_revocation(pool: &PgPool) -> TestResult {
 }
 
 fn backend(pool: &PgPool, enabled: bool) -> Result<StaffSupport, String> {
-    StaffSupport::configured_from(pool.clone(), &|key| match key {
-        "OTERYN_ADMIN_PANEL" => Some("true".into()),
-        "PORTAL_GAME_ENFORCEMENT_ENABLED" if enabled => Some("true".into()),
-        "PORTAL_GAME_ENFORCEMENT_PROFILES" => Some(r#"["MUTE","JAIL"]"#.into()),
-        "OTERYN_NOTIFY_UNSUBSCRIBE_KEY" => Some("f".repeat(32)),
-        "OTERYN_NOTIFY_UNSUBSCRIBE_URL" => Some("https://portal.example.test/unsubscribe".into()),
-        _ => None,
-    })
+    StaffSupport::configured_with_exchange(
+        pool.clone(),
+        &|key| match key {
+            "OTERYN_ADMIN_PANEL" => Some("true".into()),
+            "PORTAL_GAME_ENFORCEMENT_ENABLED" if enabled => Some("true".into()),
+            "PORTAL_GAME_ENFORCEMENT_PROFILES" => Some(r#"["MUTE","JAIL"]"#.into()),
+            "OTERYN_NOTIFY_UNSUBSCRIBE_KEY" => Some("f".repeat(32)),
+            "OTERYN_NOTIFY_UNSUBSCRIBE_URL" => {
+                Some("https://portal.example.test/unsubscribe".into())
+            }
+            _ => None,
+        },
+        true,
+    )
     .map_err(|error| error.to_string())
 }
 

@@ -342,7 +342,6 @@ impl Service {
             Some(true) => {
                 self.authorize_enforcement(tx, context, request, sanction.target)
                     .await?;
-                require_character(tx, sanction.target, sanction.character).await?;
                 self.staff(tx, context, request).await?;
                 Ok(true)
             }
@@ -389,9 +388,9 @@ impl Service {
         };
         let enabled = self.enforcement_profiles.enabled(profile);
         let prior = state.command_revision;
-        // A published restriction needs a matching Game revocation. Leave the
-        // decision and its appeal unchanged until this profile can dispatch.
-        if intent == Some(Intent::Revoke) && prior.is_some() && !enabled {
+        // Changing a published restriction requires a matching Game command.
+        // Leave the decision and its appeal unchanged while dispatch is off.
+        if matches!(intent, Some(Intent::Revoke | Intent::Replace)) && prior.is_some() && !enabled {
             return Err(Error::Conflict);
         }
         let dispatch =
@@ -482,6 +481,49 @@ impl Service {
         change_appeal(&mut tx, &state, version, Action::Submit(message)).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    pub(super) async fn staff_revoke_enforcement(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        context: CheckContext,
+        (id, owner, version): (Uuid, Uuid, i64),
+    ) -> Result<(Value, Value, String), Error> {
+        let request_id = Uuid::now_v7();
+        self.authorize_enforcement(tx, context, request_id, owner)
+            .await?;
+        let mut state = Decision::lock(tx, id).await?;
+        if state.account_id != owner {
+            return Err(Error::NotFound);
+        }
+        let workflow: i64 = sqlx::query_scalar(
+            "SELECT version FROM support_appeal_workflows
+             WHERE sanction_id=$1 AND owner_id=$2 AND typed_enforcement FOR UPDATE",
+        )
+        .bind(id)
+        .bind(owner)
+        .fetch_one(&mut **tx)
+        .await?;
+        if state.revoked || version != staff_version(state.revision, workflow)? {
+            return Err(Error::Conflict);
+        }
+        let before = state.audit();
+        state.revoked = true;
+        let decided_at_ms = decision_time(tx).await?;
+        self.record_enforcement(
+            tx,
+            &mut state,
+            AuditContext {
+                actor: Some(context.account),
+                request_id,
+            },
+            before.clone(),
+            Some(Intent::Revoke),
+            decided_at_ms,
+        )
+        .await?;
+        self.staff(tx, context, request_id).await?;
+        Ok((before, state.audit(), state.public_reason))
     }
 
     pub(crate) async fn staff_apply_enforcement_appeal(

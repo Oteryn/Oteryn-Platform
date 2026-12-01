@@ -211,6 +211,19 @@ impl Configuration {
         settings
     }
 
+    pub fn staff_router(
+        &self,
+        pool: PgPool,
+        routes: &Routes,
+        listener_configured: bool,
+    ) -> Result<Router, Box<dyn std::error::Error>> {
+        oteryn_support::tickets::configured_staff_router_with_exchange(
+            pool,
+            &|key| self.values.get(key).cloned(),
+            routes.browser_enforcement_available(listener_configured),
+        )
+    }
+
     fn new(values: Values) -> Result<Self, ConfigError> {
         validate_store_restore(&values)?;
         let registry = bindings(&values);
@@ -218,18 +231,17 @@ impl Configuration {
     }
 }
 
-pub async fn mount(
-    app: Router,
+pub async fn configure(
     pool: PgPool,
-    environment: oteryn_core::Environment,
-    configuration: Configuration,
-) -> Router {
+    environment: Environment,
+    configuration: &Configuration,
+) -> Routes {
     let Configuration { values, registry } = configuration;
     let routes = Routes::with_registry(
         pool,
-        &values,
+        values,
         environment,
-        registry,
+        registry.clone(),
         Some(Arc::new(EnforcementRestore)),
     )
     .await;
@@ -238,7 +250,19 @@ pub async fn mount(
             "internal identity configuration is invalid or reuses an identity; game routes unavailable"
         );
     }
-    routes.mount(app)
+    routes
+}
+
+#[cfg(test)]
+async fn mount(
+    app: Router,
+    pool: PgPool,
+    environment: Environment,
+    configuration: Configuration,
+) -> Router {
+    configure(pool, environment, &configuration)
+        .await
+        .mount(app)
 }
 
 fn store_settings(
@@ -335,6 +359,9 @@ impl restore::EnforcementReconciliation for EnforcementRestore {
         generation: u64,
     ) -> restore::ReconciliationCountFuture<'a> {
         Box::pin(async move {
+            // A3 uses a positive int64. This notice also fences fresh receipts,
+            // even if it reopens no enforcement operation.
+            i64::try_from(generation).map_err(|_| restore::Error::BadInput)?;
             let count = enforcement::reopen_in_tx(tx, event, restored, generation)
                 .await
                 .map_err(restore_error)?;
@@ -369,6 +396,7 @@ pub struct Routes {
     routes: Router,
     diverted: Diverted,
     identities_valid: bool,
+    enforcement_exchange_available: bool,
 }
 #[derive(Clone)]
 struct Diverted {
@@ -588,6 +616,10 @@ impl Routes {
 
         let enforcement =
             enforcement::router(pool.clone(), enforcement_settings, identities.clone());
+        let enforcement_exchange_available =
+            guarded_route_configured(&enforcement, enforcement::COMMAND_PATH).await
+                && guarded_route_configured(&enforcement, enforcement::RESULTS_PATH).await;
+
         // G-4 character families: ingest only on this listener; the T24
         // prerequisite and APP_ENV are checked in `ingest_config`.
         let mut g4 = families::ingest_config(get);
@@ -650,7 +682,12 @@ impl Routes {
                 community: oteryn_community::v2_watermark::configured_router(pool.clone()),
             },
             identities_valid: valid,
+            enforcement_exchange_available,
         }
+    }
+
+    pub fn browser_enforcement_available(&self, listener_configured: bool) -> bool {
+        listener_configured && self.enforcement_exchange_available
     }
 
     pub fn mount(self, app: Router) -> Router {

@@ -125,6 +125,7 @@ pub enum Command {
     },
     ApproveSanction,
     IssueGameSanction(GameSanction),
+    RevokeTypedSanction,
     Appeal {
         appeal_status: String,
         appeal_outcome: String,
@@ -151,6 +152,7 @@ impl Command {
             Self::Sanction { .. }
             | Self::ApproveSanction
             | Self::IssueGameSanction(_)
+            | Self::RevokeTypedSanction
             | Self::CharacterSanction { .. }
             | Self::Appeal { .. } => Area::Enforcement,
         }
@@ -214,7 +216,7 @@ impl Command {
                     && expires_at > effective_at
                     && time::OffsetDateTime::from_unix_timestamp(*expires_at).is_ok()
             }
-            Self::ApproveSanction => true,
+            Self::ApproveSanction | Self::RevokeTypedSanction => true,
             Self::IssueGameSanction(sanction) => sanction.valid(),
             Self::Appeal {
                 appeal_status,
@@ -244,6 +246,7 @@ impl Command {
                 matches!(current, "active" | "expired" | "revoked")
             }
             Self::ApproveSanction => current == "pending",
+            Self::RevokeTypedSanction => matches!(current, "active" | "expired"),
             Self::IssueGameSanction(_) => current == "absent",
             Self::Appeal { .. } => matches!(current, "requested" | "reviewing"),
         };
@@ -258,7 +261,9 @@ impl Command {
             Self::Sanction { create: true, .. } | Self::CharacterSanction { create: true, .. } => {
                 "support.enforcement_created"
             }
-            Self::Sanction { .. } | Self::CharacterSanction { .. } => "support.enforcement_updated",
+            Self::Sanction { .. } | Self::CharacterSanction { .. } | Self::RevokeTypedSanction => {
+                "support.enforcement_updated"
+            }
             Self::ApproveSanction => "support.enforcement_approved",
             Self::IssueGameSanction(_) => return None,
             Self::Appeal { .. } => "support.enforcement_appeal_updated",
@@ -394,6 +399,10 @@ pub trait Backend: Clone + Send + Sync + 'static {
         None
     }
 
+    fn typed_revocation_available(&self, _profile: EnforcementProfile) -> bool {
+        false
+    }
+
     /// Acquire domain account locks before the RBAC fence and its actor SHARE lock.
     /// For game issuance the ID is a submission key, and the command names the target.
     fn prepare(
@@ -480,7 +489,10 @@ pub async fn execute<A: AccountStateReader, B: Backend>(
             Command::Sanction { create: true, .. }
                 | Command::CharacterSanction { create: true, .. }
         ) && version != 1)
-        || (matches!(command, Command::CharacterSanction { .. }) && !uuid_v7(id))
+        || (matches!(
+            command,
+            Command::CharacterSanction { .. } | Command::RevokeTypedSanction
+        ) && !uuid_v7(id))
         || (matches!(command, Command::IssueGameSanction(_)) && (version != 1 || !game_id(id)))
     {
         return Err(Error::Invalid);

@@ -55,6 +55,7 @@ expiry_hint = Leave the expiry blank for a permanent sanction. A second staff me
 approve_sanction = Approve permanent sanction
 appeal_queue = Appeal queue
 appeal_queue_empty = No appeals awaiting review.
+revoke_typed_sanction = Revoke sanction
 issue_game_sanction = Issue Game sanction
 game_profile = Game sanction profile
 MUTE = Mute

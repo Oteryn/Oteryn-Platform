@@ -1,8 +1,9 @@
 //! Production staff queue adapter. Domain writes share the admin authorization/audit transaction.
 use super::*;
 use oteryn_admin::support::{
-    Area, Backend, Command, EnforcementDetails, Error as StaffError, GameSanction,
-    GameSanctionIssuer, GameSanctionProfile, Message as StaffMessage, Record, ReportDetails,
+    Area, Backend, Command, EnforcementDetails, EnforcementProfile, Error as StaffError,
+    GameSanction, GameSanctionIssuer, GameSanctionProfile, Message as StaffMessage, Record,
+    ReportDetails,
 };
 use oteryn_notify::EmailTemplate;
 use sqlx::Row;
@@ -19,6 +20,7 @@ pub struct StaffSupport {
     sanctions_enabled: bool,
     game_profiles: Vec<GameSanctionProfile>,
     game_policy_revision: Option<i64>,
+    enforcement_profiles: crate::sanctions::enforcement::Profiles,
 }
 impl StaffSupport {
     pub fn configured(pool: PgPool) -> std::result::Result<Self, Box<dyn std::error::Error>> {
@@ -29,6 +31,14 @@ impl StaffSupport {
         pool: PgPool,
         lookup: &dyn Fn(&str) -> Option<String>,
     ) -> std::result::Result<Self, Box<dyn std::error::Error>> {
+        Self::configured_with_exchange(pool, lookup, false)
+    }
+
+    pub(crate) fn configured_with_exchange(
+        pool: PgPool,
+        lookup: &dyn Fn(&str) -> Option<String>,
+        game_exchange_available: bool,
+    ) -> std::result::Result<Self, Box<dyn std::error::Error>> {
         let tickets_enabled = lookup("OTERYN_SUPPORT_TICKETS").as_deref() == Some("true");
         let pending_limit =
             lookup("OTERYN_REPORTS_PENDING_LIMIT").map_or(5, |v| v.parse().unwrap_or(0));
@@ -38,7 +48,14 @@ impl StaffSupport {
             && (1..=20).contains(&pending_limit)
             && unjustified_limit > 0;
         let sanctions_enabled = lookup("OTERYN_ADMIN_PANEL").as_deref() == Some("true");
-        let enforcement = crate::sanctions::enforcement::Settings::from_lookup(lookup);
+        let mut enforcement = crate::sanctions::enforcement::Settings::from_lookup(lookup);
+        enforcement.reader_enabled &= game_exchange_available;
+        enforcement.results_enabled &= game_exchange_available;
+        let enforcement_profiles = if enforcement.reader_enabled {
+            enforcement.profiles
+        } else {
+            Default::default()
+        };
         let game_policy_revision = lookup("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION")
             .and_then(|value| value.parse::<i64>().ok())
             .filter(|revision| *revision > 0);
@@ -49,7 +66,7 @@ impl StaffSupport {
                 (Profile::Mute, GameSanctionProfile::Mute),
                 (Profile::Jail, GameSanctionProfile::Jail),
             ] {
-                if enforcement.profiles.enabled(profile) {
+                if enforcement_profiles.enabled(profile) {
                     game_profiles.push(form_profile);
                 }
             }
@@ -95,11 +112,7 @@ impl StaffSupport {
                     game_access: false,
                 },
             )
-            .with_enforcement_profiles(if enforcement.reader_enabled {
-                enforcement.profiles
-            } else {
-                Default::default()
-            })
+            .with_enforcement_profiles(enforcement_profiles)
             .with_staff_enforcement(enforcement),
             pool,
             tickets,
@@ -108,6 +121,7 @@ impl StaffSupport {
             sanctions_enabled,
             game_profiles,
             game_policy_revision,
+            enforcement_profiles,
         })
     }
     fn available(&self, area: Area) -> std::result::Result<(), StaffError> {
@@ -133,9 +147,18 @@ pub fn configured_staff_router_from(
     pool: PgPool,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> std::result::Result<axum::Router, Box<dyn std::error::Error>> {
+    configured_staff_router_with_exchange(pool, lookup, false)
+}
+
+/// Configure browser producers from the effective internal route composition.
+pub fn configured_staff_router_with_exchange(
+    pool: PgPool,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    game_exchange_available: bool,
+) -> std::result::Result<axum::Router, Box<dyn std::error::Error>> {
     oteryn_admin::support::web::configured_router_from(
         pool.clone(),
-        StaffSupport::configured_from(pool, lookup)?,
+        StaffSupport::configured_with_exchange(pool, lookup, game_exchange_available)?,
         lookup,
     )
 }
@@ -152,7 +175,8 @@ impl GameSanctionIssuer for StaffSupport {
         sanction: &'a GameSanction,
     ) -> Pin<Box<dyn Future<Output = std::result::Result<(), StaffError>> + Send + 'a>> {
         use crate::sanctions::{
-            EnforcementAction, EnforcementTarget, EnforcementTerms, enforcement::Profile,
+            EnforcementAction, EnforcementTarget, EnforcementTerms,
+            enforcement::{self, Profile},
         };
         Box::pin(async move {
             let policy_revision = self
@@ -167,6 +191,9 @@ impl GameSanctionIssuer for StaffSupport {
             {
                 return Ok(());
             }
+            enforcement::require_receipt_generation(tx)
+                .await
+                .map_err(|_| StaffError::Unavailable)?;
             let profile = match sanction.profile {
                 GameSanctionProfile::Mute => Profile::Mute,
                 GameSanctionProfile::Jail => Profile::Jail,
@@ -233,6 +260,14 @@ impl Backend for StaffSupport {
 
     fn game_sanction_issuer(&self) -> Option<&dyn GameSanctionIssuer> {
         (!self.game_profiles.is_empty()).then_some(self)
+    }
+
+    fn typed_revocation_available(&self, profile: EnforcementProfile) -> bool {
+        use crate::sanctions::enforcement::Profile;
+        self.enforcement_profiles.enabled(match profile {
+            EnforcementProfile::Mute => Profile::Mute,
+            EnforcementProfile::Jail => Profile::Jail,
+        })
     }
 
     async fn prepare(
@@ -566,7 +601,7 @@ impl Backend for StaffSupport {
         }
     }
 }
-fn enforcement_error(error: crate::sanctions::Error) -> StaffError {
+pub(crate) fn enforcement_error(error: crate::sanctions::Error) -> StaffError {
     use crate::sanctions::Error;
     match error {
         Error::Disabled | Error::NotFound => StaffError::NotFound,

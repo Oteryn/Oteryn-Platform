@@ -708,6 +708,25 @@ impl Receipt {
     }
 }
 
+/// A restore-only deployment can retain an unsigned fence from before A3
+/// was enabled. A fresh browser issuance must have a representable receipt
+/// generation for the lifetime of its publication transaction.
+pub(crate) async fn require_receipt_generation(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<(), Error> {
+    restore::lock_restore(tx, false).await?;
+    let unrepresentable: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM character_restore_notices WHERE new_recovery_generation>$1)",
+    )
+    .bind(format!("{:020}", i64::MAX))
+    .fetch_one(&mut **tx)
+    .await?;
+    if unrepresentable {
+        return Err(Error::Encoding);
+    }
+    Ok(())
+}
+
 /// A3 (§4.3), in one transaction that takes the shared restore lock before
 /// locking the operation's command row. The restore fence precedes exact retry
 /// detection, and receipt revisions are compared within the active sequence.

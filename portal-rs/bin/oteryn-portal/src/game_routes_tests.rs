@@ -1202,19 +1202,12 @@ const ENFORCEMENT_ACK: &str =
 const ENFORCEMENT_RESTORE: &str =
     include_str!("../../../crates/characters/src/restore/fixtures/notice.json");
 
-#[tokio::test]
-async fn enforcement_restore_notice_reconciles_through_mounted_routes() -> TestResult {
+async fn enforcement_restore_fixture(
+    url: &str,
+) -> Result<(PgPool, PgPool, String), Box<dyn std::error::Error>> {
     use uuid::Uuid;
 
-    let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
-        eprintln!("SKIP mounted enforcement restore: PORTAL_TEST_DATABASE_URL is unset");
-        return Ok(());
-    };
-    let _guard = oteryn_db::test_support::global_lock_guard().await?;
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await?;
+    let admin = PgPoolOptions::new().max_connections(1).connect(url).await?;
     let schema = format!("enforcement_restore_{}", Uuid::now_v7().simple());
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&admin)
@@ -1231,10 +1224,15 @@ async fn enforcement_restore_notice_reconciles_through_mounted_routes() -> TestR
                 Ok(())
             })
         })
-        .connect(&url)
+        .connect(url)
         .await?;
     oteryn_db::migrate(&pool).await?;
 
+    Ok((admin, pool, schema))
+}
+
+async fn seed_enforcement_apply(pool: &PgPool) -> TestResult {
+    use uuid::Uuid;
     let command: serde_json::Value = serde_json::from_str(ENFORCEMENT_APPLY)?;
     let id = |field: &str| -> Result<Uuid, Box<dyn std::error::Error>> {
         Ok(command[field]
@@ -1250,8 +1248,20 @@ async fn enforcement_restore_notice_reconciles_through_mounted_routes() -> TestR
         .bind(id("character_id")?)
         .bind(ENFORCEMENT_APPLY.as_bytes())
         .bind(enforcement::digest(ENFORCEMENT_APPLY.as_bytes()))
-        .execute(&pool)
+        .execute(pool)
         .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn enforcement_restore_notice_reconciles_through_mounted_routes() -> TestResult {
+    let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+        eprintln!("SKIP mounted enforcement restore: PORTAL_TEST_DATABASE_URL is unset");
+        return Ok(());
+    };
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (admin, pool, schema) = enforcement_restore_fixture(&url).await?;
+    seed_enforcement_apply(&pool).await?;
     let initial = ENFORCEMENT_RESULT
         .replace("\"state\":\"APPLIED\"", "\"state\":\"ACCEPTED_PENDING\"")
         .replace(
@@ -1382,6 +1392,164 @@ async fn enforcement_restore_notice_reconciles_through_mounted_routes() -> TestR
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)
         .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn oversized_restore_cannot_fence_a3_when_no_receipts_exist() -> TestResult {
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (admin, pool, schema) = enforcement_restore_fixture(&url).await?;
+    let values = enforcement_on(true);
+    let mount = async |values: &Values| {
+        Routes::configured(pool.clone(), values, environment(values))
+            .await
+            .mount(Router::new())
+    };
+    let app = mount(&values).await;
+    let notice = ENFORCEMENT_RESTORE.replace("oteryn-game-eu1", AUTHORITY);
+    let at = |generation: u64| {
+        notice.replace(
+            r#""new_recovery_generation":"4""#,
+            &format!(r#""new_recovery_generation":"{generation}""#),
+        )
+    };
+    let signed_max = i64::MAX as u64;
+    let oversized = at(signed_max + 1);
+    let signed = at(signed_max);
+    assert_eq!(
+        call(&app, STRANGER, RESTORE_PATH, &oversized).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(&app, RESTORE, RESTORE_PATH, &oversized).await?.0,
+        StatusCode::BAD_REQUEST
+    );
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM character_restore_notices),
+                (SELECT count(*) FROM support_enforcement_restore_events)",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(counts, (0, 0));
+    let accepted = call(&app, RESTORE, RESTORE_PATH, &signed).await?;
+    assert_eq!(accepted.0, StatusCode::OK);
+    seed_enforcement_apply(&pool).await?;
+    let app = mount(&values).await;
+    assert_eq!(call(&app, RESTORE, RESTORE_PATH, &signed).await?, accepted);
+    assert_eq!(
+        call(
+            &app,
+            ENFORCEMENT_RESULTS,
+            ENFORCEMENT_RESULTS_PATH,
+            ENFORCEMENT_RESULT
+        )
+        .await?
+        .0,
+        StatusCode::CONFLICT
+    );
+    let result = ENFORCEMENT_RESULT.replace(
+        r#""recovery_generation":1"#,
+        &format!(r#""recovery_generation":{signed_max}"#),
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            call(&app, ENFORCEMENT_RESULTS, ENFORCEMENT_RESULTS_PATH, &result).await?,
+            (StatusCode::OK, ENFORCEMENT_ACK.into())
+        );
+    }
+    let stored: i64 =
+        sqlx::query_scalar("SELECT recovery_generation FROM support_enforcement_results")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(stored, i64::MAX);
+
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
+
+    // A restore-only deployment with no enforcement history retains the
+    // unsigned range. Existing enforcement evidence needs its participant.
+    let (admin, pool, schema) = enforcement_restore_fixture(&url).await?;
+    let mut off = values;
+    off.remove("PORTAL_GAME_ENFORCEMENT_ENABLED");
+    let app = Routes::configured(pool.clone(), &off, environment(&off))
+        .await
+        .mount(Router::new());
+    let unsigned = at(u64::MAX);
+    assert_eq!(
+        call(&app, RESTORE, RESTORE_PATH, &unsigned).await?.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&app, ENFORCEMENT_RESULTS, ENFORCEMENT_RESULTS_PATH, &result)
+            .await?
+            .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let stored: String =
+        sqlx::query_scalar("SELECT new_recovery_generation FROM character_restore_notices")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(stored, u64::MAX.to_string());
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn staff_enforcement_readiness_requires_both_mounted_routes_and_listener() -> TestResult {
+    let base = enforcement_on(true);
+    for (change, value, listener, ready) in [
+        ("", None, true, true),
+        ("", None, false, false),
+        (enforcement::READER_IDENTITY, None, true, false),
+        (enforcement::RESULTS_IDENTITY, None, true, false),
+        (RESTORE_IDENTITY, None, true, false),
+        (
+            "PORTAL_GAME_ENFORCEMENT_ENABLED",
+            Some("false"),
+            true,
+            false,
+        ),
+        ("OTERYN_ENV", Some("production"), true, false),
+        (
+            "PORTAL_GAME_RESTORE_NOTICE_REQUESTS_PER_MINUTE",
+            Some("0"),
+            true,
+            false,
+        ),
+        (
+            enforcement::RESULTS_IDENTITY,
+            Some(ENFORCEMENT_READER),
+            true,
+            false,
+        ),
+        (
+            "PORTAL_GAME_RESTORE_NOTICE_ENABLED",
+            Some("false"),
+            true,
+            true,
+        ),
+    ] {
+        let mut values = base.clone();
+        if let Some(value) = value {
+            values.insert(change.into(), value.into());
+        } else {
+            values.remove(change);
+        }
+        let environment = environment(&values);
+        let config = Configuration::new(values)?;
+        let routes = configure(pool()?, environment, &config).await;
+        assert_eq!(
+            routes.browser_enforcement_available(listener),
+            ready,
+            "{change}"
+        );
+    }
     Ok(())
 }
 
