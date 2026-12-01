@@ -2655,6 +2655,49 @@ async fn production_lcfa_ownership_refuses_without_purchase_writes() -> TestResu
         .execute(&db.pool)
         .await?;
 
+    let transfer = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO character_commands
+             (id,issuer_decision_id,request_key,command,account_id,target_account_id,binding_json,intent_json)
+         VALUES ($1,$1,$1::uuid::text,'TransferCharacterOwnership',$2,$3,
+                 jsonb_build_object('character_id',$4::uuid)::text,'{}')",
+    ).bind(transfer).bind(payer).bind(foreign_payer).bind(mine)
+     .execute(&db.pool).await?;
+    assert_eq!(
+        post(
+            db.app(&service),
+            &token,
+            order_body(Uuid::now_v7(), &quote, Some(mine))
+        )
+        .await
+        .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(stored_quote().await?, original_quote);
+    assert_eq!(
+        db.count("SELECT count(*) FROM coin_purchase_orders")
+            .await?,
+        0
+    );
+    sqlx::query("UPDATE character_commands SET state='TERMINAL',receipt_json=$2 WHERE id=$1")
+        .bind(transfer)
+        .bind(
+            serde_json::json!({
+                "contract_version": 1,
+                "operation": "PublishCharacterCommandReceiptV1",
+                "source_authority": authority,
+                "command": "TransferCharacterOwnership",
+                "operation_id": transfer,
+                "outcome": "REJECTED",
+                "result_code": "CHAR_CMD_OWNER_MISMATCH",
+                "recovery_generation": "1",
+                "decided_at": time::OffsetDateTime::now_utc().unix_timestamp().to_string(),
+            })
+            .to_string(),
+        )
+        .execute(&db.pool)
+        .await?;
+
     assert_eq!(
         post(
             db.app(&service),

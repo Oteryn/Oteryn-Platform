@@ -1087,6 +1087,12 @@ impl CoinPurchases {
         request: &CoinOrderRequest,
     ) -> Result<Created, CoinError> {
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
+        if request.character_id.is_some() {
+            // Character Authority publishes transfers before taking account locks.
+            sqlx::query("SELECT pg_advisory_xact_lock_shared(22005160000)")
+                .execute(&mut *tx)
+                .await?;
+        }
         if let Some(reason) = self.restriction(&mut tx, payer).await? {
             tx.rollback().await?;
             self.refused(payer, request.request_id, "order", &reason)
