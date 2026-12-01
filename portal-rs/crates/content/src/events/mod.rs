@@ -1,4 +1,5 @@
-//! Event publication: only an explicit published state grants public visibility.
+//! An approved schedule becomes public at the stored start time. Its editorial
+//! status stays scheduled until staff change it.
 mod repository;
 pub mod web;
 pub use repository::Events;
@@ -32,6 +33,7 @@ impl Status {
             Self::Archived => "archived",
         }
     }
+    /// Whether the stored status has no start-time gate. Public reads also require approval.
     pub fn visible(value: &str) -> bool {
         Self::parse(value) == Some(Self::Published)
     }

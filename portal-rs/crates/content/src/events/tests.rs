@@ -117,6 +117,11 @@ struct Database {
 }
 impl Database {
     async fn open() -> Option<Self> {
+        let db = Self::unmigrated().await?;
+        oteryn_db::migrate(&db.pool).await.unwrap();
+        Some(db)
+    }
+    async fn unmigrated() -> Option<Self> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("Skipping PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return None;
@@ -127,8 +132,12 @@ impl Database {
             .execute(&root)
             .await
             .unwrap();
+        let pool = Self::connect(&url, &schema).await;
+        Some(Self { root, pool, schema })
+    }
+    async fn connect(url: &str, schema: &str) -> PgPool {
         let path = format!("SET search_path TO {schema}");
-        let pool = PgPoolOptions::new()
+        PgPoolOptions::new()
             .max_connections(8)
             .after_connect(move |c, _| {
                 let path = path.clone();
@@ -137,11 +146,9 @@ impl Database {
                     Ok(())
                 })
             })
-            .connect(&url)
+            .connect(url)
             .await
-            .unwrap();
-        oteryn_db::migrate(&pool).await.unwrap();
-        Some(Self { root, pool, schema })
+            .unwrap()
     }
     async fn close(self) {
         self.pool.close().await;
@@ -885,7 +892,7 @@ async fn public_html(app: &Router, path: &str) -> String {
         .oneshot(Request::get(path).body(Body::empty()).unwrap())
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::OK, "{path}");
     String::from_utf8(
         to_bytes(response.into_body(), 2_000_000)
             .await
@@ -893,6 +900,349 @@ async fn public_html(app: &Router, path: &str) -> String {
             .to_vec(),
     )
     .unwrap()
+}
+
+fn scheduled_public_app(pool: &PgPool) -> Router {
+    let seo = oteryn_web::seo::Seo::new("https://portal.example", true).unwrap();
+    web::public_router(pool.clone())
+        .merge(crate::today::router(pool.clone()))
+        .merge(oteryn_web::search::routes(
+            oteryn_web::search::SearchState {
+                pool: pool.clone(),
+                world: None,
+                characters: None,
+            },
+        ))
+        .merge(oteryn_web::seo::router(seo))
+        .layer(axum::middleware::from_fn_with_state(
+            oteryn_web::chrome::Shell {
+                registry: oteryn_ui::Registry::default(),
+                sessions: oteryn_web::session::SessionLayer::new(pool.clone()),
+            },
+            crate::discovery::shell,
+        ))
+        .layer(axum::Extension(axum::extract::ConnectInfo(
+            "192.0.2.10:443".parse::<std::net::SocketAddr>().unwrap(),
+        )))
+}
+
+async fn assert_scheduled_event_readers(app: &Router, month: &str, visible: bool) {
+    let sitemap = public_html(app, "/sitemap.xml").await;
+    for (lang, slug, title, other_slug) in [
+        (
+            "en",
+            "scheduled-gathering",
+            "Scheduled gathering",
+            "zaplanowane-spotkanie",
+        ),
+        (
+            "pl",
+            "zaplanowane-spotkanie",
+            "Zaplanowane spotkanie",
+            "scheduled-gathering",
+        ),
+    ] {
+        let list = format!("/{lang}/events");
+        let detail = format!("{list}/{slug}");
+        let link = format!("href=\"{detail}\"");
+        assert_eq!(
+            public_html(app, &list).await.contains(&link),
+            visible,
+            "{list}"
+        );
+        for path in [
+            format!("{list}/calendar/month?month={month}"),
+            format!("/{lang}/today"),
+            format!(
+                "/{lang}/search?kind=events&q={}",
+                title.split_whitespace().next().unwrap()
+            ),
+        ] {
+            assert_eq!(
+                public_html(app, &path).await.contains(&link),
+                visible,
+                "{path}"
+            );
+        }
+        assert_eq!(
+            public_html(app, &format!("{list}/upcoming.ics"))
+                .await
+                .contains(title),
+            visible,
+            "{list}/upcoming.ics"
+        );
+        assert_eq!(sitemap.contains(&detail), visible, "sitemap {detail}");
+
+        let expected = if visible {
+            StatusCode::OK
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        let page = app
+            .clone()
+            .oneshot(
+                Request::get(&detail)
+                    .header(header::ACCEPT, "text/html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.status(), expected, "{detail}");
+        let html = to_bytes(page.into_body(), 100_000).await.unwrap();
+        let html = std::str::from_utf8(&html).unwrap();
+        assert_eq!(html.contains("Editorial menu gathering"), visible);
+        if visible {
+            assert!(html.contains(title));
+            assert!(html.contains(&format!("{detail}/event.ics")));
+            assert!(html.contains(&format!("/events/{other_slug}")));
+        }
+        let export = request(app.clone(), &format!("{detail}/event.ics")).await;
+        assert_eq!(export.status(), expected, "{detail}/event.ics");
+        if visible {
+            let body = to_bytes(export.into_body(), 100_000).await.unwrap();
+            assert!(std::str::from_utf8(&body).unwrap().contains(title));
+        }
+        let alias = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/events/{other_slug}"))
+                    .header(header::ACCEPT_LANGUAGE, lang)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        if visible {
+            assert_eq!(alias.status(), StatusCode::SEE_OTHER);
+            assert_eq!(alias.headers()[header::LOCATION], detail);
+        } else {
+            assert_eq!(alias.status(), StatusCode::NOT_FOUND);
+            assert!(!alias.headers().contains_key(header::LOCATION));
+        }
+    }
+}
+
+#[tokio::test]
+async fn postgres_scheduled_event_becomes_public_at_start() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::unmigrated().await.expect("disposable PostgreSQL");
+    // Schedule on the prior schema to exercise an upgrade with existing rows.
+    oteryn_db::MIGRATOR
+        .run_to(20261206103040, &db.pool)
+        .await
+        .unwrap();
+    let (actor, auth, identity) = db.author().await;
+    let events = Events::new(db.pool.clone());
+    let mut content = draft("scheduled-gathering");
+    content.en.title = "Scheduled gathering".into();
+    content.pl = Some(Translation {
+        title: "Zaplanowane spotkanie".into(),
+        slug: "zaplanowane-spotkanie".into(),
+        summary: "Opis".into(),
+        body: "Program".into(),
+    });
+    let id = events
+        .save(&auth, context(actor), None, content)
+        .await
+        .unwrap();
+    let app = staff(db.pool.clone(), identity.clone());
+    let editor = format!("/admin/events/{id}/edit");
+    let form = request(app.clone(), &editor).await;
+    assert_eq!(form.status(), StatusCode::OK);
+    let cookie = form.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let form = to_bytes(form.into_body(), 100_000).await.unwrap();
+    let form = std::str::from_utf8(&form).unwrap();
+    assert!(form.contains("value=\"scheduled\""));
+    let csrf = form
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let post_status =
+        async |router: &Router, status: &str, token: &str, version: i64, reason: &str| {
+            let request = Request::post(format!("/admin/events/{id}/status"))
+                .header(header::HOST, "staff.test")
+                .header(header::ORIGIN, "https://staff.test")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "status={status}&lock_version={version}&reason={reason}&_csrf={token}"
+                )))
+                .unwrap();
+            router.clone().oneshot(request).await.unwrap()
+        };
+    let config = |admin_panel| PanelConfig {
+        admin_panel,
+        host: "staff.test".into(),
+    };
+    let console = |enabled| {
+        oteryn_admin::web::router(
+            db.pool.clone(),
+            config(enabled),
+            identity.clone(),
+            identity.clone(),
+        )
+    };
+    let off = console(false).merge(web::admin_router(
+        db.pool.clone(),
+        config(false),
+        identity.clone(),
+        identity.clone(),
+    ));
+    for path in ["/admin", "/admin/events", editor.as_str()] {
+        let response = request(off.clone(), path).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = to_bytes(response.into_body(), 100_000).await.unwrap();
+        assert!(
+            !std::str::from_utf8(&body)
+                .unwrap()
+                .contains("/admin/events")
+        );
+    }
+    assert_eq!(
+        post_status(&off, "scheduled", csrf, 1, "Schedule")
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let response = request(console(true), "/admin").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 100_000).await.unwrap();
+    assert!(
+        std::str::from_utf8(&body)
+            .unwrap()
+            .contains("href=\"/admin/events\"")
+    );
+    assert_eq!(events.load(id).await.unwrap().0.status, "draft");
+    for (token, reason, expected) in [
+        ("", "Schedule", StatusCode::FORBIDDEN),
+        (csrf, "", StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        let response = post_status(&app, "scheduled", token, 1, reason).await;
+        assert_eq!(response.status(), expected);
+    }
+    assert_eq!(events.load(id).await.unwrap().0.lock_version, 1);
+
+    // Set the fixture's time before approval and let the database clock cross it
+    // without any later write to the schedule.
+    let (starts_at, month): (OffsetDateTime, String) = sqlx::query_as(
+        "UPDATE events SET starts_at=statement_timestamp()+interval '5 seconds'
+         WHERE id=$1 RETURNING starts_at, to_char(starts_at AT TIME ZONE 'UTC', 'YYYY-MM')",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let response = post_status(&app, "scheduled", csrf, 1, "Schedule").await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[header::LOCATION], editor);
+    assert_eq!(
+        post_status(&app, "scheduled", csrf, 1, "Schedule")
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let saved = events.load(id).await.unwrap().0;
+    assert_eq!(
+        (
+            saved.status.as_str(),
+            saved.lock_version,
+            saved.published_by
+        ),
+        ("scheduled", 2, Some(actor))
+    );
+    // Existing discovery metadata must follow visibility, including menu links.
+    sqlx::query(
+        "INSERT INTO editorial_discovery(event_id,indexing,title_en,title_pl,description_en,description_pl,
+                 placement,menu_key,menu_position,menu_label_en,menu_label_pl)
+         VALUES($1,true,'','','','','community','scheduled-gathering',1,
+                'Editorial menu gathering','Editorial menu gathering')",
+    ).bind(id).execute(&db.pool).await.unwrap();
+    oteryn_db::migrate(&db.pool).await.unwrap();
+    let public = scheduled_public_app(&db.pool);
+    assert_scheduled_event_readers(&public, &month, false).await;
+    let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert!(
+        now < starts_at,
+        "pre-start requests ran after the visibility cutoff"
+    );
+    sqlx::query("SELECT pg_sleep(extract(epoch FROM ($1 - clock_timestamp())))")
+        .bind(starts_at)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL").unwrap();
+    let restarted_pool = Database::connect(&url, &db.schema).await;
+    let public_after_restart = scheduled_public_app(&restarted_pool);
+    assert_scheduled_event_readers(&public_after_restart, &month, true).await;
+    assert_eq!(
+        post_status(&app, "scheduled", csrf, 2, "Reschedule")
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let after_start = events.load(id).await.unwrap().0;
+    assert_eq!(
+        (
+            after_start.status,
+            after_start.lock_version,
+            after_start.published_by
+        ),
+        (saved.status, 2, Some(actor))
+    );
+    for (lang, label) in [("en", "Scheduled"), ("pl", "Zaplanowane")] {
+        let panel = app
+            .clone()
+            .oneshot(
+                Request::get("/admin/events")
+                    .header(header::HOST, "staff.test")
+                    .header(header::ACCEPT_LANGUAGE, lang)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(panel.status(), StatusCode::OK);
+        let panel = to_bytes(panel.into_body(), 100_000).await.unwrap();
+        assert!(
+            std::str::from_utf8(&panel)
+                .unwrap()
+                .contains(&format!("{label} (2)"))
+        );
+        let preview = format!("/admin/events/{id}/preview/{lang}/2");
+        assert_eq!(
+            request(app.clone(), &preview).await.status(),
+            StatusCode::OK
+        );
+    }
+    let audits: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT after FROM audit_log WHERE action='events.status_changed' AND target=$1",
+    )
+    .bind(id.to_string())
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0]["published_by"], serde_json::json!(actor));
+    assert_eq!(audits[0]["status"], "scheduled");
+
+    let response = post_status(&app, "archived", csrf, 2, "Archive").await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_scheduled_event_readers(&public_after_restart, &month, false).await;
+    restarted_pool.close().await;
+    db.close().await;
 }
 
 #[tokio::test]

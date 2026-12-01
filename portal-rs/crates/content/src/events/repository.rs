@@ -109,7 +109,7 @@ impl Events {
                     e.starts_at AT TIME ZONE $5 AS local_start,
                     e.ends_at AT TIME ZONE $5 AS local_end
              FROM events e JOIN event_translations t ON t.event_id=e.id
-             WHERE e.status='published' AND e.published_by IS NOT NULL
+             WHERE event_is_public(e.status, e.published_by, e.starts_at, statement_timestamp())
                AND t.locale=$1 AND ($2::text IS NULL OR t.slug=$2)
              ORDER BY (e.ends_at>clock_timestamp()) DESC,e.featured DESC,e.starts_at,e.id
              LIMIT $4 OFFSET $3",
@@ -165,7 +165,7 @@ impl Events {
                         e.ends_at AT TIME ZONE $2 AS local_end,
                         ((e.ends_at - interval '1 microsecond') AT TIME ZONE $2)::date AS last_day
                  FROM events e JOIN event_translations t ON t.event_id=e.id
-                 WHERE e.status='published' AND e.published_by IS NOT NULL AND t.locale=$1
+                 WHERE event_is_public(e.status, e.published_by, e.starts_at, statement_timestamp()) AND t.locale=$1
                    AND e.starts_at < (($4::date + 1)::timestamp AT TIME ZONE 'UTC')
                    AND e.ends_at > (($3::date - 1)::timestamp AT TIME ZONE 'UTC')
              ) AS candidates
@@ -193,7 +193,7 @@ impl Events {
         Ok(sqlx::query_as(
             "SELECT e.id,t.title,t.summary,e.starts_at,e.ends_at,e.updated_at
              FROM events e JOIN event_translations t ON t.event_id=e.id
-             WHERE e.status='published' AND e.published_by IS NOT NULL AND t.locale=$1
+             WHERE event_is_public(e.status, e.published_by, e.starts_at, statement_timestamp()) AND t.locale=$1
                AND (($2::text IS NOT NULL AND t.slug=$2)
                     OR ($2::text IS NULL AND e.ends_at>CURRENT_TIMESTAMP))
              ORDER BY e.starts_at,e.id LIMIT $4 OFFSET $3",
@@ -232,7 +232,7 @@ impl Events {
             "SELECT COALESCE(translated.locale, source.locale), COALESCE(translated.slug, source.slug)
              FROM event_translations source JOIN events e ON e.id = source.event_id
              LEFT JOIN event_translations translated ON translated.event_id = e.id AND translated.locale = $2
-             WHERE source.slug = $1 AND e.status = 'published' AND e.published_by IS NOT NULL
+             WHERE source.slug = $1 AND event_is_public(e.status, e.published_by, e.starts_at, statement_timestamp())
              ORDER BY (source.locale = $2) DESC LIMIT 1",
         )
         .bind(slug)
@@ -246,8 +246,17 @@ impl Events {
         locale: &str,
         at: time::OffsetDateTime,
     ) -> Result<Vec<PublicEvent>, Error> {
-        Ok(sqlx::query_as("SELECT e.id,t.title,t.slug,t.summary,t.body,e.starts_at,e.ends_at FROM events e JOIN event_translations t ON t.event_id=e.id WHERE e.status='published' AND e.published_by IS NOT NULL AND t.locale=$1 AND e.ends_at>$2 ORDER BY (e.starts_at>$2),e.featured DESC,e.starts_at,e.id LIMIT 1")
-            .bind(locale).bind(at).fetch_all(&self.pool).await?)
+        Ok(sqlx::query_as(
+            "SELECT e.id,t.title,t.slug,t.summary,t.body,e.starts_at,e.ends_at
+             FROM events e JOIN event_translations t ON t.event_id=e.id
+             WHERE event_is_public(e.status, e.published_by, e.starts_at, $2)
+               AND t.locale=$1 AND e.ends_at>$2
+             ORDER BY (e.starts_at>$2),e.featured DESC,e.starts_at,e.id LIMIT 1",
+        )
+        .bind(locale)
+        .bind(at)
+        .fetch_all(&self.pool)
+        .await?)
     }
     pub async fn list(&self) -> Result<Vec<Event>, Error> {
         Ok(sqlx::query_as("SELECT id,status,starts_at,ends_at,featured,lock_version,published_by FROM events ORDER BY updated_at DESC,id DESC LIMIT 200").fetch_all(&self.pool).await?)
