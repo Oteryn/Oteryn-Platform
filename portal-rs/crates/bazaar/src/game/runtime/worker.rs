@@ -93,17 +93,7 @@ impl Runtime {
             .ok_or(Error::Unavailable)?;
         let revision = number(&policy, "eligibility_revision")?;
         if l.kind == Kind::Character {
-            let now_coverage = now(tx).await?;
-            if self.config.escrow_account.is_none()
-                || self
-                    .config
-                    .fence
-                    .character_history_complete_since
-                    .is_none_or(|since| {
-                        since == 0
-                            || since > now_coverage.saturating_sub(self.config.cooldown_seconds)
-                    })
-            {
+            if !self.character_listings_available(tx).await? {
                 return Err(Error::Unavailable);
             }
             let recent:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM bazaar_authority_assets a WHERE a.asset_id=$1 AND (EXISTS(SELECT 1 FROM bazaar_settlements s WHERE s.listing_id=a.listing_id AND s.completed_at>now()-make_interval(secs=>$2)) OR EXISTS(SELECT 1 FROM bazaar_authority_gold_sales s WHERE s.listing_id=a.listing_id AND s.completed_at>now()-make_interval(secs=>$2))))").bind(row.try_get::<Uuid,_>("asset_id")?).bind(self.config.cooldown_seconds as f64).fetch_one(&mut **tx).await?;
@@ -474,7 +464,7 @@ impl Runtime {
                 if !tibia
                     && !self
                         .authority()
-                        .escrow_ready(&mut tx, &l)
+                        .settlement_escrow_ready(&mut tx, &l)
                         .await
                         .map_err(core_error)?
                 {

@@ -164,7 +164,7 @@ impl Runtime {
             return Ok(());
         }
         let operation: Uuid = row.try_get("hold_operation_id")?;
-        let Some((_, receipt)) = self.authority().retained(&mut tx, operation).await? else {
+        let Some((intent, receipt)) = self.authority().retained(&mut tx, operation).await? else {
             return Ok(());
         };
         if !receipt.committed {
@@ -179,21 +179,26 @@ impl Runtime {
             .state(&mut tx, buyer)
             .await
             .map_err(core_error)?;
-        // `retained` verified the receipt and independent decision for this
-        // generation. Their admission time, rather than the worker tick, closes
-        // the funding window and determines the anti-sniping extension.
+        // Current evidence is required above. Reattestation of the exact same
+        // Hold keeps the first time both its receipt and independent audit were
+        // admitted. Each stored audit is verified against its own generation's
+        // exact receipt and the immutable intent at ingestion.
         let funded_at: OffsetDateTime = sqlx::query_scalar(
-            "SELECT GREATEST(r.created_at, d.created_at)
+            "SELECT MIN(GREATEST(r.created_at, d.created_at))
              FROM bazaar_authority_receipts r JOIN bazaar_authority_decisions d
                USING(operation_id, recovery_generation)
-             WHERE r.operation_id=$1 AND r.recovery_generation=$2::text::numeric
+             WHERE r.operation_id=$1 AND r.recovery_generation<=$2::text::numeric
                AND r.source_authority=$3 AND d.source_authority=$4
-             ORDER BY d.created_at LIMIT 1",
+               AND r.intent_digest=$5 AND r.outcome='COMMITTED'
+               AND r.receipt::jsonb - 'recovery_generation'
+                   = $6::text::jsonb - 'recovery_generation'",
         )
         .bind(operation)
         .bind(receipt.generation.to_string())
         .bind(&self.authority().config.receipt_authority)
         .bind(&self.authority().config.projection_authority)
+        .bind(intent.binding_digest())
+        .bind(&receipt.raw)
         .fetch_one(&mut *tx)
         .await?;
         let valid = l.ends_at > funded_at
