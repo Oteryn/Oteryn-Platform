@@ -8,7 +8,7 @@ use std::{
 use crate::tiles::{Manifest, NpcMarker};
 use askama::Template;
 use axum::{
-    Router,
+    Extension, Router,
     extract::{Path, Query, State},
     http::{HeaderValue, StatusCode, header},
     middleware::map_response,
@@ -27,6 +27,10 @@ pub struct Viewer {
     pub directory: PathBuf,
     pub world: WorldStore,
 }
+
+/// Whether the application enables public Wiki entity routes. Absent means disabled.
+#[derive(Debug, Clone, Copy)]
+pub struct WikiEntityLinks(pub bool);
 
 /// Requires explicit enablement and a private T40 output directory, outside static/.
 pub fn configured_router(pool: sqlx::PgPool) -> Router {
@@ -146,6 +150,7 @@ pub(crate) async fn manifest(directory: &FsPath, version: &str, floor: u8) -> Op
 #[derive(Serialize)]
 struct MapData {
     publication: Uuid,
+    wiki_entities: bool,
     manifests: Vec<Manifest>,
     markers: Vec<NpcMarker>,
     x: u32,
@@ -211,14 +216,16 @@ fn unavailable(lang: &str) -> Result<Response, StatusCode> {
 
 async fn page(
     State(v): State<Arc<Viewer>>,
+    wiki: Option<Extension<WikiEntityLinks>>,
     Path(lang): Path<String>,
     Query(coords): Query<Coordinates>,
 ) -> Result<Response, StatusCode> {
-    render_page(&v, &lang, coords).await
+    render_page(&v, &lang, coords, wiki).await
 }
 
 async fn coordinate_page(
     State(v): State<Arc<Viewer>>,
+    wiki: Option<Extension<WikiEntityLinks>>,
     Path((lang, floor, x, y)): Path<(String, u8, u32, u32)>,
     Query(mut coords): Query<Coordinates>,
 ) -> Result<Response, StatusCode> {
@@ -228,10 +235,15 @@ async fn coordinate_page(
     coords.x = Some(x);
     coords.y = Some(y);
     coords.z = Some(floor);
-    render_page(&v, &lang, coords).await
+    render_page(&v, &lang, coords, wiki).await
 }
 
-async fn render_page(v: &Viewer, lang: &str, coords: Coordinates) -> Result<Response, StatusCode> {
+async fn render_page(
+    v: &Viewer,
+    lang: &str,
+    coords: Coordinates,
+    wiki: Option<Extension<WikiEntityLinks>>,
+) -> Result<Response, StatusCode> {
     if lang != "pl" && lang != "en" {
         return Err(StatusCode::NOT_FOUND);
     }
@@ -310,6 +322,7 @@ async fn render_page(v: &Viewer, lang: &str, coords: Coordinates) -> Result<Resp
     let hits = rank_markers(query, lang, &markers, &npcs);
     let data = serde_json::to_string(&MapData {
         publication: id,
+        wiki_entities: wiki.is_some_and(|Extension(links)| links.0),
         manifests,
         markers,
         x,

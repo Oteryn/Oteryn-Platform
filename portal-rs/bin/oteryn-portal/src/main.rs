@@ -322,7 +322,13 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             )?);
             let app = app.merge(oteryn_payments::account::configured_router(db.clone()));
             let app = app.merge(coin_purchases::configured_router(db.clone()));
-            let app = app.merge(oteryn_atlas::web::configured_router(db.clone()));
+            let wiki_entities =
+                oteryn_wiki::entities::EntityState::configured(db.clone(), catalog_ready.clone());
+            let wiki_entities_enabled = wiki_entities.enabled();
+            let wiki_catalog = wiki_entities.catalog().cloned();
+            let app = app.merge(oteryn_atlas::web::configured_router(db.clone()).layer(
+                axum::Extension(oteryn_atlas::web::WikiEntityLinks(wiki_entities_enabled)),
+            ));
             let app = app.merge(login_http::configured_router(db.clone()));
             let app = app.merge(oteryn_content::pages::configured_router(db.clone())?);
             let app = app.merge(oteryn_content::events::web::configured_router(db.clone())?);
@@ -375,10 +381,6 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_bazaar::history::router(db.clone(), &origin));
             let app = app.merge(reset_http::configured_router(db.clone()));
             let app = app.merge(passkeys_http::configured_router(db.clone())?);
-            let wiki_entities =
-                oteryn_wiki::entities::EntityState::configured(db.clone(), catalog_ready.clone());
-            let wiki_entities_enabled = wiki_entities.enabled();
-            let wiki_catalog = wiki_entities.catalog().cloned();
             let app = oteryn_wiki::entities::mount(app, wiki_entities);
             let app = app.merge(oteryn_support::tickets::configured_router(db.clone())?);
             let app = app.merge(credentials_http::configured_router(
