@@ -162,16 +162,13 @@ async fn show(
     verifier: Option<Extension<Verifier>>,
     signup: Option<Extension<SignupAvailable>>,
 ) -> Result<Response, StatusCode> {
-    if signup.is_some_and(|Extension(signup)| !signup.0) {
-        return Ok(paused(language));
-    }
     let turnstile = Widget::new(
         verifier.as_deref(),
         nonce.as_deref().map(|nonce| nonce.0.as_str()),
         false,
         language.code(),
     );
-    show_form(state, language, session, config, turnstile).await
+    show_form(state, language, session, config, turnstile, signup).await
 }
 
 async fn show_form(
@@ -180,9 +177,13 @@ async fn show_form(
     session: BrowserSession,
     (value, settings, overview): RegisterSettings,
     turnstile: Widget,
+    signup: Option<Extension<SignupAvailable>>,
 ) -> Result<Response, StatusCode> {
     if turnstile.error.is_empty() && session.account_id().await.is_some() {
         return Ok(signed_in_destination(language, overview));
+    }
+    if signup.is_some_and(|Extension(signup)| !signup.0) {
+        return Ok(paused(language));
     }
     let config = value.map(|Extension(config)| config).unwrap_or_default();
     if config
@@ -261,7 +262,7 @@ async fn submit(
         language.code(),
     );
     if rejected {
-        return show_form(state, language, session, config, turnstile).await;
+        return show_form(state, language, session, config, turnstile, None).await;
     }
     let (value, settings, overview) = config;
     // Registration starts an identity; it must never replace an authenticated

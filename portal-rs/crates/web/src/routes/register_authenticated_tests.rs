@@ -1,8 +1,177 @@
 use super::*;
 use crate::auth_test_database as database;
-use axum::{body::Body, http::Request};
+use axum::{
+    body::{Body, to_bytes},
+    http::{Method, Request, header},
+};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
+
+#[tokio::test]
+async fn registration_aliases_redirect_signed_in_visitors_when_signup_is_paused()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    sqlx::query("UPDATE registration_abuse_policy SET enabled=true")
+        .execute(&db.pool)
+        .await?;
+    let version = oteryn_identity::consents::DEFAULT_LEGAL_VERSION;
+    oteryn_db::test_support::seed_final_signup_editions(&db.pool, version).await?;
+
+    let mut sessions = Vec::new();
+    let mut account_ids = Vec::new();
+    for (email, token, staff) in [
+        ("player@example.test", "a".repeat(64), false),
+        ("staff@example.test", "b".repeat(64), true),
+    ] {
+        let id: oteryn_identity::AccountId = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,locale,email_verified_at)
+             VALUES($1,'unused','en',now()) RETURNING id",
+        )
+        .bind(email)
+        .fetch_one(&db.pool)
+        .await?;
+        if staff {
+            sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+                .bind(id)
+                .execute(&db.pool)
+                .await?;
+        }
+        sqlx::query(
+            "INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,
+                                      idle_expires_at,absolute_expires_at,created_at)
+             VALUES($1,$2,'registration-test',$3,now()+interval '1 hour',
+                    now()+interval '1 day',now()-interval '1 day')",
+        )
+        .bind(Sha256::digest(token.as_bytes()).to_vec())
+        .bind(id)
+        .bind("c".repeat(64))
+        .execute(&db.pool)
+        .await?;
+        sessions.push(format!("{}={token}", crate::session::COOKIE_NAME));
+        account_ids.push(id);
+    }
+
+    let public = crate::router(
+        AppState {
+            db: db.pool.clone(),
+        },
+        "../../static",
+    );
+    for signup in [false, true] {
+        let mut registry = oteryn_ui::Registry::default();
+        registry.login = true;
+        registry.registration = signup;
+        let app = public
+            .clone()
+            .layer(axum::middleware::from_fn_with_state(
+                crate::chrome::Shell {
+                    registry,
+                    sessions: crate::session::SessionLayer::new(db.pool.clone()),
+                },
+                crate::chrome::middleware,
+            ))
+            .layer(Extension(SignupAvailable(signup)));
+        for (path, locale) in [
+            ("/register", "pl"),
+            ("/register", "en"),
+            ("/pl/register", "pl"),
+            ("/en/register", "en"),
+        ] {
+            let request = |method: Method| {
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(header::ACCEPT_LANGUAGE, locale)
+                    .header(header::ACCEPT, "text/html")
+            };
+            for (overview, destination) in
+                [(true, "/account".to_owned()), (false, format!("/{locale}"))]
+            {
+                let app = app.clone().layer(Extension(AccountOverview(overview)));
+                for cookie in &sessions {
+                    for method in [Method::GET, Method::HEAD] {
+                        let response = app
+                            .clone()
+                            .oneshot(
+                                request(method.clone())
+                                    .header(header::COOKIE, cookie)
+                                    .body(Body::empty())?,
+                            )
+                            .await?;
+                        assert_eq!(
+                            response.status(),
+                            StatusCode::SEE_OTHER,
+                            "{method} {path} ({locale}, signup={signup})"
+                        );
+                        assert_eq!(response.headers()[header::LOCATION], destination);
+                        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                        assert!(!response.headers().contains_key(header::SET_COOKIE));
+                    }
+                }
+            }
+            let response = app
+                .clone()
+                .oneshot(request(Method::GET).body(Body::empty())?)
+                .await?;
+            assert_eq!(
+                response.status(),
+                if signup {
+                    StatusCode::OK
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            );
+            let body = to_bytes(response.into_body(), 1024 * 1024).await?;
+            assert_eq!(
+                std::str::from_utf8(&body)?.contains("name=\"password\""),
+                signup
+            );
+
+            let start = app
+                .clone()
+                .oneshot(Request::get(format!("/{locale}/start")).body(Body::empty())?)
+                .await?;
+            assert_eq!(start.status(), StatusCode::OK);
+            let body = to_bytes(start.into_body(), 1024 * 1024).await?;
+            assert_eq!(
+                std::str::from_utf8(&body)?.contains(&format!("href=\"/{locale}/register\"")),
+                signup
+            );
+        }
+    }
+
+    sqlx::query(
+        "UPDATE web_sessions SET idle_expires_at=now()-interval '1 second' WHERE account_id=$1",
+    )
+    .bind(account_ids[0])
+    .execute(&db.pool)
+    .await?;
+    let expired = public
+        .layer(Extension(SignupAvailable(false)))
+        .oneshot(
+            Request::get("/en/register")
+                .header(header::COOKIE, &sessions[0])
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(expired.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!expired.headers().contains_key(header::LOCATION));
+    let (accounts, outbox): (i64, i64) =
+        sqlx::query_as("SELECT (SELECT count(*) FROM accounts), (SELECT count(*) FROM outbox)")
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!((accounts, outbox), (2, 0));
+    let signed_in: Vec<oteryn_identity::AccountId> = sqlx::query_scalar(
+        "SELECT account_id FROM web_sessions WHERE account_id IS NOT NULL ORDER BY account_id",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    account_ids.sort_unstable();
+    assert_eq!(signed_in, account_ids);
+    db.close().await
+}
 
 #[tokio::test]
 async fn authenticated_registration_redirects_without_creating_account()
