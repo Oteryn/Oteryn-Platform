@@ -29,13 +29,7 @@ use std::{
 use tokio::sync::Mutex;
 
 pub fn configured_router(pool: PgPool) -> Router {
-    if !std::env::var("OTERYN_ACCOUNT_PASSWORD_RESET").is_ok_and(|v| v == "true") {
-        return Router::new();
-    }
-    let Some(key) = std::env::var("OTERYN_RESET_DELIVERY_KEY")
-        .ok()
-        .and_then(|s| DeliveryKey::parse(&s))
-    else {
+    let Some(key) = DeliveryKey::configured_for_browser() else {
         return Router::new();
     };
     let mut sessions = SessionLayer::new(pool.clone());

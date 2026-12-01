@@ -10,24 +10,25 @@ use axum::{
 };
 use oteryn_internal_api::{
     canonical::Value,
-    guard::{self, IdentityMap, JsonRule, RoutePolicy},
+    guard::{self, IdentityMap, JsonRule, PublisherKey, RoutePolicy},
 };
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+type RateBudgets = Arc<Mutex<HashMap<Vec<u8>, (Instant, u16)>>>;
+
 pub const PROJECTION_GROUP: &str = "OTERYN_GAME_CHARACTER_SERVICES";
 #[derive(Clone)]
 struct Http {
     services: Services,
-    rate: Arc<Mutex<(Instant, u16)>>,
 }
 /// Mount only on the private verified TLS listener. Separate publisher identities
 /// are mandatory; stopping submissions does not stop this draining exchange.
 pub fn router(services: Services, identities: Arc<IdentityMap>) -> Router {
     let state = Http {
         services: services.clone(),
-        rate: Arc::new(Mutex::new((Instant::now(), 0))),
     };
     let mut router = Router::new();
     for (path, handler, limit, projection) in [
@@ -79,13 +80,15 @@ pub fn router(services: Services, identities: Arc<IdentityMap>) -> Router {
             max_json_depth: 3,
             json: JsonRule::Object,
         };
+        // Polling, receipts and projection publications have independent budgets.
+        let budget = RateBudgets::default();
         let route = Router::new()
             .route(path, handler)
             .route_layer(middleware::from_fn_with_state(
                 policy.clone(),
                 guard::check_body,
             ))
-            .route_layer(middleware::from_fn_with_state(state.clone(), rate));
+            .route_layer(middleware::from_fn_with_state(budget, rate));
         router = router.merge(guard::protect_peer(route, identities.clone(), policy));
     }
     router
@@ -104,8 +107,15 @@ async fn no_cache(request: Request, next: Next) -> Response {
     );
     r
 }
-async fn rate(State(state): State<Http>, request: Request, next: Next) -> Response {
-    let allowed = if let Ok(mut rate) = state.rate.lock() {
+async fn rate(State(budgets): State<RateBudgets>, request: Request, next: Next) -> Response {
+    let Some(peer) = request.extensions().get::<PublisherKey>() else {
+        return guard::failure(StatusCode::UNAUTHORIZED);
+    };
+    let allowed = if let Ok(mut budgets) = budgets.lock() {
+        // Only configured identities reach this middleware.
+        let rate = budgets
+            .entry(peer.as_bytes().to_vec())
+            .or_insert_with(|| (Instant::now(), 0));
         if rate.0.elapsed() >= Duration::from_secs(60) {
             *rate = (Instant::now(), 0);
         }

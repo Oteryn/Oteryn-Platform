@@ -14,6 +14,10 @@ struct Page<'a> {
 }
 
 impl Page<'_> {
+    fn overview_enabled(&self) -> bool {
+        oteryn_identity::navigation::overview_enabled()
+    }
+
     fn t(&self, key: &str) -> String {
         browser::text(self.lang, key)
     }
