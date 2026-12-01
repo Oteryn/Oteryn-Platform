@@ -187,9 +187,17 @@ struct BattleView {
     opponent: Uuid,
     status: &'static str,
     incoming: bool,
+    pinned_decks_current: bool,
     revision: i64,
     tournament: Option<Uuid>,
     turn: Option<TurnView>,
+}
+
+#[derive(sqlx::FromRow)]
+struct BattlePageRow {
+    #[sqlx(flatten)]
+    battle: Battle,
+    pinned_decks_current: bool,
 }
 
 #[derive(Deserialize)]
@@ -223,13 +231,14 @@ async fn page<C: Collection, P: SetPayment>(
         return crate::browser::require_login(&lang, chrome.as_deref());
     };
     let result = async {
-        let mut tx = crate::browser::begin(&s.pool).await?;
+        let mut tx = crate::browser::begin_read_snapshot(&s.pool).await?;
         if !oteryn_wallet::value_eligible_snapshot_in(&mut tx, actor).await? {
             return Err(Error::Refused);
         }
         let pvp_enabled = s.flags.pvp && s.collection.available();
+        let catalogue_required = s.collection.catalogue_required();
         let available = s.collection.available()
-            && (!s.collection.catalogue_required()
+            && (!catalogue_required
                 || !card_names(&mut tx, &lang, None, None, 1).await?.is_empty());
         let journal_available = s.collection.journal_available();
         let cards = if s.flags.pvp && available {
@@ -268,6 +277,29 @@ async fn page<C: Collection, P: SetPayment>(
         } else {
             Vec::new()
         };
+        // Read the pins and catalogue availability from the same snapshot.
+        // Pending challenges only have the sender's deck pinned.
+        let mut battle_rows = if pvp_enabled {
+            sqlx::query_as::<_, BattlePageRow>(
+                "SELECT b.id,b.left_account,b.right_account,b.status,b.revision,b.state,b.winner,b.tournament_id,
+                    (NOT $3 OR coalesce(
+                        (b.left_deck->>'world') = a.version_id::text AND
+                        (b.status = 'pending' OR (b.right_deck->>'world') = a.version_id::text),
+                        false
+                    )) AS pinned_decks_current
+                 FROM collection_pvp_battles b
+                 LEFT JOIN world_active_version a ON a.singleton
+                 WHERE $1 IN(b.left_account,b.right_account)
+                 AND ($2::uuid IS NULL OR b.id<$2) ORDER BY b.id DESC LIMIT 51",
+            )
+            .bind(actor)
+            .bind(query.battles_before)
+            .bind(catalogue_required)
+            .fetch_all(&mut *tx)
+            .await?
+        } else {
+            Vec::new()
+        };
         tx.commit().await?;
         let mut rankings = Vec::new();
         let mut tournaments = Vec::new();
@@ -292,15 +324,11 @@ async fn page<C: Collection, P: SetPayment>(
                 joined: row.joined,
             }).collect();
             rankings = s.visible_rankings(actor, query.standings).await?;
-            let mut rows: Vec<Battle> = sqlx::query_as("SELECT id,left_account,right_account,status,revision,state,winner,tournament_id
-                FROM collection_pvp_battles WHERE $1 IN(left_account,right_account)
-                AND ($2::uuid IS NULL OR id<$2) ORDER BY id DESC LIMIT 51")
-                .bind(actor).bind(query.battles_before).fetch_all(&s.pool).await?;
-            if rows.len() > 50 {
-                rows.pop();
-                next_battle = rows.last().map(|row| row.id);
+            if battle_rows.len() > 50 {
+                battle_rows.pop();
+                next_battle = battle_rows.last().map(|row| row.battle.id);
             }
-            battles = rows.into_iter().map(|row| {
+            battles = battle_rows.into_iter().map(|BattlePageRow { battle: row, pinned_decks_current }| {
                 let left = actor == row.left_account;
                 let turn = if matches!(row.status.as_str(), "active" | "completed") {
                     s.collection.view(&row.state, if left { Side::Left } else { Side::Right })
@@ -313,6 +341,7 @@ async fn page<C: Collection, P: SetPayment>(
                     id: row.id,
                     opponent: if left { row.right_account } else { row.left_account },
                     incoming: !left && row.status == "pending",
+                    pinned_decks_current,
                     status: match row.status.as_str() {
                         "pending" => "pending",
                         "declined" => "declined",

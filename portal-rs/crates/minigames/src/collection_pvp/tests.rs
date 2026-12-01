@@ -339,6 +339,18 @@ async fn flags_and_missing_adapters_deny_without_io() -> Result<()> {
         Err(Error::Unavailable)
     ));
     assert!(matches!(s.sets().await, Err(Error::Unavailable)));
+
+    let mut registry = oteryn_ui::Registry::default();
+    registry.login = true;
+    crate::navigation::register(&mut registry);
+    let configured = http::configured_flags();
+    for lang in ["en", "pl"] {
+        let chrome = registry.chrome(lang, "/", oteryn_ui::Account::Anonymous);
+        assert_eq!(
+            chrome.link("collection-pvp").is_some(),
+            configured.pvp || configured.sets
+        );
+    }
     Ok(())
 }
 
@@ -1129,5 +1141,368 @@ async fn assert_tournaments_can_close_after_catalogue_rotation(
         serde_json::to_value(scores)?,
         serde_json::to_value(previous_scores)?
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_browser_battle_controls_follow_pinned_catalogue()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
+    };
+    use oteryn_wallet::{Ledger, WalletFlags, wire::DatabasePolicy};
+    use oteryn_web::csrf::CsrfConfig;
+    use oteryn_world::{WorldOptions, WorldStore};
+    use tower::ServiceExt;
+
+    type TestResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    fn battle_panel(html: &str, id: Uuid) -> TestResult<&str> {
+        let (_, article) = html
+            .split_once(&format!(r#"data-battle="{id}">"#))
+            .ok_or_else(|| format!("missing battle panel {id}"))?;
+        Ok(article
+            .split_once("</article>")
+            .ok_or("unclosed battle panel")?
+            .0)
+    }
+
+    let Some(pool) = database().await? else {
+        return Ok(());
+    };
+    let left = account(&pool).await?;
+    let right = account(&pool).await?;
+    let (left_cookie, left_csrf) = browser_login(&pool, left).await?;
+    let (right_cookie, right_csrf) = browser_login(&pool, right).await?;
+    let make_service = |pvp, sets| {
+        let catalogue = crate::collection::Collection::with_journal(
+            pool.clone(),
+            WorldStore::new(pool.clone(), WorldOptions { enabled: true }),
+            None,
+            crate::collection::Flags { collection: true },
+        );
+        Service::new(
+            pool.clone(),
+            Flags { pvp, sets },
+            PlatformCollection::new(catalogue, true),
+            platform::payment(pool.clone(), sets),
+        )
+    };
+    let app = |pvp, sets| {
+        http::router(
+            make_service(pvp, sets),
+            CsrfConfig {
+                trusted_origins: vec!["https://portal.example.invalid".into()],
+                ..CsrfConfig::default()
+            },
+        )
+    };
+    let get = async |app: axum::Router, path: &str, cookie: &str| -> TestResult<_> {
+        let response = app
+            .oneshot(
+                Request::get(path)
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        let status = response.status();
+        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        Ok((status, html))
+    };
+    let post = async |app: axum::Router,
+                      lang: &str,
+                      cookie: &str,
+                      csrf: &str,
+                      form: &str|
+           -> TestResult<StatusCode> {
+        Ok(app
+            .oneshot(
+                Request::post(format!("/{lang}/collection-pvp"))
+                    .header(header::COOKIE, cookie)
+                    .header(header::ORIGIN, "https://portal.example.invalid")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("{form}&_csrf={csrf}")))?,
+            )
+            .await?
+            .status())
+    };
+    let service = make_service(true, true);
+    let wallet = Ledger::new(
+        pool.clone(),
+        WalletFlags { enabled: true },
+        DatabasePolicy,
+        DatabasePolicy,
+        WalletAuthority,
+    );
+    for actor in [left, right] {
+        wallet
+            .adjust(Uuid::now_v7(), actor, 20, actor, "Test credit")
+            .await?;
+    }
+    sqlx::query("INSERT INTO world_visibility(kind,key,allowed) VALUES('Creature','rat',true)")
+        .execute(&pool)
+        .await?;
+    let rotate = async |commit: &str| -> TestResult<Uuid> {
+        let world = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO world_versions(id,source_commit,status) VALUES($1,repeat($2,40),'ready')",
+        )
+        .bind(world)
+        .bind(commit)
+        .execute(&pool)
+        .await?;
+        sqlx::query("INSERT INTO world_entities(version_id,kind,key,data,publishable) VALUES($1,'Creature','rat',$2,true)")
+            .bind(world).bind(json!({
+                "definition":{"identity":{"family":"Creature","key":"rat"},"client_projection":"ClientSafe"},
+                "authoring":{"profile":{"details":{"display_name":"Rat","bestiary":{}}}}
+            })).execute(&pool).await?;
+        sqlx::query("UPDATE world_active_version SET previous_version_id=version_id,version_id=$1 WHERE singleton")
+            .bind(world).execute(&pool).await?;
+        Ok(world)
+    };
+    let publish_decks = async |world: Uuid, name: &str| -> TestResult<(Uuid, Uuid)> {
+        let card = Uuid::now_v7();
+        sqlx::query("INSERT INTO collection_cards(id,definition,sprite) VALUES($1,$2,decode('01','hex'))")
+            .bind(card).bind(json!({
+                "id":card,"world_version":world,"kind":"Creature","key":"rat","race_key":"rat",
+                "race_revision":"1","final_kill_threshold":1,"name":{"en":"Rat","pl":"Szczur"},"appearance_id":1
+            })).execute(&pool).await?;
+        let set = Uuid::now_v7();
+        sqlx::query("INSERT INTO collection_pvp_sets(id,version,price,cards,published) VALUES($1,1,10,$2,true)")
+            .bind(set).bind(json!({card.to_string():1})).execute(&pool).await?;
+        for actor in [left, right] {
+            service.buy_set(actor, set, 1, 10, Uuid::now_v7()).await?;
+            service.save_deck(actor, name, &[card]).await?;
+        }
+        Ok(sqlx::query_as("SELECT l.id,r.id FROM collection_pvp_owned_decks l
+            JOIN collection_pvp_owned_decks r ON r.name=l.name WHERE l.account_id=$1 AND r.account_id=$2 AND l.name=$3")
+            .bind(left).bind(right).bind(name).fetch_one(&pool).await?)
+    };
+
+    let world_a = rotate("a").await?;
+    let (left_deck_a, right_deck_a) = publish_decks(world_a, "Deck A").await?;
+    let fixture_tournament = service.create_tournament(left, 2).await?;
+    service.join(left, fixture_tournament, left_deck_a).await?;
+    service
+        .join(right, fixture_tournament, right_deck_a)
+        .await?;
+    service.start(left, fixture_tournament).await?;
+    let fixture =
+        sqlx::query_scalar("SELECT id FROM collection_pvp_battles WHERE tournament_id=$1")
+            .bind(fixture_tournament)
+            .fetch_one(&pool)
+            .await?;
+    let challenge = service.challenge(left, right, left_deck_a).await?;
+    let early_decline = service.challenge(left, right, left_deck_a).await?;
+    let fixture_before = service.battle(right, fixture).await?;
+    let challenge_before = service.battle(right, challenge).await?;
+    let op = |panel: &str, name: &str| panel.contains(&format!(r#"name="op" value="{name}""#));
+
+    for (lang, accept, decline, play) in [
+        (
+            "en",
+            "Accept a challenge",
+            "Decline a challenge",
+            "Play a turn",
+        ),
+        ("pl", "Przyjmij wyzwanie", "Odrzuć wyzwanie", "Wykonaj turę"),
+    ] {
+        let path = format!("/{lang}/collection-pvp");
+        let (status, html) = get(app(true, false), &path, &right_cookie).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(battle_panel(&html, challenge)?.contains(accept));
+        assert!(battle_panel(&html, challenge)?.contains(decline));
+        assert!(battle_panel(&html, fixture)?.contains(play));
+        assert_eq!(
+            get(app(false, false), &path, &right_cookie).await?.0,
+            StatusCode::NOT_FOUND
+        );
+        let (status, html) = get(app(false, true), &path, &right_cookie).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("id=\"sets\""));
+        assert!(!html.contains("data-battle="));
+    }
+
+    // Assert all three controls together so the base failure exposes both rotation stages.
+    let controls = |html: &str| -> TestResult<[bool; 3]> {
+        let pending = battle_panel(html, challenge)?;
+        Ok([
+            op(pending, "accept"),
+            op(pending, "decline"),
+            op(battle_panel(html, fixture)?, "play"),
+        ])
+    };
+    let world_b = rotate("b").await?;
+    let mut before_publication = Vec::new();
+    for lang in ["en", "pl"] {
+        let path = format!("/{lang}/collection-pvp");
+        let (status, html) = get(app(true, false), &path, &right_cookie).await?;
+        assert_eq!(status, StatusCode::OK);
+        before_publication.push(controls(&html)?);
+    }
+    assert_eq!(
+        post(
+            app(true, false),
+            "pl",
+            &right_cookie,
+            &right_csrf,
+            &format!("op=decline&id={early_decline}")
+        )
+        .await?,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        service.battle(right, early_decline).await?.status,
+        "declined"
+    );
+
+    let (left_deck_b, right_deck_b) = publish_decks(world_b, "Deck B").await?;
+    let current = service.challenge(left, right, left_deck_b).await?;
+    let restarted = app(true, false);
+    for (lang, before_publication) in ["en", "pl"].into_iter().zip(before_publication) {
+        let path = format!("/{lang}/collection-pvp");
+        let (status, html) = get(restarted.clone(), &path, &right_cookie).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(op(battle_panel(&html, current)?, "accept"));
+
+        let (status, older) = get(
+            restarted.clone(),
+            &format!("{path}?battles_before={current}"),
+            &right_cookie,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!older.contains(&format!(r#"data-battle="{current}""#)));
+        assert_eq!(
+            [before_publication, controls(&html)?, controls(&older)?],
+            [[false, true, false]; 3],
+            "{lang}: Accept, Decline, Play before B publication, after B publication, and on the older page",
+        );
+    }
+
+    let accept_stale = format!("op=accept&id={challenge}&deck={right_deck_b}");
+    let decline = format!("op=decline&id={challenge}");
+    let play_stale = format!(
+        "op=play&id={fixture}&revision={}&action=%22strike%22",
+        fixture_before.revision
+    );
+    for (cookie, csrf, form, expected) in [
+        (
+            &right_cookie,
+            right_csrf.as_str(),
+            accept_stale.as_str(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            &right_cookie,
+            right_csrf.as_str(),
+            play_stale.as_str(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            &left_cookie,
+            left_csrf.as_str(),
+            decline.as_str(),
+            StatusCode::FORBIDDEN,
+        ),
+        (&right_cookie, "", decline.as_str(), StatusCode::FORBIDDEN),
+        (
+            &right_cookie,
+            right_csrf.as_str(),
+            "op=decline&id=bad-id",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        assert_eq!(
+            post(restarted.clone(), "en", cookie, csrf, form).await?,
+            expected
+        );
+    }
+    assert_eq!(
+        post(
+            app(false, false),
+            "pl",
+            &right_cookie,
+            &right_csrf,
+            &decline
+        )
+        .await?,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        post(app(false, true), "pl", &right_cookie, &right_csrf, &decline).await?,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        serde_json::to_value(service.battle(right, fixture).await?)?,
+        serde_json::to_value(&fixture_before)?
+    );
+    assert_eq!(
+        serde_json::to_value(service.battle(right, challenge).await?)?,
+        serde_json::to_value(&challenge_before)?
+    );
+
+    assert_eq!(
+        post(
+            restarted.clone(),
+            "pl",
+            &right_cookie,
+            &right_csrf,
+            &decline
+        )
+        .await?,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        post(
+            restarted.clone(),
+            "pl",
+            &right_cookie,
+            &right_csrf,
+            &decline
+        )
+        .await?,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(service.battle(right, challenge).await?.status, "declined");
+    let accept = format!("op=accept&id={current}&deck={right_deck_b}");
+    assert_eq!(
+        post(restarted.clone(), "en", &right_cookie, &right_csrf, &accept).await?,
+        StatusCode::SEE_OTHER
+    );
+    let active = service.battle(right, current).await?;
+    assert_eq!(active.status, "active");
+    let (status, html) = get(restarted.clone(), "/en/collection-pvp", &right_cookie).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(op(battle_panel(&html, current)?, "play"));
+    let play = format!(
+        "op=play&id={current}&revision={}&action=%22strike%22",
+        active.revision
+    );
+    assert_eq!(
+        post(restarted.clone(), "en", &right_cookie, &right_csrf, &play).await?,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        post(restarted.clone(), "en", &right_cookie, &right_csrf, &play).await?,
+        StatusCode::FORBIDDEN
+    );
+    let played = service.battle(right, current).await?;
+    assert_eq!(played.revision, active.revision + 1);
+    assert_eq!(played.state["waiting"], true);
+
+    sqlx::query(
+        "UPDATE world_active_version SET version_id=$1,previous_version_id=$2 WHERE singleton",
+    )
+    .bind(world_a)
+    .bind(world_b)
+    .execute(&pool)
+    .await?;
+    let (status, html) = get(restarted, "/pl/collection-pvp", &right_cookie).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(op(battle_panel(&html, fixture)?, "play"));
+    assert!(!op(battle_panel(&html, challenge)?, "decline"));
+    cleanup(pool).await?;
     Ok(())
 }
