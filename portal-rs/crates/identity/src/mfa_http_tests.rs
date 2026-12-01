@@ -44,7 +44,11 @@ async fn postgres_mfa_browser_csrf_limiter_and_login_challenge()
     let Some(db) = database::Database::open().await? else {
         return Ok(());
     };
-    tokio::time::timeout(std::time::Duration::from_secs(30), browser_flow(&db, false)).await??;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        browser_flow(&db, BrowserFlow::Standard),
+    )
+    .await??;
     db.close().await?;
     Ok(())
 }
@@ -53,13 +57,31 @@ async fn grant_write_failure_withholds_login() -> Result<(), Box<dyn std::error:
     let db = database::Database::open()
         .await?
         .ok_or("PostgreSQL required")?;
-    browser_flow(&db, true).await?;
+    browser_flow(&db, BrowserFlow::RejectGrant).await?;
     db.close().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn r3_native_mfa_return_survives_concurrent_checkout()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    browser_flow(&db, BrowserFlow::NativeWithCheckout).await?;
+    db.close().await
+}
+
+#[derive(PartialEq, Eq)]
+enum BrowserFlow {
+    Standard,
+    RejectGrant,
+    NativeWithCheckout,
+}
+
 async fn browser_flow(
     db: &database::Database,
-    reject_grant: bool,
+    flow: BrowserFlow,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mfa = Mfa::new(db.pool.clone(), [7; 32]);
     let id:uuid::Uuid=sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES('browser@example.test',$1,'active','en',now()) RETURNING id").bind(oteryn_identity::password::hash("test password")?).fetch_one(&db.pool).await?;
@@ -101,10 +123,11 @@ async fn browser_flow(
         .nth(1)
         .and_then(|v| v.split('"').next())
         .ok_or("csrf")?;
-    let request = |token: &str| -> Result<_, Box<dyn std::error::Error>> {
+    let mut login_path = "/en/login".to_owned();
+    let request = |path: &str, token: &str| -> Result<_, Box<dyn std::error::Error>> {
         Ok(axum::http::Request::builder()
             .method("POST")
-            .uri("/en/login")
+            .uri(path)
             .header(header::COOKIE, &cookie)
             .header(header::ORIGIN, "https://portal.example.test")
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
@@ -123,9 +146,21 @@ async fn browser_flow(
         .bind(target)
         .execute(&db.pool)
         .await?;
+    if flow == BrowserFlow::NativeWithCheckout {
+        let attempt = uuid::Uuid::now_v7();
+        login_path.push_str(&format!("?native_login={attempt}"));
+        sqlx::query(
+            "UPDATE web_sessions SET data=data||jsonb_build_object(
+                 'native_login_attempts',$1::jsonb,'oauth_return','/oauth/authorize?state=other')
+             WHERE account_id IS NULL",
+        )
+        .bind(serde_json::json!([{ "id": attempt, "target": target }]))
+        .execute(&db.pool)
+        .await?;
+    }
     let stored = || {
         sqlx::query_scalar::<_, Option<String>>(
-            "SELECT string_agg(data->>'oauth_return', ',') FROM web_sessions",
+            "SELECT string_agg(data->>'mfa_return', ',') FROM web_sessions",
         )
         .fetch_one(&db.pool)
     };
@@ -145,9 +180,9 @@ async fn browser_flow(
             .fetch_one(&db.pool)
             .await?;
     assert_eq!(count, 0, "anonymous mfa audit rows");
-    let refused = app.clone().oneshot(request("bad")?).await?;
+    let refused = app.clone().oneshot(request(&login_path, "bad")?).await?;
     assert_eq!(refused.status(), StatusCode::FORBIDDEN);
-    let response = app.clone().oneshot(request(csrf)?).await?;
+    let response = app.clone().oneshot(request(&login_path, csrf)?).await?;
     assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(
         response.headers().get(header::LOCATION).ok_or("location")?,
@@ -215,6 +250,7 @@ async fn browser_flow(
     assert_eq!(stored().await?.as_deref(), Some(target));
     let refused = app.clone().oneshot(challenge_request("bad")?).await?;
     assert_eq!(refused.status(), StatusCode::FOUND);
+    assert_eq!(refused.headers()[header::LOCATION], "/en/mfa/challenge");
     assert_eq!(stored().await?.as_deref(), Some(target));
     let audited: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_log WHERE actor=$1 AND action='mfa.refused'",
@@ -223,7 +259,7 @@ async fn browser_flow(
     .fetch_one(&db.pool)
     .await?;
     assert_eq!(audited, 1);
-    if reject_grant {
+    if flow == BrowserFlow::RejectGrant {
         sqlx::query("ALTER TABLE web_sessions ADD CHECK (COALESCE(data->>'mfa_grant','') = '')")
             .execute(&db.pool)
             .await?;
@@ -245,6 +281,53 @@ async fn browser_flow(
             );
         }
         return Ok(());
+    }
+    if flow == BrowserFlow::NativeWithCheckout {
+        use oteryn_characters::{lcfa, overview::Accounts};
+        use oteryn_payments::{TestProvider, coin::CoinSettings, coin_store::CoinPurchases};
+        use std::sync::Arc;
+
+        let pool = db.pool.clone();
+        let host = crate::coin_purchases::Host {
+            pool: pool.clone(),
+            oauth: Default::default(),
+            projection: lcfa::Projection::new(
+                pool.clone(),
+                lcfa::Settings::default(),
+                Arc::new(Accounts(pool.clone())),
+            ),
+        };
+        let coins = CoinPurchases::new(
+            pool.clone(),
+            CoinSettings {
+                enabled: true,
+                origin: "https://portal.example.test".into(),
+                environment: "testing".into(),
+                ..Default::default()
+            },
+            TestProvider::new(&[7; 32])?,
+            Arc::new(host),
+        );
+        let checkout = format!(
+            "{}?lang=en",
+            oteryn_payments::coin::checkout_path(uuid::Uuid::now_v7())
+        );
+        let response = oteryn_payments::coin_http::router(pool, Some(Arc::new(coins)))
+            .oneshot(
+                axum::http::Request::get(&checkout)
+                    .header(header::COOKIE, cookie)
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()[header::LOCATION], "/en/login");
+        let stored_checkout: String = sqlx::query_scalar(
+            "SELECT data->>'oauth_return' FROM web_sessions WHERE session_id=$1 AND account_id IS NULL",
+        )
+        .bind(original_session)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(stored_checkout, checkout);
     }
     let accepted = app.clone().oneshot(challenge_request(&codes[0])?).await?;
     assert_eq!(accepted.status(), StatusCode::FOUND);
@@ -1218,5 +1301,30 @@ async fn r2_mfa_rollback_refuses_to_strand_enrolled_accounts()
     assert!(mfa_required(&db.pool, true, false).await.is_err());
     assert!(mfa_required(&db.pool, true, true).await?);
     assert!(!mfa_required(&db.pool, false, false).await?);
+    db.close().await
+}
+
+#[tokio::test]
+async fn r3_mfa_rollback_ignores_only_closed_accounts() -> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    sqlx::query(
+        "INSERT INTO accounts(email,password_hash,status,locale,login_mfa_required)
+         VALUES('closed-mfa@example.test','!closed','closed','en',true)",
+    )
+    .execute(&db.pool)
+    .await?;
+    assert!(!mfa_required(&db.pool, true, false).await?);
+    sqlx::query(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at,login_mfa_required)
+         VALUES('suspended-mfa@example.test','unused','suspended','en',now(),true)",
+    )
+    .execute(&db.pool)
+    .await?;
+    assert!(matches!(
+        mfa_required(&db.pool, true, false).await,
+        Err(sqlx::Error::Protocol(_))
+    ));
     db.close().await
 }

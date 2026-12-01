@@ -29,6 +29,8 @@ use serde::Deserialize;
 use sqlx::PgPool;
 use std::net::SocketAddr;
 pub(crate) const PENDING: SessionKey<String> = SessionKey::new("mfa_pending");
+const CHALLENGE_RETURN_KEY: &str = "mfa_return";
+const CHALLENGE_RETURN: SessionKey<Option<String>> = SessionKey::new(CHALLENGE_RETURN_KEY);
 const REFERRAL: SessionKey<String> = SessionKey::new("referral.code");
 const FAILED: SessionKey<bool> = SessionKey::new("mfa_failed");
 const CHALLENGE_FAILED: SessionKey<bool> = SessionKey::new("mfa_challenge_failed");
@@ -69,10 +71,11 @@ pub async fn configured(app: Router, pool: PgPool) -> Result<Router, sqlx::Error
 }
 async fn mfa_required(pool: &PgPool, login: bool, enabled: bool) -> Result<bool, sqlx::Error> {
     if login && !enabled {
-        let enrolled: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounts WHERE login_mfa_required)")
-                .fetch_one(pool)
-                .await?;
+        let enrolled: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM accounts WHERE login_mfa_required AND status <> 'closed')",
+        )
+        .fetch_one(pool)
+        .await?;
         if enrolled {
             return Err(sqlx::Error::Protocol(
                 "OTERYN_ACCOUNT_MFA must remain enabled while accounts require MFA".into(),
@@ -229,23 +232,27 @@ fn redirect(language: Language, path: &str) -> Response {
     *response.status_mut() = StatusCode::FOUND;
     response
 }
-/// After a completed login: the stored OAuth authorize or checkout target
-/// (consumed once), otherwise the home page.
-async fn home_or_return(
+/// Consume the destination captured when this browser's MFA challenge began.
+async fn return_after_challenge(
     language: Language,
     session: &BrowserSession,
 ) -> Result<Response, StatusCode> {
-    match crate::login_http::take_return(session)
+    let bound = session.get(CHALLENGE_RETURN).await.map_err(unavailable)?;
+    let legacy = crate::login_http::take_return(session)
         .await
-        .map_err(unavailable)?
-    {
+        .map_err(unavailable)?;
+    // Challenges issued before the dedicated session key still use the legacy slot.
+    let target = match bound {
         Some(target) => {
-            let mut response = Redirect::to(&target).into_response();
-            *response.status_mut() = StatusCode::FOUND;
-            Ok(response)
+            session
+                .set(CHALLENGE_RETURN, &None)
+                .await
+                .map_err(unavailable)?;
+            target.filter(|target| crate::login_http::accepted(target))
         }
-        None => Ok(redirect(language, "/")),
-    }
+        None => legacy,
+    };
+    Ok(crate::login_http::login_destination(language, target))
 }
 fn unavailable(_: sqlx::Error) -> StatusCode {
     StatusCode::SERVICE_UNAVAILABLE
@@ -603,7 +610,7 @@ async fn establish(
     let mut response = if staff {
         staff_host::return_after_login(session).await?
     } else {
-        home_or_return(language, session).await?
+        return_after_challenge(language, session).await?
     };
     if let Some(device) = auth.trusted {
         let value = HeaderValue::from_str(&format!(
@@ -687,24 +694,24 @@ async fn login(
         record_password_submission(&pool, source, None).await?;
     }
     if let Some(challenge) = challenge.map_err(unavailable)? {
-        let (return_key, target) = if staff.is_some() {
-            (
-                "identity.staff_return",
-                staff_host::pending_return(&session).await,
-            )
-        } else {
-            (
-                oteryn_identity::login::RETURN_KEY,
-                crate::login_http::pending_return(&session).await,
-            )
-        };
-        let target = native_target.or(target.map_err(unavailable)?);
-        let referral = session.get(REFERRAL).await.map_err(unavailable)?;
         let mut data = serde_json::Map::new();
-        if let Some(target) = target {
-            data.insert(return_key.into(), target.into());
+        if staff.is_some() {
+            if let Some(target) = staff_host::pending_return(&session)
+                .await
+                .map_err(unavailable)?
+            {
+                data.insert("identity.staff_return".into(), target.into());
+            }
+        } else {
+            let target = match native_target {
+                Some(target) => Some(target),
+                None => crate::login_http::pending_return(&session)
+                    .await
+                    .map_err(unavailable)?,
+            };
+            data.insert(CHALLENGE_RETURN_KEY.into(), target.into());
         }
-        if let Some(code) = referral {
+        if let Some(code) = session.get(REFERRAL).await.map_err(unavailable)? {
             data.insert("referral.code".into(), code.into());
         }
         data.insert("mfa_pending".into(), challenge.token.clone().into());

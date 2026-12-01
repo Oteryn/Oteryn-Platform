@@ -499,7 +499,7 @@ pub(crate) async fn take_return(session: &BrowserSession) -> Result<Option<Strin
         .filter(|t| accepted(t))
         .or(native.filter(|t| login::authorize_return(t))))
 }
-fn accepted(target: &str) -> bool {
+pub(crate) fn accepted(target: &str) -> bool {
     login::authorize_return(target) || oteryn_payments::coin::is_checkout_return(target)
 }
 /// Read a fallback before beginning an MFA challenge.
