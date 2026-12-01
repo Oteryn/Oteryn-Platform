@@ -52,17 +52,17 @@ impl Scan {
             return Ok(Vec::new());
         }
 
-        // Recheck the queue after locking. Another worker or a receipt may
-        // have already retired a candidate visible to the previous statement.
+        // Recheck the queue after locking. Another worker or an on-time receipt
+        // may have retired a candidate. A late receipt leaves the breach queued.
         let alarms = sqlx::query_scalar(
-            "WITH resultless AS (
+            "WITH retired AS (
                  DELETE FROM support_enforcement_result_candidates
                  WHERE operation_id = ANY($1) RETURNING operation_id, published_at
              ), alarms AS (
                  INSERT INTO audit_log (action, target, before, after, request_id, created_at)
                  SELECT 'support.enforcement_result_overdue', operation_id::text, 'null'::jsonb,
                         jsonb_build_object('published_at', published_at), uuidv7(), $2
-                 FROM resultless
+                 FROM retired
                  RETURNING id, target::uuid AS operation_id
              )
              SELECT operation_id, pg_notify('oteryn_operator_alerts', id::text) FROM alarms",

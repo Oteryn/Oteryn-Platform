@@ -2158,7 +2158,16 @@ async fn configured_enforcement_alarm_reads_publication_and_current_results() ->
     let alarms = Alarms::default();
     tracing::subscriber::set_global_default(tracing_subscriber::registry().with(alarms.clone()))?;
 
+    // Give the on-time receipt fixtures a margin before their deadlines while
+    // keeping the oldest publication's receipt late.
+    query(
+        "ALTER TABLE support_enforcement_results ALTER COLUMN received_at
+         SET DEFAULT clock_timestamp() - interval '1 minute'",
+    )
+    .execute(&db.pool)
+    .await?;
     let overdue = Uuid::now_v7();
+    let late = Uuid::now_v7();
     // More than a full journal page can precede the first due operation.
     // These fresh publications must not consume the deadline scan's batch.
     let recent = (1..=1024).map(|position| (position, Uuid::now_v7(), 0, None));
@@ -2172,6 +2181,7 @@ async fn configured_enforcement_alarm_reads_publication_and_current_results() ->
             300,
             Some(("ACCEPTED_PENDING", "PENDING_RUNTIME")),
         ),
+        (1029, late, 420, Some(("APPLIED", "OK"))),
     ]) {
         let command = Command {
             operation_id,
@@ -2242,9 +2252,21 @@ async fn configured_enforcement_alarm_reads_publication_and_current_results() ->
             .fetch_one(&db.pool)
             .await?;
     assert_eq!(state, "done");
+    let mut traced_alarms = alarms.0.lock().map_err(|_| "alarm capture lock poisoned")?.clone();
+    traced_alarms.sort_unstable();
+    let mut expected = [late.to_string(), overdue.to_string()];
+    expected.sort_unstable();
+    assert_eq!(traced_alarms, expected);
+    let durable_alarms: Vec<String> = query_scalar(
+        "SELECT target FROM audit_log WHERE action = $1
+         ORDER BY (after->>'published_at')::timestamptz",
+    )
+    .bind(ALARM)
+    .fetch_all(&db.pool)
+    .await?;
     assert_eq!(
-        *alarms.0.lock().map_err(|_| "alarm capture lock poisoned")?,
-        [overdue.to_string()]
+        durable_alarms,
+        [late.to_string(), overdue.to_string()]
     );
     assert_eq!(journal().await?, before);
     db.close().await
@@ -2693,6 +2715,13 @@ async fn configured_enforcement_maintenance_runs_due_work() -> TestResult {
     tx.commit().await?;
 
     let accepted = &commands[1];
+    // The pending receipt arrived within five minutes of the aged publication.
+    query(
+        "ALTER TABLE support_enforcement_results ALTER COLUMN received_at
+         SET DEFAULT clock_timestamp() - interval '1 minute'",
+    )
+    .execute(&db.pool)
+    .await?;
     let receipt_bytes = format!(
         concat!(
             r#"{{"schema":"oteryn.enforcement_result.v1","operation_id":"{}","#,
