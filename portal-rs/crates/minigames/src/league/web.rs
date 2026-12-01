@@ -237,7 +237,7 @@ pub(super) fn router_with_clock<A: Authority + 'static>(
     public_router(league, clock, false)
 }
 
-fn public_router<A: Authority + 'static>(
+pub(super) fn public_router<A: Authority + 'static>(
     league: League<A>,
     clock: fn() -> i64,
     sample: bool,
@@ -347,6 +347,7 @@ async fn page<A: Authority>(
         .await;
     if state.sample
         && let Ok(samples) = read_samples(&state.league.pool, now).await
+        && !samples.is_empty()
     {
         match &mut overview {
             Ok(overview) => overview.decisions.extend(samples),

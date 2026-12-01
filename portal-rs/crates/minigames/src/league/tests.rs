@@ -1384,6 +1384,71 @@ async fn postgres_league_lock_contention_has_a_deadline_and_releases_pool() -> T
 }
 
 #[tokio::test]
+async fn postgres_league_empty_samples_preserve_stale_feed_unavailable() -> TestResult {
+    use axum::{body::Body, body::to_bytes, http::Request, http::StatusCode};
+    use tower::ServiceExt;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Db::new().await? else {
+        return Ok(());
+    };
+    let app = |complete, sample| {
+        web::public_router(
+            frozen_league(
+                db.pool.clone(),
+                Trusted {
+                    generation: 1,
+                    complete,
+                },
+            ),
+            || NOW as i64,
+            sample,
+        )
+    };
+    let request = || Request::builder().uri("/en/league").body(Body::empty());
+    let fresh = app(NOW, true).oneshot(request()?).await?;
+    let stale = app(NOW - 30, true);
+    let empty = stale.clone().oneshot(request()?).await?;
+
+    let schema::Snapshot::Season(mut season) =
+        schema::Snapshot::decode(&wire("tied_guilds_frozen")?, true, NOW)?
+    else {
+        return Err("missing frozen guild standings fixture".into());
+    };
+    season.source_authority = "staging-sample".into();
+    let wire = serde_json::to_vec(&season)?;
+    sqlx::query(
+        "INSERT INTO league_subjects
+         (authority, family, world_id, subject_id, epoch, revision, recovery_generation,
+          wire, content_hash, record_hash, final_state, finalized_at)
+         VALUES ('staging-sample', 'guild_season', $1, $2, $3::numeric, $4::numeric,
+                 1, $5, $6, $7, true, $8)",
+    )
+    .bind(schema::id(&season.world_id)?)
+    .bind(schema::id(&season.season_id)?)
+    .bind(&season.projection_epoch)
+    .bind(&season.projection_revision)
+    .bind(&wire)
+    .bind(schema::hash(&wire))
+    .bind(schema::hash(&schema::Snapshot::Season(season).record()?))
+    .bind(NOW as i64)
+    .execute(&db.pool)
+    .await?;
+
+    let populated = stale.oneshot(request()?).await?;
+    let disabled = app(NOW - 30, false).oneshot(request()?).await?;
+    db.close().await?;
+
+    assert_eq!(fresh.status(), StatusCode::OK);
+    assert_eq!(empty.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(disabled.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(populated.status(), StatusCode::OK);
+    let body = to_bytes(populated.into_body(), 64 * 1024).await?;
+    assert!(std::str::from_utf8(&body)?.contains("Aldric Guild"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn postgres_league_watermark_expires_while_waiting_for_projection_lock() -> TestResult {
     use axum::{body::Body, http::Request, http::StatusCode};
     use std::{
