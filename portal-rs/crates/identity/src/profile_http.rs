@@ -7,6 +7,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
+use oteryn_identity::termination::pending_closure;
 use oteryn_web::{
     Language,
     ratelimit::{ClientSource, Keys, NamedPolicy, RateLimiter},
@@ -66,6 +67,7 @@ struct Page {
     lang: &'static str,
     language: Language,
     profile: Profile,
+    closure_pending: bool,
     csrf: String,
     invalid: bool,
     display_name_limit: usize,
@@ -106,11 +108,13 @@ async fn page(
          FROM accounts a WHERE a.id=$1 AND a.status='active' AND a.email_verified_at IS NOT NULL",
     )
         .bind(id).fetch_optional(pool).await.map_err(unavailable)?.ok_or(StatusCode::FORBIDDEN)?;
+    let closure_pending = pending_closure(pool, id).await.map_err(unavailable)?;
     let csrf = session.csrf_token().await.map_err(unavailable)?;
     let page = Page {
         lang: language.code(),
         language,
         profile,
+        closure_pending,
         csrf,
         invalid,
         display_name_limit: DISPLAY_NAME_LIMIT,
@@ -184,6 +188,14 @@ async fn save(
     .await
     .map_err(unavailable)?
     .ok_or(StatusCode::FORBIDDEN)?;
+    // Closure requests lock the same account. A separate statement sees any
+    // termination that committed while this save was waiting for the lock.
+    if pending_closure(&mut *tx, owner)
+        .await
+        .map_err(unavailable)?
+    {
+        return Err(StatusCode::CONFLICT);
+    }
     if old != name {
         sqlx::query("UPDATE accounts SET display_name=$2,updated_at=clock_timestamp() WHERE id=$1")
             .bind(owner)
@@ -224,6 +236,7 @@ mod tests {
     #[tokio::test]
     async fn panel_profile_updates_only_live_owner() -> Result<(), Box<dyn std::error::Error>> {
         use axum::{body::Body, extract::ConnectInfo, http::Request};
+        use sqlx::Connection;
         use std::net::SocketAddr;
         use tower::ServiceExt;
         let db = database::Database::open()
@@ -295,6 +308,85 @@ mod tests {
             .fetch_one(&db.pool)
             .await?;
         assert_eq!(name, "Żółty Lis");
+        let profile_audit_count =
+            "SELECT count(*) FROM audit_log WHERE actor=$1 AND action='account.profile.updated'";
+        let audit_count: i64 = sqlx::query_scalar(profile_audit_count)
+            .bind(owner)
+            .fetch_one(&db.pool)
+            .await?;
+        assert_eq!(audit_count, 1);
+
+        // Stage closure under the same account lock used by the termination service.
+        let schema: String = sqlx::query_scalar("SELECT current_schema()")
+            .fetch_one(&db.pool)
+            .await?;
+        let options = db
+            .pool
+            .connect_options()
+            .as_ref()
+            .clone()
+            .options([("search_path", schema)]);
+        let mut closure_connection = sqlx::PgConnection::connect_with(&options).await?;
+        let mut closure = closure_connection.begin().await?;
+        sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+            .bind(owner)
+            .fetch_one(&mut *closure)
+            .await?;
+        sqlx::query(
+            "INSERT INTO account_terminations(account_id,scheduled_for)
+             VALUES($1,now()+interval '14 days')",
+        )
+        .bind(owner)
+        .execute(&mut *closure)
+        .await?;
+        let commit_closure = async move {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                     WHERE pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
+                )
+                .fetch_one(&mut *closure)
+                .await?
+                {}
+                Ok::<_, sqlx::Error>(())
+            })
+            .await??;
+            closure.commit().await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let (save, commit) = tokio::join!(
+            send(format!("display_name=Refused&_csrf={csrf}")),
+            commit_closure
+        );
+        commit?;
+        let status = save?.status();
+        let name_after: String =
+            sqlx::query_scalar("SELECT display_name FROM accounts WHERE id=$1")
+                .bind(owner)
+                .fetch_one(&db.pool)
+                .await?;
+        let audit_after: i64 = sqlx::query_scalar(profile_audit_count)
+            .bind(owner)
+            .fetch_one(&db.pool)
+            .await?;
+        assert_eq!(
+            (status, name_after, audit_after),
+            (StatusCode::CONFLICT, name, audit_count)
+        );
+
+        let read = app
+            .oneshot(
+                Request::get(path)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(read.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(read.into_body(), 32768).await?;
+        let html = std::str::from_utf8(&body)?;
+        assert!(html.contains("Żółty Lis"));
+        assert!(html.contains("Pending account closure"));
+        assert!(!html.contains("action=\"/en/account/profile\""));
         db.close().await?;
         Ok(())
     }
