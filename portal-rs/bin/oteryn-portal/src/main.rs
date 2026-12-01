@@ -375,10 +375,9 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_bazaar::history::router(db.clone(), &origin));
             let app = app.merge(reset_http::configured_router(db.clone()));
             let app = app.merge(passkeys_http::configured_router(db.clone())?);
-            let app = oteryn_wiki::entities::mount(
-                app,
-                oteryn_wiki::entities::EntityState::configured(db.clone(), catalog_ready.clone()),
-            );
+            let wiki_entities =
+                oteryn_wiki::entities::EntityState::configured(db.clone(), catalog_ready.clone());
+            let app = oteryn_wiki::entities::mount(app, wiki_entities.clone());
             let app = app.merge(oteryn_support::tickets::configured_router(db.clone())?);
             let app = app.merge(credentials_http::configured_router(
                 db.clone(),
@@ -554,11 +553,34 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             oteryn_web::entry_points::register(&mut navigation);
             let app = app.merge(oteryn_forum::router(db.clone(), &mut navigation)?);
             let app = app.layer(axum::middleware::from_fn_with_state(
-                oteryn_web::chrome::Shell {
-                    registry: navigation,
-                    sessions: oteryn_web::session::SessionLayer::new(db.clone()),
+                (
+                    oteryn_web::chrome::Shell {
+                        registry: navigation,
+                        sessions: oteryn_web::session::SessionLayer::new(db.clone()),
+                    },
+                    wiki_entities,
+                ),
+                |axum::extract::State((mut shell, entities)): axum::extract::State<(
+                    oteryn_web::chrome::Shell,
+                    oteryn_wiki::entities::EntityState,
+                )>,
+                 request: axum::extract::Request,
+                 next| async move {
+                    let path = request.uri().path();
+                    if matches!(path, "/en" | "/en/" | "/pl" | "/pl/")
+                        || oteryn_web::chrome::accepts_html(&request)
+                    {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(500),
+                            oteryn_wiki::navigation::register_catalogue(
+                                &mut shell.registry,
+                                &entities,
+                            ),
+                        )
+                        .await;
+                    }
+                    staff_host::shell(axum::extract::State(shell), request, next).await
                 },
-                staff_host::shell,
             ));
             // Internal-only exports stay off the public and native listeners.
             // Apply browser configuration after all public modules are merged.

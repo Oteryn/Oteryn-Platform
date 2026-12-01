@@ -75,6 +75,35 @@ impl EntityState {
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE),
         }
     }
+    pub(crate) async fn selection(&self) -> Result<Selection, StatusCode> {
+        if !self.enabled {
+            return Err(StatusCode::NOT_FOUND);
+        }
+
+        let (version, kinds) = match &self.catalog {
+            Some(catalog) => {
+                let (version, families) = catalog
+                    .active_kinds()
+                    .await
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+                    .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+                let kinds = KINDS
+                    .into_iter()
+                    .filter(|kind| families.contains(&world_kind(kind)))
+                    .collect();
+                (version, kinds)
+            }
+            None => {
+                let version = self
+                    .active_version_id()
+                    .await?
+                    .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+                (version, KINDS.to_vec())
+            }
+        };
+        Ok(Selection { version, kinds })
+    }
+
     async fn list_by_kind(
         &self,
         kind: &str,
@@ -299,6 +328,11 @@ fn row(entity: &Entity, lang: &str) -> Row {
         classification: scalar(body(entity), "classification").into(),
     }
 }
+pub(crate) struct Selection {
+    version: uuid::Uuid,
+    pub(crate) kinds: Vec<&'static str>,
+}
+
 #[derive(Template)]
 #[template(path = "wiki/entities_list.html", config = "wiki_askama.toml")]
 struct Listing {
@@ -307,6 +341,7 @@ struct Listing {
     rows: Vec<Row>,
     guides: Vec<domain::Translation>,
     version: Option<String>,
+    kinds: Vec<&'static str>,
     next: i64,
     title: String,
     route: String,
@@ -322,31 +357,18 @@ impl Listing {
 }
 async fn collect(
     state: &EntityState,
+    selection: &Selection,
     filters: &Filters,
     lang: &str,
-) -> Result<(String, Vec<Row>), StatusCode> {
-    let version = state
-        .active_version_id()
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+) -> Result<Vec<Row>, StatusCode> {
+    if !filters.kind.is_empty() && !selection.kinds.contains(&filters.kind.as_str()) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+
     let mut rows = Vec::new();
-    let kinds = if filters.kind.is_empty() {
-        KINDS.to_vec()
-    } else {
-        vec![filters.kind.as_str()]
-    };
     let needed = filters.page.unwrap_or(1) as usize * PAGE_SIZE + 1;
-    'kinds: for kind in kinds {
-        if let Some(catalog) = &state.catalog
-            && !catalog
-                .available(world_kind(kind))
-                .await
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        {
-            if !filters.kind.is_empty() {
-                return Err(StatusCode::SERVICE_UNAVAILABLE);
-            }
+    'kinds: for &kind in &selection.kinds {
+        if !filters.kind.is_empty() && filters.kind != kind {
             continue;
         }
         let mut after = None;
@@ -357,7 +379,7 @@ async fn collect(
                 .await
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
             for entity in &entities {
-                if entity.version_id != version {
+                if entity.version_id != selection.version {
                     return Err(StatusCode::SERVICE_UNAVAILABLE);
                 }
                 let row = row(entity, lang);
@@ -386,15 +408,7 @@ async fn collect(
             }
         }
     }
-    if state
-        .active_version_id()
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        != Some(version)
-    {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-    Ok((version.to_string(), rows))
+    Ok(rows)
 }
 async fn listing(
     state: &EntityState,
@@ -413,30 +427,19 @@ async fn listing(
         && filters.kind.is_empty()
         && filters.category.is_empty()
         && filters.classification.is_empty();
-    let result = if empty_search {
-        state
-            .active_version_id()
+    let result = match state.selection().await {
+        Ok(selection) if empty_search => Ok((selection, Vec::new())),
+        Ok(selection) => collect(state, &selection, &filters, lang)
             .await
-            .ok()
-            .flatten()
-            .map(|v| (v.to_string(), Vec::new()))
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)
-    } else {
-        collect(state, &filters, lang).await
+            .map(|rows| (selection, rows)),
+        Err(status) => Err(status),
     };
-    let (version, rows) = match result {
-        Ok((version, rows)) => (Some(version), rows),
+    let (mut selection, mut rows) = match result {
+        Ok((selection, rows)) => (Some(selection), rows),
         Err(StatusCode::SERVICE_UNAVAILABLE) if filters.kind.is_empty() => (None, Vec::new()),
         Err(s) => return error(s, lang),
     };
     let number = filters.page.unwrap_or(1);
-    let start = (number as usize - 1) * PAGE_SIZE;
-    let next = if rows.len() > start + PAGE_SIZE {
-        number + 1
-    } else {
-        0
-    };
-    let rows = rows.into_iter().skip(start).take(PAGE_SIZE).collect();
     let guides = if search || filters.kind.is_empty() {
         match PublicRepository::new(state.pool.clone())
             .search(lang, &filters.q, number, !search)
@@ -448,9 +451,6 @@ async fn listing(
     } else {
         vec![]
     };
-    if version.is_none() && guides.is_empty() {
-        return error(StatusCode::SERVICE_UNAVAILABLE, lang);
-    }
     let more_guides = if guides.len() == 12 && number < 1000 {
         match PublicRepository::new(state.pool.clone())
             .search(lang, &filters.q, number + 1, !search)
@@ -462,7 +462,27 @@ async fn listing(
     } else {
         false
     };
-    let next = if more_guides { number + 1 } else { next };
+    // Editorial I/O may outlast a publication switch. Keep the controls and
+    // result rows tied to the same version, including on an empty search.
+    if let Some(current) = &selection
+        && state.active_version_id().await != Ok(Some(current.version))
+    {
+        selection = None;
+        rows.clear();
+    }
+    if selection.is_none() && (!filters.kind.is_empty() || guides.is_empty()) {
+        return error(StatusCode::SERVICE_UNAVAILABLE, lang);
+    }
+    let (version, kinds) = selection
+        .map(|selected| (Some(selected.version.to_string()), selected.kinds))
+        .unwrap_or_default();
+    let start = (number as usize - 1) * PAGE_SIZE;
+    let next = if more_guides || rows.len() > start + PAGE_SIZE {
+        number + 1
+    } else {
+        0
+    };
+    let rows = rows.into_iter().skip(start).take(PAGE_SIZE).collect();
     let title = if filters.kind.is_empty() {
         t(lang, "wiki")
     } else {
@@ -485,6 +505,7 @@ async fn listing(
         rows,
         guides,
         version,
+        kinds,
         next,
         title,
     })

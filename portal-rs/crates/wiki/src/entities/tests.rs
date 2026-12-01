@@ -360,6 +360,8 @@ async fn postgres_editorial_results_survive_cold_and_refused_catalogue_reads() {
             assert!(body.contains(&format!("/{lang}/wiki/articles/harbor-published")));
             assert!(body.contains(&t(lang, "unavailable")));
             assert!(!body.contains(&t(lang, "version")));
+            assert!(!body.contains("id=\"kind\""));
+            assert!(!body.contains(&format!("href=\"/{lang}/wiki/items\"")));
             for hidden in ["harbor-draft", "harbor-withdrawn", "Harbor legacy item"] {
                 assert!(!body.contains(hidden), "exposed {hidden}");
             }
@@ -935,6 +937,389 @@ async fn postgres_native_export_cache_refuses_unknown_and_proves_synthetic_200()
 
 #[path = "../../../world/tests/support/catalog.rs"]
 mod catalog_fixture;
+
+async fn publish_category_fixture(
+    db: &Database,
+    creatures_complete: bool,
+) -> (oteryn_world::catalog::Source, String) {
+    use oteryn_world::catalog::{Fence, Source, verify};
+
+    let mut value = catalog_fixture::supported_source();
+    value["required_capabilities"] = json!(["npc"]);
+    value["capability_manifest"] = json!([
+        {"capability_id":"creature","support":"supported"},
+        {"capability_id":"item","support":"supported"},
+        {"capability_id":"npc","support":"supported"}
+    ]);
+    let creature_state = if creatures_complete {
+        "complete"
+    } else {
+        "partial"
+    };
+    value["completeness_manifest"] = json!([
+        {"capability_id":"creature","state":creature_state},
+        {"capability_id":"item","state":"partial"},
+        {"capability_id":"npc","state":"complete"}
+    ]);
+    value["entities"].as_array_mut().unwrap().push(json!({
+        "type":"npc","content_key":"oteryn:npc.guide","capability_id":"npc",
+        "data":{"name":"Harbor Guide","visibility":"public"}
+    }));
+    let fixture = catalog_fixture::emit(value);
+    let snapshot = fixture.text("snapshot_id");
+    let source = Source::local(
+        "test-only.json".into(),
+        Fence {
+            source_revision: fixture.text("source_revision"),
+            authority_epoch: fixture.text("authority_epoch"),
+            ruleset_id: fixture.text("ruleset_id"),
+            content_profile_id: fixture.text("content_profile_id"),
+            snapshot_id: snapshot.clone(),
+        },
+        fixture.sha256(),
+    );
+    let candidate = verify(&fixture.bytes, &fixture.sidecar, &source.fence).unwrap();
+    candidate.persist_inactive(&db.pool).await.unwrap();
+    candidate.publish(&db.pool).await.unwrap();
+    db.world().allow("NPC", "oteryn:npc.guide").await.unwrap();
+    (source, snapshot)
+}
+
+#[tokio::test]
+async fn postgres_wiki_category_links_follow_selected_capabilities() {
+    let mut db = Database::open().await.expect("PostgreSQL required");
+    let (source, _) = publish_category_fixture(&db, false).await;
+    db.catalog = Some(oteryn_world::catalog::CatalogStore::new(
+        db.pool.clone(),
+        Some(source),
+    ));
+    for lang in ["pl", "en"] {
+        let wiki = format!("/{lang}/wiki");
+        for path in ["", "/npcs", "/search"] {
+            let (status, html) = db.get(&format!("{wiki}{path}"), true).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(html.contains(&format!("href=\"{wiki}/npcs\"")));
+            for kind in ["items", "areas", "creatures"] {
+                assert!(
+                    !html.contains(&format!("href=\"{wiki}/{kind}\"")),
+                    "{path} links {kind}"
+                );
+            }
+        }
+        let (status, html) = db
+            .get(&format!("{wiki}/npcs/oteryn%3Anpc.guide"), true)
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(&format!("href=\"{wiki}/npcs\"")));
+        for kind in ["items", "areas", "creatures"] {
+            assert_eq!(
+                db.get(&format!("{wiki}/{kind}"), true).await.0,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+
+        let (status, html) = db.get(&wiki, false).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!html.contains(&format!("href=\"{wiki}/npcs\"")));
+        assert_eq!(
+            db.get(&format!("{wiki}/npcs"), false).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    db.catalog = None;
+    for lang in ["pl", "en"] {
+        let (status, html) = db.get(&format!("/{lang}/wiki"), true).await;
+        assert_eq!(status, StatusCode::OK);
+        for kind in KINDS {
+            assert!(html.contains(&format!("href=\"/{lang}/wiki/{kind}\"")));
+        }
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_wiki_category_picker_follows_selected_capabilities() {
+    let mut db = Database::open().await.expect("PostgreSQL required");
+    let (source, _) = publish_category_fixture(&db, false).await;
+    db.catalog = Some(oteryn_world::catalog::CatalogStore::new(
+        db.pool.clone(),
+        Some(source),
+    ));
+    for lang in ["pl", "en"] {
+        let search = format!("/{lang}/wiki/search");
+        for query in ["", "?q=Harbor", "?kind=npcs&q=Harbor"] {
+            let (status, html) = db.get(&format!("{search}{query}"), true).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(html.contains(&format!(
+                "<option value=\"npcs\"{}>",
+                if query.contains("kind=npcs") {
+                    " selected"
+                } else {
+                    ""
+                }
+            )));
+            for kind in ["items", "areas", "creatures"] {
+                assert!(!html.contains(&format!("<option value=\"{kind}\"")));
+            }
+            if !query.is_empty() {
+                assert!(html.contains("Harbor Guide"));
+            }
+        }
+        for (kind, expected) in [
+            ("items", StatusCode::SERVICE_UNAVAILABLE),
+            ("areas", StatusCode::SERVICE_UNAVAILABLE),
+            ("typo", StatusCode::UNPROCESSABLE_ENTITY),
+        ] {
+            assert_eq!(
+                db.get(&format!("{search}?kind={kind}&q=Harbor"), true)
+                    .await
+                    .0,
+                expected
+            );
+        }
+        let (status, html) = db.get(&search, false).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!html.contains("<option value=\"npcs\""));
+    }
+    db.close().await;
+}
+
+fn bestiary_app(db: &Database, enabled: bool) -> Router {
+    let mut entities = EntityState::new(db.pool.clone(), enabled);
+    entities.catalog = db.catalog.clone();
+    let mut registry = oteryn_ui::Registry::default();
+    registry.login = true;
+    crate::navigation::register(&mut registry);
+    let shell = oteryn_web::chrome::Shell {
+        registry,
+        sessions: oteryn_web::session::SessionLayer::new(db.pool.clone()),
+    };
+    mount(
+        oteryn_web::router(
+            oteryn_web::AppState {
+                db: db.pool.clone(),
+            },
+            "static",
+        )
+        .merge(crate::web::public_router(db.pool.clone())),
+        entities.clone(),
+    )
+    .layer(axum::middleware::from_fn_with_state(
+        (shell, entities),
+        |State((mut shell, entities)): State<(oteryn_web::chrome::Shell, EntityState)>,
+         request: axum::extract::Request,
+         next| async move {
+            crate::navigation::register_catalogue(&mut shell.registry, &entities).await;
+            oteryn_web::chrome::middleware(State(shell), request, next).await
+        },
+    ))
+}
+
+async fn browse(app: &Router, url: &str) -> (StatusCode, String) {
+    browse_as(app, url, None).await
+}
+
+async fn browse_as(app: &Router, url: &str, cookie: Option<&str>) -> (StatusCode, String) {
+    let mut request = Request::get(url)
+        .header(header::ACCEPT, "text/html")
+        .extension(ConnectInfo(
+            "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+    if let Some(cookie) = cookie {
+        request = request.header(header::COOKIE, cookie);
+    }
+    let request = request.body(Body::empty()).unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let html = String::from_utf8(
+        to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    (status, html)
+}
+
+#[tokio::test]
+async fn postgres_homepage_bestiary_follows_readiness_and_rollback() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let mut db = Database::open().await.expect("PostgreSQL required");
+    let (_, partial) = publish_category_fixture(&db, false).await;
+    let (source, complete) = publish_category_fixture(&db, true).await;
+    let ready = Arc::new(AtomicBool::new(false));
+    db.catalog = Some(
+        oteryn_world::catalog::CatalogStore::new(db.pool.clone(), Some(source))
+            .with_readiness(ready.clone()),
+    );
+    let app = bestiary_app(&db, true);
+    for lang in ["pl", "en"] {
+        let (status, html) = browse(&app, &format!("/{lang}/")).await;
+        assert_eq!(status, StatusCode::OK);
+        let feature = html
+            .split_once("id=\"bestiariusz\"")
+            .unwrap()
+            .1
+            .split_once("</section>")
+            .unwrap()
+            .0;
+        assert!(!feature.contains(&format!("/{lang}/wiki/creatures")));
+        assert!(feature.contains(&format!("href=\"/{lang}/wiki\"")));
+    }
+    ready.store(true, Ordering::Release);
+    for lang in ["pl", "en"] {
+        let (status, html) = browse(&app, &format!("/{lang}/")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(&format!("href=\"/{lang}/wiki/creatures\"")));
+        assert_eq!(
+            browse(&app, &format!("/{lang}/wiki/creatures")).await.0,
+            StatusCode::OK
+        );
+
+        let (status, html) = browse(&bestiary_app(&db, false), &format!("/{lang}/")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!html.contains(&format!("/{lang}/wiki/creatures")));
+    }
+
+    // Another connection changes the durable selection while the web router keeps
+    // its original source pin. Exercise rollback, followed by restoration.
+    for (snapshot, rollback) in [(&partial, true), (&complete, false)] {
+        sqlx::query("UPDATE world_catalog_publication SET snapshot_id=$1, configured_snapshot_id=$2, rollback_selected=$3 WHERE singleton")
+            .bind(snapshot).bind(&complete).bind(rollback).execute(&db.pool).await.unwrap();
+        for lang in ["pl", "en"] {
+            let target = format!("/{lang}/wiki/creatures");
+            let (_, html) = browse(&app, &format!("/{lang}/")).await;
+            assert_eq!(html.contains(&format!("href=\"{target}\"")), !rollback);
+            let (status, html) = browse(&app, &format!("/{lang}/wiki")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(html.contains(&format!("href=\"{target}\"")), !rollback);
+            assert_eq!(html.contains("<option value=\"creatures\""), !rollback);
+        }
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_shared_header_bestiary_follows_selected_capabilities() {
+    let mut db = Database::open().await.expect("PostgreSQL required");
+    use sha2::{Digest, Sha256};
+    let token = "ab".repeat(32);
+    let csrf = "cd".repeat(32);
+    let account: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,locale,status,email_verified_at)
+        VALUES('wiki-header@staging.invalid','synthetic','en','active',now()) RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(account).execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO web_sessions (id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+        VALUES($1,$2,$3,'wiki test',now()+interval '1 hour',now()+interval '2 hours')")
+        .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(account).bind(&csrf)
+        .execute(&db.pool).await.unwrap();
+    let cookie = format!("{}={token}", oteryn_web::session::COOKIE_NAME);
+    for complete in [false, true] {
+        let (source, _) = publish_category_fixture(&db, complete).await;
+        db.catalog = Some(oteryn_world::catalog::CatalogStore::new(
+            db.pool.clone(),
+            Some(source),
+        ));
+        let app = bestiary_app(&db, true);
+        for lang in ["pl", "en"] {
+            for viewer in [None, Some(cookie.as_str())] {
+                let (status, html) = browse_as(
+                    &app,
+                    &format!("/{lang}/wiki/npcs/oteryn%3Anpc.guide"),
+                    viewer,
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+                let header = html
+                    .split_once("id=\"portal-header\"")
+                    .unwrap()
+                    .1
+                    .split_once("</header>")
+                    .unwrap()
+                    .0;
+                assert_eq!(
+                    header.contains(&format!("href=\"/{lang}/wiki/creatures\"")),
+                    complete
+                );
+                assert_eq!(
+                    header.contains(&format!("href=\"/{lang}/#bestiariusz\"")),
+                    !complete
+                );
+                assert_eq!(
+                    header.contains(&format!("value=\"{csrf}\"")),
+                    viewer.is_some()
+                );
+            }
+        }
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_wiki_category_controls_refuse_a_switch_during_editorial_read() {
+    let mut db = Database::open().await.expect("PostgreSQL required");
+    let (_, partial) = publish_category_fixture(&db, false).await;
+    let (source, complete) = publish_category_fixture(&db, true).await;
+    db.catalog = Some(oteryn_world::catalog::CatalogStore::new(
+        db.pool.clone(),
+        Some(source),
+    ));
+
+    let id: Uuid = sqlx::query_scalar("INSERT INTO wiki_guides(id,status,published_at) VALUES(uuidv7(),'published',now()) RETURNING id")
+        .fetch_one(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO wiki_revisions(id,guide_id,version,locale,title,slug,summary,markdown,editor,change_note)
+        VALUES(uuidv7(),$1,1,'en','Harbor guide','harbor-guide','Harbor','Harbor',uuidv7(),'')")
+        .bind(id).execute(&db.pool).await.unwrap();
+
+    let mut lock = db.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE wiki_revisions IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let app = db.app(true);
+    let request = tokio::spawn(async move { browse(&app, "/en/wiki/search?q=Harbor").await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks
+                WHERE relation='wiki_revisions'::regclass AND NOT granted)",
+            )
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    sqlx::query("UPDATE world_catalog_publication SET snapshot_id=$1, configured_snapshot_id=$2, rollback_selected=true WHERE singleton")
+        .bind(partial).bind(complete).execute(&db.pool).await.unwrap();
+    lock.rollback().await.unwrap();
+
+    let (status, html) = request.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("/en/wiki/articles/harbor-guide"));
+    assert!(!html.contains("id=\"kind\""));
+    assert!(!html.contains("href=\"/en/wiki/creatures\""));
+
+    let (status, html) = db.get("/en/wiki/search", true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("<option value=\"npcs\">"));
+    assert!(!html.contains("<option value=\"creatures\""));
+    db.close().await;
+}
 
 #[tokio::test]
 async fn entity_router_exact_twelve_guides_has_no_next_page() {

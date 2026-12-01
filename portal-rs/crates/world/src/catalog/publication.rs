@@ -441,18 +441,23 @@ impl CatalogStore {
     pub async fn active_version_id(&self) -> Result<Option<Uuid>> {
         Ok(self.selection().await?.map(|s| s.0))
     }
+    /// Public entity kinds and their version from the same verified selection.
+    pub async fn active_kinds(&self) -> Result<Option<(Uuid, Vec<&'static str>)>> {
+        Ok(self.selection().await?.map(|(version, caps)| {
+            let kinds = KINDS
+                .into_iter()
+                .filter_map(|(cap, kind)| caps.iter().any(|c| c == cap).then_some(kind))
+                .collect();
+            (version, kinds)
+        }))
+    }
     pub async fn available(&self, kind: &str) -> Result<bool> {
-        let (_, caps) = self.selection().await?.ok_or(Error::Unavailable)?;
-        Ok(KINDS
-            .iter()
-            .any(|(cap, k)| *k == kind && caps.iter().any(|c| c == cap)))
+        let (_, kinds) = self.active_kinds().await?.ok_or(Error::Unavailable)?;
+        Ok(kinds.contains(&kind))
     }
     async fn selected_kind(&self, kind: &str) -> Result<Uuid> {
-        let (version, caps) = self.selection().await?.ok_or(Error::Unavailable)?;
-        if !KINDS
-            .iter()
-            .any(|(cap, k)| *k == kind && caps.iter().any(|c| c == cap))
-        {
+        let (version, kinds) = self.active_kinds().await?.ok_or(Error::Unavailable)?;
+        if !kinds.contains(&kind) {
             return Err(Error::UnsupportedCapability);
         }
         Ok(version)
