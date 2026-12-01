@@ -25,7 +25,7 @@ const MAX_METADATA: usize = 8 * MAX_FILE;
 const MAX_POLICY: usize = 256 * 1024;
 const MAX_FILES: usize = 32;
 const MAX_REQUEST: usize = 12 * MAX_FILE;
-const PUBLICATIONS_PER_MINUTE: i64 = 10;
+pub(super) const PUBLICATION_MINUTE_QUOTA: (&str, i64) = ("downloads-publish", 10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublicationFailure {
@@ -91,20 +91,22 @@ async fn publication_quota(
     request: Request,
     next: Next,
 ) -> Response {
+    let (name, limit) = PUBLICATION_MINUTE_QUOTA;
     let result = sqlx::query_as::<_, (i64, i64)>(
         "INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count)
-         VALUES('downloads-publish',sha256(uuid_send($1)),date_trunc('minute',statement_timestamp()),1)
+         VALUES($3,sha256(uuid_send($1)),date_trunc('minute',statement_timestamp()),1)
          ON CONFLICT(limiter_name,key_hash,window_start) DO UPDATE
          SET count=least(web_rate_limits.count+1,$2+1)
          RETURNING count, greatest(1,ceil(extract(epoch FROM
            window_start + interval '1 minute' - statement_timestamp())))::bigint",
     )
     .bind(context.account)
-    .bind(PUBLICATIONS_PER_MINUTE)
+    .bind(limit)
+    .bind(name)
     .fetch_one(&pool)
     .await;
     match result {
-        Ok((count, _)) if count <= PUBLICATIONS_PER_MINUTE => next.run(request).await,
+        Ok((count, _)) if count <= limit => next.run(request).await,
         Ok((_, retry_after)) => (
             StatusCode::TOO_MANY_REQUESTS,
             [(header::RETRY_AFTER, retry_after.to_string())],

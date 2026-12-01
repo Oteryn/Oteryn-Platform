@@ -1,4 +1,4 @@
-use super::Error;
+use super::{EXPORT_MINUTE_QUOTA, Error};
 use crate::{
     audit::{self, AuditContext, Entry},
     rbac::{self, CheckContext, MutationCheck, Permission},
@@ -11,7 +11,6 @@ use uuid::Uuid;
 const VERSION: &str = "oteryn-audit-evidence-v1";
 const RETENTION_DAYS: i32 = 90;
 const MAX_ENTRIES: i32 = 25_000;
-const EXPORTS_PER_MINUTE: i64 = 5;
 
 #[derive(Deserialize, Serialize)]
 struct Record {
@@ -83,19 +82,21 @@ pub(super) async fn window(pool: &PgPool) -> Result<(String, String), sqlx::Erro
 }
 
 pub(super) async fn charge_export(pool: &PgPool, account: Uuid) -> Result<(), Error> {
+    let (name, limit) = EXPORT_MINUTE_QUOTA;
     let (count, retry_after): (i64, i64) = sqlx::query_as(
         "INSERT INTO web_rate_limits (limiter_name, key_hash, window_start, count)
-         VALUES ('audit-evidence-export', sha256(uuid_send($1)), date_trunc('minute', statement_timestamp()), 1)
+         VALUES ($3, sha256(uuid_send($1)), date_trunc('minute', statement_timestamp()), 1)
          ON CONFLICT (limiter_name, key_hash, window_start) DO UPDATE
          SET count = least(web_rate_limits.count + 1, $2 + 1)
          RETURNING count, greatest(1, ceil(extract(epoch FROM
              window_start + interval '1 minute' - statement_timestamp())))::bigint",
     )
     .bind(account)
-    .bind(EXPORTS_PER_MINUTE)
+    .bind(limit)
+    .bind(name)
     .fetch_one(pool)
     .await?;
-    if count > EXPORTS_PER_MINUTE {
+    if count > limit {
         return Err(Error::Limited(retry_after));
     }
     Ok(())

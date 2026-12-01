@@ -251,6 +251,15 @@ async fn reads_success_and_bad_input() -> TestResult {
         )
     );
     sqlx::query(
+        "INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count)
+         SELECT name, sha256(uuid_send(uuidv7())),
+                date_trunc('minute', statement_timestamp()) - interval '1 minute', count
+         FROM (VALUES ('downloads-publish', 10), ('downloads-publish', 11),
+                      ('audit-evidence-export', 5), ('audit-evidence-export', 6)) AS quota(name, count)",
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::query(
         "INSERT INTO outbox(kind, payload, idempotency_key, state, attempts, max_attempts, last_error)
          VALUES ('fixture', '{}'::jsonb, $1, 'dead', 1, 5, 'private fixture failure detail')",
     )
@@ -295,9 +304,20 @@ async fn reads_success_and_bad_input() -> TestResult {
         assert!(html.contains(expected), "{path}");
         if path == "/admin/operations/rate-limits" {
             assert!(html.contains("<th scope=\"row\">identity-registration-attempt</th><td>5</td><td>120</td><td>1</td>"));
+            assert!(html.contains(
+                "<th scope=\"row\">downloads-publish</th><td>10</td><td>60</td><td>1</td>"
+            ));
+            assert!(html.contains(
+                "<th scope=\"row\">audit-evidence-export</th><td>5</td><td>60</td><td>1</td>"
+            ));
         }
         if path == "/admin/operations/rate-limits.csv" {
             assert!(html.contains("identity-registration-attempt,5,120,1"));
+            assert!(html.lines().any(|line| line == "downloads-publish,10,60,1"));
+            assert!(
+                html.lines()
+                    .any(|line| line == "audit-evidence-export,5,60,1")
+            );
         }
         if path == "/admin/operations/health" {
             assert!(html.contains("Scheduled cleanup completed in the last 5 minutes"));
