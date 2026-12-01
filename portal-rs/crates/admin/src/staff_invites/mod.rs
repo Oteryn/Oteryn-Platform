@@ -295,18 +295,27 @@ impl<A: AccountStateReader> Invites<A> {
         rbac::mutation_budget(&mut tx).await?;
         rbac::authorize_mutation(&mut tx, &[], &self.auth, actor, &ISSUE).await?;
         require_recent_password(&mut tx, actor).await?;
-        if let Some((id, original_email, original_roles, original_locale)) = sqlx::query_as::<
-            _,
-            (Uuid, String, Vec<Uuid>, String),
-        >(
-            "SELECT id,email,role_ids,locale FROM staff_invites WHERE invited_by=$1 AND request_key=$2",
+        // One snapshot sees either the original invitation or just the used key
+        // when retention has removed the recipient's data.
+        if let Some((id, matches)) = sqlx::query_as::<_, (Option<Uuid>, Option<bool>)>(
+            "SELECT i.id, i.email=$3 AND i.role_ids=$4 AND i.locale=$5
+             FROM staff_invite_requests r
+             LEFT JOIN staff_invites i
+                 ON i.invited_by=r.invited_by AND i.request_key=r.request_key
+             WHERE r.invited_by=$1 AND r.request_key=$2",
         )
         .bind(actor.account)
         .bind(request_key)
+        .bind(&email)
+        .bind(&roles)
+        .bind(locale)
         .fetch_optional(&mut *tx)
         .await?
         {
-            if original_email != email || original_roles != roles || original_locale != locale {
+            let Some(id) = id else {
+                return Err(Error::Conflict);
+            };
+            if matches != Some(true) {
                 return Err(Error::InvalidInput);
             }
             tx.commit().await?;

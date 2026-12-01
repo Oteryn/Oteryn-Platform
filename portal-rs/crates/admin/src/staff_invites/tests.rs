@@ -25,25 +25,20 @@ struct Fixture {
 
 impl Fixture {
     async fn open() -> TestResult<Self> {
+        Self::open_at(None).await
+    }
+
+    async fn open_at(version: Option<i64>) -> TestResult<Self> {
         let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
         let root = PgPool::connect(&url).await?;
         let schema = format!("staff_invites_{}", Uuid::now_v7().simple());
         oteryn_db::test_support::create_fixture_schema(&root, &schema).await?;
-        let search_path = schema.clone();
-        let pool = PgPoolOptions::new()
-            .after_connect(move |connection, _| {
-                let search_path = search_path.clone();
-                Box::pin(async move {
-                    sqlx::query("SELECT pg_catalog.set_config('search_path',$1,false)")
-                        .bind(search_path)
-                        .execute(connection)
-                        .await?;
-                    Ok(())
-                })
-            })
-            .connect(&url)
-            .await?;
-        oteryn_db::migrate(&pool).await?;
+        let pool = fixture_pool(&url, &schema).await?;
+        if let Some(version) = version {
+            oteryn_db::MIGRATOR.run_to(version, &pool).await?;
+        } else {
+            oteryn_db::migrate(&pool).await?;
+        }
 
         let inviter = account(&pool, "manager@example.invalid").await?;
         let recipient = account(&pool, "recipient@example.invalid").await?;
@@ -125,6 +120,23 @@ impl Fixture {
         oteryn_db::test_support::drop_fixture_schema(&self.root, &self.schema).await?;
         Ok(())
     }
+}
+
+async fn fixture_pool(url: &str, schema: &str) -> Result<PgPool, sqlx::Error> {
+    let search_path = schema.to_owned();
+    PgPoolOptions::new()
+        .after_connect(move |connection, _| {
+            let search_path = search_path.clone();
+            Box::pin(async move {
+                sqlx::query("SELECT pg_catalog.set_config('search_path',$1,false)")
+                    .bind(search_path)
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(url)
+        .await
 }
 
 async fn account(pool: &PgPool, email: &str) -> TestResult<CheckContext> {
@@ -582,6 +594,346 @@ async fn issuance_retry_and_visibility_are_scoped_to_the_issuer() -> TestResult 
     );
     assert_eq!(issue().await?, id);
     assert!(pending_for(pool, f.inviter.account, None).await?.is_empty());
+    f.close().await
+}
+
+#[tokio::test]
+async fn postgres_disposed_recipient_cannot_be_reinvited_by_replaying_a_request() -> TestResult {
+    use axum::{
+        body::{Body, to_bytes},
+        extract::ConnectInfo,
+        http::{Method, Request, StatusCode, header},
+    };
+    use oteryn_db::outbox;
+    use oteryn_identity::{export, termination::retention::Retention};
+    use std::net::SocketAddr;
+    use tower::ServiceExt;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let f = Fixture::open().await?;
+    let pool = &f.invites.pool;
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let worker_pool = fixture_pool(&url, &f.schema).await?;
+    let (proof, cookie) = crate::test_staff::proof_with_cookie(pool, f.inviter.account).await?;
+    crate::test_staff::recent_password(pool, &cookie).await?;
+    let csrf: String = sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+        .bind(proof.session_hash.as_slice())
+        .fetch_one(pool)
+        .await?;
+    let router = |pool: &PgPool, enabled: bool| {
+        web::router_from(
+            pool.clone(),
+            DeliveryKey::parse(&"ab".repeat(32)),
+            &|name| match name {
+                "OTERYN_ADMIN_PANEL" => Some(enabled.to_string()),
+                "OTERYN_ADMIN_HOST" => Some("staff.example.invalid".into()),
+                "OTERYN_MFA_KEY" => Some("cd".repeat(32)),
+                _ => None,
+            },
+        )
+        .map_err(|error| error.to_string())
+    };
+    let browser = |method: Method, path: &str, body: String, csrf: &str| {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, "staff.example.invalid")
+            .header(header::ORIGIN, "https://staff.example.invalid")
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header("x-csrf-token", csrf)
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 8080))))
+            .body(Body::from(body))
+    };
+    let request_key = Uuid::now_v7();
+    let email = "recipient@example.invalid";
+    let form = |email: &str, key: Uuid| {
+        serde_urlencoded::to_string([
+            ("email", email),
+            ("role", &f.role.to_string()),
+            ("request_key", &key.to_string()),
+            ("reason", REASON),
+        ])
+    };
+    let submit = |lang: &str, email: &str, key: Uuid, csrf: &str| {
+        browser(
+            Method::POST,
+            &format!("/admin/staff-invites?lang={lang}"),
+            form(email, key)?,
+            csrf,
+        )
+        .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { error.into() })
+    };
+    let get = |path: &str| browser(Method::GET, path, String::new(), &csrf);
+    let counts = || {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM staff_invites),
+                    (SELECT count(*) FROM outbox WHERE kind='email.staff-invite'),
+                    (SELECT count(*) FROM audit_log WHERE action='staff.invite.created')",
+        )
+        .fetch_one(pool)
+    };
+
+    let off = router(pool, false)?;
+    for lang in ["en", "pl"] {
+        for req in [
+            get(&format!("/admin/staff-invites?lang={lang}"))?,
+            get(&format!("/{lang}/staff-invite"))?,
+            submit(lang, email, request_key, &csrf)?,
+        ] {
+            assert_eq!(
+                off.clone().oneshot(req).await?.status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+    }
+    assert_eq!(counts().await?, (0, 0, 0));
+
+    let app = router(pool, true)?;
+    for _ in 0..2 {
+        let response = app
+            .clone()
+            .oneshot(submit("en", email, request_key, &csrf)?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            "/admin/staff-invites?lang=en"
+        );
+    }
+    assert_eq!(counts().await?, (1, 1, 1));
+    let invite: Uuid = sqlx::query_scalar("SELECT id FROM staff_invites")
+        .fetch_one(pool)
+        .await?;
+    let claims = outbox::claim(&worker_pool, 1, 600).await?;
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].kind, MAIL_KIND);
+    let DeliveryDecision::Send { token, .. } =
+        delivery(&worker_pool, &f.key, &claims[0].payload).await?
+    else {
+        return Err("the separate delivery claimant should see the live invitation".into());
+    };
+
+    // Start at the durable state produced by closure finalization, with the
+    // retention deadline elapsed and the invite predating that closure.
+    sqlx::query("UPDATE accounts SET email='closed@account.invalid',status='closed' WHERE id=$1")
+        .bind(f.recipient.account)
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO account_terminations(account_id,created_at,scheduled_for,finalized_at,disposal_addresses)
+         VALUES($1,now()-interval '60 days',now()-interval '32 days',now()-interval '31 days',
+                ARRAY[sha256(convert_to($2,'UTF8'))])",
+    )
+    .bind(f.recipient.account)
+    .bind(email)
+    .execute(pool)
+    .await?;
+    sqlx::query("UPDATE staff_invites SET created_at=now()-interval '32 days' WHERE id=$1")
+        .bind(invite)
+        .execute(pool)
+        .await?;
+    let worker = Retention(worker_pool.clone());
+    worker.run(10).await?;
+    assert_eq!(counts().await?, (1, 1, 1), "a live lease defers erasure");
+    assert!(outbox::finish(&worker_pool, &claims[0], None, false).await?);
+    worker.run(10).await?;
+    worker.run(10).await?;
+    assert_eq!(counts().await?, (0, 0, 1));
+    assert!(matches!(
+        delivery(&worker_pool, &f.key, &claims[0].payload).await?,
+        DeliveryDecision::Closed
+    ));
+
+    // Rebuild the browser router after disposal. Each replay goes through the
+    // real guards and must leave all three durable effects unchanged.
+    drop(app);
+    let restarted_pool = fixture_pool(&url, &f.schema).await?;
+    let app = router(&restarted_pool, true)?;
+    for (lang, refusal) in [
+        ("en", "This invitation cannot be used."),
+        ("pl", "Nie można użyć tego zaproszenia."),
+    ] {
+        let replay = app
+            .clone()
+            .oneshot(submit(lang, email, request_key, &csrf)?)
+            .await?;
+        assert_eq!(replay.status(), StatusCode::CONFLICT);
+        assert_eq!(counts().await?, (0, 0, 1));
+        let body = String::from_utf8(to_bytes(replay.into_body(), 65536).await?.to_vec())?;
+        assert!(body.contains(refusal));
+        assert!(!body.contains(email));
+
+        let list = app
+            .clone()
+            .oneshot(get(&format!("/admin/staff-invites?lang={lang}"))?)
+            .await?;
+        assert_eq!(list.status(), StatusCode::OK);
+        let body = String::from_utf8(to_bytes(list.into_body(), 65536).await?.to_vec())?;
+        assert!(!body.contains(email));
+        assert!(!body.contains(&invite.to_string()));
+        assert_eq!(
+            app.clone()
+                .oneshot(get(&format!(
+                    "/admin/staff-invites?lang={lang}&approval={invite}"
+                ))?)
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let mut link = get(&format!("/{lang}/staff-invite?token={token}"))?;
+        link.headers_mut().remove(header::COOKIE);
+        let response = app.clone().oneshot(link).await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        assert!(body.contains(refusal));
+    }
+    for (req, status) in [
+        (
+            submit("en", "different@example.invalid", request_key, &csrf)?,
+            StatusCode::CONFLICT,
+        ),
+        (
+            submit("en", email, request_key, "bad-csrf")?,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            submit("en", email, Uuid::nil(), &csrf)?,
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        assert_eq!(app.clone().oneshot(req).await?.status(), status);
+    }
+    assert_eq!(counts().await?, (0, 0, 1));
+
+    let (_, session) = cookie.split_once('=').ok_or("missing session cookie")?;
+    let export = export::stream_download(
+        &restarted_pool,
+        &export::ExportConfig { enabled: true },
+        session,
+    )
+    .await
+    .map_err(|status| format!("issuer export returned {status}"))?;
+    let document: serde_json::Value =
+        serde_json::from_slice(&to_bytes(export, 1024 * 1024).await?)?;
+    assert_eq!(document["staff_invites"], serde_json::json!([]));
+    assert!(document.get("staff_invite_requests").is_none());
+
+    let fresh = app
+        .oneshot(submit(
+            "pl",
+            "fresh@example.invalid",
+            Uuid::now_v7(),
+            &csrf,
+        )?)
+        .await?;
+    assert_eq!(fresh.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        fresh.headers()[header::LOCATION],
+        "/admin/staff-invites?lang=pl"
+    );
+    assert_eq!(counts().await?, (1, 1, 2));
+    restarted_pool.close().await;
+    worker_pool.close().await;
+    f.close().await
+}
+
+#[tokio::test]
+async fn postgres_request_keys_survive_upgrade_and_verified_legacy_erasure() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let f = Fixture::open_at(Some(20261207100130)).await?;
+    let pool = &f.invites.pool;
+    let key = Uuid::now_v7();
+    let email = "recipient@example.invalid";
+    let old_invite = Uuid::now_v7();
+    let keyless_invite = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO staff_invites
+             (id,email,role_ids,invited_by,token_hash,locale,created_at,expires_at,request_key)
+         VALUES ($1,$3,ARRAY[$4::uuid],$5,sha256(uuid_send($1)),'en',
+                 now()-interval '33 days',now()-interval '31 days',$6),
+                ($2,$3,ARRAY[$4::uuid],$5,sha256(uuid_send($2)),'pl',
+                 now()-interval '33 days',now()-interval '31 days',NULL)",
+    )
+    .bind(old_invite)
+    .bind(keyless_invite)
+    .bind(email)
+    .bind(f.role)
+    .bind(f.inviter.account)
+    .bind(key)
+    .execute(pool)
+    .await?;
+    sqlx::query("UPDATE accounts SET status='closed' WHERE id=$1")
+        .bind(f.recipient.account)
+        .execute(pool)
+        .await?;
+    let closure: Uuid = sqlx::query_scalar(
+        "INSERT INTO account_terminations(account_id,created_at,scheduled_for,finalized_at,disposed_at)
+         VALUES($1,now()-interval '60 days',now()-interval '33 days',now()-interval '32 days',now())
+         RETURNING id",
+    )
+    .bind(f.recipient.account)
+    .fetch_one(pool)
+    .await?;
+
+    oteryn_db::migrate(pool).await?;
+    let issue = || {
+        f.invites
+            .create(f.inviter, &f.key, email, vec![f.role], "en", request(key))
+    };
+    assert_eq!(issue().await?, old_invite);
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT platform_erase_legacy_staff_invites($1,$2)")
+            .bind(closure)
+            .bind([old_invite, keyless_invite].as_slice())
+            .fetch_one(pool)
+            .await?
+    );
+    assert!(matches!(issue().await, Err(Error::Conflict)));
+    let keys: Vec<(Uuid, Uuid)> =
+        sqlx::query_as("SELECT invited_by,request_key FROM staff_invite_requests")
+            .fetch_all(pool)
+            .await?;
+    assert_eq!(keys, [(f.inviter.account, key)]);
+
+    // The insert-side constraint also fences an older producer that only
+    // looks in staff_invites and would otherwise reuse the erased key.
+    let duplicate = sqlx::query(
+        "INSERT INTO staff_invites
+             (id,email,role_ids,invited_by,token_hash,locale,created_at,expires_at,request_key)
+         VALUES ($1,$2,ARRAY[$3::uuid],$4,sha256(uuid_send($1)),'en',now(),now()+interval '48 hours',$5)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(email)
+    .bind(f.role)
+    .bind(f.inviter.account)
+    .bind(key)
+    .execute(pool)
+    .await;
+    assert!(matches!(duplicate, Err(sqlx::Error::Database(error)) if error.is_unique_violation()));
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM staff_invites")
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(count, 0);
+
+    sqlx::query("UPDATE accounts SET status='closed' WHERE id=$1")
+        .bind(f.inviter.account)
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO account_terminations(account_id,created_at,scheduled_for,finalized_at)
+         VALUES($1,now()-interval '60 days',now()-interval '32 days',now()-interval '31 days')",
+    )
+    .bind(f.inviter.account)
+    .execute(pool)
+    .await?;
+    oteryn_identity::termination::retention::Retention(pool.clone())
+        .run(10)
+        .await?;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM staff_invite_requests")
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(count, 0, "disposing the issuer removes their saved keys");
     f.close().await
 }
 
