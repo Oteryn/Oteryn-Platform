@@ -200,10 +200,9 @@ def require_wal_replay(cluster, replayed):
         raise backup.BackupError(f'{cluster} reached the target without archived WAL')
 
 
-def restore_object(remote, inventory, receipts, item, identity_file, destination, scratch):
+def restore_object(remote, item, identity_file, destination, scratch):
     _, kind, name = item.identity.split('/')
     names = (name, name + '.sha256') if kind == 'wal' else backup.PLATFORM_FILES[kind]
-    receipts.verify(item.identity, item.plain, inventory)
     with tempfile.TemporaryDirectory(dir=scratch) as work:
         work = Path(work)
         encrypted = work / 'payload.tar.age'
@@ -239,8 +238,12 @@ def drill_platform(scratch, receipts, result):
             if not re.fullmatch(r'[a-zA-Z_][a-zA-Z0-9_]*', options[name]):
                 raise backup.BackupError(f'invalid Platform drill {name}')
     remote = backup.PlatformRemote()
+    # Bind the drill to one receipt snapshot. The copy job may publish more
+    # objects before or during restore, or stop after recording a receipt.
+    snapshot = receipts.snapshot()
     inventory = remote.inventory()
-    platform = [item for key, item in inventory.items() if key.startswith('platform/')]
+    platform = [item for item in snapshot if item.identity.startswith('platform/')
+                and inventory.get(item.identity) == item]
     bases = [item for item in platform if item.identity.startswith('platform/base/')
              and backup.parse_stamp(item.stamp) < target]
     dumps = [item for item in platform if item.identity.startswith('platform/dump/')]
@@ -250,20 +253,21 @@ def drill_platform(scratch, receipts, result):
     dump = max(dumps, key=lambda item: (item.stamp, item.identity))
     source = scratch / 'input'
     source.mkdir()
-    group = restore_object(remote, inventory, receipts, base, identity, source, scratch)
+    group = restore_object(remote, base, identity, source, scratch)
     first = start_wal(group)
     wal = source / 'wal'
     wal.mkdir()
     for item in platform:
         _, kind, name = item.identity.split('/')
         if kind == 'wal' and (name.endswith('.history.gz') or name[8:24] >= first[8:]):
-            restore_object(remote, inventory, receipts, item, identity, wal, scratch)
+            restore_object(remote, item, identity, wal, scratch)
 
+    # PostgreSQL fails recovery if the staged WAL cannot reach the configured target.
     checks, replayed = recover('platform', source, target, **options)
     require_wal_replay('platform', replayed)
     dump_dir = scratch / 'dump'
     dump_dir.mkdir()
-    restore_object(remote, inventory, receipts, dump, identity, dump_dir, scratch)
+    restore_object(remote, dump, identity, dump_dir, scratch)
     docker('run', '--rm', '--network', 'none', '--log-driver', 'none',
            '--mount', f'type=bind,src={dump_dir},dst=/input,readonly',
            '--entrypoint', 'pg_restore', backup.IMAGE, '--file=/dev/null',

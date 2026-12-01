@@ -770,6 +770,28 @@ async fn pg_recovery_requests_keep_single_worker_timers_responsive() -> Result {
 }
 
 #[tokio::test]
+async fn postgres_recovery_key_generation_starts_budget_after_crypto_queue() -> Result {
+    let db = Database::new()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL required")?;
+    let id = db.account().await?;
+    let keys = db.keys();
+    let permits = ARGON2_SLOTS.acquire_many(2).await?;
+    let generation = keys.generate(id, CURRENT);
+    tokio::pin!(generation);
+    // Keep Argon2 queued past the database transaction deadline.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(4), &mut generation)
+            .await
+            .is_err()
+    );
+    drop(permits);
+    let raw = generation.await?;
+    keys.confirm(id, CURRENT, &raw).await?;
+    db.close().await
+}
+
+#[tokio::test]
 async fn audit3_revoked_session_cannot_confirm_after_account_lock() -> Result {
     let started = std::time::Instant::now();
     let db = Database::new()

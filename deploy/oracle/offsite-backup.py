@@ -399,6 +399,10 @@ class Receipts:
         row = self.db.execute('SELECT * FROM receipts WHERE identity = ?', (identity,)).fetchone()
         return RemoteObject(*row) if row else None
 
+    def snapshot(self):
+        return [RemoteObject(*row) for row in
+                self.db.execute('SELECT identity, stamp, plain, cipher FROM receipts')]
+
     def record(self, item):
         with self.db:
             self.db.execute('INSERT OR REPLACE INTO receipts VALUES (?, ?, ?, ?)', item)

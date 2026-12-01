@@ -404,9 +404,10 @@ systemctl start oteryn-platform-offsite-restore.service
 systemctl enable --now oteryn-platform-offsite-restore.timer
 ```
 
-The drill chooses a base that completed before the time five minutes before
-the run started. It downloads, verifies and decrypts the base, archived WAL
-and latest logical dump from the configured destination. The script verifies
+The drill matches one receipt snapshot against the destination inventory. It
+chooses a base that completed before the time five minutes before the run
+started, then downloads, verifies and decrypts that base, the matching archived
+WAL and the latest matching logical dump. The script verifies
 producer checksums and `pg_verifybackup`, requires promotion after replaying
 archived WAL at the target, runs the existing table count and migration
 queries, and reads the logical dump with `pg_restore`. Its network-isolated

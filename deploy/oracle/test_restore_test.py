@@ -123,6 +123,7 @@ class RestoreTest(unittest.TestCase):
         docker('cp', source + ':/tmp/game.dump', str(physical.parent / 'game.dump'))
         cls.target = target
         cls.stamp = stamp
+        cls.target_wal = wal
         if backup.run_job('offsite-backup', backup.sync):
             raise AssertionError((backup.STATE / 'offsite-backup.json').read_text())
 
@@ -168,10 +169,31 @@ class RestoreTest(unittest.TestCase):
              patch.object(backup, 'platform_spool', side_effect=AssertionError('spool unavailable')), \
              patch.object(backup, 'spools', side_effect=AssertionError('spool unavailable')):
             status = state / 'restore-test.json'
+            destination = self.bin / 'external-copy' / 'platform'
+            later_stamp = (self.target + dt.timedelta(seconds=1)).strftime(backup.FORMAT)
+            for kind, name in [('dump', later_stamp), ('wal', '000000010000FFFF000000FE.gz')]:
+                existing = next((destination / kind).rglob('*.age'))
+                later = destination / kind / name / later_stamp / existing.name
+                later.parent.mkdir(parents=True)
+                shutil.copyfile(existing, later)
+                self.addCleanup(later.unlink, missing_ok=True)
             self.assertEqual(backup.run_job('restore-test', verify, state=state, lock_name='restore.lock'), 0,
                              status.read_text())
             evidence = json.loads(status.read_text())
-            base = next((self.bin / 'external-copy' / 'platform' / 'base').rglob('*.age'))
+
+            required = next((destination / 'wal' / (self.target_wal + '.gz')).rglob('*.age'))
+            with tempfile.TemporaryDirectory(dir=state) as work:
+                removed = Path(work) / required.name
+                required.rename(removed)
+                try:
+                    self.assertEqual(
+                        backup.run_job('restore-test', verify, state=state, lock_name='restore.lock'), 1,
+                        status.read_text())
+                    self.assertIn('PITR to target failed', status.read_text())
+                finally:
+                    removed.rename(required)
+
+            base = next((destination / 'base').rglob('*.age'))
             base.write_bytes(base.read_bytes() + b'corruption')
             self.assertEqual(backup.run_job('restore-test', verify, state=state, lock_name='restore.lock'), 1)
             self.assertIn('off-NAS ciphertext checksum mismatch', status.read_text())
