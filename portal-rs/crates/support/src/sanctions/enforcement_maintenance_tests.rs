@@ -75,14 +75,21 @@ impl Database {
     }
 
     async fn migrate_maintenance(&self) -> TestResult {
-        let migration = oteryn_db::MIGRATOR
-            .iter()
-            .find(|entry| entry.version == 20261128130600)
-            .ok_or("enforcement maintenance migration missing")?;
         let mut tx = self.pool.begin().await?;
-        sqlx::raw_sql(migration.sql.as_ref())
-            .execute(&mut *tx)
-            .await?;
+        for version in [
+            20261128130600,
+            20261207200220,
+            20261208100210,
+            20261209100940,
+        ] {
+            let migration = oteryn_db::MIGRATOR
+                .iter()
+                .find(|entry| entry.version == version)
+                .ok_or("enforcement maintenance migration missing")?;
+            sqlx::raw_sql(migration.sql.as_ref())
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         Ok(())
     }
