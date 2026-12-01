@@ -77,18 +77,18 @@ pub async fn claim_excluding_with_deadline(
     budget: Duration,
     disabled: &[String],
 ) -> Result<Vec<Job>, Error> {
-    claim_with_coin_refund_environment(pool, batch, lease_seconds, budget, disabled, None).await
+    claim_with_coin_refund_scope(pool, batch, lease_seconds, budget, disabled, None).await
 }
 
-/// Restrict native refund claims to the active checkout environment. Old jobs
+/// Restrict native refund claims to the active environment and Stripe merchant. Old jobs
 /// carry only the order key, so resolve the scope from the durable order.
-pub async fn claim_with_coin_refund_environment(
+pub async fn claim_with_coin_refund_scope(
     pool: &PgPool,
     batch: i64,
     lease_seconds: i32,
     budget: Duration,
     disabled: &[String],
-    refund_environment: Option<&str>,
+    refund_scope: Option<(&str, Option<&str>)>,
 ) -> Result<Vec<Job>, Error> {
     if !(1..=1000).contains(&batch) || !(1..=86400).contains(&lease_seconds) {
         return Err(Error::Protocol(
@@ -109,7 +109,17 @@ pub async fn claim_with_coin_refund_environment(
         sqlx::query(
             "WITH exhausted AS (
            SELECT id FROM outbox WHERE state = 'running' AND leased_until <= now()
-             AND attempts >= max_attempts AND NOT (kind = ANY($2)) ORDER BY leased_until
+             AND attempts >= max_attempts AND NOT (kind = ANY($2))
+             AND ($3::text IS NULL OR kind <> 'payments.coin_refund' OR EXISTS (
+                 SELECT FROM coin_purchase_orders purchase
+                 WHERE purchase.id = CASE WHEN pg_input_is_valid(outbox.idempotency_key, 'uuid')
+                                          THEN outbox.idempotency_key::uuid END
+                   AND purchase.environment = $3
+                   AND ($4::text IS NULL OR EXISTS (
+                       SELECT FROM stripe_capture_evidence c WHERE c.order_id=purchase.id
+                         AND c.environment=$3 AND c.merchant=$4
+                   ))
+             )) ORDER BY leased_until
            FOR UPDATE SKIP LOCKED LIMIT $1
          )
          UPDATE outbox o SET state = 'dead', leased_until = NULL,
@@ -118,6 +128,8 @@ pub async fn claim_with_coin_refund_environment(
         )
         .bind(batch)
         .bind(disabled)
+        .bind(refund_scope.map(|scope| scope.0))
+        .bind(refund_scope.and_then(|scope| scope.1))
         .execute(&mut *tx)
         .await?;
         let rows: Vec<(Uuid, String, String, i32)> = sqlx::query_as(
@@ -130,6 +142,10 @@ pub async fn claim_with_coin_refund_environment(
              WHERE purchase.id = CASE WHEN pg_input_is_valid(outbox.idempotency_key, 'uuid')
                                       THEN outbox.idempotency_key::uuid END
                AND purchase.environment = $4
+               AND ($5::text IS NULL OR EXISTS (
+                   SELECT FROM stripe_capture_evidence c WHERE c.order_id=purchase.id
+                     AND c.environment=$4 AND c.merchant=$5
+               ))
            ))
            ORDER BY run_after, id FOR UPDATE SKIP LOCKED LIMIT $1
          )
@@ -140,7 +156,8 @@ pub async fn claim_with_coin_refund_environment(
         .bind(batch)
         .bind(f64::from(lease_seconds))
         .bind(disabled)
-        .bind(refund_environment)
+        .bind(refund_scope.map(|scope| scope.0))
+        .bind(refund_scope.and_then(|scope| scope.1))
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;

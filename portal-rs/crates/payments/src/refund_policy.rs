@@ -131,8 +131,25 @@ impl Dispatch {
         Self::configured_stripe(pool, lookup)
     }
 
-    pub fn environment(&self) -> &str {
-        &self.environment
+    pub fn configured_delivery(
+        pool: PgPool,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Option<Self> {
+        if lookup("OTERYN_REFUNDS_ENABLED").as_deref() != Some("true") {
+            return None;
+        }
+        let sandbox = CoinSettings::from_lookup(&lookup);
+        if sandbox.enabled {
+            return Some(Self::for_checkout(pool, sandbox.environment, None));
+        }
+        Self::configured_settlement(pool, lookup)
+    }
+
+    pub fn claim_scope(&self) -> (&str, Option<&str>) {
+        (
+            &self.environment,
+            self.stripe.as_ref().and_then(StripeProvider::merchant),
+        )
     }
 
     /// Stripe readback for existing obligations remains available when new
@@ -144,7 +161,15 @@ impl Dispatch {
         if CoinSettings::from_lookup(&lookup).enabled {
             return None;
         }
-        Self::configured_stripe(pool, lookup)
+        Self::configured_settlement(pool, lookup)
+    }
+
+    fn configured_settlement(
+        pool: PgPool,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Option<Self> {
+        let (settings, stripe) = StripeProvider::configured_settlement(pool.clone(), lookup)?;
+        Some(Self::for_checkout(pool, settings.environment, Some(stripe)))
     }
 
     fn configured_stripe(pool: PgPool, lookup: impl Fn(&str) -> Option<String>) -> Option<Self> {
@@ -234,7 +259,7 @@ impl Dispatch {
             &refund.order.to_string(),
             request_id,
             Value::Null,
-            json!({"coins":refund.coins,"amount":refund.amount}),
+            json!({"coins":refund.coins,"amount":refund.amount,"stripe_refund_tagged":self.stripe.is_some()}),
         )
         .await?;
         Ok(refund)
@@ -310,17 +335,31 @@ impl Dispatch {
         if coins <= 0 {
             return Err(Refusal::InvalidAmount);
         }
-        match booked_in(tx, purchase.id).await? {
-            Some(binding) if binding == (request_id, coins) => (),
+        let booked = match booked_in(tx, purchase.id).await? {
+            Some(binding) if binding == (request_id, coins) => true,
             Some(_) => return Err(Refusal::AlreadyRequested),
             None => {
                 if state != "succeeded" || purchase.state != "paid" || purchase.review_required {
                     return Err(Refusal::UnavailablePurchase);
                 }
                 check_in(tx, purchase.payer_account_id, purchase.id, coins).await?;
+                if dispute_state(tx, purchase.id).await?.0 {
+                    return Err(Refusal::UnavailablePurchase);
+                }
+                false
             }
-        }
-        let minor_units = proportional_amount(purchase.coins, purchase.minor_units, coins)?;
+        };
+        let minor_units = if booked {
+            booked_amount_in(tx, purchase.id, request_id, coins)
+                .await?
+                .ok_or(Refusal::UnavailablePurchase)?
+        } else {
+            let (_, _, covered) =
+                crate::coin_store::capture_principal_in(tx, purchase.id, purchase.minor_units)
+                    .await
+                    .map_err(|_| Refusal::Unavailable)?;
+            refund_price(purchase.coins, purchase.minor_units, coins, covered)?
+        };
         if minor_units <= 0 {
             return Err(Refusal::BelowMinorUnit);
         }
@@ -341,56 +380,89 @@ impl Dispatch {
             return Err(Error::InvalidInput);
         }
         let refund: Refund = serde_json::from_str(&job.payload).map_err(|_| Error::InvalidInput)?;
-        let mut tx = self.pool.begin().await?;
-        oteryn_db::mutation_budget(&mut tx).await?;
-        let purchase = lock_delivery_in(&mut tx, &refund, &self.environment).await?;
-        if payout_in(&mut tx, refund.request_id).await?.is_some() {
-            return Ok(());
-        }
-        let send = if refund.coins == 0 {
-            let merchant = self
-                .stripe
-                .as_ref()
-                .and_then(StripeProvider::merchant)
-                .ok_or(Error::Disabled)?;
-            verified_pre_credit(&mut tx, refund.order, merchant).await?
-        } else {
-            purchase.state == "paid" && !purchase.review_required
-        };
-        let mut tagged = true;
-        let mut may_post = send;
-        if self.stripe.is_some() {
-            // Preserve the exact POST for attempts created before tagging was
-            // introduced. An expired key authorizes only provider reads.
-            let attempted: Option<(bool, bool)> = sqlx::query_as(
-                "SELECT created_at > clock_timestamp() - interval '23 hours',
-                        COALESCE((after->>'tagged')::bool,false)
-                 FROM audit_log WHERE request_id=$1 AND action='coin_purchase.refund_attempted'",
-            )
-            .bind(refund.request_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-            match attempted {
-                Some((within_window, recorded_tag)) => {
-                    may_post &= within_window;
-                    tagged = recorded_tag;
-                }
-                None if may_post => {
-                    audit_order(
-                        &mut tx,
-                        None,
-                        "coin_purchase.refund_attempted",
-                        &refund.order.to_string(),
-                        refund.request_id,
-                        Value::Null,
-                        json!({"tagged": tagged}),
-                    )
-                    .await?;
-                }
-                None => (),
+        let mut history_checked = false;
+        let (send, may_post, tagged) = loop {
+            let mut tx = self.pool.begin().await?;
+            oteryn_db::mutation_budget(&mut tx).await?;
+            let purchase = lock_delivery_in(&mut tx, &refund, &self.environment).await?;
+            if payout_in(&mut tx, refund.order, refund.request_id)
+                .await?
+                .is_some()
+            {
+                return Ok(());
             }
-        }
-        tx.commit().await?;
+            let (dispute_open, _) = dispute_state(&mut tx, refund.order).await?;
+            let send = !dispute_open
+                && if refund.coins == 0 {
+                    let merchant = self
+                        .stripe
+                        .as_ref()
+                        .and_then(StripeProvider::merchant)
+                        .ok_or(Error::Disabled)?;
+                    verified_pre_credit(&mut tx, refund.order, merchant).await?
+                } else {
+                    purchase.state == "paid" && !purchase.review_required
+                };
+            let mut tagged = true;
+            let mut may_post = send;
+            if let Some(stripe) = &self.stripe {
+                let capture = if stripe.merchant().is_some() {
+                    Some(self.bound_capture(&mut tx, stripe, &refund).await?)
+                } else {
+                    None
+                };
+                // Preserve the exact POST for attempts created before tagging was
+                // introduced. An expired key authorizes only provider reads.
+                let attempted: Option<(bool, bool)> = sqlx::query_as(
+                    "SELECT created_at > clock_timestamp() - interval '23 hours',
+                            COALESCE((after->>'tagged')::bool,false)
+                     FROM audit_log WHERE request_id=$1 AND action='coin_purchase.refund_attempted'",
+                )
+                .bind(refund.request_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                match attempted {
+                    Some((within_window, recorded_tag)) => {
+                        may_post &= within_window;
+                        tagged = recorded_tag;
+                    }
+                    None if may_post => {
+                        // The booking can outlive a restored database's attempt marker.
+                        // Read all provider refunds before starting a fresh POST clock.
+                        if let Some(capture) = capture.filter(|_| !history_checked) {
+                            let booking_tagged = booking_uses_tag(&mut tx, &refund).await?;
+                            tx.commit().await?;
+                            let (refunded, outcome) = stripe
+                                .read_refund(&capture, &refund, booking_tagged)
+                                .await?;
+                            if let Some(outcome) = outcome {
+                                return self
+                                    .settle_stripe_readback(
+                                        stripe, capture, &refund, refunded, outcome,
+                                    )
+                                    .await;
+                            }
+                            history_checked = true;
+                            continue;
+                        }
+                        audit_order(
+                            &mut tx,
+                            None,
+                            "coin_purchase.refund_attempted",
+                            &refund.order.to_string(),
+                            refund.request_id,
+                            Value::Null,
+                            json!({"tagged": tagged}),
+                        )
+                        .await?;
+                    }
+                    None => tagged = booking_uses_tag(&mut tx, &refund).await?,
+                }
+            }
+            tx.commit().await?;
+
+            break (send, may_post, tagged);
+        };
 
         let outcome = match &self.stripe {
             Some(stripe) if may_post => {
@@ -398,7 +470,8 @@ impl Dispatch {
                     .refund_outcome(
                         refund.intent,
                         &refund.amount,
-                        tagged.then_some(refund.request_id),
+                        Some(refund.request_id),
+                        tagged,
                     )
                     .await
                 {
@@ -422,7 +495,22 @@ impl Dispatch {
         refund: &Refund,
         tagged: bool,
     ) -> Result<(), Error> {
-        let capture: RefundReadback = sqlx::query_as(
+        let mut db = self.pool.acquire().await?;
+        let capture = self.bound_capture(&mut db, stripe, refund).await?;
+        drop(db);
+        let (refunded, outcome) = stripe.read_refund(&capture, refund, tagged).await?;
+        let outcome = outcome.ok_or(Error::Unavailable)?;
+        self.settle_stripe_readback(stripe, capture, refund, refunded, outcome)
+            .await
+    }
+
+    async fn bound_capture(
+        &self,
+        db: &mut PgConnection,
+        stripe: &StripeProvider,
+        refund: &Refund,
+    ) -> Result<RefundReadback, Error> {
+        sqlx::query_as(
             "SELECT c.capture_id,c.payment_intent,c.minor_units AS principal
              FROM stripe_capture_evidence c
              JOIN stripe_checkouts s USING(order_id)
@@ -431,16 +519,26 @@ impl Dispatch {
              WHERE c.order_id=$1 AND i.id=$2 AND i.provider='stripe'
                AND i.provider_reference=s.session_id AND c.payment_intent=s.payment_intent
                AND c.environment=$3 AND o.environment=$3 AND c.merchant=$4
-               AND i.currency=c.currency AND i.amount=c.minor_units",
+               AND i.account_id=o.payer_account_id AND i.currency=c.currency AND i.amount=c.minor_units
+               AND s.captured_at IS NOT NULL",
         )
         .bind(refund.order)
         .bind(refund.intent)
         .bind(&self.environment)
         .bind(stripe.merchant())
-        .fetch_optional(&self.pool)
+        .fetch_optional(db)
         .await?
-        .ok_or(Error::Unavailable)?;
-        let (refunded, outcome) = stripe.read_refund(&capture, refund, tagged).await?;
+        .ok_or(Error::Unavailable)
+    }
+
+    async fn settle_stripe_readback(
+        &self,
+        stripe: &StripeProvider,
+        capture: RefundReadback,
+        refund: &Refund,
+        refunded: i64,
+        outcome: RefundOutcome,
+    ) -> Result<(), Error> {
         let payout_minor = if matches!(outcome, RefundOutcome::Paid(_)) {
             refund.amount.minor_units
         } else {
@@ -458,7 +556,7 @@ impl Dispatch {
                 return self.finish(refund, outcome).await;
             }
             let mut connection = self.pool.acquire().await?;
-            if payout_in(&mut connection, refund.request_id)
+            if payout_in(&mut connection, refund.order, refund.request_id)
                 .await?
                 .is_none()
             {
@@ -473,7 +571,10 @@ impl Dispatch {
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
         let purchase = lock_delivery_in(&mut tx, refund, &self.environment).await?;
-        if payout_in(&mut tx, refund.request_id).await?.is_none() {
+        if payout_in(&mut tx, refund.order, refund.request_id)
+            .await?
+            .is_none()
+        {
             if refund.coins == 0 {
                 settle_pre_credit_in(&mut tx, &purchase, refund, outcome).await?;
             } else {
@@ -492,6 +593,72 @@ pub(crate) fn proportional_amount(
 ) -> Result<i64, Refusal> {
     i64::try_from(i128::from(total_minor) * i128::from(coins) / i128::from(total_coins))
         .map_err(|_| Refusal::InvalidAmount)
+}
+
+fn refund_price(
+    total_coins: i64,
+    principal: i64,
+    coins: i64,
+    covered: i64,
+) -> Result<i64, Refusal> {
+    let remaining_minor = principal - covered;
+    let remaining_coins = total_coins - proportional_amount(principal, total_coins, covered)?;
+    if !(1..=remaining_coins).contains(&coins) {
+        return Err(Refusal::InvalidAmount);
+    }
+    if coins == remaining_coins {
+        Ok(remaining_minor)
+    } else {
+        proportional_amount(total_coins, principal, coins)
+    }
+}
+
+async fn dispute_state(tx: &mut PgConnection, order: Uuid) -> Result<(bool, bool), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT COALESCE(bool_or(status IN ('open','inquiry')),false),
+                COALESCE(bool_or(status IN ('won','withdrawn','prevented')),false)
+         FROM (
+             SELECT DISTINCT ON (d.dispute_id) d.status
+             FROM stripe_dispute_revisions d JOIN stripe_capture_evidence c
+               ON c.order_id=d.order_id AND c.environment=d.environment
+               AND c.merchant=d.merchant AND c.capture_id=d.capture_id
+             WHERE d.order_id=$1
+             ORDER BY d.dispute_id,d.provider_time DESC,
+                 (d.status IN ('won','lost','withdrawn','prevented')) DESC,d.event_id DESC
+         ) latest",
+    )
+    .bind(order)
+    .fetch_one(tx)
+    .await
+}
+
+async fn booked_amount_in(
+    tx: &mut PgConnection,
+    order: Uuid,
+    request: Uuid,
+    coins: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT (after->'amount'->>'minor_units')::bigint FROM audit_log
+         WHERE target=$1 AND request_id=$2 AND action='coin_purchase.refund_queued'
+           AND (after->>'coins')::bigint=$3",
+    )
+    .bind(order.to_string())
+    .bind(request)
+    .bind(coins)
+    .fetch_optional(tx)
+    .await
+}
+
+async fn booking_uses_tag(tx: &mut PgConnection, refund: &Refund) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COALESCE((after->>'stripe_refund_tagged')::bool,false) FROM audit_log
+         WHERE request_id=$1 AND target=$2 AND action='coin_purchase.refund_queued'",
+    )
+    .bind(refund.request_id)
+    .bind(refund.order.to_string())
+    .fetch_one(tx)
+    .await
 }
 
 async fn lock_delivery_in(
@@ -522,8 +689,9 @@ async fn lock_delivery_in(
         if booked_in(tx, purchase.id).await? != Some((refund.request_id, refund.coins)) {
             return Err(Error::InvalidInput);
         }
-        proportional_amount(purchase.coins, purchase.minor_units, refund.coins)
-            .map_err(|_| Error::InvalidInput)?
+        booked_amount_in(tx, purchase.id, refund.request_id, refund.coins)
+            .await?
+            .ok_or(Error::InvalidInput)?
     };
     if refund.amount.currency != purchase.currency || expected_minor != refund.amount.minor_units {
         return Err(Error::InvalidInput);
@@ -657,17 +825,24 @@ struct Payout {
     paid: bool,
     absorbed: bool,
     prior_capture_refunded_minor: i64,
+    minor_units: i64,
 }
 
-async fn payout_in(tx: &mut PgConnection, request: Uuid) -> Result<Option<Payout>, sqlx::Error> {
+async fn payout_in(
+    tx: &mut PgConnection,
+    order: Uuid,
+    request: Uuid,
+) -> Result<Option<Payout>, sqlx::Error> {
     sqlx::query_as(
         "SELECT action='coin_purchase.refund_dispatched' AS paid,
                 action='coin_purchase.refund_superseded' AS absorbed,
-                COALESCE((after->>'prior_capture_refunded_minor')::bigint,0) AS prior_capture_refunded_minor
-         FROM audit_log WHERE request_id=$1
+                COALESCE((after->>'prior_capture_refunded_minor')::bigint,0) AS prior_capture_refunded_minor,
+                (after->'amount'->>'minor_units')::bigint AS minor_units
+         FROM audit_log WHERE request_id=$1 AND target=$2
          AND action IN ('coin_purchase.refund_dispatched','coin_purchase.refund_refused','coin_purchase.refund_superseded')",
     )
     .bind(request)
+    .bind(order.to_string())
     .fetch_optional(tx)
     .await
 }
@@ -688,13 +863,8 @@ async fn settle_in(
     let paid = action == "coin_purchase.refund_dispatched";
     // Reversal routing shares the intent lock. A cumulative provider notice
     // after this payout includes these previously recorded capture refunds.
-    let prior_capture_refunded_minor: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(max(minor_units),0) FROM coin_capture_reversals
-         WHERE order_id=$1 AND phase='refund'",
-    )
-    .bind(refund.order)
-    .fetch_one(&mut **tx)
-    .await?;
+    let (prior_capture_refunded_minor, disputed, covered) =
+        crate::coin_store::capture_principal_in(tx, refund.order, purchase.minor_units).await?;
     oteryn_wallet::finish_purchase_refund_in(
         tx,
         purchase.payer_account_id,
@@ -704,10 +874,13 @@ async fn settle_in(
     )
     .await
     .map_err(|_| Error::Unavailable)?;
-    let full = paid
-        && prior_capture_refunded_minor.checked_add(refund.amount.minor_units)
-            == Some(purchase.minor_units);
-    if full && prior_capture_refunded_minor == 0 {
+    let full = paid && covered.checked_add(refund.amount.minor_units) == Some(purchase.minor_units);
+    let target = if disputed > 0 {
+        crate::coin::OrderState::Chargeback
+    } else {
+        crate::coin::OrderState::Refunded
+    };
+    if full && covered == 0 {
         sqlx::query(
             "INSERT INTO coin_purchase_reversals(id,order_id,payer_account_id,kind,provider,provider_event_id,coins,debited,outcome)
              SELECT $2,$3,$4,'refund',provider,$5,$6,$6,'debited' FROM payment_intents WHERE id=$1",
@@ -715,15 +888,15 @@ async fn settle_in(
             .bind(format!("refund-policy:{}", refund.request_id)).bind(refund.coins).execute(&mut **tx).await?;
     }
     if full {
-        sqlx::query("UPDATE payment_intents SET state='refunded',updated_at=now() WHERE id=$1")
-            .bind(refund.intent)
+        sqlx::query("UPDATE payment_intents SET state=$2,updated_at=now() WHERE id=$1 AND state='succeeded'")
+            .bind(refund.intent).bind(target.as_str())
             .execute(&mut **tx)
             .await?;
     }
-    sqlx::query("UPDATE coin_purchase_orders SET state=$2,code=$3,revision=revision+1,updated_at=now() WHERE id=$1")
-        .bind(refund.order).bind(if full {"refunded"} else {"paid"})
+    sqlx::query("UPDATE coin_purchase_orders SET state=$2,code=$3,revision=revision+1,updated_at=now() WHERE id=$1 AND state='paid'")
+        .bind(refund.order).bind(if full {target.as_str()} else {"paid"})
         .bind(match (full, paid) {
-            (true, _) => "COIN_ORDER_REFUNDED",
+            (true, _) => target.code(),
             (false, true) => PARTIAL_CODE,
             (false, false) => REFUSED_CODE,
         }).execute(&mut **tx).await?;
@@ -750,6 +923,7 @@ pub(crate) async fn returned_coins_in(tx: &mut PgConnection, order: Uuid) -> Res
 #[derive(Default)]
 pub(crate) struct PaidRefund {
     pub coins: i64,
+    pub minor_units: i64,
     pub absorbed: bool,
     pub prior_capture_refunded_minor: i64,
 }
@@ -761,9 +935,10 @@ pub(crate) async fn paid_refund_in(
     let Some((request, coins)) = booked_in(tx, order).await? else {
         return Ok(PaidRefund::default());
     };
-    match payout_in(tx, request).await? {
+    match payout_in(tx, order, request).await? {
         Some(payout) if payout.paid || payout.absorbed => Ok(PaidRefund {
             coins,
+            minor_units: payout.minor_units,
             absorbed: payout.absorbed,
             prior_capture_refunded_minor: payout.prior_capture_refunded_minor,
         }),
@@ -785,11 +960,14 @@ pub(crate) async fn stripe_refunded_minor_in(
         .bind(intent)
         .fetch_one(&mut *tx)
         .await?;
-    let (coins, paid): (i64, i64) = sqlx::query_as(
-        "SELECT coins,minor_units FROM coin_purchase_orders WHERE id=$1 AND payment_intent_id=$2 FOR UPDATE",
-    ).bind(order).bind(intent).fetch_one(&mut *tx).await?;
-    let returned = returned_coins_in(tx, order).await?;
-    proportional_amount(coins, paid, returned).map_err(|_| Error::InvalidInput)
+    sqlx::query(
+        "SELECT id FROM coin_purchase_orders WHERE id=$1 AND payment_intent_id=$2 FOR UPDATE",
+    )
+    .bind(order)
+    .bind(intent)
+    .fetch_one(&mut *tx)
+    .await?;
+    Ok(paid_refund_in(tx, order).await?.minor_units)
 }
 
 /// Resolve the booking under the intent, order and Wallet locks. A full
@@ -806,16 +984,15 @@ pub(crate) async fn resolve_reversal_refund_in(
     let Some((request_id, coins)) = booked_in(tx, order).await? else {
         return Ok(false);
     };
-    let (original_coins, principal, currency, environment): (i64, i64, String, String) =
-        sqlx::query_as(
-            "SELECT coins,minor_units,currency,environment FROM coin_purchase_orders WHERE id=$1",
-        )
-        .bind(order)
-        .fetch_one(&mut **tx)
-        .await?;
+    let (currency, environment): (String, String) =
+        sqlx::query_as("SELECT currency,environment FROM coin_purchase_orders WHERE id=$1")
+            .bind(order)
+            .fetch_one(&mut **tx)
+            .await?;
     let amount = Amount {
-        minor_units: proportional_amount(original_coins, principal, coins)
-            .map_err(|_| Error::InvalidInput)?,
+        minor_units: booked_amount_in(tx, order, request_id, coins)
+            .await?
+            .ok_or(Error::InvalidInput)?,
         currency,
     };
     let outcome = if let Some((reviewed_request, outcome)) = payout {
@@ -861,14 +1038,19 @@ impl Dispatch {
         };
         // Claim a bounded read-only recovery attempt. Never reset the POST
         // budget or use a new provider key after an exhausted delivery.
-        let job: Option<(Uuid, String)> = sqlx::query_as(
+        let job: Option<(Uuid, String, String)> = sqlx::query_as(
             "WITH due AS (
                  SELECT j.id FROM outbox j
                  JOIN coin_purchase_orders o ON o.id::text=j.idempotency_key
                  JOIN stripe_capture_evidence c ON c.order_id=o.id
                  WHERE j.kind=$1 AND j.state='dead' AND j.run_after<=clock_timestamp()
                    AND o.environment=$2 AND c.environment=$2 AND c.merchant=$3
-                   AND (EXISTS (SELECT FROM wallet_incoming_capacity w
+                   AND (EXISTS (SELECT FROM audit_log a WHERE a.target=o.id::text
+                               AND a.request_id=CASE WHEN pg_input_is_valid(j.payload->>'request_id','uuid')
+                                   THEN (j.payload->>'request_id')::uuid END
+                               AND a.action IN ('coin_purchase.refund_dispatched',
+                                   'coin_purchase.refund_refused','coin_purchase.refund_superseded'))
+                        OR EXISTS (SELECT FROM wallet_incoming_capacity w
                                WHERE w.id::text=j.payload->>'request_id'
                                  AND w.account_id=o.payer_account_id)
                         OR EXISTS (SELECT FROM stripe_pre_credit_refunds p
@@ -876,35 +1058,70 @@ impl Dispatch {
                  ORDER BY j.run_after,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
              )
              UPDATE outbox j SET run_after=clock_timestamp()+interval '5 minutes'
-             FROM due WHERE j.id=due.id RETURNING j.id,j.payload::text",
+             FROM due WHERE j.id=due.id RETURNING j.id,j.idempotency_key,j.payload::text",
         )
         .bind(JOB_KIND)
         .bind(&self.environment)
         .bind(stripe.merchant())
         .fetch_optional(&self.pool)
         .await?;
-        let Some((job, payload)) = job else {
+        let Some((job, order_key, payload)) = job else {
             return Ok(());
         };
         let refund: Refund = serde_json::from_str(&payload).map_err(|_| Error::InvalidInput)?;
+        if order_key != refund.order.to_string() {
+            return Err(Error::InvalidInput);
+        }
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
         lock_delivery_in(&mut tx, &refund, &self.environment).await?;
-        let tagged: bool = sqlx::query_scalar(
-            "SELECT NOT EXISTS (SELECT FROM audit_log WHERE request_id=$1
-                 AND action='coin_purchase.refund_attempted'
-                 AND after->>'tagged' IS DISTINCT FROM 'true')",
+        let attempt: Option<(bool, bool)> = sqlx::query_as(
+            "SELECT COALESCE((after->>'tagged')::bool,false),
+                    created_at <= clock_timestamp()-interval '23 hours'
+             FROM audit_log WHERE request_id=$1 AND action='coin_purchase.refund_attempted'",
         )
         .bind(refund.request_id)
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
-        let settled = payout_in(&mut tx, refund.request_id).await?.is_some();
+        let (dispute_open, dispute_cleared) = dispute_state(&mut tx, refund.order).await?;
+        let capture = self.bound_capture(&mut tx, stripe, &refund).await?;
+        let settled = payout_in(&mut tx, refund.order, refund.request_id)
+            .await?
+            .is_some();
+        let (tagged, attempt_expired) = match attempt {
+            Some(attempt) => attempt,
+            None => (booking_uses_tag(&mut tx, &refund).await?, true),
+        };
         tx.commit().await?;
         if !settled {
-            self.recover_stripe(stripe, &refund, tagged).await?;
+            let (refunded, outcome) = stripe.read_refund(&capture, &refund, tagged).await?;
+            let outcome = match outcome {
+                Some(outcome) => outcome,
+                None if dispute_cleared && !dispute_open && attempt_expired => {
+                    RefundOutcome::Refused(format!("closed-dispute:{}", capture.capture_id))
+                }
+                None => return Err(Error::Unavailable),
+            };
+            self.settle_stripe_readback(stripe, capture, &refund, refunded, outcome)
+                .await?;
         }
         sqlx::query("UPDATE outbox SET state='done',last_error=NULL,updated_at=now() WHERE id=$1 AND state='dead'")
             .bind(job).execute(&self.pool).await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Refusal, refund_price};
+
+    #[test]
+    fn round_three_refund_price_respects_the_remaining_principal() -> Result<(), Refusal> {
+        assert_eq!(refund_price(100, 499, 75, 125)?, 374);
+        assert_eq!(refund_price(100, 499, 75, 126)?, 373);
+        assert_eq!(refund_price(100, 499, 74, 126)?, 369);
+        assert_eq!(refund_price(100, 499, 76, 126), Err(Refusal::InvalidAmount));
+        assert_eq!(refund_price(100, 499, 0, 126), Err(Refusal::InvalidAmount));
         Ok(())
     }
 }

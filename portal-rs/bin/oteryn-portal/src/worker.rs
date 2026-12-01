@@ -193,7 +193,7 @@ impl Cleanup for EnforcementExpiry {
 
 #[derive(Debug)]
 pub struct Registry {
-    coin_refund_environment: Option<String>,
+    coin_refund_scope: Option<(String, Option<String>)>,
     disabled: Vec<String>,
     handlers: BTreeMap<String, Arc<dyn Handler>>,
     schedules: BTreeMap<String, i32>,
@@ -205,7 +205,7 @@ impl Default for Registry {
     fn default() -> Self {
         Self {
             disabled: Vec::new(),
-            coin_refund_environment: None,
+            coin_refund_scope: None,
             handlers: BTreeMap::new(),
             schedules: BTreeMap::new(),
             execution_budget: Duration::from_secs(30),
@@ -265,13 +265,15 @@ impl Registry {
             .connect_with((*pool.connect_options()).clone())
             .await?;
         begin_claim();
-        let jobs = outbox::claim_with_coin_refund_environment(
+        let jobs = outbox::claim_with_coin_refund_scope(
             pool,
             16,
             60,
             self.execution_budget,
             &self.disabled,
-            self.coin_refund_environment.as_deref(),
+            self.coin_refund_scope
+                .as_ref()
+                .map(|(environment, merchant)| (environment.as_str(), merchant.as_deref())),
         )
         .await?;
         let count = jobs.len();
@@ -554,9 +556,10 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         )?;
     }
     if let Some(refunds) =
-        oteryn_payments::refund_policy::Dispatch::configured(pool.clone(), lookup)
+        oteryn_payments::refund_policy::Dispatch::configured_delivery(pool.clone(), lookup)
     {
-        registry.coin_refund_environment = Some(refunds.environment().to_owned());
+        let (environment, merchant) = refunds.claim_scope();
+        registry.coin_refund_scope = Some((environment.to_owned(), merchant.map(str::to_owned)));
         registry.register(oteryn_payments::refund_policy::JOB_KIND, Arc::new(refunds))?;
     }
     if let Some(recovery) =

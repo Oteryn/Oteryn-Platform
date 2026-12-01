@@ -419,7 +419,7 @@ impl PaymentProvider for StripeProvider {
     }
 
     async fn refund(&self, intent_id: Uuid, amount: &Amount) -> Result<String, Error> {
-        match self.refund_outcome(intent_id, amount, None).await? {
+        match self.refund_outcome(intent_id, amount, None, false).await? {
             RefundOutcome::Paid(reference) => Ok(reference),
             RefundOutcome::Refused(_) | RefundOutcome::Superseded(_) => {
                 Err(Error::IllegalTransition)
@@ -441,6 +441,7 @@ impl StripeProvider {
         intent_id: Uuid,
         amount: &Amount,
         request: Option<Uuid>,
+        tagged: bool,
     ) -> Result<RefundOutcome, Error> {
         amount.validate()?;
         let intent: String = sqlx::query_scalar(
@@ -452,7 +453,15 @@ impl StripeProvider {
                    SELECT FROM wallet_lot_allocations a
                    JOIN wallet_operations w ON w.id=a.operation_id AND w.reference_id=o.id
                       AND w.account_id=o.payer_account_id AND w.reason='coin-purchase-refund'
-                   WHERE a.purchase_id=o.id AND floor(i.amount::numeric * (-w.amount) / o.coins)=$2
+                   WHERE a.purchase_id=o.id AND w.amount=-a.coins
+                     AND (($6::uuid IS NULL AND floor(i.amount::numeric * a.coins / o.coins)=$2)
+                          OR (w.id=$6 AND EXISTS (
+                              SELECT FROM audit_log a WHERE a.request_id=w.id AND a.target=o.id::text
+                                AND a.action='coin_purchase.refund_queued'
+                                AND (a.after->>'coins')::bigint=-w.amount
+                                AND (a.after->'amount'->>'minor_units')::bigint=$2
+                                AND a.after->'amount'->>'currency'=$3
+                          )))
                ) OR ($5::text IS NOT NULL AND i.amount=$2 AND EXISTS (
                    SELECT FROM stripe_pre_credit_refunds p
                    WHERE p.order_id=o.id AND p.request_id=$6 AND p.outcome IS NULL
@@ -481,7 +490,7 @@ impl StripeProvider {
             fields
                 .append_pair("payment_intent", &intent)
                 .append_pair("amount", &amount.minor_units.to_string());
-            if let Some(request) = request {
+            if let Some(request) = request.filter(|_| tagged) {
                 fields.append_pair("metadata[oteryn_refund]", &request.to_string());
             }
             fields.finish()
@@ -534,7 +543,7 @@ impl StripeProvider {
         capture: &RefundReadback,
         refund: &crate::refund_policy::Refund,
         tagged: bool,
-    ) -> Result<(i64, RefundOutcome), Error> {
+    ) -> Result<(i64, Option<RefundOutcome>), Error> {
         let merchant = self.merchant().ok_or(Error::Disabled)?;
         self.verify_merchant(merchant).await?;
         #[derive(Deserialize)]
@@ -609,16 +618,19 @@ impl StripeProvider {
                 let full = succeeded == capture.principal;
                 let outcome = match (own, ambiguous, last_success) {
                     (Some(RefundOutcome::Refused(reference)), _, _) if full => {
-                        RefundOutcome::Superseded(reference)
+                        Some(RefundOutcome::Superseded(reference))
                     }
-                    (Some(outcome), _, _) => outcome,
-                    (None, false, Some(reference)) if full => RefundOutcome::Superseded(reference),
+                    (Some(outcome), _, _) => Some(outcome),
+                    (None, true, _) => return Err(Error::Unavailable),
+                    (None, false, Some(reference)) if full => {
+                        Some(RefundOutcome::Superseded(reference))
+                    }
                     (None, false, Some(reference))
                         if succeeded > capture.principal - refund.amount.minor_units =>
                     {
-                        RefundOutcome::Refused(reference)
+                        Some(RefundOutcome::Refused(reference))
                     }
-                    _ => return Err(Error::Unavailable),
+                    _ => None,
                 };
                 return Ok((succeeded, outcome));
             }

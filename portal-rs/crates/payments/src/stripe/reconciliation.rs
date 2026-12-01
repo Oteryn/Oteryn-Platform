@@ -15,6 +15,12 @@ use uuid::Uuid;
 use super::StripeProvider;
 use crate::{Error, coin_store::audit_order};
 
+struct ProviderFacts {
+    facts: BTreeMap<Key, Remote>,
+    pending_refunds: BTreeMap<String, String>,
+    terminal_refunds: Vec<String>,
+}
+
 type Key = (&'static str, String);
 
 #[derive(Clone, Copy)]
@@ -132,7 +138,11 @@ impl Reconciliation {
         }
 
         provider.verify_merchant(merchant).await?;
-        let mut remote = provider.list_facts(window, Some(window.start)).await?;
+        let ProviderFacts {
+            facts: mut remote,
+            pending_refunds,
+            terminal_refunds,
+        } = provider.list_facts(window, Some(window.start)).await?;
         let local = local_facts(pool, &provider.environment, merchant, window, &remote).await?;
         // An object can predate the window even though its local effect falls
         // inside it. Check its ID before asserting absence. Only a 404 (or an
@@ -179,6 +189,26 @@ impl Reconciliation {
         .await?;
         let Some(run) = run else { return Ok(()) };
 
+        sqlx::query(
+            "INSERT INTO stripe_reconciliation_pending_refunds(environment,merchant,refund_id,capture_id)
+             SELECT $1,$2,refund_id,capture_id FROM unnest($3::text[],$4::text[]) AS keys(refund_id,capture_id)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&provider.environment)
+        .bind(merchant)
+        .bind(pending_refunds.keys().collect::<Vec<_>>())
+        .bind(pending_refunds.values().collect::<Vec<_>>())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM stripe_reconciliation_pending_refunds
+             WHERE environment=$1 AND merchant=$2 AND refund_id=ANY($3)",
+        )
+        .bind(&provider.environment)
+        .bind(merchant)
+        .bind(&terminal_refunds)
+        .execute(&mut *tx)
+        .await?;
         let inserted = sqlx::query(
             "INSERT INTO payment_reconciliation_discrepancies
                 (first_run_id,environment,merchant,kind,reference,reason,

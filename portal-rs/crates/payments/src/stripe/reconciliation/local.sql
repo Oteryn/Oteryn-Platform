@@ -29,9 +29,17 @@ WITH captures AS NOT MATERIALIZED (
            AND a.action = 'coin_purchase.refund_dispatched')
     ) AS amount
     FROM refund_orders r JOIN captures c USING (order_id)
+), open_disputes AS (
+    SELECT DISTINCT ON (dispute_id) dispute_id,status
+    FROM stripe_dispute_revisions
+    WHERE environment=$1 AND merchant=$2
+    ORDER BY dispute_id,provider_time DESC,
+             (status IN ('won','lost','withdrawn','prevented')) DESC,event_id DESC
 ), dispute_candidates AS (
     SELECT dispute_id FROM stripe_dispute_revisions
     WHERE environment = $1 AND merchant = $2 AND provider_time >= $3 AND provider_time < $4
+    UNION
+    SELECT dispute_id FROM open_disputes WHERE status IN ('open','inquiry')
     UNION
     SELECT unnest($7::text[])
 ), disputes AS (
