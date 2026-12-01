@@ -177,8 +177,15 @@ test('players appeal their own sanctions and staff uphold or overturn them', asy
       const outcomeField = form.locator('[name=appeal_outcome]');
       await expect(outcomeField).toHaveJSProperty('required', true);
       await expect(outcomeField).toHaveJSProperty('maxLength', 4000);
+      await expect(selector).toHaveJSProperty('required', true);
       await expect(selector).toHaveValue('');
       await expect(selector.locator('option:checked')).toHaveJSProperty('disabled', true);
+      expect(await selector.locator('option').evaluateAll(options => options.map(option => option.value)))
+        .toEqual(['', 'reviewing', 'accepted', 'rejected']);
+      await selector.selectOption(decision);
+      await form.locator('button[type=submit]').click();
+      expect(await outcomeField.evaluate(field => field.validity.valueMissing)).toBe(true);
+      await staff.page.reload();
       await outcomeField.fill(outcome);
       await form.locator('button[type=submit]').click();
       expect(await selector.evaluate(field => field.validity.valueMissing)).toBe(true);

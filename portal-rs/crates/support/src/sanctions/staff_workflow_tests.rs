@@ -402,6 +402,16 @@ async fn typed_appeals(
             expires_at: Some(ends / 1000),
         };
         let command = if direct { &revoke } else { &accept };
+        let notice_count = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM notifications WHERE account_id=$1 AND category='support'
+                 AND strpos(body,'Appeal accepted: Review confirmed the restriction should be lifted') > 0",
+            )
+            .bind(owner)
+            .fetch_one(pool)
+            .await
+        };
+        let prior_notices = notice_count().await?;
         let (version, display_revision) = if should_revoke && !direct {
             let review = Command::Appeal {
                 appeal_status: "reviewing".into(),
@@ -455,6 +465,7 @@ async fn typed_appeals(
             Err(Error::Conflict)
         );
         let after = backend.load(Area::Enforcement, stream, None).await?;
+        assert_eq!(notice_count().await?, prior_notices + i64::from(!direct));
         assert_eq!(
             after.appeal_status.as_deref(),
             Some(if direct { "requested" } else { "accepted" })
@@ -607,7 +618,7 @@ async fn gm_appeal(
 
     let accept = Command::Appeal {
         appeal_status: "accepted".into(),
-        appeal_outcome: "Review confirmed the restriction should be lifted".into(),
+        appeal_outcome: "Typed restriction overturned".into(),
     };
     let inactive = backend(pool, false)?;
     let before = inactive.load(Area::Enforcement, stream, None).await?;
@@ -725,6 +736,14 @@ async fn gm_appeal(
     let (approved, approved_game) = active.load_enforcement(stream, None).await?;
     assert_eq!(approved.appeal_status.as_deref(), Some("accepted"));
     assert_eq!(approved.status, "revoked");
+    let notice_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM notifications WHERE account_id=$1 AND category='support'
+         AND strpos(body,'Appeal accepted: Typed restriction overturned') > 0",
+    )
+    .bind(owner)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(notice_count, 1);
     let approved_game = approved_game.ok_or("character enforcement missing after appeal")?;
     assert!(matches!(
         approved_game.outcome,

@@ -43,6 +43,12 @@ appeal-requested = Appeal submitted
 appeal-reviewing = Appeal under review
 appeal-accepted = Appeal accepted
 appeal-rejected = Appeal rejected
+choose_decision = Choose a decision
+overturn = Overturn sanction
+uphold = Uphold sanction
+appeal_invalid = Choose an appeal decision and enter a non-blank decision reason of up to 4,000 characters.
+appeal_conflict = This page has changed. Reopen the appeal to see its current status.
+appeal_return = Back to appeal
 forum-post = View forum post
 
 enforcement = Platform sanctions

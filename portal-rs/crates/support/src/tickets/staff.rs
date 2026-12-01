@@ -615,8 +615,7 @@ impl Backend for StaffSupport {
                         .map_err(enforcement_error)?
                 {
                     notify(tx, notifications, owner, |locale| {
-                        let locale = crate::reports::web::Locale::from(locale);
-                        format!("{}: {}", locale.text(appeal_status), appeal_outcome.trim())
+                        crate::appeals::decision_notice(locale, appeal_status, appeal_outcome)
                     })
                     .await?;
                     return Ok((before, after));

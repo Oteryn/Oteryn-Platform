@@ -284,17 +284,18 @@ test('moderator creates sanctions, revokes them, and adjudicates requested appea
           await expect(player).toHaveURL(appealPath);
           await labels(player, [message]);
           await staff.reload();
-          await labels(staff, [a.appeal_status, a.requested, a.appeal_outcome, a.appeal, a.public, message]);
-          await expect(appeal.locator('select[name=appeal_status] option')).toHaveText([
-            a.choose_decision, a.overturn, a.uphold,
+          await labels(staff, [a.appeal_status, a['appeal-requested'], a.appeal_outcome, a.appeal, a.public, message]);
+          const choices = appeal.locator('select[name=appeal_status]');
+          await expect(choices.locator('option')).toHaveText([
+            a.choose_decision, a.reviewing, a.overturn, a.uphold,
           ]);
-          // The endpoint still accepts the legacy review transition. The form only offers final decisions.
-          const { _csrf, ...fields } = await appeal.evaluate(form => Object.fromEntries(new FormData(form)));
-          const review = { ...fields, action: 'appeal', appeal_status: 'reviewing', appeal_outcome: 'Review started' };
-          await mutation(staff, detail(staff), review, 403);
-          await mutation(staff, detail(staff), { ...review, _csrf }, 303);
-          await staff.reload();
-          await labels(staff, [a.reviewing, 'Review started']);
+          await expect(choices).toHaveValue('');
+          await expect(choices.locator('option:checked')).toBeDisabled();
+          await submitForm(appeal, { appeal_status: 'reviewing', appeal_outcome: 'Review started' });
+          await expect(staff.locator('main > p')).toContainText([`${a.appeal_status}: ${a['appeal-reviewing']}`]);
+          await labels(staff, ['Review started']);
+          expect(await query('SELECT status, outcome FROM support_appeal_workflows WHERE sanction_id=$1', [id]))
+            .toEqual([{ status: 'reviewing', outcome: 'Review started' }]);
           await submitForm(appeal, { appeal_status: decision, appeal_outcome: `Appeal ${decision}` }, {
             bad: { appeal_outcome: ' ' },
           });

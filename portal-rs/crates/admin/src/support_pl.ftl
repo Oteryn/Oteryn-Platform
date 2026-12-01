@@ -43,6 +43,12 @@ appeal-requested = Odwołanie złożone
 appeal-reviewing = Odwołanie w trakcie rozpatrywania
 appeal-accepted = Odwołanie uwzględnione
 appeal-rejected = Odwołanie odrzucone
+choose_decision = Wybierz decyzję
+overturn = Uchylenie sankcji
+uphold = Utrzymanie sankcji
+appeal_invalid = Wybierz decyzję w sprawie odwołania i wpisz uzasadnienie. Uzasadnienie nie może być puste ani przekraczać 4000 znaków.
+appeal_conflict = Ta strona uległa zmianie. Otwórz ponownie odwołanie, aby sprawdzić jego aktualny stan.
+appeal_return = Wróć do odwołania
 forum-post = Zobacz wpis na forum
 
 enforcement = Kary platformy

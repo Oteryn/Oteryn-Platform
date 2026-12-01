@@ -22,6 +22,15 @@ async fn postgres_staff_report_notes_and_appeal_review() -> TestResult {
 }
 
 #[tokio::test]
+async fn postgres_browser_staff_appeal_decision_contract() -> TestResult {
+    configured_staff_fixture(
+        "postgres_browser_staff_appeal_decision_contract",
+        Some("appeal_decisions"),
+    )
+    .await
+}
+
+#[tokio::test]
 async fn postgres_staff_game_issuance_uses_policy_and_notifies_once() -> TestResult {
     configured_staff_fixture(
         "postgres_staff_game_issuance_uses_policy_and_notifies_once",
@@ -287,6 +296,13 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
     }
     let app =
         configured_staff_router_from(pool.clone(), &lookup).map_err(|error| error.to_string())?;
+    if scenario == Some("appeal_decisions") {
+        let result =
+            staff_appeal_decisions(&pool, app, owner, sanction, (&host, &cookie, &csrf)).await;
+        pool.close().await;
+        oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
+        return result;
+    }
     if scenario == Some("game-issuance") {
         sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_master_senior'")
             .bind(staff).execute(&pool).await?;
@@ -2101,6 +2117,87 @@ async fn postgres_browser_appeals() -> TestResult {
 #[tokio::test]
 async fn postgres_browser_typed_appeals() -> TestResult {
     configured_staff_fixture("postgres_browser_typed_appeals", Some("typed appeals")).await
+}
+
+async fn staff_appeal_decisions(
+    pool: &PgPool,
+    app: Router,
+    owner: Uuid,
+    sanction: Uuid,
+    (host, cookie, csrf): (&str, &str, &str),
+) -> TestResult {
+    let other: Uuid = sqlx::query_scalar(
+        "INSERT INTO sanctions(account_id,category,status,public_reason,effective_at,expires_at,created_by)
+         SELECT account_id,category,status,'Second appeal',effective_at,expires_at,created_by
+         FROM sanctions WHERE id=$1 RETURNING id",
+    )
+    .bind(sanction)
+    .fetch_one(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO support_appeal_workflows(sanction_id,owner_id,status,message)
+                 VALUES($1,$2,'reviewing','Appeal already under review')",
+    )
+    .bind(other)
+    .bind(owner)
+    .execute(pool)
+    .await?;
+
+    for (id, lang, decision, state, label) in [
+        (sanction, "en", "accepted", "revoked", "Appeal accepted"),
+        (other, "pl", "rejected", "active", "Odwołanie odrzucone"),
+    ] {
+        sqlx::query("UPDATE accounts SET locale=$2 WHERE id=$1")
+            .bind(owner)
+            .bind(lang)
+            .execute(pool)
+            .await?;
+        let prefix = "x".repeat(3998);
+        let outcome = format!("{prefix}\nx");
+        let fields = format!("lock_version=1&action=appeal&appeal_status={decision}");
+        let form = format!("{fields}&appeal_outcome={prefix}%0D%0Ax");
+        let blank = format!("{fields}&appeal_outcome=+%09");
+        for (token, form, expected) in [
+            ("invalid", form.as_str(), StatusCode::FORBIDDEN),
+            (csrf, blank.as_str(), StatusCode::UNPROCESSABLE_ENTITY),
+            (csrf, form.as_str(), StatusCode::SEE_OTHER),
+            (csrf, form.as_str(), StatusCode::CONFLICT),
+        ] {
+            assert_eq!(
+                staff_post(
+                    app.clone(),
+                    host,
+                    cookie,
+                    token,
+                    "moderation/enforcement",
+                    id,
+                    form
+                )
+                .await?,
+                expected
+            );
+        }
+        let stored: (String, String, String) = sqlx::query_as(
+            "SELECT s.status,a.status,a.outcome
+             FROM sanctions s JOIN support_appeal_workflows a ON a.sanction_id=s.id WHERE s.id=$1",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await?;
+        let notice_counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM notifications WHERE account_id=$1 AND category='support' AND strpos(body,$2) > 0),
+                    (SELECT count(*) FROM email_outbox WHERE account_id=$1 AND category='support' AND strpos(text_body,$2) > 0),
+                    (SELECT count(*) FROM audit_log WHERE target=$3 AND action='support.enforcement_appeal_updated')",
+        )
+        .bind(owner)
+        .bind(format!("{label}: {outcome}"))
+        .bind(id.to_string())
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(stored, (state.into(), decision.into(), outcome));
+        assert_eq!(notice_counts, (1, 1, 1));
+    }
+    Ok(())
 }
 
 async fn browser_typed_appeals(

@@ -50,6 +50,18 @@ pub fn router(pool: PgPool, origin: &str) -> Router {
 #[derive(Clone, Copy)]
 struct Locale(&'static str);
 
+pub(crate) fn decision_notice(
+    locale: oteryn_notify::Locale,
+    status: &str,
+    outcome: &str,
+) -> String {
+    let locale = match locale {
+        oteryn_notify::Locale::Pl => Locale("pl"),
+        oteryn_notify::Locale::En => Locale("en"),
+    };
+    format!("{}: {}", locale.text(status), outcome.trim())
+}
+
 impl Locale {
     fn parse(lang: &str) -> Result<Self, Failure> {
         match lang {

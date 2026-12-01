@@ -972,7 +972,7 @@ async fn render_record(
                     "revoked" => &["revoked"],
                     _ => &["active", "expired", "revoked"],
                 },
-                ("appeal_status", _) => &["reviewing", "accepted", "rejected"],
+                ("appeal_status", _) => APPEAL_DECISIONS,
                 ("category", _) => &["warning", "restriction", "suspension"],
                 ("profile", _) => &["MUTE", "JAIL"],
                 _ => &[],
@@ -1021,7 +1021,12 @@ async fn render_record(
                     text(lang, field), super::MAX_SANCTION_DURATION_HOURS
                 ));
             } else if choices.is_empty() {
-                body.push_str(&format!("<p><label>{}<br><textarea class=\"op-input\" name=\"{field}\" rows=\"3\" cols=\"24\" maxlength=\"8000\">{}</textarea></label></p>",text(lang,field),escape(&value)));
+                let (max_length, required) = if *field == "appeal_outcome" {
+                    (MAX_APPEAL_OUTCOME_LENGTH, " required")
+                } else {
+                    (8000, "")
+                };
+                body.push_str(&format!("<p><label>{}<br><textarea class=\"op-input\" name=\"{field}\" rows=\"3\" cols=\"24\" maxlength=\"{max_length}\"{required}>{}</textarea></label></p>",text(lang,field),escape(&value)));
             } else {
                 let required = if *field == "appeal_status" {
                     " required"
@@ -1049,10 +1054,15 @@ async fn render_record(
                     if *field == "profile" && !create && *choice != value {
                         continue;
                     }
+                    let label = match (*field, *choice) {
+                        ("appeal_status", "accepted") => "overturn",
+                        ("appeal_status", "rejected") => "uphold",
+                        _ => *choice,
+                    };
                     body.push_str(&format!(
                         "<option value=\"{choice}\"{}>{}</option>",
                         if value == *choice { " selected" } else { "" },
-                        text(lang, choice)
+                        text(lang, label)
                     ));
                 }
                 body.push_str("</select></label></p>");
@@ -1215,7 +1225,7 @@ async fn change<A: AccountStateReader, B: Backend>(
         Ok(input) => input,
         Err(status) => return status.into_response(),
     };
-    let input = match input {
+    let mut input = match input {
         Ok(Form(input)) => input,
         Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
             return invalid_mutation(&headers);
@@ -1224,6 +1234,9 @@ async fn change<A: AccountStateReader, B: Backend>(
     };
     if input.command.area() != area {
         return status(Error::Invalid, lang);
+    }
+    if let Command::Appeal { appeal_outcome, .. } = &mut input.command {
+        *appeal_outcome = oteryn_web::normalize_textarea(appeal_outcome);
     }
     if let Command::CharacterSanction { create, .. } = &input.command
         && (!character_enabled || (*create && !s.backend.legacy_character_creation_available()))
@@ -1254,6 +1267,20 @@ async fn change<A: AccountStateReader, B: Backend>(
     .await
     {
         Ok(()) => Redirect::to(&destination).into_response(),
+        Err(error @ (Error::Invalid | Error::Conflict))
+            if matches!(&input.command, Command::Appeal { .. }) =>
+        {
+            let (status, message) = match error {
+                Error::Invalid => (StatusCode::UNPROCESSABLE_ENTITY, "appeal_invalid"),
+                _ => (StatusCode::CONFLICT, "appeal_conflict"),
+            };
+            let body = format!(
+                "<p>{}</p><a href=\"{destination}\">{}</a>",
+                escape(&text(lang, message)),
+                escape(&text(lang, "appeal_return")),
+            );
+            (status, shell(lang, body)).into_response()
+        }
         Err(e) => status(e, lang),
     }
 }

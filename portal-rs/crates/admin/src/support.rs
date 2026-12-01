@@ -331,14 +331,12 @@ impl Command {
                 appeal_status,
                 appeal_outcome,
             } => {
-                matches!(
-                    appeal_status.as_str(),
-                    "reviewing" | "accepted" | "rejected"
-                ) && text(
-                    appeal_outcome,
-                    MAX_APPEAL_OUTCOME_LENGTH,
-                    appeal_status != "reviewing",
-                )
+                APPEAL_DECISIONS.contains(&appeal_status.as_str())
+                    && text(
+                        appeal_outcome,
+                        MAX_APPEAL_OUTCOME_LENGTH,
+                        appeal_status != "reviewing",
+                    )
             }
         };
         if valid { Ok(()) } else { Err(Error::Invalid) }
@@ -846,4 +844,5 @@ fn form_optional_uuid<'de, D: serde::Deserializer<'de>>(
         .transpose()
 }
 
+const APPEAL_DECISIONS: &[&str] = &["reviewing", "accepted", "rejected"];
 const MAX_APPEAL_OUTCOME_LENGTH: usize = 4000;

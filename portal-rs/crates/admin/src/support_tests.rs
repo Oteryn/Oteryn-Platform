@@ -73,6 +73,28 @@ fn transitions_success_refusal_and_bad_input() {
     assert_eq!(appeal.transition("none"), Err(Error::Conflict));
 }
 #[test]
+fn appeal_transition_validates_outcomes() {
+    for (decision, outcome, expected) in [
+        ("reviewing", String::new(), Ok(())),
+        ("accepted", " \t\n".into(), Err(Error::Invalid)),
+        ("accepted", "a".repeat(4000), Ok(())),
+        ("rejected", "a".repeat(4001), Err(Error::Invalid)),
+        ("requested", "Reason".into(), Err(Error::Invalid)),
+    ] {
+        let command = Command::Appeal {
+            appeal_status: decision.into(),
+            appeal_outcome: outcome,
+        };
+        assert_eq!(command.transition("requested"), expected, "{decision}");
+        assert_eq!(command.transition("reviewing"), expected, "{decision}");
+        if expected.is_ok() {
+            assert_eq!(command.transition("accepted"), Err(Error::Conflict));
+            assert_eq!(command.transition("rejected"), Err(Error::Conflict));
+        }
+    }
+}
+
+#[test]
 fn sanction_forms_bind_valid_times_and_pending_approval() {
     let command = Command::Sanction {
         create: false,
