@@ -923,3 +923,337 @@ async fn r2_mfa_rotation_preserves_cookie_against_concurrent_verification() -> T
     assert_eq!(mfa.get(SessionKey::<bool>::new("discard")).await?, None);
     db.close().await
 }
+
+#[tokio::test]
+async fn lost_signup_rotation_restarts_without_replacing_a_newer_cookie() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let version = oteryn_identity::consents::DEFAULT_LEGAL_VERSION;
+    oteryn_db::test_support::seed_final_signup_editions(&db.pool, version).await?;
+    sqlx::query("UPDATE registration_abuse_policy SET enabled=true")
+        .execute(&db.pool)
+        .await?;
+    // The cached range for the test password avoids an external breach check.
+    sqlx::query("INSERT INTO registration_password_ranges(prefix,suffixes,expires_at,complete,complete_xact) VALUES('AE9F0',ARRAY[]::text[],now()+interval '1 hour',true,pg_current_xact_id())")
+        .execute(&db.pool)
+        .await?;
+
+    for (lang, source) in [("en", "192.0.2.17:1234"), ("pl", "192.0.2.18:1234")] {
+        let router = || {
+            Ok::<_, std::net::AddrParseError>(
+                crate::router(
+                    crate::AppState {
+                        db: db.pool.clone(),
+                    },
+                    concat!(env!("CARGO_MANIFEST_DIR"), "/../../static"),
+                )
+                .layer(Extension(axum::extract::ConnectInfo(
+                    source.parse::<SocketAddr>()?,
+                ))),
+            )
+        };
+        let app = router()?.layer(Extension(crate::register::SignupAvailable(true)));
+        let path = format!("/{lang}/register");
+        let get = |jar: &str| {
+            HttpRequest::get(&path)
+                .header(header::COOKIE, jar)
+                .body(Body::empty())
+        };
+        let post = |jar: &str, csrf: &str, attempt: &str, proof: (&str, &str)| {
+            let (token, nonce) = proof;
+            HttpRequest::post(&path)
+                .header(header::COOKIE, jar)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "_csrf={csrf}&email={lang}-{attempt}%40example.test&password=long-test-password99&password_confirmation=long-test-password99&terms={version}&privacy={version}&work_token={token}&work_nonce={nonce}"
+                )))
+        };
+        let page = app.clone().oneshot(get("")?).await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let original_cookie = session_cookie_pair(&page)?;
+        let original_csrf = registration_csrf(page).await?;
+        let first_proof = registration_proof(&app, &path, &original_cookie, &original_csrf).await?;
+        let first = app
+            .clone()
+            .oneshot(post(
+                &original_cookie,
+                &original_csrf,
+                "first",
+                (&first_proof.0, &first_proof.1),
+            )?)
+            .await?;
+        assert_eq!(first.status(), StatusCode::SEE_OTHER);
+        // The database commits the rotation, but this browser still sends the old pair.
+        let newer_cookie = session_cookie_pair(&first)?;
+        assert_ne!(newer_cookie, original_cookie);
+        let old_hash = hash(
+            original_cookie
+                .split_once('=')
+                .ok_or("missing cookie value")?
+                .1,
+        );
+        let retired: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM web_retired_session_tokens WHERE id_hash=$1)",
+        )
+        .bind(&old_hash)
+        .fetch_one(&db.pool)
+        .await?;
+        assert!(retired);
+
+        let paused = router()?
+            .layer(Extension(crate::register::SignupAvailable(false)))
+            .oneshot(get(&original_cookie)?)
+            .await?;
+        let recovered = app.clone().oneshot(get(&original_cookie)?).await?;
+        assert_eq!(recovered.status(), StatusCode::OK);
+        assert_eq!(paused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!paused.headers().contains_key(header::SET_COOKIE));
+        assert!(
+            !String::from_utf8(to_bytes(paused.into_body(), 128 * 1024).await?.to_vec())?
+                .contains("name=\"_csrf\"")
+        );
+
+        let recovery_cookie = session_cookie_pair(&recovered)?;
+        assert!(!recovery_cookie.starts_with(&format!("{COOKIE_NAME}=")));
+        assert!(
+            recovered.headers()[header::CACHE_CONTROL]
+                .to_str()?
+                .split(',')
+                .any(|directive| directive.trim() == "no-store")
+        );
+        let restarted_csrf = registration_csrf(recovered).await?;
+        assert_ne!(restarted_csrf, original_csrf);
+        let restarted_jar = format!("{original_cookie}; {recovery_cookie}");
+        let newer_jar = format!("{newer_cookie}; {recovery_cookie}");
+        // Applying the delayed form response leaves the other tab's cookie in charge.
+        let newer_page = app.clone().oneshot(get(&newer_jar)?).await?;
+        assert_eq!(newer_page.status(), StatusCode::OK);
+        assert!(!newer_page.headers().contains_key(header::SET_COOKIE));
+        assert_ne!(registration_csrf(newer_page).await?, restarted_csrf);
+
+        for (jar, csrf) in [
+            (&original_cookie, &original_csrf),
+            (&restarted_jar, &original_csrf),
+            (&newer_jar, &restarted_csrf),
+        ] {
+            let refused = app
+                .clone()
+                .oneshot(post(jar, csrf, "refused", ("", ""))?)
+                .await?;
+            assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+            assert!(!refused.headers().contains_key(header::SET_COOKIE));
+        }
+
+        // Rebuild the application before the retry. The anonymous binding is durable.
+        let app = router()?.layer(Extension(crate::register::SignupAvailable(true)));
+        let retry_proof = registration_proof(&app, &path, &restarted_jar, &restarted_csrf).await?;
+        let retried = app
+            .clone()
+            .oneshot(post(
+                &restarted_jar,
+                &restarted_csrf,
+                "retry",
+                (&retry_proof.0, &retry_proof.1),
+            )?)
+            .await?;
+        assert_eq!(retried.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            retried.headers()[header::LOCATION],
+            format!("/{lang}/register/check-inbox")
+        );
+        assert_eq!(
+            session_cookie_pair(&retried)?
+                .split_once('=')
+                .map(|pair| pair.0),
+            recovery_cookie.split_once('=').map(|pair| pair.0),
+        );
+        let replay = app
+            .oneshot(post(
+                &restarted_jar,
+                &restarted_csrf,
+                "replayed",
+                (&retry_proof.0, &retry_proof.1),
+            )?)
+            .await?;
+        assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+        assert!(!replay.headers().contains_key(header::SET_COOKIE));
+
+        let accounts: Vec<String> =
+            sqlx::query_scalar("SELECT email FROM accounts WHERE email LIKE $1 ORDER BY email")
+                .bind(format!("{lang}-%@example.test"))
+                .fetch_all(&db.pool)
+                .await?;
+        assert_eq!(
+            accounts,
+            [
+                format!("{lang}-first@example.test"),
+                format!("{lang}-retry@example.test")
+            ]
+        );
+    }
+    db.close().await
+}
+
+fn session_cookie_pair(response: &Response) -> Result<String, Box<dyn std::error::Error>> {
+    Ok(response.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("missing cookie pair")?
+        .to_owned())
+}
+
+async fn registration_csrf(response: Response) -> Result<String, Box<dyn std::error::Error>> {
+    let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+    let (_, value) = html
+        .split_once("name=\"_csrf\" value=\"")
+        .ok_or("missing form CSRF")?;
+    Ok(value
+        .split('"')
+        .next()
+        .ok_or("missing CSRF value")?
+        .to_owned())
+}
+
+async fn registration_proof(
+    app: &Router,
+    path: &str,
+    jar: &str,
+    csrf: &str,
+) -> Result<(String, String), Box<dyn std::error::Error>> {
+    let response = app
+        .clone()
+        .oneshot(
+            HttpRequest::post(format!("{path}/abuse/challenge"))
+                .header(header::COOKIE, jar)
+                .header("x-csrf-token", csrf)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1024).await?)?;
+    let token = response["token"]
+        .as_str()
+        .ok_or("missing registration challenge")?;
+    let nonce = (0..5_000_000)
+        .map(|nonce| nonce.to_string())
+        .find(|nonce| oteryn_identity::abuse::valid_solution(token, nonce))
+        .ok_or("could not solve test work challenge")?;
+    Ok((token.to_owned(), nonce))
+}
+
+#[tokio::test]
+async fn restart_cookie_cannot_resolve_an_authenticated_session() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let app = app(db.pool.clone());
+    let layer = SessionLayer::new(db.pool.clone());
+    let (account, generation): (Uuid, i64) = sqlx::query_as(
+        "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+         VALUES('restart@example.invalid','test','active',now(),'en')
+         RETURNING id,native_security_generation",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let (primary, _) = credentials(&app).await?;
+    let get = |jar: &str| {
+        HttpRequest::get("/form")
+            .header(header::COOKIE, jar)
+            .body(Body::empty())
+    };
+    let post = |jar: &str, csrf: &str| {
+        HttpRequest::post("/form")
+            .header(header::COOKIE, jar)
+            .header("x-csrf-token", csrf)
+            .body(Body::empty())
+    };
+    let sign_in = PrivilegeChange::AuthorizedLogin(account, generation);
+    let signed_in = run(&layer, &mut get(&primary)?, true).await?;
+    rotate(&signed_in, sign_in).await?;
+    let signed_in_token = {
+        let inner = signed_in.inner.lock().await;
+        inner
+            .record
+            .as_ref()
+            .ok_or("missing signed-in record")?
+            .id
+            .clone()
+    };
+    let signed_in_csrf = signed_in.csrf_token().await?;
+    let primary_id = primary.split_once('=').ok_or("missing primary token")?.1;
+    let relabelled = format!(
+        "{primary}; {RESTART_COOKIE_NAME}={}.{signed_in_token}",
+        proof_digest(primary_id)
+    );
+    let refused = app
+        .clone()
+        .oneshot(post(&relabelled, &signed_in_csrf)?)
+        .await?;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert!(!refused.headers().contains_key(header::SET_COOKIE));
+
+    let malformed = format!("{primary}; {RESTART_COOKIE_NAME}=invalid");
+    let invalid = app.clone().oneshot(get(&malformed)?).await?;
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    assert!(!invalid.headers().contains_key(header::SET_COOKIE));
+
+    let restart = app.clone().oneshot(get(&primary)?).await?;
+    assert_eq!(restart.status(), StatusCode::OK);
+    let guest_cookie = session_cookie_pair(&restart)?;
+    let guest_csrf = String::from_utf8(to_bytes(restart.into_body(), 1024).await?.to_vec())?;
+    let jar = format!("{primary}; {guest_cookie}");
+    let session = run(&layer, &mut get(&jar)?, true).await?;
+    assert_eq!(session.account_id().await, None);
+    assert_eq!(
+        session.existing_csrf_token().await.as_deref(),
+        Some(guest_csrf.as_str())
+    );
+
+    // Once the cleanup worker removes the original replacement and its
+    // tombstones, the independent restart binding still authorizes the form.
+    sqlx::query("UPDATE web_sessions SET idle_expires_at=now() WHERE id_hash=$1")
+        .bind(hash(&signed_in_token))
+        .execute(&db.pool)
+        .await?;
+    SessionCleanup {
+        pool: db.pool.clone(),
+    }
+    .clean()
+    .await?;
+    let old_token_retained: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM web_retired_session_tokens WHERE id_hash=$1)",
+    )
+    .bind(hash(primary_id))
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(!old_token_retained);
+    assert_eq!(
+        app.clone()
+            .oneshot(post(&jar, &guest_csrf)?)
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+
+    rotate(&session, sign_in).await?;
+    let promoted_cookie = {
+        let inner = session.inner.lock().await;
+        inner
+            .cookie
+            .as_deref()
+            .and_then(|value| value.split(';').next())
+            .ok_or("missing promoted cookie")?
+            .to_owned()
+    };
+    assert!(promoted_cookie.starts_with(&format!("{COOKIE_NAME}=")));
+    let promoted = run(
+        &layer,
+        &mut get(&format!("{promoted_cookie}; {guest_cookie}"))?,
+        true,
+    )
+    .await?;
+    assert_eq!(promoted.account_id().await, Some(account));
+    let replay = app.oneshot(post(&jar, &guest_csrf)?).await?;
+    assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+    assert!(!replay.headers().contains_key(header::SET_COOKIE));
+    db.close().await
+}

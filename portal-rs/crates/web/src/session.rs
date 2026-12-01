@@ -19,6 +19,7 @@ use std::{
 use tokio::sync::Mutex;
 
 pub const COOKIE_NAME: &str = "__Host-oteryn_session";
+const RESTART_COOKIE_NAME: &str = "__Host-oteryn_session_restart";
 
 fn native_cookie_name(id: Uuid) -> String {
     format!("__Host-oteryn_native_{id}")
@@ -135,7 +136,7 @@ pub struct BrowserSession {
     config: SessionConfig,
     ip: Option<IpAddr>,
     agent: String,
-    retired: bool,
+    restart_for: Option<String>,
     incoming_cookies: HeaderMap,
     inner: Arc<Mutex<Inner>>,
 }
@@ -150,7 +151,7 @@ impl BrowserSession {
             pool,
             config,
             ip,
-            retired: false,
+            restart_for: None,
             agent: agent
                 .chars()
                 .filter(|c| !c.is_control())
@@ -160,6 +161,15 @@ impl BrowserSession {
             inner: Arc::new(Mutex::new(Inner::default())),
         }
     }
+    fn session_cookie(&self, account: Option<Uuid>, id: &str) -> String {
+        if account.is_none()
+            && let Some(primary) = &self.restart_for
+        {
+            return cookie(RESTART_COOKIE_NAME, &format!("{primary}.{id}"));
+        }
+        cookie(COOKIE_NAME, id)
+    }
+
     async fn ensure(&self, inner: &mut Inner) -> Result<(), sqlx::Error> {
         if inner.record.is_some() {
             return Ok(());
@@ -168,7 +178,7 @@ impl BrowserSession {
         let csrf = random_token()?;
         let session_id = sqlx::query_scalar("INSERT INTO web_sessions (id_hash, csrf_token, ip, user_agent_summary, idle_expires_at, absolute_expires_at) VALUES ($1,$2,$3::text::inet,$4,now()+make_interval(secs=>$5),now()+make_interval(secs=>$6)) RETURNING session_id")
             .bind(hash(&id)).bind(&csrf).bind(self.ip.map(|ip| ip.to_string())).bind(&self.agent).bind(f64::from(self.config.idle_seconds)).bind(f64::from(self.config.absolute_seconds)).fetch_one(&self.pool).await?;
-        inner.cookie = Some(cookie(&id));
+        inner.cookie = Some(self.session_cookie(None, &id));
         inner.record = Some(Record {
             session_id,
             id,
@@ -608,7 +618,7 @@ pub async fn rotate_for_mfa(
         csrf,
         account_id: None,
     });
-    inner.cookie = Some(cookie(&id));
+    inner.cookie = Some(session.session_cookie(None, &id));
     Ok(())
 }
 
@@ -727,7 +737,7 @@ pub async fn rotate_in_transaction(
 }
 pub async fn apply_rotation(session: &BrowserSession, rotation: CommittedRotation) {
     let mut inner = session.inner.lock().await;
-    inner.cookie = Some(cookie(&rotation.id));
+    inner.cookie = Some(session.session_cookie(rotation.account, &rotation.id));
     inner.record = Some(Record {
         session_id: rotation.session_id,
         id: rotation.id,
@@ -816,7 +826,12 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
         }
         inner.record = None;
         inner.cookie = Some(format!(
-            "{COOKIE_NAME}=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
+            "{}=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
+            if session.restart_for.is_some() {
+                RESTART_COOKIE_NAME
+            } else {
+                COOKIE_NAME
+            }
         ));
         return Ok(());
     }
@@ -867,7 +882,7 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
         return Err(sqlx::Error::RowNotFound);
     }
     tx.commit().await?;
-    inner.cookie = Some(cookie(&id));
+    inner.cookie = Some(session.session_cookie(account, &id));
     inner.record = Some(Record {
         session_id,
         id,
@@ -876,8 +891,8 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
     });
     Ok(())
 }
-fn cookie(id: &str) -> String {
-    format!("{COOKIE_NAME}={id}; Secure; HttpOnly; SameSite=Lax; Path=/")
+fn cookie(name: &str, id: &str) -> String {
+    format!("{name}={id}; Secure; HttpOnly; SameSite=Lax; Path=/")
 }
 
 #[derive(Clone, Debug)]
@@ -959,23 +974,6 @@ async fn with_session(
         !refresh && matches!(cookie_id(request.headers()), Ok(Some(_)));
     match run(&layer, &mut request, refresh).await {
         Ok(session) => {
-            if session.retired
-                && matches!(
-                    *request.method(),
-                    axum::http::Method::GET | axum::http::Method::HEAD
-                )
-            {
-                return (
-                    StatusCode::CONFLICT,
-                    [(header::CACHE_CONTROL, "private, no-store")],
-                    if request.uri().path().starts_with("/en/") {
-                        "Your session changed. Reload this page to continue."
-                    } else {
-                        "Sesja się zmieniła. Odśwież stronę, aby kontynuować."
-                    },
-                )
-                    .into_response();
-            }
             if stale_cookie_must_not_rotate && session.existing_csrf_token().await.is_none() {
                 return (
                     StatusCode::NO_CONTENT,
@@ -988,6 +986,12 @@ async fn with_session(
                 return status.into_response();
             }
             let mut response = next.run(request).await;
+            if session.restart_for.is_some() {
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, no-store"),
+                );
+            }
             let mut inner = session.inner.lock().await;
             let failed_authentication = (response.status().is_client_error()
                 || response.status().is_server_error())
@@ -1036,48 +1040,60 @@ async fn run(
             .append(header::COOKIE, value.clone());
     }
     if let Some(id) = cookie_id(request.headers())? {
-        let row: Option<(Uuid, String, Option<Uuid>)> = if refresh {
-            sqlx::query_as(
-                "UPDATE web_sessions SET last_seen_at=now(), updated_at=now(),
+        let mut record = lookup_record(layer, id, refresh, false).await?;
+        if refresh && record.is_none() {
+            // A delayed response to a stale primary token must leave any newer
+            // primary cookie alone, even if cleanup already removed the old row.
+            // Resolve a restart cookie only after a primary lookup misses.
+            let primary = proof_digest(id);
+            if let Some(id) = restart_cookie_id(request.headers(), &primary)? {
+                record = lookup_record(layer, id, true, true).await?;
+            }
+            session.restart_for = Some(primary);
+        }
+        session.inner.lock().await.record = record;
+    }
+    Ok(session)
+}
+
+async fn lookup_record(
+    layer: &SessionLayer,
+    id: &str,
+    refresh: bool,
+    anonymous_only: bool,
+) -> Result<Option<Record>, sqlx::Error> {
+    let row: Option<(Uuid, String, Option<Uuid>)> = if refresh {
+        // Even a live authenticated token supplied under the restart cookie
+        // name cannot resolve a session under that name.
+        sqlx::query_as(
+            "UPDATE web_sessions SET last_seen_at=now(), updated_at=now(),
                 idle_expires_at=LEAST(absolute_expires_at,now()+make_interval(secs=>$2))
              WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
                 AND absolute_expires_at>clock_timestamp()
+                AND (NOT $3 OR (account_id IS NULL AND sudo_until IS NULL))
              RETURNING session_id,csrf_token,account_id",
-            )
-            .bind(hash(id))
-            .bind(f64::from(layer.config.idle_seconds))
-            .fetch_optional(&layer.pool)
-            .await?
-        } else {
-            sqlx::query_as(
-                "SELECT session_id,csrf_token,account_id FROM web_sessions
-                 WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
-                 AND absolute_expires_at>clock_timestamp()",
-            )
-            .bind(hash(id))
-            .fetch_optional(&layer.pool)
-            .await?
-        };
-        if let Some((session_id, csrf, account_id)) = row {
-            session.inner.lock().await.record = Some(Record {
-                session_id,
-                id: id.into(),
-                csrf,
-                account_id,
-            });
-        } else if refresh {
-            session.retired = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM web_retired_session_tokens retired
-                 JOIN web_sessions active USING (session_id)
-                 WHERE retired.id_hash=$1 AND active.idle_expires_at>clock_timestamp()
-                   AND active.absolute_expires_at>clock_timestamp())",
-            )
-            .bind(hash(id))
-            .fetch_one(&layer.pool)
-            .await?;
-        }
-    }
-    Ok(session)
+        )
+        .bind(hash(id))
+        .bind(f64::from(layer.config.idle_seconds))
+        .bind(anonymous_only)
+        .fetch_optional(&layer.pool)
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT session_id,csrf_token,account_id FROM web_sessions
+             WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
+             AND absolute_expires_at>clock_timestamp()",
+        )
+        .bind(hash(id))
+        .fetch_optional(&layer.pool)
+        .await?
+    };
+    Ok(row.map(|(session_id, csrf, account_id)| Record {
+        session_id,
+        id: id.into(),
+        csrf,
+        account_id,
+    }))
 }
 
 fn cookies(headers: &HeaderMap) -> impl Iterator<Item = (&str, &str)> {
@@ -1090,14 +1106,40 @@ fn cookies(headers: &HeaderMap) -> impl Iterator<Item = (&str, &str)> {
 }
 
 fn cookie_id(headers: &HeaderMap) -> Result<Option<&str>, sqlx::Error> {
-    let mut identifiers = cookies(headers)
-        .filter(|(name, _)| *name == COOKIE_NAME)
-        .map(|(_, value)| value);
-    let id = identifiers.next();
-    if id.is_some_and(|id| !valid_id(id)) || identifiers.next().is_some() {
-        return Err(sqlx::Error::Protocol("invalid session cookie".into()));
+    let value = cookie_value(headers, COOKIE_NAME)?;
+    if value.is_some_and(|id| !valid_id(id)) {
+        return Err(invalid_cookie());
     }
-    Ok(id)
+    Ok(value)
+}
+
+fn restart_cookie_id<'a>(
+    headers: &'a HeaderMap,
+    primary: &str,
+) -> Result<Option<&'a str>, sqlx::Error> {
+    let Some(value) = cookie_value(headers, RESTART_COOKIE_NAME)? else {
+        return Ok(None);
+    };
+    let (scope, id) = value.split_once('.').ok_or_else(invalid_cookie)?;
+    if !valid_id(scope) || !valid_id(id) {
+        return Err(invalid_cookie());
+    }
+    Ok((scope == primary).then_some(id))
+}
+
+fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, sqlx::Error> {
+    let mut values = cookies(headers)
+        .filter(|(key, _)| *key == name)
+        .map(|(_, value)| value);
+    let value = values.next();
+    if values.next().is_some() {
+        return Err(invalid_cookie());
+    }
+    Ok(value)
+}
+
+fn invalid_cookie() -> sqlx::Error {
+    sqlx::Error::Protocol("invalid session cookie".into())
 }
 
 /// Existing authenticated session data for a read-only page.
