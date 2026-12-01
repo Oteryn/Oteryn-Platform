@@ -4649,6 +4649,248 @@ async fn postgres_round_three_mixed_pre_credit_reversal_is_terminal_without_an_i
     h.close().await
 }
 
+#[tokio::test]
+async fn postgres_payer_reconciles_surviving_pre_credit_principal_after_dispute_win() -> TestResult
+{
+    use crate::coin_store::{CoinHost, Debit, HostFuture, Ownership, WalletSnapshot};
+    use sqlx::{PgConnection, Postgres, Transaction};
+
+    struct PayerHost {
+        settlement: settlement::Host,
+        payer: Uuid,
+        other: Uuid,
+    }
+
+    impl CoinHost for PayerHost {
+        fn payer<'a>(&'a self, bearer: &'a str) -> HostFuture<'a, Result<Uuid, CoinError>> {
+            Box::pin(async move {
+                match bearer {
+                    "payer" => Ok(self.payer),
+                    "other" => Ok(self.other),
+                    _ => Err(CoinError::Unauthorized),
+                }
+            })
+        }
+
+        fn ownership(&self, payer: Uuid, character: Uuid) -> HostFuture<'_, Ownership> {
+            self.settlement.ownership(payer, character)
+        }
+
+        fn restriction_in<'a>(
+            &'a self,
+            db: &'a mut PgConnection,
+            payer: Uuid,
+        ) -> HostFuture<'a, Result<Option<String>, CoinError>> {
+            self.settlement.restriction_in(db, payer)
+        }
+
+        fn credit_in<'a>(
+            &'a self,
+            tx: &'a mut Transaction<'static, Postgres>,
+            key: Uuid,
+            payer: Uuid,
+            coins: i64,
+        ) -> HostFuture<'a, Result<(), CoinError>> {
+            self.settlement.credit_in(tx, key, payer, coins)
+        }
+
+        fn reverse_in<'a>(
+            &'a self,
+            tx: &'a mut Transaction<'static, Postgres>,
+            key: Uuid,
+            payer: Uuid,
+            coins: i64,
+        ) -> HostFuture<'a, Result<Debit, CoinError>> {
+            self.settlement.reverse_in(tx, key, payer, coins)
+        }
+
+        fn wallet(&self, payer: Uuid) -> HostFuture<'_, Result<WalletSnapshot, CoinError>> {
+            self.settlement.wallet(payer)
+        }
+    }
+
+    let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, true).await?;
+    let now = webhook::now()?;
+    let refund = partial_reversal(&order, "retry_partial_refund", false, now - 5, true);
+    h.deliver(&refund, StatusCode::ACCEPTED).await?;
+    let capture = charge_capture(&order, "retry_capture", now - 6, authenticated_card());
+    h.deliver(&capture, StatusCode::OK).await?;
+    h.run_recovery(&provider).await?;
+    h.assert_state(&order, OrderState::Processing, 0).await?;
+
+    let mut loss = partial_reversal(&order, "retry_loss", true, now - 4, true);
+    loss["data"]["object"]["amount"] = json!(374);
+    loss["data"]["object"]["balance_transactions"] = json!([{
+        "id":"txn_retry_loss","currency":"pln","reporting_category":"dispute",
+        "amount":-374,"fee":75,"net":-449
+    }]);
+    h.deliver(&loss, StatusCode::ACCEPTED).await?;
+    h.run_recovery(&provider).await?;
+    h.assert_state(&order, OrderState::Chargeback, 0).await?;
+    let terminal = h.coins.order(h.payer, order.request_id).await?;
+    assert!(!terminal.review_required && terminal.receipt_id.is_none());
+
+    let coin_router = || -> TestResult<Router> {
+        let coins = CoinPurchases::with_stripe(
+            h.pool.clone(),
+            settings(&provider)?,
+            provider.clone(),
+            Arc::new(PayerHost {
+                settlement: settlement::Host(h.pool.clone()),
+                payer: h.payer,
+                other: Uuid::now_v7(),
+            }),
+        )
+        .with_test_maturity();
+        Ok(crate::coin_http::router(
+            h.pool.clone(),
+            Some(Arc::new(coins)),
+        ))
+    };
+    let native = "/api/v1/native-account/coin-purchases";
+    let reconcile = |app: Router, request: String, bearer: &'static str| async move {
+        let request = Request::post(format!("{native}/requests/{request}/reconcile"))
+            .header("authorization", bearer)
+            .body(Body::empty())?;
+        Ok::<_, Box<dyn std::error::Error>>(app.oneshot(request).await?)
+    };
+    let request = order.request_id.to_string();
+    assert_eq!(
+        reconcile(coin_router()?, request.clone(), "Bearer payer")
+            .await?
+            .status(),
+        StatusCode::CONFLICT,
+    );
+
+    let mut win = qualified_dispute(&order, "retry_wrong_win", "won", now - 2);
+    win["data"]["object"]["amount"] = json!(373);
+    h.deliver(&win, StatusCode::UNPROCESSABLE_ENTITY).await?;
+    h.assert_state(&order, OrderState::Chargeback, 0).await?;
+    win["id"] = json!("evt_retry_win");
+    win["data"]["object"]["amount"] = json!(374);
+    h.deliver(&win, StatusCode::ACCEPTED).await?;
+    h.run_recovery(&provider).await?;
+    h.assert_state(&order, OrderState::Processing, 0).await?;
+    assert_eq!(h.deliver(&win, StatusCode::OK).await?["replay"], true);
+    assert_eq!(h.deliver(&capture, StatusCode::OK).await?["replay"], true);
+    let mut later_success = capture;
+    later_success["id"] = json!("evt_retry_later_success");
+    assert_eq!(
+        h.deliver(&later_success, StatusCode::OK).await?["outcome"],
+        "ignored",
+    );
+
+    let app = coin_router()?;
+    let off = crate::coin_http::router(h.pool.clone(), None);
+    assert_eq!(
+        reconcile(off.clone(), request.clone(), "Bearer payer")
+            .await?
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+    );
+    for (id, bearer, status) in [
+        (request.clone(), "Bearer unknown", StatusCode::UNAUTHORIZED),
+        (request.clone(), "Bearer other", StatusCode::NOT_FOUND),
+        ("not-an-id".into(), "Bearer payer", StatusCode::BAD_REQUEST),
+    ] {
+        assert_eq!(reconcile(app.clone(), id, bearer).await?.status(), status);
+    }
+    h.assert_state(&order, OrderState::Processing, 0).await?;
+
+    let reopened = h.coins.order(h.payer, order.request_id).await?;
+    let balance = h.coins.balance(h.payer).await?;
+    let cookie = crate::account::test_session_cookie(&h.pool, h.payer).await?;
+    let mut checkout_pages = Vec::new();
+    for (lang, review) in [
+        ("en", "This order requires staff review."),
+        ("pl", "To zamówienie wymaga sprawdzenia przez zespół."),
+    ] {
+        let path = format!("{}?lang={lang}", checkout_path(order.order_id));
+        let get = || {
+            Request::get(&path)
+                .header("cookie", &cookie)
+                .body(Body::empty())
+        };
+        assert_eq!(
+            off.clone().oneshot(get()?).await?.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let response = app.clone().oneshot(get()?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        checkout_pages.push((html, review));
+    }
+
+    let credit = reconcile(app.clone(), request.clone(), "Bearer payer").await?;
+    assert_eq!(credit.status(), StatusCode::OK);
+    let paid: Value = serde_json::from_slice(&to_bytes(credit.into_body(), 8192).await?)?;
+    assert_eq!(paid["state"], "paid");
+    assert_eq!(paid["review_required"], false);
+    let receipt = paid["receipt_id"].as_str().ok_or("missing paid receipt")?;
+    assert!(reopened.review_required && reopened.receipt_id.is_none() && balance.review_required);
+    for (html, review) in checkout_pages {
+        assert!(html.contains(review));
+        assert!(!html.contains("retry_credit"));
+    }
+
+    let retry = reconcile(coin_router()?, request, "Bearer payer").await?;
+    assert_eq!(retry.status(), StatusCode::OK);
+    let replayed: Value = serde_json::from_slice(&to_bytes(retry.into_body(), 8192).await?)?;
+    assert_eq!(replayed, paid);
+    h.run_recovery(&provider).await?;
+    h.assert_state(&order, OrderState::Paid, 75).await?;
+    assert!(!h.coins.balance(h.payer).await?.review_required);
+
+    let panel = crate::account::router(
+        h.pool.clone(),
+        crate::account::Flags {
+            panel_premium_payments: true,
+        },
+    );
+    for lang in ["en", "pl"] {
+        let history = format!("/{lang}/panel/payments");
+        let receipt_url = format!("{history}/receipts/{receipt}");
+        let response = panel
+            .clone()
+            .oneshot(
+                Request::get(history)
+                    .header("cookie", &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        assert!(html.contains(&receipt_url));
+        let response = panel
+            .clone()
+            .oneshot(
+                Request::get(receipt_url)
+                    .header("cookie", &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    let stored: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT l.credited,r.coins,
+                (SELECT count(*) FROM invoices WHERE intent_id=o.payment_intent_id),
+                (SELECT count(*) FROM audit_log WHERE action='coin_purchase.payment_reconciled'
+                    AND target=o.id::text AND actor=o.payer_account_id)
+         FROM coin_purchase_orders o
+         JOIN wallet_purchase_lots l ON l.purchase_id=o.id
+         JOIN stripe_dispute_reinstatements r ON r.order_id=o.id WHERE o.id=$1",
+    )
+    .bind(order.order_id)
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(stored, (75, 0, 1, 1));
+    h.close().await
+}
+
 fn qualified_dispute(order: &CoinOrder, id: &str, status: &str, timestamp: i64) -> Value {
     let kind = if status == "needs_response" {
         "created"
