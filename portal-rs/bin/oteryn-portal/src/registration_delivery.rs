@@ -277,7 +277,9 @@ mod tests {
                 ),
                 delivery,
                 delivery && login,
-            );
+            ).layer(Extension(oteryn_identity::consents::FeatureFlags::from([
+                "pending-signup-email-correction".into(),
+            ])));
             for prefix in ["", "/en", "/pl"] {
                 for (method, path, expected) in [
                     ("POST", "/register", signup),
@@ -498,28 +500,22 @@ pub fn admission(app: axum::Router, delivery: bool, signup: bool) -> axum::Route
             };
             let path = request.uri().path();
             let registration = matches!(path, "/register" | "/pl/register" | "/en/register");
-            if request.method() == Method::POST
-                && ((!signup && registration)
-                    || (!delivery
-                        && matches!(
-                            path,
-                            "/verify-email/resend"
-                                | "/pl/verify-email/resend"
-                                | "/en/verify-email/resend"
-                                | "/verify-email/correct"
-                                | "/pl/verify-email/correct"
-                                | "/en/verify-email/correct"
-                        )))
-            {
+            if !signup && registration && request.method() == Method::POST {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
                     [("cache-control", "no-store")],
                 )
                     .into_response();
             }
+            if let Some(response) = oteryn_web::verify::delivery_refusal(&request, delivery) {
+                return response;
+            }
             next.run(request).await
         },
     ))
+    .layer(axum::Extension(oteryn_web::verify::DeliveryAvailable(
+        delivery,
+    )))
     .layer(axum::Extension(oteryn_web::register::SignupAvailable(
         signup,
     )))

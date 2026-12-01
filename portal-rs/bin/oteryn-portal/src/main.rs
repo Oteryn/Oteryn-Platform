@@ -567,6 +567,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             ));
             // Internal-only exports stay off the public and native listeners.
             // Apply browser configuration after all public modules are merged.
+            let app = oteryn_web::register::with_signup_offers(app, db.clone());
             let app = oteryn_web::register::configured(app);
             let app = registration_delivery::admission(app, delivery, signup);
             let app = app.merge(code_routes::configured(db.clone())?);

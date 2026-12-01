@@ -7,8 +7,9 @@ use crate::{
 use askama::Template;
 use axum::{
     Extension, Router,
-    extract::{ConnectInfo, RawForm, State, rejection::RawFormRejection},
-    http::StatusCode,
+    extract::{ConnectInfo, RawForm, Request, State, rejection::RawFormRejection},
+    http::{Method, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
@@ -21,7 +22,7 @@ use oteryn_identity::{
     consents::ConsentConfig,
     register::{self, Registration},
 };
-use std::{collections::BTreeMap, net::SocketAddr};
+use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 
 #[path = "register_character.rs"]
 mod character;
@@ -149,9 +150,89 @@ type RegisterSettings = (
     Option<Extension<AccountOverview>>,
 );
 
-/// Startup admission decision for the public signup form.
+/// Signup admission for the form and live availability on pages offering signup.
 #[derive(Clone, Copy, Debug)]
 pub struct SignupAvailable(pub bool);
+
+/// Resolve signup offers before the shell and module handlers render them.
+pub fn with_signup_offers(app: Router, pool: sqlx::PgPool) -> Router {
+    app.layer(middleware::from_fn_with_state(pool, signup_offers))
+}
+
+async fn signup_offers(
+    State(pool): State<sqlx::PgPool>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    if request
+        .extensions()
+        .get::<SignupAvailable>()
+        .is_some_and(|signup| signup.0)
+        && offers_signup(&request)
+    {
+        let lang = crate::surface::path_language(request.uri().path())
+            .unwrap_or_else(|| Language::negotiate(request.headers()));
+        let config = request
+            .extensions()
+            .get::<ConsentConfig>()
+            .cloned()
+            .unwrap_or_default();
+        let settings = request
+            .extensions()
+            .get::<Settings>()
+            .cloned()
+            .unwrap_or_default();
+        // Keep the rest of the page available even when registration reads stall.
+        let available = tokio::time::timeout(Duration::from_millis(500), async {
+            oteryn_identity::abuse::enabled(&pool).await.is_ok()
+                && config.check_publication(&pool, lang.code()).await.is_ok()
+                && initial_character_page(&pool, settings).await.is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        request.extensions_mut().insert(SignupAvailable(available));
+    }
+    next.run(request).await
+}
+
+fn offers_signup(request: &Request) -> bool {
+    let path = request.uri().path();
+    let local = path
+        .strip_prefix("/en/")
+        .or_else(|| path.strip_prefix("/pl/"))
+        .unwrap_or(path.trim_start_matches('/'));
+    match *request.method() {
+        Method::GET | Method::HEAD => {
+            matches!(path, "/en" | "/pl")
+                || matches!(
+                    local,
+                    "" | "start" | "login" | "mfa/login" | "staff-invitation"
+                )
+                || local.starts_with("referrals/")
+        }
+        Method::POST => {
+            matches!(local, "login" | "mfa/login" | "staff-invitation")
+                || local.starts_with("referrals/")
+        }
+        _ => false,
+    }
+}
+
+async fn initial_character_page(
+    pool: &sqlx::PgPool,
+    settings: Settings,
+) -> Result<Option<CharacterPage>, character::Error> {
+    if !settings.exchange_ready() {
+        return Ok(None);
+    }
+    let creation = Creation::new(pool.clone(), settings);
+    let mut page = character_page(&creation, character::Fields::default()).await?;
+    page.fields.character_name = creation
+        .suggest()
+        .await
+        .map_err(|_| character::Error::Unavailable)?;
+    Ok(Some(page))
+}
 
 async fn show(
     State(state): State<AppState>,
@@ -195,18 +276,8 @@ async fn show_form(
     let settings = settings
         .map(|Extension(settings)| settings)
         .unwrap_or_default();
-    let character = if settings.exchange_ready() {
-        let creation = Creation::new(state.db.clone(), settings);
-        let Ok(mut page) = character_page(&creation, character::Fields::default()).await else {
-            return Ok(paused(language));
-        };
-        let Ok(name) = creation.suggest().await else {
-            return Ok(paused(language));
-        };
-        page.fields.character_name = name;
-        Some(page)
-    } else {
-        None
+    let Ok(character) = initial_character_page(&state.db, settings).await else {
+        return Ok(paused(language));
     };
     let page = RegisterPage {
         lang: language.code(),
@@ -383,8 +454,9 @@ async fn submit(
 async fn inbox(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
+    actions: super::verify::VerificationActions,
 ) -> Result<Response, StatusCode> {
-    super::verify::message(language, &session, "verify-inbox", StatusCode::OK).await
+    super::verify::message(language, &session, actions, "verify-inbox", StatusCode::OK).await
 }
 
 fn allows_placeholder_editions() -> bool {

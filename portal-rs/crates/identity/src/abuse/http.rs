@@ -56,10 +56,17 @@ fn refusal_with_reason(error: Error, language: &str, reason: &str) -> Response {
         reason.to_owned()
     };
     let Ok(escaped) = askama::filters::escape(&message, askama::filters::Html);
+    let retry = if status == StatusCode::SERVICE_UNAVAILABLE {
+        String::new()
+    } else {
+        format!(
+            r#"<a href="/{language}/register">{}</a>"#,
+            text(language, "retry")
+        )
+    };
     let body = format!(
-        "<!doctype html><html lang=\"{language}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{}</title><main><p role=\"alert\">{escaped}</p><a href=\"/{language}/register\">{}</a></main></html>",
+        "<!doctype html><html lang=\"{language}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{}</title><main><p role=\"alert\">{escaped}</p>{retry}</main></html>",
         text(language, "title"),
-        text(language, "retry")
     );
     let mut response = (status, [(header::CACHE_CONTROL, "no-store")], Html(body)).into_response();
     response

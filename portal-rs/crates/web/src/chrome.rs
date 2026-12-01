@@ -70,7 +70,7 @@ pub async fn middleware(State(shell): State<Shell>, request: Request, next: Next
 
 /// Customize the rendered navigation before any handler extracts the shared shell.
 pub async fn with_chrome(
-    shell: Shell,
+    mut shell: Shell,
     mut request: Request,
     next: Next,
     language: Option<crate::surface::Language>,
@@ -99,6 +99,12 @@ pub async fn with_chrome(
     {
         use axum::response::IntoResponse;
         return axum::response::Redirect::to(&format!("/{lang}/login")).into_response();
+    }
+    if let Some(signup) = request
+        .extensions()
+        .get::<crate::register::SignupAvailable>()
+    {
+        shell.registry.registration = signup.0;
     }
     let mut chrome = shell.registry.chrome(lang, &path, account);
     customize(&mut chrome);

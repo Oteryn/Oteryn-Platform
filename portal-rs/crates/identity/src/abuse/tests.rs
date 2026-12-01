@@ -588,7 +588,7 @@ async fn audit3_english_challenge_refusal_uses_requested_language() -> TestResul
     assert!(!body.contains("Rejestracja jest obecnie"));
 
     // The shared application error shell replaces module links. Exercise the
-    // adapter with the same real session/CSRF middleware to inspect its retry link.
+    // adapter with the same real session/CSRF middleware to check for a dead retry link.
     let adapter = http::routes::<()>(db.pool.clone())
         .route_layer(axum::middleware::from_fn_with_state(
             oteryn_web::session::SessionLayer::new(db.pool.clone()),
@@ -607,7 +607,7 @@ async fn audit3_english_challenge_refusal_uses_requested_language() -> TestResul
             .await?
             .to_vec(),
     )?;
-    assert!(body.contains("/en/register"));
+    assert!(!body.contains("/en/register"));
     assert!(body.contains("lang=\"en\""));
     assert!(body.contains("Registration is currently unavailable."));
     assert!(!body.contains("/pl/register"));

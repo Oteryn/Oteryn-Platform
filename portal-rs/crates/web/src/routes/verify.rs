@@ -7,8 +7,8 @@ use crate::{
 use askama::Template;
 use axum::{
     Extension, Router,
-    extract::State,
-    http::StatusCode,
+    extract::{FromRequestParts, Request, State},
+    http::{Method, StatusCode, header, request::Parts},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
@@ -63,7 +63,7 @@ struct VerifyPage {
     key: &'static str,
     csrf: String,
     authenticated: bool,
-    correction_enabled: bool,
+    actions: VerificationActions,
 }
 impl VerifyPage {
     fn text(&self, key: &str) -> String {
@@ -73,26 +73,119 @@ impl VerifyPage {
         correction_title(self.language)
     }
 }
+/// Startup readiness of the worker configuration that delivers registration mail.
+#[derive(Clone, Copy, Debug)]
+pub struct DeliveryAvailable(pub bool);
+
+#[derive(Clone, Copy)]
+pub(super) struct VerificationActions {
+    delivery: bool,
+    correction: bool,
+}
+
+impl<S: Sync> FromRequestParts<S> for VerificationActions {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self {
+            delivery: parts
+                .extensions
+                .get::<DeliveryAvailable>()
+                .is_none_or(|ready| ready.0),
+            correction: correction_enabled(&parts.extensions),
+        })
+    }
+}
+
 pub(crate) async fn message(
     language: Language,
     session: &BrowserSession,
+    actions: VerificationActions,
     key: &'static str,
     status: StatusCode,
 ) -> Result<Response, StatusCode> {
-    let page = VerifyPage {
-        lang: language.code(),
-        language,
-        key,
-        authenticated: session.account_id().await.is_some(),
-        correction_enabled: correction_enabled(),
-        csrf: session
-            .csrf_token()
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-    };
+    let authenticated = session.account_id().await.is_some();
+    let csrf =
+        if actions.delivery && authenticated && key != "verify-inbox" && key != "verify-success" {
+            session
+                .csrf_token()
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        } else {
+            String::new()
+        };
+    Ok(verification_page(
+        VerifyPage {
+            lang: language.code(),
+            language,
+            key,
+            csrf,
+            authenticated,
+            actions,
+        },
+        status,
+    ))
+}
+
+fn verification_page(page: VerifyPage, status: StatusCode) -> Response {
     let mut response = crate::render(&page);
-    *response.status_mut() = status;
-    Ok(response)
+    if response.status() == StatusCode::OK {
+        *response.status_mut() = status;
+    }
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+/// Refuse delivery actions before body and session processing. The feature flag
+/// takes precedence for correction, independently of mail readiness.
+pub fn delivery_refusal(request: &Request, delivery: bool) -> Option<Response> {
+    if !matches!(*request.method(), Method::GET | Method::HEAD | Method::POST) {
+        return None;
+    }
+    let path = request.uri().path();
+    let operation = path
+        .strip_prefix("/en")
+        .or_else(|| path.strip_prefix("/pl"))
+        .unwrap_or(path);
+    if operation == "/verify-email/correct" && !correction_enabled(request.extensions()) {
+        return Some(
+            (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response(),
+        );
+    }
+    if delivery || !matches!(operation, "/verify-email/resend" | "/verify-email/correct") {
+        return None;
+    }
+    let language = crate::surface::path_language(path)
+        .unwrap_or_else(|| Language::negotiate(request.headers()));
+    let mut response = verification_page(
+        VerifyPage {
+            lang: language.code(),
+            language,
+            key: "verify-delivery-unavailable",
+            csrf: String::new(),
+            authenticated: false,
+            actions: VerificationActions {
+                delivery: false,
+                correction: false,
+            },
+        },
+        StatusCode::SERVICE_UNAVAILABLE,
+    );
+    response.headers_mut().insert(
+        header::CONTENT_LANGUAGE,
+        header::HeaderValue::from_static(language.code()),
+    );
+    response.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        header::HeaderValue::from_static(crate::chrome::PORTAL_CONTENT_SECURITY_POLICY),
+    );
+    if request.method() == Method::HEAD {
+        *response.body_mut() = axum::body::Body::empty();
+    }
+    Some(response)
 }
 #[derive(Template)]
 #[template(
@@ -123,7 +216,7 @@ async fn verification(
     Extension(limiter): Extension<crate::ratelimit::RateLimiter>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
-    Extension(query): Extension<Token>,
+    (Extension(query), actions): (Extension<Token>, VerificationActions),
     peer: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     (method, headers): (axum::http::Method, axum::http::HeaderMap),
 ) -> Result<Response, StatusCode> {
@@ -167,6 +260,7 @@ async fn verification(
         return message(
             language,
             &session,
+            actions,
             "verify-invalid",
             StatusCode::UNPROCESSABLE_ENTITY,
         )
@@ -197,7 +291,14 @@ async fn verification(
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         {
-            return message(language, &session, "verify-success", StatusCode::OK).await;
+            return message(
+                language,
+                &session,
+                actions,
+                "verify-success",
+                StatusCode::OK,
+            )
+            .await;
         }
         if let Some(code) = referral {
             session
@@ -215,11 +316,19 @@ async fn verification(
             .set(FLASH, &language.text("verify-success"))
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        message(language, &session, "verify-success", StatusCode::OK).await
+        message(
+            language,
+            &session,
+            actions,
+            "verify-success",
+            StatusCode::OK,
+        )
+        .await
     } else {
         message(
             language,
             &session,
+            actions,
             "verify-invalid",
             StatusCode::UNPROCESSABLE_ENTITY,
         )
@@ -257,6 +366,7 @@ struct ResendForm {
 async fn resend_form(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
+    actions: VerificationActions,
 ) -> Result<Response, StatusCode> {
     if session.account_id().await.is_none() {
         return Ok(crate::render(&ResendPage {
@@ -268,7 +378,7 @@ async fn resend_form(
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         }));
     }
-    message(language, &session, "verify-resend", StatusCode::OK).await
+    message(language, &session, actions, "verify-resend", StatusCode::OK).await
 }
 async fn resend(
     State(state): State<AppState>,
@@ -333,20 +443,15 @@ async fn resend(
     Ok(Redirect::to(&format!("/{}/register/check-inbox", language.code())).into_response())
 }
 
-fn correction_enabled() -> bool {
+fn correction_enabled(extensions: &axum::http::Extensions) -> bool {
     std::env::var("OTERYN_PENDING_SIGNUP_EMAIL_CORRECTION_ENABLED").as_deref() == Ok("true")
-}
-
-async fn gate_correction(
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
-    if correction_enabled()
-        || request
-            .extensions()
+        || extensions
             .get::<FeatureFlags>()
             .is_some_and(|flags| flags.contains(CORRECTION_FEATURE))
-    {
+}
+
+async fn gate_correction(request: Request, next: axum::middleware::Next) -> Response {
+    if correction_enabled(request.extensions()) {
         next.run(request).await
     } else {
         StatusCode::NOT_FOUND.into_response()

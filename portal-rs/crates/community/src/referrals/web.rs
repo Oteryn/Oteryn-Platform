@@ -7,7 +7,10 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
-use oteryn_web::session::{BrowserSession, SessionKey};
+use oteryn_web::{
+    register::SignupAvailable,
+    session::{BrowserSession, SessionKey},
+};
 
 pub fn translate(lang: &str, key: &str) -> Result<String, Error> {
     let source = match lang {
@@ -381,18 +384,34 @@ async fn landing(
     State(campaign): State<Campaign>,
     Extension(session): Extension<BrowserSession>,
     Path((lang, code)): Path<(String, String)>,
+    signup: Option<Extension<SignupAvailable>>,
+    chrome: Option<Extension<oteryn_ui::Chrome>>,
 ) -> Response {
     let code = match invitation_code(&lang, &code) {
         Ok(code) => code,
         Err(error) => return code_failure(&lang, error),
     };
     let result = async {
-        campaign.invitation_kind(code).await?;
+        let kind = campaign.invitation_kind(code).await?;
+        let needs_login =
+            kind == Kind::Returning || signup.is_some_and(|Extension(signup)| !signup.0);
+        let signed_in = session.account_id().await.is_some();
+        if !signed_in
+            && needs_login
+            && chrome.is_some_and(|Extension(chrome)| !chrome.login_mounted)
+        {
+            return Err(Error::Unavailable);
+        }
         let mut page = Page::new(
             &lang,
             session.csrf_token().await.map_err(|_| Error::Unavailable)?,
         )?;
         page.landing = true;
+        if signed_in {
+            page.accept_hint = translate(&lang, "accept-signed-in")?;
+        } else if needs_login {
+            page.accept_hint = translate(&lang, "accept-sign-in")?;
+        }
         Ok::<_, Error>(page)
     }
     .await;
@@ -411,6 +430,8 @@ async fn accept(
     State(campaign): State<Campaign>,
     Extension(session): Extension<BrowserSession>,
     Path((lang, code)): Path<(String, String)>,
+    signup: Option<Extension<SignupAvailable>>,
+    chrome: Option<Extension<oteryn_ui::Chrome>>,
     Form(_form): Form<AcceptForm>,
 ) -> Response {
     let code = match invitation_code(&lang, &code) {
@@ -430,6 +451,10 @@ async fn accept(
             Err(error) => return failure(&lang, error),
         }
     }
+    let needs_login = kind == Kind::Returning || signup.is_some_and(|Extension(signup)| !signup.0);
+    if needs_login && chrome.is_some_and(|Extension(chrome)| !chrome.login_mounted) {
+        return failure(&lang, Error::Unavailable);
+    }
     if session
         .set(SessionKey::new("referral.code"), &code.to_string())
         .await
@@ -437,11 +462,7 @@ async fn accept(
     {
         return failure(&lang, Error::Unavailable);
     }
-    let destination = if kind == Kind::Returning {
-        "login"
-    } else {
-        "register"
-    };
+    let destination = if needs_login { "login" } else { "register" };
     Redirect::to(&format!("/{lang}/{destination}")).into_response()
 }
 

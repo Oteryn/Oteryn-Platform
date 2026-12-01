@@ -3347,3 +3347,106 @@ async fn referrals_http_submission_revalidates_session_after_delivery_write_wait
     }
     db.close().await;
 }
+
+#[tokio::test]
+async fn referral_link_retains_attribution_during_a_signup_pause()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sha2::Digest;
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::open().await.ok_or("PostgreSQL required")?;
+    let code = db.campaign.link(db.account().await).await?;
+    let app = web::router(db.campaign.clone());
+    for (lang, signup_hint) in [
+        ("en", "Continue to registration"),
+        ("pl", "Przejdź do rejestracji"),
+    ] {
+        let path = format!("/{lang}/referrals/{code}");
+        for enabled in [false, true] {
+            let app = app
+                .clone()
+                .layer(Extension(oteryn_web::register::SignupAvailable(enabled)));
+            let page = app
+                .clone()
+                .oneshot(Request::get(&path).body(Body::empty())?)
+                .await?;
+            assert_eq!(page.status(), StatusCode::OK);
+            let cookie = page.headers()["set-cookie"]
+                .to_str()?
+                .split(';')
+                .next()
+                .ok_or("referral session cookie")?
+                .to_owned();
+            let html = String::from_utf8(to_bytes(page.into_body(), 32_768).await?.to_vec())?;
+            assert_eq!(html.contains(signup_hint), enabled, "{lang}");
+            let csrf = html
+                .split_once("name=\"_csrf\" value=\"")
+                .and_then(|(_, field)| field.split_once('"'))
+                .ok_or("referral CSRF")?
+                .0;
+            if !enabled {
+                let closed = app
+                    .clone()
+                    .layer(Extension(oteryn_web::register::SignupAvailable(false)))
+                    .layer(Extension(oteryn_ui::Chrome::default()));
+                let response = closed
+                    .clone()
+                    .oneshot(Request::get(&path).body(Body::empty())?)
+                    .await?;
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let response = closed
+                    .oneshot(
+                        Request::post(&path)
+                            .header("cookie", &cookie)
+                            .header("content-type", "application/x-www-form-urlencoded")
+                            .header("origin", "https://portal.example.test")
+                            .body(Body::from(format!("_csrf={csrf}")))?,
+                    )
+                    .await?;
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert!(!response.headers().contains_key("location"));
+            }
+            let session_hash = sha2::Sha256::digest(
+                cookie
+                    .split_once('=')
+                    .ok_or("referral cookie value")?
+                    .1
+                    .as_bytes(),
+            );
+            let pending = || {
+                sqlx::query_scalar::<_, Option<String>>(
+                    "SELECT data->>'referral.code' FROM web_sessions WHERE id_hash=$1",
+                )
+                .bind(&session_hash[..])
+                .fetch_one(&db.pool)
+            };
+            for (token, expected) in [
+                ("invalid", StatusCode::FORBIDDEN),
+                (csrf, StatusCode::SEE_OTHER),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::post(&path)
+                            .header("cookie", &cookie)
+                            .header("content-type", "application/x-www-form-urlencoded")
+                            .header("origin", "https://portal.example.test")
+                            .body(Body::from(format!("_csrf={token}")))?,
+                    )
+                    .await?;
+                assert_eq!(response.status(), expected);
+                if expected == StatusCode::SEE_OTHER {
+                    let destination = if enabled { "register" } else { "login" };
+                    assert_eq!(
+                        response.headers()["location"],
+                        format!("/{lang}/{destination}")
+                    );
+                    assert_eq!(pending().await?, Some(code.to_string()));
+                } else {
+                    assert_eq!(pending().await?, None);
+                }
+            }
+        }
+    }
+    db.close().await;
+    Ok(())
+}

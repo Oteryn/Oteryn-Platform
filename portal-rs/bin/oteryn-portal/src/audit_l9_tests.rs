@@ -157,6 +157,16 @@ async fn fixture(name: &str, mode: &str) -> Result {
                 "oteryn:character-authority:primary",
             );
     }
+    if name == "correction_flag_precedes_delivery_for_all_aliases" {
+        command.env_remove("OTERYN_PENDING_SIGNUP_EMAIL_CORRECTION_ENABLED");
+    }
+    if name == "signup_offers_follow_live_prerequisites" {
+        command
+            .env("OTERYN_ENV", "production")
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("OTERYN_ACCOUNT_MFA", "true")
+            .env("OTERYN_MFA_KEY", "07".repeat(32));
+    }
     if name == "missing_mail_refuses_admission" {
         command.env("OTERYN_ACCOUNT_LOGIN", "true");
         command.env_remove("OTERYN_SMTP_HOST");
@@ -1248,5 +1258,572 @@ async fn browser_account_source_budgets_separate_proxy_clients() -> Result {
         "PG browser_account_source_budgets_separate_proxy_clients {:.3}s",
         start.elapsed().as_secs_f64()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn verification_delivery_outage_hides_actions_and_preserves_issued_links() -> Result {
+    let db = database().await?;
+    let mut tx = db.pool.begin().await?;
+    let mut accounts = Vec::new();
+    for lang in ["en", "pl"] {
+        let id: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,locale,status,created_at)
+             VALUES($1,'unused',$2,'pending_verification',now()-interval '1 day') RETURNING id",
+        )
+        .bind(format!("pending-{lang}@example.test"))
+        .bind(lang)
+        .fetch_one(&mut *tx)
+        .await?;
+        oteryn_identity::verify::issue(&mut tx, id, lang).await?;
+        accounts.push((lang, id));
+    }
+    tx.commit().await?;
+
+    let flags = axum::Extension(oteryn_identity::consents::FeatureFlags::from([
+        "pending-signup-email-correction".into(),
+    ]));
+    let online = crate::registration_delivery::admission(app(db.pool.clone()), true, true)
+        .layer(flags.clone());
+    let offline =
+        crate::registration_delivery::admission(app(db.pool.clone()), false, false).layer(flags);
+    let anon = browser(&db.pool, None).await?;
+    for (lang, id) in accounts {
+        let signed_in = browser(&db.pool, Some(id)).await?;
+        let source = if lang == "en" {
+            "192.0.2.30:443"
+        } else {
+            "192.0.2.31:443"
+        };
+        let notice = if lang == "en" {
+            "Verification e-mail delivery is temporarily unavailable"
+        } else {
+            "Wysyłanie wiadomości weryfikacyjnych jest tymczasowo niedostępne"
+        };
+        let token: String = sqlx::query_scalar(
+            "SELECT payload->>'token' FROM outbox WHERE kind='email.verify' AND payload->>'account_id'=$1",
+        )
+        .bind(id.to_string())
+        .fetch_one(&db.pool)
+        .await?;
+        let expired = "a".repeat(63) + if lang == "en" { "1" } else { "2" };
+        sqlx::query(
+            "INSERT INTO account_email_tokens(account_id,token_hash,purpose,expires_at)
+             VALUES($1,$2,'verify_email',now()-interval '1 hour')",
+        )
+        .bind(id)
+        .bind(oteryn_identity::verify::token_hash(&expired))
+        .execute(&db.pool)
+        .await?;
+        for (session, authenticated) in [(&anon, false), (&signed_in, true)] {
+            for (path, status) in [
+                (format!("/{lang}/register/check-inbox"), StatusCode::OK),
+                (
+                    format!("/{lang}/verify-email?token={expired}"),
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                ),
+            ] {
+                for (router, delivery) in [(&offline, false), (&online, true)] {
+                    let response = router
+                        .clone()
+                        .oneshot(request("GET", &path, session, source, "192.0.2.99", "")?)
+                        .await?;
+                    assert_eq!(response.status(), status, "{path}");
+                    let html =
+                        String::from_utf8(to_bytes(response.into_body(), 65_536).await?.to_vec())?;
+                    assert_eq!(html.contains(notice), !delivery, "{path}");
+                    assert_eq!(html.contains("/verify-email/resend"), delivery, "{path}");
+                    assert_eq!(
+                        html.contains("/verify-email/correct"),
+                        delivery && !authenticated,
+                        "{path}"
+                    );
+                }
+            }
+            for (method, action) in [
+                ("GET", "resend"),
+                ("POST", "resend"),
+                ("GET", "correct"),
+                ("POST", "correct"),
+            ] {
+                let path = format!("/{lang}/verify-email/{action}");
+                let response = offline
+                    .clone()
+                    .oneshot(request(method, &path, session, source, "192.0.2.99", "")?)
+                    .await?;
+                assert_eq!(
+                    response.status(),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{method} {path}"
+                );
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                let html =
+                    String::from_utf8(to_bytes(response.into_body(), 65_536).await?.to_vec())?;
+                assert!(html.contains(notice));
+                assert!(!html.contains("<form"));
+            }
+        }
+        let path = format!("/{lang}/verify-email?token={token}");
+        let form = offline
+            .clone()
+            .oneshot(request("GET", &path, &anon, source, "192.0.2.99", "")?)
+            .await?;
+        assert_eq!(form.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(form.into_body(), 65_536).await?.to_vec())?;
+        assert!(html.contains(&format!("action=\"/{lang}/verify-email?token=")));
+        let bad_session = (anon.0.clone(), "invalid".to_owned());
+        let bad = offline
+            .clone()
+            .oneshot(request(
+                "POST",
+                &path,
+                &bad_session,
+                source,
+                "192.0.2.99",
+                "",
+            )?)
+            .await?;
+        assert_eq!(bad.status(), StatusCode::FORBIDDEN);
+        assert!(oteryn_identity::verify::available(&db.pool, &token).await?);
+        // Use a fresh client after each confirmation, which rotates the anonymous session.
+        let verifier = browser(&db.pool, None).await?;
+        let success = offline
+            .clone()
+            .oneshot(request("POST", &path, &verifier, source, "192.0.2.99", "")?)
+            .await?;
+        assert_eq!(success.status(), StatusCode::OK);
+        let replay = browser(&db.pool, None).await?;
+        let rejected = offline
+            .clone()
+            .oneshot(request("POST", &path, &replay, source, "192.0.2.99", "")?)
+            .await?;
+        assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(sqlx::query_scalar::<_, bool>(
+            "SELECT a.status='active' AND a.email_verified_at IS NOT NULL AND t.used_at IS NOT NULL
+             FROM accounts a JOIN account_email_tokens t ON t.account_id=a.id
+             WHERE a.id=$1 AND t.token_hash=$2",
+        )
+        .bind(id)
+        .bind(oteryn_identity::verify::token_hash(&token))
+        .fetch_one(&db.pool)
+        .await?);
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM outbox WHERE kind='email.verify'")
+            .fetch_one(&db.pool)
+            .await?,
+        2
+    );
+    // The same browser can retry when delivery returns. A duplicate submit is
+    // still subject to the resend cooldown across route aliases.
+    let address = "retry-after-mail@example.test";
+    let pending: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,locale,status)
+         VALUES($1,'unused','en','pending_verification') RETURNING id",
+    )
+    .bind(address)
+    .fetch_one(&db.pool)
+    .await?;
+    let resend = format!("email={address}");
+    for locale in ["en", "pl"] {
+        let path = format!("/{locale}/verify-email/resend");
+        let response = online
+            .clone()
+            .oneshot(request(
+                "POST",
+                &path,
+                &anon,
+                "192.0.2.32:443",
+                "192.0.2.32",
+                &resend,
+            )?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            format!("/{locale}/register/check-inbox")
+        );
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM outbox WHERE kind='email.verify' AND payload->>'account_id'=$1",
+        )
+        .bind(pending.to_string())
+        .fetch_one(&db.pool)
+        .await?,
+        1
+    );
+    db.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn correction_flag_precedes_delivery_for_all_aliases() -> Result {
+    if std::env::var("L9_CHILD").is_err() {
+        return fixture(
+            "correction_flag_precedes_delivery_for_all_aliases",
+            "starttls",
+        )
+        .await;
+    }
+    let db = database().await?;
+    for delivery in [false, true] {
+        for enabled in [false, true] {
+            let flags: oteryn_identity::consents::FeatureFlags = if enabled {
+                ["pending-signup-email-correction".into()].into()
+            } else {
+                Default::default()
+            };
+            let app =
+                crate::registration_delivery::admission(app(db.pool.clone()), delivery, delivery)
+                    .layer(axum::Extension(flags));
+            for path in [
+                "/verify-email/correct",
+                "/pl/verify-email/correct",
+                "/en/verify-email/correct",
+            ] {
+                for (method, expected) in [
+                    ("GET", StatusCode::OK),
+                    ("HEAD", StatusCode::OK),
+                    ("POST", StatusCode::FORBIDDEN),
+                ] {
+                    let response = app
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method(method)
+                                .uri(path)
+                                .body(Body::empty())?,
+                        )
+                        .await?;
+                    let status = match (enabled, delivery) {
+                        (false, _) => StatusCode::NOT_FOUND,
+                        (true, false) => StatusCode::SERVICE_UNAVAILABLE,
+                        (true, true) => expected,
+                    };
+                    assert_eq!(
+                        response.status(),
+                        status,
+                        "{method} {path}, enabled={enabled}, delivery={delivery}"
+                    );
+                    if method == "HEAD" {
+                        assert!(to_bytes(response.into_body(), 65_536).await?.is_empty());
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM account_email_tokens")
+            .fetch_one(&db.pool)
+            .await?,
+        0
+    );
+    db.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn signup_offers_follow_live_prerequisites() -> Result {
+    if std::env::var("L9_CHILD").is_err() {
+        return fixture("signup_offers_follow_live_prerequisites", "starttls").await;
+    }
+    use oteryn_characters::create_web::Settings;
+    let db = database().await?;
+    let pool = &db.pool;
+    let pool_state = oteryn_web::AppState { db: pool.clone() };
+    let app = oteryn_web::router_with_portal_entry_points(pool_state, "static")
+        .merge(crate::login_http::configured_router(pool.clone()))
+        .merge(oteryn_content::pages::configured_router(pool.clone())?)
+        .merge(oteryn_admin::web::configured_router(pool.clone())?);
+    let app = crate::mfa_http::configured(app, pool.clone())?;
+    let mut registry = oteryn_ui::Registry::default();
+    registry.login = true;
+    registry.registration = true;
+    let app = app.layer(axum::middleware::from_fn_with_state(
+        oteryn_web::chrome::Shell {
+            registry,
+            sessions: oteryn_web::session::SessionLayer::new(pool.clone()),
+        },
+        crate::staff_host::shell,
+    ));
+    assert!(crate::registration_delivery::ready(pool.clone()));
+    assert!(oteryn_identity::login::enabled());
+    let proxies = oteryn_web::ratelimit::TrustedProxies::parse("10.0.0.1")?;
+    let compose = |settings: Settings| {
+        let app = oteryn_web::register::with_signup_offers(app.clone(), pool.clone())
+            .layer(axum::Extension(settings));
+        let app = oteryn_web::register::configured(app);
+        let app = crate::registration_delivery::admission(app, true, true);
+        crate::with_proxy_policy(app, pool.clone(), proxies.clone())
+    };
+    let app = compose(Settings::default());
+    let session = browser(pool, None).await?;
+    let staff_token = "a".repeat(86);
+
+    let assert_offers = |router: axum::Router, available: bool, stage: &'static str| {
+        let pool = pool.clone();
+        let staff_token = staff_token.clone();
+        async move {
+            let session = browser(&pool, None).await?;
+            for lang in ["en", "pl"] {
+                for path in [
+                    "",
+                    "start",
+                    "login",
+                    "mfa/login",
+                    &format!("staff-invitation?token={staff_token}"),
+                ] {
+                    let path = format!("/{lang}/{path}");
+                    let response = router
+                        .clone()
+                        .oneshot(request(
+                            "GET",
+                            &path,
+                            &session,
+                            "192.0.2.98:443",
+                            "192.0.2.98",
+                            "",
+                        )?)
+                        .await?;
+                    assert_eq!(response.status(), StatusCode::OK, "{stage}: {path}");
+                    let html = String::from_utf8(
+                        to_bytes(response.into_body(), 1_000_000).await?.to_vec(),
+                    )?;
+                    assert_eq!(
+                        html.contains(&format!("href=\"/{lang}/register\"")),
+                        available,
+                        "{stage}: {path}"
+                    );
+                }
+                let invitation = format!("/{lang}/staff-invitation");
+                let response = router
+                    .clone()
+                    .oneshot(request(
+                        "POST",
+                        &invitation,
+                        &session,
+                        "192.0.2.98:443",
+                        "192.0.2.98",
+                        &format!("token={staff_token}"),
+                    )?)
+                    .await?;
+                assert_eq!(
+                    response.status(),
+                    StatusCode::UNAUTHORIZED,
+                    "{stage}: {invitation}"
+                );
+                let html =
+                    String::from_utf8(to_bytes(response.into_body(), 1_000_000).await?.to_vec())?;
+                assert_eq!(
+                    html.contains(&format!("href=\"/{lang}/register\"")),
+                    available,
+                    "{invitation}"
+                );
+                let path = format!("/{lang}/register");
+                let page = router
+                    .clone()
+                    .oneshot(request(
+                        "GET",
+                        &path,
+                        &session,
+                        "192.0.2.98:443",
+                        "192.0.2.98",
+                        "",
+                    )?)
+                    .await?;
+                assert_eq!(
+                    page.status(),
+                    if available {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                );
+                let html =
+                    String::from_utf8(to_bytes(page.into_body(), 1_000_000).await?.to_vec())?;
+                assert_eq!(html.contains(&format!("action=\"{path}\"")), available);
+                if !available {
+                    assert!(!html.contains(&format!("href=\"{path}\"")));
+                }
+            }
+            Ok::<_, Box<dyn Error>>(())
+        }
+    };
+
+    let turnstile = oteryn_identity::abuse::turnstile::Verifier::from_lookup(|key| {
+        let value = match key {
+            "OTERYN_TURNSTILE_ENABLED" => "true",
+            "OTERYN_TURNSTILE_SITE_KEY" | "OTERYN_TURNSTILE_SECRET_KEY" => "unused-test-key",
+            "OTERYN_TURNSTILE_VERIFY_URL" => "http://127.0.0.1:1",
+            _ => return None,
+        };
+        Some(value.into())
+    })?
+    .ok_or("missing test Turnstile verifier")?;
+    let assert_login_retry_offers = |available: bool| {
+        let router = app.clone().layer(axum::Extension(turnstile.clone()));
+        let session = session.clone();
+        async move {
+            for lang in ["en", "pl"] {
+                for suffix in ["login", "mfa/login"] {
+                    let path = format!("/{lang}/{suffix}");
+                    let submit = |path: &str| {
+                        request(
+                            "POST",
+                            path,
+                            &session,
+                            "192.0.2.98:443",
+                            "192.0.2.98",
+                            "cf-turnstile-response=",
+                        )
+                    };
+                    let response = router.clone().oneshot(submit(&path)?).await?;
+                    let response = if suffix == "mfa/login" {
+                        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT, "{path}");
+                        let target = response.headers()[header::LOCATION].to_str()?;
+                        assert_eq!(target, format!("/{lang}/login"));
+                        router.clone().oneshot(submit(target)?).await?
+                    } else {
+                        response
+                    };
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "{path}"
+                    );
+                    let html = String::from_utf8(
+                        to_bytes(response.into_body(), 1_000_000).await?.to_vec(),
+                    )?;
+                    assert_eq!(
+                        html.contains(&format!("href=\"/{lang}/register\"")),
+                        available,
+                        "{path}"
+                    );
+                }
+            }
+            Ok::<_, Box<dyn Error>>(())
+        }
+    };
+
+    sqlx::query("UPDATE registration_abuse_policy SET enabled=true")
+        .execute(pool)
+        .await?;
+    assert_offers(app.clone(), true, "initial readiness").await?;
+    assert_login_retry_offers(true).await?;
+    let body = registration_body(&app, pool, &session, "offers@example.test", "192.0.2.98").await?;
+    sqlx::query("UPDATE registration_abuse_policy SET enabled=false")
+        .execute(pool)
+        .await?;
+    assert_offers(app.clone(), false, "policy paused").await?;
+    assert_login_retry_offers(false).await?;
+    let submit = || {
+        request(
+            "POST",
+            "/en/register",
+            &session,
+            "192.0.2.98:443",
+            "192.0.2.98",
+            &body,
+        )
+    };
+    assert_eq!(
+        app.clone().oneshot(submit()?).await?.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM accounts")
+            .fetch_one(pool)
+            .await?,
+        0
+    );
+    sqlx::query("UPDATE registration_abuse_policy SET enabled=true")
+        .execute(pool)
+        .await?;
+    assert_offers(app.clone(), true, "policy resumed").await?;
+    assert_eq!(
+        app.clone().oneshot(submit()?).await?.status(),
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM accounts a JOIN outbox o ON o.payload->>'account_id'=a.id::text
+         WHERE a.email='offers@example.test' AND a.status='pending_verification' AND o.kind='email.verify'",
+    ).fetch_one(pool).await?, 1);
+
+    let unpublished = "UPDATE editorial_pages SET published_at=$1
+        WHERE page_id=(SELECT id FROM pages WHERE slug='terms-of-service') AND locale='pl'";
+    let published_at: sqlx::types::time::OffsetDateTime = sqlx::query_scalar(
+        "SELECT published_at FROM editorial_pages WHERE page_id=(SELECT id FROM pages WHERE slug='terms-of-service') AND locale='pl'",
+    ).fetch_one(pool).await?;
+    sqlx::query(unpublished)
+        .bind(time::OffsetDateTime::now_utc() + time::Duration::days(365))
+        .execute(pool)
+        .await?;
+    assert_offers(app.clone(), false, "unpublished legal edition").await?;
+    sqlx::query(unpublished)
+        .bind(published_at)
+        .execute(pool)
+        .await?;
+    assert_offers(app.clone(), true, "legal edition restored").await?;
+
+    let mut held = pool.begin().await?;
+    sqlx::query(
+        "SELECT e.page_id FROM editorial_pages e JOIN pages p ON p.id=e.page_id
+         WHERE p.slug='terms-of-service' AND e.locale='en' FOR UPDATE OF e",
+    )
+    .fetch_one(&mut *held)
+    .await?;
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        app.clone().oneshot(request(
+            "GET",
+            "/en/",
+            &session,
+            "192.0.2.98:443",
+            "192.0.2.98",
+            "",
+        )?),
+    )
+    .await??;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 1_000_000).await?.to_vec())?;
+    assert!(!html.contains("href=\"/en/register\""));
+    held.rollback().await?;
+    assert_offers(app.clone(), true, "legal row lock released").await?;
+
+    let settings = Settings {
+        enabled: true,
+        commands: oteryn_characters::commands::Settings {
+            enabled: true,
+            create_enabled: true,
+            source_authority: "oteryn:character-authority:primary".into(),
+            ..Default::default()
+        },
+    };
+    Settings::configure_exchange(settings.commands.clone());
+    let character_app = compose(settings);
+    assert_offers(character_app.clone(), false, "world list empty").await?;
+    sqlx::query("INSERT INTO world_status(id,name) VALUES(uuidv7(),'Signup Test World')")
+        .execute(pool)
+        .await?;
+    assert_offers(character_app.clone(), true, "world available").await?;
+    sqlx::query("ALTER TABLE reserved_names RENAME TO unavailable_reserved_names")
+        .execute(pool)
+        .await?;
+    assert_offers(character_app.clone(), false, "name source unavailable").await?;
+    sqlx::query("ALTER TABLE unavailable_reserved_names RENAME TO reserved_names")
+        .execute(pool)
+        .await?;
+    sqlx::query("DELETE FROM world_status WHERE name='Signup Test World'")
+        .execute(pool)
+        .await?;
+    assert_offers(character_app, false, "world removed").await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM character_commands")
+            .fetch_one(pool)
+            .await?,
+        0
+    );
+    db.close().await?;
     Ok(())
 }
