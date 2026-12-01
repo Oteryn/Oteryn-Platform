@@ -24,9 +24,9 @@ fn native_cookie_name(id: Uuid) -> String {
     format!("__Host-oteryn_native_{id}")
 }
 
-fn native_cookie(attempt: Uuid, token: &str) -> String {
+fn native_cookie(attempt: Uuid, token: &str, max_age: u16) -> String {
     let name = native_cookie_name(attempt);
-    format!("{name}={token}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=300")
+    format!("{name}={token}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}")
 }
 
 fn referral_activity_enabled() -> bool {
@@ -332,7 +332,7 @@ impl BrowserSession {
         if first_use {
             // Each concurrent first authorize response has its own browser proof.
             // A delayed authorize response cannot overwrite the main browser cookie.
-            inner.cookie = Some(native_cookie(id, &record.id));
+            inner.cookie = Some(native_cookie(id, &record.id, 300));
         }
         Ok(())
     }
@@ -506,7 +506,9 @@ pub async fn rotate_anonymous(
         account_id: None,
     });
     inner.cookie = Some(match session.native_cookie_attempt {
-        Some(attempt) => native_cookie(attempt, &id),
+        // Email MFA can be requested during the initial five-minute challenge
+        // window and the issued code can remain valid for five more minutes.
+        Some(attempt) => native_cookie(attempt, &id, 600),
         None => cookie(&id),
     });
     Ok(())

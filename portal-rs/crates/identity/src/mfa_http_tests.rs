@@ -1251,16 +1251,26 @@ const NATIVE_MFA_CALLBACK: &str = "http://127.0.0.1:43210/callback";
 #[test]
 fn postgres_first_use_native_mfa_keeps_both_oauth_attempts()
 -> Result<(), Box<dyn std::error::Error>> {
-    for enabled in [true, false] {
+    run_first_use_native_mfa(&["on", "off"])
+}
+
+#[test]
+fn postgres_first_use_native_mfa_cookie_covers_late_email_code()
+-> Result<(), Box<dyn std::error::Error>> {
+    run_first_use_native_mfa(&["email"])
+}
+
+fn run_first_use_native_mfa(modes: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
+    for &mode in modes {
         let output = std::process::Command::new(std::env::current_exe()?)
             .args(["--exact", "mfa_http::tests::first_use_native_mfa_child", "--nocapture"])
-            .env(NATIVE_MFA_TEST, if enabled { "on" } else { "off" })
+            .env(NATIVE_MFA_TEST, mode)
             .env("OTERYN_ACCOUNT_LOGIN", "true")
             .env("OTERYN_ACCOUNT_MFA", "true")
             .env("OTERYN_MFA_KEY", "07".repeat(32))
             .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test")
             .env("PORTAL_OAUTH_CONFIG", serde_json::json!({
-                "enabled": enabled,
+                "enabled": mode != "off",
                 "clients": [{"client_id": "native-test", "redirect_uris": [NATIVE_MFA_CALLBACK]}]
             }).to_string())
             .env_remove("OTERYN_SMTP_HOST")
@@ -1283,7 +1293,7 @@ async fn first_use_native_mfa_child() -> Result<(), Box<dyn std::error::Error>> 
     let db = database::Database::open()
         .await?
         .ok_or("PostgreSQL required")?;
-    let result = first_use_native_mfa_flow(&db.pool, mode == "on").await;
+    let result = first_use_native_mfa_flow(&db.pool, &mode).await;
     db.close().await?;
     result
 }
@@ -1298,7 +1308,7 @@ async fn first_use_native_mfa_app(pool: &PgPool) -> Result<Router, sqlx::Error> 
 
 async fn first_use_native_mfa_flow(
     pool: &PgPool,
-    enabled: bool,
+    mode: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let send = |app: &Router, path: &str, lang: &str, cookies: &str, form: Option<&str>| {
         let request = Request::builder()
@@ -1335,7 +1345,7 @@ async fn first_use_native_mfa_flow(
         send(&app, &targets[0], "en", "", None),
         send(&app, &targets[1], "pl", "", None),
     )?;
-    if !enabled {
+    if mode == "off" {
         for response in [en, pl] {
             assert_eq!(response.status(), StatusCode::NOT_FOUND);
             assert!(!response.headers().contains_key(header::LOCATION));
@@ -1374,6 +1384,13 @@ async fn first_use_native_mfa_flow(
 
     assert_eq!(en.status(), StatusCode::SEE_OTHER);
     assert_eq!(pl.status(), StatusCode::SEE_OTHER);
+    for response in [&en, &pl] {
+        assert!(
+            response.headers()[header::SET_COOKIE]
+                .to_str()?
+                .ends_with("; Max-Age=300")
+        );
+    }
     let auth_cookies = [native_mfa_cookie(&en)?, native_mfa_cookie(&pl)?];
     let login_jar = auth_cookies.join("; ");
     let mut pending_responses = Vec::new();
@@ -1402,6 +1419,7 @@ async fn first_use_native_mfa_flow(
 
     let mut challenges = Vec::new();
     let mut pending_cookies = Vec::new();
+    let mut pending_max_ages = Vec::new();
     for ((login_path, pending), original_cookie) in pending_responses.into_iter().zip(&auth_cookies)
     {
         let challenge = pending.headers()[header::LOCATION].to_str()?;
@@ -1415,6 +1433,13 @@ async fn first_use_native_mfa_flow(
             login_path.replacen("/login", "/mfa/challenge", 1)
         );
         assert_ne!(&cookie, original_cookie);
+        let attributes = pending.headers()[header::SET_COOKIE].to_str()?;
+        let max_age = attributes
+            .split("; ")
+            .find_map(|attribute| attribute.strip_prefix("Max-Age="))
+            .ok_or("cookie max age")?
+            .parse::<i64>()?;
+        pending_max_ages.push(max_age);
         pending_cookies.push(cookie);
         challenges.push(challenge.to_owned());
     }
@@ -1470,9 +1495,34 @@ async fn first_use_native_mfa_flow(
         let retry_html = native_mfa_html(retry_page).await?;
         assert!(retry_html.contains("id=\"mfa-error\""));
 
-        let form = format!("_csrf={csrf}&code={}", codes[index]);
-        let complete = send(&app, path, lang, &jar, Some(&form)).await?;
+        let code = if mode == "email" {
+            late_native_mfa_email(&mfa, pool, &pending_cookies[index]).await?
+        } else {
+            codes[index].clone()
+        };
+        let form = format!("_csrf={csrf}&code={code}");
+        if mode == "email" {
+            assert_eq!(
+                send(&app, path, lang, &pending_cookies[1 - index], Some(&form))
+                    .await?
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let cookies = if mode == "email" && pending_max_ages[index] <= 330 {
+            // At 5:30 the browser omits a cookie with the original five-minute lifetime.
+            ""
+        } else {
+            &jar
+        };
+        let complete = send(&app, path, lang, cookies, Some(&form)).await?;
         assert_eq!(complete.status(), StatusCode::FOUND);
+        if mode == "email" {
+            assert!(
+                pending_max_ages[index] >= 540,
+                "cookie must cover the full code lifetime"
+            );
+        }
         assert_eq!(
             complete.headers()[header::LOCATION],
             targets[index].as_str()
@@ -1513,7 +1563,56 @@ async fn first_use_native_mfa_flow(
         .await?,
         2
     );
+    if mode == "email" {
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM account_mfa_tokens WHERE account_id=$1 AND purpose IN ('challenge','email')"
+            )
+            .bind(account)
+            .fetch_one(pool)
+            .await?,
+            0
+        );
+    }
     Ok(())
+}
+
+async fn late_native_mfa_email(
+    mfa: &Mfa,
+    pool: &PgPool,
+    cookie: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let (_, proof) = cookie.split_once('=').ok_or("cookie proof")?;
+    let (challenge, deadline) = sqlx::query_as::<_, (String, sqlx::types::time::OffsetDateTime)>(
+        "SELECT data->>'mfa_pending', LEAST(idle_expires_at,absolute_expires_at)
+         FROM web_sessions WHERE id_hash=$1",
+    )
+    .bind(oteryn_identity::mfa::digest(proof))
+    .fetch_one(pool)
+    .await?;
+    let parent = oteryn_identity::mfa::digest(&challenge);
+    sqlx::query(
+        "UPDATE account_mfa_tokens SET created_at=now()-interval '4 minutes',
+         expires_at=now()+interval '1 minute' WHERE token_hash=$1",
+    )
+    .bind(&parent)
+    .execute(pool)
+    .await?;
+    // Use the browser handler's issuer and delivery acknowledgment with a local fixture.
+    let (_, code) = mfa
+        .email_code_until(&challenge, Some(deadline))
+        .await?
+        .ok_or("late email code")?;
+    mfa.email_delivered(&challenge, &code).await?;
+    // Advance the database fixture by another 90 seconds for verification.
+    sqlx::query(
+        "UPDATE account_mfa_tokens SET created_at=created_at-interval '90 seconds',
+         expires_at=expires_at-interval '90 seconds' WHERE token_hash=$1 OR parent_hash=$1",
+    )
+    .bind(parent)
+    .execute(pool)
+    .await?;
+    Ok(code)
 }
 
 fn native_mfa_cookie(response: &Response) -> Result<String, Box<dyn std::error::Error>> {
