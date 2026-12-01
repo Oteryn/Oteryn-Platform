@@ -270,7 +270,7 @@ async fn annotation_transaction(
     let floor = manifest(&state.directory, &commit, input.floor)
         .await
         .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
-    if !contains(&floor, u32::from(input.x), u32::from(input.y)) {
+    if !contains(&floor.bounds, u32::from(input.x), u32::from(input.y)) {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
 
