@@ -54,6 +54,8 @@ pub struct Filter {
     pub target: Option<String>,
     #[serde(default, deserialize_with = "optional")]
     pub before: Option<Cursor>,
+    #[serde(default, deserialize_with = "optional")]
+    pub game_after: Option<Uuid>,
 }
 fn optional<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
@@ -70,7 +72,10 @@ where
 impl Filter {
     pub fn validate(&self) -> Result<(), Error> {
         language(self.lang.as_deref())?;
-        if self.request_id.is_some_and(|id| id.is_nil()) || self.admin.is_some_and(|id| id.is_nil())
+        if [self.request_id, self.admin, self.game_after]
+            .into_iter()
+            .flatten()
+            .any(|id| id.is_nil())
         {
             return Err(Error::BadInput);
         }
@@ -86,6 +91,7 @@ impl Filter {
 pub struct LedgerSnapshot {
     pub query_id: Uuid,
     pub rows: Vec<LedgerRow>,
+    pub has_next_page: bool,
 }
 #[derive(Debug, Clone)]
 pub struct LedgerRow {
@@ -173,10 +179,15 @@ async fn platform_rows(pool: &PgPool, filter: &Filter, lang: &str) -> Result<Row
     let has_more = events.len() > PAGE_SIZE;
     events.truncate(PAGE_SIZE);
     let next_query = if has_more {
-        Some(next_query(
+        let last = events.last().ok_or(Error::Unavailable)?;
+        Some(page_query(
             filter,
             lang,
-            events.last().ok_or(Error::Unavailable)?,
+            Some(Cursor {
+                created_at: last.created_at,
+                id: last.id,
+            }),
+            filter.game_after,
         )?)
     } else {
         None
@@ -212,22 +223,33 @@ async fn platform_rows(pool: &PgPool, filter: &Filter, lang: &str) -> Result<Row
     })
 }
 
-fn next_query(filter: &Filter, lang: &str, last: &Event) -> Result<String, Error> {
-    let timestamp = last
-        .created_at
-        .to_offset(UtcOffset::UTC)
-        .format(&Rfc3339)
+fn page_query(
+    filter: &Filter,
+    lang: &str,
+    before: Option<Cursor>,
+    game_after: Option<Uuid>,
+) -> Result<String, Error> {
+    let before = before
+        .map(|cursor| {
+            cursor
+                .created_at
+                .to_offset(UtcOffset::UTC)
+                .format(&Rfc3339)
+                .map(|timestamp| format!("{timestamp}~{}", cursor.id))
+        })
+        .transpose()
         .map_err(|_| Error::Unavailable)?;
-    let cursor = format!("{timestamp}~{}", last.id);
     let request_id = filter.request_id.map(|id| id.to_string());
     let admin = filter.admin.map(|id| id.to_string());
+    let game_after = game_after.map(|id| id.to_string());
     let pairs = [
         ("lang", Some(lang)),
         ("request_id", request_id.as_deref()),
         ("admin", admin.as_deref()),
         ("operation", filter.operation.as_deref()),
         ("target", filter.target.as_deref()),
-        ("before", Some(cursor.as_str())),
+        ("before", before.as_deref()),
+        ("game_after", game_after.as_deref()),
     ];
     serde_urlencoded::to_string(
         pairs
@@ -330,7 +352,7 @@ pub(crate) async fn page<B: Backend>(
     Extension(actor): Extension<CheckContext>,
     Extension(session): Extension<oteryn_web::session::BrowserSession>,
     headers: axum::http::HeaderMap,
-    Query(filter): Query<Filter>,
+    Query(mut filter): Query<Filter>,
 ) -> Result<Response, Error> {
     let platform = state.check(actor, "audit.view").await.is_ok();
     let game = state.check(actor, "game.audit.read").await.is_ok();
@@ -347,10 +369,14 @@ pub(crate) async fn page<B: Backend>(
     {
         page.show_approvals();
     }
+    let game = game && state.backend.advertised("admin.ledger.query").await;
+    if !game {
+        filter.game_after = None;
+    }
     if platform {
         page.audit_rows = Some(platform_rows(&state.pool, &filter, lang).await?);
     }
-    let ledger = if game && state.backend.advertised("admin.ledger.query").await {
+    let ledger = if game {
         state
             .backend
             .for_navigation(session, &headers)
@@ -359,7 +385,7 @@ pub(crate) async fn page<B: Backend>(
     } else {
         None
     };
-    if let Some(snapshot) = &ledger {
+    let next_game_query = if let Some(snapshot) = &ledger {
         super::players::record_read(
             &state.pool,
             actor,
@@ -368,41 +394,49 @@ pub(crate) async fn page<B: Backend>(
             "admin.ledger.query",
         )
         .await?;
-    }
-    page.section(
-        "game-source",
-        ledger.map(|snapshot| {
-            snapshot
-                .rows
-                .into_iter()
-                .filter(|r| {
-                    filter.request_id.is_none_or(|id| id == r.request_id)
-                        && filter.admin.is_none_or(|id| id.to_string() == r.admin)
-                        && filter
-                            .operation
-                            .as_ref()
-                            .is_none_or(|op| op == &r.operation)
-                        && filter
-                            .target
-                            .as_ref()
-                            .is_none_or(|target| target == &r.target)
-                })
-                .take(100)
-                .map(|r| {
-                    format!(
-                        "{} · {} · {} · {} · {} · {} · {}",
-                        r.request_id,
-                        r.ledger_id,
-                        r.admin,
-                        r.operation,
-                        r.target,
-                        r.status,
-                        r.observed_at
-                    )
-                })
-                .collect()
-        }),
-    );
+        snapshot
+            .has_next_page
+            .then(|| page_query(&filter, lang, filter.before, Some(snapshot.query_id)))
+            .transpose()?
+    } else {
+        None
+    };
+    let game_lines = ledger.map(|snapshot| {
+        let mut lines: Vec<_> = snapshot
+            .rows
+            .into_iter()
+            .filter(|r| {
+                filter.request_id.is_none_or(|id| id == r.request_id)
+                    && filter.admin.is_none_or(|id| id.to_string() == r.admin)
+                    && filter
+                        .operation
+                        .as_ref()
+                        .is_none_or(|op| op == &r.operation)
+                    && filter
+                        .target
+                        .as_ref()
+                        .is_none_or(|target| target == &r.target)
+            })
+            .take(100)
+            .map(|r| {
+                format!(
+                    "{} · {} · {} · {} · {} · {} · {}",
+                    r.request_id,
+                    r.ledger_id,
+                    r.admin,
+                    r.operation,
+                    r.target,
+                    r.status,
+                    r.observed_at
+                )
+            })
+            .collect();
+        if lines.is_empty() && next_game_query.is_some() {
+            lines.push(tr(lang, "game-audit-page-empty"));
+        }
+        lines
+    });
+    page.paged_section("game-source", game_lines, next_game_query);
     page.source = tr(
         lang,
         if platform {

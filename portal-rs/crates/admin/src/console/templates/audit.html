@@ -63,6 +63,9 @@
     <section class="op-stack">
       <h2>{{ section.title }}</h2>
       <ul>{% for line in section.lines %}<li><p>{{ line }}</p></li>{% endfor %}</ul>
+      {% if let Some(next) = section.next_query %}
+      <p><a rel="next" href="{{ page.path }}?{{ next }}">{{ page.next_page_label }}</a></p>
+      {% endif %}
     </section>
     {% endfor %}
   </main>

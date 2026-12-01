@@ -269,8 +269,8 @@ pub(super) fn snapshot(
     }
     Ok(snapshot)
 }
-pub(super) fn ledger(v: &Value) -> Result<Vec<LedgerRow>, Error> {
-    array(v, "entries")?
+pub(super) fn ledger(query_id: Uuid, v: &Value) -> Result<super::audit::LedgerSnapshot, Error> {
+    let rows = array(v, "entries")?
         .iter()
         .map(|r| {
             Ok(LedgerRow {
@@ -283,7 +283,12 @@ pub(super) fn ledger(v: &Value) -> Result<Vec<LedgerRow>, Error> {
                 observed_at: text(r, "finished_at")?,
             })
         })
-        .collect()
+        .collect::<Result<_, Error>>()?;
+    Ok(super::audit::LedgerSnapshot {
+        query_id,
+        rows,
+        has_next_page: v.get("next_cursor").is_some_and(Value::is_string),
+    })
 }
 pub(super) fn policy(v: &Value) -> Result<Vec<Policy>, Error> {
     array(v, "operations")?

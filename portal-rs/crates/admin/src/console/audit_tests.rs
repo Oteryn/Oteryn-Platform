@@ -79,6 +79,7 @@ impl Backend for BackendFixture {
         assert!(self.game, "Game ledger called without game.audit.read");
         Ok(Some(LedgerSnapshot {
             query_id: self.request,
+            has_next_page: false,
             rows: vec![LedgerRow {
                 request_id: self.request,
                 ledger_id: "verified-ledger-row".into(),

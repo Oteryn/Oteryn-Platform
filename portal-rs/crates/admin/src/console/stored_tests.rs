@@ -548,9 +548,236 @@ async fn exercise_reads(
     if check_correlation {
         let audited: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM audit_log WHERE request_id=$1 AND action='admin.ledger.query' AND operation='admin.ledger.query' AND correlation_id=$1)").bind(query_id).fetch_one(&pool).await?;
         assert!(audited, "ledger read must reference its verified query");
+        game_audit_continues_after_filtered_page(
+            &reads, internal, &channel, actor, cookie, agent_key,
+        )
+        .await?;
     }
     browser_get(&reads, cookie, "/admin/console/approvals?lang=en").await?;
     multi_world_player_search(&reads, internal, cookie, &pool, agent_key).await?;
+    Ok(())
+}
+
+async fn game_audit_continues_after_filtered_page(
+    reads: &Router,
+    internal: &Router,
+    channel: &StoredChannel,
+    actor: Uuid,
+    cookie: &str,
+    agent_key: &SigningKey,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let pool = &channel.pool;
+    let matched = Uuid::now_v7();
+    let target = "archive & world";
+    sqlx::query(
+        "INSERT INTO audit_log(actor, action, target, before, after, request_id, created_at)
+         SELECT $1, 'world.list', $2, '{}', '{}', $3, '2026-01-01'::timestamptz
+         FROM generate_series(1, 101)",
+    )
+    .bind(actor)
+    .bind(target)
+    .bind(matched)
+    .execute(pool)
+    .await?;
+
+    let path = |lang, filter: &str| {
+        format!("/admin/console/audit?lang={lang}&admin={actor}&operation=world.list&{filter}")
+    };
+    let by_request = format!("request_id={matched}");
+    let by_target = "target=archive+%26+world";
+    let en = path("en", &by_request);
+    let pl = path("pl", by_target);
+    browser_get(reads, cookie, &en).await?;
+    let mut queued = poll(internal).await?;
+    assert_eq!(queued.len(), 1);
+    let first = queued.pop().ok_or_else(missing)?;
+    assert_eq!(first.operation, "admin.ledger.query");
+    assert!(first.params.0.get("cursor").is_none());
+    let from = OffsetDateTime::parse(
+        first.params.0["from"].as_str().ok_or_else(missing)?,
+        &Rfc3339,
+    )?;
+    let archived = (from + time::Duration::days(1)).format(&Rfc3339)?;
+    let recent = (from + time::Duration::days(29)).format(&Rfc3339)?;
+    let entry = |id, ledger, world, date| {
+        json!({"request_id":id,"admin_operation_id":id,"admin_id":actor,
+            "ledger_id":ledger,"operation":"world.list","risk_class":"R0","status":"succeeded",
+            "target":{"world_id":world},"started_at":date,"finished_at":date})
+    };
+    let entries: Vec<_> = (0..100)
+        .map(|_| entry(Uuid::now_v7(), "newer-game-row", "world-a", recent.as_str()))
+        .collect();
+    let cursor = "opaque+ledger&cursor=";
+    let first_id = first.request_id;
+    let first_params = first.params.0.clone();
+    answer(
+        internal,
+        agent_key,
+        first,
+        json!({"entries":entries,"next_cursor":cursor}),
+    )
+    .await?;
+
+    let links = |html: &str| {
+        html.split("rel=\"next\" href=\"")
+            .skip(1)
+            .filter_map(|part| part.split_once('"'))
+            .map(|(link, _)| link.replace("&#38;", "&").replace("&amp;", "&"))
+            .collect::<Vec<_>>()
+    };
+    let mut continuations = Vec::new();
+    for (search, filter, partial, label) in [
+        (
+            &en,
+            by_request.as_str(),
+            "No matching Game records on this page.",
+            "Next page",
+        ),
+        (
+            &pl,
+            by_target,
+            "Brak pasujących wpisów gry na tej stronie.",
+            "Następna strona",
+        ),
+    ] {
+        let html = browser_get(reads, cookie, search).await?;
+        let available = links(&html);
+        assert_eq!(available.len(), 2, "both audit sources have another page");
+        assert!(html.contains(partial) && html.contains(label));
+        assert!(!html.contains("No matching records."));
+        assert!(!html.contains("Brak pasujących wpisów."));
+        assert!(!html.contains("newer-game-row"));
+        assert!(!html.contains(cursor));
+        let platform = available
+            .iter()
+            .find(|link| link.contains("before="))
+            .ok_or_else(missing)?;
+        let game = available
+            .iter()
+            .find(|link| link.contains("game_after="))
+            .ok_or_else(missing)?;
+        assert!(!platform.contains("game_after="));
+        assert!(game.contains(filter) && game.contains(&format!("game_after={first_id}")));
+        assert!(!game.contains("before="));
+        let html = browser_get(reads, cookie, platform).await?;
+        let available = links(&html);
+        assert_eq!(available.len(), 1);
+        assert!(available[0].contains("before=") && available[0].contains("game_after="));
+        assert!(
+            poll(internal).await?.is_empty(),
+            "Platform paging reuses the Game page"
+        );
+        continuations.push(game.clone());
+    }
+
+    let configured_reads = |control_enabled| {
+        use super::super::access::{Flags, StoredMetadata, router};
+        let flags = Flags { console: true };
+        let accounts = web::PortalIdentity::configured(pool.clone());
+        let config = control::Config {
+            enabled: control_enabled,
+        };
+        let mut channel = channel.clone();
+        channel.store = control::Store::new(pool.clone(), config);
+        router(
+            pool.clone(),
+            flags,
+            web::PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            Browser(actor),
+            accounts.clone(),
+            StoredMetadata::new(pool.clone(), flags, accounts, config).with_channel(channel),
+        )
+    };
+    let disabled = configured_reads(false);
+    for next in &continuations {
+        let html = browser_get(&disabled, cookie, next).await?;
+        let available = links(&html);
+        assert_eq!(available.len(), 1, "Platform paging stays available");
+        assert!(available[0].contains("before=") && !available[0].contains("game_after="));
+        assert!(!html.contains(first_id.to_string().as_str()));
+        assert!(!html.contains("older-game-match") && !html.contains("newer-game-row"));
+    }
+    assert!(
+        poll(internal).await?.is_empty(),
+        "disabled Game control must not enqueue"
+    );
+
+    // Rebuild the browser router using the same database and follow the original links.
+    let restarted = configured_reads(true);
+    let reads = &restarted;
+    for bad in [
+        format!("{en}&game_after=bad"),
+        format!("{en}&game_after={}", Uuid::now_v7()),
+        format!(
+            "{}&game_after={first_id}",
+            en.replace("world.list", "world.get")
+        ),
+    ] {
+        assert_eq!(
+            browser_response(reads, cookie, &bad).await?.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert!(
+        poll(internal).await?.is_empty(),
+        "bad continuations must not enqueue"
+    );
+    for next in &continuations {
+        browser_get(reads, cookie, next).await?;
+    }
+    let mut queued = poll(internal).await?;
+    assert_eq!(
+        queued.len(),
+        1,
+        "pending continuation is reused across retries"
+    );
+    let next = queued.pop().ok_or_else(missing)?;
+    let mut expected = first_params;
+    expected["cursor"] = json!(cursor);
+    assert_eq!(next.params.0, expected);
+    let next_id = next.request_id;
+    answer(
+        internal,
+        agent_key,
+        next,
+        json!({"entries":[entry(matched,"older-game-match",target,archived.as_str())]}),
+    )
+    .await?;
+    for next in continuations {
+        let html = browser_get(reads, cookie, &next).await?;
+        assert!(html.contains("older-game-match"));
+        assert!(!html.contains("newer-game-row"));
+        let available = links(&html);
+        assert_eq!(available.len(), 1);
+        assert!(available[0].contains("before=") && available[0].contains("game_after="));
+        assert!(
+            browser_get(reads, cookie, &available[0])
+                .await?
+                .contains("older-game-match")
+        );
+    }
+    for (lang, empty) in [
+        ("en", "No matching records."),
+        ("pl", "Brak pasujących wpisów."),
+    ] {
+        let exhausted = format!("{}&game_after={first_id}", path(lang, "target=missing"));
+        let html = browser_get(reads, cookie, &exhausted).await?;
+        assert!(html.contains(empty));
+        assert!(links(&html).is_empty());
+    }
+    assert!(poll(internal).await?.is_empty());
+    let audited: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT correlation_id FROM audit_log
+         WHERE actor=$1 AND operation='admin.ledger.query' AND correlation_id=ANY($2)",
+    )
+    .bind(actor)
+    .bind([first_id, next_id].as_slice())
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(audited.len(), 2);
     Ok(())
 }
 async fn multi_world_player_search(

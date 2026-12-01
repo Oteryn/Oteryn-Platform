@@ -47,6 +47,7 @@ impl Backend for Fake {
             .as_ref()
             .map(|snapshot| super::super::audit::LedgerSnapshot {
                 query_id: snapshot.request_id,
+                has_next_page: false,
                 rows: vec![super::super::audit::LedgerRow {
                     request_id: snapshot.request_id,
                     ledger_id: "test-ledger".into(),

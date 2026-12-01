@@ -1,5 +1,6 @@
 //! Read-only console adapters. Implementations consume verified Platform channel state;
 //! they must never open a connection to Game or infer grants from role names.
+use super::stored::SnapshotScope;
 use crate::rbac::{CheckContext, Permission};
 use askama::Template;
 use axum::{
@@ -277,7 +278,7 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
                 self.session.as_ref(),
                 operation,
                 permission,
-                Some(input),
+                SnapshotScope::Player(input),
                 params,
             )
             .await
@@ -320,7 +321,7 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
                 self.session.as_ref(),
                 "admin.ledger.query",
                 "game.audit.read",
-                None,
+                SnapshotScope::Ledger(filter.game_after),
                 params,
             )
             .await
@@ -328,10 +329,7 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
         else {
             return Ok(None);
         };
-        Ok(Some(super::audit::LedgerSnapshot {
-            query_id,
-            rows: super::projection::ledger(&value)?,
-        }))
+        Ok(Some(super::projection::ledger(query_id, &value)?))
     }
 
     async fn access(&self) -> Result<AccessSnapshot, Error> {
@@ -383,7 +381,7 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
                 self.session.as_ref(),
                 "admin.policy.get",
                 "game.ops.read",
-                None,
+                SnapshotScope::Global,
                 serde_json::json!({}),
             )
             .await
