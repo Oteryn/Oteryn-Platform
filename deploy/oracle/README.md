@@ -957,6 +957,28 @@ portal; without the file the staff panel stays off. Passkeys are bound to the
 public host, so staff use TOTP on the staff host. Mail goes to the stack's authenticated
 STARTTLS catcher. No Game server or payment provider is connected.
 
+### Retained staging fixtures
+
+Install and enable the host timer alongside the three staging files above.
+Start the service once to refresh an existing stack as soon as the files are installed.
+
+```sh
+install -o root -g root -m 0644 deploy/oracle/oteryn-staging-fixtures.{service,timer} /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now oteryn-staging-fixtures.timer
+systemctl start oteryn-staging-fixtures.service
+```
+
+The daily job uses the current deployment and takes the staging deployment
+lock. It renews the offline password ranges when they have at most seven days
+left or are incomplete, preserving the registration settings and the sample
+password refusals. It rotates the seven-day SMTP certificate and its CA after
+five days, preserving the SMTP credential. The rotation briefly restarts
+Mailpit and the three Portal processes that use its CA. Mailpit's temporary
+inbox clears on restart. The staging database and deployment SHA are retained.
+If a deploy holds the lock or a refresh fails, the timer retries at its next
+daily run. Check failures with `journalctl -u oteryn-staging-fixtures.service`.
+
 ### Optional staging Cloudflare Tunnel
 
 1. Create a remotely managed tunnel for staging in Cloudflare Zero Trust. Set

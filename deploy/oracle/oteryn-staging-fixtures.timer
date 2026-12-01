@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh retained Oracle staging fixtures daily
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target

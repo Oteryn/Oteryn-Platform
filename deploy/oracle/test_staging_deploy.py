@@ -10,6 +10,7 @@ from pathlib import Path
 from contextlib import nullcontext
 import stat
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import DEFAULT, Mock, call, patch
@@ -602,6 +603,79 @@ class StagingDeploy(unittest.TestCase):
             self.root, 'up', '-d', '--wait', '--wait-timeout', '90',
             'portal', 'portal-public', 'worker', 'ingress', 'sample-feed',
             'cloudflared', env=tunnel))
+
+    def test_refresh_fixtures_uses_current_stack_and_retries_mail_restart(self):
+        staging = self.staging
+        directory = self.root / 'run' / SHA
+        directory.mkdir(parents=True)
+        staging.write(directory.parent / 'current', SHA + '\n')
+        staging.write(directory.parent / 'latest', 'b' * 40 + '\n')
+        receipt = directory / staging.MAIL_TLS_RECEIPT
+        receipt.touch()
+        expired = staging.time.time() - 8 * 24 * 60 * 60
+        os.utime(receipt, (expired, expired))
+        restart = call(directory, 'restart', 'mail', 'portal', 'portal-public', 'worker')
+        with patch.object(staging, 'production_idle'), patch.object(staging, 'install_tls') as tls, \
+                patch.object(staging, 'wait_ready') as ready, \
+                patch.object(staging.os, 'geteuid', return_value=0), \
+                patch.object(staging, 'compose', side_effect=[
+                    'f\n', None, subprocess.CalledProcessError(1, ['docker']),
+                    't\n', None, 't\n',
+                ]) as compose, patch('sys.stderr', new=io.StringIO()):
+            self.assertEqual(staging.main(['refresh-fixtures']), 1)
+            self.assertEqual(staging.main(['refresh-fixtures']), 0)
+            self.assertEqual(staging.main(['refresh-fixtures']), 0)
+        self.assertEqual(tls.call_args_list, [call(directory)] * 2)
+        ready.assert_called_once_with(directory)
+        self.assertEqual(compose.call_args_list[2], restart)
+        self.assertEqual(compose.call_args_list[4], restart)
+        psql = ('exec', '-T', 'postgres', 'psql', '-X', '-v', 'ON_ERROR_STOP=1',
+                '-U', 'portal', '-d', staging.PORTAL_DB)
+        self.assertEqual(compose.call_args_list[1],
+                         call(directory, *psql, data=staging.PASSWORD_RANGE_FIXTURE, timeout=600))
+        self.assertNotIn(b'registration_abuse_policy', staging.PASSWORD_RANGE_FIXTURE)
+        self.assertEqual(staging.pointer('current'), SHA)
+
+    def test_refresh_fixtures_refuses_invalid_inputs_and_does_not_race_deploy(self):
+        staging = self.staging
+        with patch('sys.stderr', new=io.StringIO()), patch.object(staging, 'compose') as compose, \
+                patch.object(staging, 'production_idle'), patch.object(staging.os, 'geteuid', return_value=0):
+            self.assertEqual(staging.main(['refresh-fixtures']), 0)
+            (self.root / 'run').mkdir()
+            staging.write(self.root / 'run' / 'current', '../other\n')
+            self.assertEqual(staging.main(['refresh-fixtures']), 1)
+            with staging.deploy_lock():
+                self.assertEqual(staging.main(['refresh-fixtures']), 1)
+            with self.assertRaises(SystemExit):
+                staging.main(['refresh-fixtures', SHA])
+            with patch.object(staging.os, 'geteuid', return_value=1000):
+                self.assertEqual(staging.main(['refresh-fixtures']), 1)
+            compose.assert_not_called()
+        adapter = importlib.util.spec_from_file_location('staging_ssh', HERE / 'staging-ssh.py')
+        ssh = importlib.util.module_from_spec(adapter)
+        adapter.loader.exec_module(ssh)
+        with self.assertRaises(ssh.Refusal):
+            ssh.parse('refresh-fixtures')
+
+    def test_rotated_mail_certificate_verifies_mail_host_and_preserves_auth(self):
+        staging = self.staging
+        with patch.object(staging, 'compose') as compose:
+            staging.install_tls(self.root, 'test-smtp-password')
+            staging.install_tls(self.root)
+        original, rotated = (entry.kwargs['data'] for entry in compose.call_args_list)
+        with tarfile.open(fileobj=io.BytesIO(original)) as archive:
+            original_ca = archive.extractfile('trust/ca.pem').read()
+            self.assertEqual(archive.extractfile('mail/auth').read(), b'portal:test-smtp-password\n')
+        with tarfile.open(fileobj=io.BytesIO(rotated)) as archive:
+            self.assertCountEqual(archive.getnames(), ['trust/ca.pem', 'mail/key.pem', 'mail/leaf.pem'])
+            rotated_ca = archive.extractfile('trust/ca.pem').read()
+            self.assertNotEqual(original_ca, rotated_ca)
+            (self.root / 'ca.pem').write_bytes(rotated_ca)
+            (self.root / 'leaf.pem').write_bytes(archive.extractfile('mail/leaf.pem').read())
+        verify = ['openssl', 'verify', '-purpose', 'sslserver', '-CAfile', 'ca.pem', '-verify_hostname']
+        staging.run([*verify, 'mail', 'leaf.pem'], cwd=self.root)
+        self.assertNotEqual(staging.run([*verify, 'other', 'leaf.pem'], cwd=self.root,
+                                        check=False).returncode, 0)
 
     def assert_isolated(self, commands, project='oteryn-staging'):
         denied = ('/opt/oteryn-portal', '/opt/oteryn-oracle', 'oteryn-oracle_private',
