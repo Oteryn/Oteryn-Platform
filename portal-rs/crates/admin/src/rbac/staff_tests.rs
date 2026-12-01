@@ -6,8 +6,17 @@ use crate::{
     },
     web::PortalIdentity,
 };
+use axum::{
+    Extension, Router,
+    body::{Body, to_bytes},
+    extract::ConnectInfo,
+    http::{Request, StatusCode, header},
+    middleware,
+};
+use oteryn_web::ratelimit::RateLimiter;
 use sqlx::PgPool;
-use std::{sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tower::ServiceExt;
 use uuid::Uuid;
 
 async fn account(pool: &PgPool, email: &str, status: &str, verified: bool) -> Uuid {
@@ -408,6 +417,261 @@ async fn invites_validate_scope_lifetime_and_recipient() {
     .await
     .unwrap();
     assert_eq!(accepted, 1);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_staff_invitation_accepts_shared_public_origin_in_en_and_pl() {
+    const TEST_MODE: &str = "OTERYN_STAFF_INVITATION_ORIGIN_TEST";
+    const HOST: &str = "portal.example.invalid";
+    const CONFIGURED_ORIGIN: &str = "https://portal.example.invalid:443/";
+    const BROWSER_ORIGIN: &str = "https://portal.example.invalid";
+    let secret = "12".repeat(32);
+    let Ok(panel) = std::env::var(TEST_MODE) else {
+        // Router configuration reads process-wide settings. Give each case its own process.
+        for panel in ["true", "false"] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "rbac::tests::staff_tests::postgres_staff_invitation_accepts_shared_public_origin_in_en_and_pl",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env(TEST_MODE, panel)
+                .env("OTERYN_ADMIN_PANEL", panel)
+                .env("OTERYN_ADMIN_HOST", HOST)
+                .env("OTERYN_PUBLIC_ORIGIN", CONFIGURED_ORIGIN)
+                .env("OTERYN_MFA_KEY", &secret)
+                .status()
+                .unwrap();
+            assert!(status.success(), "admin panel {panel}");
+        }
+        return;
+    };
+    let panel_enabled = panel == "true";
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("PORTAL_TEST_DATABASE_URL required");
+    let pool = &db.pool;
+    let inviter = account(pool, "inviter@example.invalid", "active", true).await;
+    let support = db.role("support").await;
+    sqlx::query("INSERT INTO account_roles (account_id,role_id) VALUES ($1,$2)")
+        .bind(inviter)
+        .bind(db.role("platform_admin").await)
+        .execute(pool)
+        .await
+        .unwrap();
+    let auth = MutationAuthorization::new(Arc::new(crate::rbac::Authorizer::new(
+        pool.clone(),
+        PortalIdentity::configured(pool.clone()),
+    )));
+    let mut actor = verified(inviter);
+    let (proof, inviter_cookie) = crate::test_staff::proof_with_cookie(pool, inviter)
+        .await
+        .unwrap();
+    actor.session_proof = Some(proof);
+    let key = InvitationKey::from_secret(&secret).unwrap();
+    let router = || {
+        oteryn_web::register::configured(crate::web::configured_router(pool.clone()).unwrap())
+            .layer(middleware::from_fn_with_state(
+                RateLimiter::new(pool.clone()),
+                oteryn_web::ratelimit::supply,
+            ))
+            .layer(Extension(ConnectInfo(SocketAddr::from((
+                [192, 0, 2, 1],
+                443,
+            )))))
+    };
+    let get = |path: &str, cookie: &str| {
+        Request::get(path)
+            .header(header::HOST, HOST)
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+    async fn html(app: Router, request: Request<Body>, status: StatusCode) -> String {
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), status);
+        String::from_utf8(
+            to_bytes(response.into_body(), 128 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap()
+    }
+    let panel_status = if panel_enabled {
+        StatusCode::OK
+    } else {
+        StatusCode::NOT_FOUND
+    };
+    let invitations = "/admin/roles/invitations";
+    let roles_page = html(router(), get("/admin/roles", &inviter_cookie), panel_status).await;
+    assert_eq!(
+        roles_page.contains(&format!("href=\"{invitations}\"")),
+        panel_enabled
+    );
+
+    for (lang, accept_label, accepted_label) in [
+        ("en", "Accept invitation", "Invitation accepted."),
+        ("pl", "Przyjmij zaproszenie", "Przyjęto zaproszenie."),
+    ] {
+        let email = format!("recipient-{lang}@example.invalid");
+        let id = staff::create(
+            pool,
+            &auth,
+            actor,
+            &key,
+            NewInvitation {
+                email: &email,
+                role: support,
+                days: 7,
+                locale: lang,
+            },
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE staff_invitations
+             SET created_at=created_at-interval '1 day', expires_at=expires_at-interval '1 day'
+             WHERE id=$1",
+        )
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+        assert_eq!(staff::pending(pool, inviter).await.unwrap()[0].0, id);
+
+        let mail = staff::mail(pool, &key, id, CONFIGURED_ORIGIN.trim_end_matches('/'))
+            .await
+            .unwrap()
+            .unwrap();
+        let link = mail.body.lines().last().unwrap();
+        let path = link
+            .strip_prefix(CONFIGURED_ORIGIN.trim_end_matches('/'))
+            .unwrap();
+        let recipient = account(pool, &email, "active", true).await;
+        let (_, cookie) = crate::test_staff::proof_with_cookie(pool, recipient)
+            .await
+            .unwrap();
+        let app = router();
+        let pending = html(app.clone(), get(invitations, &inviter_cookie), panel_status).await;
+        assert_eq!(pending.contains(&email), panel_enabled);
+        let confirmation = html(app.clone(), get(path, &cookie), StatusCode::OK).await;
+        let field = |name| {
+            confirmation
+                .split_once(&format!("name=\"{name}\" value=\""))
+                .unwrap()
+                .1
+                .split_once('"')
+                .unwrap()
+                .0
+        };
+        let action = format!("/{lang}/staff-invitation");
+        assert!(confirmation.contains(&format!("method=\"post\" action=\"{action}\"")));
+        assert!(confirmation.contains(accept_label));
+        let csrf = field("_csrf");
+        let token = field("token");
+        assert_eq!(token, key.token(id));
+
+        let post = |origin: &str, csrf: &str, token: &str, cookie: &str| {
+            Request::post(&action)
+                .header(header::HOST, HOST)
+                .header(header::ORIGIN, origin)
+                .header("sec-fetch-site", "same-origin")
+                .header(header::COOKIE, cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("_csrf={csrf}&token={token}")))
+                .unwrap()
+        };
+        for (origin, csrf) in [
+            ("https://other.example.invalid", csrf),
+            (BROWSER_ORIGIN, "invalid-csrf"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(post(origin, csrf, token, &cookie))
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "{lang} CSRF refusal for {origin}"
+            );
+        }
+        assert_eq!(staff::pending(pool, inviter).await.unwrap()[0].0, id);
+
+        // A rebuilt router uses the same persisted invitation and browser session.
+        let app = router();
+        let response = app
+            .clone()
+            .oneshot(post(BROWSER_ORIGIN, csrf, token, &cookie))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{lang} acceptance");
+        let success =
+            String::from_utf8(to_bytes(response.into_body(), 8192).await.unwrap().to_vec())
+                .unwrap();
+        assert!(success.contains(accepted_label));
+        let login_origin = if panel_enabled { BROWSER_ORIGIN } else { "" };
+        assert!(success.contains(&format!("href=\"{login_origin}/{lang}/login\"")));
+        let pending = html(app.clone(), get(invitations, &inviter_cookie), panel_status).await;
+        assert!(!pending.contains(&email));
+        assert!(staff::pending(pool, inviter).await.unwrap().is_empty());
+        assert!(
+            staff::mail(pool, &key, id, BROWSER_ORIGIN)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Acceptance revokes the old session. Replay with a fresh valid session
+        // to check the consumed invitation independently of session revocation.
+        let (proof, cookie) = crate::test_staff::proof_with_cookie(pool, recipient)
+            .await
+            .unwrap();
+        let csrf: String =
+            sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+                .bind(proof.session_hash.as_slice())
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        for (token, scenario) in [("malformed", "malformed token"), (token, "replay")] {
+            let response = app
+                .clone()
+                .oneshot(post(BROWSER_ORIGIN, &csrf, token, &cookie))
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::NOT_FOUND,
+                "{lang} {scenario}"
+            );
+        }
+        let accepted: bool =
+            sqlx::query_scalar("SELECT accepted_at IS NOT NULL FROM staff_invitations WHERE id=$1")
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert!(accepted);
+        let roles: Vec<Uuid> =
+            sqlx::query_scalar("SELECT role_id FROM account_roles WHERE account_id=$1")
+                .bind(recipient)
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        assert_eq!(roles, [support]);
+        let audits: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT actor FROM audit_log WHERE target=$1 AND action='rbac.invitation.accepted'",
+        )
+        .bind(id.to_string())
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(audits, [recipient]);
+    }
     db.close().await;
 }
 

@@ -233,20 +233,13 @@ impl Notice {
 }
 
 pub(super) fn acceptance_router(pool: PgPool) -> Router {
-    let mut layer = SessionLayer::new(pool.clone());
-    layer.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
-        .ok()
-        .map(|origin| origin.trim_end_matches('/').to_owned())
-        .into_iter()
-        .collect();
-    let csrf = layer.csrf.clone();
+    // The portal applies the shared public CSRF policy after merging this router.
     Router::new()
         .route("/{lang}/staff-invitation", get(confirm).post(accept))
         .route_layer(middleware::from_fn_with_state(
-            layer,
+            SessionLayer::new(pool.clone()),
             oteryn_web::session::middleware,
         ))
-        .route_layer(Extension(csrf))
         .route_layer(middleware::map_response(invitation_headers))
         .with_state(pool)
 }
