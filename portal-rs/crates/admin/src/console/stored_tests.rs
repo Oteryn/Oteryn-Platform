@@ -1008,7 +1008,65 @@ async fn game_staff_access_respects_console_and_platform_permissions()
 
     let flags = access::Flags { console: true };
     let control = control::Config { enabled: true };
+    let store = control::Store::new(pool.clone(), control);
+    store
+        .register_agent(&control::AgentHello {
+            agent_id: "review-agent".into(),
+            build: "test-build".into(),
+            catalog_digest: vec![1; 32],
+            advertised_operations: vec![control::AdvertisedOperation {
+                operation: "staff.ban".into(),
+                operation_version: 1,
+                kind: control::Kind::Command,
+            }],
+            served_worlds: vec!["review-world".into()],
+            served_nodes: vec![],
+            owner_epoch: 1,
+        })
+        .await?;
+    let requester = Uuid::now_v7();
+    let digest = "a".repeat(64);
+    let oversized_digest = "b".repeat(64);
+    for (preview_digest, count, marker) in [
+        (&digest, 1, "visible-effect"),
+        (&oversized_digest, 101, "oversized-effect"),
+    ] {
+        let request = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO admin_control_requests
+             (request_id,admin_operation_id,operation,operation_version,kind,target,params,params_digest,
+              dry_run,risk_class,actor,reason,approvals,issued_at,expires_at,nonce,signer_key_id,
+              canonical_envelope,signature,status,agent_id,delivered_at)
+             VALUES ($1,$1,'staff.ban',1,'command',$2,'{}',$3,true,'R4',$4,'{}','[]',
+                     now(),now()+interval '5 minutes',$5,'test-key',$6,$7,'succeeded','review-agent',now())",
+        )
+        .bind(request)
+        .bind(json!({"world_id":"review-world", "account_ref":Uuid::now_v7()}))
+        .bind(vec![0_u8; 32])
+        .bind(requester)
+        .bind(vec![0_u8; 16])
+        .bind(vec![0_u8])
+        .bind(vec![0_u8; 64])
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO admin_control_previews
+             (id,requester,operation,permission,intent_digest,preview_digest,preview,reason)
+             VALUES ($1,$2,'staff.ban',$3,$4,$4,$5,'{}')",
+        )
+        .bind(request)
+        .bind(requester)
+        .bind(Permission::for_staff_operation(control::catalog::StaffOperation::Ban).as_str())
+        .bind(preview_digest)
+        .bind(json!({
+            "digest": preview_digest,
+            "effects": vec![json!({"aggregate":"sanction","id":marker}); count],
+        }))
+        .execute(&pool)
+        .await?;
+    }
     for (role, expected_console, expected_platform) in [
+        ("game_support", StatusCode::OK, StatusCode::FORBIDDEN),
         ("game_master_senior", StatusCode::OK, StatusCode::FORBIDDEN),
         ("platform_admin", StatusCode::OK, StatusCode::OK),
     ] {
@@ -1064,6 +1122,7 @@ async fn game_staff_access_respects_console_and_platform_permissions()
             ("/admin/console/audit", expected_console),
             ("/admin/roles", expected_platform),
             ("/admin/console/access", expected_platform),
+            ("/admin/console/approvals", expected_platform),
         ] {
             let response = app
                 .clone()
@@ -1074,6 +1133,35 @@ async fn game_staff_access_respects_console_and_platform_permissions()
                 )
                 .await?;
             assert_eq!(response.status(), expected, "{role} GET {path}");
+        }
+        for lang in ["en", "pl"] {
+            for area in ["players", "audit"] {
+                let html =
+                    browser_get(&app, "", &format!("/admin/console/{area}?lang={lang}")).await?;
+                assert_eq!(
+                    html.contains(&format!("/admin/console/approvals?lang={lang}")),
+                    expected_platform == StatusCode::OK,
+                    "{role} GET {area} ({lang})",
+                );
+            }
+        }
+        if role == "platform_admin" {
+            let path = "/admin/console/approvals?lang=en";
+            assert!(!browser_get(&app, "", path).await?.contains(&digest));
+            sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_master_senior'")
+                .bind(actor).execute(&pool).await?;
+            let html = browser_get(&app, "", path).await?;
+            assert!(html.contains(&digest) && html.contains("visible-effect"));
+            assert!(html.contains(&oversized_digest) && html.contains("Unavailable"));
+            assert!(!html.contains("oversized-effect"));
+
+            sqlx::query(
+                "UPDATE admin_control_agents SET served_worlds='{}' WHERE agent_id='review-agent'",
+            )
+            .execute(&pool)
+            .await?;
+            let html = browser_get(&app, "", path).await?;
+            assert!(!html.contains(&digest) && !html.contains(&oversized_digest));
         }
     }
     pool.close().await;
