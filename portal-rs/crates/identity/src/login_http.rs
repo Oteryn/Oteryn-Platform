@@ -197,7 +197,7 @@ async fn show(
         if staff.is_some() {
             return staff_host::return_after_login(&session).await;
         }
-        return Ok(login_destination(language, target));
+        return signed_in_return(language, &session, target).await;
     }
     let failed = session
         .get(LOGIN_FAILED)
@@ -289,7 +289,7 @@ async fn submit(
         if staff.is_some() {
             return staff_host::return_after_login(&session).await;
         }
-        return Ok(login_destination(language, target));
+        return signed_in_return(language, &session, target).await;
     }
     let email = input.email.clone();
     let account = login::authenticate_authorized(&pool, input).await;
@@ -534,16 +534,20 @@ impl LoginAttempt {
         self,
         session: &BrowserSession,
     ) -> Result<Option<String>, StatusCode> {
-        let Some(id) = self.native_login else {
-            return Ok(None);
-        };
-        session
-            .native_login_target(id)
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-            .filter(|target| login::authorize_return(target))
-            .map(Some)
-            .ok_or(StatusCode::BAD_REQUEST)
+        match self.resolve(session).await? {
+            Some(attempt) if attempt.step_up.is_some() => Err(StatusCode::SERVICE_UNAVAILABLE),
+            attempt => Ok(attempt.map(|attempt| attempt.target)),
+        }
+    }
+
+    pub(crate) async fn resolve(
+        self,
+        session: &BrowserSession,
+    ) -> Result<Option<session::NativeLogin>, StatusCode> {
+        match self.native_login {
+            Some(id) => session.checked_native_login(id).await.map(Some),
+            None => Ok(None),
+        }
     }
 
     pub(crate) fn query(self) -> String {
@@ -552,16 +556,45 @@ impl LoginAttempt {
     }
 }
 
-/// Clear the legacy return even when the submitted form selected its own attempt.
+/// Resolve the native selection before considering a separate pending checkout.
+pub(crate) async fn selected_return(
+    session: &BrowserSession,
+    target: Option<String>,
+) -> Result<Option<String>, sqlx::Error> {
+    match target {
+        Some(target) => {
+            session.clear_native_login_return(&target).await?;
+            Ok(Some(target))
+        }
+        None => take_return(session).await,
+    }
+}
+
 pub(crate) async fn complete_return(
     language: Language,
     session: &BrowserSession,
     target: Option<String>,
 ) -> Result<Response, StatusCode> {
-    let fallback = take_return(session)
+    let target = selected_return(session, target)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(login_destination(language, target.or(fallback)))
+    Ok(login_destination(language, target))
+}
+
+pub(crate) async fn signed_in_return(
+    language: Language,
+    session: &BrowserSession,
+    target: Option<String>,
+) -> Result<Response, StatusCode> {
+    let target = match target {
+        Some(target) => Some(target),
+        None => session
+            .take_signed_in_return(oteryn_payments::coin::CHECKOUT_PATH)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            .filter(|target| oteryn_payments::coin::is_checkout_return(target)),
+    };
+    Ok(login_destination(language, target))
 }
 
 pub(crate) fn login_destination(language: Language, target: Option<String>) -> Response {

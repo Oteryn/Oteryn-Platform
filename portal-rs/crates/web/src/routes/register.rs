@@ -7,7 +7,7 @@ use crate::{
 use askama::Template;
 use axum::{
     Extension, Router,
-    extract::{ConnectInfo, RawForm, State, rejection::RawFormRejection},
+    extract::{ConnectInfo, Query, RawForm, State, rejection::RawFormRejection},
     http::StatusCode,
     response::{IntoResponse, Redirect, Response},
     routing::get,
@@ -47,6 +47,7 @@ struct RegisterPage {
     character: Option<CharacterPage>,
     character_invalid: bool,
     turnstile: Widget,
+    native_query: String,
 }
 impl RegisterPage {
     fn text(&self, key: &str) -> String {
@@ -149,11 +150,35 @@ type RegisterSettings = (
     Option<Extension<AccountOverview>>,
 );
 
+#[derive(Clone, Copy, serde::Deserialize)]
+struct NativeSelection {
+    native_login: Option<sqlx::types::Uuid>,
+}
+
+impl NativeSelection {
+    fn query(self) -> String {
+        self.native_login
+            .map_or_else(String::new, |id| format!("?native_login={id}"))
+    }
+
+    async fn target(self, session: &BrowserSession) -> Result<Option<String>, StatusCode> {
+        let Some(id) = self.native_login else {
+            return Ok(None);
+        };
+        let attempt = session.checked_native_login(id).await?;
+        if attempt.step_up.is_some() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        Ok(Some(attempt.target))
+    }
+}
+
 async fn show(
     State(state): State<AppState>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     config: RegisterSettings,
+    Query(native): Query<NativeSelection>,
     nonce: Option<Extension<CspNonce>>,
     verifier: Option<Extension<Verifier>>,
 ) -> Result<Response, StatusCode> {
@@ -163,7 +188,7 @@ async fn show(
         false,
         language.code(),
     );
-    show_form(state, language, session, config, turnstile).await
+    show_form(state, language, session, config, turnstile, native).await
 }
 
 async fn show_form(
@@ -172,10 +197,12 @@ async fn show_form(
     session: BrowserSession,
     (value, settings, overview): RegisterSettings,
     turnstile: Widget,
+    native: NativeSelection,
 ) -> Result<Response, StatusCode> {
     if turnstile.error.is_empty() && session.account_id().await.is_some() {
         return Ok(signed_in_destination(language, overview));
     }
+    native.target(&session).await?;
     let config = value.map(|Extension(config)| config).unwrap_or_default();
     if config
         .check_publication(&state.db, language.code())
@@ -213,6 +240,7 @@ async fn show_form(
         character,
         character_invalid: false,
         turnstile,
+        native_query: native.query(),
     };
     let mut response = render_form(&page);
     if !page.turnstile.error.is_empty() && response.status() == StatusCode::OK {
@@ -241,7 +269,7 @@ async fn submit(
         axum::http::HeaderMap,
         Option<Extension<ConnectInfo<SocketAddr>>>,
     ),
-    config: RegisterSettings,
+    (config, Query(native)): (RegisterSettings, Query<NativeSelection>),
     (nonce, verifier, rejection): TurnstileForm,
     form: Result<RawForm, RawFormRejection>,
 ) -> Result<Response, StatusCode> {
@@ -253,7 +281,7 @@ async fn submit(
         language.code(),
     );
     if rejected {
-        return show_form(state, language, session, config, turnstile).await;
+        return show_form(state, language, session, config, turnstile, native).await;
     }
     let (value, settings, overview) = config;
     // Registration starts an identity; it must never replace an authenticated
@@ -278,6 +306,7 @@ async fn submit(
     {
         return Ok(error.response(language, false));
     }
+    let native_target = native.target(&session).await?;
     let config = value.map(|Extension(config)| config).unwrap_or_default();
     if config
         .check_publication(&state.db, language.code())
@@ -315,6 +344,7 @@ async fn submit(
         character,
         character_invalid: false,
         turnstile,
+        native_query: native.query(),
     };
 
     if page.errors.is_empty() {
@@ -327,17 +357,33 @@ async fn submit(
                         &page.config,
                         page.lang,
                         source,
-                        &settings,
-                        selection,
+                        (&settings, selection),
+                        (&session, native_target.as_deref()),
                     )
                     .await
                 }
                 None => Err(character::Error::InvalidCharacter),
             },
-            None => register::register(&state.db, input, &page.config, page.lang, Some(source))
+            None => {
+                let session = session.clone();
+                register::register_with(
+                    &state.db,
+                    input,
+                    &page.config,
+                    page.lang,
+                    Some(source),
+                    move |tx, account| {
+                        Box::pin(async move {
+                            session
+                                .record_native_signup(tx, account, native_target.as_deref())
+                                .await?;
+                            Ok(())
+                        })
+                    },
+                )
                 .await
                 .map(|_| ())
-                .map_err(Into::into),
+            }
         };
         match result {
             Ok(()) => {

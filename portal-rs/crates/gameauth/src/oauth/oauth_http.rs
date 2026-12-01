@@ -4,7 +4,7 @@ use askama::Template;
 use axum::{
     Extension, Form, Json, Router,
     extract::{OriginalUri, Query, State},
-    http::{StatusCode, Uri, header},
+    http::{StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
@@ -187,11 +187,12 @@ fn texts(language: &str, scope: &str) -> Result<[String; 5], Error> {
     }
     output.try_into().map_err(|_| Error::Unavailable)
 }
-/// A validated anonymous OAuth request that the web session adapter can retain.
+/// A validated OAuth request that the web session adapter can retain.
 #[derive(Clone)]
 pub struct PendingLogin {
     pub id: Uuid,
     pub target: String,
+    pub step_up: Option<Uuid>,
 }
 impl std::fmt::Debug for PendingLogin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -200,7 +201,7 @@ impl std::fmt::Debug for PendingLogin {
 }
 
 /// The existing sign-in page; the language is one of the two fixed site prefixes.
-fn sign_in(browser: &Browser, uri: Option<&Uri>) -> Response {
+fn sign_in(browser: &Browser, target: &str) -> Response {
     if !browser.login_enabled {
         return response(Error::Unavailable);
     }
@@ -209,21 +210,15 @@ fn sign_in(browser: &Browser, uri: Option<&Uri>) -> Response {
     } else {
         "/pl/login"
     };
-    let Some(uri) = uri else {
-        return no_store(Redirect::to(path).into_response());
-    };
-    let Some(target) = uri
-        .path_and_query()
-        .map(|value| value.as_str())
-        .filter(|t| t.len() <= 8192)
-    else {
+    if target.len() > 8192 {
         return response(Error::InvalidRequest);
-    };
+    }
     let id = Uuid::now_v7();
     let mut response = no_store(Redirect::to(&format!("{path}?native_login={id}")).into_response());
     response.extensions_mut().insert(PendingLogin {
         id,
         target: target.to_owned(),
+        step_up: browser.account,
     });
     response
 }
@@ -248,7 +243,10 @@ async fn show(
         return refused(&state, browser.account, Error::InvalidRequest).await;
     }
     let Some(account) = browser.account else {
-        return sign_in(&browser, Some(&uri));
+        return sign_in(
+            &browser,
+            uri.path_and_query().map_or("", |value| value.as_str()),
+        );
     };
     let mfa = mfa_proven(mfa, account);
     let login_browser = browser.clone();
@@ -282,7 +280,10 @@ async fn show(
     .await;
     match result {
         Ok(Some(response)) => no_store(response),
-        Ok(None) => sign_in(&login_browser, None),
+        Ok(None) => sign_in(
+            &login_browser,
+            uri.path_and_query().map_or("", |value| value.as_str()),
+        ),
         Err(e) => refused(&state, Some(account), e).await,
     }
 }
@@ -338,7 +339,20 @@ async fn consent(
             return refused(&state, Some(account), Error::InvalidGrant).await;
         };
         match approve_browser(&state.pool, &state.config, account, &proof, &request).await {
-            Ok(None) => return sign_in(&browser, None),
+            Ok(None) => {
+                let query = url::form_urlencoded::Serializer::new(String::new())
+                    .extend_pairs([
+                        ("response_type", &request.response_type),
+                        ("client_id", &request.client_id),
+                        ("redirect_uri", &request.redirect_uri),
+                        ("scope", &request.scope),
+                        ("state", &request.state),
+                        ("code_challenge", &request.code_challenge),
+                        ("code_challenge_method", &request.code_challenge_method),
+                    ])
+                    .finish();
+                return sign_in(&browser, &format!("/oauth/authorize?{query}"));
+            }
             Ok(Some(code)) => {
                 redirect
                     .query_pairs_mut()
@@ -589,7 +603,10 @@ async fn show_challenge(
         return refused(&state, browser.account, Error::InvalidRequest).await;
     };
     let Some(account) = browser.account else {
-        return sign_in(&browser, Some(&uri));
+        return sign_in(
+            &browser,
+            uri.path_and_query().map_or("", |value| value.as_str()),
+        );
     };
     let Some(Extension(proof)) = proof else {
         return refused(&state, Some(account), Error::InvalidRequest).await;

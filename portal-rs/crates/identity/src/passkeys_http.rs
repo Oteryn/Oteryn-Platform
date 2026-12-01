@@ -388,8 +388,7 @@ async fn end_authenticate(
         .await
         .map_err(|_| Error::Refused)?;
     let mut result = serde_json::json!({"ok":true});
-    let fallback = crate::login_http::take_return(session).await?;
-    if let Some(target) = target.or(fallback) {
+    if let Some(target) = crate::login_http::selected_return(session, target).await? {
         result["location"] = target.into();
     }
     Ok(result)

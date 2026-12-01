@@ -905,10 +905,14 @@ async fn r2_mfa_rotation_preserves_cookie_against_concurrent_verification() -> T
     mfa.set(SessionKey::new("discard"), &true).await?;
     let mut data = serde_json::Map::new();
     data.insert("mfa_pending".into(), "pending fixture".into());
-    rotate_anonymous(&mfa, data.clone()).await?;
+    rotate_for_mfa(&mfa, data.clone(), None).await?;
     assert_ne!(mfa.identity_hash().await, Some(previous));
-    assert!(rotate_anonymous(&another_login, data).await.is_err());
-    assert!(!logout_for_verification(&verification, Uuid::now_v7()).await?);
+    assert!(rotate_for_mfa(&another_login, data, None).await.is_err());
+    assert!(
+        logout_for_verification(&verification, Uuid::now_v7())
+            .await?
+            .is_none()
+    );
     assert!(verification.inner.lock().await.cookie.is_none());
     assert_eq!(
         mfa.get(SessionKey::<String>::new("mfa_pending"))

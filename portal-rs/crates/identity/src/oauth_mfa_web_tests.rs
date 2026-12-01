@@ -102,9 +102,28 @@ async fn flow(db: &Database) -> Result {
             app.clone().oneshot(approve(cookie)?).await?,
         ] {
             assert_eq!(response.status(), StatusCode::SEE_OTHER);
-            assert_eq!(
-                response.headers().get(header::LOCATION).ok_or("location")?,
-                "/en/login"
+            let location = response.headers()[header::LOCATION].to_str()?;
+            let selector = location
+                .strip_prefix("/en/login?native_login=")
+                .ok_or("MFA login selector")?;
+            let bound: (String, String) = sqlx::query_as(
+                "SELECT attempt->>'target', attempt->>'step_up' FROM web_sessions,
+                 jsonb_array_elements(data->'native_login_attempts') AS attempt
+                 WHERE account_id IS NULL AND attempt->>'id'=$1",
+            )
+            .bind(selector)
+            .fetch_one(&db.pool)
+            .await?;
+            assert_eq!(bound.0, show("")?.uri().to_string());
+            assert_eq!(bound.1, owner.to_string());
+            assert!(
+                response
+                    .headers()
+                    .get_all(header::SET_COOKIE)
+                    .iter()
+                    .any(|value| value
+                        .to_str()
+                        .is_ok_and(|value| value.starts_with("__Host-oteryn_native_")))
             );
         }
     }

@@ -1046,7 +1046,12 @@ async fn native_login_attempts_child() -> TestResult {
             .oneshot(request("GET", &action, &guest, "")?)
             .await?;
         assert_eq!(form.status(), StatusCode::OK);
-        assert!(body(form).await?.contains(&format!("action=\"{action}\"")));
+        let html = body(form).await?;
+        assert!(html.contains(&format!("action=\"{action}\"")));
+        assert!(html.contains(&format!(
+            "href=\"{}\"",
+            action.replace("/login?", "/register?")
+        )));
         actions.push(action);
     }
     assert_ne!(actions[0], actions[1]);
@@ -1096,6 +1101,7 @@ async fn native_login_attempts_child() -> TestResult {
     assert_eq!(signed_in.headers()[header::LOCATION], first_target);
     let authenticated = cookie(&signed_in)?;
     let resumed_second = app
+        .clone()
         .oneshot(request("GET", &actions[1], &authenticated, "")?)
         .await?;
     assert_eq!(resumed_second.status(), StatusCode::FOUND);
@@ -1105,6 +1111,87 @@ async fn native_login_attempts_child() -> TestResult {
             .fetch_one(&db.pool)
             .await?,
         account
+    );
+    let wallet = app
+        .clone()
+        .oneshot(request("GET", "/en/login", &authenticated, "")?)
+        .await?;
+    assert_eq!(wallet.status(), StatusCode::FOUND);
+    assert_eq!(wallet.headers()[header::LOCATION], checkout);
+    let consumed = app
+        .clone()
+        .oneshot(request("GET", "/en/login", &authenticated, "")?)
+        .await?;
+    assert_eq!(consumed.headers()[header::LOCATION], "/en/");
+
+    // Both initial requests were sent before either response supplied a session.
+    let mut first = request("GET", &first_target, "", "")?;
+    let mut second = request("GET", &second_target, "", "")?;
+    for req in [&mut first, &mut second] {
+        req.headers_mut()
+            .insert(header::ACCEPT_LANGUAGE, "en".parse()?);
+    }
+    let (first, second) = tokio::join!(app.clone().oneshot(first), app.clone().oneshot(second));
+    let (first, second) = (first?, second?);
+    assert_eq!(first.status(), StatusCode::SEE_OTHER);
+    assert_eq!(second.status(), StatusCode::SEE_OTHER);
+    let first_login = first.headers()[header::LOCATION].to_str()?;
+    let second_login = second.headers()[header::LOCATION].to_str()?;
+    let latest = cookie(&second)?;
+    let proof = first
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|cookie| cookie.to_str().ok())
+        .find(|cookie| cookie.starts_with("__Host-oteryn_native_"))
+        .ok_or("first attempt proof")?
+        .split(';')
+        .next()
+        .ok_or("proof cookie value")?;
+    let tampered = format!(
+        "{latest}; {}",
+        proof.replace(
+            proof.rsplit_once('.').ok_or("proof secret")?.1,
+            &"a".repeat(64),
+        )
+    );
+    let refused = app
+        .clone()
+        .oneshot(request("GET", first_login, &tampered, "")?)
+        .await?;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    let jar = format!("{latest}; {proof}");
+    let form = app
+        .clone()
+        .oneshot(request("GET", first_login, &jar, "")?)
+        .await?;
+    assert_eq!(form.status(), StatusCode::OK);
+    let html = body(form).await?;
+    let csrf = self::csrf(&html)?;
+    let signed = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            first_login,
+            &jar,
+            &format!("_csrf={csrf}&{password}"),
+        )?)
+        .await?;
+    assert_eq!(signed.headers()[header::LOCATION], first_target);
+    let signed_cookie = cookie(&signed)?;
+    let second_form = app
+        .clone()
+        .oneshot(request("GET", second_login, &signed_cookie, "")?)
+        .await?;
+    assert_eq!(second_form.headers()[header::LOCATION], second_target);
+    let legacy: Option<String> = sqlx::query_scalar(
+        "SELECT data->>'oauth_return' FROM web_sessions WHERE id_hash=sha256(convert_to($1,'UTF8'))",
+    ).bind(cookie(&first)?.split_once('=').ok_or("first session cookie")?.1)
+        .fetch_one(&db.pool).await?;
+    assert_eq!(
+        legacy.as_deref(),
+        Some(first_target.as_str()),
+        "the rollback binary reads oauth_return"
     );
     db.close().await
 }
