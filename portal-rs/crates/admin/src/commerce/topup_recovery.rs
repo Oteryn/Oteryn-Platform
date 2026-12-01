@@ -21,9 +21,9 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 const RETRY_ATTEMPTS: i32 = 3;
-// outbox.max_attempts has a schema limit of 100. Retain the attempt number
-// because the worker also uses it as the lease generation.
-const MAX_ATTEMPTS: i32 = 100;
+// The attempt number also fences worker leases. Stop only when no higher
+// generation fits in the outbox integer column.
+const LAST_ATTEMPT: i32 = i32::MAX;
 const PAGE_SIZE: usize = 50;
 
 pub(super) fn enabled(flags: Flags) -> bool {
@@ -84,7 +84,7 @@ pub(super) async fn list(
         .bind(after.unwrap_or(Uuid::nil()))
         .bind(actor)
         .bind(Option::<Uuid>::None)
-        .bind(MAX_ATTEMPTS)
+        .bind(LAST_ATTEMPT)
         .bind(PAGE_SIZE as i64 + 1)
         .fetch_all(pool)
         .await?;
@@ -102,7 +102,7 @@ async fn candidate(db: &mut PgConnection, actor: Uuid, intent: Uuid) -> Result<C
         .bind(Uuid::nil())
         .bind(actor)
         .bind(intent)
-        .bind(MAX_ATTEMPTS)
+        .bind(LAST_ATTEMPT)
         .bind(1_i64)
         .fetch_optional(db)
         .await?
@@ -147,7 +147,7 @@ async fn requeue_in<A: rbac::AccountStateReader, E: Effects>(
     if !valid_id(intent)
         || !valid_id(input.checkout)
         || !valid_id(input.job)
-        || !(1..MAX_ATTEMPTS).contains(&input.attempts)
+        || !(1..LAST_ATTEMPT).contains(&input.attempts)
         || !(10..=500).contains(&note.chars().count())
         || note.contains('\0')
     {
@@ -208,7 +208,7 @@ async fn requeue_in<A: rbac::AccountStateReader, E: Effects>(
     {
         return Err(Error::Conflict);
     }
-    let max_attempts = (current.attempts + RETRY_ATTEMPTS).min(MAX_ATTEMPTS);
+    let max_attempts = current.attempts.saturating_add(RETRY_ATTEMPTS);
     sqlx::query(
         "UPDATE outbox SET state='pending', max_attempts=$2, run_after=now(), updated_at=now()
          WHERE id=$1",

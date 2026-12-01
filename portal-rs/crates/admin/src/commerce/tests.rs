@@ -152,6 +152,9 @@ impl Harness {
         Self::with_connections(8).await
     }
     async fn with_connections(maximum: u32) -> Option<Self> {
+        Self::with_migration(maximum, None).await
+    }
+    async fn with_migration(maximum: u32, version: Option<i64>) -> Option<Self> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("Skipping PostgreSQL commerce test: PORTAL_TEST_DATABASE_URL is unset");
             return None;
@@ -175,7 +178,10 @@ impl Harness {
             .connect(&url)
             .await
             .unwrap();
-        oteryn_db::migrate(&pool).await.unwrap();
+        match version {
+            Some(version) => oteryn_db::MIGRATOR.run_to(version, &pool).await.unwrap(),
+            None => oteryn_db::migrate(&pool).await.unwrap(),
+        }
         let actor = Uuid::now_v7();
         let second = Uuid::now_v7();
         let target = Uuid::now_v7();
@@ -2569,40 +2575,60 @@ async fn credited_topup_blocks_refund() {
 #[tokio::test]
 async fn provider_refusal_is_terminal() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
-    let Some(h) = Harness::new().await else {
-        return;
-    };
-    let (operation, payment) = queued_refund(&h).await;
-    let adapter = h.effects().payments;
-    sqlx::query("INSERT INTO outbox(kind,payload,idempotency_key,state) VALUES('wallet.top_up',jsonb_build_object('intent_id',$1::uuid),$2,'dead')")
-        .bind(payment).bind(payment.to_string()).execute(&h.pool).await.unwrap();
-    let provider = RefundStub {
-        refuse: true,
-        ..Default::default()
-    };
-    adapter
-        .deliver_refund_with(&provider, &h.pool, operation)
+    // A new fallback job must not inherit a staff-granted lifetime ceiling.
+    for (attempts, max_attempts, fresh_budget) in [(0, 5, 5), (103, 103, 100)] {
+        let Some(h) = Harness::new().await else {
+            return;
+        };
+        let (operation, payment) = queued_refund(&h).await;
+        let adapter = h.effects().payments;
+        sqlx::query(
+            "INSERT INTO outbox(kind,payload,idempotency_key,state,attempts,max_attempts)
+                 VALUES('wallet.top_up',jsonb_build_object('intent_id',$1::uuid),$2,'dead',$3,$4)",
+        )
+        .bind(payment)
+        .bind(payment.to_string())
+        .bind(attempts)
+        .bind(max_attempts)
+        .execute(&h.pool)
         .await
         .unwrap();
-    adapter
-        .deliver_refund_with(&provider, &h.pool, operation)
-        .await
-        .unwrap();
-    assert_eq!(
-        provider.keys(),
-        vec![payment],
-        "terminal refusal was retried"
-    );
-    let outcome: Option<String> =
-        sqlx::query_scalar("SELECT result->>'refund_outcome' FROM commerce_operations WHERE id=$1")
-            .bind(operation)
-            .fetch_one(&h.pool)
+        let provider = RefundStub {
+            refuse: true,
+            ..Default::default()
+        };
+        adapter
+            .deliver_refund_with(&provider, &h.pool, operation)
             .await
             .unwrap();
-    assert_eq!(outcome.as_deref(), Some("refused"));
-    let retries: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox WHERE kind='wallet.top_up' AND state='pending' AND payload->>'intent_id'=$1").bind(payment.to_string()).fetch_one(&h.pool).await.unwrap();
-    assert_eq!(retries, 1);
-    h.close().await;
+        adapter
+            .deliver_refund_with(&provider, &h.pool, operation)
+            .await
+            .unwrap();
+        assert_eq!(
+            provider.keys(),
+            vec![payment],
+            "terminal refusal was retried"
+        );
+        let outcome: Option<String> = sqlx::query_scalar(
+            "SELECT result->>'refund_outcome' FROM commerce_operations WHERE id=$1",
+        )
+        .bind(operation)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        assert_eq!(outcome.as_deref(), Some("refused"));
+        let retries: Vec<(i32, i32)> = sqlx::query_as(
+            "SELECT attempts,max_attempts FROM outbox
+         WHERE kind='wallet.top_up' AND state='pending' AND payload->>'intent_id'=$1",
+        )
+        .bind(payment.to_string())
+        .fetch_all(&h.pool)
+        .await
+        .unwrap();
+        assert_eq!(retries, [(0, fresh_budget)]);
+        h.close().await;
+    }
 }
 
 #[tokio::test]
@@ -3918,6 +3944,211 @@ async fn pg_reconciliation_requeues_exhausted_browser_topup()
     let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
     assert!(!html.contains(&action));
     assert!(oteryn_db::outbox::claim(&h.pool, 1, 60).await?.is_empty());
+    h.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pg_reconciliation_recovers_browser_topup_at_attempt_limit()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let h = Harness::with_migration(8, Some(20261203101000))
+        .await
+        .ok_or("PostgreSQL required")?;
+    let intent = Uuid::now_v7();
+    sqlx::query(
+        "WITH paid AS (
+            INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+            VALUES($1,$2,'test','top-up-at-limit',149,'EUR','succeeded')
+            RETURNING id,account_id,amount,currency
+        )
+        INSERT INTO invoices(id,intent_id,account_id,amount,currency)
+        SELECT uuidv7(),id,account_id,amount,currency FROM paid",
+    )
+    .bind(intent)
+    .bind(h.target)
+    .execute(&h.pool)
+    .await?;
+    let checkout: Uuid = sqlx::query_scalar(
+        "INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency,payment_intent_id)
+         VALUES(uuidv7(),$1,'legacy',25,149,'EUR',$2) RETURNING operation_id",
+    )
+    .bind(h.target)
+    .bind(intent)
+    .fetch_one(&h.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO outbox(kind,payload,idempotency_key,attempts,max_attempts)
+         VALUES('wallet.top_up',jsonb_build_object('intent_id',$1::uuid,'account_id',$2::uuid,
+             'amount',149,'currency','EUR'),$1::text,99,100)",
+    )
+    .bind(intent)
+    .bind(h.target)
+    .execute(&h.pool)
+    .await?;
+    let [expired] = oteryn_db::outbox::claim(&h.pool, 1, 60)
+        .await?
+        .try_into()
+        .map_err(|_| "expected the original job's final claim")?;
+    assert_eq!(expired.attempts, 100);
+    sqlx::query("UPDATE outbox SET leased_until=now() WHERE id=$1")
+        .bind(expired.id)
+        .execute(&h.pool)
+        .await?;
+    assert!(oteryn_db::outbox::claim(&h.pool, 1, 60).await?.is_empty());
+    oteryn_db::migrate(&h.pool).await?;
+
+    let make_app = |wallet, payments| {
+        router(
+            h.pool.clone(),
+            crate::web::PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            Session(h.actor, h.pool.clone()),
+            Authority(h.pool.clone()),
+            h.effects(),
+            Flags {
+                wallet,
+                payments,
+                refunds: false,
+                ..flags()
+            },
+        )
+    };
+    let review = "/admin/commerce/reconciliation";
+    let action = format!("{review}/{intent}/retry-top-up");
+    let detail = format!("/admin/commerce?intent={intent}#payment-qualification");
+    let get = |path: &str, locale: &str| {
+        HttpRequest::get(path)
+            .header("host", "staff.test")
+            .header("accept-language", locale)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let staff = make_app(true, true);
+    for (locale, retry, detail_state) in [
+        ("en", "Retry wallet delivery", "Stopped after retries"),
+        (
+            "pl",
+            "Ponów dostarczenie do portfela",
+            "Zatrzymano po ponowieniach",
+        ),
+    ] {
+        let response = staff.clone().oneshot(get(review, locale)).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+        assert!(
+            html.contains(&action),
+            "retry form missing at attempt 100 ({locale})"
+        );
+        assert!(html.contains(r#"name="attempts" value="100""#));
+        assert!(html.contains(retry));
+        assert!(html.contains(&detail), "qualification detail link missing");
+        let response = staff
+            .clone()
+            .oneshot(get(&format!("/admin/commerce?intent={intent}"), locale))
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+        assert!(html.contains(detail_state));
+        assert!(html.contains(&format!(r#"href="{review}""#)));
+    }
+
+    let (cookie, csrf) = login(staff.clone()).await;
+    let post = |attempts: &str, csrf: &str| {
+        HttpRequest::post(&action)
+            .header("host", "staff.test")
+            .header("origin", "https://staff.test")
+            .header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "_csrf={csrf}&checkout={checkout}&job={}&attempts={attempts}&note=Verified+payment+delivery",
+                expired.id
+            )))
+            .unwrap()
+    };
+    for (wallet, payments) in [(false, true), (true, false)] {
+        let disabled = make_app(wallet, payments);
+        let response = disabled
+            .clone()
+            .oneshot(get(if payments { review } else { "/admin/commerce" }, "en"))
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+        assert!(!html.contains("exhausted-top-ups"));
+        if !payments {
+            assert!(!html.contains(review));
+        }
+        assert_eq!(
+            disabled.oneshot(post("100", &csrf)).await?.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    for (attempts, token, status) in [
+        ("100", "bad", StatusCode::FORBIDDEN),
+        ("99", csrf.as_str(), StatusCode::CONFLICT),
+        (
+            "2147483648",
+            csrf.as_str(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        assert_eq!(
+            staff.clone().oneshot(post(attempts, token)).await?.status(),
+            status
+        );
+    }
+
+    let response = staff.clone().oneshot(post("100", &csrf)).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()["location"], review);
+    assert_eq!(
+        staff.clone().oneshot(post("100", &csrf)).await?.status(),
+        StatusCode::CONFLICT
+    );
+    let result: (String, i32, i32, String, String) = sqlx::query_as(
+        "SELECT state,attempts,max_attempts,idempotency_key,payload::text FROM outbox WHERE id=$1",
+    )
+    .bind(expired.id)
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(
+        result,
+        (
+            "pending".into(),
+            100,
+            103,
+            intent.to_string(),
+            expired.payload.clone()
+        )
+    );
+
+    let [retried] = oteryn_db::outbox::claim(&h.pool, 1, 60)
+        .await?
+        .try_into()
+        .map_err(|_| "expected the recovered job to be claimable")?;
+    assert_eq!((retried.id, retried.attempts), (expired.id, 101));
+    assert!(!oteryn_db::outbox::renew(&h.pool, &expired, 60).await?);
+    assert!(!oteryn_db::outbox::finish(&h.pool, &expired, None, false).await?);
+    assert!(oteryn_db::outbox::finish(&h.pool, &retried, None, false).await?);
+    let response = staff.clone().oneshot(get(review, "pl")).await?;
+    let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+    assert!(!html.contains(&action));
+    let response = staff
+        .oneshot(get(&format!("/admin/commerce?intent={intent}"), "en"))
+        .await?;
+    let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+    assert!(html.contains("<dt>Wallet delivery job</dt><dd>Completed</dd>"));
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action='wallet.top_up.requeued'
+           AND actor=$1 AND target=$2 AND before->>'attempts'='100' AND after->>'max_attempts'='103'",
+    )
+    .bind(h.actor)
+    .bind(intent.to_string())
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(audits, 1);
     h.close().await;
     Ok(())
 }

@@ -540,8 +540,9 @@ async fn refuse_refund(
     sqlx::query("UPDATE commerce_operations SET result=result || jsonb_build_object('refund_outcome','refused'::text,'queued',false),updated_at=now() WHERE id=$1")
         .bind(operation).execute(&mut *tx).await?;
     // The original job can be dead or finishing its final attempt. A fresh
-    // delivery uses the same intent key in the wallet ledger.
-    sqlx::query("INSERT INTO outbox(kind,payload,idempotency_key,max_attempts) SELECT kind,payload,$2,max_attempts FROM outbox WHERE kind='wallet.top_up' AND idempotency_key=$1 AND state<>'done' ON CONFLICT(kind,idempotency_key) DO NOTHING")
+    // delivery uses the same intent key in the wallet ledger. An extended
+    // ceiling on the original job includes its spent attempts.
+    sqlx::query("INSERT INTO outbox(kind,payload,idempotency_key,max_attempts) SELECT kind,payload,$2,LEAST(max_attempts,100) FROM outbox WHERE kind='wallet.top_up' AND idempotency_key=$1 AND state<>'done' ON CONFLICT(kind,idempotency_key) DO NOTHING")
         .bind(intent.to_string()).bind(format!("refund-refused:{operation}")).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())
