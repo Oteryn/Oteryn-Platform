@@ -1,3 +1,4 @@
+import { staffLogin } from '../staff-login.mjs';
 import { expect, test } from '@playwright/test';
 import { TOTP } from 'otpauth';
 import { query } from '../staff-rbac-helpers.mjs';
@@ -27,7 +28,7 @@ export async function exerciseConsole(request, locale, token, definition, accoun
       });
       try {
         expect(response.status(), 'crates/admin/src/console/mod.rs:765').toBe(allowed ? 503 : anonymous ? 303 : 403);
-        if (anonymous) expect(response.headers().location).toBe('/login');
+        if (anonymous) expect(response.headers().location).toBe(staffLogin('POST', '/console'));
         if (before) {
           const outerDenial = definition.role && !definition.permissions.includes('admin.access');
           await verifyRefusal(before, outerDenial ? ['admin.access.denied'] : []);
@@ -48,7 +49,7 @@ export async function exerciseConsole(request, locale, token, definition, accoun
     });
     try {
       expect(response.status(), 'crates/admin/src/console/players.rs:337').toBe(allowed || anonymous ? 303 : 403);
-      if (anonymous) expect(response.headers().location).toBe('/login');
+      if (anonymous) expect(response.headers().location).toBe(staffLogin('POST', '/console'));
       if (allowed) {
         const location = new URL(response.headers().location, origin);
         expect(location.pathname).toBe(searchPath);
@@ -74,7 +75,7 @@ export async function exerciseConsole(request, locale, token, definition, accoun
     });
     try {
       expect(response.status(), source).toBe(authorized ? 200 : anonymous ? 303 : 403);
-      if (anonymous) expect(response.headers().location).toBe('/login');
+      if (anonymous) expect(response.headers().location).toBe(staffLogin('POST', '/console'));
       if (before) await verifyRefusal(before, definition.role ? ['admin.access.denied'] : []);
       if (authorized) {
         expect((await query("SELECT 1 FROM audit_log WHERE actor=$1 AND action='admin.control.totp.verified'",

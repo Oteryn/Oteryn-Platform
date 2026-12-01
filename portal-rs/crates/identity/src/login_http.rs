@@ -31,7 +31,7 @@ pub fn configured_router(pool: PgPool) -> Router {
         .into_iter()
         .collect();
     if let Ok(host) = std::env::var("OTERYN_ADMIN_HOST")
-        && let Ok(authority) = host.parse::<axum::http::uri::Authority>()
+        && let Some(authority) = oteryn_web::staff_host::canonical_authority(&host)
     {
         sessions
             .csrf

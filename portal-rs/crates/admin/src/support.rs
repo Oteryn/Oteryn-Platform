@@ -479,6 +479,8 @@ pub struct CharacterEnforcement {
     pub character_id: Uuid,
     pub profile: EnforcementProfile,
     pub outcome: EnforcementOutcome,
+    pub confirmed: crate::console::enforcement::StateLabel,
+    pub managed_by_console: bool,
 }
 
 #[derive(Debug, Clone)]

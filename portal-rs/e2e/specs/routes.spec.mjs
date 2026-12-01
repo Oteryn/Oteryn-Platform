@@ -7,22 +7,43 @@ const rows=JSON.parse(fs.readFileSync(new URL('../route-expectations.json',impor
 export const sample=(route,lang)=>route.replaceAll('{lang}',lang).replaceAll('{kind}',route.includes('stats/rankings')?'yesterday':route.includes('rankings')?'experience':'items').replaceAll('{tab}','experience').replaceAll('{slug}',route.startsWith('/admin/pages/')?'rules':'missing-e2e').replaceAll('{action}','approve').replace(/\{(?:floor|zoom|x|y)\}/g,'0').replace(/\{(?:name|slug|key|family|channel|filename|\*target|\*rest)\}/g,'missing-e2e').replace(/\{[^}]+\}/g,'019a541b-a000-7000-8000-000000000001');
 // One test per route: let the shards split this file by test, not as one block.
 test.describe.configure({mode:'parallel'});
-let cookies,account,staffCookies;
-test.beforeAll(async({browser},info)=>{
- const context=await browser.newContext({ignoreHTTPSErrors:true,baseURL:process.env.PORTAL_E2E_ORIGIN||'https://localhost:18443',locale:info.project.metadata.locale,viewport:info.project.use.viewport});
- const page=await context.newPage();account=await register(page,info.project.metadata.locale);await login(page,info.project.metadata.locale,account);cookies=await context.cookies();await context.close();
-});
-for(const row of rows)test(row.case??`route ${row.crate} ${row.route}`,async({page,context,browser},info)=>{
+const seen = new Set();
+for (const row of rows) {
+  const title = row.case ?? `route ${row.crate} ${row.route}`;
+  if (seen.has(title)) throw new Error('Duplicate route expectation: ' + title);
+  seen.add(title);
+  test(title, async ({browser, browserDiagnostics}, info) => {
+    const {additionalChecks, ...expected} = row;
+    for (const check of [expected, ...(additionalChecks ?? [])]) {
+      await test.step(`${check.method} as ${check.actor}`, async () => {
+        const context = await browser.newContext({
+          baseURL: process.env.PORTAL_E2E_ORIGIN || 'https://localhost:18443',
+          locale: info.project.metadata.locale,
+          viewport: info.project.use.viewport,
+          ignoreHTTPSErrors: true,
+        });
+        browserDiagnostics(context);
+        try {
+          await verify({crate: row.crate, route: row.route, ...check}, await context.newPage(), info);
+        } finally {
+          await context.close();
+        }
+      });
+    }
+  });
+}
+
+async function verify(row, page, info) {
  const lang=info.project.metadata.locale;
- if(row.actor==='staff') {
-   if (!staffCookies) {
-     await seededStaff(page, lang, 'platform_admin');
-     staffCookies = await context.cookies();
-   } else {
-     await context.addCookies(staffCookies);
-   }
- }else await context.addCookies(cookies);
- let target=sample(row.route,lang);
+ const gmRoute=row.actor==='game_master_senior';
+ const account=row.actor==='staff'||gmRoute
+   ? await seededStaff(page, lang, gmRoute ? row.actor : 'platform_admin')
+   : await register(page,lang);
+ if(row.actor!=='staff'&&!gmRoute) await login(page,lang,account);
+ const disabled=row.disabled && process.env[row.disabled.flag]==='false';
+ const expectedStatus=disabled ? row.disabled.status : row.status;
+ let target=sample(row.route,lang)+(gmRoute?`?lang=${lang}`:'');
+ const redirect = disabled ? undefined : row.redirect;
  if (row.route==='/admin/control/step-up' && row.method==='GET') {
    expect((await page.request.get(target)).status()).toBe(422);
    target+='?request_id=019a541b-a000-7000-8000-000000000001';
@@ -69,7 +90,7 @@ for(const row of rows)test(row.case??`route ${row.crate} ${row.route}`,async({pa
  if(expectedStatus===503)expect(response.headers()['cache-control']).toContain('no-store');
  documentPath=new URL(response.url()).pathname;
  if (row.method === 'GET' && (row.exactPath || (row.actor === 'staff' || gmRoute))) {
-   expect(documentPath, 'terminal route').toBe(new URL(row.redirect ? sample(row.redirect, lang) : target, response.url()).pathname);
+   expect(documentPath, 'terminal route').toBe(new URL(redirect ? sample(redirect, lang) : target, response.url()).pathname);
  }
  const text=await response.text();
  if(row.method==='GET'&&response.headers()['content-type']?.startsWith('text/html')&&/<html[\s>]/i.test(text)) {
@@ -103,4 +124,4 @@ for(const row of rows)test(row.case??`route ${row.crate} ${row.route}`,async({pa
  }
  expect(errors).toEqual([]);
  await info.attach('route-coverage',{body:JSON.stringify({route:row.route,crate:row.crate,actor:row.actor,method:row.method,status:response.status(),reason:row.reason}),contentType:'application/json'});
-});
+}

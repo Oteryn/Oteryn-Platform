@@ -313,7 +313,6 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             // module routes on the same paths never overlap with them.
             let app = app.merge(oteryn_web::seo::router(seo));
             let app = app.merge(oteryn_admin::console::configured_router(db.clone())?);
-            let app = app.merge(oteryn_admin::web::configured_router(db.clone())?);
             let staff_confirmation = credentials_http::staff_confirmation_routes(db.clone());
             let app = if staff_confirmation.has_routes() {
                 app.merge(oteryn_admin::web::configured_guard(
@@ -335,6 +334,22 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_admin::console::access::configured_router(
                 db.clone(),
             )?);
+            let app = if internal_configuration.enforcement_browser_available()
+                && internal_tls::Config::from_env()?.is_some()
+            {
+                let enforcement =
+                    oteryn_support::sanctions::enforcement::configured_browser(db.clone(), true)?;
+                if enforcement.has_routes() {
+                    app.merge(enforcement).layer(axum::Extension(
+                        oteryn_admin::console::enforcement::BrowserEnabled,
+                    ))
+                } else {
+                    app
+                }
+            } else {
+                app
+            };
+            let app = app.merge(oteryn_admin::web::configured_router(db.clone())?);
             let app = app.merge(oteryn_payments::account::configured_router(db.clone()));
             let app = app.merge(coin_purchases::configured_router(db.clone()));
             let app = app.merge(oteryn_atlas::web::configured_router(db.clone()));

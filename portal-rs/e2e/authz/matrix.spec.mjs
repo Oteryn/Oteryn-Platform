@@ -1,3 +1,4 @@
+import { staffLogin } from '../staff-login.mjs';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import https from 'node:https';
@@ -29,8 +30,8 @@ test('route sample GET /healthz', async ({ request }) => {
 const privateRoutes = routes.filter(route => route.registrations.some(row => row.refusal)
   && route.listener === 'admission');
 const isolatedIngressRoutes = routes.filter(({ listener }) => ['bazaar', 'closure', 'league'].includes(listener));
-const listenerHealth = routes.filter(({ listener, method }) =>
-  ['gateway', 'admission'].includes(listener) && ['GET', 'HEAD'].includes(method));
+const listenerHealth = routes.filter(({ listener, method, path }) =>
+  (listener === 'gateway' || (listener === 'admission' && path === '/health')) && ['GET', 'HEAD'].includes(method));
 const browserRoutes = [
   ...[
     '/admin', '/admin/roles', '/admin/announcements', '/admin/announcements/create',
@@ -115,7 +116,7 @@ test.describe('browser authorization', () => {
             const status = refusal?.status ?? (allowed ? (mutation ? 303 : 200) : (anonymous ? 303 : 403));
             expect(response.status(), refusal?.source ?? `${method} ${path}`).toBe(status);
             if (method === 'HEAD') expect((await response.body()).length).toBe(0);
-            if (status === 303) expect(response.headers().location).toBe(allowed ? path : '/login');
+            if (status === 303) expect(response.headers().location).toBe(allowed ? path : staffLogin(method, path));
             if (before) {
               const denialActions = guard.kind === 'staff' && definition.role ? ['admin.access.denied'] : [];
               assertRefusalState(before, await db.snapshot(sessionHash), denialActions);

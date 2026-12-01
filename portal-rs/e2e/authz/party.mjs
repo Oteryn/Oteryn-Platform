@@ -1,3 +1,4 @@
+import { staffLogin } from '../staff-login.mjs';
 import { expect, test } from '@playwright/test';
 import { query } from '../staff-rbac-helpers.mjs';
 
@@ -55,7 +56,7 @@ export async function exerciseParty(request, locale, token, accountId, definitio
         const policy = index === 0 ? 'crates/community/src/party/party_store.rs:59' : source;
         expect(response.status(), policy).toBe(status);
         if (before) await verifyRefusal(before, staff && definition.role ? ['admin.access.denied'] : []);
-        if (staff && !accountId) expect(response.headers().location).toBe('/login');
+        if (staff && !accountId) expect(response.headers().location).toBe(staffLogin(method, target));
         if (allowed && index === 1) {
           expect((await query('SELECT 1 FROM pd_party_reports WHERE post_id=$1 AND account_id=$2',
             [other.id, accountId])).length).toBe(1);

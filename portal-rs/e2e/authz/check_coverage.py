@@ -60,7 +60,7 @@ for listener,m,p in routes:
     protected_private = listener in {'internal', 'admission'} and any(
         item.get('refusal') for item in r['registrations'])
     isolated_private = listener in {'bazaar', 'closure', 'league'}
-    health = listener in {'gateway', 'admission'} and m in {'GET', 'HEAD'}
+    health = (listener == 'gateway' or (listener == 'admission' and p == '/health')) and m in {'GET', 'HEAD'}
     if protected_private or isolated_private or health:
         add(listener,m,p,'matrix-protocol')
 src=(root/'protected.spec.mjs').read_text()
@@ -129,6 +129,20 @@ for method in ('GET', 'HEAD'):
     add('public', method, '/wiki/{slug}', 'wiki')
 for path in ('/{locale}/account/bazaar/sell', '/{locale}/account/bazaar/{listing}/bids'):
     add('public', 'POST', path, 'bazaar')
+for case in json.loads((root / 'browser-boundaries.json').read_text()):
+    method, path = case['method'], case['path']
+    if method not in {'GET', 'POST', 'DELETE'}:
+        raise ValueError(f'Unsupported browser probe method: {method}')
+    key = ('public', method, path)
+    if key in covered or (*key, case.get('profile')) in covered_profiles:
+        raise ValueError(f'Duplicate browser probe: {key}')
+    for actor in ('guest', 'player') if method == 'GET' else ('guest', 'player', 'noCsrf'):
+        if type(case.get(actor)) is not int or not 200 <= case[actor] <= 599:
+            raise ValueError(f'Browser probe needs an exact {actor} status: {key}')
+    add(*key, 'browser-boundaries', case.get('profile'))
+    if method == 'GET':
+        add('public', 'HEAD', path, 'browser-boundaries', case.get('profile'))
+
 for r in limits:
     if not r['reason'].strip() or not valid_source(r['source']):
         raise ValueError(f"Invalid local limitation: {r['method']} {r['path']}")

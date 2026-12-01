@@ -66,6 +66,7 @@ character_sanction = Save character sanction
 character-sanction-title = Character enforcement
 character_id = Target character UUID
 platform-decision = Platform decision
+game-confirmed-state = Confirmed Game state
 platform-local = Platform only · Not enforced in Game
 game-pending = Awaiting Game confirmation
 game-confirmed = Decision confirmed by Game

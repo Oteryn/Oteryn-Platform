@@ -1,3 +1,4 @@
+import { staffLogin } from '../staff-login.mjs';
 import { mirrorHead } from './head.mjs';
 import { randomBytes } from 'node:crypto';
 import { expect, test } from '@playwright/test';
@@ -42,7 +43,7 @@ export async function exercisePublication(request, locale, token, definition, ro
       });
       try {
         expect(response.status(), source).toBe(allowed || anonymous ? 303 : 403);
-        if (anonymous) expect(response.headers().location).toBe('/login');
+        if (anonymous) expect(response.headers().location).toBe(staffLogin(method, target));
         if (before) {
           const outer = world ? guard.all.slice(0, 2) : guard.all;
           const denial = definition.role && !outer.every(permission => definition.permissions.includes(permission));
@@ -120,7 +121,7 @@ async function playerCommands({ request, token, definition, path, guard, source,
       try {
         const anonymous = definition.key === 'anonymous';
         expect(response.status(), `${source} ${action}`).toBe(allowed || anonymous ? 303 : 403);
-        if (anonymous) expect(response.headers().location).toBe('/login');
+        if (anonymous) expect(response.headers().location).toBe(staffLogin('POST', path));
         if (before) {
           await verifyRefusal(before, definition.role && !definition.permissions.includes('admin.access')
             ? ['admin.access.denied'] : []);
@@ -186,7 +187,7 @@ export async function exerciseStaffActions(request, token, definition, routes, s
       try {
         expect(response.status(), source).toBe(allowed ? mutation ? 303 : 200 : anonymous ? 303 : 403);
         if (!mutation) await mirrorHead(request, path, url, response);
-        if (anonymous) expect(response.headers().location).toBe('/login');
+        if (anonymous) expect(response.headers().location).toBe(staffLogin(method, url));
         if (before) {
           const audit = definition.role && (!players || !permitted('admin.access'));
           await verifyRefusal(before, audit ? ['admin.access.denied'] : []);

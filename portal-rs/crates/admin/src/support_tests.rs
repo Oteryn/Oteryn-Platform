@@ -215,6 +215,8 @@ impl Backend for TestBackend {
                 character_id: Uuid::now_v7(),
                 profile: EnforcementProfile::Mute,
                 outcome,
+                confirmed: crate::console::enforcement::StateLabel::Unconfirmed,
+                managed_by_console: false,
             }),
         ))
     }
@@ -436,6 +438,8 @@ async fn postgres_support_atomic_audit_and_refusal() {
         .await
         .unwrap();
     let actor = Uuid::now_v7();
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'fixture','active','en',now())")
+        .bind(actor).bind(format!("{actor}@support-test.invalid")).execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO account_roles (account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'").bind(actor).execute(&pool).await.unwrap();
     let auth = Authorizer::new(pool.clone(), Active);
     let backend = TestBackend::default();

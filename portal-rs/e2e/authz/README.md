@@ -121,8 +121,10 @@ origin and direct listener use the same hostname and different ports.
 
 ## Executable coverage
 
-The inventory contains 1,036 listener, path, and method entries. Public browser
-cases use 19 actors. Explicit HEAD requests check the same authorization
+The inventory keys each method and path by listener. The public listener
+serves anonymous, account, and staff routes. The guard on each registration
+describes its required authority. Public browser cases use 19 actors.
+Explicit HEAD requests check the same authorization
 outcome as GET and assert an empty body. The fallback profile separately
 exercises all nine standard methods on the unavailable checkout registration,
 including GET and POST.
@@ -130,6 +132,12 @@ Bazaar item cases are keyed by the startup profile. The unavailable profile and
 the Game-backed browser profile have their own cases. The generic qualified item
 router is an embedding API with no Portal startup mount, recorded separately in
 the local limitations.
+
+The [browser boundary cases](browser-boundaries.json) check exact statuses
+and redirect locations for guest and account requests. Write cases also use
+a signed-in session without CSRF. The local harness adds a matched-route
+response header so a fallback response cannot be mistaken for a mounted
+route. The metrics cases use a disposable local bearer token.
 
 The transport handshake is checked once on each private listener per project.
 The HTTP probes present CA-valid peers and check exact route outcomes.

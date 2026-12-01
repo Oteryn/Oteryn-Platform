@@ -1109,7 +1109,12 @@ struct Page {
 }
 impl Page {
     fn has_panel_link(&self, href: &str) -> bool {
-        self.navigation.iter().any(|link| link.url == href)
+        self.navigation.iter().any(|link| {
+            link.url
+                .split_once('?')
+                .map_or(link.url.as_str(), |(path, _)| path)
+                == href
+        })
     }
 
     fn text(&self, key: &str) -> String {
@@ -1512,7 +1517,16 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         reason_assignment: tr("role-reason-assignment"),
         reason_label: tr("role-reason"),
         step_up_label: tr("role-step-up"),
-        navigation: registry.links(PanelKind::Admin, lang, |_| true),
+        navigation: registry
+            .links(PanelKind::Admin, lang, |_| true)
+            .into_iter()
+            .map(|mut link| {
+                if link.url == "/admin/roles" {
+                    link.url = format!("/admin/roles?lang={lang}");
+                }
+                link
+            })
+            .collect(),
         errors_label,
         client_build_link,
         world_daily_link,
@@ -1672,20 +1686,10 @@ async fn change<I: StaffSession, A: AccountStateReader + 'static>(
     if let Err(error) = staff_actions::verify_session(context, csrf) {
         return error.response(chrome);
     }
-    let reason = match staff_actions::validated_code(&form.reason, &[staff_actions::ROLE_REASON]) {
-        Ok(reason) => reason,
-        Err(error) => return error.response(chrome),
-    };
     let guard = staff_actions::Guard {
         actor: context,
         authority: &authority,
         csrf,
-    };
-    let grant_action = staff_actions::Action {
-        permission: Permission::GrantRoles,
-        reason,
-        reason_codes: &[staff_actions::ROLE_REASON],
-        step_up: staff_actions::StepUp::RecentPassword,
     };
     let result = match form.action.as_str() {
         "request-grant" | "approve-grant" if grant_flag.is_none() => {
@@ -1701,7 +1705,15 @@ async fn change<I: StaffSession, A: AccountStateReader + 'static>(
                 .approve_privileged_grant(context, form.grant_request, form.version)
                 .await
         }
-        "create" | "set-permissions" => {
+        "create" | "create-grant-role" | "set-permissions" => {
+            let reason = if form.reason.trim().is_empty() {
+                None
+            } else {
+                match staff_actions::validated_code(&form.reason, &[staff_actions::ROLE_REASON]) {
+                    Ok(reason) => Some(reason),
+                    Err(error) => return error.response(chrome),
+                }
+            };
             let permissions: Result<Vec<Permission>, _> = form
                 .permissions
                 .split(|c: char| c.is_whitespace() || c == ',')
@@ -1711,6 +1723,12 @@ async fn change<I: StaffSession, A: AccountStateReader + 'static>(
             let Ok(permissions) = permissions else {
                 return invalid();
             };
+            if form.action != "set-permissions"
+                && (form.action == "create-grant-role")
+                    != permissions.contains(&Permission::GrantRoles)
+            {
+                return StatusCode::FORBIDDEN.into_response();
+            }
             let change = if form.action == "set-permissions" {
                 if form.role.is_nil() {
                     return invalid();
@@ -1743,6 +1761,12 @@ async fn change<I: StaffSession, A: AccountStateReader + 'static>(
             if form.account.is_nil() || form.role.is_nil() {
                 return invalid();
             }
+            let grant_action = staff_actions::Action {
+                permission: Permission::GrantRoles,
+                reason: &form.reason,
+                reason_codes: &[staff_actions::ROLE_REASON],
+                step_up: staff_actions::StepUp::RecentPassword,
+            };
             use staff_actions::AuditChange;
             let auth = s.auth.clone();
             let result = staff_actions::run(
@@ -1771,7 +1795,14 @@ async fn change<I: StaffSession, A: AccountStateReader + 'static>(
                 result => staff_action_response(&s.pool, context.account, result, chrome).await,
             };
         }
-        "revoke" => revoke(&s, context, form.account, form.role, reason).await,
+        "revoke" => {
+            let reason =
+                match staff_actions::validated_code(&form.reason, &[staff_actions::ROLE_REASON]) {
+                    Ok(reason) => reason,
+                    Err(error) => return error.response(chrome),
+                };
+            revoke(&s, context, form.account, form.role, reason).await
+        }
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
     match result {
@@ -1782,6 +1813,7 @@ async fn change<I: StaffSession, A: AccountStateReader + 'static>(
         },
         Err(Error::InvalidInput | Error::RoleNotFound) => StatusCode::BAD_REQUEST.into_response(),
         Err(Error::Conflict) => StatusCode::CONFLICT.into_response(),
+        Err(Error::ReasonRequired) => staff_actions::Error::Invalid.response(chrome),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }

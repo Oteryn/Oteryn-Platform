@@ -1,3 +1,4 @@
+import { staffLogin } from '../staff-login.mjs';
 import { mirrorHead } from './head.mjs';
 import { randomUUID } from 'node:crypto';
 import { expect, test } from '@playwright/test';
@@ -38,7 +39,7 @@ export async function exerciseCalendar(request, token, definition, routes, snaps
       try {
         expect(response.status(), source).toBe(allowed ? form ? 303 : 200 : anonymous ? 303 : 403);
         if (method === 'GET') await mirrorHead(request, pattern, target, response);
-        if (anonymous) expect(response.headers().location).toBe('/login');
+        if (anonymous) expect(response.headers().location).toBe(staffLogin(method, target));
         if (before) await verifyRefusal(before, definition.role ? ['admin.access.denied'] : []);
         return allowed;
       } finally {

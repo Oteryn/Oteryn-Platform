@@ -319,7 +319,7 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
                     &mut tx,
                     context.account,
                     &request,
-                    "commerce.submitted",
+                    "commerce.requested",
                     Value::Null,
                     json!({"pending": pending, "review": review, "result": result}),
                 )

@@ -321,6 +321,8 @@ pub enum Error {
     Denied,
     #[error("invalid authorization input")]
     InvalidInput,
+    #[error("a staff reason is required")]
+    ReasonRequired,
     #[error("role not found")]
     RoleNotFound,
     #[error("role change conflicts with existing state")]

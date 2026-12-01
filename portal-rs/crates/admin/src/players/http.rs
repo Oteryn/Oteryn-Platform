@@ -519,11 +519,27 @@ async fn change<A: AccountStateReader, I: Accounts>(
     ),
     Path(id): Path<Uuid>,
     headers: HeaderMap,
-    Form(form): Form<Action>,
+    form: Result<Form<Action>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, Error> {
+    let lang = oteryn_web::negotiate(&headers);
+    let form = match form {
+        Ok(Form(form)) => form,
+        Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
+            return Ok((error.status(), lang.text("error-422-description")).into_response());
+        }
+        Err(error) => return Ok(error.into_response()),
+    };
     let mut location = format!("/admin/players/{id}");
     if form.action == "note" && form.submission.is_none() {
-        s.note(context, id, &form.body).await?;
+        match s.note(context, id, &form.body).await {
+            Ok(()) => {}
+            Err(Error::BadInput) => {
+                return Ok(
+                    (StatusCode::BAD_REQUEST, lang.text("error-400-description")).into_response(),
+                );
+            }
+            Err(error) => return Err(error),
+        }
         return Ok(Redirect::to(&location).into_response());
     }
     if let Some(field) = edits::Field::parse(&form.action) {

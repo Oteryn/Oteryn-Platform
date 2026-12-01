@@ -1,3 +1,4 @@
+import { staffLogin } from '../staff-login.mjs';
 import {uuid7} from '../staff-commerce-helpers.mjs';
 import {test,expect} from '../fixtures.mjs';
 import {csrfRejected,register,submit,waitForLoginBudget} from '../helpers.mjs';
@@ -38,7 +39,7 @@ test('senior GM role assignment, MFA, and cold console journey', async ({browser
         ? 'Twój adres e-mail został zweryfikowany.' : 'Your e-mail has been verified.');
       const response = await get('/admin');
       expect(response.status()).toBe(303);
-      expect(response.headers().location).toBe('/login');
+      expect(response.headers().location).toBe(staffLogin('GET', '/admin'));
       return account;
     });
 
@@ -158,7 +159,7 @@ test('senior GM role assignment, MFA, and cold console journey', async ({browser
         expect((await requestForm(admin.page, endpoint, form, tokens.admin)).status(), op.operation).toBe(403);
         const anonymous = await requestForm(tokens.anonymousPage, endpoint, form, tokens.anonymous);
         expect(anonymous.status()).toBe(303);
-        expect(anonymous.headers().location).toBe('/login');
+        expect(anonymous.headers().location).toBe(staffLogin('POST', endpoint));
         for (const invalid of [{agent:'bad/agent'}, {target:'bad/target'}, {lang:'invalid'}]) {
           expect((await send(invalid)).status(), `${op.operation} ${Object.keys(invalid)[0]}`).toBe(400);
         }
@@ -177,7 +178,7 @@ test('senior GM role assignment, MFA, and cold console journey', async ({browser
       expect((await requestForm(admin.page, endpoint, search, tokens.admin)).status()).toBe(403);
       const anonymous = await requestForm(tokens.anonymousPage, endpoint, search, tokens.anonymous);
       expect(anonymous.status()).toBe(303);
-      expect(anonymous.headers().location).toBe('/login');
+      expect(anonymous.headers().location).toBe(staffLogin('POST', endpoint));
       expect((await requestForm(page, endpoint, {...search, q:'!'}, tokens.gm)).status()).toBe(400);
       expect((await requestForm(page, endpoint, {...search, lang:'invalid'}, tokens.gm)).status()).toBe(400);
       const result = await requestForm(page, endpoint, search, tokens.gm);

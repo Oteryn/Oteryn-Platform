@@ -463,7 +463,7 @@ test('GM applies, replaces and revokes MUTE and JAIL through Game receipts', asy
     const decisions = await query(
       `SELECT d.operation_id,d.decision_revision::integer,d.intent,d.profile,d.character_id,
               s.account_id,s.status,a.owner_id,n.kind,n.reason_code,n.revoked
-       FROM support_enforcement_decisions d
+       FROM support_character_enforcement_decisions d
        JOIN sanctions s ON s.id=d.sanction_id
        JOIN support_appeal_workflows a ON a.sanction_id=s.id
        JOIN support_sanction_export_revisions n

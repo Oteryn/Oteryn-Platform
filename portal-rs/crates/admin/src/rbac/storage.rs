@@ -65,8 +65,15 @@ impl<A: AccountStateReader> Authorizer<A> {
         request_id: Uuid,
         change: Change<'_>,
     ) -> Result<Option<Uuid>, Error> {
-        self.change_impl(context, request_id, change, false, true, "role_maintenance")
-            .await
+        self.change_impl(
+            context,
+            request_id,
+            change,
+            false,
+            true,
+            Some("role_maintenance"),
+        )
+        .await
     }
 
     /// Browser role edits cannot bypass privileged-grant approval or alter the
@@ -81,7 +88,7 @@ impl<A: AccountStateReader> Authorizer<A> {
             context,
             request_id,
             change,
-            crate::staff_actions::ROLE_REASON,
+            Some(crate::staff_actions::ROLE_REASON),
             false,
         )
         .await
@@ -92,7 +99,7 @@ impl<A: AccountStateReader> Authorizer<A> {
         context: CheckContext,
         request_id: Uuid,
         change: Change<'_>,
-        reason: &'static str,
+        reason: Option<&'static str>,
         grant_confirmation: bool,
     ) -> Result<Option<Uuid>, Error> {
         self.change_impl(
@@ -127,7 +134,7 @@ impl<A: AccountStateReader> Authorizer<A> {
         change: Change<'_>,
         panel: bool,
         grant_confirmation: bool,
-        reason: &'static str,
+        reason: Option<&'static str>,
     ) -> Result<Option<Uuid>, Error> {
         if request_id.is_nil() {
             return Err(Error::InvalidInput);
@@ -191,6 +198,20 @@ impl<A: AccountStateReader> Authorizer<A> {
                 validate_key(key)?;
                 validate_permissions(permissions)?;
                 restrict_analytics(key, false, permissions)?;
+                if panel && permissions.contains(&Permission::GrantRoles) {
+                    if !grant_confirmation {
+                        return Err(Error::Denied);
+                    }
+                    self.check_in(&mut tx, context, Permission::GrantRoles)
+                        .await?;
+                    if !crate::staff_actions::recent_password_in(&mut tx, context).await? {
+                        return Err(Error::Denied);
+                    }
+                    require_recent = true;
+                }
+                if panel && reason.is_none() {
+                    return Err(Error::ReasonRequired);
+                }
                 let role: Uuid = sqlx::query_scalar(
                     "INSERT INTO roles (key) VALUES ($1) ON CONFLICT (key) DO NOTHING RETURNING id",
                 )
@@ -228,6 +249,12 @@ impl<A: AccountStateReader> Authorizer<A> {
                 if escalates_grant {
                     self.check_in(&mut tx, context, Permission::GrantRoles)
                         .await?;
+                    if !crate::staff_actions::recent_password_in(&mut tx, context).await? {
+                        return Err(Error::Denied);
+                    }
+                    if panel && reason.is_none() {
+                        return Err(Error::ReasonRequired);
+                    }
                 }
                 require_recent = escalates_grant;
                 let after = permission_ids(permissions);
@@ -295,7 +322,7 @@ impl<A: AccountStateReader> Authorizer<A> {
                 before,
                 after,
             },
-            Some(reason),
+            reason,
         )
         .await?;
         self.check_in(&mut tx, context, Permission::ManageRoles)

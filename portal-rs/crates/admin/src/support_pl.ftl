@@ -66,6 +66,7 @@ character_sanction = Zapisz karę dla postaci
 character-sanction-title = Kary dla postaci
 character_id = UUID postaci gracza
 platform-decision = Decyzja platformy
+game-confirmed-state = Stan potwierdzony przez grę
 platform-local = Tylko na platformie · Kara nie jest egzekwowana w grze
 game-pending = Oczekiwanie na potwierdzenie z gry
 game-confirmed = Decyzja potwierdzona przez grę

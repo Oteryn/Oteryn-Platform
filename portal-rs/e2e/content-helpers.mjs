@@ -1,3 +1,4 @@
+import { staffLogin } from './staff-login.mjs';
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
@@ -130,7 +131,7 @@ export async function refuse({anonymous, player, support}, path, method = 'GET',
    { form: { ...form, _csrf: csrf } };
   const response = await request(subject.page, path, method, status,
    method === 'GET' ? {} : payload);
-  if (status === 303) expect(response.headers().location).toBe('/login');
+  if (status === 303) expect(response.headers().location).toBe(staffLogin(method, path));
  }));
 }
 export const png = {

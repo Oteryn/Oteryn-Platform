@@ -250,6 +250,11 @@ def path_variants(files, file, source, position, path, handler):
         return [(direct, handler, permission)]
     if re.fullmatch(r'(?:\w+::)*[A-Z][A-Z0-9_]*', path):
         return [(resolve(path), handler, "@Enforcement" if group == "admin/src/support_web.rs" else None)]
+    if group == "web/src/entry_points.rs" and "{code}" in path:
+        template = strings(path)[0]
+        languages = re.findall(r'Language::(\w+)', section(before, r'for lang in \[([^\]]+)\]'))
+        return [(template.replace("{code}", lang.lower()).replace("{{", "{").replace("}}", "}"),
+                 handler, None) for lang in languages]
     if file == "bin/oteryn-portal/src/game_routes.rs":
         if path == "path" and handler.startswith("post_service(sessions"):
             session_file = "crates/playerdata/src/sessions.rs"
@@ -413,7 +418,7 @@ def expand_format(template, handler, loop, resolve, source, before):
             values = [label for family, label in values if family in families]
         elif variable.isupper():
             values = [resolve(variable)]
-        elif variable in {"prefix", "lang"}:
+        elif variable in {"prefix", "lang", "platform"}:
             # The houses loop adds an iterator modifier before its body.
             array = re.search(rf'for {variable} in \[([^\]]+)\]', before)
             values = strings(array[1]) if array else [literal(v) for v in loop(variable)]
@@ -449,6 +454,10 @@ def guard_for(files, file, url, method, permission, permissions):
     """Resolve listener credentials and explicit staff router boundaries."""
     group = file.removeprefix("crates/")
     public = ("public", {"kind": "anonymous"})
+    if file == "bin/oteryn-portal/src/readiness.rs" and url != "/release/worker":
+        return "admission", {"kind": "anonymous"}
+    if group == "web/src/observability.rs" and url == "/metrics":
+        return "public", {"kind": "bearer"}
     if group == "gameauth/src/admission/http.rs":
         return ("admission", {"kind": "service-token"}) if url != "/health" else (
             "admission", {"kind": "anonymous"})
@@ -476,12 +485,26 @@ def guard_for(files, file, url, method, permission, permissions):
         return "public", {"kind": "provider-signature"}
 
     path = re.sub(r'^/(?:pl|en|\{lang(?:uage)?\}|\{locale\})(?=/)', '', url)
+    if group == "minigames/src/pass/operator.rs":
+        grants = section(files[file], r"const ACCESS:.*?= \[([^\]]+)\]")
+        return "public", {"kind": "staff", "all": strings(grants)}
+    if (group == "content/src/news/discussion/web.rs" and method == "post" and "/admin/" not in path
+            or group == "minigames/src/league/web.rs" and path.endswith("/prediction")):
+        return "public", {"kind": "logged-in"}
     if file == "bin/oteryn-portal/src/code_routes.rs" and path == "/shop/codes/redeem":
         return "public", {"kind": "logged-in"}
     if path.startswith(("/admin", "/console/")) or path == "/console":
         if group == "admin/src/analytics/web.rs":
-            required = ["Access"]
-            alternatives = ["AdminAnalyticsView", "GameAnalyticsRead"]
+            policy = section(files[file], r'async fn view_permission.*?\{(.*?)\n\}')
+            platform, game = policy.split("else if", 1)
+            return "public", {
+                "kind": "staff",
+                "all": [permissions["Access"]],
+                "anyAll": [
+                    [permissions[p] for p in re.findall(r'\.check\(context, Permission::(\w+)\)', branch)]
+                    for branch in (platform, game)
+                ],
+            }
         else:
             alternatives = []
             if permission and permission.startswith("@"):
@@ -700,7 +723,8 @@ def guard_for(files, file, url, method, permission, permissions):
         if "/passkeys/authenticate/" in path:
             return public
         return "public", {"kind": "logged-in"}
-    if path in ("/mfa", "/mfa/enroll", "/mfa/confirm", "/mfa/devices", "/logout"):
+    if path in ("/mfa", "/mfa/enroll", "/mfa/confirm", "/mfa/devices", "/mfa/manage",
+                "/mfa/native-devices", "/mfa/replace/confirm", "/logout"):
         return "public", {"kind": "logged-in"}
     if group == "forum/src/player.rs" and path in ("/forum/preferences", "/forum/actions/{action}"):
         return "public", {"kind": "logged-in"}
@@ -713,7 +737,8 @@ def guard_for(files, file, url, method, permission, permissions):
     if group == "gameauth/src/oauth/oauth_http.rs":
         return "public", {"kind": "oauth-grant" if path == "/oauth/token" else "logged-in"}
     if (group == "identity/src/email_change_http.rs" and path.startswith("/email-change/")
-            or group == "identity/src/account_lifecycle_http.rs" and path == "/unsubscribe"
+            or group == "identity/src/account_lifecycle_http.rs" and path in ("/unsubscribe", "/unsubscribe/confirm")
+            or path in ("/staff-invite", "/staff-invitation")
             or group == "web/src/routes/verify.rs" and path == "/verify-email"):
         return "public", {"kind": "signed-link"}
     return public
@@ -744,7 +769,7 @@ def refusal_for(files, listener, file, url):
             line = source.count(chr(10), 0, source.index(marker)) + 1
             refusal["wrongIdentity"] = dict(status=401, source=f"{peer_source}:{line}")
         return refusal
-    if listener == "admission" and url != "/health":
+    if listener == "admission" and file == "crates/gameauth/src/admission/http.rs" and url != "/health":
         marker = "credential.is_none() || !tokens.authenticates"
         status = 401
     elif url == "/__test/payments/webhook":
@@ -772,6 +797,11 @@ def inventory(files, permissions):
                 for method, dispatch in handlers(expression).items():
                     listener, guard = guard_for(files, file, url, dispatch, permission, permissions)
                     profile = None
+                    if (file == "crates/web/src/entry_points.rs" and
+                            url.split("/", 2)[-1] in {"start", "download"}):
+                        profile = "web-entry-embedding"
+                    if file == "crates/web/src/observability.rs" and url == "/metrics":
+                        profile = "metrics-token"
                     if file == "crates/payments/src/coin_http.rs" and url.startswith("/native-account/coin-checkout/"):
                         profile = "unavailable" if expression.startswith("any(") else "configured"
                         guard = {"kind": "anonymous" if profile == "unavailable" else "logged-in"}

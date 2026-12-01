@@ -1678,16 +1678,10 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
             .body(Body::from(fields(csrf)))
             .unwrap()
     };
-    let disabled_public_get = HttpRequest::get(format!("/en/account/characters/{c}/services"))
-        .header("cookie", format!("__Host-oteryn_session={token}"))
-        .body(Body::empty())
-        .unwrap();
+    let disabled = Services::new(db.pool.clone(), Settings::default());
     assert_eq!(
-        public_app
-            .clone()
-            .oneshot(disabled_public_get)
+        browser::show_with(&disabled, Some(a), &c.to_string(), "en", csrf.to_owned())
             .await
-            .unwrap()
             .status(),
         StatusCode::NOT_FOUND
     );
@@ -1710,7 +1704,7 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
             .await
             .unwrap()
             .status(),
-        StatusCode::NOT_FOUND
+        StatusCode::FORBIDDEN
     );
     assert_eq!(
         app.clone()
@@ -1732,7 +1726,7 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
             .await
             .unwrap()
             .status(),
-        StatusCode::NOT_FOUND
+        StatusCode::FORBIDDEN
     );
     assert_eq!(
         app.clone()

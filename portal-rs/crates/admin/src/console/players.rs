@@ -394,6 +394,7 @@ pub(crate) async fn page<B: Backend>(
     Extension(actor): Extension<CheckContext>,
     Extension(session): Extension<oteryn_web::session::BrowserSession>,
     headers: axum::http::HeaderMap,
+    enforcement: Option<Extension<super::enforcement::BrowserEnabled>>,
     Query(input): Query<Input>,
 ) -> Result<Response, Error> {
     if (input.q.is_some() || input.character.is_some()) && !super::trusted_navigation(&headers) {
@@ -418,6 +419,9 @@ pub(crate) async fn page<B: Backend>(
     let mut page = view(&scoped, actor, input).await?;
     if state.check(actor, "game.sanction.read").await.is_ok() {
         page.sanction_reviews = Some(tr(page.lang, "sanction-reviews"));
+        if enforcement.is_some() {
+            page.character_enforcement = Some(tr(page.lang, "character-enforcement"));
+        }
     }
     if page.search && state.backend.advertised("player.search").await {
         page.csrf = session.csrf_token().await?;

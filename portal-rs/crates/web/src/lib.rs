@@ -510,7 +510,7 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                  axum::Extension(session): axum::Extension<session::BrowserSession>,
                  axum::Extension(lang): axum::Extension<Language>,
                  readers: Option<axum::Extension<oteryn_characters::overview::Readers>>| async move {
-                    oteryn_characters::overview::show_with_readers(
+                    let mut response = oteryn_characters::overview::show_with_readers(
                         &state.db,
                         session.account_id().await,
                         lang.code(),
@@ -518,7 +518,12 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                         oteryn_characters::overview::configured_projection(),
                         readers.as_deref(),
                     )
-                    .await
+                    .await;
+                    response.headers_mut().insert(
+                        axum::http::header::CACHE_CONTROL,
+                        axum::http::HeaderValue::from_static("no-store"),
+                    );
+                    response
                 },
             ),
         )

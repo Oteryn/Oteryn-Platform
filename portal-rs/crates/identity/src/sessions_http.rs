@@ -426,6 +426,7 @@ pub fn delivery(
     }
     let notifications = oteryn_identity::sessions::security_notifications(pool)
         .map_err(|_| "security notifications unavailable")?;
+    std::env::var("OTERYN_SMTP_FROM")?;
     let sender =
         oteryn_notify::SmtpSender::configured().map_err(|_| "SMTP configuration invalid")?;
     Ok(Some(oteryn_notify::Delivery {

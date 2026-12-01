@@ -1,3 +1,4 @@
+import { staffLogin } from '../staff-login.mjs';
 import { expect, test } from '@playwright/test';
 import { query } from '../staff-rbac-helpers.mjs';
 import { seedBrowserAccount } from './actors.mjs';
@@ -37,7 +38,7 @@ export async function exerciseCommerce(request, locale, token, definition, route
       });
       try {
         expect(response.status(), source).toBe(allowed || anonymous ? 303 : 403);
-        if (anonymous) expect(response.headers().location).toBe('/login');
+        if (anonymous) expect(response.headers().location).toBe(staffLogin(method, targetPath));
         if (before) {
           const outerDenial = definition.role && !guard.all.every(permitted);
           // A denied command logs its refusal after the panel admits the actor.

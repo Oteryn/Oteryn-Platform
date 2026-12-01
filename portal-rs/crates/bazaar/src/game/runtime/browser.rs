@@ -136,6 +136,9 @@ impl<'a> Page<'a> {
     fn text(&self, key: &str) -> String {
         translated(self.lang, key)
     }
+    fn payment_currency(&self, key: &str) -> &'static str {
+        if key == "gold" { "Gold" } else { "Coins" }
+    }
     fn progress(&self, bps: &u16) -> String {
         format!("{}.{:02}%", bps / 100, bps % 100)
     }

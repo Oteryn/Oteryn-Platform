@@ -1,3 +1,4 @@
+import { staffLogin } from '../staff-login.mjs';
 import { mirrorHead } from './head.mjs';
 import { expect, test } from '@playwright/test';
 import { query } from '../staff-rbac-helpers.mjs';
@@ -106,7 +107,7 @@ export async function exerciseSupport(request, locale, token, definition, routes
       try {
         expect(response.status(), source).toBe(allowed ? successStatus : anonymous ? 303 : 403);
         if (method === 'GET') await mirrorHead(request, pattern, `${staffPath}${suffix}`, response);
-        if (anonymous) expect(response.headers().location).toMatch(/^\/(?:pl\/|en\/)?login$/);
+        if (anonymous) expect(response.headers().location).toBe(staffLogin(method, staffPath + suffix));
         if (before) await verifyRefusal(before, definition.role ? ['admin.access.denied'] : []);
         if (allowed && fields) expect(response.headers().location).toBe(staffPath);
         if (allowed && fields?.status) {
@@ -150,7 +151,7 @@ export async function exerciseSupport(request, locale, token, definition, routes
         try {
           expect(response.status(), source).toBe(allowed ? mutation ? 303 : 200 : anonymous ? 303 : 403);
           if (!mutation) await mirrorHead(request, pattern, url, response);
-          if (anonymous) expect(response.headers().location).toBe('/login');
+          if (anonymous) expect(response.headers().location).toBe(staffLogin(method, url));
           if (before) await verifyRefusal(before, definition.role ? ['admin.access.denied'] : []);
           if (allowed && mutation) {
             expect(response.headers().location).toBe(url);

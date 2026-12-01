@@ -1,3 +1,4 @@
+import { staffLogin } from '../staff-login.mjs';
 import { expect, test } from '@playwright/test';
 import { csrfPage, openActor } from './actors.mjs';
 
@@ -45,13 +46,17 @@ test('package panel and appeal routes enforce their browser authorization', asyn
   const origin = process.env.PORTAL_E2E_ORIGIN || 'https://localhost:18443';
   const guest = await openActor(locale, { key: 'anonymous' });
   const player = await openActor(locale, { key: 'player' });
-  const read = async (request, method, path, status) => {
+  const read = async (request, method, path, status, staff = false) => {
     const target = targetFor(path, locale);
     const response = await request.fetch(target, { method, maxRedirects: 0 });
     try {
       expect(response.status(), `${method} ${path}`).toBe(status);
       if (method === 'HEAD') expect((await response.body()).length).toBe(0);
-      if (status === 303) expect(response.headers().location).toMatch(/^\/(?:pl\/|en\/)?login$/);
+      if (status === 303) {
+        const location = response.headers().location;
+        if (staff) expect(location).toBe(staffLogin(method, target));
+        else expect(location).toMatch(/^\/(?:pl\/|en\/)?login$/);
+      }
     } finally {
       await response.dispose();
     }
@@ -70,8 +75,8 @@ test('package panel and appeal routes enforce their browser authorization', asyn
   try {
     const csrf = await csrfPage(player.request, `/${locale}/`);
     for (const [method, path] of staffReads) {
-      await read(guest.request, method, path, 303);
-      await read(guest.request, 'HEAD', path, 303);
+      await read(guest.request, method, path, 303, true);
+      await read(guest.request, 'HEAD', path, 303, true);
       await read(player.request, method, path, 403);
       await read(player.request, 'HEAD', path, 403);
     }

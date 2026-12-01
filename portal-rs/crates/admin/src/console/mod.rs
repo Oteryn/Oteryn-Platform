@@ -116,6 +116,10 @@ pub enum Error {
     Denied,
     #[error("invalid query")]
     Invalid,
+    #[error("query cannot be retried in its current state")]
+    RetryConflict,
+    #[error("query reached a terminal state")]
+    Terminal(Uuid, QueryStatus),
     #[error("Game read refused")]
     Read(GameReadError),
     #[error("channel unavailable")]
@@ -147,6 +151,7 @@ impl IntoResponse for Error {
         match self {
             Self::Denied => StatusCode::FORBIDDEN,
             Self::Invalid => StatusCode::BAD_REQUEST,
+            Self::RetryConflict => StatusCode::CONFLICT,
             Self::Read(error) => {
                 return locale::error_page("en", error.status(), text("en", error.key()));
             }
@@ -719,8 +724,14 @@ async fn render<P: Permissions, C: Channel>(
         {
             sections.push(dashboard::section(&s.pool, language).await);
         }
-        sections.push(alerts::section(&s.pool, language).await);
-        sections.push(character_creation::section(&s.pool, language).await);
+        if auth
+            .check(context, Permission::ReadPlayerdataBindingAlerts)
+            .await
+            .is_ok()
+        {
+            sections.push(alerts::section(&s.pool, language).await);
+            sections.push(character_creation::section(&s.pool, language).await);
+        }
     }
     let mut nav = Vec::new();
     for op in [

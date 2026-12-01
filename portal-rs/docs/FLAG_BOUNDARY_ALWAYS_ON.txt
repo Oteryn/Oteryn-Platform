@@ -167,6 +167,8 @@ public G /{lang}/status
 public G /{lang}/status/incidents.atom
 public G /{lang}/status/incidents/{id}
 public G /{lang}/status/notices
+public G /{lang}/support/appeals
+public G /{lang}/support/appeals/{id}
 public G /{lang}/support/tickets/{id}/attachments/{attachment}
 public G /{lang}/today
 public G /{locale}/account/journal/reports/weekly-note

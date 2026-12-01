@@ -1,3 +1,4 @@
+import { staffLogin } from '../staff-login.mjs';
 import { mirrorHead } from './head.mjs';
 import { readFileSync } from 'node:fs';
 import { expect, test } from '@playwright/test';
@@ -28,8 +29,10 @@ function expectedRead(fixture, definition) {
   if (definition.restricted && fixture.restrictedStatus) return fixture.restrictedStatus;
   const { guard } = fixture;
   if (guard.kind !== 'staff') return fixture.status;
-  const allowed = guard.all.every(permission => definition.permissions.includes(permission))
-    && (!guard.any || guard.any.some(permission => definition.permissions.includes(permission)));
+  const permits = permission => definition.permissions.includes(permission);
+  const allowed = guard.all.every(permits)
+    && (!guard.any || guard.any.some(permits))
+    && (!guard.anyAll || guard.anyAll.some(group => group.every(permits)));
   return allowed ? fixture.status : fixture.deniedStatus;
 }
 
@@ -54,7 +57,9 @@ test.describe('protected reads and identity writes', () => {
               expect.soft(response.status(), `${fixture.method} ${target} (${source})`).toBe(status);
               if (status === 302 || status === 303) {
                 const location = response.headers().location;
-                if (anonymous) expect.soft(location, target).toMatch(/^\/(?:pl\/|en\/)?login$/);
+                if (anonymous && fixture.guard.kind === 'staff') {
+                  expect.soft(location, target).toBe(staffLogin(fixture.method, target));
+                } else if (anonymous) expect.soft(location, target).toMatch(/^\/(?:pl\/|en\/)?login$/);
                 else if (fixture.signedInLocationSuffix) {
                   expect.soft(location?.endsWith(fixture.signedInLocationSuffix), target).toBe(true);
                 }

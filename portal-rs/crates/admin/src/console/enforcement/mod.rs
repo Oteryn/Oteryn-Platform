@@ -25,6 +25,11 @@ pub use enforcement_step_up::appeal_step_up_current;
 
 const PATH: &str = "/admin/console/enforcement";
 const STEP_PATH: &str = "/admin/console/enforcement/step-up";
+
+/// Set by the binary only when the character enforcement router is mounted.
+#[derive(Clone, Copy, Debug)]
+pub struct BrowserEnabled;
+
 const MIN_MINUTES: u32 = 1;
 const MAX_MINUTES: u32 = 1_440;
 

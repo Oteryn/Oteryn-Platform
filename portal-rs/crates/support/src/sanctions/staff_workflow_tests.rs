@@ -437,6 +437,85 @@ async fn gm_appeal(
     };
     let inactive = backend(pool, false)?;
     let before = inactive.load(Area::Enforcement, stream, None).await?;
+    let active = backend(pool, true)?;
+    let legacy_edit = Command::Sanction {
+        create: false,
+        status: "revoked".into(),
+        target: owner,
+        category: "restriction".into(),
+        public_reason: "Attempted legacy revoke".into(),
+        moderator_notes: String::new(),
+        effective_at: starts / 1000,
+        expires_at: Some(ends / 1000),
+    };
+    assert_eq!(
+        execute(
+            pool,
+            auth,
+            &active,
+            context,
+            stream,
+            before.version,
+            &legacy_edit
+        )
+        .await,
+        Err(Error::Conflict)
+    );
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_master_senior'",
+    )
+    .bind(context.account)
+    .execute(pool)
+    .await?;
+    assert_eq!(
+        execute(
+            pool,
+            auth,
+            &active,
+            context,
+            stream,
+            before.version,
+            &accept,
+        )
+        .await,
+        Err(Error::Denied)
+    );
+    let proof = context.session_proof.ok_or("staff session proof missing")?;
+    sqlx::query(
+        "UPDATE web_sessions SET data=jsonb_set(data,'{admin_control_step_up}',
+            jsonb_build_object('account',account_id,'step_up_at',
+                floor(extract(epoch FROM clock_timestamp()))::bigint))
+         WHERE id_hash=$1 AND account_id=$2",
+    )
+    .bind(proof.session_hash.as_slice())
+    .bind(context.account)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "DELETE FROM account_roles WHERE account_id=$1 AND role_id=(SELECT id FROM roles WHERE key='game_master_senior')",
+    )
+    .bind(context.account)
+    .execute(pool)
+    .await?;
+    assert_eq!(
+        execute(
+            pool,
+            auth,
+            &active,
+            context,
+            stream,
+            before.version,
+            &accept
+        )
+        .await,
+        Err(Error::Denied)
+    );
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_master_senior'",
+    )
+    .bind(context.account)
+    .execute(pool)
+    .await?;
     assert_eq!(
         execute(
             pool,
@@ -450,10 +529,14 @@ async fn gm_appeal(
         .await,
         Err(Error::Unavailable)
     );
-    let active = backend(pool, true)?;
-    let pending = active.load(Area::Enforcement, stream, None).await?;
+    let (pending, pending_game) = active.load_enforcement(stream, None).await?;
     assert_eq!(pending.appeal_status.as_deref(), Some("requested"));
     assert_eq!(pending.status, "active");
+    assert!(matches!(
+        pending_game.ok_or("character enforcement missing")?.outcome,
+        oteryn_admin::support::EnforcementOutcome::StoredResult(receipt)
+            if matches!(receipt.state, oteryn_admin::support::EnforcementResultState::Applied)
+    ));
     assert_eq!(timer().await?, Some(ends));
     execute(
         pool,
@@ -465,9 +548,18 @@ async fn gm_appeal(
         &accept,
     )
     .await?;
-    let approved = active.load(Area::Enforcement, stream, None).await?;
+    let (approved, approved_game) = active.load_enforcement(stream, None).await?;
     assert_eq!(approved.appeal_status.as_deref(), Some("accepted"));
     assert_eq!(approved.status, "revoked");
+    let approved_game = approved_game.ok_or("character enforcement missing after appeal")?;
+    assert!(matches!(
+        approved_game.outcome,
+        oteryn_admin::support::EnforcementOutcome::Pending
+    ));
+    assert!(matches!(
+        approved_game.confirmed,
+        oteryn_admin::console::enforcement::StateLabel::Applied
+    ));
     let (intent, prior, revoked): (String, i64, bool) = sqlx::query_as(
         "SELECT d.intent,(convert_from(c.command,'UTF8')::jsonb->>'prior_decision_revision')::bigint,
                 n.revoked

@@ -3415,7 +3415,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:837",
+      "source": "crates/admin/src/support_web.rs:854",
       "ordinal": 1,
       "action": "{}/{}",
       "actionVariants": [
@@ -3437,7 +3437,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:837",
+      "source": "crates/admin/src/support_web.rs:854",
       "ordinal": 2,
       "action": "{}/{}",
       "actionVariants": [
@@ -3458,7 +3458,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:837",
+      "source": "crates/admin/src/support_web.rs:854",
       "ordinal": 3,
       "action": "{}/{}",
       "actionVariants": [
@@ -3480,7 +3480,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:837",
+      "source": "crates/admin/src/support_web.rs:854",
       "ordinal": 4,
       "action": "{}/{}",
       "actionVariants": [
@@ -3523,7 +3523,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:837",
+      "source": "crates/admin/src/support_web.rs:854",
       "ordinal": 5,
       "action": "{}/{}",
       "actionVariants": [
@@ -3545,7 +3545,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:837",
+      "source": "crates/admin/src/support_web.rs:854",
       "ordinal": 6,
       "action": "{}/{}",
       "actionVariants": [
@@ -3568,7 +3568,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:837",
+      "source": "crates/admin/src/support_web.rs:854",
       "ordinal": 7,
       "action": "{}/{}",
       "actionVariants": [
@@ -3588,7 +3588,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:837",
+      "source": "crates/admin/src/support_web.rs:854",
       "ordinal": 8,
       "action": "{}/{}",
       "actionVariants": [
@@ -3640,7 +3640,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:837",
+      "source": "crates/admin/src/support_web.rs:854",
       "ordinal": 9,
       "action": "{}/{}",
       "actionVariants": [
@@ -3681,7 +3681,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:837",
+      "source": "crates/admin/src/support_web.rs:854",
       "ordinal": 10,
       "action": "{}/{}",
       "actionVariants": [
@@ -3711,7 +3711,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:971",
+      "source": "crates/admin/src/support_web.rs:988",
       "ordinal": 1,
       "action": "{{ path }}/{{ request_key }}",
       "actionVariants": [
@@ -4577,7 +4577,7 @@
       "route": "/account/badges",
       "sources": [
         {
-          "source": "crates/web/src/lib.rs:525",
+          "source": "crates/web/src/lib.rs:530",
           "handler": "inline closure"
         }
       ]
@@ -4587,7 +4587,7 @@
       "route": "/account/characters/{name}/profile",
       "sources": [
         {
-          "source": "crates/web/src/lib.rs:528",
+          "source": "crates/web/src/lib.rs:533",
           "handler": "inline closure"
         }
       ]
@@ -4807,7 +4807,7 @@
       "route": "/admin/console/enforcement",
       "sources": [
         {
-          "source": "crates/admin/src/console/enforcement/mod.rs:224",
+          "source": "crates/admin/src/console/enforcement/mod.rs:229",
           "handler": "submit::"
         }
       ]
@@ -4817,7 +4817,7 @@
       "route": "/admin/console/enforcement/step-up",
       "sources": [
         {
-          "source": "crates/admin/src/console/enforcement/mod.rs:225",
+          "source": "crates/admin/src/console/enforcement/mod.rs:230",
           "handler": "step_up::"
         }
       ]
@@ -4827,7 +4827,7 @@
       "route": "/admin/console/players",
       "sources": [
         {
-          "source": "crates/admin/src/console/access.rs:549",
+          "source": "crates/admin/src/console/access.rs:551",
           "handler": "super::players::search::"
         }
       ]
@@ -4837,7 +4837,7 @@
       "route": "/admin/console/players/retry",
       "sources": [
         {
-          "source": "crates/admin/src/console/access.rs:553",
+          "source": "crates/admin/src/console/access.rs:555",
           "handler": "super::players::retry::"
         }
       ]
@@ -5077,7 +5077,7 @@
       "route": "/admin/moderation/enforcement/{id}",
       "sources": [
         {
-          "source": "crates/admin/src/support_web.rs:197",
+          "source": "crates/admin/src/support_web.rs:191",
           "handler": "change::"
         }
       ]
@@ -5087,7 +5087,7 @@
       "route": "/admin/moderation/reports/{id}",
       "sources": [
         {
-          "source": "crates/admin/src/support_web.rs:197",
+          "source": "crates/admin/src/support_web.rs:191",
           "handler": "change::"
         }
       ]
@@ -5377,7 +5377,7 @@
       "route": "/admin/support/tickets/{id}",
       "sources": [
         {
-          "source": "crates/admin/src/support_web.rs:197",
+          "source": "crates/admin/src/support_web.rs:191",
           "handler": "change::"
         }
       ]
@@ -5557,7 +5557,7 @@
       "route": "/console/dashboard",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:471",
+          "source": "crates/admin/src/console/mod.rs:476",
           "handler": "submit::"
         }
       ]
@@ -5567,7 +5567,7 @@
       "route": "/console/database",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:483",
+          "source": "crates/admin/src/console/mod.rs:488",
           "handler": "submit::"
         }
       ]
@@ -5577,7 +5577,7 @@
       "route": "/console/nodes",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:479",
+          "source": "crates/admin/src/console/mod.rs:484",
           "handler": "submit::"
         }
       ]
@@ -5587,7 +5587,7 @@
       "route": "/console/worlds",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:475",
+          "source": "crates/admin/src/console/mod.rs:480",
           "handler": "submit::"
         }
       ]
@@ -5867,11 +5867,11 @@
       "route": "/{lang}/account/badges",
       "sources": [
         {
-          "source": "crates/web/src/lib.rs:526",
+          "source": "crates/web/src/lib.rs:531",
           "handler": "inline closure"
         },
         {
-          "source": "crates/web/src/lib.rs:527",
+          "source": "crates/web/src/lib.rs:532",
           "handler": "inline closure"
         }
       ]
@@ -5895,7 +5895,7 @@
           "handler": "create::"
         },
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:277",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:280",
           "handler": "create"
         }
       ]
@@ -5909,7 +5909,7 @@
           "handler": "bid::"
         },
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:281",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:284",
           "handler": "bid"
         }
       ]
@@ -5919,7 +5919,7 @@
       "route": "/{lang}/account/bazaar/{listing}/control",
       "sources": [
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:282",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:285",
           "handler": "control"
         }
       ]
@@ -5959,7 +5959,7 @@
       "route": "/{lang}/account/characters/{character}/services",
       "sources": [
         {
-          "source": "crates/web/src/lib.rs:534",
+          "source": "crates/web/src/lib.rs:539",
           "handler": "inline closure"
         }
       ]
@@ -5969,11 +5969,11 @@
       "route": "/{lang}/account/characters/{name}/profile",
       "sources": [
         {
-          "source": "crates/web/src/lib.rs:529",
+          "source": "crates/web/src/lib.rs:534",
           "handler": "inline closure"
         },
         {
-          "source": "crates/web/src/lib.rs:533",
+          "source": "crates/web/src/lib.rs:538",
           "handler": "inline closure"
         }
       ]
@@ -6395,7 +6395,7 @@
       "route": "/{lang}/bazaar/discovery",
       "sources": [
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:272",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:275",
           "handler": "set_preference"
         }
       ]
@@ -7129,7 +7129,7 @@
       "route": "/account/characters/{name}/profile",
       "sources": [
         {
-          "source": "crates/web/src/lib.rs:528",
+          "source": "crates/web/src/lib.rs:533",
           "handler": "inline closure"
         }
       ]
@@ -7179,11 +7179,11 @@
       "route": "/{lang}/account/characters/{name}/profile",
       "sources": [
         {
-          "source": "crates/web/src/lib.rs:529",
+          "source": "crates/web/src/lib.rs:534",
           "handler": "inline closure"
         },
         {
-          "source": "crates/web/src/lib.rs:533",
+          "source": "crates/web/src/lib.rs:538",
           "handler": "inline closure"
         }
       ]

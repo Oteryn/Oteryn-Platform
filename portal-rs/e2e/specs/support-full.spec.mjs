@@ -1,3 +1,4 @@
+import { staffLogin } from '../staff-login.mjs';
 import { randomUUID } from 'node:crypto';
 import { test, expect } from '../fixtures.mjs';
 import { login, submit } from '../helpers.mjs';
@@ -450,7 +451,7 @@ test('anonymous request gates for support and moderation', async ({ page }, info
   expect(report.headers().location).toBe(`/${lang}/login`);
   for (const base of [staffTickets, staffReports, enforcement, players]) {
     const staff = await mutation(page, `${base}/${id}`, { _csrf }, 303);
-    expect(staff.headers().location).toBe('/login');
+    expect(staff.headers().location).toBe(staffLogin('POST', base + '/' + id));
   }
 });
 

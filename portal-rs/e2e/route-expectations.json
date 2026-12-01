@@ -123,88 +123,86 @@
     "crate": "admin",
     "route": "/console",
     "actor": "game_master_senior",
-    "staffRefusal": 403,
     "method": "GET",
     "status": 200,
     "redirect": "/console/dashboard?lang={lang}",
-    "reason": "redirects to the first permitted Game page"
+    "reason": "redirects to the first permitted Game page",
+    "additionalChecks": [
+      {
+        "actor": "staff",
+        "method": "GET",
+        "status": 403,
+        "disabled": {
+          "flag": "OTERYN_ADMIN_CONSOLE",
+          "status": 404
+        },
+        "reason": "Platform-only staff lack the Game read permission"
+      }
+    ]
   },
   {
     "crate": "admin",
     "route": "/console/dashboard",
     "actor": "game_master_senior",
-    "staffRefusal": 403,
     "method": "GET",
     "status": 200,
-    "reason": "Game read permission required"
+    "reason": "Game read permission required",
+    "additionalChecks": [
+      {
+        "actor": "staff",
+        "method": "GET",
+        "status": 403,
+        "reason": "Platform-only staff lack the Game read permission"
+      }
+    ]
   },
   {
     "crate": "admin",
     "route": "/console/worlds",
     "actor": "game_master_senior",
-    "staffRefusal": 403,
     "method": "GET",
     "status": 200,
-    "reason": "Game read permission required"
+    "reason": "Game read permission required",
+    "additionalChecks": [
+      {
+        "actor": "staff",
+        "method": "GET",
+        "status": 403,
+        "reason": "Platform-only staff lack the Game read permission"
+      }
+    ]
   },
   {
     "crate": "admin",
     "route": "/console/nodes",
     "actor": "game_master_senior",
-    "staffRefusal": 403,
     "method": "GET",
     "status": 200,
-    "reason": "Game read permission required"
+    "reason": "Game read permission required",
+    "additionalChecks": [
+      {
+        "actor": "staff",
+        "method": "GET",
+        "status": 403,
+        "reason": "Platform-only staff lack the Game read permission"
+      }
+    ]
   },
   {
     "crate": "admin",
     "route": "/console/database",
     "actor": "game_master_senior",
-    "staffRefusal": 403,
     "method": "GET",
     "status": 200,
-    "reason": "Game read permission required"
-  },
-  {
-    "crate": "admin",
-    "route": "/console",
-    "actor": "staff",
-    "method": "GET",
-    "status": 403,
-    "disabled": {"flag": "OTERYN_ADMIN_CONSOLE", "status": 404},
-    "reason": "Platform-only staff lack the Game read permission"
-  },
-  {
-    "crate": "admin",
-    "route": "/console/dashboard",
-    "actor": "staff",
-    "method": "GET",
-    "status": 403,
-    "reason": "Platform-only staff lack the Game read permission"
-  },
-  {
-    "crate": "admin",
-    "route": "/console/worlds",
-    "actor": "staff",
-    "method": "GET",
-    "status": 403,
-    "reason": "Platform-only staff lack the Game read permission"
-  },
-  {
-    "crate": "admin",
-    "route": "/console/nodes",
-    "actor": "staff",
-    "method": "GET",
-    "status": 403,
-    "reason": "Platform-only staff lack the Game read permission"
-  },
-  {
-    "crate": "admin",
-    "route": "/console/database",
-    "actor": "staff",
-    "method": "GET",
-    "status": 403,
-    "reason": "Platform-only staff lack the Game read permission"
+    "reason": "Game read permission required",
+    "additionalChecks": [
+      {
+        "actor": "staff",
+        "method": "GET",
+        "status": 403,
+        "reason": "Platform-only staff lack the Game read permission"
+      }
+    ]
   },
   {
     "crate": "admin",
@@ -1253,16 +1251,16 @@
     "method": "GET",
     "status": 200,
     "reason": "active owner can open profile settings",
-    "exactPath": true
-  },
-  {
-    "crate": "identity",
-    "route": "/{lang}/account/profile",
-    "actor": "player",
-    "method": "POST",
-    "status": 403,
-    "reason": "missing CSRF is refused before mutation",
-    "case": "route identity /{lang}/account/profile POST"
+    "exactPath": true,
+    "additionalChecks": [
+      {
+        "actor": "player",
+        "method": "POST",
+        "status": 403,
+        "reason": "missing CSRF is refused before mutation",
+        "case": "route identity /{lang}/account/profile POST"
+      }
+    ]
   },
   {
     "crate": "identity",
@@ -1918,15 +1916,15 @@
     "actor": "owner",
     "method": "GET",
     "status": 404,
-    "reason": "missing sanction reference is refused"
-  },
-  {
-    "crate": "support",
-    "route": "/{lang}/support/appeals/{id}",
-    "actor": "owner",
-    "method": "POST",
-    "status": 403,
-    "reason": "missing CSRF is refused before mutation"
+    "reason": "missing sanction reference is refused",
+    "additionalChecks": [
+      {
+        "actor": "owner",
+        "method": "POST",
+        "status": 403,
+        "reason": "missing CSRF is refused before mutation"
+      }
+    ]
   },
   {
     "crate": "support",
@@ -2558,15 +2556,15 @@
     "actor": "staff",
     "method": "GET",
     "status": 200,
-    "reason": "existing entry shows versioned payment evidence"
-  },
-  {
-    "crate": "admin",
-    "route": "/admin/commerce/reconcile",
-    "actor": "staff",
-    "method": "POST",
-    "status": 403,
-    "reason": "missing CSRF is refused before review"
+    "reason": "existing entry shows versioned payment evidence",
+    "additionalChecks": [
+      {
+        "actor": "staff",
+        "method": "POST",
+        "status": 403,
+        "reason": "missing CSRF is refused before review"
+      }
+    ]
   },
   {
     "crate": "admin",
@@ -2582,15 +2580,15 @@
     "actor": "staff",
     "method": "GET",
     "status": 200,
-    "reason": "staff can read active offers and proposals"
-  },
-  {
-    "crate": "admin",
-    "route": "/admin/store-catalog",
-    "actor": "staff",
-    "method": "POST",
-    "status": 403,
-    "reason": "missing CSRF is refused before proposal"
+    "reason": "staff can read active offers and proposals",
+    "additionalChecks": [
+      {
+        "actor": "staff",
+        "method": "POST",
+        "status": 403,
+        "reason": "missing CSRF is refused before proposal"
+      }
+    ]
   },
   {
     "crate": "admin",
@@ -2598,15 +2596,15 @@
     "actor": "staff",
     "method": "GET",
     "status": 200,
-    "reason": "staff can inspect verified catalog revisions"
-  },
-  {
-    "crate": "admin",
-    "route": "/admin/store-activation",
-    "actor": "staff",
-    "method": "POST",
-    "status": 403,
-    "reason": "missing CSRF is refused before activation"
+    "reason": "staff can inspect verified catalog revisions",
+    "additionalChecks": [
+      {
+        "actor": "staff",
+        "method": "POST",
+        "status": 403,
+        "reason": "missing CSRF is refused before activation"
+      }
+    ]
   },
   {
     "crate": "admin",
@@ -2614,15 +2612,15 @@
     "actor": "staff",
     "method": "GET",
     "status": 200,
-    "reason": "staff can search payments and reconciliation evidence"
-  },
-  {
-    "crate": "admin",
-    "route": "/admin/payment-review",
-    "actor": "staff",
-    "method": "POST",
-    "status": 403,
-    "reason": "missing CSRF is refused before review"
+    "reason": "staff can search payments and reconciliation evidence",
+    "additionalChecks": [
+      {
+        "actor": "staff",
+        "method": "POST",
+        "status": 403,
+        "reason": "missing CSRF is refused before review"
+      }
+    ]
   },
   {
     "crate": "identity",

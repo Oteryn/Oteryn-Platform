@@ -734,6 +734,9 @@ impl Service {
                     initial_status.to_owned()
                 } else {
                     let row = current.as_ref().ok_or(StaffError::NotFound)?;
+                    if row.enforcement_profile.is_some() {
+                        return Err(StaffError::Conflict);
+                    }
                     command.transition(&row.status)?;
                     // Decisions cannot be retargeted, reclassified, rescheduled or revived.
                     // A replacement decision gets a new identity through create.
@@ -784,6 +787,23 @@ impl Service {
                 let workflow = workflow.as_ref().ok_or(StaffError::NotFound)?;
                 let gm_accept = row.enforcement_profile.is_some() && appeal_status == "accepted";
                 if gm_accept {
+                    let game_authorizer = authorizer.with_game_flags(rbac::GamePermissionFlags {
+                        enabled: true,
+                        deploy: false,
+                    });
+                    for permission in [
+                        Permission::GameSanctionRead,
+                        Permission::GameSanctionEnforce,
+                    ] {
+                        game_authorizer
+                            .check_in(tx, context, permission)
+                            .await
+                            .map_err(|error| match error {
+                                rbac::Error::Storage(_) => StaffError::Unavailable,
+                                _ => StaffError::Denied,
+                            })?;
+                    }
+                    require_appeal_step_up(tx, context).await?;
                     // Observe the restore fence before the appeal's trigger publishes N009.
                     enforcement::lock_ownership(tx)
                         .await
@@ -1071,7 +1091,11 @@ impl Service {
             tx,
             Entry {
                 context: AuditContext { actor: Some(context.account), request_id: correlation_id },
-                action: "support.enforcement_command_issued",
+                action: if typed {
+                    "game.enforcement.appeal_revoke_requested"
+                } else {
+                    "support.enforcement_command_issued"
+                },
                 target: &id.to_string(),
                 before: json!({"decision_revision": prior_revision}),
                 after: json!({"decision_revision": decision.decision_revision, "profile": profile.as_str(), "intent": "REVOKE", "operation_id": operation_id}),
@@ -1104,6 +1128,7 @@ impl Service {
             correlation_id,
         };
         if typed {
+            require_appeal_step_up(tx, context).await?;
             enforcement::persist_typed_decision(tx, &command)
                 .await
                 .map_err(|_| StaffError::Unavailable)?;
@@ -1115,7 +1140,24 @@ impl Service {
                 _ => StaffError::Unavailable,
             })?
             .ok_or(StaffError::Unavailable)?;
+        if typed {
+            require_appeal_step_up(tx, context).await?;
+        }
         Ok(())
+    }
+}
+
+async fn require_appeal_step_up(
+    tx: &mut Transaction<'_, Postgres>,
+    context: CheckContext,
+) -> Result<(), StaffError> {
+    if oteryn_admin::console::enforcement::appeal_step_up_current(tx, context)
+        .await
+        .map_err(|_| StaffError::Unavailable)?
+    {
+        Ok(())
+    } else {
+        Err(StaffError::Denied)
     }
 }
 

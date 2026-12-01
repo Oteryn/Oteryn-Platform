@@ -39,6 +39,32 @@ class AuthorizationInventory(unittest.TestCase):
         self.assertEqual(routes["POST", "/internal/v2/coins/intents"], {"kind": "mtls"})
         self.assertNotIn(("GET", "/internal/v2/coins/intents"), routes)
 
+    def test_listener_and_guard_are_independent(self):
+        _, permissions = role_catalog()
+        routes = {
+            (row["listener"], row["method"], row["path"]): row["registrations"][0]
+            for row in inventory(dict(sources()), permissions)
+        }
+        for path, permission in (
+            ("/admin/account-closure", "ViewAudit"),
+            ("/admin/announcements/{id}/revisions", "ManagePortalAnnouncements"),
+        ):
+            self.assertEqual(
+                routes["public", "GET", path]["guard"],
+                {"kind": "staff", "all": ["admin.access", permissions[permission]]},
+            )
+        self.assertEqual(
+            routes["public", "GET", "/account/security/native-devices"]["guard"],
+            {"kind": "logged-in"},
+        )
+        self.assertIn(("admission", "GET", "/release/health"), routes)
+        self.assertNotIn(("public", "GET", "/release/health"), routes)
+        metrics = routes["public", "GET", "/metrics"]
+        self.assertEqual(metrics["guard"], {"kind": "bearer"})
+        self.assertEqual(metrics["profile"], "metrics-token")
+        self.assertIn(("public", "GET", "/en/download/windows"), routes)
+        self.assertNotIn(("public", "GET", "/en/download/{platform}"), routes)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,10 @@ use axum::{
     response::Response,
     routing::post,
 };
+use oteryn_admin::support::{
+    CharacterEnforcement, EnforcementOutcome, EnforcementProfile, EnforcementResultState,
+    Error as StaffError, StoredEnforcementResult,
+};
 use oteryn_internal_api::{
     canonical::{self, Shape, Value},
     guard::{self, IdentityMap, JsonRule, RoutePolicy, VerifiedClient},
@@ -1147,6 +1151,8 @@ struct Latest {
     decision_revision: i64,
     intent: String,
     state: Option<String>,
+    receipt_revision: Option<i32>,
+    result_digest: Option<Vec<u8>>,
     expiry_blocked: bool,
     stream_state: Option<String>,
     result_code: Option<String>,
@@ -1165,6 +1171,7 @@ struct Latest {
 macro_rules! latest_projection {
     () => {
         "SELECT c.position,c.operation_id,c.sanction_stream_id,c.decision_revision,c.intent,r.state,
+            r.receipt_revision,decode(r.result_digest,'hex') AS result_digest,
             d.expiry_blocked_by IS NOT NULL AS expiry_blocked,
             r.body->>'stream_state' AS stream_state,r.body->>'result_code' AS result_code,
             (r.body->>'accepted_decision_revision')::bigint AS accepted_revision,
@@ -1177,7 +1184,7 @@ macro_rules! latest_projection {
          FROM stream_head c
          LEFT JOIN sanctions s ON s.id=c.sanction_stream_id
          LEFT JOIN LATERAL (
-            SELECT state,received_at,convert_from(result,'UTF8')::jsonb AS body
+            SELECT state,received_at,receipt_revision,result_digest,convert_from(result,'UTF8')::jsonb AS body
             FROM support_enforcement_current_results WHERE operation_id=c.operation_id
             ORDER BY receipt_revision DESC LIMIT 1
          ) r ON true
@@ -1222,7 +1229,101 @@ async fn latest(
     .await
 }
 
+pub(crate) async fn staff_appeal_state(
+    pool: &PgPool,
+    id: Uuid,
+    version: i64,
+) -> Result<Option<CharacterEnforcement>, StaffError> {
+    let mut tx = pool.begin().await.map_err(|_| StaffError::Unavailable)?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| StaffError::Unavailable)?;
+    let (current, character, profile, managed_by_console): (
+        i64,
+        Option<Uuid>,
+        Option<String>,
+        bool,
+    ) = sqlx::query_as(
+        "SELECT q.lock_version,coalesce(s.enforcement_character_id,q.character_id),
+                coalesce(s.enforcement_profile,q.profile),s.enforcement_profile IS NOT NULL
+         FROM support_staff_sanction_queue q LEFT JOIN sanctions s ON s.id=q.id
+         WHERE q.id=$1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| StaffError::Unavailable)?
+    .ok_or(StaffError::NotFound)?;
+    if current != version {
+        return Err(StaffError::Conflict);
+    }
+    let (Some(character_id), Some(profile)) = (character, profile) else {
+        return Ok(None);
+    };
+    let profile = match profile.as_str() {
+        "MUTE" => EnforcementProfile::Mute,
+        "JAIL" => EnforcementProfile::Jail,
+        _ => return Ok(None),
+    };
+    let head: Option<Latest> = sqlx::query_as(concat!(
+        "WITH stream_head AS (
+            SELECT * FROM support_enforcement_commands
+            WHERE sanction_stream_id=$1 ORDER BY position DESC LIMIT 1
+         ) ",
+        latest_projection!()
+    ))
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| StaffError::Unavailable)?;
+    tx.commit().await.map_err(|_| StaffError::Unavailable)?;
+    let confirmed = head
+        .as_ref()
+        .map_or(StateLabel::Unconfirmed, Latest::confirmed_state);
+    let outcome = match head {
+        Some(head) => head.staff_outcome()?,
+        None => EnforcementOutcome::PlatformLocal,
+    };
+    Ok(Some(CharacterEnforcement {
+        character_id,
+        profile,
+        outcome,
+        confirmed,
+        managed_by_console,
+    }))
+}
+
 impl Latest {
+    fn staff_outcome(self) -> Result<EnforcementOutcome, StaffError> {
+        let Some(state) = self.state.as_deref() else {
+            return Ok(EnforcementOutcome::Pending);
+        };
+        let state = match state {
+            "ACCEPTED_PENDING" => EnforcementResultState::AcceptedPending,
+            "APPLIED" => EnforcementResultState::Applied,
+            "REPLACED" => EnforcementResultState::Replaced,
+            "REVOKED" => EnforcementResultState::Revoked,
+            "EXPIRED" => EnforcementResultState::Expired,
+            "REJECTED" => EnforcementResultState::Rejected,
+            _ => return Err(StaffError::Unavailable),
+        };
+        let receipt_revision = self
+            .receipt_revision
+            .and_then(|revision| u16::try_from(revision).ok())
+            .and_then(std::num::NonZeroU16::new)
+            .ok_or(StaffError::Unavailable)?;
+        let result_digest = self
+            .result_digest
+            .and_then(|digest| digest.try_into().ok())
+            .ok_or(StaffError::Unavailable)?;
+        Ok(EnforcementOutcome::StoredResult(StoredEnforcementResult {
+            receipt_revision,
+            result_digest,
+            state,
+        }))
+    }
+
     fn actions(&self) -> &'static [Action] {
         if matches!(self.state.as_deref(), None | Some("ACCEPTED_PENDING")) {
             return &[];

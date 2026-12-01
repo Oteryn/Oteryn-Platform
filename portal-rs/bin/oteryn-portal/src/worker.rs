@@ -116,6 +116,7 @@ const ENFORCEMENT_ALARM_JOB: &str = "support.enforcement.result-overdue";
 struct EnforcementExpiry {
     pool: PgPool,
     profiles: Profiles,
+    character_expiry: Option<enforcement::Expiry>,
 }
 
 #[derive(serde::Deserialize)]
@@ -136,6 +137,10 @@ impl EnforcementExpiry {
              FROM support_enforcement_commands c
              WHERE c.intent IN ('APPLY', 'REPLACE')
                AND CASE c.profile WHEN 'MUTE' THEN $1 WHEN 'JAIL' THEN $2 END
+               AND NOT EXISTS (
+                   SELECT 1 FROM support_character_enforcement_decisions typed
+                   WHERE typed.sanction_id=c.sanction_stream_id
+               )
                AND (convert_from(c.command,'UTF8')::jsonb->>'expires_at_ms')::bigint
                    <= floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint
                AND NOT EXISTS (
@@ -187,7 +192,13 @@ impl EnforcementExpiry {
 
 impl Cleanup for EnforcementExpiry {
     fn clean(&self) -> HandlerFuture<'_> {
-        Box::pin(async move { self.expire().await.map_err(|error| error.to_string()) })
+        Box::pin(async move {
+            self.expire().await.map_err(|error| error.to_string())?;
+            if let Some(character_expiry) = &self.character_expiry {
+                character_expiry.clean().await?;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -205,7 +216,7 @@ impl EnforcementResultAlarm {
         let overdue: Vec<(i64, outbox::Uuid)> = sqlx::query_as(
             "SELECT c.position, c.operation_id FROM support_enforcement_commands c
              WHERE c.position > $1 AND c.created_at <= statement_timestamp() - interval '5 minutes'
-               AND NOT EXISTS (SELECT 1 FROM support_enforcement_results r
+               AND NOT EXISTS (SELECT 1 FROM support_enforcement_current_results r
                                WHERE r.operation_id = c.operation_id)
              ORDER BY c.position LIMIT 64",
         )
@@ -622,24 +633,6 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
             Arc::new(recovery),
         )?;
     }
-    registry.cleanup(
-        "support.enforcement.overdue",
-        1,
-        Arc::new(oteryn_support::sanctions::enforcement::Overdue(
-            pool.clone(),
-        )),
-    )?;
-    if std::env::var("PORTAL_GAME_ENFORCEMENT_ENABLED").as_deref() == Ok("true") {
-        use oteryn_support::sanctions::enforcement::{Expiry, Profile};
-        let profiles = crate::game_routes::Configuration::from_env()?.enforcement_profiles()?;
-        if profiles.enabled(Profile::Mute) || profiles.enabled(Profile::Jail) {
-            registry.cleanup(
-                "support.enforcement.expiry",
-                1,
-                Arc::new(Expiry::new(pool.clone(), profiles)),
-            )?;
-        }
-    }
     if std::env::var("OTERYN_ADMIN_COMMERCE").as_deref() == Ok("true")
         && std::env::var("OTERYN_REFUNDS_ENABLED").as_deref() == Ok("true")
         && let Some(adapter) = oteryn_admin::commerce::configured_payment_adapter(pool.clone())?
@@ -806,6 +799,9 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         std::env::var(key).ok()
     });
     if enforcement.reader_enabled {
+        let profiles = crate::game_routes::Configuration::from_env()?.enforcement_profiles()?;
+        let character_expiry = (profiles.enabled(Profile::Mute) || profiles.enabled(Profile::Jail))
+            .then(|| enforcement::Expiry::new(pool.clone(), profiles));
         registry.cleanup(
             ENFORCEMENT_OVERDUE_JOB,
             15,
@@ -819,6 +815,7 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
             Arc::new(EnforcementExpiry {
                 pool: pool.clone(),
                 profiles: enforcement.profiles,
+                character_expiry,
             }),
         )?;
         registry.cleanup(
@@ -874,7 +871,9 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         "email.verify",
         "email.account_exists",
         oteryn_admin::rbac::staff::MAIL_JOB,
+        oteryn_admin::staff_invites::MAIL_KIND,
         oteryn_notify::EMAIL_JOB,
+        "operations.refresh-statistics",
         money_events::SCAN_JOB,
         observability_alerts::ALERT_JOB,
         observability_alerts::MAIL_JOB,

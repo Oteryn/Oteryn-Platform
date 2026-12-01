@@ -1,3 +1,4 @@
+import { staffLogin } from '../staff-login.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -143,7 +144,7 @@ test('GM player reads use signed results from the mTLS Admin Agent', async ({pag
   try {
     const anonymous = await page.request.get(url(lang), {maxRedirects: 0});
     expect(anonymous.status()).toBe(303);
-    expect(anonymous.headers().location).toBe('/login');
+    expect(anonymous.headers().location).toBe(staffLogin('GET', url(lang)));
 
     const admin = seedAccount(setup, lang);
     const gm = seedAccount(setup, lang);

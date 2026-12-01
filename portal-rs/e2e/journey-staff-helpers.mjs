@@ -1,3 +1,4 @@
+import { staffLogin } from './staff-login.mjs';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import * as OTPAuth from 'otpauth';
@@ -101,7 +102,7 @@ export async function denied(page, locator, values, player, anonymous, button) {
   await open(anonymous, `/${locale}/login`);
   const guest = await responseForForm(page, locator, values, anonymous, button);
   expect(guest.status()).toBe(303);
-  expect(guest.headers().location).toBe('/login');
+  expect(guest.headers().location).toBe(staffLogin('POST', '/admin'));
 }
 
 const legalPolicies = [

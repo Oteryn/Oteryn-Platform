@@ -416,5 +416,142 @@
     "profile": "bazaar-qualified-embedding",
     "source": "crates/bazaar/src/items/web.rs:105",
     "reason": "The generic qualified item router requires an embedding service supplying Accounts, Reservations and ItemAuthority. The portal binary selects the unavailable router or the distinct Game-backed browser router and has no startup profile mounting this registration. See bin/oteryn-portal/src/main.rs:262."
+  },
+  {
+    "listener": "public",
+    "method": "GET",
+    "path": "/en/start",
+    "source": "crates/web/src/entry_points.rs:27",
+    "reason": "The web embedding router registers this fallback only when module_entry_pages is false. The Portal binary passes true through router_with_portal_entry_points in bin/oteryn-portal/src/main.rs.",
+    "profile": "web-entry-embedding"
+  },
+  {
+    "listener": "public",
+    "method": "GET",
+    "path": "/en/download",
+    "source": "crates/web/src/entry_points.rs:35",
+    "reason": "The web embedding router registers this fallback only when module_entry_pages is false. The Portal binary passes true through router_with_portal_entry_points in bin/oteryn-portal/src/main.rs.",
+    "profile": "web-entry-embedding"
+  },
+  {
+    "listener": "public",
+    "method": "GET",
+    "path": "/pl/start",
+    "source": "crates/web/src/entry_points.rs:27",
+    "reason": "The web embedding router registers this fallback only when module_entry_pages is false. The Portal binary passes true through router_with_portal_entry_points in bin/oteryn-portal/src/main.rs.",
+    "profile": "web-entry-embedding"
+  },
+  {
+    "listener": "public",
+    "method": "GET",
+    "path": "/pl/download",
+    "source": "crates/web/src/entry_points.rs:35",
+    "reason": "The web embedding router registers this fallback only when module_entry_pages is false. The Portal binary passes true through router_with_portal_entry_points in bin/oteryn-portal/src/main.rs.",
+    "profile": "web-entry-embedding"
+  },
+  {
+    "listener": "public",
+    "method": "GET",
+    "path": "/{lang}/start",
+    "source": "crates/downloads/src/http.rs:22",
+    "reason": "The content router registers /en/start and /pl/start as literal routes in crates/content/src/pages.rs. Those routes take precedence for both supported locales. The generic downloads start handler rejects other locale values."
+  },
+  {
+    "listener": "public",
+    "method": "GET",
+    "path": "/{lang}/account/journal/reminders",
+    "source": "crates/playerdata/src/reminders/push.rs:68",
+    "reason": "The standard local harness supplies no VAPID private key and contact. WebPushTransport::configured in crates/playerdata/src/reminders/push.rs leaves the browser router unmounted without this configuration."
+  },
+  {
+    "listener": "public",
+    "method": "POST",
+    "path": "/{lang}/account/journal/reminders",
+    "source": "crates/playerdata/src/reminders/push.rs:68",
+    "reason": "The standard local harness supplies no VAPID private key and contact. WebPushTransport::configured in crates/playerdata/src/reminders/push.rs leaves the browser router unmounted without this configuration."
+  },
+  {
+    "listener": "public",
+    "method": "DELETE",
+    "path": "/{lang}/account/journal/reminders",
+    "source": "crates/playerdata/src/reminders/push.rs:68",
+    "reason": "The standard local harness supplies no VAPID private key and contact. WebPushTransport::configured in crates/playerdata/src/reminders/push.rs leaves the browser router unmounted without this configuration."
+  },
+  {
+    "listener": "public",
+    "method": "GET",
+    "path": "/journal-reminders/worker.js",
+    "source": "crates/playerdata/src/reminders/push.rs:79",
+    "reason": "The worker script is mounted by the same WebPushTransport::configured branch as the reminder settings. The standard local harness does not supply VAPID credentials."
+  },
+  {
+    "listener": "public",
+    "method": "GET",
+    "path": "/oauth/challenge",
+    "source": "crates/gameauth/src/oauth/oauth_http.rs:48",
+    "reason": "browser_routes_with only registers the challenge with PORTAL_NATIVE_LOGIN_CHALLENGE enabled. The standard authz browser harness does not configure the external native challenge key scope."
+  },
+  {
+    "listener": "public",
+    "method": "POST",
+    "path": "/oauth/challenge",
+    "source": "crates/gameauth/src/oauth/oauth_http.rs:48",
+    "reason": "browser_routes_with only registers the challenge with PORTAL_NATIVE_LOGIN_CHALLENGE enabled. The standard authz browser harness does not configure the external native challenge key scope."
+  },
+  {
+    "listener": "public",
+    "method": "GET",
+    "path": "/admin/console/enforcement",
+    "source": "crates/admin/src/console/enforcement/mod.rs:226",
+    "reason": "The portal mounts this console only with both Game enforcement peer purposes on a configured internal TLS listener. The stock browser matrix has neither peer. e2e/specs/panels/gm-enforce.spec.mjs exercises the dedicated --outbox --gm-enforce profile."
+  },
+  {
+    "listener": "public",
+    "method": "POST",
+    "path": "/admin/console/enforcement",
+    "source": "crates/admin/src/console/enforcement/mod.rs:229",
+    "reason": "The portal mounts this console only with both Game enforcement peer purposes on a configured internal TLS listener. The stock browser matrix has neither peer. e2e/specs/panels/gm-enforce.spec.mjs exercises the dedicated --outbox --gm-enforce profile."
+  },
+  {
+    "listener": "public",
+    "method": "POST",
+    "path": "/admin/console/enforcement/step-up",
+    "source": "crates/admin/src/console/enforcement/mod.rs:230",
+    "reason": "The portal mounts this console only with both Game enforcement peer purposes on a configured internal TLS listener. The stock browser matrix has neither peer. e2e/specs/panels/gm-enforce.spec.mjs exercises the dedicated --outbox --gm-enforce profile."
+  },
+  {
+    "listener": "public",
+    "method": "POST",
+    "path": "/admin/collection/fixed-sets",
+    "source": "crates/minigames/src/collection_pvp/fixed_sets.rs:174",
+    "reason": "The registered publication router is an embedding API. The portal's operator_routes::mount call in bin/oteryn-portal/src/main.rs supplies no publication contribution, including when the respective feature flag is enabled."
+  },
+  {
+    "listener": "public",
+    "method": "POST",
+    "path": "/admin/puzzles/publish",
+    "source": "crates/minigames/src/puzzles/publication.rs:127",
+    "reason": "The registered publication router is an embedding API. The portal's operator_routes::mount call in bin/oteryn-portal/src/main.rs supplies no publication contribution, including when the respective feature flag is enabled."
+  },
+  {
+    "listener": "admission",
+    "method": "GET",
+    "path": "/release/health",
+    "source": "bin/oteryn-portal/src/readiness.rs:157",
+    "reason": "The native-admission issuer readiness depends on the configured signer and qualified runtime bindings. The authz protocol matrix proves the admission /health and credential routes. The dedicated readiness test pg_release_issuer_readiness_checks_configured_signer_and_database exercises this issuer check."
+  },
+  {
+    "listener": "admission",
+    "method": "GET",
+    "path": "/release-protocol3/health",
+    "source": "bin/oteryn-portal/src/readiness.rs:172",
+    "reason": "The native admission listener only registers this route when the protocol 3 issuer is configured. The stock authorization private harness lacks a protocol 3 issuer. The protocol-issuer configuration is in bin/oteryn-portal/src/game_login.rs."
+  },
+  {
+    "listener": "public",
+    "method": "GET",
+    "path": "/release/worker",
+    "source": "bin/oteryn-portal/src/readiness.rs:103",
+    "reason": "This readiness probe requires a heartbeat no older than 60 seconds. The authorization matrix suspends background workers to assert refusal state. The binary readiness tests exercise both heartbeat outcomes."
   }
 ]

@@ -92,7 +92,9 @@ impl From<rbac::Error> for Error {
         match error {
             rbac::Error::Denied => Self::Forbidden,
             rbac::Error::Conflict => Self::Conflict,
-            rbac::Error::InvalidInput | rbac::Error::RoleNotFound => Self::Invalid,
+            rbac::Error::InvalidInput | rbac::Error::ReasonRequired | rbac::Error::RoleNotFound => {
+                Self::Invalid
+            }
             rbac::Error::Storage(error) => error.into(),
         }
     }

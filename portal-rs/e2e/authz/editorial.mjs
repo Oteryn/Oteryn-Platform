@@ -1,3 +1,4 @@
+import { staffLogin } from '../staff-login.mjs';
 import { mirrorHead } from './head.mjs';
 import { randomUUID } from 'node:crypto';
 import { expect, test } from '@playwright/test';
@@ -48,7 +49,7 @@ export async function exerciseEditorial(request, locale, definition, publicRoute
         try {
           expect(response.status(), `${method} ${pattern} (${route.registrations[0].source})`)
             .toBe(allowed ? status : anonymous ? 303 : 403);
-          if (anonymous) expect(response.headers().location).toBe('/login');
+          if (anonymous) expect(response.headers().location).toBe(staffLogin(method, target));
           if (method === 'GET') await mirrorHead(request, pattern, target, response);
           if (before) assertRefusalState(before, await db.snapshot(sessionHash),
             definition.role ? ['admin.access.denied'] : []);

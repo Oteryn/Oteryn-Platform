@@ -14,12 +14,14 @@ const projects=raw.config.projects.map(p=>p.name);
 const counts=Object.fromEntries(projects.map(project=>{const set=cases.filter(c=>c.project===project);return [project,{passed:set.filter(c=>c.status==='passed').length,failed:set.filter(c=>!['passed','skipped'].includes(c.status)).length,skipped:set.filter(c=>c.status==='skipped').length,retries:set.reduce((n,c)=>n+Math.max(0,c.attempts-1),0)}];}));
 const routes=inventory.routes.map(row=>{
  const title=`route ${row.crate} ${row.route}`;
- const [expected,...additional]=expectations.filter(e=>e.crate===row.crate&&e.route===row.route);
- const passed=expected&&[expected,...additional].every(test=>projects.every(project=>{
-  const executed=cases.find(c=>c.project===project&&c.case===(test.case??title));
+ const expected=expectations.find(e=>e.crate===row.crate&&e.route===row.route);
+ const caseName=expected?.case??title;
+ const additional=(expected?.additionalChecks??[]).map(check=>({...check,case:caseName}));
+ const passed=expected&&projects.every(project=>{
+  const executed=cases.find(c=>c.project===project&&c.case===caseName);
   return executed?.status==='passed'&&executed.attempts===1;
- }));
- return {...row,actor:expected?.actor,method:expected?.method,status:expected?.status,reason:expected?.reason,case:expected?.case??title,...(additional.length?{additional}:{}),result:passed?(row.notApplicable?'NOT_APPLICABLE':'PASS'):'UNCOVERED'};
+ });
+ return {...row,actor:expected?.actor,method:expected?.method,status:expected?.status,reason:expected?.reason,case:caseName,...(additional.length?{additional}:{}),result:passed?(row.notApplicable?'NOT_APPLICABLE':'PASS'):'UNCOVERED'};
 });
 const sections=inventory.sections.map(row=>({...row,result:projects.every(project=>cases.some(c=>c.project===project&&c.case===`registry ${row.section}: destination and shared shell`&&c.status==='passed'&&c.attempts===1))?'PASS':'UNCOVERED'}));
 const files=execFileSync('git',['ls-files','--cached','--others','--exclude-standard','portal-rs'],{cwd:path.dirname(root),encoding:'utf8'}).trim().split('\n').filter(f=>!['portal-rs/e2e/REPORT.md','portal-rs/e2e/qualification.json','portal-rs/e2e/COVERAGE.md'].includes(f)).sort();

@@ -1,3 +1,4 @@
+import { staffLogin } from '../staff-login.mjs';
 import * as OTPAuth from 'otpauth';
 import { test, expect } from '../fixtures.mjs';
 import { csrfRejected, login, submit, waitForLoginBudget } from '../helpers.mjs';
@@ -141,7 +142,7 @@ test('roles page labels, validation, self-grant and last administrator protectio
   await roleAction(staff, 'set-permissions', { role: roles.support, permissions: 'unknown.permission' }, 400);
   const guest = await page.request.get('/admin/roles', { maxRedirects: 0 });
   expect(guest.status()).toBe(303);
-  expect(guest.headers().location).toBe('/login');
+  expect(guest.headers().location).toBe(staffLogin('GET', '/admin/roles'));
   await page.goto(`/${lang}/login`);
   const token = await page.locator('main input[name=_csrf]').inputValue();
   for (const action of ['grant', 'revoke', 'create', 'set-permissions']) {
@@ -194,7 +195,7 @@ for (const key of [...platformRoles, ...gameRoles]) {
     await expect(page).toHaveURL(new URL(challengePath, page.url()).href);
     const pending = await page.request.get('/admin', { maxRedirects: 0 });
     expect(pending.status()).toBe(303);
-    expect(pending.headers().location).toBe('/login');
+    expect(pending.headers().location).toBe(staffLogin('GET', '/admin'));
     expect(Boolean(code), 'seeded recovery code for this login').toBe(true);
     await submit(page, 'form[action$="/mfa/challenge"]', { code });
     await expect(page).not.toHaveURL(/mfa\/challenge/);
@@ -299,7 +300,7 @@ for (const key of [...platformRoles, ...gameRoles]) {
     expect(await accountRoles(account.id)).toEqual([]);
     const denied = await page.request.get('/admin', { maxRedirects: 0 });
     expect(denied.status()).toBe(303);
-    expect(denied.headers().location).toBe('/login');
+    expect(denied.headers().location).toBe(staffLogin('GET', '/admin'));
     await expectAuditEntry({
       action: 'rbac.role.revoked', actor: manager.id, target: account.id,
       before: { role, assigned: true }, after: { role, assigned: false },

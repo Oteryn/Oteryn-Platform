@@ -50,6 +50,7 @@ audit-count = { $count ->
     }
 
 sanction-reviews = Sanction reviews
+character-enforcement = Character enforcement
 sanctions-skip = Skip to main content
 sanctions-game-evidence = Game state and receipts
 sanctions-qualification = Awaiting Game qualification. Platform review decisions do not apply or lift Game sanctions.
@@ -168,6 +169,10 @@ audit-value-restriction = Restriction
 audit-value-suspension = Suspension
 audit-target-hidden = Page target hidden
 audit-field-approved-by = Approver
+audit-field-allowed = Allowed
+audit-field-confirmed = Confirmed
+audit-field-media-id = Media ID
+audit-value-hidden = Hidden
 
 sanction-warning = Warning
 sanction-notation = Notation

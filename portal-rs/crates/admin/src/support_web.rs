@@ -1,5 +1,6 @@
 //! Guarded SSR support routes composed with an authoritative support domain adapter.
 use super::*;
+use crate::console::enforcement::{Language as GameLanguage, StateLabel};
 use crate::web::{self, PanelConfig, StaffSession};
 use askama::Template;
 use axum::{
@@ -68,20 +69,13 @@ struct Input {
 }
 
 impl Input {
-    fn reason(&self) -> Result<&str, Error> {
-        let (reason, max) = match &self.command {
-            Command::Moderate {
-                moderator_notes, ..
-            } => (moderator_notes.as_str(), 8000),
-            Command::ApplySanction { public_reason, .. }
-            | Command::RevokeSanction { public_reason }
-            | Command::Sanction { public_reason, .. } => (public_reason.as_str(), 4000),
-            _ => (self.reason.as_deref().unwrap_or_default(), 500),
-        };
-        if super::text(reason, max, true) {
-            Ok(reason)
-        } else {
-            Err(Error::Invalid)
+    fn reason(&self) -> Result<Option<&str>, Error> {
+        match self.reason.as_deref().map(str::trim) {
+            None | Some("") => Ok(None),
+            Some(reason) if reason.chars().count() >= 8 && super::text(reason, 500, false) => {
+                Ok(Some(reason))
+            }
+            _ => Err(Error::Invalid),
         }
     }
 }
@@ -681,22 +675,40 @@ async fn render_record(
     ));
     if let Some(character) = &character {
         body.push_str(&format!(
-            "<p>{} · <code>{}</code></p><p>{}</p>",
+            "<p>{} · <code>{}</code></p>",
             text(lang, "character_id"),
             character.character_id,
+        ));
+        let game_language = if lang == "en" {
+            GameLanguage::En
+        } else {
+            GameLanguage::Pl
+        };
+        let requested = match &character.outcome {
+            EnforcementOutcome::PlatformLocal => text(lang, "platform-local"),
+            EnforcementOutcome::Pending => game_language.state(&StateLabel::Pending).to_owned(),
+            EnforcementOutcome::StoredResult(receipt) => game_language
+                .state(&match receipt.state {
+                    EnforcementResultState::AcceptedPending => StateLabel::Pending,
+                    EnforcementResultState::Applied | EnforcementResultState::Replaced => {
+                        StateLabel::Applied
+                    }
+                    EnforcementResultState::Revoked => StateLabel::Revoked,
+                    EnforcementResultState::Expired => StateLabel::Expired,
+                    EnforcementResultState::Rejected => StateLabel::Refused,
+                })
+                .to_owned(),
+        };
+        body.push_str(&format!(
+            "<dl><dt>{}</dt><dd data-enforcement-profile>{}</dd><dt>{}</dt><dd data-platform-decision>{}</dd><dt>{}</dt><dd data-game-request>{}</dd><dt>{}</dt><dd data-game-confirmed>{}</dd></dl><p>{}</p>",
+            text(lang, "category"), character.profile.as_str(),
+            text(lang, "platform-decision"), escape(&text(lang, &record.status)),
+            text(lang, "game-request"), requested,
+            text(lang, "game-confirmed-state"), game_language.state(&character.confirmed),
             text(lang, enforcement_outcome_key(&character.outcome)),
         ));
-    }
-    if !create {
-        let platform_status = escape(&text(lang, &record.status));
-        if character.is_some() {
-            body.push_str(&format!(
-                "<p>{} · {platform_status}</p>",
-                text(lang, "platform-decision")
-            ));
-        } else {
-            body.push_str(&format!("<p>{platform_status}</p>"));
-        }
+    } else if !create {
+        body.push_str(&format!("<p>{}</p>", escape(&text(lang, &record.status))));
     }
     if let Some(details) = &record.enforcement {
         let category = character
@@ -799,7 +811,12 @@ async fn render_record(
                     actions.push(("sanction", SANCTION_FIELDS));
                 }
             }
-            if character_enabled && (create || character.is_some()) {
+            if character_enabled
+                && (create
+                    || character
+                        .as_ref()
+                        .is_some_and(|state| !state.managed_by_console))
+            {
                 actions.push(("character_sanction", CHARACTER_SANCTION_FIELDS));
             }
             if record.status != "pending"
@@ -1102,7 +1119,7 @@ async fn change<A: AccountStateReader, B: Backend>(
         context,
         (id, input.lock_version),
         &input.command,
-        (deadline, Some(reason)),
+        (deadline, reason),
     )
     .await
     {

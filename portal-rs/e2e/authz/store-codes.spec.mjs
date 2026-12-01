@@ -1,3 +1,4 @@
+import { staffLogin } from '../staff-login.mjs';
 import { readFileSync } from 'node:fs';
 import { expect, test } from '@playwright/test';
 import { query } from '../staff-rbac-helpers.mjs';
@@ -64,7 +65,7 @@ for (const definition of actors) {
             : await request.fetch(issue.replace('{lang}', locale), { method, maxRedirects: 0 });
           try {
             expect(response.status(), source).toBe(allowed ? 200 : accountId ? 403 : 303);
-            if (!accountId) expect(response.headers().location).toBe('/login');
+            if (!accountId) expect(response.headers().location).toBe(staffLogin(method, issue.replace('{lang}', locale)));
             if (allowed && method === 'POST') expect((await response.json()).codes.length).toBe(1);
             if (method === 'HEAD') expect((await response.body()).length).toBe(0);
             if (before) assertRefusalState(before, await db.snapshot(hash), definition.role ? ['admin.access.denied'] : []);

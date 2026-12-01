@@ -116,12 +116,19 @@ pub(crate) async fn view_permission<A: AccountStateReader>(
         .check(context, Permission::GameAnalyticsRead)
         .await
         .is_ok()
+        && auth
+            .check(context, Permission::GameAnalyticsPlayer)
+            .await
+            .is_ok()
     {
         Some(Permission::GameAnalyticsRead)
     } else {
         None
     }
 }
+
+#[derive(Clone, Copy)]
+struct PlatformAnalytics(bool);
 
 pub fn configured_router(
     pool: PgPool,
@@ -263,12 +270,15 @@ async fn authorize<I: StaffSession, A: AccountStateReader>(
         mfa_verified: identity.mfa_satisfied,
         session_proof: None,
     };
-    if !identity.mfa_satisfied
-        || s.auth.check(check, Permission::Access).await.is_err()
-        || view_permission(&s.auth, check).await.is_none()
-    {
+    if !identity.mfa_satisfied || s.auth.check(check, Permission::Access).await.is_err() {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let Some(permission) = view_permission(&s.auth, check).await else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    request.extensions_mut().insert(PlatformAnalytics(
+        permission == Permission::AdminAnalyticsView,
+    ));
     request.extensions_mut().insert(context);
     next.run(request).await
 }

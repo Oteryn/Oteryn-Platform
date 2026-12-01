@@ -302,7 +302,13 @@ async fn panel_creates_and_edits_roles_with_csrf_and_privilege_guards() -> TestR
         ("invalid%20key", StatusCode::BAD_REQUEST),
     ] {
         assert_eq!(
-            post(&db, &cookie, &csrf, format!("action=create&key={key}")).await?,
+            post(
+                &db,
+                &cookie,
+                &csrf,
+                format!("action=create&key={key}&reason=role_assignment")
+            )
+            .await?,
             expected
         );
     }
@@ -1260,7 +1266,13 @@ async fn panel_protected_grant_requires_independent_live_approval() -> TestResul
     let (cookie, csrf, _) = role_page(&db, requester_app.clone(), requester).await?;
     let submit = |action| format!("action={action}&account={target}&role={role}");
     assert_eq!(
-        post_role(requester_app.clone(), &cookie, &csrf, submit("grant")).await?,
+        post_role(
+            requester_app.clone(),
+            &cookie,
+            &csrf,
+            format!("{}&reason=role_assignment", submit("grant"))
+        )
+        .await?,
         StatusCode::FORBIDDEN
     );
     assert_eq!(
@@ -1380,6 +1392,7 @@ async fn backlog_pg_role_edit_locks_holder_accounts_before_rbac_fence() -> TestR
         .execute(&db.pool)
         .await?;
     let (cookie, csrf) = browser(&db).await?;
+    crate::test_staff::recent_password(&db.pool, &cookie).await?;
     let routes = app(&db);
     let edit = Request::post("/admin/roles")
         .header("host", "staff.test")
@@ -1387,7 +1400,7 @@ async fn backlog_pg_role_edit_locks_holder_accounts_before_rbac_fence() -> TestR
         .header("cookie", cookie)
         .header("content-type", "application/x-www-form-urlencoded")
         .body(Body::from(format!(
-            "_csrf={csrf}&action=set-permissions&role={role}&permissions=admin.access"
+            "_csrf={csrf}&action=set-permissions&role={role}&permissions=admin.access&reason=role_assignment"
         )))?;
     let response =
         crate::test_staff::race_account_before_fence(&db.pool, holder, routes.oneshot(edit))
@@ -1445,7 +1458,7 @@ async fn widening_an_assigned_role_requires_the_direct_grant_controls() -> TestR
     crate::test_staff::recent_password(&db.pool, &cookie).await?;
     assert_eq!(
         post(&db, &cookie, &csrf, edit.clone()).await?,
-        StatusCode::FORBIDDEN
+        StatusCode::UNPROCESSABLE_ENTITY
     );
     assert_eq!(
         post(&db, &cookie, "invalid", confirmed.clone()).await?,
@@ -1538,7 +1551,7 @@ async fn narrowing_a_held_role_commits_before_revoking_the_staff_session() -> Te
             &db,
             &cookie,
             &csrf,
-            format!("action=set-permissions&role={role}&permissions=&reason=role_assignment")
+            format!("action=set-permissions&role={role}&permissions=")
         )
         .await?,
         StatusCode::SEE_OTHER

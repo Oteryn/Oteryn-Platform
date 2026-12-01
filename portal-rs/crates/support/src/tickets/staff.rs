@@ -1,7 +1,7 @@
 //! Production staff queue adapter. Domain writes share the admin authorization/audit transaction.
 use super::*;
 use oteryn_admin::support::{
-    Area, Backend, Command, Details, EnforcementDetails, Error as StaffError,
+    Area, Backend, CharacterEnforcement, Command, Details, EnforcementDetails, Error as StaffError,
     Message as StaffMessage, Record, TicketFilter,
 };
 use sqlx::Row;
@@ -466,6 +466,18 @@ impl Backend for StaffSupport {
         };
         decode().map_err(|_| StaffError::Unavailable)
     }
+    async fn load_enforcement(
+        &self,
+        id: Uuid,
+        after: Option<Uuid>,
+    ) -> std::result::Result<(Record, Option<CharacterEnforcement>), StaffError> {
+        let record = self.load(Area::Enforcement, id, after).await?;
+        let state =
+            crate::sanctions::enforcement::staff_appeal_state(&self.pool, id, record.version)
+                .await?;
+        Ok((record, state))
+    }
+
     async fn apply(
         &self,
         tx: &mut Transaction<'_, Postgres>,

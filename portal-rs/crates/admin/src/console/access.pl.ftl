@@ -52,6 +52,7 @@ audit-count = { $count ->
     }
 
 sanction-reviews = Weryfikacja sankcji
+character-enforcement = Sankcje postaci
 sanctions-skip = Przejdź do głównej treści
 sanctions-game-evidence = Stan i potwierdzenia z gry
 sanctions-qualification = Oczekuje na kwalifikację po stronie gry. Decyzje Platformy nie nakładają ani nie znoszą sankcji w grze.
@@ -170,6 +171,10 @@ audit-value-restriction = Ograniczenie
 audit-value-suspension = Zawieszenie
 audit-target-hidden = Identyfikator strony ukryty
 audit-field-approved-by = Osoba zatwierdzająca
+audit-field-allowed = Dozwolone
+audit-field-confirmed = Potwierdzone
+audit-field-media-id = Identyfikator pliku
+audit-value-hidden = Ukryte
 
 sanction-warning = Ostrzeżenie
 sanction-notation = Adnotacja

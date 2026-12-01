@@ -19,6 +19,7 @@ struct QuerySpec<'a> {
     target: control::Target,
     params: Value,
     risk: control::RiskClass,
+    retry: Option<Uuid>,
 }
 impl StoredChannel {
     pub fn configured(pool: PgPool) -> Result<Self, Box<dyn std::error::Error>> {
@@ -194,6 +195,7 @@ impl StoredChannel {
             target,
             params,
             risk,
+            retry,
         } = query;
         if !control::catalog::valid_read_target(operation, &target) {
             return Err(Error::Read(GameReadError::InvalidTarget));
@@ -262,6 +264,27 @@ impl StoredChannel {
         let evidence: Option<(OffsetDateTime, String)> = sqlx::query_as("SELECT t.created_at,COALESCE(s.ip::text,'') FROM account_mfa_tokens t JOIN web_sessions s ON s.account_id=t.account_id WHERE t.token_hash=$1 AND t.account_id=$2 AND t.purpose='grant' AND t.created_at<=clock_timestamp() AND t.expires_at>clock_timestamp() AND s.id_hash=$3 AND s.idle_expires_at>clock_timestamp() AND s.absolute_expires_at>clock_timestamp() FOR SHARE OF t,s")
             .bind(Sha256::digest(grant.as_bytes()).to_vec()).bind(actor.account).bind(&session_hash).fetch_optional(&mut *tx).await?;
         let (mfa_at, ip) = evidence.ok_or(Error::Denied)?;
+        if let Some(retry) = retry {
+            let latest: Option<(Uuid, control::Status, OffsetDateTime)> = sqlx::query_as(
+                "SELECT r.request_id,r.status,r.expires_at FROM admin_control_requests r
+                 JOIN audit_log a ON a.request_id=r.request_id AND a.actor=r.actor
+                     AND a.action='console.query.admitted'
+                 WHERE r.actor=$1 AND r.operation=$2 AND r.target=$3 AND r.params=$4
+                   AND r.kind='query' AND r.operation_version=1 AND NOT r.dry_run
+                 ORDER BY r.issued_at DESC,r.created_at DESC,r.request_id DESC LIMIT 1 FOR UPDATE OF r",
+            )
+            .bind(actor.account)
+            .bind(operation)
+            .bind(sqlx::types::Json(&target))
+            .bind(&params)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if latest.is_none_or(|(id, status, expires)| {
+                id != retry || terminal_dossier_status(status, expires).is_none()
+            }) {
+                return Err(Error::RetryConflict);
+            }
+        }
         let pending: Option<Uuid> = sqlx::query_scalar(
             "SELECT r.request_id FROM admin_control_requests r
              JOIN audit_log admitted ON admitted.request_id=r.request_id AND admitted.actor=r.actor
@@ -559,26 +582,37 @@ impl StoredChannel {
         if let Some(retry) = admission.retry
             && !request.as_ref().is_some_and(|request| {
                 request.request_id == retry
-                    && matches!(
-                        request.status,
-                        control::Status::Rejected
-                            | control::Status::Failed
-                            | control::Status::Cancelled
-                            | control::Status::Expired
-                    )
+                    && terminal_dossier_status(request.status, request.expires_at).is_some()
             })
         {
-            return Err(Error::Invalid);
+            return Err(Error::RetryConflict);
         }
-        let result = self.verified_result(&agent, request.as_ref()).await?;
-        if let Some((request, result)) = request.zip(result)
-            && result.status == signer::Status::Succeeded
-        {
-            return Ok(Some((
-                request.request_id,
-                result.completed_at.unwrap_or_default(),
-                result.result.0,
-            )));
+        if admission.retry.is_none() {
+            let result = self.verified_result(&agent, request.as_ref()).await?;
+            if let Some(request) = &request {
+                if let Some(result) = result
+                    && result.status == signer::Status::Succeeded
+                {
+                    return Ok(Some((
+                        request.request_id,
+                        result.completed_at.unwrap_or_default(),
+                        result.result.0,
+                    )));
+                }
+                if character.is_some() {
+                    if let Some(status) =
+                        terminal_dossier_status(request.status, request.expires_at)
+                    {
+                        return Err(Error::Terminal(request.request_id, status));
+                    }
+                    if matches!(
+                        request.status,
+                        control::Status::Accepted | control::Status::InProgress
+                    ) {
+                        return Ok(None);
+                    }
+                }
+            }
         }
         if let Some(session) = admission.session {
             self.submit_query(
@@ -591,6 +625,7 @@ impl StoredChannel {
                     target,
                     params,
                     risk: control::RiskClass::R1,
+                    retry: admission.retry,
                 },
             )
             .await?;
@@ -598,6 +633,23 @@ impl StoredChannel {
         Ok(None)
     }
 }
+fn terminal_dossier_status(
+    status: control::Status,
+    expires: OffsetDateTime,
+) -> Option<QueryStatus> {
+    use control::Status;
+    match status {
+        Status::Rejected => Some(QueryStatus::Rejected),
+        Status::Failed => Some(QueryStatus::Failed),
+        Status::Cancelled => Some(QueryStatus::Cancelled),
+        Status::Expired => Some(QueryStatus::Expired),
+        Status::Queued | Status::Delivered if expires <= OffsetDateTime::now_utc() => {
+            Some(QueryStatus::Expired)
+        }
+        _ => None,
+    }
+}
+
 fn bounded_json(value: &Value, depth: usize) -> bool {
     if depth > 12 {
         return false;
@@ -712,6 +764,7 @@ impl Channel for StoredChannel {
                 target: scope,
                 params: Self::ops_params(operation),
                 risk: control::RiskClass::R0,
+                retry: None,
             },
         )
         .await

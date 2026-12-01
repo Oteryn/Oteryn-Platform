@@ -31,6 +31,8 @@ impl Error {
     fn from_query(error: super::Error, lang: &'static str) -> Self {
         match error {
             super::Error::Read(error) => Self::Read(error, lang),
+            super::Error::RetryConflict => Self::Conflict,
+            super::Error::Terminal(request, status) => Self::Terminal(request, status),
             _ => Self::Unavailable,
         }
     }
@@ -640,6 +642,7 @@ pub(crate) struct Page {
     pub is_access: bool,
     pub approvals: String,
     pub sanction_reviews: Option<String>,
+    pub character_enforcement: Option<String>,
     pub retries: Vec<super::players::Retry>,
     pub retry_csrf: String,
     pub search: bool,
@@ -686,6 +689,7 @@ impl Page {
             is_access: title == "access",
             approvals: tr(lang, "approvals"),
             sanction_reviews: None,
+            character_enforcement: None,
             retries: Vec::new(),
             retry_csrf: String::new(),
             search: false,

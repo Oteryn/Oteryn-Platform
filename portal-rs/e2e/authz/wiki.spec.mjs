@@ -1,3 +1,4 @@
+import { staffLogin } from '../staff-login.mjs';
 import { mirrorHead } from './head.mjs';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -56,7 +57,7 @@ test.describe('wiki authorization', () => {
             });
             try {
               expect(response.status(), source).toBe(allowed ? form ? 303 : 200 : anonymous ? 303 : 403);
-              if (!allowed && anonymous) expect(response.headers().location).toBe('/login');
+              if (!allowed && anonymous) expect(response.headers().location).toBe(staffLogin(method, target));
               if (before) assertRefusalState(before, await db.snapshot(sessionHash),
                 definition.role ? ['admin.access.denied'] : []);
               if (guard.kind === 'anonymous') {
