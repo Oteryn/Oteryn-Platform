@@ -156,8 +156,8 @@ async fn exercise_panel(pool: &PgPool) -> TestResult {
                     .replace("1793836860", &end.to_string())
             })
     };
-    let read = |app: Router, cookie: Option<char>, character: String| async move {
-        let mut request = Request::get(format!("/en/account/hunts/journal/{character}"));
+    let request = |app: Router, cookie: Option<char>, path: String| async move {
+        let mut request = Request::get(path);
         if let Some(token) = cookie {
             request = request.header(
                 header::COOKIE,
@@ -179,6 +179,13 @@ async fn exercise_panel(pool: &PgPool) -> TestResult {
             Some("private, no-store")
         );
         Ok::<_, Box<dyn std::error::Error>>((status, String::from_utf8(body.to_vec())?))
+    };
+    let read = |app, cookie, character| {
+        request(
+            app,
+            cookie,
+            format!("/en/account/hunts/journal/{character}"),
+        )
     };
     let unpriced = panel(pool.clone(), true, Unpriced);
     let priced = panel(pool.clone(), true, Prices);
@@ -233,6 +240,54 @@ async fn exercise_panel(pool: &PgPool) -> TestResult {
         )
         .replace(r#""rare_drop_count":1"#, r#""rare_drop_count":0"#);
     publish(&app, empty_segment).await?;
+    let session = "019a5000-0000-7000-8000-000000000003";
+    let comparison = sqlx::query_scalar::<_, Uuid>(
+        "SELECT session_id FROM pd_g9_records WHERE source_revision=3",
+    )
+    .fetch_one(pool)
+    .await?;
+    for lang in ["en", "pl"] {
+        let list = format!("/{lang}/account/hunts");
+        let detail = format!("{list}/{session}");
+        let compare = format!("{list}/compare?ids={session},{comparison}");
+        let link = format!("{detail}/share");
+        for path in [
+            list,
+            detail.clone(),
+            compare,
+            format!("/{lang}/account/hunts/journal/{character}"),
+        ] {
+            let (status, html) = request(unpriced.clone(), Some('a'), path.clone()).await?;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert!(
+                html.contains(session) || html.contains("item:ruby"),
+                "{path}"
+            );
+            assert_eq!(
+                request(panel(pool.clone(), false, Unpriced), Some('a'), path)
+                    .await?
+                    .0,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+        let response = unpriced
+            .clone()
+            .oneshot(
+                Request::get(&link)
+                    .header(
+                        header::COOKIE,
+                        format!("{}={}", oteryn_web::session::COOKIE_NAME, "a".repeat(64)),
+                    )
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()[header::LOCATION], detail);
+        assert_ne!(
+            request(unpriced.clone(), Some('b'), link).await?.0,
+            StatusCode::SEE_OTHER
+        );
+    }
     exec(
         pool,
         "UPDATE pd_g9_records SET expires_at=0 WHERE source_revision<=2",

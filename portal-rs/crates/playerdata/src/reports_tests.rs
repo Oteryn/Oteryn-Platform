@@ -755,6 +755,7 @@ async fn postgres_weekly_notes_follow_account_lifecycle() -> TestResult {
 
 #[tokio::test]
 async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
@@ -816,8 +817,11 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         "PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY" => Some("game.test".into()),
         _ => None,
     });
+    exercise_weekly_delivery(&db).await?;
+    let session_id = id(3).to_string();
     for (format, expected) in [
         ("html", None),
+        ("csv", Some(session_id.as_str())),
         ("csv&dataset=drops", Some("item:ruby")),
         ("json", Some("\"experience_gained\":\"100\"")),
     ] {
@@ -828,6 +832,11 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
             assert!(body.contains(expected));
         }
     }
+    let polish_report = report.replacen("/en/", "/pl/", 1);
+    assert_eq!(
+        journal_request(&app, &polish_report, "a", None).await?.0,
+        StatusCode::OK
+    );
     let (status, foreign) =
         journal_request(&app, &format!("{report}&format=json"), "b", None).await?;
     assert_ne!(status, StatusCode::OK);
@@ -835,6 +844,12 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
 
     let form = format!("_csrf={}&body=journal-note", "c".repeat(64));
     for note in [&session_note, &character_note] {
+        assert_eq!(
+            journal_request(&app, note, "a", Some("_csrf=wrong&body=refused"))
+                .await?
+                .0,
+            StatusCode::FORBIDDEN
+        );
         assert_eq!(
             journal_request(&app, note, "a", Some(&form)).await?.0,
             StatusCode::NO_CONTENT
@@ -991,6 +1006,136 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         .await?;
     refuse().await?;
     db.close().await
+}
+
+async fn exercise_weekly_delivery(db: &Database) -> TestResult {
+    use oteryn_db::outbox::{self, Cleanup};
+    use oteryn_notify::{CaptureSender, Unsubscribe};
+    use std::time::Duration;
+    use weekly::{DELIVERY_JOB, WeeklyEmail};
+
+    let pool = &db.pool;
+    let sender = Arc::new(CaptureSender::default());
+    let unsubscribe = Unsubscribe::new(
+        vec![7; 32],
+        "https://portal.example.invalid/unsubscribe".into(),
+    )
+    .map_err(|error| error.to_string())?;
+    let worker = |pool, weekly_email| {
+        WeeklyEmail::new(
+            Reports::with_session_source(
+                pool,
+                Flags {
+                    enabled: true,
+                    weekly_email,
+                },
+                |_| Some("game.test".into()),
+            ),
+            sender.clone(),
+            unsubscribe.clone(),
+            "https://portal.example.invalid".into(),
+        )
+    };
+    sqlx::query("INSERT INTO pd_report_preferences(account_id,email_enabled) VALUES($1,true)")
+        .bind(id(1))
+        .execute(pool)
+        .await?;
+    sqlx::query("INSERT INTO account_notification_prefs(account_id,category,email_enabled,portal_enabled) VALUES($1,'news',true,false)")
+        .bind(id(1)).execute(pool).await?;
+    sqlx::query("UPDATE accounts SET locale='pl' WHERE id=$1")
+        .bind(id(1))
+        .execute(pool)
+        .await?;
+
+    worker(pool.clone(), false)?.clean().await?;
+    assert!(outbox::claim(pool, 1, 30).await?.is_empty());
+    worker(pool.clone(), true)?.clean().await?;
+    let first = outbox::claim(pool, 1, 30)
+        .await?
+        .pop()
+        .ok_or("weekly email was not queued")?;
+    assert_eq!(first.kind, DELIVERY_JOB);
+    assert_eq!(first.attempts, 1);
+
+    // Restart on an independent pool and reclaim the same delivery after lease expiry.
+    sqlx::query("UPDATE outbox SET leased_until=now() WHERE id=$1")
+        .bind(first.id)
+        .execute(pool)
+        .await?;
+    let restarted = PgPool::connect_with(
+        pool.connect_options()
+            .as_ref()
+            .clone()
+            .options([("search_path", &db.schema)]),
+    )
+    .await?;
+    let job = outbox::claim(&restarted, 1, 30)
+        .await?
+        .pop()
+        .ok_or("weekly email was not reclaimed")?;
+    assert_eq!((job.id, job.attempts), (first.id, 2));
+    worker(restarted.clone(), false)?.deliver(&job).await?;
+    assert!(
+        sender
+            .emails
+            .lock()
+            .map_err(|_| "capture unavailable")?
+            .is_empty()
+    );
+
+    let mut disposition = pool.begin().await?;
+    let blocker: i32 = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM character_restore_locks WHERE id=1 FOR UPDATE",
+    )
+    .fetch_one(&mut *disposition)
+    .await?;
+    let worker = worker(restarted.clone(), true)?;
+    let (delivery, disposition_result) = tokio::join!(worker.deliver(&job), async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND $1=ANY(pg_blocking_pids(pid)))")
+                    .bind(blocker).fetch_one(pool).await?;
+                if waiting {
+                    break Ok::<_, sqlx::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await??;
+        let issuance_free: bool =
+            sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(22005160000)")
+                .fetch_one(&mut *disposition)
+                .await?;
+        disposition.commit().await?;
+        Ok::<_, Box<dyn std::error::Error>>(issuance_free)
+    });
+    assert!(
+        disposition_result?,
+        "weekly email retained issuance while waiting for restore"
+    );
+    delivery?;
+    assert!(outbox::finish(&restarted, &job, None, false).await?);
+    worker.clean().await?;
+    assert!(outbox::claim(&restarted, 1, 30).await?.is_empty());
+    assert_eq!(outbox::counts(&restarted).await?.done, 1);
+
+    // An acknowledged generation beyond the admitted stream refuses a delivery replay.
+    sqlx::query("INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation,acknowledged_at) VALUES($1,'{}','00000000000000000002',now())")
+        .bind(id(10)).execute(pool).await?;
+    worker.deliver(&job).await?;
+    sqlx::query("DELETE FROM character_restore_notices WHERE restore_event_id=$1")
+        .bind(id(10))
+        .execute(pool)
+        .await?;
+    {
+        let emails = sender.emails.lock().map_err(|_| "capture unavailable")?;
+        assert_eq!(emails.len(), 1);
+        assert_eq!(emails[0].id, job.id);
+        assert_eq!(emails[0].recipient, "reports-owner@example.invalid");
+        assert!(emails[0].text.contains("/pl/account/journal/reports?week="));
+        assert!(!emails[0].text.contains("item:ruby"));
+    }
+    restarted.close().await;
+    Ok(())
 }
 
 async fn journal_request(

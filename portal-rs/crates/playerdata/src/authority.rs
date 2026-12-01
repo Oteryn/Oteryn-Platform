@@ -362,8 +362,10 @@ mod tests;
 /// G-9 uses the same issuance, closure and restore fence as the other private
 /// journals; UUID stream admission alone cannot prove a reconciled restore.
 pub(crate) async fn session_fence(tx: &mut PgConnection, subject: Uuid) -> Result<u64> {
+    // Match restore disposition and command publication: restore, account, issuance.
+    shared_restore_fence(tx).await?;
     account(tx, subject).await?;
-    shared_fences(tx).await?;
+    shared_issuance_fence(tx).await?;
     restore_generation(tx).await
 }
 
