@@ -167,6 +167,7 @@ pub async fn serve_until(
             _ = connections.join_next(), if !connections.is_empty() => {}
         }
     }
+    drop(listener);
     let _ = drain.send(true);
     if tokio::time::timeout(SHUTDOWN_DEADLINE, async {
         while connections.join_next().await.is_some() {}

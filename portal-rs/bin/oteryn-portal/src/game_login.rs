@@ -256,8 +256,8 @@ pub async fn start_admission_listener(
         signer,
         protocol3,
         recovery,
-    )?
-    .merge(readiness);
+        readiness,
+    )?;
     #[cfg(test)]
     crate::record_route_registrations("admission", &app)?;
     admission::start_private_listener(app).await
