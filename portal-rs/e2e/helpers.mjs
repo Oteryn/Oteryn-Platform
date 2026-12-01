@@ -144,7 +144,12 @@ export async function logout(page,lang) {
  const menu = page.locator('#portal-menu-toggle');
  if (await menu.isVisible()) await menu.click();
  if (!await form.isVisible()) await page.locator('[data-account-link]').click();
+ // Wait until the server has ended the session; a later page load would otherwise race the rotation.
+ const ended = page.waitForResponse(response => response.request().method() === 'POST'
+  && new URL(response.url()).pathname.endsWith('/logout') && response.status() < 400);
  await submit(page, formSelector);
+ await ended;
+ await page.waitForLoadState();
 }
 // Wiki entities and the portal search share the 30/minute WikiSearch policy.
 export async function waitForWikiBudget(target, needed=1) {

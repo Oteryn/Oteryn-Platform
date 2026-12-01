@@ -2,7 +2,7 @@ import { TOTP } from 'otpauth';
 import { test, expect } from '../fixtures.mjs';
 import { csrfRejected, login, submit } from '../helpers.mjs';
 import { query } from '../staff-rbac-helpers.mjs';
-import { cookie, deviceCookie, expectSession, hash, otherBrowser, postForm, seedAccount, seedEntity } from './auth-fixtures.mjs';
+import { cookie, deviceCookie, expectPasswordRedirect, expectSession, hash, otherBrowser, postForm, seedAccount, seedEntity } from './auth-fixtures.mjs';
 
 test.use({ trace: 'off', screenshot: 'off' });
 
@@ -69,7 +69,7 @@ test('MFA rotates the session and remembered device, and rejects reused factors'
   await expectSession(authenticated, account.id);
 
   const remembered = await cookie(context, deviceCookie);
-  await login(page, lang, account);
+  await expectPasswordRedirect(page, lang, account, `/${lang}/`);
   await expect(page, 'remembered-device password login reaches the home page').toHaveURL(home);
   await expectSession(await cookie(context), account.id);
   const replacement = await cookie(context, deviceCookie);

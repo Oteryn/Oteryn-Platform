@@ -11,7 +11,8 @@
 <main class="op-stack op-panel">
 <h1>{{ self.t("request-recorded") }}</h1>
 <p>{{ operation }}</p>
-<a href="/{{ lang }}/account/characters/{{ character }}/services#history">{{ self.t("view-status") }}</a>
+{# A query distinguishes the history GET from this POST document for fragment navigation. #}
+<a href="/{{ lang }}/account/characters/{{ character }}/services?view=history#history">{{ self.t("view-status") }}</a>
 <a href="/account">{{ self.t("back-account") }}</a>
 </main>
 </body>
