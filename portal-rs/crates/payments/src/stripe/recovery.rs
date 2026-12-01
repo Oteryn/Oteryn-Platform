@@ -1,3 +1,5 @@
+mod readback;
+
 use std::sync::Arc;
 
 use oteryn_db::outbox::{Cleanup, OffsetDateTime};
@@ -139,7 +141,32 @@ impl StripeProvider {
             }
             return Err(error);
         }
+        // A shared request lock prevents review from overtaking an in-flight
+        // POST. Hold only this lock during the bounded provider call.
+        let mut sending = self.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut sending).await?;
+        let (status, created_at, session): (String, OffsetDateTime, Option<String>) =
+            sqlx::query_as(
+                "SELECT r.status,r.created_at,s.session_id
+             FROM stripe_checkout_requests r JOIN stripe_checkouts s USING(order_id)
+             WHERE r.order_id=$1 FOR SHARE OF r",
+            )
+            .bind(order)
+            .fetch_one(&mut *sending)
+            .await?;
+        if status == "bound" {
+            return session.ok_or(Error::Unavailable);
+        }
+        let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut *sending)
+            .await?;
+        if status != "pending" || now - created_at >= time::Duration::hours(23) {
+            sending.rollback().await?;
+            self.review_checkout(order, "provider_key_expiring").await?;
+            return Err(Error::Unavailable);
+        }
         let session = self.send_session(row.request_key, row.request_body).await?;
+        sending.commit().await?;
         if session.client_reference_id.as_deref() != Some(&row.order_id.to_string())
             || session.amount_total != Some(row.minor_units)
             || !session
@@ -329,7 +356,16 @@ impl Recovery {
                 Ok(Err(error)) => return Err(error),
             }
         }
-        self.0.recover_event(merchant).await
+        self.0.recover_event(merchant).await?;
+        match sqlx::__rt::timeout(
+            std::time::Duration::from_secs(12),
+            provider.review_checkout_readback(merchant),
+        )
+        .await
+        {
+            Ok(Ok(()) | Err(Error::InvalidInput | Error::Unavailable)) | Err(_) => Ok(()),
+            Ok(Err(error)) => Err(error),
+        }
     }
 }
 

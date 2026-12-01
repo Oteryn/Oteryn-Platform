@@ -48,6 +48,7 @@ struct Page<'a> {
     csrf: String,
     packages: &'a [PackageDef],
     orders: Vec<CoinOrder>,
+    next: Option<Uuid>,
     quote: Option<CoinPackage>,
     request: Uuid,
     notice: Option<&'static str>,
@@ -60,8 +61,9 @@ async fn render_page(
     locale: Locale,
     quote: Option<CoinPackage>,
     notice: Option<&'static str>,
+    after: Option<Uuid>,
 ) -> Result<Response, CoinError> {
-    let orders = service.browser_orders(payer).await?;
+    let (orders, next) = service.order_history(payer, true, after).await?;
     let csrf = session
         .csrf_token()
         .await
@@ -72,6 +74,7 @@ async fn render_page(
         csrf,
         packages: service.browser_packages(),
         orders,
+        next,
         quote,
         request: oteryn_core::new_id(),
         notice,
@@ -82,12 +85,17 @@ pub(super) async fn page(
     State(service): State<Arc<CoinPurchases>>,
     Extension(session): Extension<BrowserSession>,
     Path(lang): Path<String>,
+    RawQuery(query): RawQuery,
 ) -> Response {
     let Ok(locale) = Locale::parse(&lang) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let Some(payer) = session.account_id().await else {
         return Redirect::to(&format!("/{lang}/login")).into_response();
+    };
+    let after = match history_cursor(query.as_deref()) {
+        Ok(after) => after,
+        Err(error) => return refusal(error),
     };
     let empty = service.browser_packages().is_empty();
     let response = render_page(
@@ -97,6 +105,7 @@ pub(super) async fn page(
         locale,
         None,
         empty.then_some("sandbox-unavailable"),
+        after,
     )
     .await;
     match response {
@@ -122,7 +131,7 @@ pub(super) async fn submit(
         Ok(Form(Input::Quote { package, .. })) => match canonical_id(&package) {
             Some(id) => match service.browser_quote(payer, id).await {
                 Ok(quote) => {
-                    return render_page(&service, &session, payer, locale, Some(quote), None)
+                    return render_page(&service, &session, payer, locale, Some(quote), None, None)
                         .await
                         .unwrap_or_else(refusal);
                 }
@@ -147,7 +156,7 @@ pub(super) async fn submit(
         CoinError::Conflict => "sandbox-conflict",
         _ => "sandbox-unavailable",
     };
-    match render_page(&service, &session, payer, locale, None, Some(notice)).await {
+    match render_page(&service, &session, payer, locale, None, Some(notice), None).await {
         Ok(response) => (refusal(result).status(), response).into_response(),
         Err(error) => refusal(error),
     }

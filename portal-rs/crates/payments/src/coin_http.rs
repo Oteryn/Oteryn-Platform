@@ -196,16 +196,37 @@ async fn orders(
     headers: HeaderMap,
     RawQuery(query): RawQuery,
 ) -> Response {
-    reply(
-        async {
-            let (service, payer) = payer(&service, &headers).await?;
-            if query.is_some_and(|query| !query.is_empty()) {
-                return Err(CoinError::Invalid);
+    let history = async {
+        let (service, payer) = payer(&service, &headers).await?;
+        service
+            .order_history(payer, false, history_cursor(query.as_deref())?)
+            .await
+    }
+    .await;
+    match history {
+        Ok((orders, next)) => {
+            let mut response = Json(orders).into_response();
+            if let Some(next) = next
+                && let Ok(link) =
+                    HeaderValue::from_str(&format!("<{API}/orders?after={next}>; rel=\"next\""))
+            {
+                response.headers_mut().insert(header::LINK, link);
             }
-            service.native_orders(payer).await
+            response
         }
-        .await,
-    )
+        Err(error) => refusal(error),
+    }
+}
+
+fn history_cursor(query: Option<&str>) -> Result<Option<Uuid>, CoinError> {
+    match query {
+        None | Some("") => Ok(None),
+        Some(query) => query
+            .strip_prefix("after=")
+            .and_then(canonical_id)
+            .map(Some)
+            .ok_or(CoinError::Invalid),
+    }
 }
 
 async fn create(State(service): State<Service>, headers: HeaderMap, body: Body) -> Response {
@@ -321,7 +342,7 @@ async fn page(
     let CheckoutStatus {
         order,
         bound,
-        sandbox_actions,
+        payable,
     } = match service.checkout_status(account, order).await {
         Ok(status) => status,
         Err(error) => return refusal(error),
@@ -330,7 +351,6 @@ async fn page(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let sandbox = bound && service.sandbox_enabled();
-    let awaiting = order.state == OrderState::AwaitingPayment;
     let returned = matches!(query.stripe_return.as_deref(), Some("success" | "cancel"));
     oteryn_web::render(&CheckoutPage {
         locale,
@@ -341,8 +361,8 @@ async fn page(
         coins: order.coins,
         price: order.price.display(),
         state: locale.text(order.display_state()),
-        sandbox_actions,
-        start_stripe: bound && !sandbox && awaiting && !returned,
+        sandbox_actions: sandbox && payable,
+        start_stripe: !sandbox && payable && !returned,
         refundable: service.refunds_enabled()
             && order.state == OrderState::Paid
             && order.code == OrderState::Paid.code()

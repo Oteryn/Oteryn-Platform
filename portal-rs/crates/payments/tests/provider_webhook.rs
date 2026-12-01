@@ -98,6 +98,15 @@ impl CoinHost for Host {
     fn ownership(&self, _: Uuid, _: Uuid) -> HostFuture<'_, Ownership> {
         Box::pin(async { Ownership::Owned })
     }
+    fn ownership_in<'a>(
+        &'a self,
+        _: &'a mut PgConnection,
+        payer: Uuid,
+        character: Uuid,
+    ) -> HostFuture<'a, Ownership> {
+        // The fixture's ownership is constant, including inside the issuance transaction.
+        self.ownership(payer, character)
+    }
     fn restriction_in<'a>(
         &'a self,
         _: &'a mut PgConnection,
@@ -1368,8 +1377,9 @@ async fn native_order_history_recovers_a_lost_response_at_the_quote_cap() -> Tes
     };
 
     let issuing_app = app();
+    let mut first_request = Value::Null;
     let mut last_request = Value::Null;
-    for _ in 0..MAX_OUTSTANDING_QUOTES {
+    for index in 0..MAX_OUTSTANDING_QUOTES {
         let (status, catalogue) = send(&issuing_app, get(CATALOGUE, "payer-token")).await;
         assert_eq!(status, StatusCode::OK);
         let catalogue: Value = serde_json::from_slice(&catalogue)?;
@@ -1380,6 +1390,9 @@ async fn native_order_history_recovers_a_lost_response_at_the_quote_cap() -> Tes
             "quote_id": catalogue["packages"][0]["quote_id"],
             "character_id": null,
         });
+        if index == 0 {
+            first_request = last_request.clone();
+        }
         let response = issuing_app.clone().oneshot(post(&last_request)).await?;
         assert_eq!(response.status(), StatusCode::OK);
         // Simulate a caller that loses the response and then forgets its request ID.
@@ -1440,12 +1453,85 @@ async fn native_order_history_recovers_a_lost_response_at_the_quote_cap() -> Tes
         .0,
         StatusCode::BAD_REQUEST
     );
+    assert_eq!(h.count(pending).await, MAX_OUTSTANDING_QUOTES);
+    // Expiry advances the revision of an older order while leaving the history sort key intact.
+    let old: Uuid = serde_json::from_value(first_request["request_id"].clone())?;
+    sqlx::query(
+        "UPDATE coin_purchase_orders SET created_at=now()-interval '25 hours' WHERE request_id=$1",
+    )
+    .bind(old)
+    .execute(&h.pool)
+    .await?;
+    let expiry =
+        oteryn_payments::order_expiry::OrderExpiry::configured(h.pool.clone(), |key| match key {
+            "PORTAL_COIN_PURCHASES_ENABLED" => Some("true".into()),
+            "OTERYN_ENV" => Some("testing".into()),
+            "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.example".into()),
+            _ => None,
+        })
+        .ok_or("expiry must be enabled")?;
+    assert_eq!(expiry.run().await?, 1);
+    let mut path = ORDERS.to_owned();
+    let mut oldest = None;
+    let mut seen = std::collections::BTreeSet::new();
+    loop {
+        let response = recovery_app
+            .clone()
+            .oneshot(get(&path, "payer-token"))
+            .await?;
+        let next = response.headers().get(header::LINK).cloned();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 65536).await?;
+        let page: Vec<Value> = serde_json::from_slice(&bytes)?;
+        for row in &page {
+            assert!(seen.insert(row["request_id"].as_str().unwrap().to_owned()));
+        }
+        if let Some(link) = next {
+            path = link
+                .to_str()?
+                .strip_prefix('<')
+                .and_then(|link| link.strip_suffix(">; rel=\"next\""))
+                .ok_or("invalid next link")?
+                .to_owned();
+            assert_eq!(
+                send(&recovery_app, get(&path, "other-token")).await,
+                (StatusCode::OK, b"[]".to_vec())
+            );
+        } else {
+            oldest = page.last().cloned();
+        }
+        if oldest.is_some() || page.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(seen.len(), MAX_OUTSTANDING_QUOTES as usize);
+    let oldest = oldest.ok_or("oldest order missing")?;
+    assert_eq!(oldest["request_id"], first_request["request_id"]);
+    assert_eq!(oldest["state"], "failed");
+    assert_eq!(oldest["checkout_url"], Value::Null);
+    for request in [
+        get(&format!("{REQUESTS}/{old}"), "payer-token"),
+        post(&first_request),
+    ] {
+        let (status, body) = send(&recovery_app, request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(serde_json::from_slice::<Value>(&body)?, oldest);
+    }
+    assert_eq!(
+        send(
+            &recovery_app,
+            get(&format!("{ORDERS}?after={old}&after={old}"), "payer-token")
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
     let off = coin_http::router(h.pool.clone(), None);
     assert_eq!(
         send(&off, get(ORDERS, "payer-token")).await,
         (StatusCode::SERVICE_UNAVAILABLE, vec![])
     );
-    assert_eq!(h.count(pending).await, MAX_OUTSTANDING_QUOTES);
+    assert_eq!(h.count(pending).await, MAX_OUTSTANDING_QUOTES - 1);
     for query in [
         "SELECT count(*) FROM coin_purchase_quotes",
         "SELECT count(*) FROM coin_purchase_orders",
@@ -1582,6 +1668,85 @@ async fn second_full_refund_before_credit_is_refused() -> TestResult {
             .await,
         1
     );
+    h.finish().await
+}
+
+#[tokio::test]
+async fn verified_precredit_reversal_releases_capacity_and_fences_late_settlement() -> TestResult {
+    let h = Harness::new().await?.ok_or("PostgreSQL is required")?;
+    let (payer, order, reference) = h.unpaid_order().await;
+    let coins = h.coins(true);
+    for _ in 1..MAX_OUTSTANDING_QUOTES {
+        let catalogue = coins.catalogue(payer, None).await?;
+        let package = catalogue.packages.first().ok_or("package fixture")?;
+        coins
+            .create_order(
+                payer,
+                &CoinOrderRequest {
+                    request_id: Uuid::now_v7(),
+                    package_id: package.id,
+                    quote_id: package.quote_id,
+                    character_id: None,
+                },
+            )
+            .await?;
+    }
+    sqlx::query("UPDATE coin_purchase_quotes SET created_at=now()-interval '2 hours'")
+        .execute(&h.pool)
+        .await?;
+    let unavailable = || coins.catalogue(payer, None);
+    assert!(matches!(unavailable().await, Err(CoinError::Unavailable)));
+    let app = h.app();
+    let mismatch = event("refund_wrong_amount", "refund", &reference, 498);
+    assert_eq!(
+        deliver(&app, &mismatch).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert!(matches!(unavailable().await, Err(CoinError::Unavailable)));
+
+    let refund = event("refund_verified", "refund", &reference, 499);
+    let (status, reply) = deliver(&app, &refund).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["outcome"], "applied");
+    assert_eq!(deliver(&app, &refund).await.1["replay"], true);
+    let reviewed = coins.order(payer, order.request_id).await?;
+    assert!(reviewed.review_required);
+    assert_eq!(reviewed.state, OrderState::Processing);
+    assert!(matches!(
+        coins.reconcile(payer, order.request_id).await,
+        Err(CoinError::Conflict)
+    ));
+
+    // A verified late success still hits the immutable fence.
+    let intent: Uuid =
+        sqlx::query_scalar("SELECT payment_intent_id FROM coin_purchase_orders WHERE id=$1")
+            .bind(order.order_id)
+            .fetch_one(&h.pool)
+            .await?;
+    let (paid, signature) = coin_event(&h, intent, &reference, "succeeded");
+    assert_eq!(
+        coins.webhook(&paid, &signature).await?,
+        oteryn_payments::WebhookOutcome::Applied
+    );
+    assert_eq!(coins.order(payer, order.request_id).await?, reviewed);
+    assert_eq!(h.balance(payer).await, 0);
+    let stored: (String, String) = sqlx::query_as(
+        "SELECT r.outcome,i.state FROM coin_purchase_reversals r JOIN payment_intents i ON i.id=$2 WHERE r.order_id=$1",
+    ).bind(order.order_id).bind(intent).fetch_one(&h.pool).await?;
+    assert_eq!(stored, ("fenced".into(), "refunded".into()));
+
+    let catalogue = coins.catalogue(payer, None).await?;
+    let package = catalogue.packages.first().ok_or("replacement quote")?;
+    let request = CoinOrderRequest {
+        request_id: Uuid::now_v7(),
+        package_id: package.id,
+        quote_id: package.quote_id,
+        character_id: None,
+    };
+    let replacement = coins.create_order(payer, &request).await?;
+    assert_eq!(replacement.state, OrderState::AwaitingPayment);
+    assert_eq!(coins.create_order(payer, &request).await?, replacement);
+    assert!(matches!(unavailable().await, Err(CoinError::Unavailable)));
     h.finish().await
 }
 

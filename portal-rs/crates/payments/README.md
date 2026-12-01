@@ -123,18 +123,31 @@ event (changed payload for a known event ID, or a binding mismatch) is audited
 after rollback (`coin_purchase.event_replay_refused` / `coin_purchase.event_refused`).
 Partial refunds need a new contract. No HTTP route delivers provider events.
 
-Quote issuance is serialized per payer across character contexts. The allowance
-is 100 retained unused/recent quotes per rolling hour; consumption never frees
-that hourly allowance. Quotes backing awaiting-payment or processing orders
-continue counting after the hour. Order allocation independently caps those
-unpaid states at 100 under the same payer lock. Identical request replays remain
-available without allocating quotes, orders, or payment intents.
+Quote issuance is serialized per payer across character contexts. The active
+provider environment and merchant share an allowance of 100 unused or recent
+quotes per payer. Orders that can still take payment or need settlement keep
+counting after the first hour and share a separate limit of 100 unpaid orders.
+Legacy sandbox orders that require a replacement quote under maturity can be
+replaced while preserving the original order and quote for replay. Rolling
+back maturity restores those orders to their original allowance. A confirmed
+full reversal before delivery still appears in review and releases its unpaid
+slot. The original quote remains subject to the hourly limit. Identical request
+replays never allocate quotes, orders, or payment intents.
 
 `GET /api/v1/native-account/coin-purchases/orders` returns the same recent-order
 array as the catalogue's `recent_orders` field (up to 20, newest first). It
-requires a `game:account-services` bearer token and accepts no query parameters.
-If the catalogue returns 503 at the quote cap, use this read to recover the
-request ID for an existing order and look it up through `requests/{request_id}`.
+requires a `game:account-services` bearer token. Follow the `Link` header with
+`rel="next"` to get the next page using `?after=<order_id>`. History is available
+at the quote cap and keeps its order when a purchase changes state. Use each
+order's `request_id` with `requests/{request_id}` to recover it. The localized
+sandbox page also pages through account-only history.
+
+For a Stripe checkout that reaches the retry deadline without a local session,
+the recovery worker keeps the original key in review. Once the request is at
+least 24 hours old, the worker pages through the configured merchant's Checkout
+Sessions list. It releases capacity when the complete list confirms no session
+or an exactly bound session is confirmed expired and unpaid. Contradictory
+signed evidence and unresolved sessions remain in review.
 
 Browser `store_web_topups` refunds are refused after coin delivery while
 reversal/debt handling is unavailable. Before delivery, refunds retain their
