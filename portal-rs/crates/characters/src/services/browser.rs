@@ -28,6 +28,10 @@ struct Page {
     operations: Vec<Operation>,
 }
 impl Page {
+    fn overview_enabled(&self) -> bool {
+        oteryn_identity::navigation::overview_enabled()
+    }
+
     fn t(&self, key: &str) -> String {
         text(&self.lang, key)
     }
@@ -250,6 +254,10 @@ struct Submitted<'a> {
 }
 
 impl Submitted<'_> {
+    fn overview_enabled(&self) -> bool {
+        oteryn_identity::navigation::overview_enabled()
+    }
+
     fn t(&self, key: &str) -> String {
         text(self.lang, key)
     }

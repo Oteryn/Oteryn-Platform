@@ -54,6 +54,55 @@ fn input_and_ciphertext_refusals() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 #[tokio::test]
+async fn resend_preserves_delivered_live_reset_after_cooldown()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = open().await?.ok_or("PostgreSQL required")?;
+    let id = account(&db.pool).await?;
+    let email: String = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1")
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await?;
+    request_with_replacement(&db.pool, &email, &key()).await?;
+    let original = token(&db.pool).await?;
+    sqlx::query("UPDATE outbox SET state='done',attempts=1 WHERE kind='email.password-reset'")
+        .execute(&db.pool)
+        .await?;
+    let backup = "backup@example.test";
+    sqlx::query("INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,$2,clock_timestamp())")
+        .bind(id).bind(backup).execute(&db.pool).await?;
+    request_with_replacement(&db.pool, backup, &key()).await?;
+    assert!(
+        token(&db.pool).await? == original,
+        "switching to a backup replaced a delivered link"
+    );
+    sqlx::query(
+        "WITH aged AS (
+            UPDATE account_password_resets SET created_at=clock_timestamp()-interval '61 seconds'
+            WHERE account_id=$1 RETURNING created_at
+         )
+         UPDATE outbox SET mail_reset_issued_at=aged.created_at
+         FROM aged WHERE kind='email.password-reset'",
+    )
+    .bind(id)
+    .execute(&db.pool)
+    .await?;
+    request_with_replacement(&db.pool, &email, &key()).await?;
+    assert!(
+        token(&db.pool).await? == original,
+        "the delivered link was replaced"
+    );
+    assert_eq!(
+        complete(&db.pool, input(backup, &original)).await?,
+        Completion::Refused
+    );
+    assert_eq!(
+        complete(&db.pool, input(&email, &original)).await?,
+        Completion::Completed
+    );
+    db.close().await
+}
+
+#[tokio::test]
 async fn success_revokes_and_replay_denied() -> Result<(), Box<dyn std::error::Error>> {
     let Some(db) = open().await? else {
         return Ok(());

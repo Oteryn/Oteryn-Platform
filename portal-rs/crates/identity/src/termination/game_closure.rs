@@ -672,7 +672,12 @@ impl GameBoundary {
         }
         let intent = Intent::parse(&intent_raw)?;
         let receipt = Receipt::parse(&receipt_raw)?;
-        receipt.bind(&intent, current)?;
+        let decided_generation = wire::number(&receipt.recovery_generation, true)?;
+        if decided_generation > current {
+            return Err(Error::Conflict);
+        }
+        let historical = decided_generation < current;
+        receipt.bind(&intent, decided_generation)?;
         if receipt.source_authority != self.authority
             || receipt.outcome != "COMMITTED"
             || digest(&receipt_raw) != hash
@@ -699,8 +704,23 @@ impl GameBoundary {
             return Err(Error::UnknownState);
         }
         reconcile::require_matching_projection(&projection, &wm, &receipt, result, &hash)?;
-        self.require_detached_portfolio(tx, termination.account_id, &receipt, result, now)
-            .await
+        // Historical receipt bytes are only binding evidence. A new closure
+        // projection must independently attest the same operation and digest.
+        if historical
+            && wire::number(&projection.projection_epoch, true)?
+                <= wire::number(&result.projection_epoch, true)?
+        {
+            return Err(Error::UnknownState);
+        }
+        self.require_detached_portfolio(
+            tx,
+            termination.account_id,
+            &receipt,
+            result,
+            now,
+            historical,
+        )
+        .await
     }
 
     async fn require_detached_portfolio(
@@ -710,6 +730,7 @@ impl GameBoundary {
         receipt: &Receipt,
         result: &wire::ClosureResult,
         now: u64,
+        historical: bool,
     ) -> Result<()> {
         // LCFA is independently authenticated by its owning adapter. Lock both feed
         // and complete snapshot so a withdrawal cannot race the final commit.
@@ -722,8 +743,8 @@ impl GameBoundary {
         .bind(account)
         .execute(&mut **tx)
         .await?;
-        let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM account_character_feed f JOIN account_character_snapshots s ON s.account_id=$1 WHERE f.id=1 AND f.highest_epoch=$2 AND f.watermark_epoch=$2 AND s.projection_epoch=$2 AND s.projection_revision=$3 AND f.source_authority=$4 AND s.source_authority=$4 AND NOT s.invalid AND f.complete_through >= s.source_observed_at AND f.complete_through >= $5 AND f.complete_through <= $6+1 AND f.observed_at <= $6+1 AND f.observed_at >= f.complete_through AND $6+1-f.complete_through <= $7) AND NOT EXISTS(SELECT 1 FROM account_characters WHERE account_id=$1)")
-            .bind(account).bind(&result.projection_epoch).bind(&result.projection_revision).bind(&self.authority).bind(wire::time(&receipt.decided_at)?).bind(i64::try_from(now).map_err(|_| Error::UnknownState)?).bind(i64::try_from(self.limits.stale_seconds).map_err(|_|Error::InvalidInput)?).fetch_one(&mut **tx).await?;
+        let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM account_character_feed f JOIN account_character_snapshots s ON s.account_id=$1 WHERE f.id=1 AND f.highest_epoch=f.watermark_epoch AND s.projection_epoch=f.highest_epoch AND (CASE WHEN $8 THEN f.highest_epoch::numeric>$2::text::numeric ELSE f.highest_epoch=$2 AND s.projection_revision=$3 END) AND f.source_authority=$4 AND s.source_authority=$4 AND NOT s.invalid AND f.complete_through >= s.source_observed_at AND f.complete_through >= $5 AND f.complete_through <= $6+1 AND f.observed_at <= $6+1 AND f.observed_at >= f.complete_through AND $6+1-f.complete_through <= $7) AND NOT EXISTS(SELECT 1 FROM account_characters WHERE account_id=$1)")
+            .bind(account).bind(&result.projection_epoch).bind(&result.projection_revision).bind(&self.authority).bind(wire::time(&receipt.decided_at)?).bind(i64::try_from(now).map_err(|_| Error::UnknownState)?).bind(i64::try_from(self.limits.stale_seconds).map_err(|_|Error::InvalidInput)?).bind(historical).fetch_one(&mut **tx).await?;
         if !valid {
             return Err(Error::UnknownState);
         }

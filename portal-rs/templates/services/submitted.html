@@ -13,7 +13,7 @@
 <p>{{ operation }}</p>
 {# A query distinguishes the history GET from this POST document for fragment navigation. #}
 <a href="/{{ lang }}/account/characters/{{ character }}/services?view=history#history">{{ self.t("view-status") }}</a>
-<a href="/account">{{ self.t("back-account") }}</a>
+{% if self.overview_enabled() %}<a href="/account">{{ self.t("back-account") }}</a>{% endif %}
 </main>
 </body>
 </html>
