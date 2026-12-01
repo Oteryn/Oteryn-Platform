@@ -211,7 +211,7 @@ impl Creation {
         let input = self.prepare(input)?;
         self.eligible(account).await?;
         let roster = self.current_roster(account).await;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         let result = self
             .submit_prepared_in(
                 &mut tx,

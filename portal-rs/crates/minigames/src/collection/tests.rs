@@ -1007,6 +1007,36 @@ async fn postgres_collection_rechecks_account_after_wait() {
 }
 
 #[tokio::test]
+async fn postgres_deck_save_sheds_held_world_visibility_lock()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let Some(db) = Database::new().await else {
+        return Ok(());
+    };
+    let deck = db.deck();
+    let mut blocker = db.pool.begin().await?;
+    sqlx::query("SELECT key FROM world_visibility WHERE kind=$1 AND key=$2 FOR UPDATE")
+        .bind(&db.card.kind)
+        .bind(&db.card.key)
+        .fetch_one(&mut *blocker)
+        .await?;
+
+    let saved = tokio::time::timeout(
+        std::time::Duration::from_millis(1500),
+        db.service.save_deck(db.trust.account, deck.clone(), now()),
+    )
+    .await?;
+    assert!(matches!(saved, Err(Error::Unavailable)), "{saved:?}");
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM collection_decks")
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(count, 0);
+    blocker.rollback().await?;
+    db.service.save_deck(db.trust.account, deck, now()).await?;
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn postgres_collection_rechecks_source_and_unlock_after_account_wait() {
     let started = std::time::Instant::now();
     for revoked in ["visibility", "version", "unlock", "ownership"] {
