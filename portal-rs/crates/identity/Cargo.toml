@@ -41,6 +41,8 @@ chacha20poly1305 = "0.10"
 subtle = "2.6"
 
 [dev-dependencies]
+oteryn-characters.workspace = true
+oteryn-core.workspace = true
 oteryn-db = { workspace = true, features = ["test-support"] }
 oteryn-web.workspace = true
 axum = "0.8.9"

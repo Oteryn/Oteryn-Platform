@@ -1,5 +1,11 @@
 //! CC v2 pull/read/receipt and private closure projection transport. Mount only
 //! behind verified Character mTLS (TLS 1.3/HTTP 1.1).
+//!
+//! Historical Close resync advertises `oteryn-closure-proof-not-before` on
+//! receipt and snapshot replies. This Unix second is the minimum source observation for
+//! both closure and portfolio snapshots. If either stored cut is earlier,
+//! Game must re-observe it at or after the floor, publish a new revision and
+//! advance that feed's watermark. Retrying an existing revision is idempotent.
 use super::*;
 use axum::{
     Router,
@@ -238,23 +244,53 @@ async fn read(State(state): State<StateData>, body: Bytes) -> Response {
     )
 }
 async fn receipt(State(state): State<StateData>, body: Bytes) -> Response {
-    response(
-        async {
-            state.boundary.store_receipt(&state.pool, &body).await?;
-            accepted()
-        }
-        .await,
-    )
+    let result = async {
+        let (account, operation) = state.boundary.store_receipt(&state.pool, &body).await?;
+        let requirement = state
+            .boundary
+            .resnapshot_requirement(&state.pool, account, Some(operation))
+            .await?;
+        // A valid receipt remains acknowledged even when its snapshots need repair.
+        Ok(publication_reply(
+            false,
+            requirement.map(|(floor, _)| floor),
+        ))
+    }
+    .await;
+    result.unwrap_or_else(|error| response(Err(error)))
 }
 async fn projection(State(state): State<StateData>, body: Bytes) -> Response {
-    response(
-        async {
-            state.boundary.store_projection(&state.pool, &body).await?;
-            accepted()
-        }
-        .await,
-    )
+    let result = async {
+        let (account, quarantined) = state.boundary.store_projection(&state.pool, &body).await?;
+        let requirement = state
+            .boundary
+            .resnapshot_requirement(&state.pool, account, None)
+            .await?;
+        let unavailable = quarantined || requirement.is_some_and(|(_, too_early)| too_early);
+        Ok(publication_reply(
+            unavailable,
+            requirement.map(|(floor, _)| floor),
+        ))
+    }
+    .await;
+    result.unwrap_or_else(|error| response(Err(error)))
 }
+
+fn publication_reply(unavailable: bool, proof_floor: Option<i64>) -> Response {
+    let mut reply = if unavailable {
+        guard::failure(StatusCode::SERVICE_UNAVAILABLE)
+    } else {
+        response(accepted())
+    };
+    if let Some(floor) = proof_floor {
+        reply.headers_mut().insert(
+            "oteryn-closure-proof-not-before",
+            header::HeaderValue::from(floor),
+        );
+    }
+    reply
+}
+
 async fn watermark(State(state): State<StateData>, body: Bytes) -> Response {
     response(
         async {

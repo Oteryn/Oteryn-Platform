@@ -559,6 +559,15 @@ async fn seed_acknowledged_restore(
 
 #[tokio::test]
 async fn r4_delayed_receipt_requires_both_feeds_after_latest_restore() -> TestResult {
+    post_restore_resnapshot("en").await
+}
+
+#[tokio::test]
+async fn r5_post_restore_resnapshot_for_polish_account() -> TestResult {
+    post_restore_resnapshot("pl").await
+}
+
+async fn post_restore_resnapshot(locale: &str) -> TestResult {
     use axum::{
         body::Body,
         http::{Request, StatusCode},
@@ -573,13 +582,20 @@ async fn r4_delayed_receipt_requires_both_feeds_after_latest_restore() -> TestRe
         .boundary(Arc::new(Local), true)?
         .ok_or("missing boundary")?;
     let account = db.account().await?;
+    sqlx::query("UPDATE accounts SET locale=$2 WHERE id=$1")
+        .bind(account)
+        .bind(locale)
+        .execute(&db.pool)
+        .await?;
     let (termination, intent) = issue(&db, &service(&db, b.clone()), account).await;
+    let session = "e".repeat(64);
+    let export = crate::export::ExportConfig { enabled: true };
     sqlx::query(
         "INSERT INTO web_sessions
-             (id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
-         VALUES ($1,$2,repeat('a',64),'closure-test',now()+interval '1 hour',now()+interval '1 day')",
+             (id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until)
+         VALUES ($1,$2,repeat('a',64),'closure-test',now()+interval '1 hour',now()+interval '1 day',now()+interval '5 minutes')",
     )
-    .bind(digest(b"closure-test-session"))
+    .bind(digest(session.as_bytes()))
     .bind(account)
     .execute(&db.pool)
     .await?;
@@ -680,29 +696,191 @@ async fn r4_delayed_receipt_requires_both_feeds_after_latest_restore() -> TestRe
         PlatformState::Pending
     );
 
-    // Keep the older snapshot within its freshness window while allowing a
-    // publication outside the latest acknowledgement's clock uncertainty.
-    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
-    let fresh: i64 = sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::bigint")
-        .fetch_one(&db.pool)
+    let projection_request = |body| {
+        Request::post("/internal/v1/game-auth/account-closure")
+            .header("content-type", "application/json")
+            .extension(VerifiedClient::from_verified_tls13_http11(peer.clone()))
+            .body(Body::from(body))
+    };
+    let portfolio_peer = Identity::san("portfolio-restore-test")?;
+    let portfolio_app = oteryn_characters::lcfa::router(
+        oteryn_characters::lcfa::Projection::new(
+            db.pool.clone(),
+            oteryn_characters::lcfa::Settings {
+                enabled: true,
+                environment: oteryn_core::Environment::Testing,
+                source_authority: b.portfolio_authority.clone(),
+                ..Default::default()
+            },
+            Arc::new(oteryn_characters::lcfa::DenyAccounts),
+        ),
+        Arc::new(IdentityMap::new(vec![Binding {
+            identity: portfolio_peer.clone(),
+            group: "native-account-characters".into(),
+        }])?),
+    );
+    let portfolio_request = |path, body: Value| {
+        Request::post(path)
+            .header("content-type", "application/json")
+            .extension(VerifiedClient::from_verified_tls13_http11(
+                portfolio_peer.clone(),
+            ))
+            .body(Body::from(body.to_string()))
+    };
+    let portfolio_snapshot = |revision: &str, observed: i64| {
+        portfolio_request(
+            "/internal/v1/game-auth/native-account-characters",
+            serde_json::json!({
+                "contract_version": 1,
+                "operation": "PublishAccountCharactersV1",
+                "source_authority": b.portfolio_authority,
+                "account_id": account,
+                "projection_epoch": "5",
+                "projection_revision": revision,
+                "source_observed_at": observed.to_string(),
+                "characters": [],
+            }),
+        )
+    };
+    let portfolio_watermark = |observed: i64| {
+        portfolio_request(
+            "/internal/v1/game-auth/native-account-characters/watermark",
+            serde_json::json!({
+                "contract_version": 1,
+                "operation": "PublishProjectionWatermarkV1",
+                "source_authority": b.portfolio_authority,
+                "projection_epoch": "5",
+                "complete_through": observed.to_string(),
+                "observed_at": observed.to_string(),
+            }),
+        )
+    };
+    let early = cut + 1;
+    projection.projection_epoch = "5".into();
+    projection.source_observed_at = early.to_string();
+    let early_snapshot = serde_json::to_vec(&projection)?;
+    // Model newer-epoch rows that were already accepted before the upgrade.
+    worker_boundary
+        .ingest_projection(
+            &db.pool,
+            &early_snapshot,
+            &seed().sign(&early_snapshot).to_bytes(),
+        )
         .await?;
+    watermark.projection_epoch = "5".into();
+    watermark.complete_through = early.to_string();
+    watermark.observed_at = early.to_string();
+    let raw = serde_json::to_vec(&watermark)?;
+    worker_boundary
+        .ingest_watermark(&db.pool, &raw, &seed().sign(&raw).to_bytes())
+        .await?;
+    for publication in [
+        portfolio_snapshot("12", early)?,
+        portfolio_watermark(early)?,
+    ] {
+        assert_eq!(
+            portfolio_app.clone().oneshot(publication).await?.status(),
+            StatusCode::OK
+        );
+    }
+
+    let mut unauthorized = projection_request(early_snapshot.clone())?;
+    unauthorized.extensions_mut().remove::<VerifiedClient>();
+    let refusal = app.clone().oneshot(unauthorized).await?;
+    assert_eq!(refusal.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        !refusal
+            .headers()
+            .contains_key("oteryn-closure-proof-not-before")
+    );
+
+    let retry = app
+        .clone()
+        .oneshot(projection_request(early_snapshot.clone())?)
+        .await?;
+    assert_eq!(retry.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let floor: i64 = retry.headers()["oteryn-closure-proof-not-before"]
+        .to_str()?
+        .parse()?;
+    assert_eq!(floor, cut + 6);
+    let acknowledged = app
+        .clone()
+        .oneshot(
+            receipt_request()
+                .extension(VerifiedClient::from_verified_tls13_http11(peer.clone()))
+                .body(Body::from(receipt.clone()))?,
+        )
+        .await?;
+    assert_eq!(acknowledged.status(), StatusCode::OK);
+    assert_eq!(
+        acknowledged.headers()["oteryn-closure-proof-not-before"],
+        floor.to_string()
+    );
+    assert_eq!(worker.run_worker(100).await?.blocked, 1);
+    assert!(worker.has_pending(account).await?);
+    assert_eq!(
+        crate::export::export_account(&db.pool, &export, &session).await,
+        Ok(account)
+    );
+    assert_eq!(state().await?, ("active".into(), false, false, 1));
+
+    // Follow the publisher retry instruction and sample a new revision only
+    // when the source observation can satisfy the advertised proof floor.
+    let fresh = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        loop {
+            let now: i64 =
+                sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+                    .fetch_one(&db.pool)
+                    .await?;
+            if now >= floor {
+                break Ok::<_, sqlx::Error>(now);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await??;
     projection.projection_epoch = "5".into();
     projection.source_observed_at = fresh.to_string();
     watermark.projection_epoch = "5".into();
     watermark.complete_through = fresh.to_string();
     watermark.observed_at = fresh.to_string();
-    let raw = serde_json::to_vec(&projection)?;
-    worker_boundary
-        .ingest_projection(&db.pool, &raw, &seed().sign(&raw).to_bytes())
+    let replay = app
+        .clone()
+        .oneshot(projection_request(serde_json::to_vec(&projection)?)?)
         .await?;
+    assert_eq!(
+        replay.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the same revision cannot move the retained observation time"
+    );
+    assert_eq!(
+        replay.headers()["oteryn-closure-proof-not-before"],
+        floor.to_string()
+    );
+    projection.projection_revision =
+        (wire::number(&projection.projection_revision, true)? + 1).to_string();
+    let resnapshot = app
+        .clone()
+        .oneshot(projection_request(serde_json::to_vec(&projection)?)?)
+        .await?;
+    assert_eq!(resnapshot.status(), StatusCode::OK);
+    assert_eq!(
+        resnapshot.headers()["oteryn-closure-proof-not-before"],
+        floor.to_string()
+    );
     let raw = serde_json::to_vec(&watermark)?;
     worker_boundary
         .ingest_watermark(&db.pool, &raw, &seed().sign(&raw).to_bytes())
         .await?;
-    sqlx::query("UPDATE account_character_feed SET complete_through=$1,observed_at=$1 WHERE id=1")
-        .bind(fresh)
-        .execute(&db.pool)
-        .await?;
+    for publication in [
+        portfolio_snapshot("12", fresh)?,
+        portfolio_watermark(fresh)?,
+    ] {
+        assert_eq!(
+            portfolio_app.clone().oneshot(publication).await?.status(),
+            StatusCode::OK
+        );
+    }
     assert_eq!(
         worker.run_worker(100).await?.blocked,
         1,
@@ -710,16 +888,35 @@ async fn r4_delayed_receipt_requires_both_feeds_after_latest_restore() -> TestRe
     );
     assert_eq!(state().await?, ("active".into(), false, false, 1));
 
-    sqlx::query(
-        "UPDATE account_character_feed SET highest_epoch='5',watermark_epoch='5' WHERE id=1",
-    )
-    .execute(&db.pool)
-    .await?;
-    sqlx::query("UPDATE account_character_snapshots SET projection_epoch='5',source_observed_at=$2 WHERE account_id=$1")
-        .bind(account).bind(fresh).execute(&db.pool).await?;
-    assert_eq!(worker.run_worker(100).await?.finalized, 1);
+    assert_eq!(
+        portfolio_app
+            .oneshot(portfolio_snapshot("13", fresh)?)
+            .await?
+            .status(),
+        StatusCode::OK,
+    );
+    oteryn_db::outbox::Cleanup::clean(&worker)
+        .await
+        .map_err(std::io::Error::other)?;
     assert_eq!(worker.run_worker(100).await?, WorkerResult::default());
     assert_eq!(state().await?, ("closed".into(), true, true, 0));
+    assert!(!worker.has_pending(account).await?);
+    assert_eq!(
+        crate::export::export_account(&db.pool, &export, &session).await,
+        Err(StatusCode::FORBIDDEN)
+    );
+    let finalized_events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM account_termination_events WHERE termination_id=$1 AND kind='finalized'",
+    ).bind(termination.id).fetch_one(&db.pool).await?;
+    assert_eq!(finalized_events, 1);
+    let pending = worker_boundary.pending_intents(&db.pool, 0, 10).await?;
+    assert_eq!(pending.len(), 1);
+    let resolution = Intent::parse(&pending[0])?;
+    assert_eq!(resolution.decision.as_deref(), Some("FINALIZE"));
+    assert_eq!(
+        resolution.close_operation_id.as_deref(),
+        Some(intent.operation_id.as_str())
+    );
     assert_eq!(
         worker
             .latest_status(account)
@@ -1406,6 +1603,57 @@ fn production_owner_defaults_use_one_feature_switch_and_require_real_trust() {
         assert!(limits.validate().is_err());
     }
 }
+#[test]
+fn closure_links_follow_feature_gate_in_both_locales() -> TestResult {
+    use oteryn_ui::{Account, Registry, panels::Panel};
+
+    const CASE: &str = "CLOSURE_LINKS_TEST_ENABLED";
+    if let Ok(enabled) = std::env::var(CASE) {
+        let mut registry = Registry::default();
+        crate::navigation::register(&mut registry);
+        for lang in ["en", "pl"] {
+            let path = format!("/{lang}/account/privacy/delete");
+            let chrome = registry.chrome(
+                lang,
+                &path,
+                Account::SignedIn {
+                    csrf: String::new(),
+                    passkeys_eligible: false,
+                },
+            );
+            let in_navigation = chrome
+                .entries
+                .iter()
+                .any(|link| link.url == path && !link.label.is_empty());
+            let in_panel = registry
+                .panels
+                .links(Panel::Player, lang, |_| true)
+                .iter()
+                .any(|link| link.url == path && !link.label.is_empty());
+            assert_eq!(in_navigation, enabled == "true", "{lang} navigation");
+            assert_eq!(in_panel, enabled == "true", "{lang} player panel");
+            assert!(
+                chrome
+                    .entries
+                    .iter()
+                    .any(|link| link.section == "account-notifications")
+            );
+        }
+    } else {
+        for enabled in ["false", "true"] {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "termination::game_closure::tests::closure_links_follow_feature_gate_in_both_locales"])
+                .env(CASE, enabled)
+                .env("PORTAL_ACCOUNT_CLOSURE_ENABLED", enabled)
+                .env("PORTAL_ACCOUNT_TERMINATION_ENABLED", "true")
+                .env("PORTAL_ACCOUNT_TERMINATION_GRACE_DAYS", "14")
+                .status()?;
+            assert!(status.success());
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn postgres_production_factory_and_guarded_http_pull_read_signed_receipt() -> TestResult {
     let started = std::time::Instant::now();

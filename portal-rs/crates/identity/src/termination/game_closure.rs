@@ -157,9 +157,9 @@ impl GameBoundary {
     /// Compatibility entry point for callers that authenticate with a detached signature.
     pub async fn ingest_receipt(&self, pool: &PgPool, raw: &[u8], signature: &[u8]) -> Result<()> {
         self.verify(raw, signature, 2048)?;
-        self.store_receipt(pool, raw).await
+        self.store_receipt(pool, raw).await.map(|_| ())
     }
-    async fn store_receipt(&self, pool: &PgPool, raw: &[u8]) -> Result<()> {
+    async fn store_receipt(&self, pool: &PgPool, raw: &[u8]) -> Result<(AccountId, Uuid)> {
         self.settings.ready()?;
         let receipt = Receipt::parse(raw)?;
         if receipt.source_authority != self.authority {
@@ -179,7 +179,7 @@ impl GameBoundary {
         if existing.as_deref() == Some(raw) {
             // These immutable bytes were validated in the original generation.
             tx.commit().await?;
-            return Ok(());
+            return Ok((account, operation));
         }
         let current = self.recovery(&mut tx).await?;
         if wire::number(&receipt.decided_at, false)? > now(&mut tx).await?.saturating_add(5) {
@@ -241,7 +241,7 @@ impl GameBoundary {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        Ok(())
+        Ok((account, operation))
     }
     pub async fn ingest_projection(
         &self,
@@ -250,9 +250,13 @@ impl GameBoundary {
         signature: &[u8],
     ) -> Result<()> {
         self.verify(raw, signature, 2048)?;
-        self.store_projection(pool, raw).await
+        let (_, quarantined) = self.store_projection(pool, raw).await?;
+        if quarantined {
+            return Err(Error::UnknownState);
+        }
+        Ok(())
     }
-    async fn store_projection(&self, pool: &PgPool, raw: &[u8]) -> Result<()> {
+    async fn store_projection(&self, pool: &PgPool, raw: &[u8]) -> Result<(AccountId, bool)> {
         self.settings.ready()?;
         let projection = Projection::parse(raw)?;
         if projection.source_authority != self.authority {
@@ -292,7 +296,7 @@ impl GameBoundary {
                 && projection.closures.first().is_some_and(|record| {
                     matches!(record.closure_state.as_str(), "CANCELLED" | "FINALIZED")
                 }) {
-                Ok(())
+                Ok((account, false))
             } else {
                 Err(Error::UnknownState)
             };
@@ -350,7 +354,7 @@ impl GameBoundary {
         .await?;
         if !has_work {
             return if replay {
-                Ok(())
+                Ok((account, false))
             } else {
                 Err(Error::NoPending)
             };
@@ -368,7 +372,7 @@ impl GameBoundary {
             );
             if new < pair {
                 tx.commit().await?;
-                return Ok(());
+                return Ok((account, false));
             }
             if new == pair {
                 let old = Projection::parse(&old)?;
@@ -385,11 +389,7 @@ impl GameBoundary {
                     return Err(Error::Conflict);
                 }
                 tx.commit().await?;
-                return if invalid {
-                    Err(Error::UnknownState)
-                } else {
-                    Ok(())
-                };
+                return Ok((account, invalid));
             }
             let missing_revision = new.0 == pair.0 && new.1 != pair.1.saturating_add(1);
             if missing_revision {
@@ -401,11 +401,7 @@ impl GameBoundary {
         sqlx::query("INSERT INTO plat3_closure_snapshots(account_id,snapshot,signature,epoch,revision,invalid) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(account_id) DO UPDATE SET snapshot=EXCLUDED.snapshot,signature=EXCLUDED.signature,epoch=EXCLUDED.epoch,revision=EXCLUDED.revision,invalid=EXCLUDED.invalid")
             .bind(account).bind(raw).bind(publication_digest(raw)).bind(&projection.projection_epoch).bind(&projection.projection_revision).bind(gap).execute(&mut *tx).await?;
         tx.commit().await?;
-        if gap {
-            Err(Error::UnknownState)
-        } else {
-            Ok(())
-        }
+        Ok((account, gap))
     }
     /// Watermark freshness alone never repairs a revision conflict or recovery cut.
     pub async fn ingest_watermark(
@@ -647,6 +643,58 @@ impl GameBoundary {
             }
         }
         Ok(())
+    }
+    async fn resnapshot_requirement(
+        &self,
+        pool: &PgPool,
+        account: AccountId,
+        operation: Option<Uuid>,
+    ) -> Result<Option<(i64, bool)>> {
+        let mut tx = pool.begin().await?;
+        let candidate: Option<(String, Option<Vec<u8>>)> = sqlx::query_as(
+            "SELECT r.recovery_generation,s.snapshot
+             FROM account_terminations t
+             JOIN plat3_closure_work w ON w.termination_id=t.id AND w.account_id=t.account_id
+             JOIN plat3_closure_receipts r ON r.operation_id=w.close_operation_id
+             LEFT JOIN plat3_closure_snapshots s ON s.account_id=w.account_id
+               AND convert_from(s.snapshot,'UTF8')::jsonb #>> '{closures,0,operation_id}'=r.operation_id::text
+             WHERE t.account_id=$1 AND t.cancelled_at IS NULL AND t.finalized_at IS NULL
+               AND w.resolution IS NULL AND ($2::uuid IS NULL OR r.operation_id=$2)
+               AND convert_from(r.receipt,'UTF8')::jsonb->>'outcome'='COMMITTED'",
+        )
+        .bind(account)
+        .bind(operation)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((generation, raw)) = candidate else {
+            return Ok(None);
+        };
+        let current = match self.recovery(&mut tx).await {
+            Ok(current) => current,
+            Err(Error::UnknownState) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let historical = wire::number(&generation, true)? < current;
+        let floor = match self
+            .historical_proof_floor(&mut tx, current, historical)
+            .await
+        {
+            Ok(floor) => floor,
+            Err(Error::UnknownState) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        // Inspect persisted evidence. A different observation time on an
+        // equal-revision retry is deliberately ignored at ingestion.
+        floor
+            .map(|floor| {
+                let too_early = if let Some(raw) = raw {
+                    wire::time(&Projection::parse(&raw)?.source_observed_at)? < floor
+                } else {
+                    false
+                };
+                Ok((floor, too_early))
+            })
+            .transpose()
     }
     async fn historical_proof_floor(
         &self,
