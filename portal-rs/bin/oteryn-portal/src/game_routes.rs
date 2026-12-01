@@ -667,6 +667,9 @@ impl Routes {
 /// get their route group; other authentication purposes retain their setting name
 /// and participate in overlap checks without reaching any route here.
 fn bindings(values: &Values) -> Result<Vec<Binding>, ConfigError> {
+    let analytics_ingest = values
+        .get("OTERYN_ADMIN_ANALYTICS_INGEST")
+        .is_some_and(|value| value == "true");
     let mut bindings = Vec::new();
     for (key, raw) in values {
         if oteryn_internal_api::identity_config::shape(key.as_str())
@@ -715,8 +718,13 @@ fn bindings(values: &Values) -> Result<Vec<Binding>, ConfigError> {
             if group.starts_with("support-enforcement-") && !dns_name(raw) {
                 return Err(ConfigError);
             }
+            // Keep valid analytics SANs reserved for overlap checks even with ingest off.
+            let identity = match Identity::san(raw) {
+                Err(_) if key == "OTERYN_ADMIN_ANALYTICS_PEER_SAN" && !analytics_ingest => continue,
+                identity => identity?,
+            };
             bindings.push(Binding {
-                identity: Identity::san(raw)?,
+                identity,
                 group: group.into(),
             });
         }

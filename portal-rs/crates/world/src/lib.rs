@@ -46,8 +46,13 @@ pub mod test_staff;
 
 /// Resolve world reads consistently across public consumers. All explicit flags must enable reads.
 pub fn configured_world_enabled() -> bool {
-    let primary = std::env::var("OTERYN_WORLD_ENABLED").ok();
-    let legacy = std::env::var("PORTAL_WORLD_ENABLED").ok();
+    configured_world_enabled_from(&|key| std::env::var(key).ok())
+}
+
+/// Resolve world reads with the same rules using a supplied configuration source.
+pub fn configured_world_enabled_from(lookup: &dyn Fn(&str) -> Option<String>) -> bool {
+    let primary = lookup("OTERYN_WORLD_ENABLED");
+    let legacy = lookup("PORTAL_WORLD_ENABLED");
     (primary.is_some() || legacy.is_some())
         && primary.as_deref().is_none_or(|v| v == "true")
         && legacy.as_deref().is_none_or(|v| v == "1")

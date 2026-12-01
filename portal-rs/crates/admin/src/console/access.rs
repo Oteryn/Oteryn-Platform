@@ -398,7 +398,10 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
         &self,
         actor: CheckContext,
     ) -> Result<Option<Vec<super::approvals::Pending>>, Error> {
-        if !self.permitted(actor, "admin.roles.manage").await {
+        if !self
+            .permitted(actor, super::approvals::PERMISSION.as_str())
+            .await
+        {
             return Err(Error::Denied);
         }
         let rows = sqlx::query("SELECT r.request_id,r.actor,r.operation,r.target,r.expires_at::text,p.preview_digest,p.preview,p.permission FROM admin_control_requests r JOIN admin_control_previews p ON p.id=r.request_id WHERE r.risk_class='R4' AND r.dry_run AND r.status='succeeded' AND p.requester=r.actor AND p.operation=r.operation AND EXISTS(SELECT 1 FROM admin_control_agents g WHERE g.agent_id=r.agent_id AND g.last_seen_at>clock_timestamp()-interval '30 seconds' AND g.last_seen_at<=clock_timestamp() AND (r.target->>'world_id' IS NULL OR r.target->>'world_id'=ANY(g.served_worlds)) AND (r.target->>'node_id' IS NULL OR r.target->>'node_id'=ANY(g.served_nodes)) AND g.advertised_operations @> jsonb_build_array(jsonb_build_object('operation',r.operation,'operation_version',r.operation_version,'kind',r.kind)) AND NOT EXISTS(SELECT 1 FROM admin_control_agents other WHERE other.agent_id<>g.agent_id AND other.owner_epoch>=g.owner_epoch AND (r.target->>'world_id'=ANY(other.served_worlds) OR r.target->>'node_id'=ANY(other.served_nodes)))) AND r.expires_at>clock_timestamp() AND p.requester<>$1 AND p.created_at>clock_timestamp()-interval '30 minutes' AND NOT EXISTS(SELECT 1 FROM admin_control_approvals a WHERE a.preview_id=p.id) ORDER BY p.created_at DESC LIMIT 100")
@@ -425,7 +428,8 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
                 preview_digest: row.try_get("preview_digest")?,
                 preview: super::projection::preview(
                     &row.try_get::<serde_json::Value, _>("preview")?,
-                )?,
+                )
+                .ok(),
             });
         }
         Ok(Some(pending))
@@ -474,7 +478,7 @@ where
         ("/admin/console/access", Permission::ManageRoles, "access"),
         (
             "/admin/console/approvals",
-            Permission::ManageRoles,
+            super::approvals::PERMISSION,
             "approvals",
         ),
     ] {
@@ -574,7 +578,7 @@ pub(crate) struct Page {
     pub access: String,
     pub invitations: Option<String>,
     pub is_access: bool,
-    pub approvals: String,
+    pub approvals: Option<String>,
     pub sanction_reviews: Option<String>,
     pub search: bool,
     pub csrf: String,
@@ -615,7 +619,7 @@ impl Page {
             access: tr(lang, "access"),
             invitations: None,
             is_access: title == "access",
-            approvals: tr(lang, "approvals"),
+            approvals: None,
             sanction_reviews: None,
             search: false,
             csrf: String::new(),
@@ -638,6 +642,10 @@ impl Page {
             },
         }
     }
+    pub fn show_approvals(&mut self) {
+        self.approvals = Some(tr(self.lang, "approvals"));
+    }
+
     pub fn section(&mut self, title: &str, lines: Option<Vec<String>>) {
         self.paged_section(title, lines, None);
     }
@@ -682,6 +690,7 @@ pub(crate) async fn page<B: Backend>(
     let roles: Vec<(String,String)> = sqlx::query_as("SELECT r.key, COALESCE(rp.permission,'') FROM roles r LEFT JOIN role_permissions rp ON rp.role_id = r.id ORDER BY r.key, rp.permission LIMIT 1000").fetch_all(&state.pool).await?;
     let metadata = state.backend.access().await?;
     let mut page = Page::new(lang, "access");
+    page.show_approvals();
     if state
         .backend
         .permitted(actor, Permission::ListStaffInvites.as_str())

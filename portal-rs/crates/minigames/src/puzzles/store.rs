@@ -106,7 +106,15 @@ impl Puzzles {
         definition: &Definition,
         media: Option<Media>,
     ) -> Result<Uuid, Error> {
+        definition.validate_publication()?;
         self.visible_locked(tx, definition).await?;
+        // Keep the world pointer locked before taking the per-day publication lock.
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock('puzzles_daily'::regclass::oid::int, $1::date - DATE '2000-01-01')",
+        )
+        .bind(day)
+        .execute(&mut **tx)
+        .await?;
         match (&media, definition.kind) {
             (None, Kind::Quiz) => {}
             (Some(media), Kind::Monster | Kind::Atlas) if media.kind == definition.kind => {
@@ -128,7 +136,7 @@ impl Puzzles {
             _ => return Err(Error::Invalid),
         }
         let id = Uuid::now_v7();
-        let result = sqlx::query("INSERT INTO puzzles_daily (id,day,kind,world_version,definition,image) SELECT $1,$2,$3,$4,$5,$6 WHERE $2 >= (clock_timestamp() AT TIME ZONE 'UTC')::date ON CONFLICT (day,kind) DO NOTHING")
+        let result = sqlx::query("INSERT INTO puzzles_daily (id,day,kind,world_version,definition,image) SELECT $1,$2,$3,$4,$5,$6 WHERE $2 >= (clock_timestamp() AT TIME ZONE 'UTC')::date AND NOT EXISTS (SELECT 1 FROM puzzles_daily WHERE day=$2 AND world_version<>$4) ON CONFLICT (day,kind) DO NOTHING")
             .bind(id).bind(day).bind(definition.kind.key()).bind(definition.world_version)
             .bind(sqlx::types::Json(definition)).bind(media.map(|media| media.bytes))
             .execute(&mut **tx).await?;

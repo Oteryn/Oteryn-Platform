@@ -60,7 +60,7 @@ fn configured_router_from(
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Router, Box<dyn std::error::Error>> {
     let enabled = lookup("OTERYN_ADMIN_CONTROL").as_deref() == Some("true");
-    if !enabled {
+    if !enabled || !crate::web::config_from(lookup)?.admin_panel {
         return Ok(Router::new());
     }
     let mfa = oteryn_identity::mfa::Mfa::configured_from(pool.clone(), lookup)?;
@@ -364,6 +364,44 @@ mod tests {
     use super::*;
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn disabled_staff_panel_does_not_require_control_mfa_key()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPool::connect_lazy("postgres://localhost/unused")?;
+        for key in [None, Some("invalid")] {
+            let config = |name: &str| match name {
+                "OTERYN_ADMIN_CONTROL" => Some("true".into()),
+                "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+                "OTERYN_MFA_KEY" => key.map(str::to_owned),
+                _ => None,
+            };
+            let disabled = |name: &str| match name {
+                "OTERYN_ADMIN_PANEL" => Some("false".into()),
+                _ => config(name),
+            };
+            let app = Router::new()
+                .route("/health", get(|| async { StatusCode::OK }))
+                .merge(configured_router_from(pool.clone(), &disabled)?);
+            for (path, status) in [
+                ("/health", StatusCode::OK),
+                ("/admin/control/step-up", StatusCode::NOT_FOUND),
+            ] {
+                let request = Request::get(path)
+                    .header("host", "staff.test")
+                    .body(Body::empty())?;
+                assert_eq!(app.clone().oneshot(request).await?.status(), status);
+            }
+            assert!(
+                configured_router_from(pool.clone(), &|name| match name {
+                    "OTERYN_ADMIN_PANEL" => Some("true".into()),
+                    _ => config(name),
+                })
+                .is_err()
+            );
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn configured_control_routes_require_authority_for_approval()

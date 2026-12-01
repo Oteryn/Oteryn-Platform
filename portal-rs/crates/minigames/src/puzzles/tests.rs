@@ -465,6 +465,62 @@ async fn postgres_atlas_publication_uses_builder_commit_and_fences_active_uuid()
 }
 
 #[tokio::test]
+async fn postgres_world_switch_preserves_released_puzzles_and_rejects_mixed_days() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let replacement = Uuid::now_v7();
+    sqlx::query("INSERT INTO world_versions (id,source_commit,status) VALUES ($1,$2,'ready')")
+        .bind(replacement)
+        .bind(COMMIT)
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("INSERT INTO world_entities (version_id,kind,key,data,publishable) SELECT $1,kind,key,data,publishable FROM world_entities WHERE version_id=$2")
+        .bind(replacement).bind(db.version).execute(&db.pool).await?;
+    sqlx::query("UPDATE world_active_version SET previous_version_id=$1")
+        .bind(replacement)
+        .execute(&db.pool)
+        .await?;
+
+    let released = db.publish(Kind::Quiz).await?;
+    assert!(db.service.answer(db.account, released, 1).await?.correct);
+    assert!(matches!(
+        db.world.rollback().await,
+        Err(oteryn_world::WorldError::ReleasedPuzzles)
+    ));
+    let daily = db.service.today(db.account).await?;
+    assert_eq!(daily[0].id, released);
+    assert!(
+        daily[0]
+            .answer
+            .as_ref()
+            .is_some_and(|answer| answer.correct)
+    );
+    assert!(db.service.answer(db.account, released, 1).await?.replayed);
+
+    let tomorrow = db.today.next_day().ok_or("date overflow")?;
+    let staged = tomorrow.next_day().ok_or("date overflow")?;
+    db.service
+        .publish(
+            staged,
+            definition(db.version, Kind::Atlas),
+            media(Kind::Atlas),
+        )
+        .await?;
+    test_clock::set(&db.pool, tomorrow.midnight().assume_utc()).await?;
+    assert_eq!(db.world.rollback().await?, replacement);
+    assert!(matches!(
+        db.service
+            .publish(staged, definition(replacement, Kind::Quiz), None)
+            .await,
+        Err(Error::Conflict)
+    ));
+    db.service
+        .publish(tomorrow, definition(replacement, Kind::Quiz), None)
+        .await?;
+    assert_eq!(db.service.today(db.account).await?.len(), 1);
+    db.close().await
+}
+
+#[tokio::test]
 async fn postgres_staff_atlas_publication_requires_editorial_authority() -> TestResult {
     #[derive(Clone, Copy)]
     struct Editor {
@@ -561,6 +617,21 @@ async fn postgres_staff_atlas_publication_requires_editorial_authority() -> Test
     assert_eq!(
         app.clone().oneshot(no_csrf).await?.status(),
         StatusCode::FORBIDDEN
+    );
+    // The world resolves both aliases to the same visible entity.
+    sqlx::query("INSERT INTO world_entities (version_id,kind,key,data,publishable) VALUES ($1,'Creature','fox','{}',true)")
+        .bind(db.version)
+        .execute(&db.pool)
+        .await?;
+    db.world.allow("Creature", "fox").await?;
+    let mut duplicates = definition(db.version, Kind::Quiz);
+    duplicates.choices[0].source.kind = "Creature".into();
+    duplicates.choices[1].source.kind = "creatures".into();
+    duplicates.choices[1].source.key = "fox".into();
+    let duplicate = serde_json::json!({ "day": db.today.to_string(), "definition": duplicates });
+    assert_eq!(
+        submit(Some(editor), duplicate).await?.status(),
+        StatusCode::BAD_REQUEST
     );
     let response = submit(Some(editor), payload.clone()).await?;
     assert_eq!(response.status(), StatusCode::CREATED);

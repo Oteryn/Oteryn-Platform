@@ -411,6 +411,13 @@ pub(crate) async fn page<B: Backend>(
         backend,
     };
     let mut page = view(&scoped, actor, input).await?;
+    if state
+        .check(actor, super::approvals::PERMISSION.as_str())
+        .await
+        .is_ok()
+    {
+        page.show_approvals();
+    }
     if state.check(actor, "game.sanction.read").await.is_ok() {
         page.sanction_reviews = Some(tr(page.lang, "sanction-reviews"));
     }

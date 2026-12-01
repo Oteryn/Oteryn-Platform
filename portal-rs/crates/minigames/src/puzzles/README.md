@@ -6,8 +6,10 @@ The feature does not consume or produce a game API message.
 
 `OTERYN_DAILY_PUZZLES_ENABLED=true` mounts `/pl/puzzles` and `/en/puzzles`,
 their `/{id}/image` reads and `/{id}/answer` form submissions. The flag is
-false by default and accepts only the exact string `true`. Public world reads
-also require `OTERYN_WORLD_ENABLED=true`. Configure `OTERYN_PUBLIC_ORIGIN`
+false by default and accepts only the exact string `true`. Routes and the
+navigation link also require effective World reads. Set
+`OTERYN_WORLD_ENABLED=true` or its legacy equivalent `PORTAL_WORLD_ENABLED=1`;
+when both are set, both must enable World. Configure `OTERYN_PUBLIC_ORIGIN`
 for browser Origin verification. Authentication uses the existing browser
 session; only active, verified accounts may read or answer puzzles.
 
@@ -37,8 +39,11 @@ API to allow-listed entities in the same active version. Missing or hidden
 entities and inactive versions deny reads and submissions.
 
 Publish one immutable definition per UTC date and kind: monster silhouette,
-Atlas location, and world quiz. Future dates may be scheduled. Past dates
-cannot be published or answered. `Media::monster` verifies a creature
+Atlas location, and world quiz. Future dates may be scheduled. All slots for
+a date must use the same world version. A version switch that would strand
+today's published puzzles returns a conflict. Schedule the switch before
+publishing puzzles for the switch date. Past dates cannot be published or
+answered. `Media::monster` verifies a creature
 thumbnail against the sprite pipeline's manifest and turns it into a light
 silhouette before storing it. For staff requests, set
 `OTERYN_PUZZLE_SPRITES_DIRECTORY` to the sprite builder's private output root.

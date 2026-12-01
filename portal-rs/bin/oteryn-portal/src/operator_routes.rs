@@ -78,20 +78,19 @@ pub(crate) fn mount_configured(
             .filter(|value| !value.is_empty())
             .map(Into::into)
     };
-    let puzzles = enabled("OTERYN_DAILY_PUZZLES_ENABLED").then(|| {
+    let puzzle_flags = puzzles::configured_flags_from(lookup);
+    let puzzles = puzzle_flags.daily_puzzles.then(|| {
         let world = oteryn_world::WorldStore::new(
             pool.clone(),
             oteryn_world::WorldOptions {
-                enabled: enabled("OTERYN_WORLD_ENABLED"),
+                enabled: puzzle_flags.daily_puzzles,
             },
         );
         (
             puzzles::publication_router(
                 pool.clone(),
                 world,
-                puzzles::Flags {
-                    daily_puzzles: true,
-                },
+                puzzle_flags,
                 PublicationDirectories {
                     atlas: directory("OTERYN_ATLAS_DIRECTORY"),
                     sprites: directory("OTERYN_PUZZLE_SPRITES_DIRECTORY"),
@@ -136,4 +135,43 @@ pub(crate) fn mount(
         }
     }
     Ok(app)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn configured_staff_puzzle_route_requires_effective_world()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPool::connect_lazy("postgres://localhost/unused")?;
+        for (primary, legacy, expected) in [
+            (Some("true"), Some("0"), StatusCode::NOT_FOUND),
+            (None, None, StatusCode::NOT_FOUND),
+            // The enabled route still refuses an unauthenticated POST without CSRF.
+            (None, Some("1"), StatusCode::FORBIDDEN),
+        ] {
+            let app = mount_configured(Router::new(), pool.clone(), &|key| match key {
+                "OTERYN_ADMIN_PANEL" | "OTERYN_DAILY_PUZZLES_ENABLED" => Some("true".into()),
+                "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+                "OTERYN_WORLD_ENABLED" => primary.map(str::to_owned),
+                "PORTAL_WORLD_ENABLED" => legacy.map(str::to_owned),
+                _ => None,
+            })?;
+            let response = app
+                .oneshot(
+                    Request::post("/admin/puzzles/publish")
+                        .header("host", "staff.test")
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), expected);
+        }
+        Ok(())
+    }
 }

@@ -26,26 +26,32 @@ pub struct Config {
 }
 impl Config {
     pub fn from_env() -> Result<Self, guard::ConfigError> {
-        let rate = std::env::var("OTERYN_ADMIN_ANALYTICS_RATE")
-            .unwrap_or_else(|_| "1200".into())
-            .parse()
-            .map_err(|_| guard::ConfigError)?;
-        if !(1..=6000).contains(&rate) {
-            return Err(guard::ConfigError);
-        }
-        let config = Self {
-            ingest: std::env::var("OTERYN_ADMIN_ANALYTICS_INGEST").is_ok_and(|v| v == "true"),
-            present: std::env::var("OTERYN_ADMIN_ANALYTICS_PRESENT").is_ok_and(|v| v == "true"),
-            authority: std::env::var("OTERYN_ADMIN_ANALYTICS_AUTHORITY").unwrap_or_default(),
-            privacy: std::env::var("OTERYN_ADMIN_ANALYTICS_PRIVACY").unwrap_or_default(),
-            requests_per_minute: rate,
-            max_staging_bytes: std::env::var("OTERYN_ADMIN_ANALYTICS_STAGING_BYTES")
-                .unwrap_or_else(|_| "268435456".into())
-                .parse()
-                .map_err(|_| guard::ConfigError)?,
+        Self::from_lookup(&|key| std::env::var(key).ok())
+    }
+
+    fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self, guard::ConfigError> {
+        let ingest = lookup("OTERYN_ADMIN_ANALYTICS_INGEST").as_deref() == Some("true");
+        let present = lookup("OTERYN_ADMIN_ANALYTICS_PRESENT").as_deref() == Some("true");
+        let mut config = Self {
+            ingest,
+            present,
+            authority: lookup("OTERYN_ADMIN_ANALYTICS_AUTHORITY").unwrap_or_default(),
+            privacy: lookup("OTERYN_ADMIN_ANALYTICS_PRIVACY").unwrap_or_default(),
+            requests_per_minute: 1200,
+            max_staging_bytes: 268_435_456,
         };
-        if config.max_staging_bytes < 8388608 {
-            return Err(guard::ConfigError);
+        if ingest {
+            if let Some(rate) = lookup("OTERYN_ADMIN_ANALYTICS_RATE") {
+                config.requests_per_minute = rate.parse().map_err(|_| guard::ConfigError)?;
+            }
+            if let Some(bytes) = lookup("OTERYN_ADMIN_ANALYTICS_STAGING_BYTES") {
+                config.max_staging_bytes = bytes.parse().map_err(|_| guard::ConfigError)?;
+            }
+            if !(1..=6000).contains(&config.requests_per_minute)
+                || config.max_staging_bytes < 8_388_608
+            {
+                return Err(guard::ConfigError);
+            }
         }
         if (config.ingest || config.present)
             && (config.authority.is_empty() || config.privacy.is_empty())
@@ -199,22 +205,29 @@ pub fn configured_router(pool: sqlx::PgPool) -> Result<Router, Box<dyn std::erro
             let _ = store::purge(&maintenance, now()).await;
         }
     });
-    let bindings = match std::env::var("OTERYN_ADMIN_ANALYTICS_PEER_SAN") {
-        Ok(san) if san == "game-admin-analytics" => vec![guard::Binding {
-            identity: guard::Identity::san(&san)?,
-            group: "game-admin-analytics".into(),
-        }],
-        Ok(_) => return Err(Box::new(guard::ConfigError)),
-        Err(_) => Vec::new(),
-    };
-    let internal = router(
-        pool.clone(),
-        config.clone(),
-        Arc::new(IdentityMap::new(bindings)?),
-    );
+    let identities = ingest_identities(config.ingest, &|key| std::env::var(key).ok())?;
+    let internal = router(pool.clone(), config.clone(), Arc::new(identities));
     let presentation = web::configured_router(pool.clone(), config)?;
     audit_retention::start(pool);
     Ok(internal.merge(presentation))
+}
+
+fn ingest_identities(
+    enabled: bool,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<IdentityMap, guard::ConfigError> {
+    if !enabled {
+        return IdentityMap::new(Vec::new());
+    }
+    let bindings = match lookup("OTERYN_ADMIN_ANALYTICS_PEER_SAN") {
+        Some(san) if san == "game-admin-analytics" => vec![guard::Binding {
+            identity: guard::Identity::san(&san)?,
+            group: "game-admin-analytics".into(),
+        }],
+        Some(_) => return Err(guard::ConfigError),
+        None => Vec::new(),
+    };
+    IdentityMap::new(bindings)
 }
 
 #[cfg(test)]
