@@ -237,7 +237,7 @@ async fn load(
         .ok()
         .and_then(|v| i64::try_from(v.as_secs()).ok());
     let view = match now {
-        Some(now) => projection.overview(id, now).await.ok(),
+        Some(now) => projection.list_unique_characters(id, now).await.ok(),
         None => None,
     };
     if view.as_ref().is_some_and(|v| v.state == ReadState::Denied) {

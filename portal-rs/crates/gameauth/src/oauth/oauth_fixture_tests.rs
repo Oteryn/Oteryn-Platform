@@ -484,6 +484,7 @@ async fn pg_token_endpoint_matches_native_oauth_ticket_fixture() -> TestResult {
     let redirect = text(&m, "redirect_uri");
     let config = Config {
         enabled: true,
+        game_ticket_enabled: true,
         clients: vec![Client {
             client_id: client.into(),
             redirect_uris: vec![redirect.into()],

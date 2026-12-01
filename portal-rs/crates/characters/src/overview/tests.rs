@@ -379,7 +379,14 @@ async fn postgres_overview_success_and_denial() -> Result<(), Box<dyn std::error
     let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
     let seller = AccountId::parse(&id.to_string())?;
     let buyer = AccountId::parse(&other.to_string())?;
-    assert_eq!(projection.overview(seller, now).await?.characters.len(), 1);
+    assert_eq!(
+        projection
+            .list_unique_characters(seller, now)
+            .await?
+            .characters
+            .len(),
+        1
+    );
     sqlx::query("UPDATE character_commands SET receipt_json=$2 WHERE id=$1")
         .bind(operation)
         .bind(evidence.to_string())
@@ -409,14 +416,27 @@ async fn postgres_overview_success_and_denial() -> Result<(), Box<dyn std::error
         .bind(other).execute(&pool).await?;
     sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,'Aldric','AVAILABLE')")
         .bind(other).bind(character).bind(world).execute(&pool).await?;
-    assert!(projection.overview(buyer, now).await?.characters.is_empty());
+    assert!(
+        projection
+            .list_unique_characters(buyer, now)
+            .await?
+            .characters
+            .is_empty()
+    );
     sqlx::query(
         "UPDATE account_character_snapshots SET projection_revision='6' WHERE account_id=$1",
     )
     .bind(other)
     .execute(&pool)
     .await?;
-    assert_eq!(projection.overview(buyer, now).await?.characters.len(), 1);
+    assert_eq!(
+        projection
+            .list_unique_characters(buyer, now)
+            .await?
+            .characters
+            .len(),
+        1
+    );
 
     // Continue the existing projection tests with their original owner fixture.
     sqlx::query("DELETE FROM character_commands WHERE id=$1")

@@ -97,6 +97,7 @@ impl Database {
 fn oauth() -> Config {
     Config {
         enabled: true,
+        game_ticket_enabled: true,
         clients: vec![Client {
             client_id: "native-test".into(),
             redirect_uris: vec![REDIRECT.into()],

@@ -66,6 +66,7 @@ async fn check_factory(enabled: bool) -> TestResult {
     let authority = Arc::new(PlatformAuthority {
         oauth: Config {
             enabled: true,
+            game_ticket_enabled: true,
             clients: vec![Client {
                 client_id: client.to_string(),
                 redirect_uris: vec!["http://127.0.0.1/callback".into()],

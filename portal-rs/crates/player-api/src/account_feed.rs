@@ -170,22 +170,7 @@ impl Api {
         if !self.enabled {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
-        let mut values = headers.get_all(header::AUTHORIZATION).iter();
-        let value = values
-            .next()
-            .and_then(|v| v.to_str().ok())
-            .ok_or(StatusCode::UNAUTHORIZED)?;
-        if values.next().is_some() {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        let (scheme, token) = value.split_once(' ').ok_or(StatusCode::UNAUTHORIZED)?;
-        if !scheme.eq_ignore_ascii_case("bearer")
-            || token.is_empty()
-            || token.len() > 8192
-            || !token.bytes().all(|c| c.is_ascii_graphic())
-        {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
+        let token = super::bearer(headers).map_err(|_| StatusCode::UNAUTHORIZED)?;
         self.authority
             .owner(token)
             .await?

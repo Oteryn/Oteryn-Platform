@@ -148,7 +148,7 @@ pub async fn execute(pool: &PgPool, actor: Uuid, input: &Value) -> Result<Value,
         return Err(PublishError::Denied);
     }
     oteryn_gameauth::admission::lock_route_publication(&mut tx, world).await?;
-    crate::seed::lock_directory_publication(&mut tx).await?;
+    let previous_size = crate::seed::lock_directory_publication(&mut tx).await?;
     let world_changed = ensure_world(&mut tx, world, name, region).await?;
     let (mut before, mut after) = ensure_route(&mut tx, &args, world).await?;
     // ensure_route assigns Registry keys under the publication lock and
@@ -181,8 +181,10 @@ pub async fn execute(pool: &PgPool, actor: Uuid, input: &Value) -> Result<Value,
         old_region.as_deref(),
     );
     let new_directory = directory.unwrap_or(old_directory);
-    if old_directory != new_directory {
-        write_channel_directory(&mut tx, world, channel, new_directory).await?;
+    let directory_changed = old_directory != new_directory
+        && write_channel_directory(&mut tx, world, channel, new_directory).await?;
+    if world_changed || directory_changed {
+        crate::seed::check_directory_publication(&mut tx, previous_size).await?;
     }
     for (record, (name, pvp_type, region)) in
         [(&mut before, old_directory), (&mut after, new_directory)]
