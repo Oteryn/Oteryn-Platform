@@ -5,7 +5,6 @@ use axum::{
     extract::ConnectInfo,
     http::{Request, header, request::Builder},
 };
-use oteryn_admin::web::PortalIdentity;
 use oteryn_identity::mfa::Mfa;
 use oteryn_web::session::{COOKIE_NAME, SessionLayer};
 use sqlx::PgPool;
@@ -148,6 +147,11 @@ async fn finish_mfa(
     recovery_code: &str,
     destination: &str,
 ) -> TestResult<String> {
+    let pending_cookie = start_mfa(app, host, sign_in).await?;
+    complete_mfa(app, host, &pending_cookie, recovery_code, destination).await
+}
+
+async fn start_mfa(app: &Router, host: &str, sign_in: &str) -> TestResult<String> {
     let response = app
         .clone()
         .oneshot(browser_request(sign_in, host).body(Body::empty())?)
@@ -198,11 +202,21 @@ async fn finish_mfa(
     assert_eq!(response.headers()[header::LOCATION], "/en/mfa/challenge");
     let pending_cookie = session_cookie(&response)?;
     assert_ne!(pending_cookie, cookie);
+    Ok(pending_cookie)
+}
+
+async fn complete_mfa(
+    app: &Router,
+    host: &str,
+    pending_cookie: &str,
+    recovery_code: &str,
+    destination: &str,
+) -> TestResult<String> {
     let response = app
         .clone()
         .oneshot(
             browser_request("/en/mfa/challenge", host)
-                .header(header::COOKIE, &pending_cookie)
+                .header(header::COOKIE, pending_cookie)
                 .body(Body::empty())?,
         )
         .await?;
@@ -215,11 +229,20 @@ async fn finish_mfa(
         assert!(html.contains("id=\"portal-navigation\""));
     }
     let csrf = csrf_token(&html)?;
-    let data = serde_urlencoded::to_string([("_csrf", csrf), ("code", recovery_code)])?;
-    let response = app
-        .clone()
-        .oneshot(post("/en/mfa/challenge", &pending_cookie, data)?)
-        .await?;
+    let challenge = |csrf| -> TestResult<Request<Body>> {
+        let data = serde_urlencoded::to_string([("_csrf", csrf), ("code", recovery_code)])?;
+        Ok(browser_request("/en/mfa/challenge", host)
+            .method(Method::POST)
+            .header(header::COOKIE, pending_cookie)
+            .header(header::ORIGIN, format!("https://{host}"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(data))?)
+    };
+    if host == STAFF {
+        let invalid = app.clone().oneshot(challenge("bad-token")?).await?;
+        assert_eq!(invalid.status(), StatusCode::FORBIDDEN);
+    }
+    let response = app.clone().oneshot(challenge(csrf)?).await?;
     assert_eq!(
         response.status(),
         if host == STAFF {
@@ -231,33 +254,33 @@ async fn finish_mfa(
     assert_eq!(response.headers()[header::LOCATION], destination);
     let authenticated_cookie = session_cookie(&response)?;
     assert_ne!(authenticated_cookie, pending_cookie);
+    if host == STAFF {
+        let replay = app.clone().oneshot(challenge(csrf)?).await?;
+        assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+    }
     Ok(authenticated_cookie)
 }
 
-#[tokio::test]
-async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() -> TestResult {
-    const CHILD: &str = "STAFF_HOST_BROWSER_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let result = std::process::Command::new(std::env::current_exe()?)
-            .args([
-                "postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("OTERYN_ADMIN_PANEL", "true")
-            .env("OTERYN_ADMIN_HOST", STAFF)
-            .env("OTERYN_PUBLIC_ORIGIN", format!("https://{PUBLIC}"))
-            .env("OTERYN_ACCOUNT_LOGIN", "true")
-            .env("OTERYN_ACCOUNT_MFA", "true")
-            .env("OTERYN_MFA_KEY", "07".repeat(32))
-            .status()?;
-        assert!(result.success());
-        return Ok(());
-    }
-    let db = database::Database::open()
-        .await?
-        .ok_or("PostgreSQL required")?;
-    let pool = &db.pool;
+const CHILD: &str = "STAFF_HOST_BROWSER_TEST_CHILD";
+
+fn run_browser_child(test: &str, console: bool) -> TestResult {
+    let result = std::process::Command::new(std::env::current_exe()?)
+        .args([test, "--nocapture"])
+        .env(CHILD, "1")
+        .env("OTERYN_ADMIN_PANEL", "true")
+        .env("OTERYN_ADMIN_HOST", STAFF)
+        .env("OTERYN_ADMIN_CONSOLE", console.to_string())
+        .env("PORTAL_ADMIN_CONTROL_ENABLED", "false")
+        .env("OTERYN_PUBLIC_ORIGIN", format!("https://{PUBLIC}"))
+        .env("OTERYN_ACCOUNT_LOGIN", "true")
+        .env("OTERYN_ACCOUNT_MFA", "true")
+        .env("OTERYN_MFA_KEY", "07".repeat(32))
+        .status()?;
+    assert!(result.success());
+    Ok(())
+}
+
+async fn seed_operator(pool: &PgPool) -> TestResult<(uuid::Uuid, Vec<String>)> {
     let account: uuid::Uuid = sqlx::query_scalar(
         "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES('operator@example.test',$1,'active','en',now()) RETURNING id",
     )
@@ -278,16 +301,14 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
     let grant = sqlx::query("INSERT INTO account_roles(account_id, role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
         .bind(account).execute(pool).await?;
     assert_eq!(grant.rows_affected(), 1);
+    Ok((account, codes))
+}
 
-    let identity = PortalIdentity::configured(pool.clone());
+async fn staff_browser_app(pool: &PgPool) -> TestResult<Router> {
     let app = public_routes(pool.clone())
         .merge(oteryn_content::news::configured_router(pool.clone())?)
-        .merge(oteryn_admin::web::router(
-            pool.clone(),
-            panel(true),
-            identity.clone(),
-            identity,
-        ))
+        .merge(oteryn_admin::web::configured_router(pool.clone())?)
+        .merge(oteryn_admin::console::configured_router(pool.clone())?)
         .merge(crate::login_http::configured_router(pool.clone()));
     let app = crate::mfa_http::configured(app, pool.clone()).await?;
     let app = app.layer(middleware::from_fn_with_state(
@@ -297,7 +318,23 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         },
         shell,
     ));
-    let app = configured(oteryn_web::register::configured(app))?;
+    let app = oteryn_web::register::configured(app);
+    configured(crate::registration_delivery::admission(app, true, true))
+}
+
+#[tokio::test]
+async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() -> TestResult {
+    if std::env::var_os(CHILD).is_none() {
+        return run_browser_child(
+            "postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations",
+            false,
+        );
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let (_, codes) = seed_operator(&db.pool).await?;
+    let app = staff_browser_app(&db.pool).await?;
 
     let response = app
         .clone()
@@ -390,6 +427,120 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
                 .oneshot(browser_request(path, host).body(Body::empty())?)
                 .await?;
             assert_eq!(response.status(), status, "{host}{path}");
+        }
+    }
+    db.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_staff_console_deep_links_survive_mfa() -> TestResult {
+    if std::env::var_os(CHILD).is_none() {
+        for enabled in [true, false] {
+            run_browser_child("postgres_staff_console_deep_links_survive_mfa", enabled)?;
+        }
+        return Ok(());
+    }
+    let enabled = std::env::var("OTERYN_ADMIN_CONSOLE")?.parse::<bool>()?;
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let (account, codes) = seed_operator(&db.pool).await?;
+    let grant = sqlx::query("INSERT INTO account_roles(account_id, role_id) SELECT $1,id FROM roles WHERE key='game_operator'")
+        .bind(account)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(grant.rows_affected(), 1);
+    let mut codes = codes.iter();
+    let mut app = staff_browser_app(&db.pool).await?;
+    let request_id = uuid::Uuid::now_v7();
+    let pages = [
+        ("/console/dashboard", "en", None),
+        ("/console/worlds", "pl", Some("world-1")),
+        ("/console/nodes", "en", Some("node-1")),
+        ("/console/database", "pl", None),
+    ];
+    for (path, lang, target) in pages {
+        let mut selection = vec![("lang", lang), ("agent", "edge-1")];
+        if let Some(target) = target {
+            selection.push(("target", target));
+        }
+        let uri = format!(
+            "{path}?{}&request={request_id}",
+            serde_urlencoded::to_string(selection)?
+        );
+        let wrong_host = app
+            .clone()
+            .oneshot(browser_request(&uri, PUBLIC).body(Body::empty())?)
+            .await?;
+        assert_eq!(wrong_host.status(), StatusCode::NOT_FOUND, "{path}");
+        let response = app
+            .clone()
+            .oneshot(browser_request(&uri, STAFF).body(Body::empty())?)
+            .await?;
+        if !enabled {
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+            continue;
+        }
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "{path}");
+        let pending =
+            start_mfa(&app, STAFF, response.headers()[header::LOCATION].to_str()?).await?;
+        // Rebuild the router between password verification and MFA. The destination
+        // must come from the pending session in PostgreSQL.
+        app = staff_browser_app(&db.pool).await?;
+        let cookie = complete_mfa(&app, STAFF, &pending, codes.next().ok_or("code")?, &uri).await?;
+        let response = app
+            .clone()
+            .oneshot(
+                browser_request(&uri, STAFF)
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_eq!(response.headers()[header::CONTENT_LANGUAGE], lang);
+        let body = to_bytes(response.into_body(), 128 * 1024).await?;
+        let html = std::str::from_utf8(&body)?;
+        assert!(html.contains(&format!("href=\"{}\"", uri.replace('&', "&#38;"))));
+    }
+
+    let rejected = "/console/worlds/%2e%2e/../login";
+    let query = serde_urlencoded::to_string([("next", rejected)])?;
+    let cookie = finish_mfa(
+        &app,
+        STAFF,
+        &format!("/en/login?{query}"),
+        codes.next().ok_or("code")?,
+        "/admin",
+    )
+    .await?;
+    let response = app
+        .clone()
+        .oneshot(
+            browser_request("/admin", STAFF)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 128 * 1024).await?;
+    let html = std::str::from_utf8(&body)?;
+    for (path, _, _) in pages {
+        assert_eq!(
+            html.contains(&format!("href=\"{path}\"")),
+            enabled,
+            "{path}"
+        );
+        if !enabled {
+            let response = app
+                .clone()
+                .oneshot(
+                    browser_request(path, STAFF)
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
         }
     }
     db.close().await?;

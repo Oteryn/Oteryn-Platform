@@ -269,6 +269,10 @@ fn staff_return_path_stays_inside_admin_after_url_normalization() {
         "/admin",
         "/admin/roles?view=active",
         "/admin/items/caf%C3%A9",
+        "/console/dashboard?lang=en&agent=edge-1",
+        "/console/worlds?lang=pl&agent=edge-1&target=world-1",
+        "/console/nodes?lang=en&agent=edge-1&target=node-1",
+        "/console/database?lang=pl&agent=edge-1",
     ] {
         assert_eq!(admin_return_path(target), Some(target));
     }
@@ -286,6 +290,18 @@ fn staff_return_path_stays_inside_admin_after_url_normalization() {
         r"/admin/..\en/",
         "/admin#fragment",
         "/admin/ bad",
+        "https://staff.example.test/console/worlds",
+        "//outside.example.test/console/worlds",
+        r"/\outside.example.test/console/worlds",
+        "/console",
+        "/console/worlds-extra",
+        "/console/worlds/../login",
+        "/console/%2e%2e/login",
+        "/console/worlds%2f..",
+        "/console/worlds%5c..",
+        "/console/worlds%252f..",
+        "/console/worlds#fragment",
+        "/console/worlds?lang=pl\r\n",
     ] {
         assert_eq!(admin_return_path(target), None, "{target}");
     }
