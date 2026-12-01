@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 from contextlib import nullcontext
+import select
 import stat
 import subprocess
 import tempfile
@@ -134,6 +135,111 @@ class StagingDeploy(unittest.TestCase):
             self.assertEqual(adapter.main(command), 0)
             self.assertEqual(staging.pointer('latest'), other)
             fork.assert_called_once_with()
+
+    def test_workflow_preflight_waits_for_qualification_behind_newer_deploy(self):
+        staging = self.staging
+        adapter = load_helper('staging-ssh')
+        newer = 'b' * 40
+        candidate = 'c' * 40
+        started_read, started_write = os.pipe()
+        release_read, release_write = os.pipe()
+        for fd in (started_read, started_write, release_read, release_write):
+            self.addCleanup(os.close, fd)
+
+        def qualify_in_worker(directory, checkout, sha, *args):
+            if sha == SHA:
+                os.write(started_write, b'1')
+                os.read(release_read, 1)
+            return True
+
+        children = []
+        real_fork = os.fork
+
+        def fork():
+            pid = real_fork()
+            if pid:
+                children.append(pid)
+            return pid
+
+        def cli(argv, capture=False):
+            with patch('sys.stdout', new=io.StringIO()) as output:
+                return subprocess.CompletedProcess(argv, staging.main(argv), stdout=output.getvalue())
+
+        def host(command):
+            return adapter.main({'SSH_ORIGINAL_COMMAND': command})
+
+        def finish_worker():
+            self.assertEqual(os.waitpid(children.pop(), 0)[1], 0)
+
+        with patch.multiple(staging, qualify=DEFAULT, production_idle=DEFAULT, source=DEFAULT,
+                            build_context=DEFAULT, require_capacity=DEFAULT, build=DEFAULT,
+                            replace_stack=DEFAULT), \
+                patch.object(staging, 'git', return_value='sample SQL'), \
+                patch.object(staging, 'configure', return_value=('', '', {}, [])), \
+                patch.object(staging, 'run_qualification', side_effect=qualify_in_worker), \
+                patch.object(staging.os, 'geteuid', return_value=0), \
+                patch.object(staging.os, 'fork', side_effect=fork), \
+                patch.object(adapter, 'cli', side_effect=cli), \
+                patch('sys.stderr', new=io.StringIO()) as errors:
+            try:
+                self.assertEqual(host(f'deploy {SHA} --full-suite'), 0)
+                self.assertTrue(select.select([started_read], [], [], 5)[0])
+                self.assertEqual(os.read(started_read, 1), b'1')
+                # The owner deploys directly while the first worker holds qualification.
+                self.assertEqual(cli(['deploy', newer, '--deploy-only']).returncode, 0)
+                finish_worker()
+                self.assertEqual(staging.pointer('latest'), newer)
+                self.assertEqual(host(f'status {newer}'), 0)
+                self.assertEqual(host('logs'), 0)
+                self.assertEqual(host('status'), 2)
+                status = cli(['status']).stdout.splitlines()
+                self.assertEqual(json.loads(status[1])['sha'], SHA)
+                self.assertEqual(host(f'deploy {candidate} --full-suite'), 75)
+                self.assertIn(f'deploy of {SHA} is still pending', errors.getvalue())
+                self.assertFalse((self.root / 'run' / candidate).exists())
+                self.assertEqual(host(f'deploy {SHA} --full-suite'), 1)
+                self.assertEqual(cli(['deploy', SHA, '--deploy-only']).returncode, 1)
+                self.assertEqual(staging.pointer('latest'), newer)
+                self.assertEqual(host(f'status {SHA}'), 2)
+            finally:
+                os.write(release_write, b'1')
+                while children:
+                    finish_worker()
+
+            self.assertEqual(host('status'), 0)
+            self.assertEqual(host(f'status {SHA}'), 0)
+            self.assertEqual(host(f'deploy {candidate} --full-suite'), 0)
+            finish_worker()
+            self.assertEqual(host(f'status {candidate}'), 0)
+            self.assertEqual(host(f'logs {candidate}'), 0)
+            self.assertEqual(staging.pointer('latest'), candidate)
+            receipt = self.root / 'run' / candidate / 'status.json'
+            self.assertEqual(json.loads(receipt.read_text()), {'sha': candidate, 'phase': 'passed'})
+
+    def test_bare_status_waits_for_held_slots_at_receipt_boundaries(self):
+        staging = self.staging
+        directory = self.root / 'run' / SHA
+        directory.mkdir(parents=True)
+        with patch.object(staging.os, 'geteuid', return_value=0), \
+                patch('sys.stdout', new=io.StringIO()) as output:
+            self.assertEqual(staging.main(['status']), 2)
+            self.assertEqual(output.getvalue(), 'No staging deployment\n')
+            for lock in (staging.deploy_lock, staging.qualification_lock):
+                with self.subTest(lock=lock.__name__, receipt='missing'), lock():
+                    output.seek(0)
+                    output.truncate()
+                    self.assertEqual(staging.main(['status']), 2)
+                    self.assertNotIn('No staging deployment', output.getvalue().splitlines())
+            staging.progress(directory, SHA, 'passed')
+            staging.write(directory.parent / 'latest', SHA + '\n')
+            for lock in (staging.deploy_lock, staging.qualification_lock):
+                with self.subTest(lock=lock.__name__, receipt='passed'), lock():
+                    self.assertEqual(staging.main(['status']), 2)
+                    self.assertEqual(staging.main(['status', SHA]), 0)
+                    self.assertEqual(staging.main(['logs']), 0)
+            # A restored pointer without a lock cannot make a completed run pending.
+            staging.write(directory.parent / 'qualifying', SHA + '\n')
+            self.assertEqual(staging.main(['status']), 0)
 
     def test_logs_reconcile_abandoned_run_during_other_qualification(self):
         staging = self.staging

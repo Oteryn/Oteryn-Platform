@@ -932,11 +932,13 @@ full-suite or single-spec qualification and runs the requested crates after
 Playwright.
 
 A successful launch returns as soon as the deploy is queued. `status` shows the
-serving SHA and live readiness, plus the latest deploy phase and summary.
-`logs` prints that deploy's phase history and summary. Both commands return 0
-for a passed run, 1 for a failed run and 2 while work is pending or before the
-first deploy. Pass a SHA to read that run even if another deploy becomes
-the latest. The detailed state is under `/opt/oteryn-staging/run/<sha>/`.
+serving SHA and live readiness alongside the deploy phase and summary. Bare
+`status` returns 2 while either staging lock is held and reports the active
+qualification when it runs on its own, even after a newer deploy-only run.
+`logs` prints the latest deploy's phase history and summary. Pass a SHA to
+either command to read that run's receipt. Receipt exit codes are 0 for passed,
+1 for failed or interrupted, and 2 for pending or unavailable. The detailed
+state is under `/opt/oteryn-staging/run/<sha>/`.
 Keep the generated environment files and captured mail private.
 
 Each replacement recreates PostgreSQL, migrates it, installs the testing legal
@@ -1067,7 +1069,7 @@ still pending. Install it next to the CLI:
 install -m 0755 deploy/oracle/staging-ssh.py /opt/oteryn-staging/
 ```
 
-The workflow polls unqualified `status` while waiting for an earlier deployment.
+The workflow polls bare `status` while either staging slot is occupied.
 It then queues its own SHA, polls `status <sha>` until the run leaves the pending
 state, prints `logs <sha>` and exits with the run's result.
 

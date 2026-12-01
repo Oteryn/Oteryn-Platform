@@ -219,13 +219,19 @@ def qualification_lock():
     return host_lock('qualification.lock', 'another staging qualification holds the lock')
 
 
-def active_qualification():
-    with (ROOT / 'qualification.lock').open('ab') as lock:
-        try:
+def lock_busy(name):
+    try:
+        with (ROOT / name).open('rb') as lock:
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return pointer('qualifying')
-    return None
+    except FileNotFoundError:
+        return False
+    except BlockingIOError:
+        return True
+    return False
+
+
+def active_qualification():
+    return pointer('qualifying') if lock_busy('qualification.lock') else None
 
 
 def remote_heads():
@@ -1026,9 +1032,17 @@ def reconcile_status(directory, sha):
 
 
 def observe(command, sha=None):
+    # The workflow's bare status is a preflight for either launch mode.
+    # Probe the deployment slot first so the qualification probe covers handoff.
+    preflight = command == 'status' and sha is None
+    deploying = preflight and lock_busy('deployment.lock')
+    qualifying = preflight and lock_busy('qualification.lock')
+    busy = deploying or qualifying
+    if qualifying and not deploying:
+        sha = pointer('qualifying')
     sha = sha or pointer('latest')
     if sha is None:
-        print('No staging deployment')
+        print('Staging work is still pending' if busy else 'No staging deployment')
         return 2
     directory = ROOT / 'run' / sha
     try:
@@ -1047,7 +1061,7 @@ def observe(command, sha=None):
         print((directory / 'summary.txt').read_text(), end='')
     except FileNotFoundError:
         pass
-    return RESULT_CODES.get(json.loads(status)['phase'], 2)
+    return 2 if busy else RESULT_CODES.get(json.loads(status)['phase'], 2)
 
 
 def launch(sha, spec, crates):
