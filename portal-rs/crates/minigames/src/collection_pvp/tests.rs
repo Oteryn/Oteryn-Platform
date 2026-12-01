@@ -343,6 +343,28 @@ async fn flags_and_missing_adapters_deny_without_io() -> Result<()> {
 }
 
 #[test]
+fn navigation_follows_configured_collection_flags() {
+    use oteryn_ui::{Account, Registry};
+
+    let mut registry = Registry::default();
+    crate::navigation::register(&mut registry);
+    registry.login = true;
+    let enabled = [
+        "OTERYN_COLLECTION_PVP_ENABLED",
+        "OTERYN_COLLECTION_SETS_ENABLED",
+    ]
+    .iter()
+    .any(|key| std::env::var(key).as_deref() == Ok("true"));
+    for lang in ["en", "pl"] {
+        let chrome = registry.chrome(lang, "/", Account::Anonymous);
+        assert_eq!(
+            chrome.link("collection-pvp").map(|link| link.url.clone()),
+            enabled.then(|| format!("/{lang}/collection-pvp"))
+        );
+    }
+}
+
+#[test]
 fn fixed_contents_reject_unknown_random_and_bad_quantities() {
     for value in [
         json!({}),
@@ -773,45 +795,305 @@ async fn lock_order_challenge_prepares_all_accounts_before_waiting()
     Ok(())
 }
 
+async fn seed_rat(pool: &PgPool, revision: &str) -> Result<(Uuid, Uuid)> {
+    let world = Uuid::now_v7();
+    let card = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO world_versions(id,source_commit,status) VALUES($1,repeat($2,40),'ready')",
+    )
+    .bind(world)
+    .bind(revision)
+    .execute(pool)
+    .await?;
+    sqlx::query("INSERT INTO world_entities(version_id,kind,key,data,publishable) VALUES($1,'Creature','rat',$2,true)")
+        .bind(world).bind(json!({
+            "definition":{"identity":{"family":"Creature","key":"rat"},"client_projection":"ClientSafe"},
+            "authoring":{"profile":{"details":{"display_name":"Rat","bestiary":{}}}}
+        })).execute(pool).await?;
+    sqlx::query("INSERT INTO world_visibility(kind,key,allowed) VALUES('Creature','rat',true) ON CONFLICT DO NOTHING")
+        .execute(pool)
+        .await?;
+    sqlx::query("INSERT INTO collection_cards(id,definition,sprite) VALUES($1,$2,decode('01','hex'))")
+        .bind(card).bind(json!({
+            "id":card,"world_version":world,"kind":"Creature","key":"rat","race_key":"rat",
+            "race_revision":"1","final_kill_threshold":1,"name":{"en":"Rat","pl":"Szczur"},"appearance_id":1
+        })).execute(pool).await?;
+    Ok((world, card))
+}
+
+fn platform_collection(pool: &PgPool) -> PlatformCollection {
+    use crate::collection;
+    use oteryn_world::{WorldOptions, WorldStore};
+
+    PlatformCollection::new(
+        collection::Collection::new(
+            pool.clone(),
+            WorldStore::new(pool.clone(), WorldOptions { enabled: true }),
+            oteryn_playerdata::progress::ProgressStore::new(
+                pool.clone(),
+                Default::default(),
+                Vec::new(),
+            ),
+            collection::Flags { collection: true },
+            None,
+        ),
+        true,
+    )
+}
+
+#[tokio::test]
+async fn postgres_browser_join_refuses_rotated_tournament()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    use axum::{
+        Router,
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
+    };
+    use oteryn_identity::export::{ExportConfig, stream_download};
+    use oteryn_web::csrf::CsrfConfig;
+    use oteryn_world::{WorldOptions, WorldStore};
+    use tower::ServiceExt;
+
+    let Some(pool) = database().await? else {
+        return Ok(());
+    };
+    let organizer = account(&pool).await?;
+    let entrant = account(&pool).await?;
+    let (world_a, card_a) = seed_rat(&pool, "a").await?;
+    let (world_b, card_b) = seed_rat(&pool, "b").await?;
+    let activate = async |world| {
+        sqlx::query("UPDATE world_active_version SET previous_version_id=version_id,version_id=$1 WHERE singleton")
+            .bind(world).execute(&pool).await
+    };
+    activate(world_a).await?;
+    let flags = Flags {
+        pvp: true,
+        sets: false,
+    };
+    let service = Service::new(pool.clone(), flags, platform_collection(&pool), Unavailable);
+    let app = |flags| {
+        http::router(
+            Service::new(pool.clone(), flags, platform_collection(&pool), Unavailable),
+            CsrfConfig {
+                trusted_origins: vec!["https://portal.example.invalid".into()],
+                ..CsrfConfig::default()
+            },
+        )
+    };
+    let deck = async |owner, card: Uuid| -> Result<Uuid> {
+        // These are already purchased cards. The real adapter still qualifies
+        // the entitlement and published card when saving and joining.
+        sqlx::query(
+            "WITH offer AS (
+                INSERT INTO collection_pvp_sets(id,version,price,cards,published)
+                VALUES(uuidv7(),1,10,$2,true) RETURNING id
+             )
+             INSERT INTO collection_pvp_purchases(id,account_id,set_id,version,price,cards)
+             SELECT uuidv7(),$1,id,1,10,$2 FROM offer",
+        )
+        .bind(owner)
+        .bind(json!({card.to_string():1}))
+        .execute(&pool)
+        .await?;
+        let name = card.to_string();
+        service.save_deck(owner, &name, &[card]).await?;
+        Ok(sqlx::query_scalar(
+            "SELECT id FROM collection_pvp_owned_decks WHERE account_id=$1 AND name=$2",
+        )
+        .bind(owner)
+        .bind(name)
+        .fetch_one(&pool)
+        .await?)
+    };
+    let organizer_deck = deck(organizer, card_a).await?;
+    let entrant_deck_a = deck(entrant, card_a).await?;
+    let tournament = service.create_tournament(organizer, 2).await?;
+    let (organizer_cookie, organizer_csrf) = browser_login(&pool, organizer).await?;
+    let (cookie, csrf) = browser_login(&pool, entrant).await?;
+    let post = async |router: &Router,
+                      lang: &str,
+                      cookie: &str,
+                      body: String|
+           -> std::result::Result<StatusCode, axum::http::Error> {
+        Ok(router
+            .clone()
+            .oneshot(
+                Request::post(format!("/{lang}/collection-pvp"))
+                    .header(header::COOKIE, cookie)
+                    .header(header::ORIGIN, "https://portal.example.invalid")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(body))?,
+            )
+            .await
+            .expect("infallible router")
+            .status())
+    };
+    let get = async |router: &Router, path: &str| -> std::result::Result<_, axum::http::Error> {
+        Ok(router
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?,
+            )
+            .await
+            .expect("infallible router"))
+    };
+    let join_form = |id: Uuid, deck: Uuid| format!("op=join&id={id}&deck={deck}&_csrf={csrf}");
+    let join = async |router: &Router, lang: &str, id, deck| {
+        post(router, lang, &cookie, join_form(id, deck)).await
+    };
+    let initial_app = app(flags);
+    assert_eq!(
+        post(
+            &initial_app,
+            "pl",
+            &organizer_cookie,
+            format!("op=join&id={tournament}&deck={organizer_deck}&_csrf={organizer_csrf}")
+        )
+        .await?,
+        StatusCode::SEE_OTHER,
+    );
+    let disabled = app(Flags::default());
+    for (lang, label) in [("en", "Join a tournament"), ("pl", "Dołącz do turnieju")] {
+        let path = format!("/{lang}/collection-pvp");
+        let page = get(&initial_app, &path).await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(page.into_body(), 65536).await?.to_vec())?;
+        assert!(html.contains(label));
+        assert_eq!(get(&disabled, &path).await?.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            join(&disabled, lang, tournament, entrant_deck_a).await?,
+            StatusCode::NOT_FOUND
+        );
+    }
+    for (form, status) in [
+        (
+            format!("op=join&id={tournament}&deck={entrant_deck_a}"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            format!("op=join&id={tournament}&deck=bad-id&_csrf={csrf}"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (join_form(tournament, organizer_deck), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(post(&initial_app, "en", &cookie, form).await?, status);
+    }
+    drop(initial_app);
+
+    activate(world_b).await?;
+    let entrant_deck_b = deck(entrant, card_b).await?;
+    let restarted_app = app(flags);
+    let original = vec![(
+        organizer,
+        json!({"character":null,"world":world_a,"cards":[card_a]}),
+    )];
+    for lang in ["en", "pl"] {
+        let page = get(&restarted_app, &format!("/{lang}/collection-pvp")).await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(page.into_body(), 65536).await?.to_vec())?;
+        assert!(html.contains(&format!(r#"data-tournament="{tournament}""#)));
+        assert!(html.contains("1 / 2"));
+        assert!(!html.contains(r#"name="op" value="join""#));
+        let status = join(&restarted_app, lang, tournament, entrant_deck_b).await?;
+        let entries: Vec<(Uuid, Value)> = sqlx::query_as(
+            "SELECT account_id,deck FROM collection_pvp_entries WHERE tournament_id=$1 ORDER BY account_id",
+        )
+        .bind(tournament)
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(
+            (status, &entries),
+            (StatusCode::FORBIDDEN, &original),
+            "stale {lang} Join"
+        );
+    }
+    let standings = format!("/en/collection-pvp?standings={tournament}");
+    assert_eq!(
+        get(&restarted_app, &standings).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let (_, session) = cookie.split_once('=').ok_or("missing session value")?;
+    sqlx::query(
+        "UPDATE web_sessions SET sudo_until=now()+interval '5 minutes' WHERE account_id=$1",
+    )
+    .bind(entrant)
+    .execute(&pool)
+    .await?;
+    let export = async || -> std::result::Result<Value, Box<dyn std::error::Error>> {
+        let body = stream_download(&pool, &ExportConfig { enabled: true }, session)
+            .await
+            .map_err(|status| status.to_string())?;
+        Ok(serde_json::from_slice(&to_bytes(body, 65536).await?)?)
+    };
+    assert_eq!(export().await?["collection_pvp_entries"], json!([]));
+
+    let current_tournament = service.create_tournament(organizer, 2).await?;
+    for status in [StatusCode::SEE_OTHER, StatusCode::FORBIDDEN] {
+        assert_eq!(
+            join(&restarted_app, "en", current_tournament, entrant_deck_b).await?,
+            status,
+        );
+    }
+    let exported = export().await?;
+    let exported_entries = exported["collection_pvp_entries"]
+        .as_array()
+        .ok_or("missing exported entries")?;
+    assert_eq!(exported_entries.len(), 1);
+    assert_eq!(
+        exported_entries[0]["tournament_id"],
+        json!(current_tournament)
+    );
+    assert_eq!(exported_entries[0]["deck"]["world"], json!(world_b));
+
+    let world = WorldStore::new(pool.clone(), WorldOptions { enabled: true });
+    assert_eq!(world.rollback().await?, world_a);
+    assert_eq!(
+        join(&restarted_app, "pl", tournament, entrant_deck_a).await?,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        post(
+            &restarted_app,
+            "en",
+            &organizer_cookie,
+            format!("op=start&id={tournament}&_csrf={organizer_csrf}")
+        )
+        .await?,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        get(&restarted_app, &standings).await?.status(),
+        StatusCode::OK
+    );
+    let fixture: (Value, Value) = sqlx::query_as(
+        "SELECT left_deck,right_deck FROM collection_pvp_battles WHERE tournament_id=$1 AND status='active'",
+    ).bind(tournament).fetch_one(&pool).await?;
+    assert_eq!(fixture.0["world"], json!(world_a));
+    assert_eq!(fixture.1["world"], json!(world_a));
+    cleanup(pool).await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn postgres_published_cards_fund_a_qualifying_tournament()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
-    use crate::collection;
     use oteryn_wallet::{Ledger, WalletFlags, wire::DatabasePolicy};
-    use oteryn_world::{WorldOptions, WorldStore};
 
     let Some(pool) = database().await? else {
         return Ok(());
     };
     let left = account(&pool).await?;
     let right = account(&pool).await?;
-    let world = Uuid::now_v7();
-    let card = Uuid::now_v7();
+    let (world, card) = seed_rat(&pool, "a").await?;
     let set = Uuid::now_v7();
     let bad_set = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO world_versions(id,source_commit,status) VALUES($1,repeat('a',40),'ready')",
-    )
-    .bind(world)
-    .execute(&pool)
-    .await?;
     sqlx::query("UPDATE world_active_version SET version_id=$1 WHERE singleton")
         .bind(world)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO world_entities(version_id,kind,key,data,publishable) VALUES($1,'Creature','rat',$2,true)")
-        .bind(world).bind(json!({
-            "definition":{"identity":{"family":"Creature","key":"rat"},"client_projection":"ClientSafe"},
-            "authoring":{"profile":{"details":{"display_name":"Rat","bestiary":{}}}}
-        })).execute(&pool).await?;
-    sqlx::query("INSERT INTO world_visibility(kind,key,allowed) VALUES('Creature','rat',true)")
-        .execute(&pool)
-        .await?;
-    sqlx::query("INSERT INTO collection_cards(id,definition,sprite) VALUES($1,$2,decode('01','hex'))")
-        .bind(card).bind(json!({
-            "id":card,"world_version":world,"kind":"Creature","key":"rat","race_key":"rat",
-            "race_revision":"1","final_kill_threshold":1,"name":{"en":"Rat","pl":"Szczur"},"appearance_id":1
-        })).execute(&pool).await?;
     for (sku, contents) in [
         (set, json!({card.to_string():2})),
         (bad_set, json!({"rat":1})),
@@ -819,25 +1101,13 @@ async fn postgres_published_cards_fund_a_qualifying_tournament()
         sqlx::query("INSERT INTO collection_pvp_sets(id,version,price,cards,published) VALUES($1,1,10,$2,true)")
             .bind(sku).bind(contents).execute(&pool).await?;
     }
-    let catalogue = collection::Collection::new(
-        pool.clone(),
-        WorldStore::new(pool.clone(), WorldOptions { enabled: true }),
-        oteryn_playerdata::progress::ProgressStore::new(
-            pool.clone(),
-            Default::default(),
-            Vec::new(),
-        ),
-        collection::Flags { collection: true },
-        None,
-    );
-    let collection = PlatformCollection::new(catalogue, true);
     let service = Service::new(
         pool.clone(),
         Flags {
             pvp: true,
             sets: true,
         },
-        collection,
+        platform_collection(&pool),
         platform::payment(pool.clone(), true),
     );
     let wallet = Ledger::new(

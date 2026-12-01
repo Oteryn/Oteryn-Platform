@@ -448,6 +448,11 @@ impl<C: Collection, P: SetPayment> Service<C, P> {
         }
         let snapshot = self.collection.deck(&mut tx, actor, deck).await?;
         validate_snapshot(&snapshot)?;
+        if self.collection.catalogue_required()
+            && Self::tournament_catalogue_rotated(&mut tx, tournament).await?
+        {
+            return Err(Error::Refused);
+        }
         let added = sqlx::query("INSERT INTO collection_pvp_entries(tournament_id,account_id,deck) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
             .bind(tournament).bind(actor).bind(snapshot).execute(&mut *tx).await?.rows_affected();
         if added != 1 {
@@ -505,6 +510,28 @@ impl<C: Collection, P: SetPayment> Service<C, P> {
         tx.commit().await?;
         Ok(())
     }
+    // Callers hold the tournament row lock before checking its pinned entries.
+    async fn tournament_catalogue_rotated(
+        conn: &mut PgConnection,
+        tournament: Uuid,
+    ) -> Result<bool> {
+        // Retain the active pointer until commit, including across a concurrent rollback.
+        let current: Option<Uuid> = sqlx::query_scalar(
+            "SELECT version_id FROM world_active_version WHERE singleton FOR SHARE",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM collection_pvp_entries e WHERE e.tournament_id=$1
+             AND CASE WHEN pg_input_is_valid(e.deck->>'world','uuid')
+                      THEN (e.deck->>'world')::uuid <> $2 END)",
+        )
+        .bind(tournament)
+        .bind(current.ok_or(Error::Refused)?)
+        .fetch_one(conn)
+        .await?)
+    }
+
     /// Close an unfinished tournament whose pinned catalogue is no longer active.
     async fn cancel_rotated_tournament(&self, actor: Uuid, tournament: Uuid) -> Result<()> {
         self.enabled()?;
@@ -519,25 +546,7 @@ impl<C: Collection, P: SetPayment> Service<C, P> {
         .bind(actor)
         .fetch_optional(&mut *tx)
         .await?;
-        if open.is_none() {
-            return Err(Error::Refused);
-        }
-        // Retain the active pointer until commit, including across a concurrent rollback.
-        let current: Option<Uuid> = sqlx::query_scalar(
-            "SELECT version_id FROM world_active_version WHERE singleton FOR SHARE",
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        let rotated: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM collection_pvp_entries e WHERE e.tournament_id=$1
-             AND CASE WHEN pg_input_is_valid(e.deck->>'world','uuid')
-                      THEN (e.deck->>'world')::uuid <> $2 END)",
-        )
-        .bind(tournament)
-        .bind(current.ok_or(Error::Refused)?)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !rotated {
+        if open.is_none() || !Self::tournament_catalogue_rotated(&mut tx, tournament).await? {
             return Err(Error::Refused);
         }
         // Discard unfinished state, including any hidden submitted move. Completed
