@@ -975,19 +975,14 @@ mod browser_configuration_tests {
             .ok_or("missing listener boundary")?;
         assert!(serve.contains("operator_publication::mount(app, db.clone())?"));
         let routes = include_str!("operator_publication.rs");
-        for (factory, permission) in [
-            (
-                "puzzles::configured_publication_router",
-                "Permission::PublishWiki",
-            ),
-            (
-                "fixed_sets::configured_operator_routes",
-                "Permission::ActivateStoreCatalog",
-            ),
-        ] {
-            assert!(routes.contains(factory));
-            assert!(routes.contains(permission));
-        }
+        assert!(routes.contains("operator_routes::mount_configured(app, pool.clone(), &lookup)?"));
+        assert!(routes.contains("fixed_sets::configured_operator_routes"));
+        assert!(routes.contains("Permission::ActivateStoreCatalog"));
+        assert!(routes.contains("operator_routes::mount(app, pool, None, fixed_sets, &lookup)"));
+        let puzzles = include_str!("operator_routes.rs");
+        assert!(puzzles.contains("const PUZZLE_PERMISSION: Permission = Permission::PublishWiki"));
+        assert!(puzzles.contains("puzzles::publication_router"));
+        assert!(puzzles.contains("mount(app, pool, puzzles, None, lookup)"));
         Ok(())
     }
 }
