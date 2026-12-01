@@ -23,6 +23,14 @@ fn input_boundaries() {
     assert!(!text("en", "unavailable").is_empty());
 }
 async fn pages_database() -> Result<Option<(PgPool, PgPool, String)>, Box<dyn std::error::Error>> {
+    let database = pages_schema().await?;
+    if let Some((_, pool, _)) = &database {
+        oteryn_db::migrate(pool).await?;
+    }
+    Ok(database)
+}
+
+async fn pages_schema() -> Result<Option<(PgPool, PgPool, String)>, Box<dyn std::error::Error>> {
     let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
         eprintln!("skipping PostgreSQL pages test: PORTAL_TEST_DATABASE_URL unset");
         return Ok(None);
@@ -43,7 +51,6 @@ async fn pages_database() -> Result<Option<(PgPool, PgPool, String)>, Box<dyn st
         })
         .connect(&url)
         .await?;
-    oteryn_db::migrate(&pool).await?;
     Ok(Some((root, pool, schema)))
 }
 async fn drop_pages_schema(root: PgPool, pool: PgPool, schema: &str) -> Result<(), sqlx::Error> {
@@ -60,7 +67,14 @@ async fn faq_lists_only_current_published_editions() -> Result<(), Box<dyn std::
     let (root, pool, schema) = pages_database()
         .await?
         .ok_or("PORTAL_TEST_DATABASE_URL is required for the FAQ test")?;
-    let app = router(pool.clone());
+    let app = router_with_actions(
+        pool.clone(),
+        PublicActions {
+            tickets: true,
+            worlds: true,
+            password_reset: true,
+        },
+    );
     let visit = async |path: String, expected| {
         let response = app
             .clone()
@@ -390,10 +404,11 @@ Updated English source",
     let translated: i64 = sqlx::query_scalar("SELECT count(*) FROM editorial_pages e JOIN pages p ON p.id=e.page_id WHERE p.slug=$1 AND e.locale='pl'").bind(&slug).fetch_one(&pool).await?;
     assert_eq!(translated, 0);
     persist_current(&pool, &auth, ctx, &slug, "en", &form).await?;
-    let app = router_with_support(
+    let app = router_with_actions(
         pool.clone(),
-        SupportActions {
+        PublicActions {
             tickets: true,
+            worlds: true,
             password_reset: true,
         },
     );
@@ -1490,6 +1505,202 @@ async fn paired_page_window_requires_current_editions_and_editor_permission()
 }
 
 #[tokio::test]
+async fn onboarding_actions_follow_the_mounted_features() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (root, pool, schema) = pages_database().await?.ok_or("test database required")?;
+    let disabled = router_with_actions(pool.clone(), PublicActions::default());
+    let enabled = router_with_actions(
+        pool.clone(),
+        PublicActions {
+            tickets: true,
+            worlds: true,
+            password_reset: true,
+        },
+    );
+    let get = async |app: &Router, path: &str| {
+        let response = app
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        Ok::<_, Box<dyn std::error::Error>>(String::from_utf8(
+            to_bytes(response.into_body(), 100000).await?.to_vec(),
+        )?)
+    };
+    for lang in ["en", "pl"] {
+        for (route, action, safe) in [
+            ("help", "support/tickets/create", "support/report-a-bug"),
+            ("support", "support/tickets/create", "support/report-a-bug"),
+            ("support/report-a-bug", "support/tickets/create", "support"),
+            ("server-information", "worlds", "start"),
+            ("faq/ticket-replies", "support/tickets", "faq"),
+        ] {
+            let path = format!("/{lang}/{route}");
+            let action = format!("href=\"/{lang}/{action}\"");
+            let safe = format!("href=\"/{lang}/{safe}\"");
+            let html = get(&disabled, &path).await?;
+            assert!(!html.contains(&action));
+            assert!(html.contains(&safe));
+            assert!(get(&enabled, &path).await?.contains(&action));
+        }
+        let support = get(&disabled, &format!("/{lang}/support")).await?;
+        assert!(!support.contains(&format!("/{lang}/support/tickets")));
+        assert!(!support.contains(&format!("/{lang}/forgot-password")));
+        assert!(!support.contains(&text(lang, "help-tickets")));
+    }
+
+    sqlx::query(
+        "UPDATE editorial_pages SET published_at=NULL
+                 WHERE page_id=(SELECT id FROM pages WHERE slug='support')",
+    )
+    .execute(&pool)
+    .await?;
+    for lang in ["en", "pl"] {
+        let path = format!("/{lang}/help");
+        let with_actions = get(&enabled, &path).await?;
+        let without_actions = get(&disabled, &path).await?;
+        for route in ["support/tickets/create", "forgot-password"] {
+            let href = format!("href=\"/{lang}/{route}\"");
+            assert!(with_actions.contains(&href));
+            assert!(!without_actions.contains(&href));
+        }
+    }
+    drop_pages_schema(root, pool, &schema).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn seeded_editorial_editions_can_be_restored_as_drafts()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = pages_schema().await?.ok_or("test database required")?;
+    let slug = "getting-started";
+    let before_backfill = sqlx::migrate::Migrator::with_migrations(
+        oteryn_db::MIGRATOR
+            .iter()
+            .filter(|migration| migration.version < 20261203130000)
+            .cloned()
+            .collect(),
+    );
+    before_backfill.run(&pool).await?;
+    let missing: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM editorial_pages e JOIN pages p ON p.id=e.page_id
+         WHERE p.slug=$1 AND e.published_at IS NOT NULL AND NOT EXISTS (
+             SELECT 1 FROM editorial_revisions r WHERE r.kind='page'
+             AND r.object_key=p.slug AND r.locale=e.locale
+         )",
+    )
+    .bind(slug)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(missing, 2);
+    oteryn_db::migrate(&pool).await?;
+    let actor = legal_operator(&pool, "content_editor").await?;
+    let staff = staff_router(
+        pool.clone(),
+        oteryn_admin::web::PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        Identity(actor),
+        oteryn_admin::web::PortalIdentity::configured(pool.clone()),
+    );
+    let initial = staff
+        .clone()
+        .oneshot(
+            Request::get(format!("/admin/pages/{slug}/en"))
+                .header(header::HOST, "staff.test")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(initial.status(), StatusCode::OK);
+    let cookie = initial.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("missing cookie")?
+        .to_owned();
+    let html = String::from_utf8(to_bytes(initial.into_body(), 200000).await?.to_vec())?;
+    let csrf = page_hidden(&html, "_csrf")?;
+    crate::test_staff::browser(&pool, actor, &cookie).await?;
+    let context = oteryn_admin::rbac::CheckContext {
+        mfa_verified: true,
+        session_proof: Some(crate::test_staff::proof(&pool, actor).await?),
+        ..oteryn_admin::rbac::CheckContext::new(actor)
+    };
+    let auth = oteryn_admin::rbac::MutationAuthorization::new(std::sync::Arc::new(
+        oteryn_admin::rbac::Authorizer::new(
+            pool.clone(),
+            oteryn_admin::web::PortalIdentity::configured(pool.clone()),
+        ),
+    ));
+    let replacement = PageForm {
+        title: "Replacement".into(),
+        body: "Replacement body".into(),
+        action: "save".into(),
+        ..Default::default()
+    };
+    for locale in ["en", "pl"] {
+        let current = || async {
+            sqlx::query_as::<_, (String, String, String, bool)>(
+                "SELECT title,body,updated_at::text,published_at IS NOT NULL
+                   FROM editorial_pages WHERE page_id=(SELECT id FROM pages WHERE slug=$1) AND locale=$2",
+            ).bind(slug).bind(locale).fetch_one(&pool).await
+        };
+        let (seed_title, seed_body, _, published) = current().await?;
+        assert!(published);
+        persist_current(&pool, &auth, context, slug, locale, &replacement).await?;
+        let baseline: i64 = sqlx::query_scalar(
+            "SELECT id FROM editorial_revisions
+             WHERE kind='page' AND object_key=$1 AND locale=$2 AND baseline",
+        )
+        .bind(slug)
+        .bind(locale)
+        .fetch_one(&pool)
+        .await?;
+        let history = format!("/admin/pages/{slug}/{locale}/revisions");
+        let picker = staff
+            .clone()
+            .oneshot(
+                Request::get(&history)
+                    .header(header::HOST, "staff.test")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(picker.status(), StatusCode::OK);
+        let restore = format!("{history}/{baseline}/restore");
+        let html = String::from_utf8(to_bytes(picker.into_body(), 200000).await?.to_vec())?;
+        assert!(html.contains(&format!("action=\"{restore}\"")));
+        let revision = current().await?.2.replace('+', "%2B").replace(' ', "%20");
+        let reviewed: i64 = sqlx::query_scalar(
+            "SELECT revision FROM editorial_pages
+             WHERE page_id=(SELECT id FROM pages WHERE slug=$1) AND locale='en'",
+        )
+        .bind(slug)
+        .fetch_one(&pool)
+        .await?;
+        for (token, expected) in [
+            ("invalid", StatusCode::FORBIDDEN),
+            (csrf.as_str(), StatusCode::SEE_OTHER),
+        ] {
+            let response = staff.clone().oneshot(Request::post(&restore)
+                .header(header::HOST, "staff.test")
+                .header(header::ORIGIN, "https://staff.test")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("_csrf={token}&expected_revision={revision}&reviewed_source_revision={reviewed}")))?).await?;
+            assert_eq!(response.status(), expected);
+        }
+        let (title, body, _, published) = current().await?;
+        assert_eq!((title, body), (seed_title, seed_body));
+        assert!(!published);
+    }
+    drop_pages_schema(root, pool, &schema).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn unpublished_support_lists_only_mounted_actions() -> Result<(), Box<dyn std::error::Error>>
 {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
@@ -1500,11 +1711,12 @@ async fn unpublished_support_lists_only_mounted_actions() -> Result<(), Box<dyn 
         for (tickets, password_reset) in
             [(true, true), (true, false), (false, true), (false, false)]
         {
-            let app = router_with_support(
+            let app = router_with_actions(
                 pool.clone(),
-                SupportActions {
+                PublicActions {
                     tickets,
                     password_reset,
+                    ..PublicActions::default()
                 },
             );
             for path in ["help", "support", "support/report-a-bug"] {

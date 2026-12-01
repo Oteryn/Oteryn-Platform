@@ -106,6 +106,21 @@ impl EntityState {
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE),
         }
     }
+
+    async fn delivery_link(&self, lang: &str, kind: &str, entity: &Entity) -> Option<String> {
+        if !self.delivery {
+            return None;
+        }
+        let link = oteryn_atlas::delivery::wiki_map_link(lang, kind, &entity.key).ok()?;
+        // Delivery reads the legacy world publication and its own visibility cut.
+        let target = self
+            .world
+            .get_entity(&entity.kind, &entity.key)
+            .await
+            .ok()??;
+        (target.version_id == entity.version_id)
+            .then(|| format!("{link}&version={}", target.version_id))
+    }
 }
 /// Mounts entity routes and extends the existing home/search without replacing T13 routes.
 pub fn mount(app: Router, state: EntityState) -> Router {
@@ -612,7 +627,7 @@ async fn dispatch_listing(
 #[derive(Template)]
 #[template(path = "wiki/entity.html", config = "wiki_askama.toml")]
 struct Detail {
-    map_link: String,
+    delivery_link: Option<String>,
     lang: &'static str,
     title: String,
     kind: String,
@@ -626,6 +641,14 @@ struct Detail {
 impl Detail {
     fn t(&self, key: &str) -> String {
         t(self.lang, key)
+    }
+
+    fn delivery_label(&self) -> String {
+        self.t(if self.kind == "creatures" {
+            "creature-loot"
+        } else {
+            "item-sources"
+        })
     }
 }
 async fn detail(
@@ -707,7 +730,8 @@ async fn detail(
         Ok([source]) => domain::render(source),
         _ => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
     };
-    // Recheck after editorial I/O, so a world switch or visibility denial cannot mix versions.
+    let delivery_link = state.delivery_link(lang, kind, &entity).await;
+    // Recheck after editorial and delivery I/O so a world switch or visibility denial cannot mix versions.
     match state.get_entity(world_kind(kind), key).await {
         Ok(Some(current)) if current.version_id == entity.version_id => {}
         Ok(None) => return error(StatusCode::NOT_FOUND, lang),
@@ -721,11 +745,7 @@ async fn detail(
         key: key.into(),
         version: entity.version_id.to_string(),
         classification: scalar(body(&entity), "classification").into(),
-        map_link: if state.delivery {
-            oteryn_atlas::delivery::wiki_map_link(lang, kind, key).unwrap_or_default()
-        } else {
-            String::new()
-        },
+        delivery_link,
         facts,
         editorial,
     })

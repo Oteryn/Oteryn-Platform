@@ -553,10 +553,38 @@ impl PublicRepository {
         Self { pool }
     }
     pub async fn article(&self, locale: &str, slug: &str) -> Result<Translation, Error> {
+        self.article_with_alternate(locale, slug)
+            .await
+            .map(|(article, _)| article)
+    }
+    pub(crate) async fn article_with_alternate(
+        &self,
+        locale: &str,
+        slug: &str,
+    ) -> Result<(Translation, Option<String>), Error> {
         if !matches!(locale, "pl" | "en") || !domain::slug(slug) {
             return Err(Error::NotFound);
         }
-        sqlx::query_as("SELECT r.locale,r.title,r.slug,r.summary,r.markdown FROM wiki_revisions r JOIN wiki_guides g ON g.id=r.guide_id AND g.revision_version=r.version WHERE g.status='published' AND g.published_at<=now() AND r.locale=$1 AND r.slug=$2").bind(locale).bind(slug).fetch_optional(&self.pool).await?.ok_or(Error::NotFound)
+        #[derive(sqlx::FromRow)]
+        struct Edition {
+            #[sqlx(flatten)]
+            article: Translation,
+            alternate_slug: Option<String>,
+        }
+        let edition: Edition = sqlx::query_as(
+            "SELECT r.locale,r.title,r.slug,r.summary,r.markdown,a.slug AS alternate_slug
+             FROM wiki_revisions r
+             JOIN wiki_guides g ON g.id=r.guide_id AND g.revision_version=r.version
+             LEFT JOIN wiki_revisions a ON a.guide_id=r.guide_id AND a.version=r.version
+               AND a.locale=CASE r.locale WHEN 'en' THEN 'pl' ELSE 'en' END
+             WHERE g.status='published' AND g.published_at<=now() AND r.locale=$1 AND r.slug=$2",
+        )
+        .bind(locale)
+        .bind(slug)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(Error::NotFound)?;
+        Ok((edition.article, edition.alternate_slug))
     }
     pub async fn search(
         &self,
