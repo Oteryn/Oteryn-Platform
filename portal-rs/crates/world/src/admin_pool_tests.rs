@@ -102,6 +102,7 @@ fn form(version: Uuid) -> ChangeForm {
     ChangeForm {
         action: "visibility".into(),
         version,
+        rollback_revision: 0,
         kind: Some("monster".into()),
         key: Some("dragon".into()),
         allowed: Some("true".into()),

@@ -65,6 +65,16 @@ async fn read_observed(
     publish: bool,
     observed: &mut Option<review::Cut>,
 ) -> Result<String> {
+    // Observe the cut before checking for a retained publication. If another
+    // worker publishes between these reads, either the cache hit or the
+    // equivalent-publication check can finish this refresh without the producer.
+    if publish && observed.is_none() {
+        *observed = Some(
+            review::cut(db, false)
+                .await
+                .map_err(|_| Error::Unavailable)?,
+        );
+    }
     if publish {
         // Match CatalogStore's publication and source fences in the same read
         // that selects the retained bytes.
@@ -106,13 +116,6 @@ async fn read_observed(
             .await
             .map_err(|_| Error::Unavailable)?;
         }
-    }
-    if publish && observed.is_none() {
-        *observed = Some(
-            review::cut(db, false)
-                .await
-                .map_err(|_| Error::Unavailable)?,
-        );
     }
     let pin = review::Pin::from(source);
     let authorized = match observed.as_ref() {

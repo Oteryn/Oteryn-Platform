@@ -44,6 +44,7 @@ importing = Importing
 ready = Ready
 failed = Failed
 rollback = Roll back to this Wiki snapshot
+restore_configured = Restore configured snapshot
 rollback_paused = Automatic Wiki publication is paused while an operator selection is active.
 
 review = Compare with active snapshot

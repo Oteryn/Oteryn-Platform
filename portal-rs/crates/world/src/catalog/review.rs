@@ -17,13 +17,28 @@ pub(crate) fn valid_snapshot_id(id: &str) -> bool {
 pub(crate) struct Cut {
     pub active: Option<String>,
     pub configured: Option<String>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub rollback_revision: i64,
+    #[serde(skip)]
+    pub rollback_selected: bool,
+}
+impl Cut {
+    pub(crate) fn can_authorize(&self, snapshot_id: &str) -> bool {
+        self.active.as_deref() != Some(snapshot_id)
+            && !(self.rollback_selected && self.configured.as_deref() == Some(snapshot_id))
+    }
+}
+fn is_zero(revision: &i64) -> bool {
+    *revision == 0
 }
 pub(crate) async fn cut<'e>(db: impl PgExecutor<'e>, lock: bool) -> Result<Cut, sqlx::Error> {
     let query = if lock {
-        "SELECT snapshot_id AS active, configured_snapshot_id AS configured
+        "SELECT snapshot_id AS active, configured_snapshot_id AS configured,
+                rollback_revision, rollback_selected
          FROM world_catalog_publication WHERE singleton FOR UPDATE"
     } else {
-        "SELECT snapshot_id AS active, configured_snapshot_id AS configured
+        "SELECT snapshot_id AS active, configured_snapshot_id AS configured,
+                rollback_revision, rollback_selected
          FROM world_catalog_publication WHERE singleton"
     };
     sqlx::query_as(query).fetch_one(db).await

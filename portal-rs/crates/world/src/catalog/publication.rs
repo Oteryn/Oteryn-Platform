@@ -133,16 +133,9 @@ impl Candidate {
         let current_cut = review::cut(&mut *tx, true)
             .await
             .map_err(|_| Error::Unavailable)?;
-        // The row is locked above. An operator rollback selection pauses automatic
-        // publication: only the retained configured pin is accepted, unpublished.
-        let operator_selected: bool = sqlx::query_scalar(
-            "SELECT rollback_selected AND snapshot_id IS NOT NULL
-             FROM world_catalog_publication WHERE singleton",
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|_| Error::Unavailable)?;
-        if operator_selected {
+        // Only a matching staff approval may move publication forward while paused.
+        // The trusted projection API still leaves the operator's selection in place.
+        if observed.is_none() && current_cut.rollback_selected && current_cut.active.is_some() {
             return if current_cut.configured.as_deref() == Some(self.snapshot_id()) {
                 Ok(())
             } else {
@@ -152,12 +145,16 @@ impl Candidate {
         let pin = review::Pin::from(self);
         let approval = if let Some(observed) = observed {
             if &current_cut != observed {
-                if current_cut.active.as_deref() == Some(self.snapshot_id())
+                if current_cut.rollback_revision == observed.rollback_revision
+                    && current_cut.active.as_deref() == Some(self.snapshot_id())
                     && current_cut.configured.as_deref() == Some(self.snapshot_id())
                 {
                     // An equivalent authorized refresh already committed.
                     return Ok(());
                 }
+                return Err(Error::ProvenanceConflict);
+            }
+            if !current_cut.can_authorize(self.snapshot_id()) {
                 return Err(Error::ProvenanceConflict);
             }
             let approval = review::approval(&mut *tx, &pin, observed)
@@ -296,6 +293,13 @@ impl Candidate {
     }
 }
 
+#[derive(PartialEq, Eq, sqlx::FromRow)]
+pub(crate) struct RollbackTarget {
+    pub snapshot_id: String,
+    pub revision: i64,
+    pub restores_configured: bool,
+}
+
 #[derive(sqlx::FromRow)]
 struct RetainedSnapshot {
     artifact: Vec<u8>,
@@ -338,9 +342,11 @@ impl CatalogStore {
         db: impl PgExecutor<'e>,
         source: &Source,
         version: Uuid,
-    ) -> Result<Option<String>> {
-        sqlx::query_scalar(
-            "SELECT c.snapshot_id FROM world_catalog_versions v
+    ) -> Result<Option<RollbackTarget>> {
+        sqlx::query_as(
+            "SELECT c.snapshot_id, p.rollback_revision AS revision,
+                    c.snapshot_id=pinned.snapshot_id AS restores_configured
+             FROM world_catalog_versions v
              JOIN world_versions w ON w.id=v.version_id
              JOIN world_catalog_candidates c USING(snapshot_id)
              JOIN world_catalog_publication p ON p.singleton
@@ -348,7 +354,9 @@ impl CatalogStore {
                ON pinned.snapshot_id=COALESCE(p.configured_snapshot_id,p.snapshot_id)
              WHERE pinned.snapshot_id=$1 AND pinned.artifact_sha256=$2 AND pinned.source_revision=$3
                AND pinned.authority_epoch=$4 AND pinned.ruleset_id=$5 AND pinned.content_profile_id=$6
-               AND v.version_id=$7 AND w.status='ready' AND c.snapshot_id<>p.snapshot_id
+               AND v.version_id=$7 AND w.status='ready'
+               AND (c.snapshot_id<>p.snapshot_id
+                    OR (p.rollback_selected AND c.snapshot_id=pinned.snapshot_id))
                AND (p.rollback_selected OR p.snapshot_id=pinned.snapshot_id)
                AND c.authority_epoch=p.authority_epoch
                AND (c.authority_epoch,c.ruleset_id,c.content_profile_id)

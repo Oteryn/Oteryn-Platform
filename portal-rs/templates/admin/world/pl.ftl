@@ -44,6 +44,7 @@ importing = Importowanie
 ready = Gotowa
 failed = Nieudana
 rollback = Przywróć tę migawkę wiki
+restore_configured = Przywróć skonfigurowaną migawkę
 rollback_paused = Automatyczna publikacja wiki jest wstrzymana, gdy obowiązuje wybór operatora.
 
 review = Porównaj z aktywną migawką
