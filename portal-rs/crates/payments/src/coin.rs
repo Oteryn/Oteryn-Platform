@@ -31,13 +31,24 @@ pub fn checkout_path(order: Uuid) -> String {
     format!("{CHECKOUT_PATH}{order}")
 }
 
-/// Whether a stored post-login target is exactly a checkout path with a
-/// canonical order ID (no query, fragment, host or extra segment).
+/// Validate a same-origin checkout continuation with only canonical query values.
 pub fn is_checkout_return(target: &str) -> bool {
-    target
-        .strip_prefix(CHECKOUT_PATH)
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    path.strip_prefix(CHECKOUT_PATH)
         .and_then(canonical_id)
-        .is_some_and(|order| checkout_path(order) == target)
+        .is_some()
+        && match query {
+            "" => path == target,
+            "lang=en"
+            | "lang=pl"
+            | "stripe_return=success"
+            | "stripe_return=cancel"
+            | "lang=en&stripe_return=success"
+            | "lang=en&stripe_return=cancel"
+            | "lang=pl&stripe_return=success"
+            | "lang=pl&stripe_return=cancel" => true,
+            _ => false,
+        }
 }
 
 /// Canonical lower-case UUIDv7 text only; anything else is refused.
@@ -65,6 +76,11 @@ impl Price {
     }
     /// Integer division with zero-padded fractional digits; no floating point.
     pub fn display(&self) -> String {
+        self.display_in("en")
+    }
+
+    pub(crate) fn display_in(&self, language: &str) -> String {
+        let separator = if language == "pl" { ',' } else { '.' };
         let scale = 10_i64.pow(u32::from(self.exponent));
         let whole = self.minor_units / scale;
         if self.exponent == 0 {
@@ -72,7 +88,7 @@ impl Price {
         }
         let fraction = self.minor_units % scale;
         let width = usize::from(self.exponent);
-        format!("{whole}.{fraction:0width$} {}", self.currency)
+        format!("{whole}{separator}{fraction:0width$} {}", self.currency)
     }
 }
 

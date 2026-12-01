@@ -471,8 +471,8 @@ mod tests;
 const LOGIN_FAILED: SessionKey<bool> = SessionKey::new("login_failed");
 const RETURN: SessionKey<Option<String>> = SessionKey::new(login::RETURN_KEY);
 /// The stored post-login target, read and cleared once a login has succeeded.
-/// Only the native OAuth authorize route and the exact coin checkout path are
-/// accepted; anything else (absent, malformed, another origin) yields `None`.
+/// Accept the native OAuth authorize route or a canonical coin checkout
+/// continuation with validated language and provider return mode.
 pub(crate) async fn take_return(session: &BrowserSession) -> Result<Option<String>, sqlx::Error> {
     let Some(target) = session.get(RETURN).await?.flatten() else {
         return Ok(None);

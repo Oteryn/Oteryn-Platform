@@ -456,9 +456,18 @@ async fn postgres_configured_purchase_flag_controls_offer_form() -> TestResult {
         .await?;
     let (cookie, _) = session(&db.pool, buyer).await?;
 
-    for purchase_flag in [None, Some("false"), Some("true")] {
+    for (purchase_flag, delivery_flag) in [
+        (None, "true"),
+        (Some("false"), "true"),
+        (Some("true"), "false"),
+        (Some("true"), "true"),
+    ] {
         let app = configured_router_from_lookup(db.pool.clone(), None, |key| match key {
             "OTERYN_SHOP_ENABLED" => Some("true".into()),
+            "OTERYN_ENV" => Some("testing".into()),
+            "PRODUCTS_ENTITLEMENTS_STORE_SOURCE_AUTHORITY" => Some("shop-test".into()),
+            "PRODUCTS_ENTITLEMENTS_STORE_MTLS_CLIENT_IDENTITY" => Some("shop-test-peer".into()),
+            "PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED" => Some(delivery_flag.into()),
             "PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED" => purchase_flag.map(str::to_owned),
             _ => None,
         });
@@ -474,7 +483,7 @@ async fn postgres_configured_purchase_flag_controls_offer_form() -> TestResult {
         assert!(html.contains("<h2>premium-time</h2>"));
         assert_eq!(
             html.contains("name=\"offer\" value=\"premium-time\""),
-            purchase_flag == Some("true")
+            purchase_flag == Some("true") && delivery_flag == "true"
         );
     }
     db.close().await
@@ -1692,5 +1701,71 @@ async fn postgres_store_checkout_proof_is_bound_to_browser_channel() -> TestResu
         StatusCode::SEE_OTHER,
     );
     assert_eq!(wallet.balance(buyer).await?.available, 250);
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_sandbox_topup_requires_payments_and_wallet_and_keeps_checkout_status()
+-> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let buyer = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
+                 VALUES($1,'topup-buyer@example.invalid',now(),'unused','active','en')",
+    )
+    .bind(buyer)
+    .execute(&db.pool)
+    .await?;
+    let wallet = domain(db.pool.clone()).wallet;
+    wallet
+        .adjust(Uuid::now_v7(), buyer, 50, Uuid::now_v7(), "fixture")
+        .await?;
+    let (cookie, csrf) = session(&db.pool, buyer).await?;
+    let intent = Uuid::now_v7();
+    let adapter = Arc::new(QuotedCheckout(CheckoutTransferability::Immediate));
+    for (payments, wallet) in [("false", "true"), ("true", "false"), ("true", "true")] {
+        let app =
+            configured_router_from_lookup(
+                db.pool.clone(),
+                Some(adapter.clone()),
+                |key| match key {
+                    "OTERYN_SHOP_ENABLED" | "OTERYN_SHOP_TOP_UPS_ENABLED" => Some("true".into()),
+                    "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.test".into()),
+                    "OTERYN_PAYMENTS_ENABLED" => Some(payments.into()),
+                    "OTERYN_WALLET_ENABLED" => Some(wallet.into()),
+                    _ => None,
+                },
+            );
+        let path = format!("/en/shop/test-checkout/{intent}");
+        let read = app
+            .clone()
+            .oneshot(
+                HttpRequest::get(&path)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(read.status(), StatusCode::OK);
+        let ready = payments == "true" && wallet == "true";
+        assert_eq!(body(read).await?.contains("value=\"pay\""), ready);
+        let response = app
+            .oneshot(post_request(
+                &path,
+                &cookie,
+                format!("_csrf={csrf}&action=pay"),
+            )?)
+            .await?;
+        assert_eq!(
+            response.status(),
+            if ready {
+                StatusCode::SEE_OTHER
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+        );
+    }
     db.close().await
 }

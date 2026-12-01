@@ -17,6 +17,10 @@ struct StripeMock {
     bad_merchant: AtomicBool,
     prevented: AtomicBool,
     unavailable: AtomicBool,
+    fail_charge_continuation: AtomicBool,
+    refuse_charge_restart: AtomicBool,
+    charge_count: usize,
+    repeat_page: bool,
 }
 
 fn charge(id: &str, amount: i64, refunded: i64) -> Value {
@@ -45,7 +49,28 @@ impl Transport for StripeMock {
                     assert!(
                         query.contains_key("created[gte]") && query.contains_key("created[lt]")
                     );
-                    if query.contains_key("starting_after") {
+                    let continued = query.contains_key("starting_after");
+                    if (continued && self.fail_charge_continuation.load(Ordering::Relaxed))
+                        || (!continued && self.refuse_charge_restart.load(Ordering::Relaxed))
+                    {
+                        return Err(Error::Unavailable);
+                    }
+                    if self.charge_count > 0 {
+                        let offset = query.get("starting_after").map_or(0, |cursor| {
+                            cursor
+                                .strip_prefix("ch_bulk_")
+                                .unwrap()
+                                .parse::<usize>()
+                                .unwrap()
+                                + 1
+                        });
+                        let start = if self.repeat_page { 0 } else { offset };
+                        let end = (start + 50).min(self.charge_count);
+                        let rows: Vec<_> = (start..end)
+                            .map(|i| charge(&format!("bulk_{i}"), 499, 0))
+                            .collect();
+                        json!({"data":rows,"has_more":end < self.charge_count})
+                    } else if query.contains_key("starting_after") {
                         assert_eq!(query["starting_after"], "ch_mismatch");
                         list(vec![charge("orphan", 499, 0)])
                     } else {
@@ -358,9 +383,77 @@ async fn pg_matches_and_reports_missing_mismatched_and_unverifiable_records_on_r
     .fetch_one(&pool)
     .await?;
     assert_eq!(prevented, "prevented");
+
+    let interrupted = Window {
+        start: window.start + Duration::hours(3),
+        end: window.end + Duration::hours(3),
+    };
+    mock.fail_charge_continuation.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        job.scan(interrupted).await,
+        Err(Error::Unavailable)
+    ));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM payment_reconciliation_runs")
+            .fetch_one(&pool)
+            .await?,
+        3
+    );
+    mock.fail_charge_continuation
+        .store(false, Ordering::Relaxed);
+    mock.refuse_charge_restart.store(true, Ordering::Relaxed);
+    job.run().await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM payment_reconciliation_runs")
+            .fetch_one(&pool)
+            .await?,
+        4
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM stripe_reconciliation_pages")
+            .fetch_one(&pool)
+            .await?,
+        0
+    );
     pool.close().await;
     sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&root)
         .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconciliation_reads_past_twenty_pages_and_refuses_a_repeated_cursor() -> TestResult {
+    let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
+    let mut provider = StripeProvider {
+        pool,
+        environment: ENVIRONMENT.into(),
+        merchant: Some(MERCHANT.into()),
+        live: false,
+        origin: "https://example.test".into(),
+        key: "sk_test_fixture".into(),
+        webhook_secret: "whsec_fixture".into(),
+        transport: Arc::new(StripeMock {
+            charge_count: 1001,
+            ..StripeMock::default()
+        }),
+    };
+    let end = OffsetDateTime::UNIX_EPOCH + Duration::days(4);
+    let window = Window {
+        start: end - Duration::days(3),
+        end,
+    };
+    let records = provider.list_facts(window, None).await?;
+    assert_eq!(records.keys().filter(|key| key.0 == "charge").count(), 1001);
+    assert!(records.contains_key(&("charge", "ch_bulk_1000".into())));
+    provider.transport = Arc::new(StripeMock {
+        charge_count: 1001,
+        repeat_page: true,
+        ..StripeMock::default()
+    });
+    assert!(matches!(
+        provider.list_facts(window, None).await,
+        Err(Error::Unavailable)
+    ));
     Ok(())
 }

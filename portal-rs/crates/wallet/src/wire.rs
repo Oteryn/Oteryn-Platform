@@ -280,16 +280,18 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
                 return Err(Refusal::InvalidPage.into());
             }
             let key = uuid(parts[1], true)?;
-            if reconciliation_kind(&ledger.pool, key).await?.is_none() {
-                return Err(Refusal::UnknownAccount.into());
-            }
+            let kind = reconciliation_kind(&ledger.pool, key)
+                .await?
+                .ok_or(Refusal::UnknownAccount)?;
             if !ledger.legacy_wire_receipt_visible(key).await? {
                 return Err(Refusal::UnknownAccount.into());
             }
-            let r = ledger
-                .operation(key)
-                .await?
-                .ok_or(Refusal::UnknownAccount)?;
+            let r = if kind == "settlement" {
+                ledger.legacy_settlement_operation(key).await?
+            } else {
+                ledger.operation(key).await?
+            }
+            .ok_or(Refusal::UnknownAccount)?;
             return legacy_receipt(ledger, r).await;
         }
         if parts.len() != 3 || parts[0] != "accounts" {
@@ -486,7 +488,9 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
         }
         "market/settlements" => {
             let b = id(&value, "buyer_account_id", false)?;
-            ledger.coin_account(b).await?;
+            if !replay {
+                ledger.coin_account(b).await?;
+            }
             ledger
                 .settle_wire(
                     key,
