@@ -754,6 +754,141 @@ async fn postgres_weekly_notes_follow_account_lifecycle() -> TestResult {
 }
 
 #[tokio::test]
+async fn postgres_weekly_email_opt_out_without_journal_coverage() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let configured = |reports, mode: Option<&str>, authority: Option<&str>| {
+        http::configured_router_from(db.pool.clone(), |key| match key {
+            "OTERYN_JOURNAL_REPORTS_ENABLED" if reports => Some("true".into()),
+            weekly::DELIVERY_MODE_ENV => mode.map(str::to_owned),
+            "PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY" => authority.map(str::to_owned),
+            _ => None,
+        })
+    };
+    let smtp = configured(true, Some("smtp"), None);
+    let csrf = format!("_csrf={}", "c".repeat(64));
+    let opt_in = format!("{csrf}&enabled=true");
+    let stored = || {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT email_enabled FROM pd_report_preferences WHERE account_id=$1",
+        )
+        .bind(id(1))
+        .fetch_one(&db.pool)
+    };
+    for (lang, label) in [
+        ("en", "Stop weekly report emails"),
+        ("pl", "Zrezygnuj z e-maili z raportem tygodniowym"),
+    ] {
+        let page = format!("/{lang}/account/journal/reports");
+        let email = format!("{page}/email");
+        let action = format!(r#"action="{email}""#);
+        let (status, html) = journal_request(&smtp, &page, "a", None).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!html.contains(&action));
+        for (mode, authority, expected) in [
+            (Some("smtp"), None, StatusCode::SERVICE_UNAVAILABLE),
+            (None, Some("uncovered"), StatusCode::NOT_FOUND),
+        ] {
+            assert_eq!(
+                journal_request(&smtp, &email, "a", Some(&opt_in)).await?.0,
+                StatusCode::NO_CONTENT
+            );
+            // A fresh router sees the stored preference even when delivery is off.
+            let app = configured(true, mode, authority);
+            let (status, html) = journal_request(&app, &page, "a", None).await?;
+            assert_eq!(status, expected);
+            let form = html
+                .split_once(&format!(r#"method="post" {action}"#))
+                .and_then(|(_, tail)| tail.split_once("</form>"))
+                .map(|(form, _)| form)
+                .ok_or("missing outage opt-out form")?;
+            assert!(form.contains(label));
+            assert!(!form.contains(r#"name="enabled""#));
+            let (token, _) = form
+                .split_once(r#"name="_csrf" value=""#)
+                .and_then(|(_, tail)| tail.split_once('"'))
+                .ok_or("missing opt-out CSRF token")?;
+            let opt_out = format!("_csrf={token}");
+
+            let (foreign_status, foreign) = journal_request(&app, &page, "b", None).await?;
+            assert_eq!(foreign_status, expected);
+            assert!(!foreign.contains(label));
+            let foreign_target = format!("{opt_out}&account_id={}", id(1));
+            for (actor, body, status) in [
+                ("a", "_csrf=wrong", StatusCode::FORBIDDEN),
+                ("d", opt_out.as_str(), StatusCode::FORBIDDEN),
+                (
+                    "b",
+                    foreign_target.as_str(),
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                ),
+            ] {
+                assert_eq!(
+                    journal_request(&app, &email, actor, Some(body)).await?.0,
+                    status
+                );
+                assert!(stored().await?);
+            }
+            let disabled = configured(false, Some("smtp"), authority);
+            let (status, html) = journal_request(&disabled, &page, "a", None).await?;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!html.contains(&action));
+            assert_eq!(
+                journal_request(&disabled, &email, "a", Some(&opt_out))
+                    .await?
+                    .0,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert!(stored().await?);
+            for _ in 0..2 {
+                assert_eq!(
+                    journal_request(&app, &email, "a", Some(&opt_out)).await?.0,
+                    StatusCode::NO_CONTENT
+                );
+                assert!(!stored().await?);
+            }
+            let (status, html) = journal_request(&app, &page, "a", None).await?;
+            assert_eq!(status, expected);
+            assert!(!html.contains(label));
+            for format in ["json", "csv", "csv&dataset=drops"] {
+                let (status, body) =
+                    journal_request(&app, &format!("{page}?format={format}"), "a", None).await?;
+                assert_eq!(status, expected);
+                assert!(!body.contains(label));
+            }
+        }
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_weekly_note_report_link_follows_report_flag() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let invalid = format!("_csrf={}&body={}", "c".repeat(64), "x".repeat(4001));
+    for enabled in [false, true] {
+        let app = http::configured_router_from(db.pool.clone(), |key| {
+            (key == "OTERYN_JOURNAL_REPORTS_ENABLED" && enabled).then(|| "true".into())
+        });
+        for lang in ["pl", "en"] {
+            let path = format!("/{lang}/account/journal/reports/weekly-note");
+            for (body, expected) in [
+                (None, StatusCode::OK),
+                (Some(invalid.as_str()), StatusCode::UNPROCESSABLE_ENTITY),
+            ] {
+                let (status, html) = journal_request(&app, &path, "a", body).await?;
+                assert_eq!(status, expected);
+                assert_eq!(html.contains(r#"href="../reports""#), enabled);
+                assert!(html.contains(r#"name="body""#));
+            }
+        }
+    }
+    db.close().await
+}
+
+#[tokio::test]
 async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());
@@ -996,12 +1131,28 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         .execute(&db.pool)
         .await?;
 
+    let email = "/en/account/journal/reports/email";
+    assert_eq!(
+        journal_request(&smtp, email, "a", Some(&opt_in)).await?.0,
+        StatusCode::NO_CONTENT
+    );
     sqlx::query("INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation,acknowledged_at) VALUES($1,'{}','00000000000000000002',now())")
         .bind(id(10)).execute(&db.pool).await?;
     refuse().await?;
+    let (status, html) = journal_request(&app, &report, "a", None).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(html.contains("Stop weekly report emails"));
+    assert_eq!(
+        journal_request(&app, email, "a", Some(&csrf)).await?.0,
+        StatusCode::NO_CONTENT
+    );
     sqlx::query("DELETE FROM character_restore_notices")
         .execute(&db.pool)
         .await?;
+    assert!(!service.email_enabled(id(1)).await?);
+    let (status, html) = journal_request(&app, &report, "a", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!html.contains(r#"action="reports/email""#));
 
     let mut erasure = db.pool.begin().await?;
     crate::store::lock_account(&mut erasure, &id(1).to_string()).await?;

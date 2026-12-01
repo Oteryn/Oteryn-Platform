@@ -114,10 +114,15 @@ async fn report(
     }
     let report = match service.weekly(account, query.week, now()?).await {
         Ok(report) => report,
-        Err(Error::Unavailable) if format == "html" => {
+        Err(error @ (Error::Unavailable | Error::Denied)) if format == "html" => {
+            // Email consent belongs to the signed-in account, independent of G-9 coverage.
+            let subscribed = service.email_enabled(account).await.map_err(status)?;
+            if error == Error::Denied && !subscribed {
+                return Err(status(error));
+            }
             return Ok((
-                StatusCode::SERVICE_UNAVAILABLE,
-                Html(render::unavailable(locale, query.week).map_err(status)?),
+                status(error),
+                Html(render::unavailable(locale, query.week, &token, subscribed).map_err(status)?),
             )
                 .into_response());
         }
@@ -260,6 +265,7 @@ async fn weekly_note(
             &token,
             note.as_ref().map_or("", |note| &note.body),
             false,
+            service.flags.enabled,
         )
         .map_err(status)?,
     ))
@@ -283,8 +289,16 @@ async fn save_weekly_note(
     let body = form.body.replace("\r\n", "\n");
     if let Err(error) = service.save_weekly_note(account, week, &body).await {
         if error == Error::Invalid {
-            let html =
-                render::weekly_note(locale, week, clock, &token, &body, true).map_err(status)?;
+            let html = render::weekly_note(
+                locale,
+                week,
+                clock,
+                &token,
+                &body,
+                true,
+                service.flags.enabled,
+            )
+            .map_err(status)?;
             return Ok((StatusCode::UNPROCESSABLE_ENTITY, Html(html)).into_response());
         }
         return Err(status(error));

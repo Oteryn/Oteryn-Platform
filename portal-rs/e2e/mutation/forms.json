@@ -2544,6 +2544,18 @@
       ]
     },
     {
+      "source": "templates/playerdata/reports/unavailable.html:16",
+      "ordinal": 1,
+      "action": "/{{ lang }}/account/journal/reports/email",
+      "actionVariants": [],
+      "fields": [
+        "_csrf"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
       "source": "templates/playerdata/reports/weekly-note.html:19",
       "ordinal": 1,
       "action": "?week={{ week }}",
@@ -4218,11 +4230,12 @@
         "enabled"
       ],
       "submits": [
+        {},
         {}
       ]
     },
     {
-      "source": "crates/playerdata/src/reports/render.rs:114",
+      "source": "crates/playerdata/src/reports/render.rs:124",
       "ordinal": 1,
       "action": "",
       "actionVariants": [],
@@ -6102,7 +6115,7 @@
       "route": "/{lang}/account/journal/reports/email",
       "sources": [
         {
-          "source": "crates/playerdata/src/reports/http.rs:362",
+          "source": "crates/playerdata/src/reports/http.rs:377",
           "handler": "preference"
         }
       ]
@@ -6112,7 +6125,7 @@
       "route": "/{lang}/account/journal/reports/notes",
       "sources": [
         {
-          "source": "crates/playerdata/src/reports/http.rs:354",
+          "source": "crates/playerdata/src/reports/http.rs:369",
           "handler": "save_note"
         }
       ]
@@ -6122,7 +6135,7 @@
       "route": "/{lang}/account/journal/reports/weekly-note",
       "sources": [
         {
-          "source": "crates/playerdata/src/reports/http.rs:363",
+          "source": "crates/playerdata/src/reports/http.rs:378",
           "handler": "save_weekly_note"
         }
       ]

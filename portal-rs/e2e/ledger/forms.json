@@ -5285,6 +5285,20 @@
     ]
   },
   {
+    "template": "templates/playerdata/reports/unavailable.html",
+    "line": 16,
+    "action": "/{lang}/account/journal/reports/email",
+    "method": "POST",
+    "route_pattern": "/{lang}/account/journal/reports/email",
+    "crate": "playerdata",
+    "fields": [
+      "_csrf"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
     "template": "templates/playerdata/reports/weekly-note.html",
     "line": 19,
     "action": "/{lang}/account/journal/reports/weekly-note",

@@ -150,21 +150,25 @@ pub fn note(locale: Locale, csrf: &str, body: &str) -> Result<String> {
     path = "playerdata/reports/unavailable.html",
     config = "src/hunts.askama.toml"
 )]
-struct Unavailable {
+struct Unavailable<'a> {
     lang: &'static str,
     title: String,
     unavailable: String,
     notes: String,
     week: i64,
+    csrf: &'a str,
+    optout: Option<String>,
 }
 
-pub fn unavailable(locale: Locale, week: i64) -> Result<String> {
+pub fn unavailable(locale: Locale, week: i64, csrf: &str, subscribed: bool) -> Result<String> {
     Unavailable {
         lang: locale.code(),
         title: message(locale, "title")?,
         unavailable: message(locale, "report-unavailable")?,
         notes: message(locale, "weekly-notes")?,
         week,
+        csrf,
+        optout: subscribed.then(|| message(locale, "optout")).transpose()?,
     }
     .render()
     .map_err(|_| Error::Unavailable)
@@ -178,7 +182,7 @@ pub fn unavailable(locale: Locale, week: i64) -> Result<String> {
 struct WeeklyNote<'a> {
     lang: &'static str,
     title: String,
-    reports: String,
+    reports: Option<String>,
     label: String,
     hint: String,
     save: String,
@@ -203,6 +207,7 @@ pub fn weekly_note(
     csrf: &str,
     body: &str,
     invalid: bool,
+    reports_enabled: bool,
 ) -> Result<String> {
     let date = |seconds| {
         time::OffsetDateTime::from_unix_timestamp(seconds)
@@ -212,7 +217,9 @@ pub fn weekly_note(
     WeeklyNote {
         lang: locale.code(),
         title: message(locale, "weekly-notes")?,
-        reports: message(locale, "title")?,
+        reports: reports_enabled
+            .then(|| message(locale, "title"))
+            .transpose()?,
         label: message(locale, "notes")?,
         hint: message(locale, "hint")?,
         save: message(locale, "save")?,

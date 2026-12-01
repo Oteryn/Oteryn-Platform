@@ -13,9 +13,9 @@ session annotations have separate authorization and retention.
 | Surface | Ready | Unavailable |
 | --- | --- | --- |
 | Atlas → Hunting places | HTTP 200 with delayed eligible cells or an explicit empty state. | HTTP 503. If the aggregate switch is enabled, the localized page keeps participation controls available. |
-| Account → Journal reports | HTTP 200 for a covered completed week. JSON and CSV downloads use the same coverage check. | HTTP 503. The enabled report page links to the independent weekly-note editor. |
+| Account → Journal reports | HTTP 200 for a covered completed week. JSON and CSV downloads use the same coverage check. | The enabled report page returns a refusal and offers subscribed owners an opt-out. The HTTP 503 page also links to the independent weekly-note editor. |
 | Account → Private weekly notes | HTTP 200 for a signed-in active, verified owner, including a blank editor before the first save. | HTTP 503 on a storage outage. |
-| Weekly email | The existing service requires both report flags and recipient consent. | The shipped server leaves scheduling and delivery disabled. |
+| Weekly email | The worker requires reports enabled, `OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY=smtp`, SMTP configuration and both report and News email consent. | Delivery is off by default. With reports enabled, existing subscribers can still opt out. |
 
 For an operator smoke check, sign in with a test account and request the first
 two surfaces with `Accept: text/html`. A generic 503 is the default when each

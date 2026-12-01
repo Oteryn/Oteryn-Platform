@@ -1279,6 +1279,43 @@ test('journal write boundary refuses notes without source authority and isolates
   }
 });
 
+test('subscribed owners can stop weekly emails from the unavailable report', async ({ page }, info) => {
+  const lang = info.project.metadata.locale;
+  const actor = await seededPlayer(page, lang);
+  const report = `/${lang}/account/journal/reports`;
+  expect((await page.goto(report)).status()).toBe(503);
+  await expect(page.locator(formSelector)).toHaveCount(0);
+
+  await page.goto(`/${lang}/account/privacy`);
+  const { url, fields } = await prepare(page, formSelector);
+  const email = new URL(`${report}/email`, url).href;
+  const snapshot = () => query('SELECT email_enabled FROM pd_report_preferences WHERE account_id=$1', [actor.id]);
+  expect(await snapshot()).toEqual([]);
+  expect((await sendForm(page, email, { _csrf: fields._csrf, enabled: 'true' })).status()).toBe(204);
+  expect(await snapshot()).toEqual([{ email_enabled: true }]);
+
+  const unavailable = await page.goto(report);
+  expect(unavailable.status()).toBe(503);
+  expect(unavailable.headers()['cache-control']).toContain('no-store');
+  const optOut = await prepare(page, formSelector);
+  expect(optOut.url).toBe(email);
+  expect(Object.keys(optOut.fields)).toEqual(['_csrf']);
+  await rejected({
+    page, ...optOut, snapshot, baseline: [{ email_enabled: true }],
+  });
+  const [stopped] = await Promise.all([
+    page.waitForResponse(response => response.url() === email && response.request().method() === 'POST'),
+    page.locator(formSelector).getByRole('button', {
+      name: lang === 'pl' ? 'Zrezygnuj z e-maili z raportem tygodniowym' : 'Stop weekly report emails',
+      exact: true,
+    }).click(),
+  ]);
+  expect(stopped.status()).toBe(204);
+  expect(await snapshot()).toEqual([{ email_enabled: false }]);
+  expect((await page.goto(report)).status()).toBe(503);
+  await expect(page.locator(formSelector)).toHaveCount(0);
+});
+
 test('localized and unprefixed badge forms persist only the owner selection', async ({ page, browser }, info) => {
   test.setTimeout(300_000);
   const lang = info.project.metadata.locale;
