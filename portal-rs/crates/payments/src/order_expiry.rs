@@ -9,6 +9,13 @@ use crate::{Error, coin::CoinSettings, stripe::StripeProvider};
 pub const JOB_KIND: &str = "payments.coin_order_expiry";
 pub(crate) const CANCELLED_CODE: &str = "COIN_ORDER_CANCELLED";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CancellationSource {
+    Unstarted,
+    BoundStripe,
+    RecoveredStripe,
+}
+
 #[derive(Debug)]
 pub struct OrderExpiry {
     pool: PgPool,
@@ -124,7 +131,11 @@ impl OrderExpiry {
             candidate.intent,
             &self.environment,
             now,
-            candidate.started,
+            if candidate.started {
+                CancellationSource::BoundStripe
+            } else {
+                CancellationSource::Unstarted
+            },
         )
         .await?;
         tx.commit().await?;
@@ -151,7 +162,7 @@ pub(crate) async fn cancel_in(
     intent: Uuid,
     environment: &str,
     now: OffsetDateTime,
-    started: bool,
+    source: CancellationSource,
 ) -> Result<bool, Error> {
     let state: Option<String> =
         sqlx::query_scalar("SELECT state FROM payment_intents WHERE id=$1 FOR UPDATE")
@@ -165,11 +176,13 @@ pub(crate) async fn cancel_in(
         return Ok(false);
     }
     let changed = sqlx::query(
-        "UPDATE coin_purchase_orders SET state='failed',checkout_url=NULL,code=$5,
+        "UPDATE coin_purchase_orders SET state='failed',checkout_url=NULL,code=$5,review_required=false,
              cancelled_at=$4,revision=revision+1,updated_at=now()
          WHERE id=$1 AND payment_intent_id=$2 AND environment=$3
            AND created_at <= $4::timestamptz - interval '24 hours'
-           AND state='awaiting_payment' AND NOT review_required
+           AND (($7 AND state='processing' AND review_required AND code=$8
+                      AND receipt_id IS NULL AND checkout_url IS NULL)
+                OR (NOT $7 AND state='awaiting_payment' AND NOT review_required))
            AND (stripe_checkout_started_at IS NOT NULL)=$6",
     )
     .bind(order)
@@ -177,7 +190,9 @@ pub(crate) async fn cancel_in(
     .bind(environment)
     .bind(now)
     .bind(CANCELLED_CODE)
-    .bind(started)
+    .bind(source != CancellationSource::Unstarted)
+    .bind(source == CancellationSource::RecoveredStripe)
+    .bind(crate::coin::REVIEW_CODE)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -195,7 +210,7 @@ pub(crate) async fn cancel_in(
         &order.to_string(),
         intent,
         Value::Null,
-        json!({"reason":"unpaid_24h","provider_session_expired":started}),
+        json!({"reason":"unpaid_24h","provider_session_expired":source != CancellationSource::Unstarted}),
     )
     .await?;
     Ok(true)

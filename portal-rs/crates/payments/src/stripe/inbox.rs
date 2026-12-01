@@ -15,6 +15,7 @@ use crate::{
     Amount, Error,
     coin::{CoinEvent, EventState},
     coin_store::CapturePhase,
+    order_expiry::{CancellationSource, cancel_in},
     provider_webhook::{Delivery, Outcome},
 };
 
@@ -433,6 +434,26 @@ impl Service {
                 SELECT e.event_id FROM stripe_verified_events e
                 WHERE environment=$1 AND merchant=$2 AND retry_at<=clock_timestamp()
                   AND (outcome='pending' OR (
+                       outcome='review' AND e.kind='checkout.session.expired' AND EXISTS (
+                         SELECT FROM stripe_checkout_requests r
+                         JOIN coin_purchase_orders o ON o.id=r.order_id
+                         WHERE r.order_id=(e.effect->'action'->'Checkout'->>'order')::uuid
+                           AND r.environment=e.environment AND r.merchant=e.merchant
+                           AND r.status='review'
+                           AND o.environment=r.environment AND o.payment_intent_id=r.request_key
+                           AND o.minor_units=r.minor_units AND o.currency=r.currency AND o.exponent=2
+                           AND o.created_at <= clock_timestamp() - interval '24 hours'
+                           AND o.state='processing' AND o.review_required AND o.code=$3
+                           AND o.stripe_checkout_started_at IS NOT NULL
+                           AND o.receipt_id IS NULL AND o.checkout_url IS NULL
+                           AND EXISTS (
+                               SELECT FROM audit_log a WHERE a.target=r.order_id::text
+                                 AND a.action='stripe.payment_review'
+                                 AND a.after->>'reason'='provider_key_expiring'
+                                 AND a.created_at >= r.created_at
+                           )
+                       )
+                  ) OR (
                        outcome IN ('review','rejected','illegal_transition','ignored') AND EXISTS (
                          SELECT FROM stripe_capture_evidence c
                          WHERE c.environment=e.environment AND c.merchant=e.merchant
@@ -471,7 +492,7 @@ impl Service {
              FROM due WHERE e.environment=$1 AND e.merchant=$2 AND e.event_id=due.event_id
              RETURNING e.event_id",
         )
-        .bind(&self.provider.environment).bind(merchant)
+        .bind(&self.provider.environment).bind(merchant).bind(crate::coin::REVIEW_CODE)
         .fetch_optional(&self.provider.pool).await?;
         if let Some(event) = event {
             let binding = self.recover_binding(merchant, &event);
@@ -630,6 +651,18 @@ impl Service {
         .fetch_optional(&mut **tx)
         .await?;
         let Some(binding) = binding else {
+            if event.kind == "checkout.session.expired"
+                && let Action::Checkout {
+                    order,
+                    session,
+                    state: EventState::Failed,
+                } = &effect.action
+            {
+                let outcome = self
+                    .recover_expired_checkout(tx, merchant, event, effect, *order, session)
+                    .await?;
+                return Ok((outcome, false));
+            }
             return Ok((None, false));
         };
         if effect.amount.currency != binding.currency
@@ -660,13 +693,13 @@ impl Service {
                     let now = sqlx::query_scalar("SELECT clock_timestamp()")
                         .fetch_one(&mut **tx)
                         .await?;
-                    if crate::order_expiry::cancel_in(
+                    if cancel_in(
                         tx,
                         binding.order_id,
                         binding.intent,
                         environment,
                         now,
-                        true,
+                        CancellationSource::BoundStripe,
                     )
                     .await?
                     {
@@ -1056,6 +1089,118 @@ impl Service {
             return Ok(Some(false));
         }
         Ok(capture.map(|_| true))
+    }
+
+    /// An expired, unpaid Session can close a create attempt whose response was
+    /// lost. Only the review caused by the creation-key cutoff can be resolved
+    /// here. The signed inbox has already checked the mode and purchase metadata.
+    async fn recover_expired_checkout(
+        &self,
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        merchant: &str,
+        event: &Journal,
+        effect: &Effect,
+        order: Uuid,
+        session: &str,
+    ) -> Result<Option<Outcome>, Error> {
+        let environment = &self.provider.environment;
+        let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut **tx)
+            .await?;
+        let request: Option<(Uuid, Uuid, i64, String)> = sqlx::query_as(
+            "SELECT r.request_key,o.payer_account_id,r.minor_units,r.currency
+             FROM stripe_checkout_requests r JOIN coin_purchase_orders o ON o.id=r.order_id
+             WHERE r.order_id=$1 AND r.environment=$2 AND r.merchant=$3 AND r.status='review'
+               AND o.environment=r.environment AND o.payment_intent_id=r.request_key
+               AND o.minor_units=r.minor_units AND o.currency=r.currency AND o.exponent=2
+               AND o.created_at <= $4::timestamptz - interval '24 hours'
+               AND EXISTS (
+                   SELECT FROM audit_log a WHERE a.target=r.order_id::text
+                     AND a.action='stripe.payment_review' AND a.after->>'reason'='provider_key_expiring'
+                     AND a.created_at >= r.created_at
+               )
+             FOR UPDATE OF r",
+        )
+        .bind(order)
+        .bind(environment)
+        .bind(merchant)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some((intent, payer, minor_units, currency)) = request else {
+            return Ok(None);
+        };
+        if effect.amount.minor_units != minor_units || effect.amount.currency != currency {
+            self.review_event(tx, merchant, event, "checkout_binding_mismatch")
+                .await?;
+            return Ok(Some(Outcome::Rejected));
+        }
+
+        // A reference conflict must roll back the new binding and leave the
+        // existing review order alone. Keep the request lock outside the savepoint.
+        let mut attempt = tx.begin().await?;
+        sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR SHARE")
+            .bind(payer)
+            .execute(&mut *attempt)
+            .await?;
+        let bound = sqlx::query(
+            "UPDATE stripe_checkouts SET session_id=$2,payment_intent=$3
+             WHERE order_id=$1 AND session_id IS NULL AND checkout_url IS NULL
+               AND payment_intent IS NULL AND captured_at IS NULL AND charge_id IS NULL",
+        )
+        .bind(order)
+        .bind(session)
+        .bind(&effect.payment_intent)
+        .execute(&mut *attempt)
+        .await;
+        let bound = match bound {
+            Ok(result) => result.rows_affected() == 1,
+            Err(sqlx::Error::Database(error)) if error.is_unique_violation() => false,
+            Err(error) => return Err(error.into()),
+        };
+        if !bound {
+            attempt.rollback().await?;
+            self.review_event(tx, merchant, event, "conflicting_reference")
+                .await?;
+            return Ok(Some(Outcome::Rejected));
+        }
+        let inserted = sqlx::query(
+            "INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+             VALUES($1,$2,'stripe',$3,$4,$5,'pending') ON CONFLICT DO NOTHING",
+        )
+        .bind(intent)
+        .bind(payer)
+        .bind(session)
+        .bind(minor_units)
+        .bind(currency)
+        .execute(&mut *attempt)
+        .await?
+        .rows_affected();
+        if inserted == 0 {
+            attempt.rollback().await?;
+            self.review_event(tx, merchant, event, "conflicting_reference")
+                .await?;
+            return Ok(Some(Outcome::Rejected));
+        }
+        if !cancel_in(
+            &mut attempt,
+            order,
+            intent,
+            environment,
+            now,
+            CancellationSource::RecoveredStripe,
+        )
+        .await?
+        {
+            attempt.rollback().await?;
+            return Ok(None);
+        }
+        sqlx::query("UPDATE stripe_checkout_requests SET status='bound' WHERE order_id=$1")
+            .bind(order)
+            .execute(&mut *attempt)
+            .await?;
+        attempt.commit().await?;
+        Ok(Some(Outcome::Applied))
     }
 
     /// Discover the original session for a charge which arrived before checkout

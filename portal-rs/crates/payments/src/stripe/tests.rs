@@ -354,6 +354,10 @@ async fn stripe_configuration_is_off_until_every_input_is_valid() -> TestResult 
     vars.insert("OTERYN_PAYMENTS_ENABLED", "true".into());
     vars.insert("PORTAL_COIN_PACKAGES", PACKAGE.into());
     vars.insert("OTERYN_STRIPE_ENABLED", "false".into());
+    assert!(
+        StripeProvider::configured_settlement(pool.clone(), |name| vars.get(name).cloned())
+            .is_none()
+    );
     assert!(Reconciliation::configured(pool.clone(), |name| vars.get(name).cloned()).is_none());
     vars.insert("OTERYN_STRIPE_ENABLED", "true".into());
     std::fs::write(&key, "sk_test_wrong_mode_for_production_123")?;
@@ -1658,6 +1662,258 @@ async fn postgres_stripe_recovery_replays_original_checkout_after_both_timeout_b
 }
 
 #[tokio::test]
+async fn postgres_aged_stripe_checkout_closes_from_verified_expiry_after_restart() -> TestResult {
+    let remote = Arc::new(QualifiedRemote {
+        fail_first: Some(Timeout::AfterCommit),
+        ..QualifiedRemote::default()
+    });
+    let (h, mut worker) = Harness::qualified_at(remote.clone(), Some(20261206103040)).await?;
+    let order = h.new_order().await?;
+    assert!(matches!(
+        h.coins.checkout(h.payer, order.order_id).await,
+        Err(CoinError::Unavailable)
+    ));
+    sqlx::query(
+        "UPDATE stripe_checkout_requests SET created_at=now()-interval '23 hours' WHERE order_id=$1",
+    )
+    .bind(order.order_id)
+    .execute(&h.pool)
+    .await?;
+    sqlx::query(
+        "UPDATE coin_purchase_orders SET created_at=now()-interval '23 hours',
+             stripe_checkout_started_at=now()-interval '23 hours' WHERE id=$1",
+    )
+    .bind(order.order_id)
+    .execute(&h.pool)
+    .await?;
+    h.run_recovery(&worker).await?;
+    h.assert_state(&order, OrderState::Processing, 0).await?;
+    let expiry_worker = crate::order_expiry::OrderExpiry::with_stripe(
+        h.pool.clone(),
+        worker.environment.clone(),
+        worker.clone(),
+    );
+    assert_eq!(expiry_worker.run().await?, 0);
+    let expiry = qualified_event(
+        session(&order, "aged_expiry", "expired", "unpaid"),
+        webhook::now()?,
+    );
+    let mut wrong_merchant = expiry.clone();
+    wrong_merchant["account"] = json!("acct_other");
+    h.deliver(&wrong_merchant, StatusCode::UNAUTHORIZED).await?;
+    let mut wrong_mode = expiry.clone();
+    wrong_mode["livemode"] = json!(false);
+    h.deliver(&wrong_mode, StatusCode::UNAUTHORIZED).await?;
+    let mut wrong_metadata = expiry.clone();
+    wrong_metadata["data"]["object"]["metadata"]["purchase_id"] = json!(Uuid::now_v7());
+    h.deliver(&wrong_metadata, StatusCode::BAD_REQUEST).await?;
+    h.assert_state(&order, OrderState::Processing, 0).await?;
+
+    assert_eq!(
+        h.deliver(&expiry, StatusCode::ACCEPTED).await?["outcome"],
+        "pending"
+    );
+    // Restore the original verified event in the disposition left by the old
+    // worker when its retry window elapsed.
+    sqlx::query(
+        "UPDATE stripe_verified_events SET received_at=now()-interval '8 days'
+         WHERE event_id='evt_aged_expiry'",
+    )
+    .execute(&h.pool)
+    .await?;
+    h.run_recovery(&worker).await?;
+    assert_eq!(h.journal_status("evt_aged_expiry").await?, "review");
+    sqlx::query(
+        "UPDATE stripe_verified_events SET retry_at=now() WHERE event_id='evt_aged_expiry'",
+    )
+    .execute(&h.pool)
+    .await?;
+    sqlx::query("UPDATE coin_purchase_orders SET created_at=now()-interval '25 hours' WHERE id=$1")
+        .bind(order.order_id)
+        .execute(&h.pool)
+        .await?;
+    let unsigned = h
+        .app
+        .clone()
+        .oneshot(Request::post(PATH).body(Body::from(serde_json::to_vec(&expiry)?))?)
+        .await?;
+    assert_eq!(unsigned.status(), StatusCode::UNAUTHORIZED);
+    let disabled = crate::provider_webhook::router(None)
+        .oneshot(Request::post(PATH).body(Body::from(serde_json::to_vec(&expiry)?))?)
+        .await?;
+    assert_eq!(disabled.status(), StatusCode::SERVICE_UNAVAILABLE);
+    h.assert_state(&order, OrderState::Processing, 0).await?;
+    worker.pool = PgPoolOptions::new()
+        .connect_with(
+            h.pool
+                .connect_options()
+                .as_ref()
+                .clone()
+                .options([("search_path", &h.schema)]),
+        )
+        .await?;
+    h.run_recovery(&worker).await?;
+    assert_eq!(h.journal_status("evt_aged_expiry").await?, "applied");
+    assert_eq!(h.deliver(&expiry, StatusCode::OK).await?["replay"], true);
+    h.run_recovery(&worker).await?;
+    h.assert_state(&order, OrderState::Failed, 0).await?;
+    let closed = h.coins.order(h.payer, order.request_id).await?;
+    assert_eq!(closed.display_state(), "cancelled");
+    assert_eq!(closed.checkout_url, None);
+    assert_eq!(closed.receipt_id, None);
+    assert!(!closed.review_required);
+    assert_eq!(h.coins.checkout(h.payer, order.order_id).await?, closed);
+    assert_eq!(
+        h.coins.catalogue(h.payer, None).await?.recent_orders,
+        [closed]
+    );
+    let cookie = crate::account::test_session_cookie(&h.pool, h.payer).await?;
+    let checkout = crate::coin_http::router(h.pool.clone(), Some(h.coins.clone()));
+    let history = crate::account::router(
+        h.pool.clone(),
+        crate::account::Flags {
+            panel_premium_payments: true,
+        },
+    );
+    for (lang, cancelled) in [
+        ("en", "Cancelled after 24 hours without payment"),
+        ("pl", "Anulowano po 24 godzinach bez płatności"),
+    ] {
+        for (app, path) in [
+            (
+                checkout.clone(),
+                format!("{}?lang={lang}", checkout_path(order.order_id)),
+            ),
+            (history.clone(), format!("/{lang}/panel/payments")),
+        ] {
+            let page = app
+                .oneshot(
+                    Request::get(path)
+                        .header("cookie", &cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(page.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(page.into_body(), 65536).await?.to_vec())?;
+            assert!(html.contains(cancelled));
+            assert!(!html.contains("checkout.stripe.com"));
+            assert!(!html.contains(&checkout_path(order.order_id)));
+            assert!(!html.contains("/payments/receipts/"));
+            assert!(!html.contains("name=\"refund_request\""));
+        }
+    }
+    let binding: (String, String, Option<String>, String) = sqlx::query_as(
+        "SELECT r.status,s.session_id,s.checkout_url,i.state
+         FROM stripe_checkout_requests r JOIN stripe_checkouts s USING(order_id)
+         JOIN payment_intents i ON i.id=r.request_key AND i.provider_reference=s.session_id
+         WHERE r.order_id=$1",
+    )
+    .bind(order.order_id)
+    .fetch_one(&h.pool)
+    .await?;
+    {
+        let state = remote.state.lock().map_err(|_| "remote fixture lock")?;
+        assert_eq!(state.requests.len(), 1);
+        assert_eq!(state.sessions.len(), 1);
+        assert_eq!(state.sessions[&order.order_id.to_string()]["id"], binding.1);
+    }
+    assert_eq!(binding.0, "bound");
+    assert_eq!(binding.2, None);
+    assert_eq!(binding.3, "failed");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM audit_log WHERE action='coin_purchase.cancelled' AND target=$1",
+        )
+        .bind(order.order_id.to_string())
+        .fetch_one(&h.pool)
+        .await?,
+        1
+    );
+    worker.pool.close().await;
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_aged_stripe_checkout_refuses_conflicting_expiry_evidence() -> TestResult {
+    let remote = Arc::new(QualifiedRemote {
+        fail_first: Some(Timeout::AfterCommit),
+        ..QualifiedRemote::default()
+    });
+    let (h, worker) = Harness::qualified(remote.clone()).await?;
+    let order = h.new_order().await?;
+    assert!(matches!(
+        h.coins.checkout(h.payer, order.order_id).await,
+        Err(CoinError::Unavailable)
+    ));
+    let other = h.new_order().await?;
+    h.start(&other).await?;
+    sqlx::query(
+        "WITH aged AS (
+             UPDATE stripe_checkout_requests SET created_at=now()-interval '25 hours'
+             WHERE order_id=$1 RETURNING order_id
+         )
+         UPDATE coin_purchase_orders o SET created_at=now()-interval '25 hours'
+         FROM aged WHERE o.id=aged.order_id",
+    )
+    .bind(order.order_id)
+    .execute(&h.pool)
+    .await?;
+    h.run_recovery(&worker).await?;
+    let timestamp = webhook::now()?;
+    let mut wrong_amount = qualified_event(
+        session(&order, "aged_wrong_amount", "expired", "unpaid"),
+        timestamp,
+    );
+    wrong_amount["data"]["object"]["amount_total"] = json!(498);
+    h.deliver(&wrong_amount, StatusCode::UNPROCESSABLE_ENTITY)
+        .await?;
+    let mut conflicting = qualified_event(
+        session(&order, "aged_conflicting_session", "expired", "unpaid"),
+        timestamp,
+    );
+    conflicting["data"]["object"]["id"] = json!(format!("cs_{}", other.order_id.simple()));
+    h.deliver(&conflicting, StatusCode::UNPROCESSABLE_ENTITY)
+        .await?;
+    let paid = qualified_event(
+        session(&order, "aged_paid_expiry", "expired", "paid"),
+        timestamp,
+    );
+    h.deliver(&paid, StatusCode::BAD_REQUEST).await?;
+    h.assert_state(&order, OrderState::Processing, 0).await?;
+    h.assert_state(&other, OrderState::AwaitingPayment, 0)
+        .await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT s.session_id IS NULL AND NOT EXISTS (SELECT FROM payment_intents i WHERE i.id=r.request_key)
+             FROM stripe_checkouts s JOIN stripe_checkout_requests r USING(order_id) WHERE s.order_id=$1",
+        )
+        .bind(order.order_id)
+        .fetch_one(&h.pool)
+        .await?
+    );
+
+    let expiry = qualified_event(
+        session(&order, "aged_fresh_expiry", "expired", "unpaid"),
+        timestamp,
+    );
+    assert_eq!(
+        h.deliver(&expiry, StatusCode::OK).await?["outcome"],
+        "applied"
+    );
+    h.assert_state(&order, OrderState::Failed, 0).await?;
+    assert_eq!(
+        remote
+            .state
+            .lock()
+            .map_err(|_| "remote fixture lock")?
+            .requests
+            .len(),
+        2
+    );
+    h.close().await
+}
+
+#[tokio::test]
 async fn postgres_stripe_early_capture_recovers_without_redelivery_and_binds_the_digest()
 -> TestResult {
     let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
@@ -1901,6 +2157,18 @@ async fn postgres_stripe_review_fences_wrong_merchant_and_dead_inbox_entries() -
             .is_empty()
     );
 
+    // Age alone must never make a merchant-mismatch review eligible.
+    sqlx::query(
+        "WITH aged AS (
+             UPDATE stripe_checkout_requests SET created_at=now()-interval '25 hours'
+             WHERE order_id=$1 RETURNING order_id
+         )
+         UPDATE coin_purchase_orders o SET created_at=now()-interval '25 hours'
+         FROM aged WHERE o.id=aged.order_id",
+    )
+    .bind(order.order_id)
+    .execute(&h.pool)
+    .await?;
     let expired = qualified_event(
         session(&order, "unresolved", "expired", "unpaid"),
         webhook::now()?,

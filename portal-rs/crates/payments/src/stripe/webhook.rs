@@ -620,7 +620,7 @@ impl Service {
                 binding.intent,
                 &self.provider.environment,
                 now,
-                true,
+                crate::order_expiry::CancellationSource::BoundStripe,
             )
             .await?
             {
