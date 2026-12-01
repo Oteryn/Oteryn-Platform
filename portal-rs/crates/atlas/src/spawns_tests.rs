@@ -112,6 +112,21 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
     oteryn_db::migrate(&pool).await?;
     let directory = tempfile::tempdir()?;
     let version = publish_test_map(&pool, directory.path()).await?;
+    sqlx::query(
+        "INSERT INTO world_entities(version_id,kind,key,data,publishable)
+                 VALUES ($1,'NPC','guide',$2,true),($1,'npc-placements','guide-spawn',$3,true)",
+    )
+    .bind(version)
+    .bind(serde_json::json!({"name":"Guide"}))
+    .bind(serde_json::json!({"declaration":{"npc":"guide","cell":{"x":100,"y":200,"floor":7}}}))
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO world_visibility(kind,key,allowed)
+                 VALUES ('NPC','guide',true),('npc-placements','guide-spawn',true)",
+    )
+    .execute(&pool)
+    .await?;
     let app = router_with_directory(pool.clone(), true, true, directory.path().into(), false);
     let first = Uuid::now_v7();
     let second = Uuid::now_v7();
@@ -119,7 +134,7 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
     let other = "b".repeat(64);
     let csrf = "c".repeat(64);
     for (id, raw) in [(first, &token), (second, &other)] {
-        sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES ($1,$2,'test-only','active','en')").bind(id).bind(format!("{id}@example.invalid")).execute(&pool).await?;
+        sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES ($1,$2,'test-only','active','en',now())").bind(id).bind(format!("{id}@example.invalid")).execute(&pool).await?;
         sqlx::query("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at) VALUES ($1,$2,'test',$3,now()+interval '1 hour',now()+interval '1 day')").bind(Sha256::digest(raw.as_bytes()).to_vec()).bind(id).bind(&csrf).execute(&pool).await?;
     }
     assert_eq!(
@@ -651,28 +666,57 @@ async fn browser_check(
     sqlx::query("UPDATE web_sessions SET idle_expires_at=now()+interval '1 hour'")
         .execute(pool)
         .await?;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let origin = format!("http://{}", listener.local_addr()?);
-    let app = app
-        .clone()
-        .merge(crate::web::router(crate::web::Viewer {
-            enabled: true,
-            directory: directory.into(),
-            world: WorldStore::new(pool.clone(), WorldOptions { enabled: true }),
-        }))
-        .nest_service(
-            "/static",
-            tower_http::services::ServeDir::new(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../static"
-            )),
-        )
-        .layer(Extension(oteryn_web::csrf::CsrfConfig {
-            trusted_origins: vec![origin.clone()],
-            ..Default::default()
-        }))
-        .layer(middleware::from_fn(viewer_policy));
-    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let mut origins = Vec::new();
+    let mut servers = Vec::new();
+    for enabled in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}", listener.local_addr()?);
+        let mut registry = oteryn_ui::Registry::default();
+        registry.login = true;
+        let places = oteryn_playerdata::places::PlacesStore::new(
+            pool.clone(),
+            oteryn_playerdata::places::Flags {
+                aggregate: enabled,
+                ingest: false,
+            },
+            std::sync::Arc::new(oteryn_playerdata::places::UnresolvedSource),
+        );
+        let test_app = if enabled {
+            router_with_directory(pool.clone(), true, true, directory.into(), true)
+        } else {
+            app.clone()
+        };
+        let test_app = test_app
+            .merge(crate::web::router_with_wiki_entities(crate::web::Viewer {
+                enabled: true,
+                directory: directory.into(),
+                world: WorldStore::new(pool.clone(), WorldOptions { enabled: true }),
+            }, enabled))
+            .merge(oteryn_playerdata::places::router(places))
+            .route("/{lang}/login", get(|| async {
+                axum::response::Html("<!doctype html><html lang=\"en\"><body><main><h1>Sign in</h1></main></body></html>")
+            }))
+            .merge(oteryn_web::router(
+                oteryn_web::AppState { db: pool.clone() },
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../../static"),
+            ))
+            .layer(Extension(oteryn_web::csrf::CsrfConfig {
+                trusted_origins: vec![origin.clone()],
+                ..Default::default()
+            }))
+            .layer(middleware::from_fn(viewer_policy))
+            .layer(middleware::from_fn_with_state(
+                oteryn_web::chrome::Shell {
+                    registry,
+                    sessions: oteryn_web::session::SessionLayer::new(pool.clone()),
+                },
+                oteryn_web::chrome::middleware,
+            ));
+        origins.push(origin);
+        servers.push(tokio::spawn(async move {
+            axum::serve(listener, test_app).await
+        }));
+    }
     let token = token.to_owned();
     let output = tokio::task::spawn_blocking(move || {
         std::process::Command::new(node)
@@ -680,12 +724,14 @@ async fn browser_check(
                 env!("CARGO_MANIFEST_DIR"),
                 "/src/spawns_browser.cjs"
             ))
-            .arg(origin)
             .arg(token)
+            .args(origins)
             .output()
     })
     .await??;
-    server.abort();
+    for server in servers {
+        server.abort();
+    }
     eprintln!("{}", String::from_utf8_lossy(&output.stdout));
     assert!(
         output.status.success(),

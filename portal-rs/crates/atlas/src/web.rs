@@ -8,7 +8,7 @@ use std::{
 use crate::tiles::{Manifest, NpcMarker};
 use askama::Template;
 use axum::{
-    Router,
+    Extension, Router,
     extract::{Path, Query, State},
     http::{HeaderValue, StatusCode, header},
     middleware::map_response,
@@ -16,6 +16,7 @@ use axum::{
     routing::get,
 };
 use fluent_bundle::{FluentBundle, FluentResource};
+use oteryn_web::chrome::{AlternateUrl, query_suffix};
 use oteryn_world::{Entity, WorldOptions, WorldStore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -28,19 +29,28 @@ pub struct Viewer {
     pub world: WorldStore,
 }
 
+// Update the cache key when deploying changes to the shared viewer.
+pub(crate) const VIEWER_SCRIPT: &str = "/static/atlas/viewer.js?v=2";
+
+#[derive(Clone, Copy)]
+struct WikiEntities(bool);
+
 /// Requires explicit enablement and a private T40 output directory, outside static/.
 pub fn configured_router(pool: sqlx::PgPool) -> Router {
     let flags = crate::config::Flags::configured();
-    router(Viewer {
-        enabled: flags.viewer,
-        directory: configured_directory(),
-        world: WorldStore::new(
-            pool,
-            WorldOptions {
-                enabled: flags.world,
-            },
-        ),
-    })
+    router_with_wiki_entities(
+        Viewer {
+            enabled: flags.viewer,
+            directory: configured_directory(),
+            world: WorldStore::new(
+                pool,
+                WorldOptions {
+                    enabled: flags.world,
+                },
+            ),
+        },
+        std::env::var("PORTAL_WIKI_ENTITIES_ENABLED").as_deref() == Ok("true"),
+    )
 }
 
 pub(crate) fn configured_directory() -> PathBuf {
@@ -50,6 +60,10 @@ pub(crate) fn configured_directory() -> PathBuf {
 }
 
 pub fn router(viewer: Viewer) -> Router {
+    router_with_wiki_entities(viewer, false)
+}
+
+pub(crate) fn router_with_wiki_entities(viewer: Viewer, wiki_entities: bool) -> Router {
     if !viewer.enabled || viewer.directory.as_os_str().is_empty() {
         return Router::new();
     }
@@ -65,10 +79,11 @@ pub fn router(viewer: Viewer) -> Router {
             }
             response
         }))
+        .layer(Extension(WikiEntities(wiki_entities)))
         .with_state(Arc::new(viewer))
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Coordinates {
     x: Option<u32>,
@@ -187,6 +202,8 @@ struct Page {
     hits: Vec<SearchHit>,
     data: String,
     nonce: String,
+    locale_route: String,
+    wiki_entities: bool,
 }
 
 #[derive(Template)]
@@ -212,14 +229,16 @@ fn unavailable(lang: &str) -> Result<Response, StatusCode> {
 async fn page(
     State(v): State<Arc<Viewer>>,
     Path(lang): Path<String>,
+    Extension(WikiEntities(wiki_entities)): Extension<WikiEntities>,
     Query(coords): Query<Coordinates>,
 ) -> Result<Response, StatusCode> {
-    render_page(&v, &lang, coords).await
+    render_page(&v, &lang, coords, false, wiki_entities).await
 }
 
 async fn coordinate_page(
     State(v): State<Arc<Viewer>>,
     Path((lang, floor, x, y)): Path<(String, u8, u32, u32)>,
+    Extension(WikiEntities(wiki_entities)): Extension<WikiEntities>,
     Query(mut coords): Query<Coordinates>,
 ) -> Result<Response, StatusCode> {
     if coords.x.is_some() || coords.y.is_some() || coords.z.is_some() {
@@ -228,10 +247,16 @@ async fn coordinate_page(
     coords.x = Some(x);
     coords.y = Some(y);
     coords.z = Some(floor);
-    render_page(&v, &lang, coords).await
+    render_page(&v, &lang, coords, true, wiki_entities).await
 }
 
-async fn render_page(v: &Viewer, lang: &str, coords: Coordinates) -> Result<Response, StatusCode> {
+async fn render_page(
+    v: &Viewer,
+    lang: &str,
+    coords: Coordinates,
+    path_coordinates: bool,
+    wiki_entities: bool,
+) -> Result<Response, StatusCode> {
     if lang != "pl" && lang != "en" {
         return Err(StatusCode::NOT_FOUND);
     }
@@ -322,7 +347,22 @@ async fn render_page(v: &Viewer, lang: &str, coords: Coordinates) -> Result<Resp
     getrandom::fill(&mut bytes).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let nonce: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     let text = |key| translate(lang, key);
+    let route = if path_coordinates {
+        format!("/atlas/{floor}/{x}/{y}")
+    } else {
+        "/atlas".to_owned()
+    };
+    let suffix = query_suffix(Coordinates {
+        x: (!path_coordinates).then_some(x),
+        y: (!path_coordinates).then_some(y),
+        z: (!path_coordinates).then_some(floor),
+        zoom: Some(zoom),
+        version: Some(id),
+        q: (!query.is_empty()).then(|| query.to_owned()),
+    });
     let template = Page {
+        locale_route: format!("{route}{suffix}"),
+        wiki_entities,
         lang: lang.to_owned(),
         title: text("title"),
         help: text("help"),
@@ -353,6 +393,9 @@ async fn render_page(v: &Viewer, lang: &str, coords: Coordinates) -> Result<Resp
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
     )
     .into_response();
+    response
+        .extensions_mut()
+        .insert(AlternateUrl::localized(lang, &route, &suffix));
     let csp = format!(
         "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
     );

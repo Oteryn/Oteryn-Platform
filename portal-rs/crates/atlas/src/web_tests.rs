@@ -214,6 +214,41 @@ async fn postgres_viewer_routes() -> TestResult {
             .status(),
         StatusCode::OK
     );
+    let publication = "01900000-0000-7000-8000-000000000001";
+    let localized = app.clone().layer(axum::middleware::from_fn_with_state(
+        oteryn_web::chrome::Shell {
+            registry: oteryn_ui::Registry::default(),
+            sessions: oteryn_web::session::SessionLayer::new(pool.clone()),
+        },
+        oteryn_web::chrome::middleware,
+    ));
+    for (lang, other) in [("en", "pl"), ("pl", "en")] {
+        for (route, prefix) in [("/atlas", "x=100&y=200&z=7&"), ("/atlas/7/100/200", "")] {
+            let suffix = format!("?{prefix}zoom=0&version={publication}&q=Keeper");
+            let path = format!("/{lang}{route}{suffix}");
+            let response = localized
+                .clone()
+                .oneshot(Request::get(&path).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body =
+                String::from_utf8(to_bytes(response.into_body(), 1_000_000).await?.to_vec())?;
+            let link = format!("/{other}{route}{suffix}");
+            let escaped = link.replace('&', "&#38;");
+            assert!(body.contains(&format!("hreflang=\"{other}\" href=\"{escaped}\"")));
+            assert!(body.contains(&format!("href=\"{escaped}\" lang=\"{other}\"")));
+            assert!(body.contains(r#"src="/static/atlas/viewer.js?v=2""#));
+            let response = localized
+                .clone()
+                .oneshot(Request::get(&link).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body =
+                String::from_utf8(to_bytes(response.into_body(), 1_000_000).await?.to_vec())?;
+            assert!(body.contains("&#34;x&#34;:100"));
+            assert!(body.contains(">Keeper (100, 200, 7)</a>"));
+        }
+    }
     let next = uuid::Uuid::now_v7();
     sqlx::query("INSERT INTO world_versions(id,source_commit,status) VALUES ($1,$2,'ready')")
         .bind(next)
@@ -227,6 +262,14 @@ async fn postgres_viewer_routes() -> TestResult {
     assert_eq!(
         app.clone()
             .oneshot(Request::get(&pinned_tile).body(Body::empty())?)
+            .await?
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let stale = format!("/pl/atlas/7/100/200?zoom=0&version={publication}");
+    assert_eq!(
+        localized
+            .oneshot(Request::get(stale).body(Body::empty())?)
             .await?
             .status(),
         StatusCode::SERVICE_UNAVAILABLE

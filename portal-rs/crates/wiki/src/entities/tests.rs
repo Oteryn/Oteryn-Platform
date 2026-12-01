@@ -467,7 +467,7 @@ async fn postgres_filters_search_pagination_and_invalid_input() {
         db.entity(
             "items",
             &format!("item-{n:02}"),
-            json!({"name":format!("Sword {n:02}"),"category":"weapon"}),
+            json!({"name":format!("Sword {n:02}"),"category":"weapon","classification":"PUBLIC"}),
             true,
             true,
         )
@@ -499,6 +499,48 @@ async fn postgres_filters_search_pagination_and_invalid_input() {
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("Sword quest"));
     assert!(!body.contains("Sword 00"));
+    let app = db.app(true).layer(axum::middleware::from_fn_with_state(
+        oteryn_web::chrome::Shell {
+            registry: oteryn_ui::Registry::default(),
+            sessions: oteryn_web::session::SessionLayer::new(db.pool.clone()),
+        },
+        oteryn_web::chrome::middleware,
+    ));
+    for (lang, other) in [("en", "pl"), ("pl", "en")] {
+        for route in ["/wiki/search", "/wiki", "/wiki/items"] {
+            let expected = "?q=Sword&category=weapon&classification=PUBLIC&kind=items&page=2";
+            let link = format!("/{other}{route}{expected}");
+            let read = |path: String| {
+                app.clone().oneshot(
+                    Request::get(path)
+                        .extension(ConnectInfo(
+                            "192.0.2.2:1234".parse::<std::net::SocketAddr>().unwrap(),
+                        ))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+            };
+            let response = read(format!("/{lang}{route}{expected}")).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+            let html = std::str::from_utf8(&html).unwrap();
+            let escaped = link.replace('&', "&#38;");
+            assert_eq!(
+                html.matches(&format!("href=\"{escaped}\" lang=\"{other}\""))
+                    .count(),
+                2
+            );
+            assert!(html.contains(&format!("hreflang=\"{other}\" href=\"{escaped}\"")));
+            let response = read(link).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+            assert!(std::str::from_utf8(&html).unwrap().contains("Sword 24"));
+        }
+        assert_eq!(
+            db.get(&format!("/{lang}/wiki/items"), false).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
     for query in [
         "q=x",
         "page=0",

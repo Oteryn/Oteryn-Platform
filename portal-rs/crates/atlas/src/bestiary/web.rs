@@ -12,6 +12,7 @@ use fluent_bundle::{FluentBundle, FluentResource};
 use oteryn_playerdata::authority::CollectionEvidence;
 use oteryn_web::{
     CspNonce,
+    chrome::{AlternateUrl, query_suffix},
     session::{BrowserSession, SessionLayer},
 };
 
@@ -241,7 +242,7 @@ async fn page(
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct PageQuery {
     #[serde(default, deserialize_with = "optional_text")]
@@ -269,8 +270,8 @@ async fn owner_page(
         return Err(Error::BadInput);
     }
     let filters = Filters {
-        class: query.class.take(),
-        difficulty: query.difficulty.take(),
+        class: query.class.clone(),
+        difficulty: query.difficulty.clone(),
         stars: query.stars,
     };
     let (snapshot, map) = load_map(source, account, character, lang, &filters, now).await?;
@@ -278,6 +279,12 @@ async fn owner_page(
         Some(Extension(viewer)) => overlay::View::load(&viewer, &snapshot, &map, &query).await?,
         None => None,
     };
+    if overlay.is_none() {
+        query.x = None;
+        query.y = None;
+        query.z = None;
+        query.zoom = None;
+    }
     let nonce = match (overlay.is_some(), nonce) {
         (true, Some(Extension(CspNonce(nonce)))) => nonce,
         (true, None) => {
@@ -289,6 +296,11 @@ async fn owner_page(
     };
     let body = render(lang, map, &snapshot, &filters, overlay, &nonce)?;
     let mut response = Html(body).into_response();
+    response.extensions_mut().insert(AlternateUrl::localized(
+        lang,
+        &format!("/atlas/bestiary/{character}"),
+        &query_suffix(&query),
+    ));
     if !nonce.is_empty() {
         let csp = format!(
             "default-src 'none'; script-src 'self' 'nonce-{nonce}'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"

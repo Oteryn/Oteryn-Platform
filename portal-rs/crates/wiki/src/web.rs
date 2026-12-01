@@ -19,9 +19,10 @@ use oteryn_admin::{
     rbac::{AccountStateReader, CheckContext, Permission},
     web::{PanelConfig, PortalIdentity, StaffSession},
 };
+use oteryn_web::chrome::{AlternateUrl, query_suffix};
 use oteryn_web::ratelimit::{RateLimit, RateLimiter, WikiSearch};
 use oteryn_web::session::BrowserSession;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, types::time::OffsetDateTime};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -243,6 +244,7 @@ struct Message<'a> {
 struct Index<'a> {
     lang: &'a str,
     query: String,
+    route: String,
     rows: Vec<Translation>,
     next: i64,
     has_next: bool,
@@ -252,9 +254,9 @@ impl Index<'_> {
         text(self.lang, key)
     }
 }
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Deserialize, Default, Serialize)]
 struct Search {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     q: String,
     page: Option<i64>,
 }
@@ -269,32 +271,38 @@ async fn index(
         Ok(v) => v,
         Err(e) => return failure(e, "en"),
     };
-    let Query(query) = match query {
+    let Query(mut query) = match query {
         Ok(value) => value,
         Err(_) => return failure(Error::Invalid, lang),
     };
     let number = query.page.unwrap_or(1);
-    match repo
-        .search(lang, &query.q, number, !uri.path().ends_with("/search"))
-        .await
-    {
+    query.q = match domain::search(&query.q, number) {
+        Ok(q) => q,
+        Err(e) => return failure(e, lang),
+    };
+    let browse = !uri.path().ends_with("/search");
+    match repo.search(lang, &query.q, number, browse).await {
         Ok(rows) => {
             let has_next = rows.len() == 12
                 && crate::domain::search(&query.q, number + 1).is_ok()
-                && match repo
-                    .search(lang, &query.q, number + 1, !uri.path().ends_with("/search"))
-                    .await
-                {
+                && match repo.search(lang, &query.q, number + 1, browse).await {
                     Ok(next) => !next.is_empty(),
                     Err(e) => return failure(e, lang),
                 };
-            page(Index {
+            let route = if browse { "/wiki" } else { "/wiki/search" };
+            let suffix = query_suffix(&query);
+            let mut response = page(Index {
+                route: format!("{route}{suffix}"),
                 has_next,
                 lang,
                 query: query.q,
                 rows,
                 next: number + 1,
-            })
+            });
+            response
+                .extensions_mut()
+                .insert(AlternateUrl::localized(lang, route, &suffix));
+            response
         }
         Err(e) => failure(e, lang),
     }

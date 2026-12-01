@@ -709,16 +709,25 @@ async fn postgres_owner_map_marks_progress_only_for_matching_publication()
         eprintln!("SKIPPED PostgreSQL bestiary overlay: PORTAL_TEST_DATABASE_URL is unset");
         return Ok(());
     };
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await?;
+    let root = sqlx::PgPool::connect(&url).await?;
     let schema = format!("bestiary_overlay_{}", Uuid::now_v7().simple());
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&pool)
+        .execute(&root)
         .await?;
-    sqlx::query(sqlx::AssertSqlSafe(format!("SET search_path TO {schema}")))
-        .execute(&pool)
+    let search_path = schema.clone();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(move |connection, _| {
+            let search_path = search_path.clone();
+            Box::pin(async move {
+                sqlx::query("SELECT set_config('search_path',$1,false)")
+                    .bind(search_path)
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
         .await?;
     oteryn_db::migrate(&pool).await?;
 
@@ -845,8 +854,15 @@ async fn postgres_owner_map_marks_progress_only_for_matching_publication()
                 commit: source_commit.clone(),
             }),
         )
-        .layer(Extension(viewer.clone()));
-        let response = app.oneshot(
+        .layer(Extension(viewer.clone()))
+        .layer(axum::middleware::from_fn_with_state(
+            oteryn_web::chrome::Shell {
+                registry: oteryn_ui::Registry::default(),
+                sessions: oteryn_web::session::SessionLayer::new(pool.clone()),
+            },
+            oteryn_web::chrome::middleware,
+        ));
+        let response = app.clone().oneshot(
             Request::get(format!("/en/atlas/bestiary/{character}?class=&difficulty=&stars=&x=125&y=200&z=7&zoom=0"))
                 .header(header::COOKIE, format!("{}={token}", oteryn_web::session::COOKIE_NAME))
                 .body(Body::empty())?,
@@ -865,18 +881,44 @@ async fn postgres_owner_map_marks_progress_only_for_matching_publication()
         let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
         if overlay {
             assert!(has_nonce);
+            let link = format!("/pl/atlas/bestiary/{character}?x=125&y=200&z=7&zoom=0");
+            assert!(
+                html.split_once("class=\"foot-langs\"")
+                    .ok_or("missing footer")?
+                    .1
+                    .contains(&format!(
+                        "href=\"{}\" lang=\"pl\"",
+                        link.replace('&', "&#38;")
+                    ))
+            );
+            for (locale, other) in [("pl", "en"), ("en", "pl")] {
+                let response = app.clone().oneshot(
+                    Request::get(format!("/{locale}/atlas/bestiary/{character}?class=mammal&x=125&y=200&z=7&zoom=0"))
+                        .header(header::COOKIE, format!("{}={token}", oteryn_web::session::COOKIE_NAME))
+                        .body(Body::empty())?,
+                ).await?;
+                assert_eq!(response.status(), StatusCode::OK);
+                let html =
+                    String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+                let suffix = "?class=mammal&#38;x=125&#38;y=200&#38;z=7&#38;zoom=0";
+                assert!(html.contains(&format!(
+                    "href=\"/{other}/atlas/bestiary/{character}{suffix}\" lang=\"{other}\""
+                )));
+                assert!(html.contains("value=\"mammal\" selected"));
+            }
             qualified = Some(html);
         } else {
             assert!(!html.contains("id=\"bestiary-overlay\""));
         }
     }
 
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&pool)
-        .await?;
     pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
+    root.close().await;
     let html = qualified.ok_or("missing owner response")?;
-    assert!(html.contains("/static/atlas/viewer.js"));
+    assert!(html.contains(r#"src="/static/atlas/viewer.js?v=2""#));
     assert!(html.contains("&#34;x&#34;:125"));
     if let Ok(directory) = std::env::var("PORTAL_BESTIARY_TEST_OUTPUT") {
         let directory = std::path::Path::new(&directory);

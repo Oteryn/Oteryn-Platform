@@ -7,6 +7,7 @@ use axum::{
     routing::get,
 };
 use fluent_bundle::{FluentResource, concurrent::FluentBundle};
+use oteryn_web::chrome::{AlternateUrl, query_suffix};
 use oteryn_world::{WorldOptions, WorldStore};
 use sqlx::PgPool;
 use std::path::PathBuf;
@@ -130,7 +131,7 @@ async fn page(
         body += &format!("<p>{}</p>", t.text("unavailable"));
         return finish(StatusCode::NOT_FOUND, body);
     }
-    let filters = match query {
+    let mut filters = match query {
         Ok(Query(f)) if f.validate().is_ok() => f,
         _ => {
             body += &t.text("invalid");
@@ -155,6 +156,8 @@ async fn page(
         body += &format!("<p>{}</p>", t.text("version-missing"));
         return finish(StatusCode::NOT_FOUND, body);
     }
+    filters.version = Some(snapshot.version);
+    let alternate = AlternateUrl::localized(&lang, "/atlas/delivery", &query_suffix(&filters));
     body += &format!(
         "<p>{}: {}</p><p>{}</p><nav aria-label=\"{}\">",
         t.text("version"),
@@ -440,7 +443,9 @@ async fn page(
             body += "</ul></article>";
         }
     }
-    finish(StatusCode::OK, body)
+    let mut response = finish(StatusCode::OK, body);
+    response.extensions_mut().insert(alternate);
+    response
 }
 
 #[cfg(test)]

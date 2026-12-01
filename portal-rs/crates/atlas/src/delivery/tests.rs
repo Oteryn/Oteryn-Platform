@@ -1025,3 +1025,81 @@ fn bernoulli_percentile_distinguishes_equality_from_a_near_miss() {
         2
     );
 }
+
+#[tokio::test]
+async fn postgres_delivery_locale_switch_keeps_selected_result_and_publication() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let (pool, schema) = database().await.expect("PostgreSQL required");
+    let version: Uuid = sqlx::query_scalar("SELECT version_id FROM world_active_version")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let app = router(
+        pool.clone(),
+        Options { enabled: true },
+        oteryn_world::WorldOptions { enabled: true },
+    )
+    .layer(axum::middleware::from_fn_with_state(
+        oteryn_web::chrome::Shell {
+            registry: oteryn_ui::Registry::default(),
+            sessions: oteryn_web::session::SessionLayer::new(pool.clone()),
+        },
+        oteryn_web::chrome::middleware,
+    ));
+    let get = |path: String| {
+        app.clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+    };
+    for (lang, other) in [("en", "pl"), ("pl", "en")] {
+        for (filters, result) in [
+            (
+                "item=item%3Aore&level=5&floor=7&city=Town&rarity=125000&count=2&tab=creatures",
+                "item:ore",
+            ),
+            (
+                "creature=creature%3Arat&q=rat&tab=creatures",
+                "creature:rat",
+            ),
+        ] {
+            let response = get(format!("/{lang}/atlas/delivery?{filters}"))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+            let html = std::str::from_utf8(&html).unwrap();
+            let footer = html.split_once("class=\"foot-langs\"").unwrap().1;
+            let link = format!("/{other}/atlas/delivery?version={version}&{filters}");
+            assert!(footer.contains(&format!(
+                "href=\"{}\" lang=\"{other}\"",
+                link.replace('&', "&#38;")
+            )));
+            let response = get(link).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+            let html = std::str::from_utf8(&html).unwrap();
+            assert!(html.contains(&format!("lang=\"{other}\"")));
+            assert!(html.contains(&format!("value=\"{result}\"")));
+            assert!(html.contains(&format!("value=\"{version}\"")));
+        }
+        assert_eq!(
+            get(format!("/{lang}/atlas/delivery?count=0"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            get(format!("/{lang}/atlas/delivery?version={}", Uuid::now_v7()))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    cleanup(pool, schema).await;
+}

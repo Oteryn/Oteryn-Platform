@@ -1502,3 +1502,42 @@ async fn wiki_article_footer_follows_published_translation_slug() {
     );
     db.close().await;
 }
+
+#[tokio::test]
+async fn postgres_editorial_wiki_locale_links_keep_search_and_browse() {
+    let db = Database::open().await.expect("PostgreSQL required");
+    let app = db.app().layer(axum::middleware::from_fn_with_state(
+        oteryn_web::chrome::Shell {
+            registry: oteryn_ui::Registry::default(),
+            sessions: oteryn_web::session::SessionLayer::new(db.pool.clone()),
+        },
+        oteryn_web::chrome::middleware,
+    ));
+    for (lang, other) in [("en", "pl"), ("pl", "en")] {
+        for route in ["/wiki/search", "/wiki"] {
+            let response = get(
+                app.clone(),
+                &format!("/{lang}{route}?q=++smok++%26+dragon&page=2"),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = body(response).await;
+            let link = format!("/{other}{route}?q=smok+%26+dragon&page=2");
+            let escaped = link.replace('&', "&#38;");
+            assert_eq!(
+                html.matches(&format!("href=\"{escaped}\" lang=\"{other}\""))
+                    .count(),
+                2
+            );
+            let response = get(app.clone(), &link).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = body(response).await;
+            assert!(html.contains(&format!("lang=\"{other}\"")));
+            assert!(html.contains("value=\"smok &#38; dragon\""));
+        }
+        let response = get(app.clone(), &format!("/{lang}/wiki/search?page=0")).await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!body(response).await.contains("page=0"));
+    }
+    db.close().await;
+}

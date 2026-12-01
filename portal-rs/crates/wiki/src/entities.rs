@@ -9,8 +9,9 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::get,
 };
+use oteryn_web::chrome::{AlternateUrl, query_suffix};
 use oteryn_world::{Entity, WorldOptions, WorldStore};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
 use crate::{
@@ -140,16 +141,16 @@ pub fn mount(app: Router, state: EntityState) -> Router {
         .layer(axum::middleware::from_fn(policy))
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Deserialize, Default, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Filters {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     q: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     category: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     classification: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     kind: String,
     page: Option<i64>,
 }
@@ -314,6 +315,7 @@ struct Listing {
     next: i64,
     title: String,
     route: String,
+    query: String,
     per_type: bool,
 }
 impl Listing {
@@ -404,8 +406,9 @@ async fn listing(
     state: &EntityState,
     lang: &'static str,
     mut filters: Filters,
-    search: bool,
+    route: &str,
 ) -> Response {
+    let search = route == "/wiki/search";
     if !state.enabled {
         return error(StatusCode::NOT_FOUND, lang);
     }
@@ -472,18 +475,14 @@ async fn listing(
     } else {
         t(lang, &filters.kind)
     };
-    let route = if search {
-        "/wiki/search".into()
-    } else if filters.kind.is_empty() {
-        "/wiki".into()
-    } else {
-        format!("/wiki/{}", filters.kind)
-    };
     let next = if number < 1000 { next } else { 0 };
     let per_type = !search && !filters.kind.is_empty();
-    render(Listing {
+    let query = query_suffix(&filters);
+    let alternate = AlternateUrl::localized(lang, route, &query);
+    let mut response = render(Listing {
         per_type,
-        route,
+        route: route.to_owned(),
+        query,
         lang,
         filters,
         rows,
@@ -491,7 +490,9 @@ async fn listing(
         version,
         next,
         title,
-    })
+    });
+    response.extensions_mut().insert(alternate);
+    response
 }
 #[derive(Deserialize)]
 struct EntityKind {
@@ -526,8 +527,9 @@ async fn list(
     if !filters.kind.is_empty() && filters.kind != kind {
         return error(StatusCode::UNPROCESSABLE_ENTITY, lang);
     }
+    let route = format!("/wiki/{kind}");
     filters.kind = kind;
-    listing(&state, lang, filters, false).await
+    listing(&state, lang, filters, &route).await
 }
 async fn dispatch(
     State(state): State<EntityState>,
@@ -617,7 +619,8 @@ async fn dispatch_listing(
         Ok(Query(v)) => v,
         Err(_) => return error(StatusCode::UNPROCESSABLE_ENTITY, lang),
     };
-    let mut response = listing(&state, lang, filters, search).await;
+    let route = if search { "/wiki/search" } else { "/wiki" };
+    let mut response = listing(&state, lang, filters, route).await;
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
@@ -641,6 +644,7 @@ struct Detail {
     facts: Vec<(String, String)>,
     editorial: String,
     route: String,
+    query: &'static str,
 }
 impl Detail {
     fn t(&self, key: &str) -> String {
@@ -743,6 +747,7 @@ async fn detail(
     }
     render(Detail {
         route: format!("/wiki/{kind}/{}", segment(key)),
+        query: "",
         lang,
         title: name(&entity, lang),
         kind: kind.into(),

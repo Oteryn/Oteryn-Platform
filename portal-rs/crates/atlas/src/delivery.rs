@@ -62,7 +62,7 @@ pub struct Delivery {
     pub shops: Vec<shops::ShopOffer>,
     pub requirements: Vec<QuestItem>,
 }
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Filters {
     pub version: Option<Uuid>,

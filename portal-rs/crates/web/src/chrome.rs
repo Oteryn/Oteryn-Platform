@@ -19,6 +19,23 @@ pub struct Shell {
 /// A localized destination resolved by the page handler from validated data.
 #[derive(Clone, Debug)]
 pub struct AlternateUrl(pub String);
+
+impl AlternateUrl {
+    /// The route and query come from the handler that validated the request.
+    pub fn localized(lang: &str, route: &str, query: &str) -> Self {
+        let other = if lang == "pl" { "en" } else { "pl" };
+        Self(format!("/{other}{route}{query}"))
+    }
+}
+
+/// Encode validated query fields for a link. Templates escape the resulting URL as HTML.
+pub fn query_suffix(filters: impl serde::Serialize) -> String {
+    match serde_urlencoded::to_string(filters) {
+        Ok(query) if !query.is_empty() => format!("?{query}"),
+        _ => String::new(),
+    }
+}
+
 /// CSP for portal HTML that only loads same-origin scripts and styles.
 pub const PORTAL_CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 

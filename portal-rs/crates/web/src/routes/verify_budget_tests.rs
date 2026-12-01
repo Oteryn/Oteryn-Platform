@@ -607,22 +607,8 @@ async fn verification_language_switch_keeps_pending_confirmation()
     sqlx::query("INSERT INTO web_sessions(id_hash,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at) VALUES($1,'regression',$2,now()+interval '1 hour',now()+interval '1 day')")
         .bind(Sha256::digest(raw.as_bytes()).to_vec()).bind(&csrf).execute(&db.pool).await?;
     let cookie = format!("{}={raw}", crate::session::COOKIE_NAME);
-    let app = crate::router(
-        AppState {
-            db: db.pool.clone(),
-        },
-        "static",
-    )
-    .layer(axum::middleware::from_fn_with_state(
-        crate::chrome::Shell {
-            registry: oteryn_ui::Registry::default(),
-            sessions: crate::session::SessionLayer::new(db.pool.clone()),
-        },
-        crate::chrome::middleware,
-    ))
-    .layer(Extension(ConnectInfo(
-        "192.0.2.82:1234".parse::<std::net::SocketAddr>()?,
-    )));
+    let origin = "https://portal.example.test";
+    let app = verification_app(&db.pool, origin, "192.0.2.82:1234".parse()?);
     let pl = format!("/pl/verify-email?token={token}");
     let en = format!("/en/verify-email?token={token}");
     for (lang, current, other, alternate) in [("pl", &pl, "en", &en), ("en", &en, "pl", &pl)] {
@@ -643,7 +629,7 @@ async fn verification_language_switch_keeps_pending_confirmation()
         )));
         assert!(html.contains(&format!(r#"action="{current}""#)));
         assert!(html.contains(&format!(r#"<html lang="{lang}""#)));
-        assert_eq!(headers["referrer-policy"], "no-referrer");
+        assert_eq!(headers["referrer-policy"], "strict-origin");
         assert_eq!(headers["cache-control"], "no-store");
         assert!(verify::available(&db.pool, &token).await?);
     }
@@ -658,6 +644,42 @@ async fn verification_language_switch_keeps_pending_confirmation()
     assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
     assert_eq!(blocked.headers()["referrer-policy"], "no-referrer");
     assert!(verify::available(&db.pool, &token).await?);
+    for (origin, csrf) in [
+        ("null", csrf.as_str()),
+        ("https://other.example.test", csrf.as_str()),
+        (origin, "wrong"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(&en)
+                    .header("cookie", &cookie)
+                    .header("origin", origin)
+                    .header("sec-fetch-site", "same-origin")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("_csrf={csrf}")))?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(verify::available(&db.pool, &token).await?);
+    }
+    let expired = "a4".repeat(32);
+    sqlx::query("INSERT INTO account_email_tokens(account_id,token_hash,purpose,expires_at) VALUES($1,$2,'verify_email',now()-interval '1 hour')")
+        .bind(account).bind(verify::token_hash(&expired)).execute(&db.pool).await?;
+    let refusal = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/pl/verify-email?token={expired}"))
+                .header("cookie", &cookie)
+                .header("origin", origin)
+                .header("sec-fetch-site", "same-origin")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("_csrf={csrf}")))?,
+        )
+        .await?;
+    assert_eq!(refusal.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(refusal.headers()["referrer-policy"], "no-referrer");
+    assert!(verify::available(&db.pool, &token).await?);
     let accepted = app
         .clone()
         .oneshot(
@@ -669,7 +691,14 @@ async fn verification_language_switch_keeps_pending_confirmation()
         .await?;
     assert_eq!(accepted.status(), StatusCode::OK);
     assert!(!verify::available(&db.pool, &token).await?);
-    let replay = app
+    let verified: bool = sqlx::query_scalar(
+        "SELECT email_verified_at IS NOT NULL AND status='active' FROM accounts WHERE id=$1",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(verified);
+    let replay = verification_app(&db.pool, origin, "192.0.2.82:1234".parse()?)
         .oneshot(
             Request::get(&pl)
                 .header("cookie", &cookie)
@@ -680,5 +709,74 @@ async fn verification_language_switch_keeps_pending_confirmation()
     assert_eq!(replay.headers()["referrer-policy"], "no-referrer");
     let html = axum::body::to_bytes(replay.into_body(), 100_000).await?;
     assert!(!std::str::from_utf8(&html)?.contains(&token));
+    if let Ok(playwright) = std::env::var("PORTAL_VERIFICATION_PLAYWRIGHT_MODULE") {
+        native_verification_form(&db.pool, &playwright).await?;
+    }
     db.close().await
+}
+
+async fn native_verification_form(
+    pool: &sqlx::PgPool,
+    playwright: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let cases = [("en", "a2".repeat(32)), ("pl", "a3".repeat(32))];
+    let mut accounts = Vec::new();
+    for (lang, token) in &cases {
+        let account: oteryn_identity::AccountId = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,locale) VALUES($1,'unused',$2) RETURNING id",
+        )
+        .bind(format!("verify-form-{lang}@example.test"))
+        .bind(lang)
+        .fetch_one(pool)
+        .await?;
+        sqlx::query("INSERT INTO account_email_tokens(account_id,token_hash,purpose,expires_at) VALUES($1,$2,'verify_email',now()+interval '1 hour')")
+            .bind(account).bind(verify::token_hash(token)).execute(pool).await?;
+        accounts.push(account);
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("http://localhost:{}", listener.local_addr()?.port());
+    let app = verification_app(pool, &origin, "192.0.2.83:1234".parse()?);
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let playwright = playwright.to_owned();
+    let status = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("node")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/routes/verify_browser.mjs"
+            ))
+            .env("PORTAL_VERIFICATION_PLAYWRIGHT_MODULE", playwright)
+            .arg(origin)
+            .args(cases.iter().map(|(_, token)| token))
+            .status()
+    })
+    .await;
+    server.abort();
+    assert!(status??.success());
+    for account in accounts {
+        let verified: bool = sqlx::query_scalar(
+            "SELECT a.email_verified_at IS NOT NULL AND a.status='active' AND t.used_at IS NOT NULL
+             FROM accounts a JOIN account_email_tokens t ON t.account_id=a.id WHERE a.id=$1",
+        )
+        .bind(account)
+        .fetch_one(pool)
+        .await?;
+        assert!(verified);
+    }
+    Ok(())
+}
+
+fn verification_app(pool: &sqlx::PgPool, origin: &str, source: std::net::SocketAddr) -> Router {
+    crate::router(AppState { db: pool.clone() }, "static")
+        .layer(axum::middleware::from_fn_with_state(
+            crate::chrome::Shell {
+                registry: oteryn_ui::Registry::default(),
+                sessions: crate::session::SessionLayer::new(pool.clone()),
+            },
+            crate::chrome::middleware,
+        ))
+        .layer(Extension(crate::csrf::CsrfConfig {
+            trusted_origins: vec![origin.into()],
+            ..Default::default()
+        }))
+        .layer(Extension(ConnectInfo(source)))
 }

@@ -10,7 +10,7 @@
   {% if overlay.is_some() %}
   <meta name="referrer" content="no-referrer">
   <link rel="stylesheet" href="/static/atlas/viewer.css">
-  <script src="/static/atlas/viewer.js" nonce="{{ nonce }}" defer></script>
+  <script src="{{ crate::web::VIEWER_SCRIPT }}" nonce="{{ nonce }}" defer></script>
   <script nonce="{{ nonce }}">{% include "bestiary/overlay.js" %}</script>
   {% endif %}
 </head>

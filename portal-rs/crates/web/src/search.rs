@@ -2,7 +2,10 @@
 //! Owning content crates depend on web, so the local query is a read-only seam.
 use std::{future::Future, pin::Pin, sync::Arc};
 
-use crate::ratelimit::{RateLimit, RateLimiter, WikiSearch};
+use crate::{
+    chrome::{AlternateUrl, query_suffix},
+    ratelimit::{RateLimit, RateLimiter, WikiSearch},
+};
 use askama::Template;
 use axum::{
     Extension, Router,
@@ -11,7 +14,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
 
 /// Search providers must enforce current visibility, lifecycle and freshness on
@@ -43,12 +46,12 @@ pub struct Hit {
     pub href: String,
     pub kind: String,
 }
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Filters {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     q: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     kind: String,
     page: Option<i64>,
 }
@@ -264,6 +267,7 @@ async fn show(
     let more = hits.len() > 20;
     hits.truncate(20);
     let next = filters.page.unwrap_or(1) + 1;
+    let alternate = AlternateUrl::localized(lang, "/search", &query_suffix(&filters));
     let mut response = crate::render(&Page {
         lang,
         filters,
@@ -274,6 +278,7 @@ async fn show(
         more: more && next <= 1000,
         unavailable,
     });
+    response.extensions_mut().insert(alternate);
     if unavailable {
         *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
     }

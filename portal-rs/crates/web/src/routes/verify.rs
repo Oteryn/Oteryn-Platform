@@ -168,7 +168,7 @@ async fn verification(
                 |Extension(chrome)| chrome,
             );
             chrome.lang = lang.to_owned();
-            return Ok(crate::render(&Confirmation {
+            let mut response = crate::render(&Confirmation {
                 chrome,
                 title: language.text("verify-title"),
                 confirm,
@@ -179,7 +179,16 @@ async fn verification(
                     .csrf_token()
                     .await
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-            }));
+            });
+            // Native form POSTs need an Origin. Send only the origin as Referer,
+            // even to same-origin resources, because this document URL bears a token.
+            if response.status().is_success() {
+                response.headers_mut().insert(
+                    axum::http::header::REFERRER_POLICY,
+                    axum::http::HeaderValue::from_static("strict-origin"),
+                );
+            }
+            return Ok(response);
         }
         return message(
             language,

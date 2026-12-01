@@ -3,8 +3,9 @@
   const view = document.getElementById('atlas');
   if (!view) return;
   const data = JSON.parse(view.dataset.map);
-  const atlasPath = `/${document.documentElement.lang}/atlas`;
-  const pathCoordinates = location.pathname.split('/').length === 6;
+  const publicAtlas = view.hasAttribute('data-public-atlas');
+  const pathCoordinates = publicAtlas && location.pathname.split('/').length === 6;
+  const alternate = document.querySelector('.foot-langs a[hreflang]:not([aria-current])');
   const canvas = view.querySelector('canvas'), ctx = canvas.getContext('2d');
   if (!ctx) return;
   const floor = document.getElementById('floor'), status = document.getElementById('status');
@@ -60,20 +61,24 @@
       ctx.fillStyle = '#ffdc78'; ctx.beginPath();
       ctx.arc((marker.x-m.bounds.min_x)/scale-left,(marker.y-m.bounds.min_y)/scale-top,6,0,2*Math.PI); ctx.fill();
       if (updateMarkerList) {
-        const li = document.createElement('li'), link = document.createElement('a');
-        link.href = `/${document.documentElement.lang}/wiki/npcs/${encodeURIComponent(marker.entity_key)}`;
-        link.textContent = `${marker.entity_key} (${marker.x}, ${marker.y}, ${marker.floor})`;
-        li.append(link); list.append(li);
+        const li = document.createElement('li');
+        const label = `${marker.entity_key} (${marker.x}, ${marker.y}, ${marker.floor})`;
+        if (view.dataset.wikiEntities === 'true') {
+          const link = document.createElement('a');
+          link.href = `/${document.documentElement.lang}/wiki/npcs/${encodeURIComponent(marker.entity_key)}`;
+          link.textContent = label;
+          li.append(link);
+        } else {
+          li.textContent = label;
+        }
+        list.append(li);
       }
     }
     announce(status, status.dataset.position.replace(/%(x|y|floor|zoom)/g,
       (_, key) => ({x, y, floor: z, zoom})[key]));
     announce(tileStatus, missing ? tileStatus.dataset.missing : '');
-    const url = new URL(location.href);
-    if (pathCoordinates) url.pathname = `${atlasPath}/${z}/${x}/${y}`;
-    else for (const [key,value] of Object.entries({x,y,z})) url.searchParams.set(key,value);
-    url.searchParams.set('zoom',zoom);
-    shareUrl = url.href;
+    shareUrl = viewportUrl(location.href);
+    if (alternate) alternate.href = viewportUrl(alternate.href);
     if (historyTimer === undefined && shareUrl !== location.href) {
       // Coalesce pointer moves and tile callbacks below Safari's history update limit.
       historyTimer = setTimeout(() => {
@@ -89,6 +94,17 @@
     overlay({x,y,z,zoom,scale,left,top,m,canvas,ctx,shareUrl});
     zoomIn.setAttribute('aria-disabled', zoom === m.levels.at(-1).z);
     zoomOut.setAttribute('aria-disabled', zoom === m.levels[0].z);
+  }
+  function viewportUrl(href) {
+    const url = new URL(href);
+    if (pathCoordinates) {
+      url.pathname = `/${url.pathname.split('/')[1]}/atlas/${z}/${x}/${y}`;
+    } else {
+      for (const [key, value] of Object.entries({x,y,z})) url.searchParams.set(key, value);
+    }
+    url.searchParams.set('zoom', zoom);
+    if (publicAtlas) url.searchParams.set('version', data.publication);
+    return url.href;
   }
   function move(dx,dy) { const scale=2**(manifest().levels.at(-1).z-zoom); x+=dx*scale; y+=dy*scale; draw(); }
   function zoomBy(button, step) {
@@ -346,29 +362,31 @@ async function atlasSpawns(publication, redraw, install) {
   const atlas = document.getElementById('atlas');
   const lang = document.documentElement.lang;
   if (!atlas || !['pl', 'en'].includes(lang)) return;
-  fetch(`/${lang}/atlas/places`, { credentials: 'same-origin', cache: 'no-store' })
+  const path = `/${lang}/atlas/places`;
+  fetch(path, { credentials: 'same-origin', cache: 'no-store', redirect: 'error' })
     .then(response => response.ok ? response.text() : null)
     .then(markup => {
       if (!markup) return;
       const page = new DOMParser().parseFromString(markup, 'text/html');
-      const heading = page.querySelector('h1');
-      if (!heading) return;
+      const places = page.querySelector('main.journal-places');
+      const heading = places?.querySelector('h1');
+      const rows = places?.querySelector('ul.places');
+      if (!heading || !rows) return;
       const link = document.createElement('a');
-      link.href = `/${lang}/atlas/places`;
+      link.href = path;
       link.textContent = heading.textContent;
       const layer = document.createElement('details');
       layer.className = 'hunting-places-layer';
       const summary = document.createElement('summary');
       summary.textContent = heading.textContent;
       layer.append(summary, link);
-      const help = page.querySelector('main > p');
+      const help = places.querySelector(':scope > p');
       if (help) {
         const description = document.createElement('p');
         description.textContent = help.textContent;
         layer.append(description);
       }
-      const rows = page.querySelector('ul.places');
-      if (rows) layer.append(document.importNode(rows, true));
+      layer.append(document.importNode(rows, true));
       document.getElementById('atlas-viewer').append(layer);
     }).catch(() => {});
 })();
