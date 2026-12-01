@@ -1,4 +1,5 @@
 pub(super) mod catalog;
+mod checkout_reviews;
 pub(super) mod payments;
 
 use crate::{rbac::Permission, web};
