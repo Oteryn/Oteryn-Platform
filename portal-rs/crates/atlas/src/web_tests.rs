@@ -169,7 +169,7 @@ async fn postgres_viewer_routes() -> TestResult {
         );
         let body = String::from_utf8(to_bytes(r.into_body(), 1_000_000).await?.to_vec())?;
         assert!(body.contains(&format!("lang=\"{lang}\"")));
-        assert!(body.contains("&#34;wiki_entities&#34;:false"));
+        assert!(body.contains("&#34;wiki_npcs&#34;:[]"));
         assert!(body.contains("&#34;x&#34;:100"));
         assert!(body.contains("aria-describedby=\"help status\""));
         assert!(body.contains("id=\"status\" role=\"status\" aria-atomic=\"true\""));
@@ -178,7 +178,7 @@ async fn postgres_viewer_routes() -> TestResult {
         assert!(body.contains("public-npc"));
         assert!(!body.contains("hidden-npc"));
     }
-    let wiki_enabled = app.clone().layer(Extension(WikiEntityLinks(true)));
+    let wiki_enabled = app.clone().layer(Extension(WikiEntityLinks::Legacy));
     for path in ["/en/atlas", "/pl/atlas/7/100/200"] {
         let response = wiki_enabled
             .clone()
@@ -186,7 +186,16 @@ async fn postgres_viewer_routes() -> TestResult {
             .await?;
         assert_eq!(response.status(), StatusCode::OK);
         let body = String::from_utf8(to_bytes(response.into_body(), 1_000_000).await?.to_vec())?;
-        assert!(body.contains("&#34;wiki_entities&#34;:true"));
+        assert!(body.contains("&#34;wiki_npcs&#34;:["));
+        assert!(
+            body.split_once("&#34;wiki_npcs&#34;:[")
+                .ok_or("Wiki links")?
+                .1
+                .split_once(']')
+                .ok_or("Wiki links end")?
+                .0
+                .contains("public-npc")
+        );
     }
     let mut bodies = Vec::new();
     for path in [
@@ -217,6 +226,9 @@ async fn postgres_viewer_routes() -> TestResult {
         .ok_or("prefix match")?;
     assert!(exact < prefix);
     assert!(!body.contains("hidden-npc"));
+    assert!(
+        body.contains(r#"href="/en/atlas/7/100/200?version=01900000-0000-7000-8000-000000000001""#)
+    );
     let pinned_tile = format!("{tile}?publication=01900000-0000-7000-8000-000000000001");
     assert_eq!(
         app.clone()

@@ -7,7 +7,7 @@ Set `OTERYN_ATLAS_DIRECTORY` to the private tile directory used by the viewer
 and annotation writes. The viewer accepts either `/{lang}/atlas?x=…&y=…&z=…`
 or `/{lang}/atlas/{floor}/{x}/{y}`. Its `q` search ranks approved NPC marker
 names and keys by exact, prefix, then substring match, case-insensitively.
-Search results and browser tile and spawn requests retain the page's publication
+Share URLs, search results, and browser tile and spawn requests retain the page's publication
 UUID so a reimport of the same commit cannot replace part of the open map.
 
 The read-only Game reference is pinned at
@@ -21,7 +21,8 @@ Laravel support ownership and pending-report limits inform the local seam.
 `GET /atlas/spawns` requires `version` (full source commit), `floor` and inclusive
 `min_x,min_y,max_x,max_y`. The viewer supplies the publication UUID as
 `publication` alongside the source commit. It returns one `{spawn,cell,creature,respawn_ms}` per
-visible monster point. A point without an ordinary respawn timer returns
+visible monster point. `wiki_link: true` appears when Wiki can resolve the creature
+in its selected public catalogue. A point without an ordinary respawn timer returns
 `respawn_ms: null`. Missing or mismatched world state is unavailable, and
 malformed queries are 400. The viewer groups points in a screen-space grid when zoomed out,
 counts distinct source spawns separately from monsters, and exposes floor,
@@ -36,13 +37,18 @@ synchronizer CSRF token.
   Each marker includes `version` (publication UUID or null for older markers).
   Only markers matching the open publication have map links and dots. Owners
   can still delete markers from earlier publications or with no recorded version.
-- `POST /atlas/private-markers`: `{version,x,y,floor,text}`, label 1–80 characters, 201;
+- `POST /atlas/private-markers`: `{operation_id,version,x,y,floor,text}`, label 1–80 characters, 201;
   maximum 100 markers per account, checked under an account row lock.
 - `DELETE /atlas/private-markers/{id}`: owner-scoped, 204 or 404.
 - `POST /atlas/map-reports`: same location shape, description 10–2000 characters,
   201 after durable insertion into `atlas_map_reports`.
 
-Both POST routes require the current publication UUID as `version`. The
+Supply a new UUID as `operation_id` for each new submission. Retrying the same
+operation and payload returns the original 201 and, for markers, the same
+marker ID. A changed payload with the same operation ID returns 409. Receipts
+are scoped to the account and route and committed with the annotation.
+
+New submissions require the current publication UUID as `version`. The
 transaction checks that publication remains active until insertion commits.
 A stale UUID returns 409. A floor without a valid manifest or coordinates
 outside its bounds return 422. Coordinates are unsigned 16-bit, floor unsigned

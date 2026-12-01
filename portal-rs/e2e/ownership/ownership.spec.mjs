@@ -3,6 +3,7 @@ import {spawnSync} from 'node:child_process';
 import {test, expect} from '../fixtures.mjs';
 import {login, password, pool, submit} from '../helpers.mjs';
 import {action, isolatedAdmin, loginWithRecoveryCode, query} from '../staff-rbac-helpers.mjs';
+import {withAtlasPublication} from '../public-depth-helpers.mjs';
 import {listing, uuid7} from '../game-sim-helpers.mjs';
 
 const ownership = test.extend({
@@ -610,7 +611,7 @@ ownership('character service read, schedule, cancel and rename are owner-only', 
 });
 
 
-ownership('Atlas marker list and deletion enforce the marker owner', async ({players: {a, b}}) => {
+ownership('Atlas marker list and deletion enforce the marker owner', async ({players: {a, b}}) => withAtlasPublication(async version => {
   const path = '/atlas/private-markers';
   const label = `Private marker ${randomUUID()}`;
   const headers = (page, token) => ({
@@ -623,11 +624,11 @@ ownership('Atlas marker list and deletion enforce the marker owner', async ({pla
   }
   const aToken = (await markers(a.page)).csrf_token;
   const create = await a.page.request.post(path, {
-    data: {x: 100, y: 200, floor: 7, text: label}, headers: headers(a.page, aToken),
+    data: {operation_id: randomUUID(), version, x: 100, y: 200, floor: 7, text: label}, headers: headers(a.page, aToken),
   });
   expect(create.status()).toBe(201);
   const {id} = await create.json();
-  expect((await markers(a.page)).markers).toContainEqual({id, x: 100, y: 200, floor: 7, label});
+  expect((await markers(a.page)).markers).toContainEqual({id, version, x: 100, y: 200, floor: 7, label});
   const foreign = await markers(b.page);
   expect(foreign.markers.some((marker) => marker.id === id || marker.label === label)).toBe(false);
   const snapshot = () => query('SELECT * FROM atlas_private_markers WHERE id=$1', [id]);
@@ -639,7 +640,7 @@ ownership('Atlas marker list and deletion enforce the marker owner', async ({pla
     headers: headers(a.page, aToken),
   })).status()).toBe(204);
   expect(await snapshot()).toEqual([]);
-});
+}));
 
 const nativeClient = '019a0000-0000-7000-8000-0000000c11e7';
 const callback = 'https://localhost:18443/__oauth/callback';

@@ -3,6 +3,7 @@
 pub mod tiles;
 
 pub mod web;
+pub mod wiki_links;
 
 pub mod delivery;
 pub mod spawns;

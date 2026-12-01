@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
   const browser=await chromium.launch({headless:true,executablePath:process.env.PORTAL_ATLAS_CHROMIUM});
   try {
     const context=await browser.newContext({viewport:{width:360,height:800}});
-    const [origin,token]=process.argv.slice(2);
+    const [origin,token,other,publication]=process.argv.slice(2);
     await context.addCookies([{name:'__Host-oteryn_session',value:token,domain:new URL(origin).hostname,path:'/',secure:true,httpOnly:true,sameSite:'Lax'}]);
     const page=await context.newPage(), errors=[];
     page.on('pageerror',error=>errors.push(error.message));
@@ -38,6 +38,15 @@ const assert = require('node:assert/strict');
     await page.locator('#atlas').focus();
     await page.keyboard.press('ArrowRight');
     await page.waitForURL(url => url.pathname === '/en/atlas/7/228/200');
+    assert.equal(new URL(page.url()).searchParams.get('version'), publication);
+    for (const lang of ['pl', 'en']) {
+      assert.equal((await page.goto(`${origin}/${lang}/atlas`)).status(), 200);
+      const current = page.locator('.spawn-panel nav a');
+      const url = new URL(await current.getAttribute('href'));
+      assert.equal(url.searchParams.get('version'), publication);
+      await page.waitForURL(url.href);
+      if (lang === 'en') console.log(`Shared place: ${url.pathname}${url.search}`);
+    }
     async function focused(locator) {
       assert.equal(await locator.evaluate(node => node === document.activeElement), true);
     }
@@ -58,7 +67,9 @@ const assert = require('node:assert/strict');
         await spawnDetails.locator('summary').click();
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
         const place = page.getByRole('link', { name: labels.place });
-        assert.match(await place.getAttribute('href'), /x=100.*y=200.*z=7.*zoom=0/);
+        const href = await place.getAttribute('href');
+        assert.match(href, /x=100.*y=200.*z=7.*zoom=0/);
+        assert.equal(new URL(href).searchParams.get('version'), publication);
 
         await page.locator('#out').focus();
         await page.keyboard.press('Tab');
@@ -109,17 +120,18 @@ const assert = require('node:assert/strict');
       }
     }
     await page.setViewportSize({ width: 390, height: 900 });
-    const spawnTextPath = '**/atlas/spawns-text/en';
-    await page.route(spawnTextPath, async route => {
+    const spawnsPath = '**/atlas/spawns?*';
+    await page.route(spawnsPath, async route => {
       const response = await route.fetch();
-      await route.fulfill({ response, headers: {...response.headers(), 'x-atlas-wiki-creatures': 'true'} });
+      const points = await response.json();
+      await route.fulfill({ response, json: points.map(point => ({...point, wiki_link: true})) });
     });
     await page.goto(`${origin}/en/atlas?x=100&y=200&z=7&zoom=0`);
     await page.waitForFunction(() => document.querySelector('.spawn-panel>p')?.textContent.includes(': 2;'));
     const linkedSpawn = page.locator('.spawn-panel details').first();
     await linkedSpawn.locator('summary').click();
     assert.equal(await linkedSpawn.getByRole('link', { name: 'visible' }).first().getAttribute('href'), '/en/wiki/creatures/visible');
-    await page.unroute(spawnTextPath);
+    await page.unroute(spawnsPath);
     await page.evaluate(() => {
       window.historyThrottleAttempts = 0;
       history.replaceState = () => {
@@ -140,14 +152,34 @@ const assert = require('node:assert/strict');
     await page.keyboard.press('Tab');
     const save = page.getByRole('button',{name:'Save marker at map centre'});
     await focused(save);
+    const submissions = [];
+    const markerPath = '**/atlas/private-markers';
+    await page.route(markerPath, async route => {
+      if (route.request().method() !== 'POST') return route.continue();
+      submissions.push(route.request().postDataJSON());
+      if (submissions.length !== 1) return route.continue();
+      const committed = await route.fetch();
+      assert.equal(committed.status(), 201);
+      await route.abort('connectionreset');
+    });
+    await page.keyboard.press('Enter');
+    await page.getByRole('status').filter({hasText:'Unavailable or invalid input.'}).waitFor();
+    await page.locator('#east').click();
+    await save.focus();
     await page.keyboard.press('Enter');
     await page.getByRole('link',{name:'Browser marker',exact:true}).waitFor();
     await focused(save);
+    assert.equal(submissions.length, 2);
+    assert.match(submissions[0].operation_id, /^[0-9a-f-]{36}$/);
+    assert.deepEqual(submissions[0], submissions[1]);
+    await page.unroute(markerPath);
     // Hold the spawns load behind the report refusal: a late load must not erase the refusal.
     let release; const held=new Promise(resolve=>{release=resolve;});
     await page.route('**/atlas/spawns?*',async route=>{await held; await route.continue();});
     await page.reload();
-    await page.getByRole('link',{name:'Browser marker',exact:true}).waitFor();
+    const persisted = page.getByRole('link',{name:'Browser marker',exact:true});
+    await persisted.first().waitFor();
+    assert.equal(await persisted.count(), 1);
     const item = page.getByRole('listitem').filter({has:page.getByRole('link',{name:'Browser marker',exact:true})});
     const remove = item.getByRole('button',{name:'Delete marker'});
     assert.match(await remove.ariaSnapshot(), /Delete marker/);
@@ -181,6 +213,25 @@ const assert = require('node:assert/strict');
       assert.ok((await details.locator('p').first().textContent()).includes(label),
         `fixed-at-reset spawn must show "${label}"`);
     }
+    await context.addCookies([{name:'__Host-oteryn_session',value:other,domain:new URL(origin).hostname,path:'/',secure:true,httpOnly:true,sameSite:'Lax'}]);
+    const reportRequests=[];
+    await page.route('**/atlas/map-reports', async route => {
+      reportRequests.push(route.request().postDataJSON());
+      if (reportRequests.length !== 1) return route.continue();
+      const committed = await route.fetch();
+      assert.equal(committed.status(), 201);
+      await route.abort('connectionreset');
+    });
+    await page.goto(`${origin}/pl/atlas?x=100&y=200&z=7&zoom=0`);
+    const polish = await (await page.request.get(`${origin}/atlas/spawns-text/pl`)).json();
+    await page.getByLabel(polish.description).fill('Błąd mapy do poprawienia.');
+    await page.getByRole('button',{name:polish.send}).click();
+    await page.getByRole('status').filter({hasText:polish.failed}).waitFor();
+    await page.getByRole('button',{name:polish.send}).click();
+    await page.getByRole('status').filter({hasText:polish.saved}).waitFor();
+    assert.equal(reportRequests.length, 2);
+    assert.match(reportRequests[0].operation_id, /^[0-9a-f-]{36}$/);
+    assert.deepEqual(reportRequests[0], reportRequests[1]);
     assert.deepEqual(errors,[]);
     console.log('Browser: 390/1440 px, PL/EN, grouping, viewport counts, place link, keyboard, private marker persistence/deletion, CSRF and report refusal passed');
   } finally { await browser.close(); }

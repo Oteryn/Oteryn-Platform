@@ -1386,3 +1386,186 @@ async fn legacy_article_slug_reaches_the_site_fallback() -> Result<(), Box<dyn s
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn postgres_atlas_npc_and_spawn_links_match_wiki_details() {
+    use oteryn_atlas::{spawns, web::Viewer, wiki_links::WikiEntityLinks};
+    use oteryn_world::catalog::{CatalogStore, Fence, Source};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let Some(mut db) = Database::open().await else {
+        return;
+    };
+    let commit = "a".repeat(40);
+    let directory = std::env::temp_dir().join(&db.schema);
+    let floor = directory.join(&commit).join("7");
+    std::fs::create_dir_all(&floor).unwrap();
+    std::fs::write(
+        floor.join("manifest.json"),
+        json!({
+            "format_version": 1, "world_version": commit, "floor": 7, "tile_size": 256,
+            "bounds": {"min_x": 0, "min_y": 0, "max_x": 256, "max_y": 256},
+            "levels": [{"z": 0, "width": 256, "height": 256, "columns": 1, "rows": 1}],
+            "tiles": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let cell = json!({"x": 100, "y": 200, "floor": 7});
+    let targets = ["oteryn:npc.keeper", "oteryn:creature.rat"];
+    let families = ["NPC", "Creature"];
+    for (key, kind) in targets.into_iter().zip(families) {
+        sqlx::query("INSERT INTO world_entities(version_id,kind,key,data,publishable) VALUES($1,$2,$3,$4,true)")
+            .bind(db.version).bind(kind).bind(key).bind(json!({"name": "Legacy entity"}))
+            .execute(&db.pool).await.unwrap();
+        db.world().allow(kind, key).await.unwrap();
+    }
+    for (kind, data) in [
+        (
+            "npc-placements",
+            json!({"declaration":{"npc":targets[0],"cell":cell}}),
+        ),
+        (
+            "Spawn.Source",
+            json!({"declaration":{"points":[{"creature":targets[1],"cell":cell,"respawn_ms":1000}]}}),
+        ),
+    ] {
+        sqlx::query("INSERT INTO world_entities(version_id,kind,key,data,publishable) VALUES($1,$2,'atlas-test',$3,true)")
+            .bind(db.version).bind(oteryn_world::canonical_kind(kind)).bind(data)
+            .execute(&db.pool).await.unwrap();
+        db.world().allow(kind, "atlas-test").await.unwrap();
+    }
+    let verify_links = async |db: &Database, wiki_enabled, expected: [StatusCode; 2]| {
+        let links = WikiEntityLinks::new(wiki_enabled, db.catalog.as_ref());
+        let atlas = oteryn_atlas::web::router(Viewer {
+            enabled: true,
+            directory: directory.clone(),
+            world: db.world(),
+        })
+        .merge(spawns::router(db.pool.clone(), true, true))
+        .layer(axum::Extension(links));
+        let app = db.app(wiki_enabled).merge(atlas);
+        let get = async |url: &str, status| {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(url)
+                        .extension(ConnectInfo(
+                            "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
+                        ))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{url}");
+            to_bytes(response.into_body(), 1_000_000).await.unwrap()
+        };
+        let spawns_url = format!(
+            "/atlas/spawns?version={commit}&publication={}&floor=7&min_x=100&max_x=100&min_y=200&max_y=200",
+            db.version
+        );
+        let data: serde_json::Value =
+            serde_json::from_slice(&get(&spawns_url, StatusCode::OK).await).unwrap();
+        assert_eq!(data[0]["creature"], targets[1]);
+        assert_eq!(
+            data[0]["wiki_link"].as_bool().unwrap_or(false),
+            expected[1] == StatusCode::OK
+        );
+        for lang in ["pl", "en"] {
+            let bytes = get(&format!("/{lang}/atlas/7/100/200"), StatusCode::OK).await;
+            let html = std::str::from_utf8(&bytes).unwrap();
+            assert!(html.contains(targets[0]));
+            let (_, keys) = html.split_once("&#34;wiki_npcs&#34;:[").unwrap();
+            assert_eq!(
+                keys.split_once(']').unwrap().0.contains(targets[0]),
+                expected[0] == StatusCode::OK
+            );
+            for ((kind, key), status) in
+                ["npcs", "creatures"].into_iter().zip(targets).zip(expected)
+            {
+                get(&format!("/{lang}/wiki/{kind}/{}", segment(key)), status).await;
+            }
+        }
+    };
+    verify_links(&db, false, [StatusCode::NOT_FOUND; 2]).await;
+    verify_links(&db, true, [StatusCode::OK; 2]).await;
+
+    let mut value = catalog_fixture::supported_source();
+    value["required_capabilities"] = json!(["creature", "npc"]);
+    value["capability_manifest"] = json!([
+        {"capability_id":"creature","support":"supported"},
+        {"capability_id":"npc","support":"supported"}
+    ]);
+    value["completeness_manifest"] = json!([
+        {"capability_id":"creature","state":"complete"},
+        {"capability_id":"npc","state":"complete"}
+    ]);
+    value["entities"] = json!([
+        {"type":"creature","content_key":targets[1],"capability_id":"creature","data":{"name":"Native creature"}},
+        {"type":"npc","content_key":targets[0],"capability_id":"npc","data":{"name":"Native keeper"}}
+    ]);
+    let fixture = catalog_fixture::emit(value);
+    let source = Source::local(
+        "test-only.json".into(),
+        Fence {
+            source_revision: fixture.text("source_revision"),
+            authority_epoch: fixture.text("authority_epoch"),
+            ruleset_id: fixture.text("ruleset_id"),
+            content_profile_id: fixture.text("content_profile_id"),
+            snapshot_id: fixture.text("snapshot_id"),
+        },
+        fixture.sha256(),
+    );
+    let candidate =
+        oteryn_world::catalog::verify(&fixture.bytes, &fixture.sidecar, &source.fence).unwrap();
+    candidate.persist_inactive(&db.pool).await.unwrap();
+    candidate.publish(&db.pool).await.unwrap();
+    let ready = Arc::new(AtomicBool::new(false));
+    db.catalog =
+        Some(CatalogStore::new(db.pool.clone(), Some(source)).with_readiness(ready.clone()));
+    verify_links(&db, true, [StatusCode::SERVICE_UNAVAILABLE; 2]).await;
+    ready.store(true, Ordering::Release);
+    verify_links(&db, true, [StatusCode::OK; 2]).await;
+
+    let native = db
+        .catalog
+        .as_ref()
+        .unwrap()
+        .active_version_id()
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query("DELETE FROM world_entities WHERE version_id=$1 AND kind='Creature'")
+        .bind(native)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    verify_links(&db, true, [StatusCode::OK, StatusCode::NOT_FOUND]).await;
+    sqlx::query("UPDATE world_entities SET publishable=false WHERE version_id=$1 AND kind='NPC'")
+        .bind(native)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    verify_links(&db, true, [StatusCode::NOT_FOUND; 2]).await;
+    sqlx::query(
+        "UPDATE world_catalog_versions SET capabilities=ARRAY['creature'] WHERE version_id=$1",
+    )
+    .bind(native)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    verify_links(
+        &db,
+        true,
+        [StatusCode::SERVICE_UNAVAILABLE, StatusCode::NOT_FOUND],
+    )
+    .await;
+
+    std::fs::remove_dir_all(directory).unwrap();
+    db.close().await;
+}

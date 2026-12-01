@@ -1,5 +1,8 @@
 //! Spawn overlay and owner-only annotations, disabled by default.
-use crate::web::{active_world, configured_directory, contains, manifest};
+use crate::{
+    web::{active_world, configured_directory, contains, manifest},
+    wiki_links::WikiEntityLinks,
+};
 use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, FromRef, Path, Query, State},
@@ -11,12 +14,13 @@ use axum::{
 use oteryn_web::session::{BrowserSession, SessionLayer};
 use oteryn_world::{WorldOptions, WorldStore};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction, types::Uuid};
 use std::{collections::HashMap, path::PathBuf};
 fn unavailable(_: impl std::fmt::Display) -> StatusCode {
     StatusCode::SERVICE_UNAVAILABLE
 }
-pub fn configured_router(pool: PgPool, wiki_entities: bool) -> Router {
+pub fn configured_router(pool: PgPool) -> Router {
     let flag = |name| std::env::var(name).is_ok_and(|v| v == "true");
     let flags = crate::config::Flags::configured();
     router_with_directory(
@@ -24,7 +28,6 @@ pub fn configured_router(pool: PgPool, wiki_entities: bool) -> Router {
         flag("OTERYN_ATLAS_SPAWNS_ENABLED"),
         flags.viewer && flags.world,
         configured_directory(),
-        wiki_entities,
     )
     .layer(Extension(oteryn_web::csrf::CsrfConfig {
         trusted_origins: std::env::var("OTERYN_PUBLIC_ORIGIN")
@@ -35,7 +38,7 @@ pub fn configured_router(pool: PgPool, wiki_entities: bool) -> Router {
     }))
 }
 pub fn router(pool: PgPool, enabled: bool, world_enabled: bool) -> Router {
-    router_with_directory(pool, enabled, world_enabled, configured_directory(), false)
+    router_with_directory(pool, enabled, world_enabled, configured_directory())
 }
 
 #[derive(Clone)]
@@ -55,20 +58,12 @@ fn router_with_directory(
     enabled: bool,
     world_enabled: bool,
     directory: PathBuf,
-    wiki_entities: bool,
 ) -> Router {
     if !enabled || !world_enabled {
         return Router::new();
     }
     Router::new()
-        .route(
-            "/atlas/spawns-text/{lang}",
-            get(move |lang| async move {
-                let text = texts(lang).await?;
-                let enabled = if wiki_entities { "true" } else { "false" };
-                Ok::<_, StatusCode>(([("x-atlas-wiki-creatures", enabled)], text))
-            }),
-        )
+        .route("/atlas/spawns-text/{lang}", get(texts))
         .route("/atlas/spawns", get(spawn_layer))
         .route("/atlas/private-markers", get(markers).post(add_marker))
         .route(
@@ -120,6 +115,8 @@ pub struct Point {
 #[derive(Debug, Serialize)]
 pub struct SpawnPoint {
     pub spawn: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub wiki_link: bool,
     #[serde(flatten)]
     pub point: Point,
 }
@@ -145,6 +142,7 @@ impl Viewport {
 }
 async fn spawn_layer(
     State(pool): State<PgPool>,
+    wiki: Option<Extension<WikiEntityLinks>>,
     Query(view): Query<Viewport>,
 ) -> Result<Json<Vec<SpawnPoint>>, StatusCode> {
     if view.min_x > view.max_x || view.min_y > view.max_y {
@@ -195,6 +193,7 @@ async fn spawn_layer(
                 if creatures[&point.creature] {
                     output.push(SpawnPoint {
                         spawn: entity.key.clone(),
+                        wiki_link: false,
                         point,
                     });
                     if output.len() > 100_000 {
@@ -205,6 +204,19 @@ async fn spawn_layer(
         }
         if count < 1000 {
             break;
+        }
+    }
+    if let Some(Extension(links)) = wiki {
+        let wiki_keys = links
+            .visible_keys(
+                &world,
+                version,
+                "Creature",
+                output.iter().map(|spawn| spawn.point.creature.as_str()),
+            )
+            .await;
+        for spawn in &mut output {
+            spawn.wiki_link = wiki_keys.contains(&spawn.point.creature);
         }
     }
     if world.active_version_id().await.map_err(unavailable)? != Some(version) {
@@ -250,9 +262,10 @@ async fn markers(
         markers,
     }))
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Annotation {
+    operation_id: Uuid,
     version: Uuid,
     x: u16,
     y: u16,
@@ -264,26 +277,19 @@ fn valid_text(text: &str, min: usize, max: usize) -> bool {
         && text.trim() == text
         && !text.chars().any(char::is_control)
 }
-async fn annotation_transaction(
+struct Submission {
+    tx: Transaction<'static, Postgres>,
+    digest: Vec<u8>,
+    result: Option<Uuid>,
+}
+
+async fn begin_submission(
     state: &SpawnState,
     account: Uuid,
+    kind: &str,
     input: &Annotation,
-) -> Result<Transaction<'static, Postgres>, StatusCode> {
-    let world = WorldStore::new(state.pool.clone(), WorldOptions { enabled: true });
-    let (version, commit) = active_world(&world).await?;
-    if input.version != version {
-        return Err(StatusCode::CONFLICT);
-    }
-    if state.directory.as_os_str().is_empty() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-    let floor = manifest(&state.directory, &commit, input.floor)
-        .await
-        .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
-    if !contains(&floor.bounds, u32::from(input.x), u32::from(input.y)) {
-        return Err(StatusCode::UNPROCESSABLE_ENTITY);
-    }
-
+) -> Result<Submission, StatusCode> {
+    let digest = Sha256::digest(serde_json::to_vec(input).map_err(unavailable)?).to_vec();
     let mut tx = state.pool.begin().await.map_err(unavailable)?;
     // Writer waits are bounded by the shared mutation budget.
     oteryn_db::mutation_budget(&mut tx)
@@ -298,22 +304,92 @@ async fn annotation_transaction(
     if active != Some(true) {
         return Err(StatusCode::FORBIDDEN);
     }
-    // Retain the publication checked against the manifest until the write commits.
-    let current: Option<Uuid> = sqlx::query_scalar(
-        "SELECT w.id FROM world_active_version a
-         JOIN world_versions w ON w.id=a.version_id
-         WHERE a.singleton AND w.id=$1 AND w.source_commit=$2 AND w.status='ready'
-         FOR SHARE OF a,w",
+    let receipt: Option<(Vec<u8>, Uuid)> = sqlx::query_as(
+        "SELECT request_digest,result_id FROM atlas_submission_receipts
+         WHERE account_id=$1 AND kind=$2 AND operation_id=$3",
     )
-    .bind(version)
-    .bind(commit)
+    .bind(account)
+    .bind(kind)
+    .bind(input.operation_id)
     .fetch_optional(&mut *tx)
     .await
     .map_err(unavailable)?;
-    if current.is_none() {
+    if let Some((original_digest, result)) = receipt {
+        if original_digest != digest {
+            return Err(StatusCode::CONFLICT);
+        }
+        return Ok(Submission {
+            tx,
+            digest,
+            result: Some(result),
+        });
+    }
+
+    // Lock the publication used to validate a new submission through commit.
+    let (version, commit): (Uuid, String) = sqlx::query_as(
+        "SELECT w.id,w.source_commit FROM world_active_version a
+         JOIN world_versions w ON w.id=a.version_id
+         WHERE a.singleton AND w.status='ready'
+         FOR SHARE OF a,w",
+    )
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(unavailable)?
+    .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    if input.version != version {
         return Err(StatusCode::CONFLICT);
     }
-    Ok(tx)
+    if state.directory.as_os_str().is_empty() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let floor = manifest(&state.directory, &commit, input.floor)
+        .await
+        .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+    if !contains(&floor.bounds, u32::from(input.x), u32::from(input.y)) {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    Ok(Submission {
+        tx,
+        digest,
+        result: None,
+    })
+}
+
+impl Submission {
+    async fn commit(
+        mut self,
+        account: Uuid,
+        kind: &str,
+        operation: Uuid,
+        result: Uuid,
+    ) -> Result<(), StatusCode> {
+        sqlx::query(
+            "INSERT INTO atlas_submission_receipts(account_id,kind,operation_id,request_digest,result_id)
+             VALUES ($1,$2,$3,$4,$5)",
+        )
+        .bind(account)
+        .bind(kind)
+        .bind(operation)
+        .bind(self.digest)
+        .bind(result)
+        .execute(&mut *self.tx)
+        .await
+        .map_err(unavailable)?;
+        self.tx.commit().await.map_err(unavailable)
+    }
+}
+
+impl Annotation {
+    fn marker(&self, id: Uuid) -> Marker {
+        Marker {
+            id,
+            x: i32::from(self.x),
+            y: i32::from(self.y),
+            floor: i16::from(self.floor),
+            label: self.text.clone(),
+            version: Some(self.version),
+        }
+    }
 }
 
 async fn add_marker(
@@ -325,31 +401,36 @@ async fn add_marker(
     if !valid_text(&input.text, 1, 80) {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
-    let mut tx = annotation_transaction(&state, account, &input).await?;
+    let mut submission = begin_submission(&state, account, "marker", &input).await?;
+    if let Some(id) = submission.result {
+        return Ok((StatusCode::CREATED, Json(input.marker(id))).into_response());
+    }
     let count: i64 =
         sqlx::query_scalar("SELECT count(*) FROM atlas_private_markers WHERE account_id=$1")
             .bind(account)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut *submission.tx)
             .await
             .map_err(unavailable)?;
     if count >= 100 {
         return Err(StatusCode::CONFLICT);
     }
-    let marker: Marker = sqlx::query_as(
+    let id: Uuid = sqlx::query_scalar(
         "INSERT INTO atlas_private_markers(account_id,x,y,floor,label,world_version_id)
-         VALUES ($1,$2,$3,$4,$5,$6) RETURNING id,x,y,floor,label,world_version_id AS version",
+         VALUES ($1,$2,$3,$4,$5,$6) RETURNING id",
     )
     .bind(account)
     .bind(i32::from(input.x))
     .bind(i32::from(input.y))
     .bind(i16::from(input.floor))
-    .bind(input.text)
+    .bind(&input.text)
     .bind(input.version)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *submission.tx)
     .await
     .map_err(unavailable)?;
-    tx.commit().await.map_err(unavailable)?;
-    Ok((StatusCode::CREATED, Json(marker)).into_response())
+    submission
+        .commit(account, "marker", input.operation_id, id)
+        .await?;
+    Ok((StatusCode::CREATED, Json(input.marker(id))).into_response())
 }
 async fn remove_marker(
     State(pool): State<PgPool>,
@@ -378,12 +459,15 @@ async fn report(
     if !valid_text(&input.text, 10, 2000) {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
-    let mut tx = annotation_transaction(&state, account, &input).await?;
+    let mut submission = begin_submission(&state, account, "report", &input).await?;
+    if submission.result.is_some() {
+        return Ok(StatusCode::CREATED);
+    }
     let rejected: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM atlas_map_reports WHERE account_id=$1 AND status='rejected'",
     )
     .bind(account)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *submission.tx)
     .await
     .map_err(unavailable)?;
     if rejected >= 5 {
@@ -393,18 +477,18 @@ async fn report(
         "SELECT count(*) FROM atlas_map_reports WHERE account_id=$1 AND status='pending' AND created_at>now()-interval '24 hours'",
     )
     .bind(account)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *submission.tx)
     .await
     .map_err(unavailable)?;
     if pending >= 5 {
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM atlas_map_reports WHERE account_id=$1 AND created_at>now()-interval '1 hour'").bind(account).fetch_one(&mut *tx).await.map_err(unavailable)?;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM atlas_map_reports WHERE account_id=$1 AND created_at>now()-interval '1 hour'").bind(account).fetch_one(&mut *submission.tx).await.map_err(unavailable)?;
     if count >= 5 {
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
-    sqlx::query(
-        "INSERT INTO atlas_map_reports(account_id,x,y,floor,description,world_version_id) VALUES ($1,$2,$3,$4,$5,$6)",
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO atlas_map_reports(account_id,x,y,floor,description,world_version_id) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id",
     )
     .bind(account)
     .bind(i32::from(input.x))
@@ -412,10 +496,12 @@ async fn report(
     .bind(i16::from(input.floor))
     .bind(input.text)
     .bind(input.version)
-    .execute(&mut *tx)
+    .fetch_one(&mut *submission.tx)
     .await
     .map_err(unavailable)?;
-    tx.commit().await.map_err(unavailable)?;
+    submission
+        .commit(account, "report", input.operation_id, id)
+        .await?;
     Ok(StatusCode::CREATED)
 }
 #[cfg(test)]

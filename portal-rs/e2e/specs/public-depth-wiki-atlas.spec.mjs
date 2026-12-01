@@ -143,13 +143,16 @@ test('atlas private markers and reports enforce actor ownership and persist vali
   };
   const authorized = await headers(page.request);
   const point = { version, x: 100, y: 101, floor: 7 };
-  const marker = { ...point, text: 'Private route waypoint' };
+  const marker = { ...point, operation_id: crypto.randomUUID(), text: 'Private route waypoint' };
   expect((await page.request.post(markers, { headers: { origin }, data: marker })).status()).toBe(403);
   expect((await page.request.post(markers, { headers: authorized, data: { ...marker, text: ' ' } })).status()).toBe(422);
   const created = await page.request.post(markers, { headers: authorized, data: marker });
   expect(created.status()).toBe(201);
   const saved = await created.json();
   expect(saved).toEqual({ id: expect.any(String), ...point, label: marker.text });
+  const replayed = await page.request.post(markers, { headers: authorized, data: marker });
+  expect(replayed.status()).toBe(201);
+  expect(await replayed.json()).toEqual(saved);
   expect((await (await page.request.get(markers)).json()).markers).toEqual([saved]);
 
   const other = await browser.newContext({
@@ -168,8 +171,9 @@ test('atlas private markers and reports enforce actor ownership and persist vali
   expect((await (await page.request.get(markers)).json()).markers).toEqual([]);
 
   const description = `Map annotation report ${crypto.randomUUID()}`;
-  expect((await page.request.post(reports, { headers: authorized, data: { ...point, text: 'short' } })).status()).toBe(422);
-  expect((await page.request.post(reports, { headers: authorized, data: { ...point, text: description } })).status()).toBe(201);
+  const report = { ...point, operation_id: crypto.randomUUID(), text: description };
+  expect((await page.request.post(reports, { headers: authorized, data: { ...report, text: 'short' } })).status()).toBe(422);
+  expect((await page.request.post(reports, { headers: authorized, data: report })).status()).toBe(201);
   expect(await query('SELECT status FROM atlas_map_reports WHERE description=$1', [description])).toEqual([{ status: 'pending' }]);
 
   const bestiary = `/${lang}/atlas/bestiary/${missingId}`;

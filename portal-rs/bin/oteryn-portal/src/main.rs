@@ -374,10 +374,14 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let wiki_entities =
                 oteryn_wiki::entities::EntityState::configured(db.clone(), catalog_ready.clone());
             let wiki_entities_enabled = wiki_entities.enabled();
-            let wiki_catalog = wiki_entities.catalog().cloned();
-            let app = app.merge(oteryn_atlas::web::configured_router(db.clone()).layer(
-                axum::Extension(oteryn_atlas::web::WikiEntityLinks(wiki_entities_enabled)),
-            ));
+            let atlas_wiki_links = oteryn_atlas::wiki_links::WikiEntityLinks::new(
+                wiki_entities_enabled,
+                wiki_entities.catalog(),
+            );
+            let app = app.merge(
+                oteryn_atlas::web::configured_router(db.clone())
+                    .layer(axum::Extension(atlas_wiki_links.clone())),
+            );
             let app = app.merge(login_http::configured_router(db.clone()));
             let app = app.merge(oteryn_content::pages::configured_router(db.clone())?);
             let app = app.merge(oteryn_content::events::web::configured_router(db.clone())?);
@@ -476,10 +480,10 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_support::tickets::configured_staff_router(
                 db.clone(),
             )?);
-            let app = app.merge(oteryn_atlas::spawns::configured_router(
-                db.clone(),
-                wiki_entities_enabled,
-            ));
+            let app = app.merge(
+                oteryn_atlas::spawns::configured_router(db.clone())
+                    .layer(axum::Extension(atlas_wiki_links.clone())),
+            );
             let app = app.layer(axum::middleware::from_fn(
                 oteryn_atlas::spawns::viewer_policy,
             ));
@@ -589,8 +593,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             tracing::info!(bind = %config.bind, environment = ?config.environment, "serving");
             let app = app.merge(oteryn_atlas::delivery::configured_router(
                 db.clone(),
-                wiki_entities_enabled,
-                wiki_catalog,
+                atlas_wiki_links,
             ));
             let app = oteryn_community::today::configured_mount(app, db.clone())?;
             let mut navigation = oteryn_ui::Registry::default();

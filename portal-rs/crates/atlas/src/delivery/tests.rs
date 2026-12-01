@@ -434,7 +434,7 @@ async fn postgres_http_delivery_renders_rare_drop_percentiles() {
         oteryn_world::WorldOptions { enabled: true },
         "static".into(),
         None,
-        http::WikiCreatures::Legacy,
+        crate::wiki_links::WikiEntityLinks::Legacy,
     )
     .oneshot(
         Request::get("/en/atlas/delivery?item=item%3Aore&count=770")
@@ -467,6 +467,51 @@ async fn postgres_http_delivery_renders_rare_drop_percentiles() {
         estimate,
         ": 770000000.00; P50: 769666692; P80: 793251520; P95: 816204217"
     );
+}
+
+#[tokio::test]
+async fn postgres_http_delivery_keeps_unroutable_creature_as_text() {
+    use axum::{body::Body, body::to_bytes, http::Request};
+    use tower::ServiceExt;
+
+    let Some((pool, schema)) = database().await else {
+        return;
+    };
+    sqlx::query("UPDATE world_entities SET key='..' WHERE kind='Creature' AND key='creature:rat'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE world_visibility SET key='..' WHERE kind='Creature' AND key='creature:rat'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let app = http::with_static(
+        pool.clone(),
+        Options { enabled: true },
+        oteryn_world::WorldOptions { enabled: true },
+        "static".into(),
+        None,
+        crate::wiki_links::WikiEntityLinks::Legacy,
+    );
+    for lang in ["pl", "en"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/{lang}/atlas/delivery?item=item%3Aore"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(body.contains("<h2>..</h2>"));
+        assert!(!body.contains("/wiki/creatures/.."));
+    }
+    cleanup(pool, schema).await;
 }
 
 #[tokio::test]
@@ -544,7 +589,7 @@ async fn postgres_http_delivery_links_only_selected_wiki_creatures() {
         oteryn_world::WorldOptions { enabled: true },
         "static".into(),
         None,
-        http::WikiCreatures::Catalog(std::sync::Arc::new(catalog.clone())),
+        crate::wiki_links::WikiEntityLinks::Catalog(std::sync::Arc::new(catalog.clone())),
     );
     for publishable in [None, Some(false), Some(true)] {
         if let Some(publishable) = publishable {
@@ -682,7 +727,7 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
         oteryn_world::WorldOptions { enabled: true },
         "static".into(),
         Some(directory.path().into()),
-        http::WikiCreatures::Disabled,
+        crate::wiki_links::WikiEntityLinks::Disabled,
     )
     .merge(crate::web::router(crate::web::Viewer {
         enabled: true,
@@ -890,7 +935,7 @@ async fn postgres_delivery_overlay_uses_ranked_sources_and_matching_tiles() {
         world,
         "static".into(),
         Some(directory.path().into()),
-        http::WikiCreatures::Legacy,
+        crate::wiki_links::WikiEntityLinks::Legacy,
     )
     .merge(crate::web::router(crate::web::Viewer {
         enabled: true,
