@@ -130,8 +130,10 @@ impl NativeAuthority for PlatformAuthority {
                     }
                     let valid: Option<bool> = sqlx::query_scalar("SELECT NOT s.invalid AND s.projection_epoch=f.highest_epoch AND s.source_authority=$2 FROM account_character_snapshots s CROSS JOIN account_character_feed f WHERE s.account_id=$1 AND f.id=1")
                         .bind(auth.account_id).bind(&self.projection_authority).fetch_optional(&mut *db).await.map_err(unavailable)?;
-                    if valid != Some(true) {
-                        return Err(Failure::Unavailable);
+                    match valid {
+                        None => return Ok(NativeResult::Characters(Vec::new())),
+                        Some(false) => return Err(Failure::Unavailable),
+                        Some(true) => {}
                     }
                     let rows = sqlx::query("SELECT character_id,world_id,name,availability FROM account_characters WHERE account_id=$1 ORDER BY character_id LIMIT 65")
                         .bind(auth.account_id).fetch_all(db).await.map_err(unavailable)?;
