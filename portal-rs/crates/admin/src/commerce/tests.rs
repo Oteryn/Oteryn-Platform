@@ -453,6 +453,46 @@ async fn postgres_staff_approval_dispatches_the_unspent_purchase_lot_once()
         )
         .await?;
 
+    let review_url = "/admin/commerce/reconcile?lang=en";
+    let get_review = || {
+        HttpRequest::get(format!("{review_url}&id={intent}"))
+            .header("host", "staff.test")
+            .body(Body::empty())
+    };
+    let panel = router(
+        h.pool.clone(),
+        crate::web::PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        Session(h.actor, h.pool.clone()),
+        Authority(h.pool.clone()),
+        h.effects(),
+        flags(),
+    );
+    let disabled = panel.clone().oneshot(get_review()?).await?;
+    assert_eq!(disabled.status(), StatusCode::OK);
+    let disabled = to_bytes(disabled.into_body(), 100_000).await?;
+    let disabled = std::str::from_utf8(&disabled)?;
+    assert!(disabled.contains("Staff refunds unavailable"));
+    assert!(!disabled.contains("Reconciliation and refund actions"));
+    let panel = panel.layer(axum::Extension(dispatch.clone()));
+    let read_review = |panel: axum::Router| async move {
+        let response = panel.oneshot(get_review()?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response.headers()["set-cookie"]
+            .to_str()?
+            .split(';')
+            .next()
+            .ok_or("missing session cookie")?
+            .to_owned();
+        let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+        Ok::<_, Box<dyn std::error::Error>>((cookie, html))
+    };
+    let (_, eligible) = read_review(panel.clone()).await?;
+    assert!(eligible.contains("Eligible for review by two staff members"));
+    assert!(eligible.contains("Reconciliation and refund actions"));
+
     let first = context(&h.pool, h.actor).await;
     let second = context(&h.pool, h.second).await;
     assert!(matches!(
@@ -463,8 +503,70 @@ async fn postgres_staff_approval_dispatches_the_unspent_purchase_lot_once()
             oteryn_payments::refund_policy::Refusal::ExceedsUnspent { available: 40 }
         ))
     ));
+    let older = request(intent, Command::RefundCoins { coins: 10 });
+    assert!(service.submit(first, older.clone()).await?.pending);
     let requested = request(intent, Command::RefundCoins { coins: 40 });
     assert!(service.submit(first, requested.clone()).await?.pending);
+    let (cookie, pending) = read_review(panel.clone()).await?;
+    assert!(pending.contains("Awaiting second reviewer"));
+    let read_field = |html: &str, name| {
+        html.split(&format!("name=\"{name}\" value=\""))
+            .nth(1)
+            .and_then(|value| value.split('"').next())
+            .map(str::to_owned)
+            .ok_or("missing review form field")
+    };
+    let version = read_field(&pending, "version")?;
+    let csrf = read_field(&pending, "_csrf")?;
+    // A decision from a transaction started before the latest request can
+    // commit later while retaining an earlier updated_at.
+    sqlx::query(
+        "UPDATE commerce_operations SET result='{\"status\":\"cancelled\"}', approved_by=$2,
+                updated_at=(SELECT updated_at - interval '1 microsecond'
+                            FROM commerce_operations WHERE id=$3)
+         WHERE id=$1",
+    )
+    .bind(older.request_id)
+    .bind(h.second)
+    .bind(requested.request_id)
+    .execute(&h.pool)
+    .await?;
+    let post_review = |cookie: &str, csrf: &str, version: &str| {
+        HttpRequest::post(review_url)
+            .header("host", "staff.test")
+            .header("origin", "https://staff.test")
+            .header("cookie", cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "_csrf={csrf}&id={intent}&request_id={}&version={version}&reason=evidence_reviewed",
+                Uuid::now_v7()
+            )))
+    };
+    assert_eq!(
+        panel
+            .clone()
+            .oneshot(post_review(&cookie, &csrf, &version)?)
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let (cookie, pending) = read_review(panel.clone()).await?;
+    assert!(pending.contains("Awaiting second reviewer"));
+    let version = read_field(&pending, "version")?;
+    let csrf = read_field(&pending, "_csrf")?;
+    for (token, status) in [
+        ("bad", StatusCode::FORBIDDEN),
+        (&csrf, StatusCode::SEE_OTHER),
+    ] {
+        assert_eq!(
+            panel
+                .clone()
+                .oneshot(post_review(&cookie, token, &version)?)
+                .await?
+                .status(),
+            status
+        );
+    }
     assert!(matches!(
         service.approve(first, requested.request_id).await,
         Err(Error::Denied)
@@ -477,8 +579,50 @@ async fn postgres_staff_approval_dispatches_the_unspent_purchase_lot_once()
             .await?
             .replayed
     );
+    let (_, queued) = read_review(panel.clone()).await?;
+    assert!(queued.contains("Queued for provider"));
+    let queued_version = read_field(&queued, "version")?;
+    let payload: Value = sqlx::query_scalar(
+        "SELECT payload FROM outbox WHERE kind='payments.coin_refund' AND idempotency_key=$1",
+    )
+    .bind(order.to_string())
+    .fetch_one(&h.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO outbox(kind,idempotency_key,state,payload)
+         VALUES('payments.coin_refund',$1,'dead',$2)",
+    )
+    .bind(intent.to_string())
+    .bind(&payload)
+    .execute(&h.pool)
+    .await?;
+    let (_, queued) = read_review(panel.clone()).await?;
+    assert_eq!(read_field(&queued, "version")?, queued_version);
+    sqlx::query(
+        "UPDATE outbox SET payload=jsonb_set(payload,'{coins}','39')
+         WHERE kind='payments.coin_refund' AND idempotency_key=$1",
+    )
+    .bind(order.to_string())
+    .execute(&h.pool)
+    .await?;
+    let (_, changed) = read_review(panel.clone()).await?;
+    assert_ne!(read_field(&changed, "version")?, queued_version);
+    sqlx::query(
+        "UPDATE outbox SET payload=$2 WHERE kind='payments.coin_refund' AND idempotency_key=$1",
+    )
+    .bind(order.to_string())
+    .bind(&payload)
+    .execute(&h.pool)
+    .await?;
     let jobs = oteryn_db::outbox::claim(&h.pool, 10, 60).await?;
     assert_eq!(jobs.len(), 1);
+    let key: String = sqlx::query_scalar("SELECT idempotency_key FROM outbox WHERE id=$1")
+        .bind(jobs[0].id)
+        .fetch_one(&h.pool)
+        .await?;
+    assert_eq!(key, order.to_string());
+    let (_, claimed) = read_review(panel).await?;
+    assert_ne!(read_field(&claimed, "version")?, queued_version);
     dispatch.deliver(&jobs[0]).await?;
     dispatch.deliver(&jobs[0]).await?;
     let (remaining, code, audits, amount): (i64, String, i64, i64) = sqlx::query_as(
