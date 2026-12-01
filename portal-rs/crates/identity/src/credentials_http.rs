@@ -13,7 +13,7 @@ use oteryn_identity::{
     credentials::{self, Credentials, Outcome, PasswordChange},
     export::{EXPORT_REAUTH_QUERY, ExportConfig},
     native_devices::{self, Device, Revocation},
-    navigation::SudoReturn,
+    navigation::{GAME_ENFORCEMENT_CONFIRMATION, SudoReturn},
 };
 use oteryn_web::{
     Language,
@@ -92,6 +92,7 @@ fn configured_service(pool: sqlx::PgPool) -> Option<Credentials> {
 
 #[path = "staff_confirmation_http.rs"]
 mod staff_confirmation_http;
+pub use staff_confirmation_http::game_enforcement_routes as game_enforcement_confirmation_routes;
 pub use staff_confirmation_http::routes as staff_confirmation_routes;
 
 /// Supply the real T16/T21 revoker at composition once those modules are integrated.
@@ -310,6 +311,14 @@ async fn show_sudo(
 fn sudo_target(
     uri: &axum::http::Uri,
 ) -> Result<(SudoReturn, &'static str, Option<uuid::Uuid>), StatusCode> {
+    if uri
+        .path()
+        .strip_prefix("/en/")
+        .or_else(|| uri.path().strip_prefix("/pl/"))
+        == Some(GAME_ENFORCEMENT_CONFIRMATION)
+    {
+        return Ok((SudoReturn::StaffGameEnforcement, "", None));
+    }
     if matches!(
         uri.path(),
         "/en/admin/roles/confirm" | "/pl/admin/roles/confirm"
@@ -465,10 +474,10 @@ async fn sudo(
         tx.rollback()
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let mut path = if matches!(return_to, SudoReturn::StaffRoles) && query.is_empty() {
-            "admin/roles/confirm".into()
-        } else {
-            format!("account/sudo{query}")
+        let mut path = match (return_to, query) {
+            (SudoReturn::StaffRoles, "") => "admin/roles/confirm".into(),
+            (SudoReturn::StaffGameEnforcement, _) => GAME_ENFORCEMENT_CONFIRMATION.into(),
+            _ => format!("account/sudo{query}"),
         };
         if let Some(before) = before {
             path.push_str(&format!("&before={before}"));

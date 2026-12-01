@@ -263,6 +263,19 @@ pub fn configured_guard_from(
     configured_guard_with_permissions(routes, pool, &[permission], lookup)
 }
 
+/// Protect game sanction confirmation with both issuer permissions.
+pub fn configured_game_enforcement_confirmation(
+    routes: Router,
+    pool: PgPool,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    configured_guard_all(routes, pool, GAME_ENFORCEMENT_CONFIRMATION_PERMISSIONS)
+}
+
+const GAME_ENFORCEMENT_CONFIRMATION_PERMISSIONS: &[Permission] = &[
+    Permission::GameSanctionRead,
+    Permission::GameSanctionEnforce,
+];
+
 /// Bound the preliminary session check for a native media form. The normal
 /// staff guard still validates the full CSRF token and audits rejected writes.
 #[derive(Clone)]
@@ -377,8 +390,10 @@ fn configured_guard_with_permissions(
     let identity = PortalIdentity::configured_from(pool.clone(), lookup);
     let auth = Authorizer::new(pool.clone(), identity.clone()).with_game_flags(
         crate::rbac::GamePermissionFlags {
-            enabled: permissions == [Permission::GameWorldRead]
-                && lookup("OTERYN_ADMIN_CONSOLE").as_deref() == Some("true"),
+            enabled: (permissions == [Permission::GameWorldRead]
+                && lookup("OTERYN_ADMIN_CONSOLE").as_deref() == Some("true"))
+                || (permissions == GAME_ENFORCEMENT_CONFIRMATION_PERMISSIONS
+                    && lookup("PORTAL_GAME_ENFORCEMENT_ENABLED").as_deref() == Some("true")),
             deploy: false,
         },
     );

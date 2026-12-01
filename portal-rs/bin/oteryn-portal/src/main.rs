@@ -470,13 +470,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 ))
                 .merge(oteryn_playerdata::dashboard::configured_router(db.clone()))
                 .layer(axum::Extension(account_reads));
-            let app = app.merge(
-                oteryn_support::tickets::configured_support_router_with_enforcement(
-                    db.clone(),
-                    &origin,
-                    enforcement_profiles,
-                )?,
-            );
+            let app = app.merge(support_routes(db.clone(), &origin, enforcement_profiles)?);
             let app = app.merge(oteryn_atlas::spawns::configured_router(db.clone()));
             let app = app.layer(axum::middleware::from_fn(
                 oteryn_atlas::spawns::viewer_policy,
@@ -1156,6 +1150,31 @@ mod browser_configuration_tests {
 
 #[cfg(test)]
 mod large_pages_tests;
+
+fn support_routes(
+    pool: sqlx::PgPool,
+    origin: &str,
+    profiles: oteryn_support::sanctions::enforcement::Profiles,
+) -> Result<axum::Router, Box<dyn std::error::Error>> {
+    use oteryn_support::sanctions::enforcement::Profile;
+
+    let support = oteryn_support::tickets::configured_support_router_with_enforcement(
+        pool.clone(),
+        origin,
+        profiles,
+    )?;
+    if !(profiles.enabled(Profile::Mute) || profiles.enabled(Profile::Jail))
+        || std::env::var("PORTAL_GAME_ENFORCEMENT_ENABLED").as_deref() != Ok("true")
+    {
+        return Ok(support);
+    }
+    Ok(
+        support.merge(oteryn_admin::web::configured_game_enforcement_confirmation(
+            credentials_http::game_enforcement_confirmation_routes(pool.clone()),
+            pool,
+        )?),
+    )
+}
 
 /// Last browser composition layer shares one validated policy across module adapters.
 fn with_proxy_policy(

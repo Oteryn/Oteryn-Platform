@@ -369,3 +369,274 @@ fn the_public_host_is_not_a_dedicated_staff_host() {
     assert!(!shares_public_host("staff.example", None));
     assert!(!shares_public_host("", Some("https://portal.example")));
 }
+
+#[tokio::test]
+async fn postgres_staff_game_enforcement_confirmation_and_issuance() -> TestResult {
+    use oteryn_identity::mfa::{digest, random_token};
+    use oteryn_support::sanctions::enforcement::Profiles;
+    use uuid::Uuid;
+
+    const CHILD: &str = "STAFF_ENFORCEMENT_CONFIRMATION_TEST_CHILD";
+    const CREATE: &str = "/admin/moderation/enforcement/create";
+    const CONFIRM: &str = "/en/admin/moderation/enforcement/confirm";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "staff_host::tests::postgres_staff_game_enforcement_confirmation_and_issuance",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_ADMIN_PANEL", "true")
+            .env("OTERYN_ADMIN_HOST", STAFF)
+            .env("OTERYN_MFA_KEY", "07".repeat(32))
+            .env("OTERYN_NOTIFY_UNSUBSCRIBE_KEY", "07".repeat(32))
+            .env(
+                "OTERYN_NOTIFY_UNSUBSCRIBE_URL",
+                format!("https://{PUBLIC}/unsubscribe"),
+            )
+            .env("PORTAL_GAME_ENFORCEMENT_ENABLED", "true")
+            .env("PORTAL_GAME_ENFORCEMENT_PROFILES", r#"["MUTE"]"#)
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let account = Uuid::now_v7();
+    let owner = Uuid::now_v7();
+    let password_hash = oteryn_identity::password::hash("test password")?;
+    for id in [account, owner] {
+        sqlx::query(
+            "INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at)
+                     VALUES($1,$2,$3,'active','en',now())",
+        )
+        .bind(id)
+        .bind(format!("{id}@example.test"))
+        .bind(&password_hash)
+        .execute(pool)
+        .await?;
+    }
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id)
+                 SELECT $1,id FROM roles WHERE key IN ('moderator','game_support')",
+    )
+    .bind(account)
+    .execute(pool)
+    .await?;
+    let grant = random_token()?;
+    let generation: Uuid = sqlx::query_scalar(
+        "INSERT INTO account_mfa_totp(account_id,secret,confirmed)
+         VALUES($1,decode('01','hex'),true) RETURNING generation",
+    )
+    .bind(account)
+    .fetch_one(pool)
+    .await?;
+    sqlx::query("INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,expires_at)
+                 VALUES($1,$2,$3,$4,'grant',now()+interval '1 hour')")
+        .bind(digest(&grant)).bind(account).bind(generation).bind(digest(&password_hash))
+        .execute(pool).await?;
+    let token = random_token()?;
+    let csrf = "a".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,
+                 user_agent_summary,csrf_token,data,authorization_generation)
+                 VALUES($1,$2,now()+interval '1 hour',now()+interval '1 hour','test',$3,$4,
+                        (SELECT native_security_generation FROM accounts WHERE id=$2))",
+    )
+    .bind(digest(&token))
+    .bind(account)
+    .bind(&csrf)
+    .bind(serde_json::json!({"mfa_grant":grant}))
+    .execute(pool)
+    .await?;
+    let cookie = format!("{COOKIE_NAME}={token}");
+    let get = |path: &str, cookie: &str| {
+        browser_request(path, STAFF)
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+    };
+    let post = |path: &str, cookie: &str, data: String| {
+        browser_request(path, STAFF)
+            .method(Method::POST)
+            .header(header::COOKIE, cookie)
+            .header(header::ORIGIN, format!("https://{STAFF}"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(data))
+    };
+    let make_app = |profiles| -> TestResult<Router> {
+        let routes = crate::support_routes(pool.clone(), &format!("https://{PUBLIC}"), profiles)?
+            .merge(oteryn_admin::web::configured_guard(
+                crate::credentials_http::staff_confirmation_routes(pool.clone()),
+                pool.clone(),
+                oteryn_admin::rbac::Permission::GrantRoles,
+            )?);
+        let routes = oteryn_admin::support::web::with_browser_deadline(routes);
+        Ok(layer(oteryn_web::register::configured(routes), panel(true)))
+    };
+
+    let disabled = make_app(Profiles::default())?;
+    let response = disabled.clone().oneshot(get(CREATE, &cookie)?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+    assert!(!html.contains("issue_game_sanction"));
+    assert!(!html.contains(CONFIRM));
+    let response = disabled.clone().oneshot(get(CONFIRM, &cookie)?).await?;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let correct = format!("_csrf={csrf}&current_password=test+password");
+    let response = disabled
+        .oneshot(post(CONFIRM, &cookie, correct.clone())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let app = make_app(Profiles::parse(Some(r#"["MUTE"]"#))?)?;
+    let response = app.clone().oneshot(get(CONFIRM, &cookie)?).await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    for path in [CONFIRM, "/en/admin/roles/confirm"] {
+        let response = app
+            .clone()
+            .oneshot(post(path, &cookie, correct.clone())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+    }
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id)
+                 SELECT $1,id FROM roles WHERE key='game_master_senior'",
+    )
+    .bind(account)
+    .execute(pool)
+    .await?;
+    let response = app
+        .clone()
+        .oneshot(get("/en/admin/roles/confirm", &cookie)?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let response = app.clone().oneshot(get(CREATE, &cookie)?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+    assert!(html.contains(&format!("href=\"{CONFIRM}\"")));
+    let (before, _) = html
+        .split_once("<input type=\"hidden\" name=\"action\" value=\"issue_game_sanction\">")
+        .ok_or("missing game form")?;
+    let (_, action) = before
+        .rsplit_once("<form method=\"post\" action=\"")
+        .ok_or("missing action")?;
+    let (action, _) = action.split_once('"').ok_or("malformed action")?;
+
+    let confirm = format!("{CONFIRM}?return_to=https%3A%2F%2Foutside.example");
+    for (lang, path) in [
+        ("en", confirm.as_str()),
+        ("pl", "/pl/admin/moderation/enforcement/confirm"),
+    ] {
+        let response = app.clone().oneshot(get(path, &cookie)?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+        assert!(html.contains(&format!("<html lang=\"{lang}\">")));
+        assert!(html.contains(&format!("href=\"{CREATE}\"")));
+    }
+    let response = app
+        .clone()
+        .oneshot(post(
+            CONFIRM,
+            &cookie,
+            "current_password=test+password".into(),
+        )?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = app
+        .clone()
+        .oneshot(post(
+            &confirm,
+            &cookie,
+            format!("_csrf={csrf}&current_password=wrong"),
+        )?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()[header::LOCATION], CONFIRM);
+    assert!(response.headers().get(header::SET_COOKIE).is_none());
+    let events = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM credential_security_events
+                                     WHERE account_id=$1 AND kind='sudo_confirmed'",
+        )
+        .bind(account)
+        .fetch_one(pool)
+    };
+    assert_eq!(events().await?, 0);
+
+    let character = Uuid::now_v7();
+    let world = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,
+                 projection_revision,source_observed_at,content_digest)
+                 VALUES($1,'test-lcfa','1','1',0,decode(repeat('00',32),'hex'))",
+    )
+    .bind(owner)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_characters(account_id,character_id,world_id,name,availability)
+                 VALUES($1,$2,$3,'Test Character','AVAILABLE')",
+    )
+    .bind(owner)
+    .bind(character)
+    .bind(world)
+    .execute(pool)
+    .await?;
+    sqlx::query("INSERT INTO pd_ownership_baselines(character_id,account_id,world_id,character_revision,
+                 from_projection_revision,to_projection_revision,projection_epoch,recovery_generation)
+                 VALUES($1,$2,$3,1,1,1,1,1)")
+        .bind(character).bind(owner).bind(world).execute(pool).await?;
+    let now: i64 = sqlx::query_scalar("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',
+                 source_authority='test-lcfa',complete_through=floor(extract(epoch FROM now()))::bigint,
+                 observed_at=floor(extract(epoch FROM now()))::bigint
+                 WHERE id=1 RETURNING complete_through")
+        .fetch_one(pool).await?;
+    let issue = |csrf| {
+        format!(
+            "_csrf={csrf}&lock_version=1&action=issue_game_sanction&profile=MUTE&target={owner}&character={character}&effective_at={now}&expires_at={}&reason_code=42&public_reason=Test+sanction&moderator_notes=",
+            now + 3600,
+        )
+    };
+    let response = app
+        .clone()
+        .oneshot(post(action, &cookie, issue(&csrf))?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let response = app
+        .clone()
+        .oneshot(post(&confirm, &cookie, correct)?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()[header::LOCATION], CREATE);
+    let rotated = session_cookie(&response)?;
+    assert_ne!(rotated, cookie);
+    assert_eq!(events().await?, 1);
+    let old_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM web_sessions WHERE id_hash=$1)")
+            .bind(digest(&token))
+            .fetch_one(pool)
+            .await?;
+    assert!(!old_exists);
+    let response = app.clone().oneshot(get(CREATE, &rotated)?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+    let new_csrf = csrf_token(&html)?.to_owned();
+    assert_ne!(new_csrf, csrf);
+    let response = app
+        .oneshot(post(action, &rotated, issue(&new_csrf))?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM support_enforcement_commands WHERE account_id=$1 AND character_id=$2 AND profile='MUTE'")
+        .bind(owner).bind(character).fetch_one(pool).await?;
+    assert_eq!(count, 1);
+    db.close().await?;
+    Ok(())
+}

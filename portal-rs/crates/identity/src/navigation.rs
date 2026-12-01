@@ -186,6 +186,8 @@ pub fn overview_actions(
         .entries
 }
 
+pub const GAME_ENFORCEMENT_CONFIRMATION: &str = "admin/moderation/enforcement/confirm";
+
 #[derive(Clone, Copy, Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SudoReturn {
@@ -197,6 +199,8 @@ pub enum SudoReturn {
     NativeDevices,
     #[serde(rename = "roles")]
     StaffRoles,
+    #[serde(skip)]
+    StaffGameEnforcement,
 }
 
 impl SudoReturn {
@@ -207,6 +211,7 @@ impl SudoReturn {
             Self::Closure => "account/privacy/delete",
             Self::NativeDevices => "account/security/native-devices",
             Self::StaffRoles => return "/admin/roles".into(),
+            Self::StaffGameEnforcement => return "/admin/moderation/enforcement/create".into(),
         };
         format!("/{lang}/{path}")
     }
@@ -218,14 +223,16 @@ impl SudoReturn {
             Self::Closure => "?return_to=closure",
             Self::NativeDevices => "?return_to=native-devices",
             Self::StaffRoles => "?return_to=roles",
+            Self::StaffGameEnforcement => "",
         }
     }
 
     pub fn sudo_path(self, lang: &str) -> String {
-        if matches!(self, Self::StaffRoles) {
-            return format!("/{lang}/admin/roles/confirm");
+        match self {
+            Self::StaffRoles => format!("/{lang}/admin/roles/confirm"),
+            Self::StaffGameEnforcement => format!("/{lang}/{GAME_ENFORCEMENT_CONFIRMATION}"),
+            _ => format!("/{lang}/account/sudo{}", self.query()),
         }
-        format!("/{lang}/account/sudo{}", self.query())
     }
 }
 
@@ -280,6 +287,7 @@ mod tests {
         for value in [
             "",
             "unknown",
+            "staffgameenforcement",
             "/account",
             "//example.invalid",
             "https://example.invalid",
