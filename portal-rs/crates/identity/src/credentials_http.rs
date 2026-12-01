@@ -92,7 +92,10 @@ fn configured_service(pool: sqlx::PgPool) -> Option<Credentials> {
 
 #[path = "staff_confirmation_http.rs"]
 mod staff_confirmation_http;
-pub use staff_confirmation_http::routes as staff_confirmation_routes;
+use staff_confirmation_http::Destination;
+pub use staff_confirmation_http::{
+    game_sanctions as game_sanction_confirmation_routes, roles as staff_confirmation_routes,
+};
 
 /// Supply the real T16/T21 revoker at composition once those modules are integrated.
 pub fn router(service: Credentials) -> Router {
@@ -204,8 +207,7 @@ async fn page(
     lang: Language,
     session: BrowserSession,
     change: bool,
-    return_to: SudoReturn,
-    before: Option<uuid::Uuid>,
+    back: Option<String>,
 ) -> Result<Response, StatusCode> {
     if session.account_id().await.is_none() {
         return Ok(redirect("/login"));
@@ -247,19 +249,20 @@ async fn page(
                 (true, false) => "refused",
             },
         ),
-        back: match return_to {
-            SudoReturn::Security if oteryn_identity::navigation::overview_enabled() => {
-                "/account".into()
-            }
-            SudoReturn::Security => String::new(),
-            target => device_page_path(target.path(lang.code()), before),
+        back_label: if back.is_some() {
+            text(lang, "back-to-action")
+        } else {
+            lang.text("shell-account-overview-back")
         },
+        back: back.unwrap_or_else(|| {
+            if oteryn_identity::navigation::overview_enabled() {
+                "/account".into()
+            } else {
+                String::new()
+            }
+        }),
         native_devices: SudoReturn::NativeDevices.path(lang.code()),
         native_devices_label: lang.text("shell-account-native-devices"),
-        back_label: match return_to {
-            SudoReturn::Security => lang.text("shell-account-overview-back"),
-            _ => text(lang, "back-to-action"),
-        },
     };
     session
         .set(FAILED, &false)
@@ -279,7 +282,7 @@ async fn show_password(
     Extension(lang): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
-    page(lang, session, true, SudoReturn::default(), None).await
+    page(lang, session, true, None).await
 }
 #[derive(serde::Deserialize)]
 struct SudoQuery {
@@ -302,30 +305,52 @@ async fn show_sudo(
     Extension(lang): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     OriginalUri(uri): OriginalUri,
+    staff: Option<Extension<Destination>>,
 ) -> Result<Response, StatusCode> {
-    let (return_to, _, before) = sudo_target(&uri)?;
-    page(lang, session, false, return_to, before).await
+    let target = sudo_target(&uri, staff, lang)?;
+    let back = (!target.account_default).then_some(target.destination);
+    page(lang, session, false, back).await
+}
+
+struct SudoTarget {
+    destination: String,
+    retry: String,
+    account_default: bool,
 }
 
 fn sudo_target(
     uri: &axum::http::Uri,
-) -> Result<(SudoReturn, &'static str, Option<uuid::Uuid>), StatusCode> {
-    if matches!(
-        uri.path(),
-        "/en/admin/roles/confirm" | "/pl/admin/roles/confirm"
-    ) {
-        return Ok((SudoReturn::StaffRoles, "", None));
+    staff: Option<Extension<Destination>>,
+    lang: Language,
+) -> Result<SudoTarget, StatusCode> {
+    if let Some(Extension(Destination(destination))) = staff {
+        return Ok(SudoTarget {
+            destination: destination.to_owned(),
+            retry: uri.path().to_owned(),
+            account_default: false,
+        });
     }
-    if ExportConfig::configured().enabled && uri.query() == Some(EXPORT_REAUTH_QUERY) {
-        return Ok((SudoReturn::Export, "?continue=account-export", None));
+    let (return_to, query, before) =
+        if ExportConfig::configured().enabled && uri.query() == Some(EXPORT_REAUTH_QUERY) {
+            (SudoReturn::Export, "?continue=account-export", None)
+        } else {
+            let Query(query) =
+                Query::<SudoQuery>::try_from_uri(uri).map_err(|_| StatusCode::BAD_REQUEST)?;
+            (
+                query.return_to,
+                query.return_to.query(),
+                query.device_cursor()?,
+            )
+        };
+    let mut retry = format!("/{}/account/sudo{query}", lang.code());
+    if let Some(before) = before {
+        retry.push_str(&format!("&before={before}"));
     }
-    let Query(query) =
-        Query::<SudoQuery>::try_from_uri(uri).map_err(|_| StatusCode::BAD_REQUEST)?;
-    Ok((
-        query.return_to,
-        query.return_to.query(),
-        query.device_cursor()?,
-    ))
+    Ok(SudoTarget {
+        destination: device_page_path(return_to.path(lang.code()), before),
+        retry,
+        account_default: matches!(return_to, SudoReturn::Security),
+    })
 }
 fn session_hash(headers: &HeaderMap) -> Option<Vec<u8>> {
     let mut values = headers
@@ -411,13 +436,15 @@ async fn change(
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
             Ok(redirect("/login"))
         }
-        Outcome::Refused | Outcome::Invalid => refuse(lang, &session, "password/change").await,
+        Outcome::Refused | Outcome::Invalid => {
+            refuse(&session, &format!("/{}/password/change", lang.code())).await
+        }
         Outcome::Breached => {
             session
                 .set(BREACHED, &true)
                 .await
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            refuse(lang, &session, "password/change").await
+            refuse(&session, &format!("/{}/password/change", lang.code())).await
         }
         Outcome::Unavailable => Err(StatusCode::SERVICE_UNAVAILABLE),
     }?;
@@ -432,9 +459,10 @@ async fn sudo(
     (Extension(session), Extension(limiter)): (Extension<BrowserSession>, Extension<RateLimiter>),
     oteryn_web::ratelimit::ClientSource(peer): oteryn_web::ratelimit::ClientSource,
     parts: axum::http::request::Parts,
+    staff: Option<Extension<Destination>>,
     Form(input): Form<Input>,
 ) -> Result<Response, StatusCode> {
-    let (return_to, query, before) = sudo_target(&parts.uri)?;
+    let target = sudo_target(&parts.uri, staff, lang)?;
     if let Err(response) = check(
         &limiter,
         &session,
@@ -465,15 +493,7 @@ async fn sudo(
         tx.rollback()
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let mut path = if matches!(return_to, SudoReturn::StaffRoles) && query.is_empty() {
-            "admin/roles/confirm".into()
-        } else {
-            format!("account/sudo{query}")
-        };
-        if let Some(before) = before {
-            path.push_str(&format!("&before={before}"));
-        }
-        return refuse(lang, &session, &path).await;
+        return refuse(&session, &target.retry).await;
     }
     let until = credentials::record_sudo_confirmation(&mut tx, id)
         .await
@@ -485,10 +505,7 @@ async fn sudo(
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     session::apply_rotation(&session, rotation).await;
-    Ok(redirect(&device_page_path(
-        return_to.path(lang.code()),
-        before,
-    )))
+    Ok(redirect(&target.destination))
 }
 
 #[cfg(test)]
@@ -502,16 +519,12 @@ fn redirect(path: &str) -> Response {
     *response.status_mut() = StatusCode::FOUND;
     response
 }
-async fn refuse(
-    lang: Language,
-    session: &BrowserSession,
-    path: &str,
-) -> Result<Response, StatusCode> {
+async fn refuse(session: &BrowserSession, path: &str) -> Result<Response, StatusCode> {
     session
         .set(FAILED, &true)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(redirect(&format!("/{}/{path}", lang.code())))
+    Ok(redirect(path))
 }
 
 const DEVICE_REVOKED: SessionKey<bool> = SessionKey::new("native_device_revoked");

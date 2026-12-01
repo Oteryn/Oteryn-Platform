@@ -28,6 +28,31 @@ struct LoginQuery {
     next: String,
 }
 
+pub(crate) fn support_routes(
+    pool: sqlx::PgPool,
+    origin: &str,
+    profiles: oteryn_support::sanctions::enforcement::Profiles,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    use oteryn_support::sanctions::enforcement::Profiles;
+    let support = oteryn_support::tickets::configured_support_router_with_enforcement(
+        pool.clone(),
+        origin,
+        profiles,
+    )?;
+    if profiles == Profiles::default()
+        || std::env::var("PORTAL_GAME_ENFORCEMENT_ENABLED").as_deref() != Ok("true")
+    {
+        return Ok(support);
+    }
+    let confirmation = crate::credentials_http::game_sanction_confirmation_routes(pool.clone());
+    Ok(
+        support.merge(oteryn_admin::web::configured_game_sanction_guard(
+            confirmation,
+            pool,
+        )?),
+    )
+}
+
 pub(crate) fn configured(app: Router) -> Result<Router, Box<dyn std::error::Error>> {
     let config = PanelConfig::configured()?;
     let public = std::env::var("OTERYN_PUBLIC_ORIGIN").ok();

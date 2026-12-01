@@ -470,13 +470,11 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 ))
                 .merge(oteryn_playerdata::dashboard::configured_router(db.clone()))
                 .layer(axum::Extension(account_reads));
-            let app = app.merge(
-                oteryn_support::tickets::configured_support_router_with_enforcement(
-                    db.clone(),
-                    &origin,
-                    enforcement_profiles,
-                )?,
-            );
+            let app = app.merge(staff_host::support_routes(
+                db.clone(),
+                &origin,
+                enforcement_profiles,
+            )?);
             let app = app.merge(oteryn_atlas::spawns::configured_router(db.clone()));
             let app = app.layer(axum::middleware::from_fn(
                 oteryn_atlas::spawns::viewer_policy,

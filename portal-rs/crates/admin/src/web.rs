@@ -392,6 +392,32 @@ fn configured_guard_with_permissions(
     ))
 }
 
+/// Protect the password confirmation route with the same grants as game sanction issuance.
+pub fn configured_game_sanction_guard(
+    routes: Router,
+    pool: PgPool,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    let identity = PortalIdentity::configured(pool.clone());
+    let auth = Authorizer::new(pool.clone(), identity.clone()).with_game_flags(
+        crate::rbac::GamePermissionFlags {
+            enabled: true,
+            deploy: false,
+        },
+    );
+    Ok(guarded_with_authorizer(
+        routes,
+        pool,
+        PanelConfig::configured()?,
+        identity,
+        auth,
+        &[
+            Permission::ManageSupportEnforcement,
+            Permission::GameSanctionRead,
+            Permission::GameSanctionEnforce,
+        ],
+    ))
+}
+
 pub(super) fn configured_guard_all(
     routes: Router,
     pool: PgPool,

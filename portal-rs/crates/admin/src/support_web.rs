@@ -32,6 +32,12 @@ impl<A, B: Backend> Panel<A, B> {
 pub(crate) const REPORTS_PATH: &str = "/admin/moderation/reports";
 const MAX_PAGE: u32 = 10000;
 const CREATE_PATH: &str = "/admin/moderation/enforcement/create";
+pub const GAME_SANCTION_FORM_PATH: &str = "/admin/moderation/enforcement/create#game-sanction";
+
+pub fn game_sanction_confirmation_path(lang: &str) -> String {
+    format!("/{lang}/admin/moderation/enforcement/confirm")
+}
+
 const APPEALS_PATH: &str = "/admin/moderation/enforcement/appeals";
 const CHARACTER_ENFORCEMENT_FLAG: &str = "PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED";
 
@@ -412,7 +418,7 @@ async fn queue<B: Backend>(
         ));
         if game_issuance {
             body.push_str(&format!(
-                "<li><a href=\"{CREATE_PATH}#game-sanction\">{}</a></li>",
+                "<li><a href=\"{GAME_SANCTION_FORM_PATH}\">{}</a></li>",
                 text(lang, "issue_game_sanction"),
             ));
         }
@@ -995,6 +1001,7 @@ async fn render_record(
         let form = GameSanctionForm {
             lang,
             path: base(Area::Enforcement),
+            confirmation: game_sanction_confirmation_path(lang),
             request_key: Uuid::now_v7(),
             version: 1,
             profiles: game_profiles,
@@ -1013,7 +1020,7 @@ async fn render_record(
     ext = "html",
     source = r#"
 <h3 id="game-sanction">{{ self.t("issue_game_sanction") }}</h3>
-<p><a href="/{{ lang }}/account/sudo">{{ self.t("password-confirmation") }}</a></p>
+<p><a href="{{ confirmation }}">{{ self.t("password-confirmation") }}</a></p>
 <form method="post" action="{{ path }}/{{ request_key }}" class="op-stack">
   <input type="hidden" name="_csrf" value="{{ csrf }}">
   <input type="hidden" name="lock_version" value="{{ version }}">
@@ -1039,6 +1046,7 @@ async fn render_record(
 struct GameSanctionForm<'a> {
     lang: &'a str,
     path: &'static str,
+    confirmation: String,
     request_key: Uuid,
     version: i64,
     profiles: &'a [GameSanctionProfile],

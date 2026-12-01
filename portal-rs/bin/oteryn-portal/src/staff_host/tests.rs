@@ -218,6 +218,22 @@ async fn finish_mfa(
     Ok(authenticated_cookie)
 }
 
+async fn recovery_codes(pool: &PgPool, account: uuid::Uuid) -> TestResult<Vec<String>> {
+    let mfa = Mfa::new(pool.clone(), [7; 32]);
+    let enrollment = mfa
+        .enroll(account, "test password")
+        .await?
+        .ok_or("enrollment")?;
+    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
+    let code = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?
+        .generate(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
+    let codes = mfa
+        .confirm(account, "test password", &code)
+        .await?
+        .ok_or("confirmation")?;
+    Ok(codes)
+}
+
 #[tokio::test]
 async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() -> TestResult {
     const CHILD: &str = "STAFF_HOST_BROWSER_TEST_CHILD";
@@ -247,18 +263,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
     )
     .bind(oteryn_identity::password::hash("test password")?)
     .fetch_one(pool).await?;
-    let mfa = Mfa::new(pool.clone(), [7; 32]);
-    let enrollment = mfa
-        .enroll(account, "test password")
-        .await?
-        .ok_or("enrollment")?;
-    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
-    let code = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?
-        .generate(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
-    let codes = mfa
-        .confirm(account, "test password", &code)
-        .await?
-        .ok_or("confirmation")?;
+    let codes = recovery_codes(pool, account).await?;
     let grant = sqlx::query("INSERT INTO account_roles(account_id, role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
         .bind(account).execute(pool).await?;
     assert_eq!(grant.rows_affected(), 1);
@@ -369,3 +374,6 @@ fn the_public_host_is_not_a_dedicated_staff_host() {
     assert!(!shares_public_host("staff.example", None));
     assert!(!shares_public_host("", Some("https://portal.example")));
 }
+
+#[path = "sanction_tests.rs"]
+mod sanctions;

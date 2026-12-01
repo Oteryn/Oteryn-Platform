@@ -1,18 +1,40 @@
 //! Password confirmation on the separately guarded staff panel.
-use super::{configured_service, rate_limited, show_sudo, sudo};
-use axum::Router;
+use super::{SudoReturn, configured_service, rate_limited, show_sudo, sudo};
+use axum::{Extension, Router};
+use oteryn_admin::support::web::{GAME_SANCTION_FORM_PATH, game_sanction_confirmation_path};
 use oteryn_web::html::get;
 use sqlx::PgPool;
 
+#[derive(Clone, Copy)]
+pub(super) struct Destination(pub &'static str);
+
 /// Mount these routes through the admin host, MFA, and grant-permission guard.
-pub fn routes(pool: PgPool) -> Router {
+pub fn roles(pool: PgPool) -> Router {
+    routes(
+        pool,
+        |lang| SudoReturn::StaffRoles.sudo_path(lang),
+        "/admin/roles",
+    )
+}
+
+/// Mount these routes through the game sanction issuance guard.
+pub fn game_sanctions(pool: PgPool) -> Router {
+    routes(
+        pool,
+        game_sanction_confirmation_path,
+        GAME_SANCTION_FORM_PATH,
+    )
+}
+
+fn routes(pool: PgPool, path: impl Fn(&str) -> String, destination: &'static str) -> Router {
     let Some(service) = configured_service(pool) else {
         return Router::new();
     };
     rate_limited(
         Router::new()
-            .route("/pl/admin/roles/confirm", get(show_sudo).post(sudo))
-            .route("/en/admin/roles/confirm", get(show_sudo).post(sudo)),
+            .route(&path("pl"), get(show_sudo).post(sudo))
+            .route(&path("en"), get(show_sudo).post(sudo))
+            .layer(Extension(Destination(destination))),
         service,
     )
 }
