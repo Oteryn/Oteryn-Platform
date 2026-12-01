@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -136,7 +137,7 @@ class GitHubClient:
         except subprocess.TimeoutExpired as exc:
             raise ValidationError(f"{purpose} timed out") from exc
 
-    def _validated_git_remote(self) -> str:
+    def _validated_git_remote(self, *, resolve_push_url: bool = False) -> str:
         root_probe = self._run_git(
             ["git", "rev-parse", "--show-toplevel"],
             timeout=15,
@@ -175,7 +176,7 @@ class GitHubClient:
             raise ValidationError(
                 f"configured git remote repository mismatch: expected {self.repo}, got {remote_repo}"
             )
-        return self.git_remote
+        return push_urls[0] if resolve_push_url else self.git_remote
 
     def _delete_ref_with_lease(self, branch: str, expected_sha: str) -> None:
         if not FULL_SHA_RE.fullmatch(expected_sha):
@@ -505,7 +506,8 @@ def _same_repo_pull(pull: dict[str, Any], repo: str) -> bool:
     if not isinstance(head, dict):
         return False
     head_repo = head.get("repo")
-    return isinstance(head_repo, dict) and head_repo.get("full_name") == repo
+    full_name = head_repo.get("full_name") if isinstance(head_repo, dict) else None
+    return isinstance(full_name, str) and full_name.casefold() == repo.casefold()
 
 
 def _pull_branch(pull: dict[str, Any]) -> str | None:
@@ -930,12 +932,6 @@ def apply_manifest(
     if not entries:
         raise ValidationError("apply manifest contains no reviewed entries")
     deleted: list[dict[str, Any]] = []
-    for entry in entries:
-        revalidate_delete_entry(client, policy, report, entry, root=root)
-        client.delete_branch(entry["branch"], expected_sha=entry["head_sha"])
-        if client.get_ref(entry["branch"]) is not None:
-            raise ValidationError(f"branch deletion could not be verified: {entry['branch']}")
-        deleted.append(entry)
     evidence = {
         "schema_version": 1,
         "issue": ISSUE_NUMBER,
@@ -946,7 +942,22 @@ def apply_manifest(
         "deleted": deleted,
     }
     evidence_path.parent.mkdir(parents=True, exist_ok=True)
-    evidence_path.write_text(canonical_json(evidence), encoding="utf-8")
+    for entry in entries:
+        revalidate_delete_entry(client, policy, report, entry, root=root)
+        client.delete_branch(entry["branch"], expected_sha=entry["head_sha"])
+        if client.get_ref(entry["branch"]) is not None:
+            raise ValidationError(f"branch deletion could not be verified: {entry['branch']}")
+        deleted.append(entry)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=evidence_path.parent, delete=False,
+        ) as staged:
+            staged_path = Path(staged.name)
+            try:
+                staged.write(canonical_json(evidence))
+                staged.close()
+                staged_path.replace(evidence_path)
+            finally:
+                staged_path.unlink(missing_ok=True)
 
 
 def recovery_test(

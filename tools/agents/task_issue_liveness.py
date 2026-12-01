@@ -119,8 +119,9 @@ def _scalar(value: str) -> str:
     return value
 
 
-def frontmatter_scalars(text: str) -> dict[str, str]:
+def frontmatter_scalars(text: str, *, governing_field: str) -> dict[str, str]:
     values: dict[str, str] = {}
+    governing_seen = False
     if not text.startswith("---"):
         return values
     end = text.find("\n---", 3)
@@ -130,7 +131,11 @@ def frontmatter_scalars(text: str) -> dict[str, str]:
         if not raw or raw[0].isspace() or raw.lstrip().startswith("#") or ":" not in raw:
             continue
         key, value = raw.split(":", 1)
-        key = key.strip()
+        key = _scalar(key)
+        if key == governing_field:
+            if governing_seen:
+                raise IssueLivenessError(f"duplicate governing Issue field: {key}")
+            governing_seen = True
         value = _scalar(value)
         if key and value and value not in {"[]", "{}"}:
             values[key] = value
@@ -180,7 +185,7 @@ def load_policy(path: Path = DEFAULT_CONTRACT) -> Policy:
 
 def parse_task(path: Path, policy: Policy) -> tuple[str, str]:
     text = path.read_text(encoding="utf-8")
-    values = frontmatter_scalars(text)
+    values = frontmatter_scalars(text, governing_field=policy.governing_issue_field)
     task_id = values.get("task_id", path.stem).strip()
     issue = values.get(policy.governing_issue_field, "").strip()
     return task_id, issue
@@ -203,7 +208,10 @@ def evaluate_task(
     client: GitHubState,
     policy: Policy,
 ) -> TaskResult:
-    task_id, raw_issue = parse_task(path, policy)
+    try:
+        task_id, raw_issue = parse_task(path, policy)
+    except IssueLivenessError as exc:
+        raise IssueLivenessError(f"{path}: {exc}") from exc
     findings: list[Finding] = []
     issue_state = "UNKNOWN"
     try:

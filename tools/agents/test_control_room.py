@@ -5,6 +5,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import control_room as room
 
@@ -122,6 +123,18 @@ class ControlRoomLivenessTests(unittest.TestCase):
         self.assertIn("live=INVALID/OPEN_PR", output)
         self.assertIn("live contradiction: branch_pr_mismatch", output)
 
+
+    def test_schema_valid_comes_from_checkpoint_validation(self):
+        from test_checkpoint import VALID_BLOCK, task_text
+
+        now = room.datetime.datetime.now(room.datetime.UTC)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(Path, "cwd", return_value=Path(tmp)):
+            path = Path(tmp) / "fixture.md"
+            config = {"lanes": [{"id": "fixture"}], "task_globs": ["*.md"]}
+            for valid, block in ((True, VALID_BLOCK), (False, VALID_BLOCK.replace("status: implementing", "status:"))):
+                path.write_text(task_text(block))
+                (task,) = room.load_tasks(config, now, 45)
+                self.assertEqual(valid, room.task_dict(task)["schema_valid"])
 
 if __name__ == "__main__":
     unittest.main()
