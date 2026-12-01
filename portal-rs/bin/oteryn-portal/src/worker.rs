@@ -272,7 +272,9 @@ pub struct Registry {
 impl Default for Registry {
     fn default() -> Self {
         Self {
-            disabled: Vec::new(),
+            // Keep this producer's mail on rollback builds without an invite
+            // consumer. Registering the consumer re-enables claims for the kind.
+            disabled: vec!["email.staff-invite".into()],
             handlers: BTreeMap::new(),
             schedules: BTreeMap::new(),
             execution_budget: Duration::from_secs(30),
@@ -885,7 +887,6 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         "email.verify",
         "email.account_exists",
         oteryn_admin::rbac::staff::MAIL_JOB,
-        oteryn_admin::staff_invites::MAIL_KIND,
         oteryn_notify::EMAIL_JOB,
         "operations.refresh-statistics",
         money_events::SCAN_JOB,
