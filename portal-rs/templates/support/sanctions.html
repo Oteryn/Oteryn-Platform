@@ -32,8 +32,19 @@
     <h2><a href="{{ url }}">{{ row.public_reason }}</a></h2>
     {% endif %}
     <dl>
+      {% if let Some(profile) = row.enforcement_profile %}
+      <dt>{{ self.text("category") }}</dt><dd>{{ self.text(profile) }}</dd>
+      <dt>{{ self.text("platform-decision") }}</dt><dd>{{ self.text(&row.state) }}</dd>
+      {% else %}
       <dt>{{ self.text("category") }}</dt><dd>{{ self.text(&row.category) }}</dd>
       <dt>{{ self.text("state") }}</dt><dd>{{ self.text(&row.state) }}</dd>
+      {% endif %}
+      {% if let Some(character) = row.character_id %}
+      <dt>{{ self.text("character") }}</dt><dd>{{ character }}</dd>
+      {% endif %}
+      {% if let Some(outcome) = row.game_outcome %}
+      <dt>{{ self.text("game-outcome") }}</dt><dd>{{ self.game_outcome(outcome) }}</dd>
+      {% endif %}
       <dt>{{ self.text("starts") }}</dt>
       <dd><time datetime="{{ self.datetime(&row.effective_at) }}">{{ self.date(&row.effective_at) }}</time></dd>
       <dt>{{ self.text("ends") }}</dt>

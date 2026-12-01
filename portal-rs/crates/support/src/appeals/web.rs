@@ -122,6 +122,10 @@ impl Page {
         self.locale.text(key)
     }
 
+    fn game_outcome(&self, state: &str) -> String {
+        self.text(&format!("game-{state}"))
+    }
+
     fn url(&self, id: &Uuid) -> String {
         format!("{}/{id}", self.locale.base())
     }
