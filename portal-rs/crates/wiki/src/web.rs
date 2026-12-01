@@ -481,6 +481,8 @@ struct Edit<'a> {
     values: Vec<Translation>,
     csrf: String,
     existing: bool,
+    preview_pl: bool,
+    preview_en: bool,
     entity_key: String,
     can_publish: bool,
     binding_error: bool,
@@ -528,6 +530,8 @@ async fn create_form<A: AccountStateReader>(
                 values: vec![blank("pl"), blank("en")],
                 csrf,
                 existing: false,
+                preview_pl: false,
+                preview_en: false,
                 entity_key: String::new(),
                 can_publish: false,
                 binding_error: false,
@@ -566,6 +570,8 @@ async fn existing_editor<A: AccountStateReader>(
         Ok(result) => result,
         Err(e) => return failure(e, lang),
     };
+    let preview_pl = stored.iter().any(|value| value.locale == "pl");
+    let preview_en = stored.iter().any(|value| value.locale == "en");
     let binding_error = rejected.is_some();
     let (mut values, entity_key, version, note) = match rejected {
         Some(input) if !guide.is_editable() || input.lock_version != guide.version => {
@@ -606,6 +612,8 @@ async fn existing_editor<A: AccountStateReader>(
             values,
             csrf,
             existing: true,
+            preview_pl,
+            preview_en,
             entity_key,
             can_publish,
             binding_error,
