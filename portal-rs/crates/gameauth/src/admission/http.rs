@@ -128,6 +128,19 @@ pub fn router(
             authority,
         })
 }
+
+/// Mount the issuer's release routes behind the same credentials as admission.
+pub fn router_with_release(
+    db: PgPool,
+    config: AdmissionConfig,
+    accounts: Arc<dyn AccountStateLookup>,
+    authority: Arc<dyn AdmissionAuthority>,
+    release_routes: Router,
+) -> Router {
+    let release_routes = authenticated_release(release_routes, config.tokens.clone());
+    router(db, config, accounts, authority).merge(release_routes)
+}
+
 fn response(status: StatusCode, body: Vec<u8>) -> Response {
     (
         status,
@@ -416,8 +429,7 @@ pub fn configured_router(
         (None, Some(_)) => return Err(io::Error::new(io::ErrorKind::NotFound, CURRENT_HASH_FILE)),
         (None, None) => None,
     };
-    let release_routes = authenticated_release(release_routes, tokens.clone());
-    Ok(router(
+    Ok(router_with_release(
         db,
         AdmissionConfig {
             enabled,
@@ -430,9 +442,9 @@ pub fn configured_router(
         },
         accounts,
         authority,
+        release_routes,
     )
-    .route("/health", get(|| async { "ok" }))
-    .merge(release_routes))
+    .route("/health", get(|| async { "ok" })))
 }
 
 pub async fn start_private_listener(

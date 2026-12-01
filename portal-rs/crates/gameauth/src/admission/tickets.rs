@@ -10,6 +10,8 @@ use super::{
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
+pub(super) const TICKET_REDEMPTION: &str = "UPDATE game_login_tickets SET used_at=clock_timestamp(), attempt_ref=$2, updated_at=clock_timestamp() WHERE ticket_hash=$1";
+
 const AUDIENCE: &str = "oteryn-native-game-gateway";
 /// LCFA feed freshness bound S and clock uncertainty (contract §5.2), the same
 /// bounds the device-session character read uses.
@@ -24,7 +26,7 @@ pub struct NativeTickets {
     /// Grant issuance policy and signer; the default issues nothing.
     pub issuance: Issuance,
 }
-async fn seconds(db: &mut PgConnection) -> Result<i64, Error> {
+pub(super) async fn seconds(db: &mut PgConnection) -> Result<i64, Error> {
     sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
         .fetch_one(db)
         .await
@@ -140,9 +142,12 @@ impl AdmissionAuthority for NativeTickets {
                 return Err(Error::SecurityDenied);
             }
             let security_generation = native.parse().map_err(|_| Error::SecurityDenied)?;
-            sqlx::query("UPDATE game_login_tickets SET used_at=clock_timestamp(), attempt_ref=$2, updated_at=clock_timestamp() WHERE ticket_hash=$1")
-                .bind(request.ticket_hash()).bind(request.attempt_ref)
-                .execute(db).await.map_err(|_| Error::Unavailable)?;
+            sqlx::query(TICKET_REDEMPTION)
+                .bind(request.ticket_hash())
+                .bind(request.attempt_ref)
+                .execute(db)
+                .await
+                .map_err(|_| Error::Unavailable)?;
             Ok(AuthorizedAccount {
                 id: account,
                 security_generation,

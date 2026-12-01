@@ -523,3 +523,86 @@ async fn gateway_sigterm_drains_an_in_flight_login() -> Result<(), Box<dyn std::
     server.abort();
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn release_gateway_defaults_follow_each_public_listener()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Use the harness's conflicting public port and keep a second gateway in
+    // the same network namespace throughout the restart.
+    let first = TcpListener::bind("127.0.0.1:8082")?;
+    let second = TcpListener::bind("127.0.0.1:0")?;
+    let addresses = [first.local_addr()?, second.local_addr()?];
+    let token = tempfile::NamedTempFile::new()?;
+    std::fs::write(token.path(), "synthetic-test-token")?;
+    let upstream = TcpListener::bind("127.0.0.1:0")?;
+    let base = format!("http://{}", upstream.local_addr()?);
+    let command = |address: SocketAddr, enabled: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_oteryn-portal"));
+        cmd.env_clear()
+            .env("GATEWAY_LISTEN_ADDR", address.to_string())
+            .env(
+                "GATEWAY_NATIVE_LOGIN_ENABLED",
+                if enabled { "true" } else { "false" },
+            )
+            .env("OTERYN_PLATFORM_BASE_URL", &base)
+            .env("OTERYN_PLATFORM_SERVICE_TOKEN_FILE", token.path())
+            .env("GATEWAY_REQUEST_TIMEOUT", "120ms");
+        cmd
+    };
+    let start = |address, enabled| {
+        command(address, enabled)
+            .arg("gateway")
+            .stdout(Stdio::null())
+            .spawn()
+            .map(Role)
+    };
+    let check = |address| {
+        let child = command(address, false)
+            .args(["check-readiness", "gateway"])
+            .output()?;
+        Ok::<_, std::io::Error>(child.status.success())
+    };
+    drop((first, second));
+
+    let mut first = start(addresses[0], false)?;
+    wait_for_gateway(&mut first, addresses[0]).await?;
+    assert!(check(addresses[0])?);
+    let mut second = start(addresses[1], true)?;
+    wait_for_gateway(&mut second, addresses[1]).await?;
+    assert!(
+        !check(addresses[1])?,
+        "the second gateway's issuer is unavailable"
+    );
+    assert!(check(addresses[0])?, "the disabled gateway needs no issuer");
+    for address in addresses {
+        assert!(get(address, "/release/health", "")?.starts_with("HTTP/1.1 404"));
+    }
+    let mut login = TcpStream::connect(addresses[0])?;
+    login.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let body = r#"{"protocol_version":2}"#;
+    write!(
+        login,
+        "POST /v1/login HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )?;
+    let mut response = String::new();
+    login.read_to_string(&mut response)?;
+    assert!(response.starts_with("HTTP/1.1 400"));
+    assert!(response.ends_with(concat!(r#"{"error":"invalid_request"}"#, "\n")));
+
+    drop(second);
+    let mut second = start(addresses[1], false)?;
+    wait_for_gateway(&mut second, addresses[1]).await?;
+    assert!(check(addresses[1])?);
+    drop(first);
+    assert!(!check(addresses[0])?);
+    assert!(check(addresses[1])?);
+    let invalid = command(SocketAddr::new(addresses[0].ip(), 0), false)
+        .env("GATEWAY_RELEASE_PORT", "0")
+        .arg("gateway")
+        .output()?;
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stdout).contains("invalid GATEWAY_RELEASE_PORT"));
+    Ok(())
+}

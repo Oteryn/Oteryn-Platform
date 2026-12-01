@@ -4,6 +4,9 @@ use std::{future::Future as StdFuture, pin::Pin};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
+pub(super) const BUDGET_UPSERT: &str = "INSERT INTO native_admission_budgets (credential_hash, window_start, requests) VALUES ($1, clock_timestamp(), 1) ON CONFLICT (credential_hash) DO UPDATE SET requests = CASE WHEN native_admission_budgets.window_start <= clock_timestamp() - interval '60 seconds' THEN 1 ELSE native_admission_budgets.requests + 1 END, window_start = CASE WHEN native_admission_budgets.window_start <= clock_timestamp() - interval '60 seconds' THEN clock_timestamp() ELSE native_admission_budgets.window_start END RETURNING requests";
+pub(super) const ATTEMPT_INSERT: &str = "INSERT INTO native_admissions (attempt_ref, ticket_hash, request_digest, account_id, response_body, expires_at_ms, security_generation) VALUES ($1,$2,$3,$4,$5,$6,$7)";
+
 pub type Future<'a, T> = Pin<Box<dyn StdFuture<Output = Result<T, Error>> + Send + 'a>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -345,10 +348,17 @@ pub(super) async fn prepare_admission(
             }
         },
     };
-    sqlx::query("INSERT INTO native_admissions (attempt_ref, ticket_hash, request_digest, account_id, response_body, expires_at_ms, security_generation) VALUES ($1,$2,$3,$4,$5,$6,$7)")
-        .bind(request.attempt_ref).bind(request.ticket_hash()).bind(request.digest()).bind(account.id).bind(&stored).bind(material.expires_at_ms)
+    sqlx::query(ATTEMPT_INSERT)
+        .bind(request.attempt_ref)
+        .bind(request.ticket_hash())
+        .bind(request.digest())
+        .bind(account.id)
+        .bind(&stored)
+        .bind(material.expires_at_ms)
         .bind(security_generation)
-        .execute(&mut *tx).await.map_err(|_| Error::Unavailable)?;
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| Error::Unavailable)?;
     let response = final_validity(&mut tx, request, &response, material.expires_at_ms).await?;
     Ok(PreparedAttempt {
         commit: Some(tx),
@@ -430,8 +440,11 @@ async fn refusal_channels(
 }
 pub(super) async fn budget(pool: &PgPool, limit: u32) -> Result<(), Error> {
     use sha2::Digest;
-    let count: i64 = sqlx::query_scalar("INSERT INTO native_admission_budgets (credential_hash, window_start, requests) VALUES ($1, clock_timestamp(), 1) ON CONFLICT (credential_hash) DO UPDATE SET requests = CASE WHEN native_admission_budgets.window_start <= clock_timestamp() - interval '60 seconds' THEN 1 ELSE native_admission_budgets.requests + 1 END, window_start = CASE WHEN native_admission_budgets.window_start <= clock_timestamp() - interval '60 seconds' THEN clock_timestamp() ELSE native_admission_budgets.window_start END RETURNING requests")
-        .bind(&sha2::Sha256::digest(b"native-admission-gateway")[..]).fetch_one(pool).await.map_err(|_| Error::Unavailable)?;
+    let count: i64 = sqlx::query_scalar(BUDGET_UPSERT)
+        .bind(&sha2::Sha256::digest(b"native-admission-gateway")[..])
+        .fetch_one(pool)
+        .await
+        .map_err(|_| Error::Unavailable)?;
     if count > i64::from(limit) {
         Err(Error::RateLimited)
     } else {

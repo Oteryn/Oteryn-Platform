@@ -423,6 +423,299 @@ async fn pg_protocol3_recovery_handles_bind_fence_and_revoke() -> TestResult {
     db.close().await
 }
 
+const RELEASE_V2: &str = "/release/health";
+const RELEASE_V3: &str = "/release-protocol3/health";
+
+fn release_app(
+    pool: PgPool,
+    issuance: admission::Issuance,
+    protocol3: Option<admission::Protocol3>,
+    recovery: Option<admission::RecoveryIssuer>,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let token = dir.path().join("current");
+    std::fs::write(&token, format!("{:x}\n", Sha256::digest(SERVICE)))?;
+    std::fs::set_permissions(&token, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    let projection = Database::projection_settings();
+    let release = crate::readiness::issuer_routes(
+        pool.clone(),
+        &issuance,
+        &projection,
+        protocol3.as_ref(),
+        recovery.as_ref(),
+        |key| match key {
+            "PORTAL_NATIVE_ADMISSIONS_ENABLED" => Some("true".into()),
+            "PORTAL_GATEWAY_TOKEN_SHA256_FILE" => Some(token.to_string_lossy().into_owned()),
+            _ => None,
+        },
+    );
+    Ok(admission::router_with_release(
+        pool,
+        admission::AdmissionConfig {
+            enabled: true,
+            tokens: Some(admission::ServiceTokens::from_files(&token, None)?),
+            signer: issuance.signer.clone(),
+            protocol3,
+            recovery,
+            ..Default::default()
+        },
+        Arc::new(admission_accounts()),
+        Arc::new(admission_authority(&projection, issuance)),
+        release,
+    ))
+}
+
+async fn assert_release(app: &Router, path: &str, expected: StatusCode) -> TestResult {
+    let (status, body) = send(app.clone(), bearer("GET", path, SERVICE, "")).await?;
+    assert_eq!(status, expected, "{path}");
+    assert!(body.is_empty());
+    Ok(())
+}
+
+fn without_handles(grants: &Grants) -> admission::Protocol3 {
+    admission::Protocol3 {
+        runtime: grants.issuance.runtime.clone(),
+        handles: admission::Handles::Off,
+    }
+}
+
+#[tokio::test]
+async fn pg_release_issuer_rejects_expired_game_evidence_for_both_protocols() -> TestResult {
+    let db = Database::open().await?.ok_or("PostgreSQL required")?;
+    let result = check_expired_game_evidence(&db).await;
+    db.close().await?;
+    result
+}
+
+async fn check_expired_game_evidence(db: &Database) -> TestResult {
+    let grants = db.grants().await?;
+    db.execute("UPDATE game_channels SET channel_key='antica'")
+        .await?;
+    let account = db.account().await?;
+    db.publish(account).await?;
+    let app = release_app(
+        db.pool.clone(),
+        grants.issuance.clone(),
+        Some(without_handles(&grants)),
+        None,
+    )?;
+    let native2 = db.native_ticket(account).await?;
+    let native3 = db.native_ticket(account).await?;
+    let v2 = login_body(&native2, Uuid::now_v7(), CHARACTER);
+    let v3 = login3(&native3, Uuid::now_v7(), None);
+    let requests = [(RELEASE_V2, &v2), (RELEASE_V3, &v3)];
+
+    let (unauthorized, _) = send(app.clone(), bearer("GET", RELEASE_V2, "wrong", "")).await?;
+    assert_eq!(unauthorized, StatusCode::UNAUTHORIZED);
+    for (path, _) in requests {
+        assert_release(&app, path, StatusCode::OK).await?;
+    }
+
+    for sql in [
+        "UPDATE account_character_feed SET complete_through = complete_through - 60",
+        "UPDATE native_runtime_status_reports SET observed_at = observed_at - 60",
+    ] {
+        db.execute(sql).await?;
+        for (path, request) in requests {
+            let (status, body) = admit(app.clone(), SERVICE, request.clone()).await?;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(String::from_utf8(body)?.contains("NATIVE_LOGIN_ROUTE_UNAVAILABLE"));
+            assert_release(&app, path, StatusCode::SERVICE_UNAVAILABLE).await?;
+        }
+        db.nothing_committed(&native2).await?;
+        db.nothing_committed(&native3).await?;
+        // Restore a usable watermark and publish a fresh runtime report.
+        db.execute("UPDATE account_character_feed SET complete_through = floor(extract(epoch FROM clock_timestamp()))::bigint - 1").await?;
+        db.report(&grants.revision, 2).await?;
+    }
+
+    // The report can expire while selection waits for a route publisher.
+    let mut publisher = db.pool.begin().await?;
+    let publisher_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *publisher)
+        .await?;
+    sqlx::query("SELECT channel_id FROM game_channels FOR UPDATE")
+        .execute(&mut *publisher)
+        .await?;
+    let request = bearer("GET", RELEASE_V3, SERVICE, "");
+    let probe = tokio::spawn(app.clone().oneshot(request));
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(publisher_pid)
+            .fetch_one(&db.pool)
+            .await?;
+            if blocked {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    db.execute("UPDATE native_runtime_status_reports SET observed_at=observed_at-60")
+        .await?;
+    publisher.rollback().await?;
+    assert_eq!(probe.await??.status(), StatusCode::SERVICE_UNAVAILABLE);
+    db.report(&grants.revision, 3).await?;
+
+    // The protocol 3 selector also uses Registry keys, unlike protocol 2.
+    db.execute("UPDATE game_channels SET channel_key=NULL")
+        .await?;
+    assert_release(&app, RELEASE_V2, StatusCode::OK).await?;
+    assert_release(&app, RELEASE_V3, StatusCode::SERVICE_UNAVAILABLE).await?;
+    let (status, _) = admit(app.clone(), SERVICE, v3.clone()).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    db.nothing_committed(&native3).await?;
+    db.execute("UPDATE game_channels SET channel_key='antica'")
+        .await?;
+
+    for (path, request) in requests {
+        assert_release(&app, path, StatusCode::OK).await?;
+        let (status, body) = admit(app.clone(), SERVICE, request.clone()).await?;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let (status, replay) = admit(app.clone(), SERVICE, request.clone()).await?;
+        assert_eq!((status, replay), (StatusCode::OK, body));
+    }
+    assert!(db.ticket_used(&native2).await?);
+    assert!(db.ticket_used(&native3).await?);
+    let generation: i64 = sqlx::query_scalar("SELECT generation FROM native_play_generations")
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(generation, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pg_release_issuer_checks_shared_database_grants_with_recovery_off() -> TestResult {
+    let db = Database::open().await?.ok_or("PostgreSQL required")?;
+    let role = format!("release_issuer_{}", Uuid::now_v7().simple());
+    let ddl = |statement: String| async {
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(&db.admin)
+            .await
+    };
+    ddl(format!("CREATE ROLE {role} NOLOGIN")).await?;
+    ddl(format!("GRANT USAGE ON SCHEMA {} TO {role}", db.schema)).await?;
+    ddl(format!(
+        "GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA {} TO {role}",
+        db.schema
+    ))
+    .await?;
+    let schema = db.schema.clone();
+    let connection_role = role.clone();
+    let pool = PgPoolOptions::new()
+        .max_connections(3)
+        .after_connect(move |connection, _| {
+            let role = connection_role.clone();
+            let schema = schema.clone();
+            Box::pin(async move {
+                sqlx::query(sqlx::AssertSqlSafe(format!("SET ROLE {role}")))
+                    .execute(&mut *connection)
+                    .await?;
+                sqlx::query("SELECT set_config('search_path', $1, false)")
+                    .bind(schema)
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with((*db.pool.connect_options()).clone())
+        .await?;
+    let result = check_shared_grants(&db, &pool, &role).await;
+    pool.close().await;
+    let admin = db.admin.clone();
+    let schema = db.schema.clone();
+    // Dropping the fixture schema also removes its role grants.
+    db.pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP ROLE {role}")))
+        .execute(&admin)
+        .await?;
+    admin.close().await;
+    result
+}
+
+async fn check_shared_grants(db: &Database, pool: &PgPool, role: &str) -> TestResult {
+    let mut grants = db.grants().await?;
+    db.execute("UPDATE game_channels SET channel_key='antica'")
+        .await?;
+    let account = db.account().await?;
+    db.publish(account).await?;
+    // Reopen the custody under the restricted issuer pool. The fixture's
+    // owner-role signer holds its exclusive file lock until dropped.
+    drop(grants.issuance.signer.take());
+    let mut running = issuance(pool.clone(), grants.lookup(&[]))?;
+    running.runtime = grants.issuance.runtime.clone();
+    assert!(
+        running.signer.is_some(),
+        "restricted issuer did not load signer"
+    );
+    let current_user: String = sqlx::query_scalar("SELECT current_user")
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(current_user, role);
+    let app2 = release_app(pool.clone(), running.clone(), None, None)?;
+    let app3 = release_app(pool.clone(), running, Some(without_handles(&grants)), None)?;
+    assert_release(&app2, RELEASE_V3, StatusCode::NOT_FOUND).await?;
+
+    let native2 = db.native_ticket(account).await?;
+    let native3 = db.native_ticket(account).await?;
+    let v2 = login_body(&native2, Uuid::now_v7(), CHARACTER);
+    let v3 = login3(&native3, Uuid::now_v7(), None);
+    let requests = [(&app2, RELEASE_V2, &v2), (&app3, RELEASE_V3, &v3)];
+    for (app, path, _) in requests {
+        assert_release(app, path, StatusCode::OK).await?;
+    }
+    let charged: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM native_admission_budgets)")
+            .fetch_one(&db.pool)
+            .await?;
+    assert!(!charged, "readiness consumes no admission budget");
+
+    for (privilege, relation) in [
+        ("SELECT", "native_recoveries"),
+        ("INSERT", "native_play_generations"),
+        ("UPDATE", "native_recovery_handles"),
+        ("UPDATE", "native_admission_budgets"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "REVOKE {privilege} ON {relation} FROM {role}"
+        )))
+        .execute(&db.pool)
+        .await?;
+        for (app, path, request) in requests {
+            let (status, body) = admit(app.clone(), SERVICE, request.clone()).await?;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(String::from_utf8(body)?.contains("NATIVE_LOGIN_UNAVAILABLE"));
+            assert_release(app, path, StatusCode::SERVICE_UNAVAILABLE).await?;
+        }
+        db.nothing_committed(&native2).await?;
+        db.nothing_committed(&native3).await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "GRANT {privilege} ON {relation} TO {role}"
+        )))
+        .execute(&db.pool)
+        .await?;
+    }
+
+    for (app, path, request) in requests {
+        assert_release(app, path, StatusCode::OK).await?;
+        let (status, body) = admit(app.clone(), SERVICE, request.clone()).await?;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    }
+    assert!(db.ticket_used(&native2).await?);
+    assert!(db.ticket_used(&native3).await?);
+    let generation: i64 = sqlx::query_scalar("SELECT generation FROM native_play_generations")
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(generation, 2);
+    Ok(())
+}
+
 #[path = "game_login_recovery_tests.rs"]
 mod recovery;
 

@@ -285,6 +285,76 @@ impl Recovery {
 }
 
 #[tokio::test]
+async fn pg_release_recovery_rejects_stale_reports_and_missing_locator() -> TestResult {
+    let r = Recovery::open().await?.ok_or("PostgreSQL required")?;
+    let result = check_recovery_release(&r).await;
+    r.close().await?;
+    result
+}
+
+async fn check_recovery_release(r: &Recovery) -> TestResult {
+    let app = release_app(
+        r.db.pool.clone(),
+        r.grants.issuance.clone(),
+        Some(r.protocol3.clone()),
+        Some(r.issuer.clone()),
+    )?;
+    assert_release(&app, RELEASE_V3, StatusCode::OK).await?;
+    let attempt = Uuid::now_v7();
+    let reply = r
+        .send(app.clone(), recover_body(UNKNOWN, attempt, CHARACTER))
+        .await?;
+    assert_authentication(&reply, attempt);
+
+    r.db.execute("UPDATE native_runtime_status_reports SET observed_at=observed_at-60")
+        .await?;
+    let reply = r.recover(app.clone(), attempt).await?;
+    assert_refused(
+        &reply,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "NATIVE_RECOVERY_ROUTE_UNAVAILABLE",
+        "TEMPORARILY_UNAVAILABLE",
+        attempt,
+    );
+    assert_release(&app, RELEASE_V3, StatusCode::SERVICE_UNAVAILABLE).await?;
+    assert_eq!(r.attempts().await?, 0);
+    r.db.report(&r.grants.revision, 2).await?;
+
+    r.db.execute("ALTER TABLE native_recovery_locators RENAME TO unavailable_recovery_locators")
+        .await?;
+    let login_only = release_app(
+        r.db.pool.clone(),
+        r.grants.issuance.clone(),
+        Some(without_handles(&r.grants)),
+        None,
+    )?;
+    assert_release(&login_only, RELEASE_V3, StatusCode::OK).await?;
+    assert_release(&app, RELEASE_V2, StatusCode::OK).await?;
+    let reply = r.recover(app.clone(), attempt).await?;
+    assert_refused(
+        &reply,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "NATIVE_LOGIN_UNAVAILABLE",
+        "TEMPORARILY_UNAVAILABLE",
+        attempt,
+    );
+    assert_release(&app, RELEASE_V3, StatusCode::SERVICE_UNAVAILABLE).await?;
+    assert_eq!(r.attempts().await?, 0);
+    r.db.execute("ALTER TABLE unavailable_recovery_locators RENAME TO native_recovery_locators")
+        .await?;
+
+    assert_release(&app, RELEASE_V3, StatusCode::OK).await?;
+    let reply = r.recover(app.clone(), attempt).await?;
+    assert_eq!(reply.status, StatusCode::OK);
+    let retry = r.recover(app, attempt).await?;
+    assert_eq!((retry.status, retry.body), (StatusCode::OK, reply.body));
+    assert_eq!(r.attempts().await?, 1);
+    assert_eq!(r.generation().await?, 1);
+    assert_eq!(r.db.handle_row(&r.handle).await?.0, None);
+    Ok(())
+}
+
+#[tokio::test]
 async fn pg_recovery_redeems_a_handle_and_replays_the_attempt() -> TestResult {
     let Some(r) = Recovery::open().await? else {
         return Ok(());

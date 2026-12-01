@@ -1502,6 +1502,9 @@ async fn pg_release_issuer_readiness_checks_configured_signer_and_database() -> 
 
 async fn check_release_issuer(db: &Database) -> TestResult {
     let grants = db.grants().await?;
+    db.execute("UPDATE game_channels SET channel_key='antica'")
+        .await?;
+    db.publish(db.account().await?).await?;
     let projection = Database::projection_settings();
     let pool = db.pool.clone();
     let route = |pool, flags: fn(&str) -> Option<String>| {

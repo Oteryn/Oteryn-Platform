@@ -1,6 +1,9 @@
 //! Read-only rollout checks. Public liveness and the Game API keep their contracts.
 use axum::{Router, http::StatusCode, routing::get};
-use oteryn_gameauth::admission::{GrantSigner, Handles, Issuance, Protocol3, RecoveryIssuer};
+use oteryn_gameauth::{
+    admission::{self, GrantSigner, Handles, Issuance, Protocol3, RecoveryIssuer},
+    runtime,
+};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::{sync::Arc, time::Duration};
 
@@ -136,11 +139,18 @@ pub fn issuer_routes(
         && projection.enabled
         && !projection.source_authority.is_empty();
     let signer = issuance.signer.clone().filter(|_| configured);
-    let protocol2_db = db.clone();
-    let protocol2_signer = signer.clone();
+    let probe = IssuerProbe {
+        db,
+        signer,
+        runtime: issuance.runtime.clone(),
+        projection_authority: projection.source_authority.clone(),
+        handles: None,
+        recovery_signer: None,
+    };
+    let protocol2 = probe.clone();
     router = router.route(
         "/release/health",
-        get(move || async move { issuer(protocol2_db, protocol2_signer, None).await }),
+        get(move || async move { protocol2.status().await }),
     );
     if let Some(protocol3) = protocol3 {
         let recovery_signer = match protocol3.handles {
@@ -153,48 +163,73 @@ pub fn issuer_routes(
             Handles::On { .. } => Some(recovery.and_then(|issuer| issuer.signer.clone())),
             Handles::Invalid => Some(None),
         };
+        let protocol3 = IssuerProbe {
+            handles: Some(protocol3.handles),
+            recovery_signer,
+            ..probe
+        };
         router = router.route(
             "/release-protocol3/health",
-            get(move || async move { issuer(db, signer, recovery_signer).await }),
+            get(move || async move { protocol3.status().await }),
         );
     }
     router
 }
 
-async fn issuer(
+#[derive(Clone)]
+struct IssuerProbe {
     db: PgPool,
     signer: Option<Arc<dyn GrantSigner>>,
-    recovery: Option<Option<Arc<dyn GrantSigner>>>,
-) -> StatusCode {
-    ready_status(
-        tokio::time::timeout(BUDGET, async {
-            let Some(signer) = signer else {
-                return false;
-            };
-            if issuer_schema(&db).await.is_err() || signer.release_ready().await.is_err() {
-                return false;
-            }
-            match recovery {
-                None => true,
-                Some(Some(signer)) => signer.release_ready().await.is_ok(),
-                Some(None) => false,
-            }
-        })
-        .await
-        .unwrap_or(false),
-    )
+    runtime: runtime::Settings,
+    projection_authority: String,
+    handles: Option<Handles>,
+    recovery_signer: Option<Option<Arc<dyn GrantSigner>>>,
 }
 
-async fn issuer_schema(db: &PgPool) -> Result<(), sqlx::Error> {
-    let mut tx = probe_transaction(db).await?;
-    sqlx::query(
-        "SELECT 1 FROM native_admissions, native_admission_budgets, game_login_tickets,
-                       account_character_feed, game_channels, native_runtime_status_reports,
-                       native_assignment_epoch_locks, native_scope_assignments LIMIT 0",
-    )
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await
+impl IssuerProbe {
+    async fn status(&self) -> StatusCode {
+        ready_status(
+            tokio::time::timeout(BUDGET, async {
+                let Some(signer) = &self.signer else {
+                    return false;
+                };
+                if signer.release_ready().await.is_err() {
+                    return false;
+                }
+                match &self.recovery_signer {
+                    Some(Some(signer)) if signer.release_ready().await.is_ok() => {}
+                    Some(_) => return false,
+                    None => {}
+                }
+                self.dependencies().await.is_ok()
+            })
+            .await
+            .unwrap_or(false),
+        )
+    }
+
+    async fn dependencies(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let mut tx = probe_transaction(&self.db).await?;
+        admission::check_release_database(&mut tx, self.handles).await?;
+        // The issuer composes the mandatory game-access guard around NativeTickets.
+        sqlx::query(
+            "SELECT s.account_id, s.category, s.status, s.effective_at, s.expires_at,
+                    r.sanction_id, r.account_id, r.revision, r.active, r.expires_at,
+                    i.sanction_id, i.kind
+             FROM sanctions s, support_sanction_revisions r, support_sanction_identities i LIMIT 0",
+        )
+        .execute(&mut *tx)
+        .await?;
+        admission::release_route_ready(
+            &mut tx,
+            &self.projection_authority,
+            &self.runtime,
+            self.handles.is_some(),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
 }
 
 fn ready_status(ready: bool) -> StatusCode {

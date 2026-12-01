@@ -209,16 +209,7 @@ async fn lock_account(db: &mut PgConnection, auth: &Authorization) -> Result<()>
     }
 }
 
-/// Called with the account and family locked. Compare the family's enrollment
-/// with the effective window, including suspensions that ended before this use.
-/// The legacy publication marker attests effectiveness after the status changes.
-pub(crate) async fn suspension_invalidated_family(
-    db: &mut PgConnection,
-    account: Uuid,
-    family: Uuid,
-) -> std::result::Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (
+pub(crate) const SUSPENSION_INVALIDATED_FAMILY: &str = "SELECT EXISTS (
             SELECT 1 FROM sanctions s
             WHERE s.account_id=d.account_id AND s.category='suspension'
               AND s.status <> 'pending' AND s.effective_at <= statement_timestamp()
@@ -238,12 +229,21 @@ pub(crate) async fn suspension_invalidated_family(
                     WHERE n.account_id=r.account_id AND n.sanction_id=r.sanction_id AND n.revision>r.revision
                     ORDER BY n.revision LIMIT 1)), 'infinity') > greatest(d.created_at, r.decision_at)
         )
-        FROM device_sessions d WHERE d.account_id=$1 AND d.id=$2",
-    )
-    .bind(account)
-    .bind(family)
-    .fetch_one(db)
-    .await
+        FROM device_sessions d WHERE d.account_id=$1 AND d.id=$2";
+
+/// Called with the account and family locked. Compare the family's enrollment
+/// with the effective window, including suspensions that ended before this use.
+/// The legacy publication marker attests effectiveness after the status changes.
+pub(crate) async fn suspension_invalidated_family(
+    db: &mut PgConnection,
+    account: Uuid,
+    family: Uuid,
+) -> std::result::Result<bool, sqlx::Error> {
+    sqlx::query_scalar(SUSPENSION_INVALIDATED_FAMILY)
+        .bind(account)
+        .bind(family)
+        .fetch_one(db)
+        .await
 }
 
 #[derive(Clone)]

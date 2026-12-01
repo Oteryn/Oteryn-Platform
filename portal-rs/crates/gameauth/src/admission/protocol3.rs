@@ -10,6 +10,11 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
+pub(super) const PLAY_GENERATION_UPSERT: &str = "INSERT INTO native_play_generations (account_id, generation) VALUES ($1, 1) ON CONFLICT (account_id) DO UPDATE SET generation = native_play_generations.generation + 1, updated_at = clock_timestamp() RETURNING generation";
+pub(super) const REVOKE_OLDER_HANDLES: &str = "UPDATE native_recovery_handles SET revoked_at = floor(extract(epoch FROM clock_timestamp()))::bigint WHERE account_id = $1 AND revoked_at IS NULL";
+pub(super) const HANDLE_INSERT: &str = "INSERT INTO native_recovery_handles (handle_hash, account_id, character_id, world_id, channel_id, security_generation, play_generation, attempt_ref, device_family_id, device_key_thumbprint, issued_at, expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)";
+pub(super) const HANDLE_REPLACEMENT: &str = "INSERT INTO native_recovery_handles (handle_hash, account_id, character_id, world_id, channel_id, security_generation, play_generation, attempt_ref, device_family_id, device_key_thumbprint, issued_at, expires_at) SELECT $2, account_id, character_id, world_id, channel_id, security_generation, play_generation, attempt_ref, device_family_id, device_key_thumbprint, issued_at, expires_at FROM native_recovery_handles WHERE handle_hash = $1";
+
 /// Default-off protocol 3 switch on the issuer (§19.1).
 pub const PROTOCOL3_ENABLED: &str = "PORTAL_NATIVE_PROTOCOL3_ENABLED";
 /// Default-off recovery switch: handle issuance here and `native-recoveries`.
@@ -115,10 +120,16 @@ async fn seconds(db: &mut PgConnection) -> Result<i64, Error> {
 /// §19.3 play generation fence, inside the fresh issuer transaction: advance
 /// the account's generation and revoke every handle it issued before.
 pub(super) async fn advance(db: &mut PgConnection, account: Uuid) -> Result<i64, Error> {
-    let generation: i64 = sqlx::query_scalar("INSERT INTO native_play_generations (account_id, generation) VALUES ($1, 1) ON CONFLICT (account_id) DO UPDATE SET generation = native_play_generations.generation + 1, updated_at = clock_timestamp() RETURNING generation")
-        .bind(account).fetch_one(&mut *db).await.map_err(|_| Error::Unavailable)?;
-    sqlx::query("UPDATE native_recovery_handles SET revoked_at = floor(extract(epoch FROM clock_timestamp()))::bigint WHERE account_id = $1 AND revoked_at IS NULL")
-        .bind(account).execute(db).await.map_err(|_| Error::Unavailable)?;
+    let generation: i64 = sqlx::query_scalar(PLAY_GENERATION_UPSERT)
+        .bind(account)
+        .fetch_one(&mut *db)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    sqlx::query(REVOKE_OLDER_HANDLES)
+        .bind(account)
+        .execute(db)
+        .await
+        .map_err(|_| Error::Unavailable)?;
     Ok(generation)
 }
 
@@ -188,13 +199,22 @@ pub(super) async fn issue(
     let (handle, hash) = mint()?;
     let security =
         i64::try_from(binding.account.security_generation).map_err(|_| Error::SecurityDenied)?;
-    sqlx::query("INSERT INTO native_recovery_handles (handle_hash, account_id, character_id, world_id, channel_id, security_generation, play_generation, attempt_ref, device_family_id, device_key_thumbprint, issued_at, expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)")
-        .bind(&hash[..]).bind(binding.account.id).bind(binding.request.character_id)
-        .bind(binding.world).bind(binding.channel).bind(security).bind(binding.play_generation)
+    sqlx::query(HANDLE_INSERT)
+        .bind(&hash[..])
+        .bind(binding.account.id)
+        .bind(binding.request.character_id)
+        .bind(binding.world)
+        .bind(binding.channel)
+        .bind(security)
+        .bind(binding.play_generation)
         .bind(binding.request.attempt_ref)
-        .bind(device.as_ref().map(|d| d.0)).bind(device.as_ref().map(|d| d.1.clone()))
-        .bind(now).bind(expires)
-        .execute(&mut *db).await.map_err(|_| Error::Unavailable)?;
+        .bind(device.as_ref().map(|d| d.0))
+        .bind(device.as_ref().map(|d| d.1.clone()))
+        .bind(now)
+        .bind(expires)
+        .execute(&mut *db)
+        .await
+        .map_err(|_| Error::Unavailable)?;
     let now = seconds(db).await?;
     if expires <= now {
         return Ok(None);
@@ -267,9 +287,12 @@ pub(super) async fn replace(
         return Ok(None);
     }
     let (handle, hash) = mint()?;
-    sqlx::query("INSERT INTO native_recovery_handles (handle_hash, account_id, character_id, world_id, channel_id, security_generation, play_generation, attempt_ref, device_family_id, device_key_thumbprint, issued_at, expires_at) SELECT $2, account_id, character_id, world_id, channel_id, security_generation, play_generation, attempt_ref, device_family_id, device_key_thumbprint, issued_at, expires_at FROM native_recovery_handles WHERE handle_hash = $1")
-        .bind(&old_hash).bind(&hash[..])
-        .execute(&mut *db).await.map_err(|_| Error::Unavailable)?;
+    sqlx::query(HANDLE_REPLACEMENT)
+        .bind(&old_hash)
+        .bind(&hash[..])
+        .execute(&mut *db)
+        .await
+        .map_err(|_| Error::Unavailable)?;
     sqlx::query("UPDATE native_recovery_handles SET revoked_at = $2 WHERE handle_hash = $1")
         .bind(&old_hash)
         .bind(now)
