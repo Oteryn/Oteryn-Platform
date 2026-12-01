@@ -155,9 +155,7 @@ fn compose_support_router(
         pool: pool.clone(),
         profiles,
     });
-    let submissions = staff.available(Area::Enforcement).is_ok()
-        && oteryn_identity::mfa::challenge_enabled(lookup)
-        && oteryn_identity::mfa::Mfa::configured_from(pool.clone(), lookup).is_ok();
+    let submissions = crate::appeals::submissions_enabled(&pool, lookup);
     let routes = oteryn_admin::support::web::configured_router_from(pool.clone(), staff, lookup)?;
     Ok(routes.merge(crate::appeals::panel_web::router(pool, origin, submissions)))
 }

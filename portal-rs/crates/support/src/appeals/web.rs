@@ -24,6 +24,15 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 pub fn router(pool: PgPool, origin: &str) -> Router {
+    router_from(pool, origin, &|key| std::env::var(key).ok())
+}
+
+pub(crate) fn router_from(
+    pool: PgPool,
+    origin: &str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Router {
+    let typed_submissions = super::submissions_enabled(&pool, lookup);
     let mut session = SessionLayer::new(pool.clone());
     session.csrf.trusted_origins = vec![origin.to_owned()];
     Router::new()
@@ -38,6 +47,7 @@ pub fn router(pool: PgPool, origin: &str) -> Router {
             session,
             oteryn_web::session::middleware,
         ))
+        .layer(Extension(TypedSubmissions(typed_submissions)))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn_with_state(
             RateLimiter::new(pool.clone()),
@@ -46,6 +56,9 @@ pub fn router(pool: PgPool, origin: &str) -> Router {
         .layer(middleware::from_fn(crate::tickets::private_headers))
         .with_state(pool)
 }
+
+#[derive(Clone, Copy)]
+struct TypedSubmissions(bool);
 
 #[derive(Clone, Copy)]
 struct Locale(&'static str);
@@ -102,6 +115,7 @@ struct Page {
     next: Option<u32>,
     error: Option<&'static str>,
     reopen: Option<Uuid>,
+    appeal_url: Option<String>,
 }
 
 impl Page {
@@ -115,6 +129,7 @@ impl Page {
             next: None,
             error: None,
             reopen: None,
+            appeal_url: None,
         }
     }
 
@@ -266,19 +281,27 @@ async fn detail(
     State(pool): State<PgPool>,
     Path((lang, id)): Path<(String, String)>,
     Extension(session): Extension<BrowserSession>,
+    Extension(submissions): Extension<TypedSubmissions>,
 ) -> Result<Response, Failure> {
     let (locale, owner, id) = target(&lang, &id, &session).await?;
     let row = player::detail(&pool, owner, id)
         .await
         .map_err(|e| Failure::Sanction(locale, e))?;
-    let csrf = session
-        .csrf_token()
-        .await
-        .map_err(|e| Failure::Sanction(locale, e.into()))?;
+    let appeal_url = (submissions.0 && row.can_open_typed_appeal())
+        .then(|| super::panel_web::detail_url(locale.0, id));
+    let csrf = if row.typed_enforcement {
+        String::new()
+    } else {
+        session
+            .csrf_token()
+            .await
+            .map_err(|e| Failure::Sanction(locale, e.into()))?
+    };
     Ok(Page {
         detail: true,
         rows: vec![row],
         csrf,
+        appeal_url,
         ..Page::new(locale)
     }
     .response(StatusCode::OK))

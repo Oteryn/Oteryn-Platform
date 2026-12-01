@@ -7,6 +7,44 @@ use axum::{
 use tower::ServiceExt;
 type TestResult = std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
+mod sanction_history;
+
+#[tokio::test]
+async fn postgres_typed_sanctions_in_linked_history() -> TestResult {
+    configured_staff_fixture(
+        "postgres_typed_sanctions_in_linked_history",
+        Some("typed history"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn postgres_typed_sanction_detail_flag_and_ownership() -> TestResult {
+    configured_staff_fixture(
+        "postgres_typed_sanction_detail_flag_and_ownership",
+        Some("typed detail"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn postgres_typed_sanction_history_appeal_handoff() -> TestResult {
+    configured_staff_fixture(
+        "postgres_typed_sanction_history_appeal_handoff",
+        Some("typed handoff"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn postgres_typed_sanction_cannot_use_legacy_mutations() -> TestResult {
+    configured_staff_fixture(
+        "postgres_typed_sanction_cannot_use_legacy_mutations",
+        Some("typed collision"),
+    )
+    .await
+}
+
 #[tokio::test]
 async fn postgres_configured_staff_support_domain_actions() -> TestResult {
     configured_staff_fixture("postgres_configured_staff_support_domain_actions", None).await
@@ -77,7 +115,7 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         .await?;
     let path = schema.clone();
     let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(if scenario == Some("appeals") { 8 } else { 1 })
+        .max_connections(if matches!(scenario, Some("appeals" | "typed handoff")) { 8 } else { 1 })
         .after_connect(move |c, _| {
             let path = path.clone();
             Box::pin(async move {
@@ -126,8 +164,19 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
     };
     let app =
         configured_staff_router_from(pool.clone(), &lookup).map_err(|error| error.to_string())?;
-    if scenario == Some("typed appeals") {
-        let result = browser_typed_appeals(&pool, owner, &cookie, &csrf).await;
+    let typed_result = match scenario {
+        Some("typed appeals") => Some(browser_typed_appeals(&pool, owner, &cookie, &csrf).await),
+        Some("typed history") => Some(sanction_history::history(&pool, owner, staff, &csrf).await),
+        Some("typed detail") => Some(sanction_history::detail(&pool, owner, &cookie, &csrf).await),
+        Some("typed handoff") => {
+            Some(sanction_history::handoff(&pool, owner, &cookie, &csrf).await)
+        }
+        Some("typed collision") => {
+            Some(sanction_history::legacy_collision(&pool, owner, staff, &csrf).await)
+        }
+        _ => None,
+    };
+    if let Some(result) = typed_result {
         pool.close().await;
         sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&root)

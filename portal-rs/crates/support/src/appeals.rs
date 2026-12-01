@@ -11,6 +11,18 @@ use uuid::Uuid;
 mod player;
 mod web;
 pub use web::router;
+#[cfg(test)]
+pub(crate) use web::router_from;
+
+/// Player submissions require the staff review surface and its MFA challenge.
+pub(crate) fn submissions_enabled(
+    pool: &sqlx::PgPool,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    lookup("OTERYN_ADMIN_PANEL").as_deref() == Some("true")
+        && oteryn_identity::mfa::challenge_enabled(lookup)
+        && oteryn_identity::mfa::Mfa::configured_from(pool.clone(), lookup).is_ok()
+}
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Appeals {

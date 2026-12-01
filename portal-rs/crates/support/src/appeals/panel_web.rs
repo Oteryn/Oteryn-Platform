@@ -19,6 +19,10 @@ use uuid::Uuid;
 
 const APPEAL_DETAIL: &str = "/{lang}/support/appeals/{id}";
 
+pub(super) fn detail_url(lang: &str, id: Uuid) -> String {
+    format!("/{lang}/support/appeals/{id}")
+}
+
 /// Apply outside shared chrome so appeal POSTs use one budget from their first lookup.
 pub fn with_browser_deadline(app: Router) -> Router {
     with_post_deadline(app, |path| {
@@ -242,7 +246,7 @@ async fn detail(
     Extension(session): Extension<BrowserSession>,
     Extension(submissions): Extension<Submissions>,
 ) -> Result<Response, Refusal> {
-    let path = format!("/{lang}/support/appeals/{id}");
+    let path = detail_url(&lang, id);
     let (actor, _) = actor(&pool, &session, &lang, &path, None).await?;
     let mut rows = player_entries(&pool, actor, Some(id), 0)
         .await
@@ -298,7 +302,7 @@ async fn submit(
         "en" => Language::En,
         _ => return Err(StatusCode::NOT_FOUND.into_response().into()),
     };
-    let path = format!("/{lang}/support/appeals/{id}");
+    let path = detail_url(&lang, id);
     let error = |status| refusal(&lang, &path, status, None);
     let Extension(deadline) = deadline.ok_or_else(|| error(StatusCode::SERVICE_UNAVAILABLE))?;
     let Form(input) = deadline
