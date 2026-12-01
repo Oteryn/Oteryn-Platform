@@ -78,6 +78,7 @@ impl Database {
         let mut tx = self.pool.begin().await?;
         for version in [
             20261128130600,
+            20261204107000,
             20261204107001,
             20261204109001,
             20261205091300,
@@ -379,92 +380,74 @@ async fn overdue_alarm_is_durable_across_worker_restarts() -> TestResult {
     )
     .execute(&db.pool)
     .await?;
+    let settled = timed(Profile::Mute);
+    let recorded = db.record(&settled).await?;
+    // The settled command is in a newer generation than the bulk history, so
+    // restoring it leaves the first 1024 operations settled.
+    let (receipt, body) = applied_receipt(&settled, &recorded.command_digest, 2)?;
+    enforcement::ingest(&db.pool, &receipt, body.as_bytes()).await?;
+    let settled_due_at: OffsetDateTime = sqlx::query_scalar(
+        "SELECT created_at + interval '5 minutes'
+         FROM support_enforcement_commands WHERE operation_id = $1",
+    )
+    .bind(settled.operation_id)
+    .fetch_one(&db.pool)
+    .await?;
+
+    let reopen = async |restored, generation| -> TestResult {
+        let event = Uuid::now_v7();
+        let mut tx = db.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO character_restore_notices
+                (restore_event_id, notice_json, new_recovery_generation, reopened_count)
+             VALUES ($1, '{}', $2, 1)",
+        )
+        .bind(event)
+        .bind(format!("{generation:020}"))
+        .execute(&mut *tx)
+        .await?;
+        assert_eq!(
+            enforcement::reopen_in_tx(&mut tx, event, restored, generation).await?,
+            1
+        );
+        tx.commit().await?;
+        Ok(())
+    };
+    // The upgrade must backfill the reopen even though the original receipt
+    // preceded deployment. Leave the older settled history out of the scan.
+    reopen(2, 3).await?;
+    db.migrate_maintenance().await?;
+    let scan = Scan::new(db.pool.clone());
+    assert_eq!(
+        scan.overdue_at(Some(settled_due_at)).await?,
+        [settled.operation_id]
+    );
+
+    reopen(3, 4).await?;
+    assert!(matches!(
+        enforcement::ingest(&db.pool, &receipt, body.as_bytes()).await,
+        Err(enforcement::Error::Conflict)
+    ));
+    // The scan above used a future deadline. Ingest a timely replacement at
+    // the database clock, then scan at the deadline again to prove retirement.
+    let (receipt, body) = applied_receipt(&settled, &recorded.command_digest, 4)?;
+    enforcement::ingest(&db.pool, &receipt, body.as_bytes()).await?;
+    let pending: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM support_enforcement_result_candidates
+                        WHERE operation_id = $1)",
+    )
+    .bind(settled.operation_id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(!pending);
+    assert!(scan.overdue_at(Some(settled_due_at)).await?.is_empty());
+
     sqlx::query(
         "ALTER TABLE support_enforcement_commands
                  ALTER COLUMN created_at SET DEFAULT clock_timestamp() - interval '5 minutes'",
     )
     .execute(&db.pool)
     .await?;
-    db.migrate_maintenance().await?;
-    let settled = timed(Profile::Mute);
-    db.record(&settled).await?;
-    sqlx::query(
-        "INSERT INTO support_enforcement_commands
-             (position, operation_id, sanction_stream_id, decision_revision, intent,
-              profile, account_id, character_id, command, command_digest)
-         SELECT n, uuidv7(), uuidv7(), decision_revision, intent, profile,
-                account_id, character_id, command, command_digest
-         FROM support_enforcement_commands CROSS JOIN generate_series(2, 1024) n
-         WHERE operation_id=$1",
-    )
-    .bind(settled.operation_id)
-    .execute(&db.pool)
-    .await?;
-    sqlx::raw_sql(
-        r#"UPDATE support_enforcement_counter SET position=1024;
-         INSERT INTO support_enforcement_results
-             (operation_id, receipt_revision, state, terminal, result, result_digest)
-         SELECT operation_id, 1, 'APPLIED', true,
-                convert_to('{"recovery_generation":1}', 'UTF8'), repeat('a', 64)
-         FROM support_enforcement_commands;"#,
-    )
-    .execute(&db.pool)
-    .await?;
-    let pool = &db.pool;
-    let reopened = |generation: i64| {
-        let event = Uuid::now_v7();
-        let stamp = format!("{generation:020}");
-        let operation = settled.operation_id;
-        async move {
-            let mut tx = pool.begin().await?;
-            sqlx::query(
-                "INSERT INTO character_restore_notices
-                    (restore_event_id, notice_json, new_recovery_generation, reopened_count)
-                 VALUES ($1, '{}', $2, 1)",
-            )
-            .bind(event)
-            .bind(stamp)
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query("INSERT INTO support_enforcement_restore_events VALUES ($1,$2,$3)")
-                .bind(event)
-                .bind(generation - 1)
-                .bind(generation)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("INSERT INTO support_enforcement_reopens VALUES ($1,$2)")
-                .bind(operation)
-                .bind(generation)
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await
-        }
-    };
-    // A pre-existing reopen must be backfilled even though its original receipt
-    // preceded deployment. Leave all other settled history out of the scan.
-    reopened(2).await?;
-    let mut upgrade = db.pool.begin().await?;
-    sqlx::raw_sql(include_str!(
-        "../../../../migrations/20261204107000_support_enforcement_alarm_epochs.sql"
-    ))
-    .execute(&mut *upgrade)
-    .await?;
-    upgrade.commit().await?;
-    let scan = Scan::new(db.pool.clone());
-    assert_eq!(scan.overdue().await?, [settled.operation_id]);
-
-    reopened(3).await?;
-    sqlx::query(
-        r#"INSERT INTO support_enforcement_replacement_results
-          (operation_id, receipt_revision, state, terminal, result, result_digest, result_epoch)
-          VALUES ($1, 1, 'APPLIED', true, convert_to('{"recovery_generation":3}', 'UTF8'),
-                  repeat('a', 64), 3)"#,
-    )
-    .bind(settled.operation_id)
-    .execute(&db.pool)
-    .await?;
-    assert!(scan.overdue().await?.is_empty());
-
     let old = timed(Profile::Mute);
     db.record(&old).await?;
     sqlx::query(
@@ -476,7 +459,6 @@ async fn overdue_alarm_is_durable_across_worker_restarts() -> TestResult {
     let young = timed(Profile::Mute);
     db.record(&young).await?;
 
-    db.migrate_maintenance().await?;
     let first_worker = Scan::new(db.pool.clone());
     let second_worker = Scan::new(db.pool.clone());
     let (first, second) = tokio::join!(first_worker.overdue(), second_worker.overdue());
@@ -485,14 +467,17 @@ async fn overdue_alarm_is_durable_across_worker_restarts() -> TestResult {
     assert_eq!(emitted, [old.operation_id]);
     assert!(Scan::new(db.pool.clone()).overdue().await?.is_empty());
 
-    let alarms: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT request_id, target FROM audit_log WHERE action='support.enforcement_result_overdue' ORDER BY (after->>'result_epoch')::int",
-    ).fetch_all(&db.pool).await?;
+    let alarms: Vec<(Uuid, String, i32)> = sqlx::query_as(
+        "SELECT request_id, target, (after->>'result_epoch')::int AS epoch
+         FROM audit_log WHERE action = 'support.enforcement_result_overdue' ORDER BY epoch",
+    )
+    .fetch_all(&db.pool)
+    .await?;
     assert_eq!(
         alarms,
         [
-            (old.operation_id, old.operation_id.to_string()),
-            (settled.operation_id, settled.operation_id.to_string())
+            (old.operation_id, old.operation_id.to_string(), 0),
+            (settled.operation_id, settled.operation_id.to_string(), 3)
         ]
     );
     let due_at: OffsetDateTime = sqlx::query_scalar(
