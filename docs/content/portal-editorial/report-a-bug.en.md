@@ -16,6 +16,6 @@ For example, “Download list stays blank after reopening” gives support a cle
 
 ## Submit and follow up
 
-Sign in, [open a support ticket](/en/support/tickets/create) and choose **Technical**. Check [your tickets](/en/support/tickets) for replies and add any new findings to the same ticket.
+If support tickets are available in the portal, sign in, [open a support ticket](/en/support/tickets/create) and choose **Technical**. Check [your tickets](/en/support/tickets) for replies and add any new findings to the same ticket.
 
 Remove passwords, access tokens, cookies, reset links, MFA and recovery codes, and personal details from your report and attachments.

@@ -8,11 +8,11 @@ If you set up multi-factor authentication in your account security settings, kee
 
 ## Choose where to ask for help
 
-- For help with your account or with using the portal, sign in and [open a support ticket](/en/support/tickets/create).
-- For a repeatable technical problem, follow the [bug reporting guide](/en/support/report-a-bug) and choose **Technical** when opening the ticket.
+- If support tickets are available, sign in and [open a support ticket](/en/support/tickets/create) for help with your account or the portal.
+- For a repeatable technical problem, follow the [bug reporting guide](/en/support/report-a-bug).
 - For a moderation report about a player, content or a guild, use the moderation report form when it is available.
 
-Check [your tickets](/en/support/tickets) for replies and add updates to the original ticket. For service announcements and release information, see [News](/en/news).
+If you opened a ticket, check [your tickets](/en/support/tickets) for replies and add updates to the original ticket. For service announcements and release information, see [News](/en/news).
 
 ## Share only what support needs
 

@@ -8,11 +8,11 @@ Jeśli włączysz uwierzytelnianie wieloskładnikowe w ustawieniach bezpieczeńs
 
 ## Wybierz, gdzie zgłosić sprawę
 
-- Jeśli potrzebujesz pomocy z kontem lub obsługą portalu, zaloguj się i [utwórz zgłoszenie do pomocy](/pl/support/tickets/create).
-- Jeśli problem techniczny można odtworzyć, skorzystaj z [instrukcji zgłaszania błędów](/pl/support/report-a-bug) i wybierz kategorię **Techniczne** w formularzu zgłoszenia.
+- Jeśli w portalu są dostępne zgłoszenia do pomocy, zaloguj się i [utwórz zgłoszenie](/pl/support/tickets/create), aby uzyskać pomoc z kontem lub obsługą portalu.
+- Jeśli problem techniczny można odtworzyć, skorzystaj z [instrukcji zgłaszania błędów](/pl/support/report-a-bug).
 - W sprawach moderacyjnych dotyczących gracza, treści lub gildii użyj formularza zgłoszenia moderacyjnego, jeśli jest dostępny.
 
-Sprawdzaj odpowiedzi na [liście swoich zgłoszeń](/pl/support/tickets) i uzupełniaj informacje w tym samym zgłoszeniu. Komunikaty o działaniu usług i wydaniach znajdziesz w [Aktualnościach](/pl/news).
+Jeśli masz już zgłoszenie, sprawdzaj odpowiedzi na [liście swoich zgłoszeń](/pl/support/tickets) i uzupełniaj informacje w tym samym zgłoszeniu. Komunikaty o działaniu usług i wydaniach znajdziesz w [Aktualnościach](/pl/news).
 
 ## Podaj tylko potrzebne informacje
 

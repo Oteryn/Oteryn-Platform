@@ -16,6 +16,6 @@ Na przykład tytuł „Lista plików nadal pusta po ponownym otwarciu strony” 
 
 ## Wyślij zgłoszenie i sprawdzaj odpowiedzi
 
-Zaloguj się, [utwórz zgłoszenie do pomocy](/pl/support/tickets/create) i wybierz kategorię **Techniczne**. Sprawdzaj odpowiedzi na [liście swoich zgłoszeń](/pl/support/tickets) i uzupełniaj nowe informacje w tym samym zgłoszeniu.
+Jeśli w portalu są dostępne zgłoszenia do pomocy, zaloguj się, [utwórz zgłoszenie](/pl/support/tickets/create) i wybierz kategorię **Techniczne**. Sprawdzaj odpowiedzi na [liście swoich zgłoszeń](/pl/support/tickets) i uzupełniaj nowe informacje w tym samym zgłoszeniu.
 
 Usuń ze zgłoszenia i załączników hasła, tokeny dostępu, pliki cookie, odnośniki do resetowania hasła, kody jednorazowe i kody odzyskiwania oraz dane osobowe.

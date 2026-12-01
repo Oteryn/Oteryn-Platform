@@ -35,6 +35,13 @@ UTF-8 decoding, up to 500,000 XML nodes, depth of 16 tree nodes and up to 65,536
 normalized facts. DTDs, special files, duplicate paths and conflicting IDs fail
 validation. The extractor has no network dependency at runtime.
 
+`zip` validates ZIP headers and streams the selected member under the
+extractor's byte limits. The crate disables default features and enables the
+deflate backend it uses. `roxmltree` parses the XML with a node limit and DTDs
+disabled. Both dependencies are pinned through `Cargo.lock` and used only
+by the offline extractor. The generated archive and XML rejection tests cover
+the input checks most sensitive to parser upgrades.
+
 Each fact's `source_path_index` selects its literal archive member path in
 `source_paths`. The fact's identity is the tuple of `reference_source_id`,
 `source_artifact_sha256`, `source_profile_id`, `fact_family` and
