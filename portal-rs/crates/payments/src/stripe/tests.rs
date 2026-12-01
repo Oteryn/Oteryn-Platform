@@ -246,8 +246,14 @@ async fn stripe_configuration_is_off_until_every_input_is_valid() -> TestResult 
         if let Some(value) = value {
             vars.insert("OTERYN_STRIPE_ENABLED", value.into());
         }
-        assert!(StripeProvider::configured(pool.clone(), |name| vars.get(name).cloned()).is_none());
+        let lookup = |name: &str| vars.get(name).cloned();
+        assert!(StripeProvider::configured(pool.clone(), lookup).is_none());
+        assert!(StripeProvider::configured_settlement(pool.clone(), lookup).is_none());
     }
+    let disabled = crate::provider_webhook::router(None)
+        .oneshot(Request::post(PATH).body(Body::empty())?)
+        .await?;
+    assert_eq!(disabled.status(), StatusCode::SERVICE_UNAVAILABLE);
     vars.insert("OTERYN_STRIPE_ENABLED", "true".into());
     assert!(StripeProvider::configured(pool.clone(), |name| vars.get(name).cloned()).is_none());
     vars.insert(
@@ -4659,6 +4665,243 @@ fn qualified_dispute(order: &CoinOrder, id: &str, status: &str, timestamp: i64) 
     signed["data"]["object"]["charge"] = json!(format!("ch_{}", order.order_id.simple()));
     signed["data"]["object"]["reason"] = json!("fraudulent");
     signed
+}
+
+#[tokio::test]
+async fn postgres_late_win_reconciles_cumulative_dispute_rounding() -> TestResult {
+    let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, true).await?;
+    let now = webhook::now()?;
+    h.deliver(
+        &charge_capture(&order, "rounded_capture", now - 10, authenticated_card()),
+        StatusCode::OK,
+    )
+    .await?;
+    h.assert_state(&order, OrderState::Paid, 100).await?;
+
+    apply_rounded_losses(&h, &provider, &order, now, [76, 51]).await?;
+
+    let mut win = qualified_dispute(&order, "win_first", "won", now - 2);
+    win["data"]["object"]["id"] = json!("dp_first");
+    win["data"]["object"]["amount"] = json!(123);
+    h.deliver(&win, StatusCode::UNPROCESSABLE_ENTITY).await?;
+    assert_eq!(h.journal_status("evt_win_first").await?, "rejected");
+    h.assert_state(&order, OrderState::Paid, 51).await?;
+
+    win["id"] = json!("evt_win_first_corrected");
+    win["data"]["object"]["amount"] = json!(124);
+    h.deliver(&win, StatusCode::ACCEPTED).await?;
+    h.run_recovery(&provider).await?;
+    assert_eq!(
+        h.journal_status("evt_win_first_corrected").await?,
+        "applied"
+    );
+    h.assert_state(&order, OrderState::Paid, 76).await?;
+    assert_eq!(h.deliver(&win, StatusCode::OK).await?["replay"], true);
+    let projected_lot: i64 =
+        sqlx::query_scalar("SELECT remaining FROM refundable_coin_purchase_lots WHERE order_id=$1")
+            .bind(order.order_id)
+            .fetch_one(&h.pool)
+            .await?;
+    assert_eq!(projected_lot, 76);
+
+    let current = h.coins.order(h.payer, order.request_id).await?;
+    assert_eq!(
+        h.coins.browser_orders(h.payer).await?.as_slice(),
+        std::slice::from_ref(&current)
+    );
+    assert_eq!(
+        h.coins
+            .catalogue(h.payer, None)
+            .await?
+            .recent_orders
+            .as_slice(),
+        std::slice::from_ref(&current)
+    );
+    let receipt_id = current.receipt_id.ok_or("purchase receipt")?;
+    let cookie = crate::account::test_session_cookie(&h.pool, h.payer).await?;
+    let panel = crate::account::router(
+        h.pool.clone(),
+        crate::account::Flags {
+            panel_premium_payments: true,
+        },
+    );
+    for (lang, label) in [("en", "Paid"), ("pl", "Opłacona")] {
+        let history = format!("/{lang}/panel/payments");
+        let receipt = format!("{history}/receipts/{receipt_id}");
+        for (path, reference) in [
+            (&history, receipt.clone()),
+            (&receipt, receipt_id.to_string()),
+        ] {
+            let response = panel
+                .clone()
+                .oneshot(
+                    Request::get(path.as_str())
+                        .header("cookie", &cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+            assert!(html.contains(label), "missing payment status {label}");
+            assert!(html.contains(&reference), "missing receipt reference");
+        }
+    }
+
+    win["id"] = json!("evt_win_second");
+    win["data"]["object"]["id"] = json!("dp_second");
+    h.deliver(&win, StatusCode::ACCEPTED).await?;
+    // A worker restart can leave a claimed event waiting for its retry time.
+    sqlx::query(
+        "UPDATE stripe_verified_events SET retry_at=clock_timestamp()+interval '1 minute'
+         WHERE merchant=$1 AND event_id='evt_win_second'",
+    )
+    .bind(MERCHANT)
+    .execute(&h.pool)
+    .await?;
+    h.run_recovery(&provider).await?;
+    assert_eq!(h.journal_status("evt_win_second").await?, "pending");
+    h.assert_state(&order, OrderState::Paid, 76).await?;
+    sqlx::query(
+        "UPDATE stripe_verified_events SET retry_at=clock_timestamp()
+         WHERE merchant=$1 AND event_id='evt_win_second'",
+    )
+    .bind(MERCHANT)
+    .execute(&h.pool)
+    .await?;
+    h.run_recovery(&provider).await?;
+    h.assert_state(&order, OrderState::Paid, 100).await?;
+    let restored: Vec<i64> = sqlx::query_scalar(
+        "SELECT coins FROM stripe_dispute_reinstatements WHERE order_id=$1 ORDER BY dispute_id",
+    )
+    .bind(order.order_id)
+    .fetch_all(&h.pool)
+    .await?;
+    assert_eq!(restored, [25, 24]);
+    let tranches: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT w.dispute_id,r.dispute_id,t.gross
+         FROM coin_capture_reinstatement_tranches t
+         JOIN stripe_dispute_reinstatements w ON w.id=t.reinstatement_id
+         JOIN coin_capture_reversals r ON r.id=t.reversal_id
+         WHERE w.order_id=$1 ORDER BY w.dispute_id,r.dispute_id",
+    )
+    .bind(order.order_id)
+    .fetch_all(&h.pool)
+    .await?;
+    assert_eq!(
+        tranches,
+        [
+            ("dp_first".into(), "dp_first".into(), 24),
+            ("dp_first".into(), "dp_second".into(), 1),
+            ("dp_second".into(), "dp_second".into(), 24),
+        ]
+    );
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT remaining FROM wallet_purchase_lots WHERE purchase_id=$1")
+            .bind(order.order_id)
+            .fetch_one(&h.pool)
+            .await?;
+    assert_eq!(remaining, 100);
+    h.close().await
+}
+
+async fn apply_rounded_losses(
+    h: &Harness,
+    provider: &StripeProvider,
+    order: &CoinOrder,
+    now: i64,
+    [first, second]: [i64; 2],
+) -> TestResult {
+    for (name, balance) in [("first", first), ("second", second)] {
+        let mut loss = qualified_dispute(order, &format!("loss_{name}"), "lost", now - 4);
+        let dispute = &mut loss["data"]["object"];
+        dispute["id"] = json!(format!("dp_{name}"));
+        dispute["amount"] = json!(124);
+        dispute["balance_transactions"] = json!([{
+            "id":format!("txn_{name}"),"currency":"pln","reporting_category":"dispute",
+            "amount":-124,"fee":75,"net":-199
+        }]);
+        h.deliver(&loss, StatusCode::ACCEPTED).await?;
+        h.run_recovery(provider).await?;
+        h.assert_state(order, OrderState::Paid, balance).await?;
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_late_win_reconciles_rounded_seller_and_payer_debt_tranches() -> TestResult {
+    use crate::coin_store::{outstanding_debt, purchase_hold, tests::fixture_funded_sale};
+
+    for (gross, net, debt_after_first, first_net) in [(40, 36, 8, 21), (100, 90, 0, 68)] {
+        let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+        sqlx::query("UPDATE accounts SET locale='pl' WHERE id=$1")
+            .bind(h.payer)
+            .execute(&h.pool)
+            .await?;
+        let order = h.new_order().await?;
+        h.start(&order).await?;
+        bind_qualified_order(&h, &order, true).await?;
+        let now = webhook::now()?;
+        h.deliver(
+            &charge_capture(
+                &order,
+                "rounded_seller_capture",
+                now - 181 * 24 * 60 * 60,
+                authenticated_card(),
+            ),
+            StatusCode::OK,
+        )
+        .await?;
+        let seller = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
+             VALUES($1,$2,now(),'unused','active','pl')",
+        )
+        .bind(seller)
+        .bind(format!("{seller}@example.invalid"))
+        .execute(&h.pool)
+        .await?;
+        fixture_funded_sale(&h.pool, &order, h.payer, seller, gross, net, 0).await?;
+        apply_rounded_losses(&h, &provider, &order, now, [0, 0]).await?;
+
+        for (name, debt, proceeds) in [("first", debt_after_first, first_net), ("second", 0, net)] {
+            let mut win = qualified_dispute(&order, &format!("seller_win_{name}"), "won", now - 2);
+            win["data"]["object"]["id"] = json!(format!("dp_{name}"));
+            win["data"]["object"]["amount"] = json!(124);
+            h.deliver(&win, StatusCode::ACCEPTED).await?;
+            h.run_recovery(&provider).await?;
+            assert_eq!(
+                h.journal_status(&format!("evt_seller_win_{name}")).await?,
+                "applied"
+            );
+            assert_eq!(h.coins.balance(seller).await?.total_coins, proceeds);
+            let mut conn = h.pool.acquire().await?;
+            assert_eq!(outstanding_debt(&mut conn, h.payer).await?, debt);
+            assert_eq!(
+                purchase_hold(&mut conn, h.payer)
+                    .await?
+                    .map(|hold| hold.debt_coins),
+                (debt_after_first > 0).then_some(debt)
+            );
+            assert_eq!(
+                oteryn_wallet::outstanding_debt(&mut conn, h.payer).await?,
+                debt
+            );
+            // The identity export projects the same durable per-liability debt.
+            let exported_debt: Vec<i64> =
+                sqlx::query_scalar("SELECT owed FROM coin_outstanding_debts WHERE account_id=$1")
+                    .bind(h.payer)
+                    .fetch_all(&mut *conn)
+                    .await?;
+            let expected: Vec<_> = (debt_after_first > 0).then_some(debt).into_iter().collect();
+            assert_eq!(exported_debt, expected);
+        }
+        h.close().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
