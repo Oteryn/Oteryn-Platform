@@ -13,7 +13,7 @@ pub fn register(registry: &mut Registry) {
         false,
     );
     registry.section(
-        on("OTERYN_DAILY_PUZZLES_ENABLED"),
+        crate::puzzles::Flags::configured().daily_puzzles,
         "puzzles",
         "shell-puzzles",
         "puzzles",

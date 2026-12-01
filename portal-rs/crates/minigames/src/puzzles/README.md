@@ -6,17 +6,18 @@ The feature does not consume or produce a game API message.
 
 `OTERYN_DAILY_PUZZLES_ENABLED=true` mounts `/pl/puzzles` and `/en/puzzles`,
 their `/{id}/image` reads and `/{id}/answer` form submissions. The flag is
-false by default and accepts only the exact string `true`. Public world reads
-also require `OTERYN_WORLD_ENABLED=true`. Configure `OTERYN_PUBLIC_ORIGIN`
+false by default and accepts only the exact string `true`. The player routes,
+their links and staff publication also require world reads to be enabled.
+Set `OTERYN_WORLD_ENABLED=true` or `PORTAL_WORLD_ENABLED=1`. If both variables
+are set, both must use their enabling value. Configure `OTERYN_PUBLIC_ORIGIN`
 for browser Origin verification. Authentication uses the existing browser
 session; only active, verified accounts may read or answer puzzles.
 
 A trusted worker publishes a `Definition` with
 `Puzzles::publish(day, definition, media)`. The staff counterpart is
-`POST /admin/puzzles/publish` from `configured_publication_router`, gated
-by the same daily puzzles flag. Pass the binary's configured staff guard
-with `Permission::PublishWiki` as the router wrapper. The adapter
-constructs `PublicationAuthority` from the guard's `CheckContext` and
+`POST /admin/puzzles/publish`, gated by the same daily puzzles and world flags.
+The portal mounts it behind its staff guard with `Permission::PublishWiki`.
+The adapter constructs `PublicationAuthority` from the guard's `CheckContext` and
 `MutationAuthorization` extensions. On the supplied transaction it rechecks
 `Access` and `PublishWiki` via `rbac::authorize_mutation` and appends
 `puzzles.daily.published` via `audit::append`, targeting the puzzle ID.

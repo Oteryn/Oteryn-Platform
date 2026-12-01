@@ -89,8 +89,7 @@ impl Page {
             operation: Uuid::now_v7(),
             overview,
             show_operator: false,
-            show_puzzles_link: std::env::var("OTERYN_DAILY_PUZZLES_ENABLED").as_deref()
-                == Ok("true"),
+            show_puzzles_link: crate::puzzles::Flags::configured().daily_puzzles,
         }
     }
     fn t(&self, key: &str) -> String {
@@ -421,6 +420,83 @@ mod tests {
             assert!(html.contains("role=\"status\""));
             assert!(html.contains(&format!("lang=\"{lang}\"")));
             assert!(!html.contains("<form"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn configured_puzzle_links_follow_effective_world()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        const EXPECTED: &str = "OTERYN_TEST_EXPECT_PUZZLE_LINKS";
+        if let Ok(expected) = std::env::var(EXPECTED) {
+            let expected = expected == "true";
+            let mut navigation = oteryn_ui::Registry::default();
+            crate::navigation::register(&mut navigation);
+            let overview = Overview {
+                can_buy: false,
+                season: Uuid::now_v7(),
+                ends_at: time::OffsetDateTime::UNIX_EPOCH,
+                price: 1,
+                progress: Progress { xp: 0, paid: false },
+                challenges: vec![ChallengeView {
+                    definition: Challenge {
+                        id: Uuid::now_v7(),
+                        source: Source::Portal,
+                        metric: PUZZLES_SOLVED.into(),
+                        target: 1,
+                        xp: 1,
+                    },
+                    amount: 0,
+                }],
+                rewards: vec![],
+            };
+            for lang in ["pl", "en"] {
+                let path = format!("/{lang}/puzzles");
+                let chrome =
+                    navigation.chrome(lang, &format!("/{lang}/"), oteryn_ui::Account::Anonymous);
+                assert_eq!(chrome.entries.iter().any(|link| link.url == path), expected);
+                let html =
+                    Page::new(lang.into(), String::new(), Some(overview.clone())).render()?;
+                assert_eq!(html.contains(&format!("href=\"{path}\"")), expected);
+                assert!(html.contains(&format!("/{lang}/pass/{}/progress", overview.season)));
+            }
+            return Ok(());
+        }
+
+        // Isolate process configuration from the other tests.
+        for (daily, primary, legacy, expected) in [
+            ("true", None, Some("1"), true),
+            ("true", Some("true"), None, true),
+            ("true", Some("true"), Some("1"), true),
+            ("true", Some("true"), Some("0"), false),
+            ("true", Some("false"), Some("1"), false),
+            ("true", None, None, false),
+            ("false", None, Some("1"), false),
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe()?);
+            child
+                .args([
+                    "--exact",
+                    "pass::web::tests::configured_puzzle_links_follow_effective_world",
+                ])
+                .env(EXPECTED, expected.to_string())
+                .env("OTERYN_DAILY_PUZZLES_ENABLED", daily)
+                .env_remove("OTERYN_WORLD_ENABLED")
+                .env_remove("PORTAL_WORLD_ENABLED");
+            if let Some(primary) = primary {
+                child.env("OTERYN_WORLD_ENABLED", primary);
+            }
+            if let Some(legacy) = legacy {
+                child.env("PORTAL_WORLD_ENABLED", legacy);
+            }
+            let output = child.output()?;
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
+                "{daily}, {primary:?}, {legacy:?}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
         }
         Ok(())
     }

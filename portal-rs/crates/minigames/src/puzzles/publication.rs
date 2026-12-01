@@ -1,7 +1,4 @@
-use super::{
-    Definition, Error, Flags, Kind, Media, Puzzles,
-    http::{configured_flags, configured_world, status},
-};
+use super::{Definition, Error, Flags, Kind, Media, Puzzles, http::status};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, FromRequest, Request, State},
@@ -144,14 +141,14 @@ pub fn configured_publication_router<A: PublicationAuthority + 'static, E>(
     from_guard: fn(&Extensions) -> Option<A>,
     guard: impl FnOnce(Router, PgPool) -> Result<Router, E>,
 ) -> Result<Router, E> {
-    let flags = configured_flags();
+    let flags = Flags::configured();
     if !flags.daily_puzzles {
         return Ok(Router::new());
     }
     guard(
         publication_router(
             pool.clone(),
-            configured_world(pool.clone()),
+            WorldStore::new(pool.clone(), oteryn_world::WorldOptions { enabled: true }),
             flags,
             PublicationDirectories {
                 atlas: std::env::var_os("OTERYN_ATLAS_DIRECTORY")

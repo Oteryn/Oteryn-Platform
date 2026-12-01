@@ -350,6 +350,7 @@ async fn postgres_operator_contributions_require_staff_guards()
         // Use the same configured composition as serve, with the real publisher.
         let publication_config = |key: &str| match key {
             "OTERYN_WORLD_ENABLED" => Some("true".into()),
+            "OTERYN_PUBLIC_ORIGIN" => Some("https://public.example.invalid".into()),
             _ => lookup(key),
         };
         let publication_app =
@@ -383,7 +384,7 @@ async fn postgres_operator_contributions_require_staff_guards()
                      VALUES ('Item','ore',true),('Item','ruby',true)")
             .execute(&pool)
             .await?;
-        let day: time::Date = sqlx::query_scalar("SELECT (now() AT TIME ZONE 'UTC')::date + 1")
+        let day: time::Date = sqlx::query_scalar("SELECT (clock_timestamp() AT TIME ZONE 'UTC')::date")
             .fetch_one(&pool)
             .await?;
         let payload = serde_json::json!({
@@ -454,7 +455,14 @@ async fn postgres_operator_contributions_require_staff_guards()
         sqlx::query("ALTER TABLE audit_log DROP CONSTRAINT test_reject_puzzle_audit")
             .execute(&pool)
             .await?;
-        let response = publish(publication_app.clone(), staff_host, &csrf, &payload).await?;
+        let legacy_world = |key: &str| match key {
+            "OTERYN_WORLD_ENABLED" => None,
+            "PORTAL_WORLD_ENABLED" => Some("1".into()),
+            _ => publication_config(key),
+        };
+        let legacy_publisher =
+            operator_routes::mount_configured(Router::new(), pool.clone(), &legacy_world)?;
+        let response = publish(legacy_publisher, staff_host, &csrf, &payload).await?;
         assert_eq!(response.status(), StatusCode::CREATED);
         let body = axum::body::to_bytes(response.into_body(), 4096).await?;
         let json: serde_json::Value = serde_json::from_slice(&body)?;
@@ -467,6 +475,65 @@ async fn postgres_operator_contributions_require_staff_guards()
             .fetch_all(&pool)
             .await?;
         assert_eq!(ids, [id]);
+        // Read the committed result through a separately initialized player router and pool.
+        let player_pool = PgPool::connect_with(pool.connect_options().as_ref().clone()).await?;
+        let read = async |app: Router, path: String| {
+            let request = Request::get(path)
+                .header(header::HOST, "public.example.invalid")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())?;
+            Ok::<_, Box<dyn std::error::Error>>(app.oneshot(request).await?)
+        };
+        let conflicting_world = |key: &str| match key {
+            "OTERYN_WORLD_ENABLED" => Some("true".into()),
+            "PORTAL_WORLD_ENABLED" => Some("0".into()),
+            _ => publication_config(key),
+        };
+        let disabled =
+            operator_routes::mount_configured(Router::new(), pool.clone(), &conflicting_world)?;
+        assert_eq!(
+            publish(disabled, staff_host, &csrf, &payload).await?.status(),
+            StatusCode::NOT_FOUND
+        );
+        for (lang, other, question) in [
+            ("pl", "en", "Który minerał jest czerwony?"),
+            ("en", "pl", "Which mineral is red?"),
+        ] {
+            let app = oteryn_minigames::puzzles::configured_router_from(
+                player_pool.clone(),
+                &legacy_world,
+            );
+            let response = read(app, format!("/{lang}/puzzles")).await?;
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "legacy-only world flag ({lang})"
+            );
+            let html = axum::body::to_bytes(response.into_body(), 65536).await?;
+            let html = std::str::from_utf8(&html)?;
+            assert!(html.contains(question));
+            assert!(html.contains(&format!("href=\"/{other}/puzzles\"")));
+            assert!(html.contains(&format!("/{lang}/puzzles/{id}/answer")));
+
+            for lookup in [&conflicting_world as &dyn Fn(&str) -> Option<String>, &off] {
+                let app =
+                    oteryn_minigames::puzzles::configured_router_from(player_pool.clone(), lookup);
+                for path in [
+                    format!("/{lang}/puzzles"),
+                    format!("/{lang}/puzzles/{id}/image"),
+                ] {
+                    assert_eq!(
+                        read(app.clone(), path).await?.status(),
+                        StatusCode::NOT_FOUND
+                    );
+                }
+                let request = Request::post(format!("/{lang}/puzzles/{id}/answer"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?;
+                assert_eq!(app.oneshot(request).await?.status(), StatusCode::NOT_FOUND);
+            }
+        }
+        player_pool.close().await;
         let (audit_actor, fields): (uuid::Uuid, serde_json::Value) = sqlx::query_as(
             "SELECT actor,after FROM audit_log WHERE action='puzzles.daily.published' AND target=$1",
         )

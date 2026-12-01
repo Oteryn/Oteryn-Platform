@@ -7,7 +7,7 @@ mod publication;
 mod store;
 
 pub use assets::Media;
-pub use http::{configured_router, router};
+pub use http::{configured_router, configured_router_from, router};
 pub use publication::{
     Publication, PublicationAuthority, PublicationDirectories, configured_publication_router,
     publication_router,
@@ -21,6 +21,19 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Flags {
     pub daily_puzzles: bool,
+}
+
+impl Flags {
+    pub(crate) fn configured() -> Self {
+        Self::configured_from(&|key| std::env::var(key).ok())
+    }
+
+    fn configured_from(lookup: &dyn Fn(&str) -> Option<String>) -> Self {
+        Self {
+            daily_puzzles: lookup("OTERYN_DAILY_PUZZLES_ENABLED").as_deref() == Some("true")
+                && oteryn_world::configured_world_enabled_from(lookup),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

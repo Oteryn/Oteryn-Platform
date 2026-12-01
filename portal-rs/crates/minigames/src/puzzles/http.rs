@@ -46,29 +46,20 @@ pub fn router(pool: PgPool, world: WorldStore, flags: Flags, csrf: CsrfConfig) -
         .with_state(state)
 }
 pub fn configured_router(pool: PgPool) -> Router {
-    let flags = configured_flags();
-    let world = configured_world(pool.clone());
+    configured_router_from(pool, &|key| std::env::var(key).ok())
+}
+/// Build the player routes using the supplied configuration source.
+pub fn configured_router_from(pool: PgPool, lookup: &dyn Fn(&str) -> Option<String>) -> Router {
+    let flags = Flags::configured_from(lookup);
+    if !flags.daily_puzzles {
+        return Router::new();
+    }
+    let world = WorldStore::new(pool.clone(), WorldOptions { enabled: true });
     let csrf = CsrfConfig {
-        trusted_origins: std::env::var("OTERYN_PUBLIC_ORIGIN")
-            .ok()
-            .into_iter()
-            .collect(),
+        trusted_origins: lookup("OTERYN_PUBLIC_ORIGIN").into_iter().collect(),
         ..CsrfConfig::default()
     };
     router(pool, world, flags, csrf)
-}
-pub(super) fn configured_flags() -> Flags {
-    Flags {
-        daily_puzzles: std::env::var("OTERYN_DAILY_PUZZLES_ENABLED").as_deref() == Ok("true"),
-    }
-}
-pub(super) fn configured_world(pool: PgPool) -> WorldStore {
-    WorldStore::new(
-        pool,
-        WorldOptions {
-            enabled: std::env::var("OTERYN_WORLD_ENABLED").as_deref() == Ok("true"),
-        },
-    )
 }
 async fn protect(
     Extension(session): Extension<BrowserSession>,

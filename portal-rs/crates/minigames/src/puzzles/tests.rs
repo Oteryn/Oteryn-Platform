@@ -818,7 +818,28 @@ async fn postgres_hidden_inactive_or_disabled_sources_fail_closed() -> TestResul
         return Ok(());
     };
     let id = db.publish(Kind::Monster).await?;
+    let app = configured_router_from(db.pool.clone(), &|key| match key {
+        "OTERYN_DAILY_PUZZLES_ENABLED" => Some("true".into()),
+        "PORTAL_WORLD_ENABLED" => Some("1".into()),
+        _ => None,
+    });
+    let (cookie, _) = db.login().await?;
+    let image_request = |lang: &str| {
+        Request::get(format!("/{lang}/puzzles/{id}/image"))
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+    };
+    for lang in ["pl", "en"] {
+        let response = app.clone().oneshot(image_request(lang)?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "image/webp");
+        assert_eq!(to_bytes(response.into_body(), 1024 * 1024).await?, webp());
+    }
     db.world.deny("synthetic-creature", "wolf").await?;
+    assert_eq!(
+        app.oneshot(image_request("en")?).await?.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
     assert!(matches!(
         db.service.today(db.account).await,
         Err(Error::Unavailable)
@@ -864,16 +885,22 @@ async fn postgres_browser_flow_localization_csrf_bad_input_and_replay() -> TestR
         return Ok(());
     };
     let id = db.publish(Kind::Quiz).await?;
-    let anonymous = db
-        .router()
+    let app = configured_router_from(db.pool.clone(), &|key| match key {
+        "OTERYN_DAILY_PUZZLES_ENABLED" => Some("true".into()),
+        "PORTAL_WORLD_ENABLED" => Some("1".into()),
+        "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.example.invalid".into()),
+        _ => None,
+    });
+    let anonymous = app
+        .clone()
         .oneshot(Request::get("/en/puzzles").body(Body::empty())?)
         .await?;
     assert_eq!(anonymous.status(), StatusCode::SEE_OTHER);
     assert_eq!(anonymous.headers()[header::LOCATION], "/en/login");
     let (cookie, csrf) = db.login().await?;
     for (lang, title) in [("en", "Daily puzzles"), ("pl", "Codzienne zagadki")] {
-        let response = db
-            .router()
+        let response = app
+            .clone()
             .oneshot(
                 Request::get(format!("/{lang}/puzzles"))
                     .header(header::COOKIE, &cookie)
@@ -940,8 +967,8 @@ async fn postgres_browser_flow_localization_csrf_bad_input_and_replay() -> TestR
             StatusCode::CONFLICT,
         ),
     ] {
-        let response = db
-            .router()
+        let response = app
+            .clone()
             .oneshot(
                 Request::post(format!("/en/puzzles/{id}/answer"))
                     .header(header::COOKIE, &cookie)
@@ -952,8 +979,8 @@ async fn postgres_browser_flow_localization_csrf_bad_input_and_replay() -> TestR
             .await?;
         assert_eq!(response.status(), expected);
     }
-    let response = db
-        .router()
+    let response = app
+        .clone()
         .oneshot(
             Request::get("/en/puzzles")
                 .header(header::COOKIE, &cookie)
