@@ -110,6 +110,68 @@ async fn browser_forms_csrf_and_limits() -> Result<(), Box<dyn std::error::Error
 }
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+#[tokio::test]
+async fn disabled_reset_is_unreachable_and_unlinked_in_both_languages() -> TestResult {
+    const CHILD: &str = "PORTAL_TEST_DISABLED_RESET_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "reset_http::tests::disabled_reset_is_unreachable_and_unlinked_in_both_languages",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_ACCOUNT_PASSWORD_RESET", "false")
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+    let db = db::Database::open().await?.ok_or("PostgreSQL required")?;
+    sqlx::query("UPDATE editorial_pages SET published_at=NULL WHERE page_id IN (SELECT id FROM pages WHERE slug='support')")
+        .execute(&db.pool).await?;
+    let app =
+        configured_router(db.pool.clone()).merge(oteryn_content::pages::router(db.pool.clone()));
+    for lang in ["en", "pl"] {
+        for (method, route) in [
+            ("GET", "forgot-password"),
+            ("POST", "forgot-password"),
+            ("GET", "reset-password"),
+        ] {
+            let r = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(method)
+                        .uri(format!("/{lang}/{route}"))
+                        .body(axum::body::Body::empty())?,
+                )
+                .await?;
+            assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        }
+        let r = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/{lang}/support"))
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        assert_eq!(r.status(), StatusCode::OK);
+        let html = String::from_utf8(axum::body::to_bytes(r.into_body(), 100_000).await?.to_vec())?;
+        assert!(!html.contains(&format!("href=\"/{lang}/forgot-password\"")));
+    }
+    assert_eq!(oteryn_db::outbox::counts(&db.pool).await?.pending, 0);
+    let mut worker = crate::worker::Registry::default();
+    crate::reset_delivery::register(&mut worker, db.pool.clone())?;
+    assert!(!worker.handles("email.password-reset"));
+    db.close().await
+}
+
 fn post(path: &str, cookie: &str, body: String) -> axum::http::Request<axum::body::Body> {
     let mut request = axum::http::Request::new(axum::body::Body::from(body));
     *request.method_mut() = axum::http::Method::POST;
@@ -705,12 +767,21 @@ pub(crate) struct ForgotBrowser {
     app: Router,
     cookie: String,
     csrf: String,
+    language: Language,
 }
 
 impl ForgotBrowser {
     pub(crate) async fn open(
         pool: &PgPool,
         key: DeliveryKey,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open_in(pool, key, Language::En).await
+    }
+
+    pub(crate) async fn open_in(
+        pool: &PgPool,
+        key: DeliveryKey,
+        language: Language,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let app = test_router(
             pool.clone(),
@@ -721,29 +792,36 @@ impl ForgotBrowser {
         .layer(Extension(ConnectInfo(
             "127.0.0.2:2345".parse::<SocketAddr>()?,
         )));
-        let (cookie, html) = reissue_browser(&app, "/en/forgot-password").await?;
+        let path = format!("/{}/forgot-password", language.code());
+        let (cookie, html) = reissue_browser(&app, &path).await?;
         let csrf = reissue_field(&html, "_csrf")?.to_owned();
-        Ok(Self { app, cookie, csrf })
+        Ok(Self {
+            app,
+            cookie,
+            csrf,
+            language,
+        })
     }
 
     pub(crate) async fn request(&self, email: &str) -> TestResult {
+        let path = format!("/{}/forgot-password", self.language.code());
         let response = self
             .app
             .clone()
             .oneshot(post(
-                "/en/forgot-password",
+                &path,
                 &self.cookie,
                 format!("_csrf={}&email={}", self.csrf, email.replace('@', "%40")),
             ))
             .await?;
         assert_eq!(response.status(), StatusCode::FOUND);
-        assert_eq!(response.headers()["location"], "/en/forgot-password");
+        assert_eq!(response.headers()["location"], path);
         let response = self
             .app
             .clone()
             .oneshot(
                 axum::http::Request::builder()
-                    .uri("/en/forgot-password")
+                    .uri(path)
                     .header("cookie", &self.cookie)
                     .body(axum::body::Body::empty())?,
             )
@@ -754,9 +832,14 @@ impl ForgotBrowser {
                 .await?
                 .to_vec(),
         )?;
-        assert!(html.contains(
-            "<p role=\"status\">If an account exists for that email, a password reset link has been sent.</p>"
-        ));
+        let notice = match self.language {
+            Language::En => {
+                "If an account exists for that email, a password reset link has been sent."
+                    .to_owned()
+            }
+            Language::Pl => text(Language::Pl, "reset-notice"),
+        };
+        assert!(html.contains(&format!("<p role=\"status\">{notice}</p>")));
         Ok(())
     }
 }

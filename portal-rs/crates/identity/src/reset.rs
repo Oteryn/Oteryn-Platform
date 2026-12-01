@@ -127,6 +127,33 @@ pub async fn request_with_replacement(
     request_with_policy(pool, email, key, true).await
 }
 
+// Pre-witness jobs can belong to an older issuance for the same account.
+// Match their authenticated token to the live reset before using their evidence.
+async fn legacy_delivery_jobs(
+    conn: &mut PgConnection,
+    account: AccountId,
+    key: &DeliveryKey,
+) -> Result<Vec<uuid::Uuid>, sqlx::Error> {
+    let rows: Vec<(uuid::Uuid, serde_json::Value, Vec<u8>)> = sqlx::query_as(
+        "SELECT o.id,o.payload->'ciphertext',r.token_hash
+         FROM outbox o JOIN account_password_resets r ON r.account_id=$1
+         WHERE o.kind='email.password-reset' AND o.payload->>'account_id'=$1::uuid::text
+           AND o.mail_reset_issued_at IS NULL AND o.payload ? 'ciphertext'
+           AND r.used_at IS NULL AND r.expires_at>clock_timestamp()",
+    )
+    .bind(account)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, ciphertext, stored_hash)| {
+            let ciphertext = serde_json::from_value::<Vec<u8>>(ciphertext).ok()?;
+            let token = key.open(&ciphertext)?;
+            bool::from(stored_hash.ct_eq(&token_hash(&token))).then_some(id)
+        })
+        .collect())
+}
+
 async fn request_with_policy(
     pool: &PgPool,
     email: &str,
@@ -151,11 +178,15 @@ async fn request_with_policy(
     let mut actor = None;
     if let Some(id) = candidate {
         let token = new_token()?;
+        let legacy_jobs = if replace_live {
+            legacy_delivery_jobs(&mut tx, id, key).await?
+        } else {
+            Vec::new()
+        };
         // Lock the delivery witness against a worker claim. A live link can
         // be replaced before a claim, or after definitive rejection of every attempt.
-        // SMTP acceptance can outlive
-        // both the worker's acknowledgement and a subsequent terminal failure.
-        // In that case, resend the same message to its original eligible recipient.
+        // If any job might have delivered the link, retransmit it to its original
+        // eligible recipient once the latest job has exhausted its attempts.
         // While a browser-bound reissue grant is live, reserve the reset row
         // for confirmation because it also carries the verified backup binding.
         let issuance: Option<(bool, Option<String>)> = sqlx::query_as(
@@ -167,34 +198,31 @@ async fn request_with_policy(
             ), eligible AS (
                 SELECT id,verified_at FROM owners WHERE id=$1 AND status IN ('active','pending_verification')
                     AND NOT EXISTS(SELECT FROM owners WHERE id<>$1)
-            ), delivery AS MATERIALIZED (
-                SELECT o.payload::text AS payload, o.state, o.attempts, o.mail_cancelled_at,
-                       o.created_at, o.mail_reset_rejected_attempts, r.recovery_email, r.backup_verified_at, r.created_at AS issued_at
+            ), issuance_jobs AS MATERIALIZED (
+                SELECT o.id,o.created_at,o.attempts,o.mail_reset_rejected_attempts
                 FROM outbox o
                 JOIN account_password_resets r ON r.account_id=$1
                 WHERE $4 AND EXISTS(SELECT FROM eligible)
                   AND o.kind='email.password-reset' AND o.payload->>'account_id'=$1::uuid::text
-                  AND o.mail_reset_issued_at=r.created_at
+                  AND (o.mail_reset_issued_at=r.created_at OR
+                       (o.mail_reset_issued_at IS NULL AND o.id=ANY($5)))
                   AND r.used_at IS NULL AND r.expires_at>clock_timestamp()
-                  AND NOT EXISTS (
-                      SELECT FROM outbox newer
-                      WHERE newer.kind=o.kind AND newer.payload->>'account_id'=o.payload->>'account_id'
-                        AND newer.mail_reset_issued_at=o.mail_reset_issued_at
-                        AND (newer.created_at,newer.id)>(o.created_at,o.id)
-                  )
+            ), delivery AS MATERIALIZED (
+                SELECT o.payload::text AS payload, o.state, o.attempts, o.mail_cancelled_at,
+                       o.created_at, r.recovery_email, r.backup_verified_at,
+                       (o.attempts>o.mail_reset_rejected_attempts OR EXISTS (
+                           SELECT FROM issuance_jobs older
+                           WHERE older.id<>o.id AND older.attempts>older.mail_reset_rejected_attempts
+                       )) AS uncertain
+                FROM outbox o JOIN account_password_resets r ON r.account_id=$1
+                WHERE o.id=(SELECT id FROM issuance_jobs ORDER BY created_at DESC,id DESC LIMIT 1)
                 FOR UPDATE OF o SKIP LOCKED
             ), replaceable_delivery AS (
                 SELECT d.state, d.attempts FROM delivery d
-                WHERE ((d.attempts=0 AND
-                         (d.state='pending' OR (d.state='dead' AND d.mail_cancelled_at IS NOT NULL)))
-                        OR (d.state='dead' AND d.mail_cancelled_at IS NULL AND d.attempts>0
-                            AND d.mail_reset_rejected_attempts=d.attempts))
-                  AND NOT EXISTS (
-                      SELECT FROM outbox claimed WHERE claimed.kind='email.password-reset'
-                        AND claimed.payload->>'account_id'=$1::uuid::text
-                        AND claimed.mail_reset_issued_at=d.issued_at
-                        AND claimed.attempts>claimed.mail_reset_rejected_attempts
-                  )
+                WHERE NOT d.uncertain
+                  AND ((d.attempts=0 AND (d.state='pending' OR
+                                         (d.state='dead' AND d.mail_cancelled_at IS NOT NULL)))
+                       OR (d.state='dead' AND d.mail_cancelled_at IS NULL AND d.attempts>0))
             ), issued AS (
                 INSERT INTO account_password_resets(account_id,token_hash,expires_at,recovery_email,backup_verified_at)
                 SELECT id,$2,clock_timestamp()+interval '60 minutes',$3,verified_at FROM eligible
@@ -229,7 +257,7 @@ async fn request_with_policy(
             ) SELECT EXISTS(SELECT FROM issued),
                      (SELECT d.payload FROM delivery d
                       WHERE d.state='dead' AND d.attempts>0 AND d.mail_cancelled_at IS NULL
-                        AND d.mail_reset_rejected_attempts<d.attempts
+                        AND d.uncertain
                         AND d.created_at<=clock_timestamp()-interval '60 seconds'
                         AND d.recovery_email=$3 AND d.backup_verified_at IS NOT DISTINCT FROM eligible.verified_at)
               FROM eligible",
@@ -238,6 +266,7 @@ async fn request_with_policy(
         .bind(token_hash(&token))
         .bind(&email)
         .bind(replace_live)
+        .bind(&legacy_jobs)
         .fetch_optional(&mut *tx)
         .await?;
         if let Some((issued, retry_payload)) = issuance {

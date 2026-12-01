@@ -103,6 +103,49 @@ async fn resend_preserves_delivered_live_reset_after_cooldown()
 }
 
 #[tokio::test]
+async fn resend_ignores_legacy_jobs_for_a_different_token() -> Result<(), Box<dyn std::error::Error>>
+{
+    let db = open().await?.ok_or("PostgreSQL required")?;
+    let id = account(&db.pool).await?;
+    let email = "reset@example.test";
+    request_with_replacement(&db.pool, email, &key()).await?;
+    let (old_job, old_token): (uuid::Uuid, String) = (
+        sqlx::query_scalar("SELECT id FROM outbox WHERE kind='email.password-reset'")
+            .fetch_one(&db.pool)
+            .await?,
+        token(&db.pool).await?,
+    );
+    sqlx::query("UPDATE account_password_resets SET expires_at=clock_timestamp(),created_at=clock_timestamp()-interval '61 seconds' WHERE account_id=$1")
+        .bind(id).execute(&db.pool).await?;
+    request_with_replacement(&db.pool, email, &key()).await?;
+    let current = token(&db.pool).await?;
+    assert_ne!(old_token, current);
+    sqlx::query(
+        "UPDATE outbox SET state='dead',attempts=1,
+             mail_reset_issued_at=CASE WHEN id=$1 THEN NULL ELSE mail_reset_issued_at END,
+             mail_reset_rejected_attempts=CASE WHEN id=$1 THEN 0 ELSE 1 END,
+             created_at=CASE WHEN id=$1 THEN clock_timestamp() ELSE created_at END
+         WHERE kind='email.password-reset'",
+    )
+    .bind(old_job)
+    .execute(&db.pool)
+    .await?;
+    request_with_replacement(&db.pool, email, &key()).await?;
+    let fresh = token(&db.pool).await?;
+    assert_ne!(fresh, old_token);
+    assert_ne!(fresh, current);
+    assert_eq!(
+        complete(&db.pool, input(email, &current)).await?,
+        Completion::Refused
+    );
+    assert_eq!(
+        complete(&db.pool, input(email, &fresh)).await?,
+        Completion::Completed
+    );
+    db.close().await
+}
+
+#[tokio::test]
 async fn resend_replaces_cancelled_unattempted_reset_after_cooldown()
 -> Result<(), Box<dyn std::error::Error>> {
     let db = open().await?.ok_or("PostgreSQL required")?;

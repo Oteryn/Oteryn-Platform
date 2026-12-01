@@ -250,6 +250,205 @@ async fn forgot_password_keeps_link_after_ambiguous_smtp_delivery_and_later_reje
     reset_after_smtp_rejections(true).await
 }
 
+#[tokio::test]
+async fn forgot_password_retries_same_link_after_a_definitively_rejected_resend()
+-> Result<(), Box<dyn std::error::Error>> {
+    retry_after_rejected_resend(Language::En, false).await
+}
+
+#[tokio::test]
+async fn forgot_password_recovers_legacy_ambiguous_delivery_after_rejected_resend()
+-> Result<(), Box<dyn std::error::Error>> {
+    retry_after_rejected_resend(Language::Pl, true).await
+}
+
+async fn retry_after_rejected_resend(
+    language: Language,
+    legacy: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use sqlx::types::time::OffsetDateTime;
+    type Issuance = (Vec<u8>, OffsetDateTime, OffsetDateTime);
+
+    let db = db::Database::open().await?.ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let account = resend_account(pool).await?;
+    let backup = "backup@example.test";
+    sqlx::query("UPDATE accounts SET locale=$2 WHERE id=$1")
+        .bind(account)
+        .bind(language.code())
+        .execute(pool)
+        .await?;
+    sqlx::query("INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES ($1,$2,clock_timestamp())")
+        .bind(account).bind(backup).execute(pool).await?;
+    let key = DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?;
+    let browser = ForgotBrowser::open_in(pool, key.clone(), language).await?;
+    browser.request(RESET_PRIMARY).await?;
+    let original = queued_reset_tokens(pool, &key).await?.remove(0);
+    let issuance: Issuance = sqlx::query_as(
+        "SELECT token_hash,created_at,expires_at FROM account_password_resets WHERE account_id=$1",
+    )
+    .bind(account)
+    .fetch_one(pool)
+    .await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let worker = || -> Result<(Registry, Arc<Mailer>), Box<dyn std::error::Error>> {
+        let mailer = Arc::new(Mailer {
+            pool: pool.clone(),
+            key: key.clone(),
+            smtp: AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("127.0.0.1")
+                .port(listener.local_addr()?.port())
+                .build(),
+            from: "portal@example.test".parse()?,
+            origin: "https://portal.example.test".into(),
+        });
+        let mut registry = Registry::default();
+        registry.register("email.password-reset", mailer.clone())?;
+        Ok((registry, mailer))
+    };
+    for ambiguous in [true, false] {
+        // A fresh worker must recover the decision entirely from PostgreSQL.
+        let (registry, _) = worker()?;
+        let (job, max_attempts): (uuid::Uuid, i32) = sqlx::query_as(
+            "SELECT id,max_attempts FROM outbox WHERE kind='email.password-reset' AND state='pending'",
+        )
+        .fetch_one(pool)
+        .await?;
+        if legacy && ambiguous {
+            // Matches a pre-witness row carried forward by the insert-only migration.
+            sqlx::query("UPDATE outbox SET mail_reset_issued_at=NULL WHERE id=$1")
+                .bind(job)
+                .execute(pool)
+                .await?;
+        }
+        for attempt in 1..=max_attempts {
+            run_smtp_failure(pool, &registry, &listener, job, ambiguous && attempt == 1).await?;
+        }
+        let outcome: (String, i32, i32) = sqlx::query_as(
+            "SELECT state,attempts,mail_reset_rejected_attempts FROM outbox WHERE id=$1",
+        )
+        .bind(job)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(
+            outcome,
+            (
+                "dead".into(),
+                max_attempts,
+                if ambiguous { 0 } else { max_attempts }
+            )
+        );
+        sqlx::query("UPDATE outbox SET created_at=created_at-interval '61 seconds' WHERE id=$1")
+            .bind(job)
+            .execute(pool)
+            .await?;
+        sqlx::query("UPDATE audit_rate_clock SET instant=instant+interval '2 minutes'")
+            .execute(pool)
+            .await?;
+        let before = if ambiguous { 1 } else { 2 };
+        browser.request(backup).await?;
+        browser.request("malformed").await?;
+        assert_eq!(
+            queued_reset_tokens(pool, &key).await?,
+            vec![original.clone(); before]
+        );
+        browser.request(RESET_PRIMARY).await?;
+        browser.request(RESET_PRIMARY).await?;
+        assert_eq!(
+            queued_reset_tokens(pool, &key).await?,
+            vec![original.clone(); before + 1],
+            "the same live link should be queued exactly once"
+        );
+    }
+    let stored: Issuance = sqlx::query_as(
+        "SELECT token_hash,created_at,expires_at FROM account_password_resets WHERE account_id=$1",
+    )
+    .bind(account)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(issuance, stored);
+
+    let (registry, mailer) = worker()?;
+    let (batch, received) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(registry.batch(pool), accept_reset_message(&listener))
+    })
+    .await?;
+    assert_eq!(batch?, 1);
+    assert!(
+        received?
+            .replace("=\r\n", "")
+            .contains(&format!("/{}/reset-password/{original}", language.code()))
+    );
+    let mail: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT o.payload::text,m.state,m.recipient FROM admin_mail_outbox m
+         JOIN outbox o ON o.id=m.id WHERE m.kind='email.password-reset' ORDER BY m.created_at,m.id",
+    )
+    .fetch_all(pool)
+    .await?;
+    let states: Vec<_> = mail
+        .iter()
+        .map(|(_, state, recipient)| (state.as_str(), recipient.as_deref()))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            ("dead", (!legacy).then_some(RESET_PRIMARY)),
+            ("dead", Some(RESET_PRIMARY)),
+            ("sent", Some(RESET_PRIMARY)),
+        ]
+    );
+    let totals = oteryn_db::outbox::counts(pool).await?;
+    assert_eq!(
+        (totals.pending, totals.running, totals.done, totals.dead),
+        (0, 0, 1, 2)
+    );
+    use reset::Completion;
+    assert_reset_completions(
+        pool,
+        &[
+            (backup, &original, Completion::Refused),
+            (RESET_PRIMARY, "malformed", Completion::Refused),
+            (RESET_PRIMARY, &original, Completion::Completed),
+            (RESET_PRIMARY, &original, Completion::Refused),
+        ],
+    )
+    .await?;
+    assert!(
+        mailer
+            .prepare(&serde_json::from_str(&mail[2].0)?)
+            .await?
+            .is_none()
+    );
+    db.close().await
+}
+
+async fn run_smtp_failure(
+    pool: &PgPool,
+    registry: &Registry,
+    listener: &tokio::net::TcpListener,
+    job: uuid::Uuid,
+    ambiguous: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    sqlx::query("UPDATE outbox SET run_after=clock_timestamp() WHERE id=$1")
+        .bind(job)
+        .execute(pool)
+        .await?;
+    let smtp = async {
+        let (mut socket, _) = listener.accept().await?;
+        if ambiguous {
+            smtp_accept_data_without_reply(&mut socket).await
+        } else {
+            socket.write_all(b"421 Service unavailable\r\n").await
+        }
+    };
+    let (batch, smtp) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(registry.batch(pool), smtp)
+    })
+    .await?;
+    smtp?;
+    assert_eq!(batch?, 1);
+    Ok(())
+}
+
 async fn reset_after_smtp_rejections(
     ambiguous_first_attempt: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -281,25 +480,14 @@ async fn reset_after_smtp_rejections(
     registry.register("email.password-reset", mailer.clone())?;
     assert!(max_attempts > 1);
     for attempt in 1..=max_attempts {
-        sqlx::query("UPDATE outbox SET run_after=clock_timestamp() WHERE id=$1")
-            .bind(job)
-            .execute(&db.pool)
-            .await?;
-        let smtp = async {
-            let (mut socket, _) = listener.accept().await?;
-            if ambiguous_first_attempt && attempt == 1 {
-                smtp_accept_data_without_reply(&mut socket).await?;
-            } else {
-                socket.write_all(b"421 Service unavailable\r\n").await?;
-            }
-            Ok::<_, std::io::Error>(())
-        };
-        let (batch, smtp) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            tokio::join!(registry.batch(&db.pool), smtp)
-        })
+        run_smtp_failure(
+            &db.pool,
+            &registry,
+            &listener,
+            job,
+            ambiguous_first_attempt && attempt == 1,
+        )
         .await?;
-        smtp?;
-        assert_eq!(batch?, 1);
         let (state, attempts): (String, i32) =
             sqlx::query_as("SELECT state,attempts FROM outbox WHERE id=$1")
                 .bind(job)
