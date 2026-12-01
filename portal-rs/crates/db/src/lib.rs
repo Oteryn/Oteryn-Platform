@@ -142,7 +142,6 @@ mod store_catalog_upgrade_tests {
     #[tokio::test]
     async fn postgres_migrate_preserves_legacy_store_catalog_and_enforces_active_currency()
     -> Result<(), Box<dyn std::error::Error>> {
-        let _guard = crate::test_support::global_lock_guard().await?;
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             return Ok(());
         };
