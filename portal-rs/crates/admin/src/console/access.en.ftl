@@ -119,3 +119,7 @@ remediation-compensate-receipt = The receipt records the applied quantity, affec
 remediation-confiscate = Confiscate an item
 remediation-confiscate-evidence = Game must verify the exact item instance, location and custody revision, definition and inventory revisions, quantity, provenance and correction line. Moved or escrowed items are ineligible.
 remediation-confiscate-receipt = The receipt records the applied quantity, affected items or restricted manifest, resulting inventory and custody revisions and Game ledger reference.
+
+sanctions-apply-attempt = Apply attempt
+sanctions-expired-lift = Lift review expired
+sanctions-retry-apply = Propose a new apply review

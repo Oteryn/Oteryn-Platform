@@ -612,11 +612,16 @@ async fn render_record(
             if character.is_none() {
                 if record.status == "pending" {
                     actions.push(("approve_sanction", &[][..]));
+                    actions.push(("withdraw_sanction", &[][..]));
                 } else {
                     actions.push(("sanction", SANCTION_FIELDS));
                 }
             }
-            if character_enabled && (create || character.is_some()) {
+            if character_enabled
+                && (create
+                    || (record.status != "revoked"
+                        && character.as_ref().is_some_and(|details| details.can_mutate)))
+            {
                 actions.push(("character_sanction", CHARACTER_SANCTION_FIELDS));
             }
             if record.status != "pending"
@@ -655,11 +660,23 @@ async fn render_record(
                 ],
                 ("status", Area::Reports) => report_status_choices(&record.status),
                 ("status", Area::Enforcement) if create => &["active"],
+                ("status", Area::Enforcement) if character_form && record.status == "expired" => {
+                    &["revoked"]
+                }
+                ("status", Area::Enforcement) if character_form => &["active", "revoked"],
                 ("status", Area::Enforcement) => match record.status.as_str() {
                     "expired" => &["expired"],
                     "revoked" => &["revoked"],
                     _ => &["active", "expired", "revoked"],
                 },
+                ("appeal_status", _)
+                    if character
+                        .as_ref()
+                        .is_some_and(|details| !details.can_mutate)
+                        && record.status != "revoked" =>
+                {
+                    &["reviewing", "rejected"]
+                }
                 ("appeal_status", _) => &["reviewing", "accepted", "rejected"],
                 ("category", _) => &["warning", "restriction", "suspension"],
                 ("profile", _) => &["MUTE", "JAIL"],
@@ -859,15 +876,13 @@ async fn change<A: AccountStateReader, B: Backend>(
     {
         return status(Error::NotFound);
     }
-    let destination = if let Command::IssueGameSanction(sanction) = &input.command {
-        if !s.game_profiles().contains(&sanction.profile) {
-            return status(Error::NotFound);
-        }
-        base(area).to_owned()
-    } else {
-        format!("{}/{id}", base(area))
-    };
-    match execute(
+    let issuance = matches!(input.command, Command::IssueGameSanction(_));
+    if let Command::IssueGameSanction(sanction) = &input.command
+        && !s.game_profiles().contains(&sanction.profile)
+    {
+        return status(Error::NotFound);
+    }
+    match execute_with_target(
         &s.pool,
         &s.auth,
         &s.backend,
@@ -878,7 +893,8 @@ async fn change<A: AccountStateReader, B: Backend>(
     )
     .await
     {
-        Ok(()) => Redirect::to(&destination).into_response(),
+        Ok(_) if issuance => Redirect::to(base(area)).into_response(),
+        Ok(target) => Redirect::to(&format!("{}/{target}", base(area))).into_response(),
         Err(e) => status(e),
     }
 }

@@ -85,6 +85,7 @@
           <p>{{ self.text(review.status) }}</p>
           <dl class="op-stack">
             <div><dt>{{ self.text("request") }}</dt><dd>{{ review.id }}</dd></div>
+            <div><dt>{{ self.text("sanctions-apply-attempt") }}</dt><dd>{{ review.apply_attempt }}</dd></div>
             <div><dt>{{ self.text("sanctions-report") }}</dt><dd>{{ review.report_id }}</dd></div>
             <div><dt>{{ self.text("sanctions-world") }}</dt><dd>{{ review.target.world_id }}</dd></div>
             <div><dt>{{ self.text("sanctions-account") }}</dt><dd>{{ review.target.account_id }}</dd></div>
@@ -96,11 +97,26 @@
           <h3>{{ self.text("sanctions-history") }}</h3>
           <ul class="op-stack">
           {% for event in review.events %}
-            <li>{{ self.text(event.action) }}<br>{{ event.actor }}<br><time datetime="{{ event.at }}">{{ event.at }}</time></li>
+            <li>{{ self.text(event.action) }}{% if let Some(reason) = event.reason %} · {{ self.text(reason) }}{% endif %}<br>{{ event.actor }}<br><time datetime="{{ event.at }}">{{ event.at }}</time></li>
           {% endfor %}
           </ul>
           {% if can_read_dossier %}
             <p><a href="/admin/console/players?lang={{ lang }}&amp;character={{ review.target.character_id }}">{{ self.text("sanctions-dossier") }}</a></p>
+          {% endif %}
+          {% if review.apply_retry %}
+            <form class="op-stack" method="post" action="/admin/console/sanctions">
+              <input type="hidden" name="_csrf" value="{{ csrf }}">
+              <input type="hidden" name="lang" value="{{ lang }}">
+              <input type="hidden" name="target" value="{{ review.target.id }}">
+              <input type="hidden" name="report" value="{{ review.report_id }}">
+              <input type="hidden" name="kind" value="{{ review.kind_value }}">
+              <input type="hidden" name="reason" value="{{ review.apply_reason }}">
+              <input type="hidden" name="retry" value="{{ review.id }}">
+              <label for="retry-expiry">{{ self.text("sanctions-expiry") }}</label>
+              <input class="op-input" type="datetime-local" name="expires" id="retry-expiry" aria-describedby="retry-expiry-help"{% if review.kind_value != "ban" %} required{% endif %}>
+              <p id="retry-expiry-help">{{ self.text("sanctions-expiry-help") }}</p>
+              <button class="op-button" type="submit">{{ self.text("sanctions-retry-apply") }}</button>
+            </form>
           {% endif %}
           {% if review.approve %}
             <form class="op-stack" method="post" action="/admin/console/sanctions/{{ review.id }}">

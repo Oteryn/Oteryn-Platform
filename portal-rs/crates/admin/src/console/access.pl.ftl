@@ -121,3 +121,7 @@ remediation-compensate-receipt = Potwierdzenie zawiera przyznaną ilość, przed
 remediation-confiscate = Skonfiskuj przedmiot
 remediation-confiscate-evidence = Gra musi zweryfikować konkretny egzemplarz przedmiotu, miejsce i wersję stanu przechowania, wersje definicji i ekwipunku, ilość, pochodzenie i pozycję korekty. Przeniesione przedmioty i przedmioty w depozycie są wykluczone.
 remediation-confiscate-receipt = Potwierdzenie zawiera odebraną ilość, przedmioty lub chronioną listę, wynikowe wersje ekwipunku i stanu przechowania oraz odwołanie do rejestru gry.
+
+sanctions-apply-attempt = Próba nałożenia kary
+sanctions-expired-lift = Weryfikacja zniesienia kary wygasła
+sanctions-retry-apply = Zgłoś nową próbę nałożenia kary

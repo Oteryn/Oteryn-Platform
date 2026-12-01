@@ -70,3 +70,5 @@ platform-local = Tylko na platformie · Kara nie jest egzekwowana w grze
 game-pending = Oczekiwanie na potwierdzenie z gry
 game-confirmed = Decyzja potwierdzona przez grę
 game-rejected = Gra odrzuciła polecenie
+
+withdraw_sanction = Wycofaj oczekującą karę

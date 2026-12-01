@@ -70,3 +70,5 @@ platform-local = Platform only · Not enforced in Game
 game-pending = Awaiting Game confirmation
 game-confirmed = Decision confirmed by Game
 game-rejected = Game rejected the command
+
+withdraw_sanction = Withdraw pending sanction

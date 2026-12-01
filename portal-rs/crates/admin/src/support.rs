@@ -122,6 +122,7 @@ pub enum Command {
         expires_at: i64,
     },
     ApproveSanction,
+    WithdrawSanction,
     IssueGameSanction(GameSanction),
     Appeal {
         appeal_status: String,
@@ -148,6 +149,7 @@ impl Command {
             Self::Moderate { .. } => Area::Reports,
             Self::Sanction { .. }
             | Self::ApproveSanction
+            | Self::WithdrawSanction
             | Self::IssueGameSanction(_)
             | Self::CharacterSanction { .. }
             | Self::Appeal { .. } => Area::Enforcement,
@@ -200,7 +202,7 @@ impl Command {
                 expires_at,
                 ..
             } => {
-                matches!(status.as_str(), "active" | "expired" | "revoked")
+                matches!(status.as_str(), "active" | "revoked")
                     && (!*create || status == "active")
                     && uuid_v7(*target)
                     && uuid_v7(*character_id)
@@ -210,7 +212,7 @@ impl Command {
                     && expires_at > effective_at
                     && time::OffsetDateTime::from_unix_timestamp(*expires_at).is_ok()
             }
-            Self::ApproveSanction => true,
+            Self::ApproveSanction | Self::WithdrawSanction => true,
             Self::IssueGameSanction(sanction) => sanction.valid(),
             Self::Appeal {
                 appeal_status,
@@ -239,7 +241,7 @@ impl Command {
             Self::Sanction { .. } | Self::CharacterSanction { .. } => {
                 matches!(current, "active" | "expired" | "revoked")
             }
-            Self::ApproveSanction => current == "pending",
+            Self::ApproveSanction | Self::WithdrawSanction => current == "pending",
             Self::IssueGameSanction(_) => current == "absent",
             Self::Appeal { .. } => matches!(current, "requested" | "reviewing"),
         };
@@ -256,6 +258,7 @@ impl Command {
             }
             Self::Sanction { .. } | Self::CharacterSanction { .. } => "support.enforcement_updated",
             Self::ApproveSanction => "support.enforcement_approved",
+            Self::WithdrawSanction => "support.enforcement_withdrawn",
             Self::IssueGameSanction(_) => return None,
             Self::Appeal { .. } => "support.enforcement_appeal_updated",
         })
@@ -324,6 +327,7 @@ pub struct CharacterEnforcement {
     pub character_id: Uuid,
     pub profile: EnforcementProfile,
     pub outcome: EnforcementOutcome,
+    pub can_mutate: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -376,7 +380,7 @@ pub trait GameSanctionIssuer: Send + Sync {
 }
 
 pub trait Backend: Clone + Send + Sync + 'static {
-    /// Whether the backend can create a decision from a legacy character sanction form.
+    /// Whether the backend can create a decision from the character sanction form.
     fn supports_character_sanction_creation(&self) -> bool {
         false
     }
@@ -417,6 +421,22 @@ pub trait Backend: Clone + Send + Sync + 'static {
         after: Option<Uuid>,
     ) -> impl Future<Output = Result<(Record, Option<CharacterEnforcement>), Error>> + Send {
         async move { Ok((self.load(Area::Enforcement, id, after).await?, None)) }
+    }
+
+    /// A character creation form supplies a stable submission key. Return the
+    /// decision identity so the caller can audit and link to the committed row.
+    fn create_character_sanction(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        context: CheckContext,
+        request_key: Uuid,
+        command: &Command,
+    ) -> impl Future<Output = Result<(Uuid, serde_json::Value, serde_json::Value), Error>> + Send
+    {
+        async move {
+            let (before, after) = self.apply(tx, context, request_key, 1, command).await?;
+            Ok((request_key, before, after))
+        }
     }
 
     /// Creation requires an absent ID and an active authoritative target account.
@@ -464,6 +484,20 @@ pub async fn execute<A: AccountStateReader, B: Backend>(
     version: i64,
     command: &Command,
 ) -> Result<(), Error> {
+    execute_with_target(pool, auth, backend, context, id, version, command)
+        .await
+        .map(|_| ())
+}
+
+async fn execute_with_target<A: AccountStateReader, B: Backend>(
+    pool: &PgPool,
+    auth: &Authorizer<A>,
+    backend: &B,
+    context: CheckContext,
+    id: Uuid,
+    version: i64,
+    command: &Command,
+) -> Result<Uuid, Error> {
     if id.is_nil()
         || version < 1
         || (matches!(
@@ -477,6 +511,10 @@ pub async fn execute<A: AccountStateReader, B: Backend>(
         return Err(Error::Invalid);
     }
     command.validate()?;
+    let creating_character = matches!(command, Command::CharacterSanction { create: true, .. });
+    if creating_character && !backend.supports_character_sanction_creation() {
+        return Err(Error::NotFound);
+    }
     if !context.require_staff_mfa || !context.mfa_verified {
         return Err(Error::Denied);
     }
@@ -521,13 +559,21 @@ pub async fn execute<A: AccountStateReader, B: Backend>(
                 _ => Error::Denied,
             })?;
     }
-    if let Some((issuer, sanction)) = issuance {
+    let target = if let Some((issuer, sanction)) = issuance {
         issuer.issue(&mut tx, context, id, sanction).await?;
+        id
     } else {
         let action = command.audit_action().ok_or(Error::Invalid)?;
-        let (before, after) = backend
-            .apply(&mut tx, context, id, version, command)
-            .await?;
+        let (target, before, after) = if creating_character {
+            backend
+                .create_character_sanction(&mut tx, context, id, command)
+                .await?
+        } else {
+            let (before, after) = backend
+                .apply(&mut tx, context, id, version, command)
+                .await?;
+            (id, before, after)
+        };
         audit::append(
             &mut tx,
             Entry {
@@ -536,14 +582,15 @@ pub async fn execute<A: AccountStateReader, B: Backend>(
                     request_id: Uuid::now_v7(),
                 },
                 action,
-                target: &id.to_string(),
+                target: &target.to_string(),
                 before,
                 after,
             },
         )
         .await
         .map_err(|_| Error::Unavailable)?;
-    }
+        target
+    };
     crate::rbac::authorize_mutation(
         &mut tx,
         &[context.account],
@@ -556,7 +603,8 @@ pub async fn execute<A: AccountStateReader, B: Backend>(
         crate::rbac::Error::Storage(_) => Error::Unavailable,
         _ => Error::Denied,
     })?;
-    tx.commit().await.map_err(|_| Error::Unavailable)
+    tx.commit().await.map_err(|_| Error::Unavailable)?;
+    Ok(target)
 }
 
 #[cfg(test)]

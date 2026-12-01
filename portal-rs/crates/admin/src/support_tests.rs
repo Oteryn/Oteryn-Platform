@@ -177,6 +177,7 @@ impl Backend for TestBackend {
                 }),
             },
             Some(CharacterEnforcement {
+                can_mutate: true,
                 character_id: Uuid::now_v7(),
                 profile: EnforcementProfile::Mute,
                 outcome,

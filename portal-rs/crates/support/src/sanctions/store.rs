@@ -614,6 +614,13 @@ impl Service {
         if !matches!(state.as_deref(), Some("active" | "suspended")) {
             return Err(StaffError::Denied);
         }
+        if enforcement_decisions::enforcement_owner(tx, id)
+            .await
+            .map_err(|_| StaffError::Unavailable)?
+            .is_some()
+        {
+            return Err(StaffError::Conflict);
+        }
         let current: Option<StaffSanction> = sqlx::query_as(
             "SELECT status,lock_version,category,
                     floor(extract(epoch FROM effective_at)*1000)::bigint AS effective_at_ms,
@@ -684,10 +691,6 @@ impl Service {
                 decision.validate().map_err(|_| StaffError::Invalid)?;
                 if *create {
                     if current.is_some()
-                        || enforcement_decisions::enforcement_owner(tx, id)
-                            .await
-                            .map_err(|_| StaffError::Unavailable)?
-                            .is_some()
                         || sqlx::query_scalar::<_, bool>(
                             "SELECT EXISTS(SELECT 1 FROM support_sanction_export_revisions WHERE sanction_stream_id=$1)",
                         )
@@ -758,6 +761,17 @@ impl Service {
                 }
                 "active".to_owned()
             }
+            Command::WithdrawSanction => {
+                let row = current.as_ref().ok_or(StaffError::NotFound)?;
+                command.transition(&row.status)?;
+                if row.expires_at_ms.is_some() {
+                    return Err(StaffError::Conflict);
+                }
+                sqlx::query("UPDATE sanctions SET status='revoked',lock_version=lock_version+1,updated_at=clock_timestamp() WHERE id=$1")
+                    .bind(id).execute(&mut **tx).await.map_err(|_|StaffError::Unavailable)?;
+                notify_player = false;
+                "revoked".to_owned()
+            }
             Command::Appeal { .. } => {
                 let row = current.as_ref().ok_or(StaffError::NotFound)?;
                 if row.status == "pending" {
@@ -777,6 +791,7 @@ impl Service {
         };
         let body = match command {
             Command::Sanction { public_reason, .. } => public_reason.trim().to_owned(),
+            Command::WithdrawSanction => String::new(),
             Command::ApproveSanction => current
                 .as_ref()
                 .ok_or(StaffError::NotFound)?
