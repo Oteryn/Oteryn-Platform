@@ -933,6 +933,14 @@ serving SHA and live readiness, plus the latest deploy phase and summary.
 for a passed run, 1 for a failed run and 2 while work is pending or before the
 first deploy. Pass a SHA to read that run even if another deploy becomes
 the latest. The detailed state is under `/opt/oteryn-staging/run/<sha>/`.
+
+The staging helper loads `portal.env`, the optional `worker.env`, and
+`compose.env` in that order for Compose interpolation. Both web services and
+the worker use the resulting `OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY` value.
+The web services receive the worker's `OTERYN_JOURNAL_REPORTS_ENABLED` as
+`OTERYN_JOURNAL_WEEKLY_EMAIL_WORKER_REPORTS` to gate the email opt-in. Each web
+service keeps its own journal reports flag for viewing reports. Weekly email
+defaults to off. Use the same env-file order when running Compose manually.
 Keep the generated environment files and captured mail private.
 
 Each replacement recreates PostgreSQL, migrates it, installs the testing legal

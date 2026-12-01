@@ -820,6 +820,14 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         "OTERYN_JOURNAL_REPORTS_ENABLED" => Some("true".into()),
         "PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY" => Some("game.test".into()),
         weekly::DELIVERY_MODE_ENV => Some("smtp".into()),
+        http::WORKER_REPORTS_ENV => Some("true".into()),
+        _ => None,
+    });
+    let worker_reports_off = http::configured_router_from(db.pool.clone(), |key| match key {
+        "OTERYN_JOURNAL_REPORTS_ENABLED" => Some("true".into()),
+        "PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY" => Some("game.test".into()),
+        weekly::DELIVERY_MODE_ENV => Some("smtp".into()),
+        http::WORKER_REPORTS_ENV => Some("false".into()),
         _ => None,
     });
     let (preferences, _) = db.service();
@@ -835,6 +843,17 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
             journal_request(&app, &path, "a", Some(&opt_in)).await?.0,
             StatusCode::SERVICE_UNAVAILABLE
         );
+        assert!(!preferences.email_enabled(id(1)).await?);
+
+        let (status, body) = journal_request(&worker_reports_off, &page, "a", None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            journal_request(&worker_reports_off, &path, "a", Some(&opt_in))
+                .await?
+                .0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(!body.contains("reports/email"));
         assert!(!preferences.email_enabled(id(1)).await?);
 
         let (status, body) = journal_request(&email_app, &page, "a", None).await?;
@@ -865,11 +884,38 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         assert!(body.contains("reports/email"));
         assert!(!body.contains("name=\"enabled\""));
         assert!(preferences.email_enabled(id(1)).await?);
+        let (status, body) = journal_request(&worker_reports_off, &page, "a", None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("reports/email"));
+        assert!(!body.contains("name=\"enabled\""));
+        assert_eq!(
+            journal_request(&worker_reports_off, &path, "a", Some("_csrf=wrong"))
+                .await?
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert!(preferences.email_enabled(id(1)).await?);
         assert_eq!(
             journal_request(&app, &path, "a", Some(&csrf)).await?.0,
             StatusCode::NO_CONTENT
         );
         assert!(!preferences.email_enabled(id(1)).await?);
+
+        assert_eq!(
+            journal_request(&email_app, &path, "a", Some(&opt_in))
+                .await?
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                journal_request(&worker_reports_off, &path, "a", Some(&csrf))
+                    .await?
+                    .0,
+                StatusCode::NO_CONTENT
+            );
+            assert!(!preferences.email_enabled(id(1)).await?);
+        }
     }
 
     let (status, foreign) =

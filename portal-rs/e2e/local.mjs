@@ -32,6 +32,8 @@ function walk(directory){return fs.readdirSync(directory,{withFileTypes:true}).f
 for(const file of [...walk(path.join(root,'crates')),...walk(path.join(root,'bin'))].filter(p=>p.endsWith('.rs'))){
  for(const [,key] of fs.readFileSync(file,'utf8').matchAll(/"([A-Z][A-Z0-9_]+_ENABLED)"/g)) env[key]='true';
 }
+// The browser preference test opts in through the portal using the local SMTP catcher.
+env.OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY='smtp';
 // Restore notice and Store delivery are mutually exclusive at startup (game_routes::validate_store_restore); keep delivery on.
 env.PORTAL_GAME_RESTORE_NOTICE_ENABLED='false';
 // Turnstile needs real site and secret keys and has its own profile (account-flows/start.sh).

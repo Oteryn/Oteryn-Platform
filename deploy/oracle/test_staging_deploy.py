@@ -449,6 +449,56 @@ class StagingDeploy(unittest.TestCase):
         with self.assertRaises(staging.Refusal):
             staging.configure(self.root, SHA)
 
+    def test_weekly_email_uses_worker_flags_on_both_web_services(self):
+        staging = self.staging
+        (self.root / 'staging.compose.yml').write_bytes((HERE / 'staging.compose.yml').read_bytes())
+        (self.root / 'public-origin').write_text('https://staging.example.com\n')
+        reports = 'OTERYN_JOURNAL_REPORTS_ENABLED'
+        delivery = 'OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY'
+        worker_reports = 'OTERYN_JOURNAL_WEEKLY_EMAIL_WORKER_REPORTS'
+        for portal_mode, worker_overrides, (expected_reports, expected_delivery) in (
+            (None, None, ('true', 'off')),
+            ('smtp', None, ('true', 'smtp')),
+            ('smtp', {delivery: 'off'}, ('true', 'off')),
+            ('off', {delivery: 'smtp'}, ('true', 'smtp')),
+            ('smtp', {reports: 'false'}, ('false', 'smtp')),
+        ):
+            with self.subTest(portal_mode=portal_mode, worker_overrides=worker_overrides):
+                staging.configure(self.root, SHA)
+                if portal_mode is not None:
+                    with (self.root / 'portal.env').open('a') as env:
+                        env.write(f'{delivery}={portal_mode}\n')
+                public_reports = 'false' if portal_mode == 'off' else 'true'
+                with (self.root / 'public.env').open('a') as env:
+                    env.write(f'{reports}={public_reports}\n{delivery}=smtp\n')
+                if worker_overrides is None:
+                    (self.root / 'worker.env').unlink()
+                else:
+                    staging.env_file(self.root, 'worker.env', {
+                        'OTERYN_PUBLIC_ORIGIN': 'https://staging.example.com',
+                        **worker_overrides,
+                    })
+
+                services = json.loads(staging.compose(
+                    self.root, 'config', '--format', 'json', output=True,
+                ))['services']
+                for name in ('portal', 'portal-public', 'worker'):
+                    env = services[name]['environment']
+                    self.assertEqual(env.get(delivery, 'off'), expected_delivery, name)
+                    if name == 'worker':
+                        self.assertEqual(env.get(reports), expected_reports)
+                    else:
+                        self.assertEqual(env.get(worker_reports), expected_reports, name)
+                        self.assertEqual(env.get(reports),
+                                         public_reports if name == 'portal-public' else 'true', name)
+                self.assertEqual(services['portal']['environment']['OTERYN_PUBLIC_ORIGIN'],
+                                 staging.ORIGIN)
+                public_origin = services['portal-public']['environment']['OTERYN_PUBLIC_ORIGIN']
+                self.assertEqual(public_origin, 'https://staging.example.com')
+                if worker_overrides is not None:
+                    self.assertEqual(services['worker']['environment']['OTERYN_PUBLIC_ORIGIN'],
+                                     public_origin)
+
     def test_public_origin_defaults_to_loopback_and_rejects_bad_values(self):
         staging = self.staging
         staging.configure(self.root, SHA)
@@ -508,11 +558,16 @@ class StagingDeploy(unittest.TestCase):
                 return json.dumps({'accountId': fake_id})
             return subprocess.CompletedProcess([], 0)
 
+        def compose_args(args):
+            if args[:2] == ['docker', 'compose']:
+                return args[args.index('-f') + 2:]
+            return []
+
         with patch.object(staging, 'run', side_effect=run) as command, \
                 patch.object(staging, 'install_tls'), patch.object(staging, 'wait_ready') as ready:
             staging.replace_stack(directory, SHA, 'smtp', accounts, b'sample SQL')
         commands = [entry.args[0] for entry in command.call_args_list]
-        compose = [item[10:] for item in commands if item[:2] == ['docker', 'compose']]
+        compose = [compose_args(item) for item in commands if item[:2] == ['docker', 'compose']]
         self.assertEqual(compose[0][0], 'down')
         self.assertEqual([item[-1] for item in compose[2:4]], ['migrate', 'install-legal-pages'])
         self.assertEqual(compose[4][5:7], ['seed', 'account'])
@@ -531,7 +586,8 @@ class StagingDeploy(unittest.TestCase):
         self.assertFalse(any(value in arg for item in commands for arg in item
                              for entry in accounts.values() for value in entry.values()))
         self.assertEqual(set(staging.STAFF.values()), set(staging.STAFF_ROLES))
-        grant = [entry for entry in command.call_args_list if entry.args[0][10:13] == ['exec', '-T', 'postgres']]
+        grant = [entry for entry in command.call_args_list
+                 if compose_args(entry.args[0])[:3] == ['exec', '-T', 'postgres']]
         self.assertEqual(grant[-1].kwargs['data'], b'sample SQL')
         # Registration is enabled and every range prefix is cached as complete
         # before the public portal starts, because the stack has no egress.
@@ -551,7 +607,8 @@ class StagingDeploy(unittest.TestCase):
             self.assertIn(f"WHERE prefix = '{digest[:5]}'", sql)
         self.assertLess(command.call_args_list.index(policy[0]),
                         [i for i, entry in enumerate(command.call_args_list)
-                         if entry.args[0][10:12] == ['up', '-d'] and 'portal-public' in entry.args[0]][0])
+                         if compose_args(entry.args[0])[:2] == ['up', '-d']
+                         and 'portal-public' in entry.args[0]][0])
         self.assertEqual(compose[-1], ['up', '-d', 'portal', 'portal-public', 'worker', 'ingress', 'sample-feed'])
         self.assertEqual(command.call_args_list[0].kwargs['env'], {'COMPOSE_PROFILES': 'edge-tunnel'})
         self.assertNotIn('env', command.call_args_list[-1].kwargs)

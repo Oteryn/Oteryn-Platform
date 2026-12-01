@@ -523,8 +523,15 @@ def configure(directory, sha):
 
 def compose(directory, *args, qualification=False, **kwargs):
     project = f'{PROJECT}-qualification' if qualification else PROJECT
+    # Resolve the shared journal report flags in worker order. The Compose
+    # environment mapping applies those values to all three app services.
+    env_files = ['--env-file', str(directory / 'portal.env')]
+    worker_env = directory / 'worker.env'
+    if worker_env.exists():
+        env_files.extend(['--env-file', str(worker_env)])
+    env_files.extend(['--env-file', str(directory / 'compose.env')])
     return run(['docker', 'compose', '-p', project, '--project-directory', str(directory),
-                '--env-file', str(directory / 'compose.env'), '-f',
+                *env_files, '-f',
                 str(ROOT / 'staging.compose.yml'), *args], **kwargs)
 
 

@@ -11,11 +11,15 @@ x-confined-process: &confined-process
 x-confined: &confined
   <<: *confined-process
   networks: [net]
+x-journal-report-flags: &journal-report-flags
+  OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY: ${OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY:-off}
+  OTERYN_JOURNAL_WEEKLY_EMAIL_WORKER_REPORTS: &worker-journal-reports ${OTERYN_JOURNAL_REPORTS_ENABLED:-false}
 x-app: &app
   <<: *confined
   image: ${STAGING_IMAGE:?}
   pull_policy: never
   env_file: portal.env
+  environment: *journal-report-flags
   volumes:
     - trust:/trust:ro
   tmpfs:
@@ -65,6 +69,7 @@ services:
     <<: *app
     env_file: [portal.env, public.env]
     environment:
+      <<: *journal-report-flags
       # The local ingress can name the client in forwarded mode.
       TRUSTED_PROXIES: 172.21.255.250
       OTERYN_TRUSTED_PROXY_MODE: ${STAGING_PROXY_MODE:-forwarded}
@@ -104,6 +109,9 @@ services:
       ingress: {}
   worker:
     <<: *app
+    environment:
+      <<: *journal-report-flags
+      OTERYN_JOURNAL_REPORTS_ENABLED: *worker-journal-reports
     env_file:
       - portal.env
       # A retained deployment can predate the worker origin override.

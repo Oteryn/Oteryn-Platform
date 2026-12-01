@@ -11,6 +11,8 @@ use axum::{
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+pub(super) const WORKER_REPORTS_ENV: &str = "OTERYN_JOURNAL_WEEKLY_EMAIL_WORKER_REPORTS";
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Selection {
@@ -387,7 +389,10 @@ pub fn configured_router(pool: PgPool) -> Router {
 pub(super) fn configured_router_from(pool: PgPool, get: impl Fn(&str) -> Option<String>) -> Router {
     let flags = Flags {
         enabled: get("OTERYN_JOURNAL_REPORTS_ENABLED").as_deref() == Some("true"),
-        weekly_email: get(weekly::DELIVERY_MODE_ENV).as_deref() == Some("smtp"),
+        weekly_email: get(weekly::DELIVERY_MODE_ENV).as_deref() == Some("smtp")
+            && get(WORKER_REPORTS_ENV)
+                .as_deref()
+                .is_none_or(|enabled| enabled == "true"),
     };
     router(Reports::with_session_source(pool, flags, get))
 }
