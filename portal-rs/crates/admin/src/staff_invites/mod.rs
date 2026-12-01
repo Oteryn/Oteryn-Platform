@@ -312,6 +312,16 @@ impl<A: AccountStateReader> Invites<A> {
             tx.commit().await?;
             return Ok(id);
         }
+        let issuer_email: String = sqlx::query_scalar(
+            "SELECT email FROM accounts WHERE id=$1 AND email_verified_at IS NOT NULL",
+        )
+        .bind(actor.account)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::Denied)?;
+        if normalize_email(&issuer_email) == email {
+            return Err(Error::InvalidInput);
+        }
         check_roles(&mut tx, actor.account, &roles).await?;
         let requires_approval = rbac::requires_grant_approval(&mut tx, &roles).await?;
         let token = new_token()?;
