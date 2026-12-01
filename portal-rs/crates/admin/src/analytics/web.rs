@@ -80,6 +80,7 @@ struct Page {
     to: String,
     policy: String,
     family: String,
+    can_view_economy: bool,
 }
 
 impl Page {
@@ -300,7 +301,14 @@ async fn read_bounded<I: StaffSession, A: AccountStateReader>(
     let Some(context) = request.extensions().get::<AuditContext>().copied() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    let can_view_economy = request
+        .extensions()
+        .get::<PlatformAnalytics>()
+        .is_some_and(|scope| scope.0);
     if request.uri().path().starts_with("/admin/analytics/economy") {
+        if !can_view_economy {
+            return StatusCode::FORBIDDEN.into_response();
+        }
         return economy::read(s, request, context).await;
     }
     let selection = match selection(request.uri().query(), request.uri().path()) {
@@ -492,6 +500,7 @@ async fn read_bounded<I: StaffSession, A: AccountStateReader>(
         from: selection.start.map(input_time).unwrap_or_default(),
         to: selection.end.map(input_time).unwrap_or_default(),
         policy: s.config.privacy.clone(),
+        can_view_economy,
         family: selection
             .family
             .and_then(|f| serde_json::to_value(f).ok())
