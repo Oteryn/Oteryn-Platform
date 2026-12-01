@@ -269,8 +269,8 @@ impl Page {
     }
 
     fn sudo_path(&self) -> Option<String> {
-        use oteryn_identity::navigation::{SudoReturn, sudo_enabled};
-        sudo_enabled().then(|| SudoReturn::Closure.sudo_path(&self.lang))
+        use oteryn_identity::navigation::SudoReturn;
+        (!self.action.is_empty()).then(|| SudoReturn::Closure.sudo_path(&self.lang))
     }
 
     fn text(&self, key: &str) -> String {
@@ -920,9 +920,186 @@ fn test_game_terminations(
 #[cfg(test)]
 mod deletion_tests {
     use super::*;
-    use axum::{body::Body, http::Request};
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
     use std::time::Duration;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn closure_sudo_works_without_credentials_for_intake_and_pending_cancellation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = oteryn_db::test_support::global_lock_guard()
+            .await?
+            .ok_or("PostgreSQL required")?;
+        let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+        let (pool, admin, schema) = crate::privacy_web::test_support::database(&url).await?;
+        let result = check_closure_sudo_without_credentials(&pool).await;
+        crate::privacy_web::test_support::close(pool, admin, schema).await?;
+        result
+    }
+
+    async fn check_closure_sudo_without_credentials(
+        pool: &PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use oteryn_identity::credentials::{Credentials, TransactionalRevoker};
+
+        let service = Credentials {
+            pool: pool.clone(),
+            enabled: false,
+            revoker: Arc::new(TransactionalRevoker),
+            notifications: Arc::new(
+                oteryn_identity::sessions::security_notifications(pool.clone())
+                    .map_err(|error| error.to_string())?,
+            ),
+        };
+        let closure = "/en/account/privacy/delete";
+        let sudo = "/en/account/sudo?return_to=closure";
+        let password = "closure+fixture+password";
+        let csrf = "b".repeat(64);
+        for intake in [true, false] {
+            let account: Uuid = sqlx::query_scalar(
+                "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+                 VALUES($1,$2,'active','en',now()) RETURNING id",
+            )
+            .bind(format!("closure-sudo-{intake}@example.test"))
+            .bind(oteryn_identity::password::hash("closure fixture password")?)
+            .fetch_one(pool)
+            .await?;
+            let token = oteryn_identity::mfa::random_token()?;
+            let hash = Sha256::digest(token.as_bytes()).to_vec();
+            sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+                         VALUES($1,$2,$3,'closure sudo',now()+interval '1 hour',now()+interval '1 day')")
+                .bind(&hash).bind(account).bind(&csrf).execute(pool).await?;
+            let termination = if intake {
+                test_game_terminations(pool)?
+            } else {
+                termination::Terminations::new(
+                    pool.clone(),
+                    termination::Config::default(),
+                    Arc::new(TerminationBoundary),
+                )?
+            };
+            let app = router(pool.clone(), termination, intake)
+                .merge(crate::credentials_http::router(service.clone(), intake))
+                .layer(Extension(Language::En));
+            let cookie = format!("{}={token}", oteryn_web::session::COOKIE_NAME);
+            let peer: SocketAddr = "192.0.2.7:12345".parse()?;
+            let send = |method: &'static str, path: &'static str, cookie: String, form: String| {
+                let app = app.clone();
+                async move {
+                    let mut request = Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header(header::COOKIE, cookie)
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(form))?;
+                    request.extensions_mut().insert(ConnectInfo(peer));
+                    Ok::<_, Box<dyn std::error::Error>>(app.oneshot(request).await?)
+                }
+            };
+            let form = format!("_csrf={csrf}&current_password={password}");
+            if !intake {
+                for (method, body) in [("GET", String::new()), ("POST", form.clone())] {
+                    assert_eq!(
+                        send(method, sudo, cookie.clone(), body).await?.status(),
+                        StatusCode::NOT_FOUND
+                    );
+                }
+                sqlx::query("INSERT INTO account_terminations(account_id,scheduled_for) VALUES($1,now()+interval '7 days')")
+                    .bind(account).execute(pool).await?;
+            }
+            let response = send("GET", sudo, cookie.clone(), String::new()).await?;
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "closure sudo with intake={intake}"
+            );
+            let page = send("GET", closure, cookie.clone(), String::new()).await?;
+            assert_eq!(page.status(), StatusCode::OK);
+            assert!(
+                std::str::from_utf8(&to_bytes(page.into_body(), 16_384).await?)?
+                    .contains(&format!("href=\"{sudo}\""))
+            );
+
+            for (path, body, status) in [
+                (
+                    "/en/account/sudo?return_to=export",
+                    form.clone(),
+                    StatusCode::NOT_FOUND,
+                ),
+                (
+                    "/en/account/sudo?return_to=invalid",
+                    form.clone(),
+                    StatusCode::BAD_REQUEST,
+                ),
+                (
+                    sudo,
+                    format!("current_password={password}"),
+                    StatusCode::FORBIDDEN,
+                ),
+                (
+                    sudo,
+                    format!("_csrf={csrf}&current_password=wrong"),
+                    StatusCode::FOUND,
+                ),
+            ] {
+                let response = send("POST", path, cookie.clone(), body).await?;
+                assert_eq!(response.status(), status, "POST {path}");
+                if status == StatusCode::FOUND {
+                    assert_eq!(response.headers()[header::LOCATION], sudo);
+                }
+            }
+            assert_eq!(
+                send("GET", "/en/password/change", cookie.clone(), String::new())
+                    .await?
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+            assert!(
+                oteryn_identity::credentials::sudo_account(pool, &hash)
+                    .await?
+                    .is_none()
+            );
+
+            let response = send("POST", sudo, cookie, form).await?;
+            assert_eq!(response.status(), StatusCode::FOUND);
+            assert_eq!(response.headers()[header::LOCATION], closure);
+            let rotated = response.headers()[header::SET_COOKIE]
+                .to_str()?
+                .split(';')
+                .next()
+                .ok_or("session cookie")?;
+            let (_, value) = rotated.split_once('=').ok_or("rotated session")?;
+            let rotated_hash = Sha256::digest(value.as_bytes()).to_vec();
+            assert_ne!(rotated_hash, hash);
+            assert_eq!(
+                oteryn_identity::credentials::sudo_account(pool, &rotated_hash).await?,
+                Some(account)
+            );
+            let rotated_csrf: String =
+                sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+                    .bind(rotated_hash)
+                    .fetch_one(pool)
+                    .await?;
+            let (action, confirmation) = if intake {
+                (closure, "&confirmation=TERMINATE")
+            } else {
+                ("/en/account/privacy/delete/cancel", "")
+            };
+            let response = send(
+                "POST",
+                action,
+                rotated.into(),
+                format!("_csrf={rotated_csrf}&current_password={password}{confirmation}"),
+            )
+            .await?;
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            assert_eq!(termination::pending_closure(pool, account).await?, intake);
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn postgres_logout_wins_before_closure_request() -> Result<(), Box<dyn std::error::Error>>
