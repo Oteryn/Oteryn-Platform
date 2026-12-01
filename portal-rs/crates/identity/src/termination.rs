@@ -9,7 +9,7 @@ pub mod retention;
 pub mod status;
 
 use crate::{AccountId, accounts::Account, password};
-use sqlx::{PgPool, Postgres, Transaction, types::time::OffsetDateTime};
+use sqlx::{PgExecutor, PgPool, Postgres, Transaction, types::time::OffsetDateTime};
 use std::{future::Future, pin::Pin, sync::Arc};
 use uuid::Uuid;
 
@@ -208,8 +208,8 @@ async fn check_role_survivors(
 }
 
 /// Read the same open lifecycle record that the closure page uses.
-pub async fn pending_closure(
-    pool: &PgPool,
+pub async fn pending_closure<'e>(
+    executor: impl PgExecutor<'e>,
     account: Uuid,
 ) -> std::result::Result<bool, sqlx::Error> {
     sqlx::query_scalar(
@@ -217,7 +217,7 @@ pub async fn pending_closure(
          WHERE account_id=$1 AND cancelled_at IS NULL AND finalized_at IS NULL)",
     )
     .bind(account)
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await
 }
 
