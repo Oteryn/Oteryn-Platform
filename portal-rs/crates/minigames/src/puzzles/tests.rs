@@ -534,6 +534,58 @@ async fn postgres_atlas_publication_uses_builder_commit_and_fences_active_uuid()
             .await,
         Err(Error::Unavailable)
     ));
+
+    let (cookie, csrf) = db.login().await?;
+    let landing = async || -> Result<_, Box<dyn std::error::Error>> {
+        db.router()
+            .oneshot(
+                Request::get("/en/puzzles")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?,
+            )
+            .await
+            .map_err(Into::into)
+    };
+    let submit = async |body: String| -> Result<_, Box<dyn std::error::Error>> {
+        db.router()
+            .oneshot(
+                Request::post(format!("/en/puzzles/{id}/answer"))
+                    .header(header::COOKIE, &cookie)
+                    .header(header::ORIGIN, "https://portal.example.invalid")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(body))?,
+            )
+            .await
+            .map_err(Into::into)
+    };
+    let response = landing().await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+    assert!(html.contains(&format!("/en/puzzles/{id}/answer")));
+    assert!(html.contains(&csrf));
+    assert_eq!(
+        image::load_from_memory(&db.service.image(db.account, id).await?)?.to_rgba8(),
+        pixels
+    );
+
+    assert_eq!(
+        submit("choice=1".to_owned()).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    let answer = format!("choice=1&_csrf={csrf}");
+    let response = submit(answer.clone()).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[header::LOCATION], "/en/puzzles");
+    let response = landing().await?;
+    let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+    assert!(html.contains("Correct answer."));
+
+    db.world.deny("synthetic-creature", "wolf").await?;
+    assert_eq!(landing().await?.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        submit(answer).await?.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
     assert!(matches!(
         db.service.image(db.account, id).await,
         Err(Error::Unavailable)
