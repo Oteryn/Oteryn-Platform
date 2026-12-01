@@ -223,6 +223,67 @@ class StagingDeploy(unittest.TestCase):
         self.assertIn(f'COPY --from=e2e {fixture} /src/e2e/{fixture}\n', builder)
         self.assertTrue((HERE.parents[1] / 'portal-rs/e2e' / fixture).is_file())
 
+    def assert_pg_qualification_copies_repo_docs(self, package, source):
+        staging = self.staging
+        checkout = HERE.parents[1]
+        dockerfile = (HERE / 'staging.Dockerfile').read_text()
+        builder = dockerfile.split(' AS builder\n')[1].split('\nFROM ')[0]
+        _, sha, spec, crates = staging.parse(['deploy', SHA, '--pg-tests', package])
+        summary = []
+        with patch.object(staging, 'verify_image'), \
+                patch.object(staging, 'playwright', return_value=(True, ['Playwright passed'])), \
+                patch.object(staging, 'run', return_value=subprocess.CompletedProcess([], 0, b'')) as run:
+            self.assertTrue(staging.run_qualification(
+                self.root, checkout, sha, spec, crates, 'private', ['private'], summary))
+
+        builds = [entry.args[0] for entry in run.call_args_list if entry.args[0][:2] == ['docker', 'build']]
+        self.assertEqual([args[args.index('--target') + 1] for args in builds], ['browser', 'builder'])
+        context = f'repo-docs={checkout / "docs"}'
+        self.assertNotIn(context, builds[0])
+        self.assertIn(context, builds[1])
+        self.assertTrue((checkout / 'docs' / source).exists())
+        doc_dir = source.split('/', 1)[0]
+        self.assertIn(f'COPY --from=repo-docs {doc_dir} /docs/{doc_dir}\n', builder)
+        pg_job = next(entry.args[0] for entry in run.call_args_list if 'pg-tests' in entry.args[0])
+        self.assertEqual(pg_job[-5:], ['pg-tests', 'test', '--locked', '-p', package])
+        self.assertEqual(summary, ['Playwright passed', f'PG {package} PASS'])
+
+    def test_bazaar_pg_qualification_supplies_lifecycle_spec(self):
+        self.assert_pg_qualification_copies_repo_docs(
+            'oteryn-bazaar', 'architecture/BAZAAR_LIFECYCLE_STATE_TABLE.md')
+
+    def test_content_pg_qualification_supplies_editorial_editions(self):
+        self.assert_pg_qualification_copies_repo_docs('oteryn-content', 'content/portal-editorial')
+
+    def test_pg_qualification_refuses_symlinked_repo_doc_inputs(self):
+        staging = self.staging
+        checkout = self.root / 'checkout'
+        outside = self.root / 'outside'
+        outside.mkdir()
+        e2e = checkout / 'portal-rs' / 'e2e'
+        e2e.mkdir(parents=True)
+        (e2e / 'package-lock.json').write_text(json.dumps({'packages': {
+            'node_modules/@playwright/test': {'version': staging.PLAYWRIGHT_VERSION,
+                                              'resolved': 'https://registry.npmjs.org/playwright/test'},
+        }}))
+        (e2e.parent / 'Cargo.lock').write_text('package = []\n')
+        for source in ('architecture', 'architecture/BAZAAR_LIFECYCLE_STATE_TABLE.md',
+                       'content', 'content/portal-editorial'):
+            with self.subTest(source=source):
+                path = checkout / 'docs' / source
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.symlink_to(outside)
+                try:
+                    with patch.object(staging, 'verify_image'), \
+                            patch.object(staging, 'playwright', return_value=(True, [])), \
+                            patch.object(staging, 'run', return_value=subprocess.CompletedProcess([], 0, b'')) as run, \
+                            self.assertRaisesRegex(staging.Refusal, 'staging build inputs must be within the checkout'):
+                        staging.run_qualification(self.root, checkout, SHA, '', ['oteryn-bazaar'],
+                                                  'private', ['private'], [])
+                    run.assert_not_called()
+                finally:
+                    path.unlink()
+
     def test_daemon_queues_before_parent_returns_and_preserves_pending_status(self):
         staging = self.staging
         with patch.object(staging, 'production_idle'), patch.object(staging.os, 'fork', return_value=123), \

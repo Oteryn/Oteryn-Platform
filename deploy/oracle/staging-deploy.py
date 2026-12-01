@@ -279,15 +279,18 @@ def verify_checkout(directory, sha):
 def build_context(directory, pg=False, browser=True):
     portal = directory / 'portal-rs'
     e2e = portal / 'e2e'
+    docs = directory / 'docs'
     lock = e2e / 'package-lock.json'
     cargo_lock = portal / 'Cargo.lock'
     paths = [portal, cargo_lock]
     if browser:
-        paths += [e2e, lock, e2e / 'package.json', directory / 'docs/contracts/fixtures']
+        paths += [e2e, lock, e2e / 'package.json', docs / 'contracts/fixtures']
     if browser or pg:
-        paths += [directory / 'docs', directory / 'docs/contracts']
+        paths += [docs, docs / 'contracts']
     if pg:
-        paths += [directory / 'deploy', directory / 'deploy/oracle']
+        paths += [directory / 'deploy', directory / 'deploy/oracle',
+                  docs / 'architecture', docs / 'architecture/BAZAAR_LIFECYCLE_STATE_TABLE.md',
+                  docs / 'content', docs / 'content/portal-editorial']
     if any(path.is_symlink() for path in paths):
         raise Refusal('staging build inputs must be within the checkout')
     if browser:
@@ -333,7 +336,8 @@ def build(directory, sha, target):
         args += ['--build-context', f'e2e={portal / "e2e"}',
                  '--build-context', f'contracts={directory / "docs/contracts"}']
     if target == 'builder':
-        args += ['--build-context', f'oracle={directory / "deploy/oracle"}']
+        args += ['--build-context', f'oracle={directory / "deploy/oracle"}',
+                 '--build-context', f'repo-docs={directory / "docs"}']
     run([*args, str(portal)], timeout=7200)
     verify_image(image, sha)
     if target == 'runtime':

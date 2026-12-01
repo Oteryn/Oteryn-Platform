@@ -26,6 +26,9 @@ COPY test-support ./test-support
 COPY docs ./docs
 COPY --from=e2e support/admin-control-results.json /src/e2e/support/admin-control-results.json
 COPY --from=contracts . /docs/contracts
+# Copy directories so older checkouts can still qualify other packages before these fixtures existed.
+COPY --from=repo-docs architecture /docs/architecture
+COPY --from=repo-docs content /docs/content
 COPY --from=oracle prepare-platform.sh /deploy/oracle/prepare-platform.sh
 COPY --from=oracle Caddyfile /deploy/oracle/Caddyfile
 COPY --from=oracle public-platform.compose.yml /deploy/oracle/public-platform.compose.yml
