@@ -45,7 +45,7 @@ pub(super) async fn checkout_page(
     p.transfers_available = s.flags.transfers;
     p.csrf = match session.csrf_token().await {
         Ok(token) => token,
-        Err(_) => return failure(l, Error::Unavailable),
+        Err(_) => return s.failure(l, Error::Unavailable),
     };
     match s.backend.checkout(a, intent, None).await {
         Ok(Some(c)) => {
@@ -67,7 +67,7 @@ pub(super) async fn checkout_page(
             oteryn_web::render(&p)
         }
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
-        Err(e) => failure(l, e),
+        Err(e) => s.failure(l, e),
     }
 }
 pub(super) async fn checkout_post(

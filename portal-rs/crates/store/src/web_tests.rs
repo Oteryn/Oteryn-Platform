@@ -1833,6 +1833,9 @@ async fn postgres_sandbox_topup_requires_payments_and_wallet_and_keeps_checkout_
                 StatusCode::SERVICE_UNAVAILABLE
             }
         );
+        if shop == "false" {
+            assert!(!body(response).await?.contains("href=\"/en/shop/coins\""));
+        }
     }
     db.close().await
 }

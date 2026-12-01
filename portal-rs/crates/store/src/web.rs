@@ -177,6 +177,12 @@ struct Shop {
     coin_maturity: bool,
 }
 
+impl Shop {
+    fn failure(&self, locale: Locale, error: Error) -> Response {
+        funding_failure(locale, error, false, self.flags.shop)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct GiftCodeLink;
 
@@ -448,14 +454,19 @@ async fn account(
     };
     match shop.backend.active(account).await {
         Ok(true) => Ok(account),
-        Ok(false) => Err(Box::new(failure(locale, Error::Denied))),
-        Err(e) => Err(Box::new(failure(locale, e))),
+        Ok(false) => Err(Box::new(shop.failure(locale, Error::Denied))),
+        Err(e) => Err(Box::new(shop.failure(locale, e))),
     }
 }
 fn failure(locale: Locale, error: Error) -> Response {
-    funding_failure(locale, error, false)
+    funding_failure(locale, error, false, true)
 }
-fn funding_failure(locale: Locale, error: Error, coin_maturity: bool) -> Response {
+fn funding_failure(
+    locale: Locale,
+    error: Error,
+    coin_maturity: bool,
+    shop_navigation: bool,
+) -> Response {
     let (status, key) = match error {
         Error::Invalid => (StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
         Error::Denied => (StatusCode::FORBIDDEN, "denied"),
@@ -468,6 +479,7 @@ fn funding_failure(locale: Locale, error: Error, coin_maturity: bool) -> Respons
         Error::CoinsPendingMaturity { .. } => (StatusCode::FORBIDDEN, "maturity-refusal"),
     };
     let mut page = Page::new(locale, "shop");
+    page.shop_navigation = shop_navigation;
     page.message = match error {
         Error::SensitiveHold(until) => {
             let mut args = FluentArgs::new();
@@ -925,12 +937,12 @@ async fn mutation(
 ) -> Result<(Uuid, Locale), Box<Response>> {
     let l = Locale::parse(lang).map_err(|status| Box::new(status.into_response()))?;
     if !enabled {
-        return Err(Box::new(failure(l, Error::Unavailable)));
+        return Err(Box::new(s.failure(l, Error::Unavailable)));
     }
     let a = account(s, session, l).await?;
     limit_mutation(s, a)
         .await
-        .map_err(|error| Box::new(failure(l, error)))?;
+        .map_err(|error| Box::new(s.failure(l, error)))?;
     Ok((a, l))
 }
 async fn limit_mutation(s: &Shop, actor: Uuid) -> Result<(), Error> {
@@ -993,7 +1005,7 @@ async fn transfer(
             let challenge =
                 match confirm_operation(&s.pool, &binding, &hash, form.proof.as_deref()).await {
                     Ok(challenge) => challenge,
-                    Err(error) => return funding_failure(l, error, s.coin_maturity),
+                    Err(error) => return funding_failure(l, error, s.coin_maturity, s.flags.shop),
                 };
             if challenge != Challenge::Ready {
                 return operation_confirmation(
@@ -1020,7 +1032,7 @@ async fn transfer(
     match result {
         Ok(_) => Redirect::to(&format!("/{}/shop/history", l.0)).into_response(),
         Err(Error::InsufficientFunds) if !s.coin_maturity => failure(l, Error::Denied),
-        Err(e) => funding_failure(l, e, s.coin_maturity),
+        Err(e) => funding_failure(l, e, s.coin_maturity, s.flags.shop),
     }
 }
 async fn confirm_operation(
@@ -1381,7 +1393,7 @@ async fn buy(
     };
     match purchase {
         Ok(()) => Redirect::to(&format!("/{}/shop/history", l.0)).into_response(),
-        Err(e) => funding_failure(l, e, s.coin_maturity),
+        Err(e) => funding_failure(l, e, s.coin_maturity, s.flags.shop),
     }
 }
 
