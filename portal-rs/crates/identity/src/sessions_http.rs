@@ -344,6 +344,7 @@ async fn revoke_one(
     request: Request,
 ) -> Result<Response, StatusCode> {
     let id = uuid::Uuid::parse_str(&id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let method = request.method().clone();
     let response = mutate(
         pool,
         language,

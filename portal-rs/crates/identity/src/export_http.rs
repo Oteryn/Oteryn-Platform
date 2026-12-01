@@ -56,12 +56,7 @@ pub(super) async fn link_available(
     let Some(session) = session_cookie(headers) else {
         return false;
     };
-    if crate::export::validate_request(&ExportConfig { enabled: true }, session).is_err() {
-        return false;
-    }
-    crate::export::session_access(pool, session)
-        .await
-        .is_ok_and(|(owner, confirmed)| owner == account && (confirmed || password_confirmation))
+    crate::export::browser_link_available(pool, session, account, password_confirmation).await
 }
 
 #[derive(Template)]
@@ -326,11 +321,6 @@ fn private_response(mut response: Response) -> Response {
     response
 }
 
-#[cfg(test)]
-pub(super) fn router(pool: PgPool, config: ExportConfig, password_confirmation: bool) -> Router {
-    router_with_options(pool, config, password_confirmation, false)
-}
-
 pub(super) fn configured_router(
     pool: PgPool,
     config: ExportConfig,
@@ -347,15 +337,7 @@ pub(super) fn configured_router(
     )
 }
 
-pub(super) fn router_with_journal_flag(
-    pool: PgPool,
-    config: ExportConfig,
-    journal_enabled: bool,
-) -> Router {
-    router_with_options(pool, config, navigation::sudo_enabled(), journal_enabled)
-}
-
-fn router_with_options(
+pub(super) fn router_with_options(
     pool: PgPool,
     config: ExportConfig,
     password_confirmation: bool,

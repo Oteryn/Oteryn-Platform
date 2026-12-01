@@ -236,7 +236,7 @@ struct Action {
     title: String,
     days: bool,
     amount: bool,
-    refund: bool,
+
     request: Uuid,
 }
 struct Pending {
@@ -247,7 +247,6 @@ struct Pending {
     adjustment_amount: Option<i64>,
     refund_amount: Option<String>,
     can_approve: bool,
-    refund: bool,
 }
 #[derive(Template)]
 #[template(path = "commerce/page.html", config = "src/commerce/askama.toml")]
@@ -397,7 +396,7 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
                 title: locale.text(key),
                 days: key == "grant",
                 amount: key == "adjust",
-                refund: key == "refund",
+
                 request: Uuid::now_v7(),
             }),
             Err(Error::Denied) => (),
@@ -466,7 +465,7 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
                     actor: r.try_get("actor_id")?,
                     command: label,
                     can_approve: r.try_get::<Uuid, _>("actor_id")? != context.account,
-                    refund: kind == "refund",
+
                     adjustment_amount: amount.filter(|_| kind == "adjust"),
                     refund_amount: amount
                         .filter(|_| matches!(kind, "refund" | "refund_coins"))
@@ -562,18 +561,28 @@ async fn submit<A: rbac::AccountStateReader + 'static, E: Effects + 'static>(
     {
         return failure(locale, error);
     }
-    match s
-        .submit(
-            context,
-            Request {
-                request_id: form.request_id,
-                target: form.target,
-                reason: form.reason,
-                command,
-            },
-        )
-        .await
-    {
+    let request = Request {
+        request_id: form.request_id,
+        target: form.target,
+        reason: form.reason,
+        command,
+    };
+    if request.command == Command::Refund {
+        if let Err(error) = request.command.validate(s.flags) {
+            return failure(locale, error);
+        }
+        let chrome = decision_chrome(chrome, locale);
+        let guard = Guard {
+            actor: context,
+            authority: &authority,
+            csrf: csrf.map(|value| value.0),
+        };
+        return match request_refund(&s, guard, request).await {
+            Ok(()) => Redirect::to("/admin/commerce").into_response(),
+            Err(error) => error.response(&chrome),
+        };
+    }
+    match s.submit(context, request).await {
         Ok(_) => match form.wallet_account {
             Some(account) => {
                 Redirect::to(&format!("/admin/commerce/wallet?account={account}")).into_response()

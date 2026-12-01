@@ -524,6 +524,21 @@ fn download_chunks(
     )
 }
 
+/// Whether this browser session can reach the owner’s export confirmation.
+pub async fn browser_link_available(
+    pool: &PgPool,
+    session: &str,
+    account: Uuid,
+    password_confirmation: bool,
+) -> bool {
+    if validate_request(&ExportConfig { enabled: true }, session).is_err() {
+        return false;
+    }
+    session_access(pool, session)
+        .await
+        .is_ok_and(|(owner, confirmed)| owner == account && (confirmed || password_confirmation))
+}
+
 fn validate_request(config: &ExportConfig, session: &str) -> Result<(), StatusCode> {
     if !config.enabled {
         return Err(StatusCode::NOT_FOUND);

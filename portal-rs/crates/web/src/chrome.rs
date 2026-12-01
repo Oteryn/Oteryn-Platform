@@ -33,6 +33,30 @@ impl std::fmt::Debug for StaffDashboard {
     }
 }
 
+pub type OwnerAccess = std::sync::Arc<
+    dyn for<'a> Fn(
+            sqlx::types::Uuid,
+            &'a axum::http::HeaderMap,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>
+        + Send
+        + Sync,
+>;
+
+#[derive(Clone)]
+pub struct OwnerLink {
+    pub route: &'static str,
+    pub allows: OwnerAccess,
+}
+
+impl std::fmt::Debug for OwnerLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnerLink")
+            .field("route", &self.route)
+            .finish_non_exhaustive()
+    }
+}
+
 /// CSP for portal HTML that only loads same-origin scripts and styles.
 pub const PORTAL_CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
@@ -123,7 +147,9 @@ pub async fn with_chrome(
             || local.starts_with("support/reports")
             || matches!(local, "pass" | "atlas/places"))
     {
-        if crate::session::cookie_id(request.headers()).is_err() {
+        if local == "account/privacy/export"
+            && crate::session::cookie_id(request.headers()).is_err()
+        {
             return axum::http::StatusCode::BAD_REQUEST.into_response();
         }
         return axum::response::Redirect::to(&format!("/{lang}/login")).into_response();
@@ -134,6 +160,32 @@ pub async fn with_chrome(
         && (dashboard.allows)(account_id).await
     {
         chrome.staff_dashboard = Some(dashboard.url.clone());
+    }
+    let deadline = request
+        .extensions()
+        .get::<crate::BoundedBrowserRead>()
+        .copied();
+    if let (Some(id), Some(links)) = (account_id, request.extensions().get::<Vec<OwnerLink>>()) {
+        for rule in links {
+            let url = format!("/{lang}/{}", rule.route);
+            let Some(index) = chrome
+                .player_navigation
+                .iter()
+                .position(|link| link.url.split('?').next() == Some(url.as_str()))
+            else {
+                continue;
+            };
+            let allowed = (rule.allows)(id, request.headers());
+            let allowed = match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline.0, allowed)
+                    .await
+                    .unwrap_or(false),
+                None => allowed.await,
+            };
+            if !allowed {
+                chrome.player_navigation.remove(index);
+            }
+        }
     }
     customize(&mut chrome);
     request.extensions_mut().insert(chrome.clone());

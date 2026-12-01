@@ -14,7 +14,10 @@ BEGIN
     EXECUTE format(
         $check$
         ALTER TABLE role_permissions ADD CONSTRAINT role_permissions_permission_check
-        CHECK ((%s) OR permission IN ('admin.roles.grant', 'admin.roles.manage'))
+        CHECK ((%s) OR permission IN (
+            'admin.roles.grant', 'admin.roles.manage', 'ops.playerdata_binding_conflict.read',
+            'support.reports.review', 'puzzles.publish'
+        ))
         $check$,
         current_check
     );

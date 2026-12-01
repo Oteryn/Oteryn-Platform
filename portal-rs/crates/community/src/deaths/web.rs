@@ -436,7 +436,7 @@ async fn page(
         return StatusCode::NOT_FOUND.into_response();
     }
     let today = OffsetDateTime::now_utc().date();
-    let en = path.starts_with("/en/");
+    let en = lang == "en";
     let query = serde_urlencoded::from_str::<Query>(raw.as_deref().unwrap_or_default());
     let mut page = Page {
         lang: if en { "en" } else { "pl" },

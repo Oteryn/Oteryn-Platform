@@ -190,7 +190,11 @@ fn configured_identities() -> IdentityMap {
         })
         .unwrap_or_default()
 }
-fn language(path: &str, selected: Option<&str>) -> Result<&'static str, Error> {
+fn language(
+    path: &str,
+    selected: Option<&str>,
+    fallback: &'static str,
+) -> Result<&'static str, Error> {
     match path.split('/').nth(1) {
         Some("en") => Ok("en"),
         Some("pl") => Ok("pl"),
@@ -230,7 +234,7 @@ async fn requested_view(
     raw: Option<&str>,
 ) -> Result<super::DailyView, Error> {
     let options = Options::parse(raw)?;
-    let lang = language(path, options.lang.as_deref())?;
+    let lang = language(path, options.lang.as_deref(), "pl")?;
     load(state, &options, lang).await
 }
 
@@ -244,7 +248,6 @@ async fn data(
     State(state): State<Surface>,
     OriginalUri(uri): OriginalUri,
     RawQuery(raw): RawQuery,
-    headers: HeaderMap,
 ) -> Response {
     let mut r = match requested_view(&state, uri.path(), raw.as_deref()).await {
         Ok(view) => axum::Json(Data {
@@ -267,7 +270,11 @@ async fn widget(
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
 ) -> Response {
-    let lang = request_language(uri.path(), raw.as_deref());
+    let lang = request_language(
+        uri.path(),
+        raw.as_deref(),
+        oteryn_ui::preferred_language(&headers),
+    );
     let result = requested_view(&state, uri.path(), raw.as_deref()).await;
     let code = result
         .as_ref()
@@ -297,6 +304,7 @@ async fn extend(State(state): State<Surface>, request: Request, next: Next) -> R
     {
         return next.run(request).await;
     }
+    let fallback = oteryn_ui::preferred_language(request.headers());
     let response = next.run(request).await;
     if !response.status().is_success()
         || response.headers().contains_key(header::CONTENT_ENCODING)
@@ -308,7 +316,7 @@ async fn extend(State(state): State<Surface>, request: Request, next: Next) -> R
         return response;
     }
     let options = Options::parse(if today { uri.query() } else { None });
-    let lang = request_language(uri.path(), uri.query());
+    let lang = request_language(uri.path(), uri.query(), fallback);
     let (mut parts, body) = response.into_parts();
     let bytes = match oteryn_web::decoration::buffer(
         body,

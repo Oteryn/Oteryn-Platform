@@ -30,7 +30,7 @@ use askama::Template;
 use axum::{
     Extension, Form, Router,
     extract::{Query, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
@@ -513,50 +513,10 @@ fn lang(
     match selection.lang.as_deref() {
         Some("pl") => "pl",
         Some("en") => "en",
+        _ if chrome.is_some_and(|chrome| chrome.lang == "en") => "en",
+        _ if chrome.is_some_and(|chrome| chrome.lang == "pl") => "pl",
         _ => oteryn_web::negotiate(headers).code(),
     }
-}
-
-fn with_refusal_locale(router: Router) -> Router {
-    router.route_layer(axum::middleware::from_fn(console_refusal_locale))
-}
-
-async fn console_refusal_locale(
-    mut request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
-    let Ok(Query(selection)) = Query::<Selection>::try_from_uri(request.uri()) else {
-        return next.run(request).await;
-    };
-    if selection.validate().is_err() {
-        return next.run(request).await;
-    }
-    let existing = request.extensions().get::<oteryn_ui::Chrome>();
-    let locale = lang(request.headers(), existing, &selection);
-    let chrome = existing
-        .filter(|chrome| selection.lang.is_none() || chrome.lang == locale)
-        .cloned()
-        .unwrap_or_else(|| {
-            oteryn_ui::Registry::default().chrome(
-                locale,
-                request.uri().path(),
-                existing.map_or(oteryn_ui::Account::Anonymous, |chrome| {
-                    chrome.account.clone()
-                }),
-            )
-        });
-    request.extensions_mut().insert(chrome.clone());
-    let response = next.run(request).await;
-    if response.status() != StatusCode::FORBIDDEN
-        || response.headers().contains_key(header::CONTENT_TYPE)
-    {
-        return response;
-    }
-    let mut localized = oteryn_ui::error(&chrome, StatusCode::FORBIDDEN);
-    let mut headers = response.headers().clone();
-    headers.remove(header::CONTENT_LENGTH);
-    localized.headers_mut().extend(headers);
-    localized
 }
 
 #[derive(Debug, Default, Deserialize)]

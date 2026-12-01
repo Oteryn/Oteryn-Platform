@@ -126,8 +126,8 @@ test('panel navigation enforces scope and role grants require a reason', async (
     await expect(adminNav.getByRole('link', {name: labels[alternate].bazaar}))
       .toHaveAttribute('href', `/admin/${alternate}/bazaar`);
     await expect(admin.getByLabel(labels[alternate].reason, {exact: true}).first()).toBeVisible();
-    await expect(admin.locator('main a[href*="return_to=roles"]'))
-      .toHaveAttribute('href', `/${alternate}/account/sudo?return_to=roles`);
+    await expect(admin.locator('main a[href$="/admin/roles/confirm"]'))
+      .toHaveAttribute('href', `/${alternate}/admin/roles/confirm`);
     for (const locale of ['pl', 'en']) {
       await staffContext.addCookies([{name: 'portal_language', value: locale === 'pl' ? 'en' : 'pl', url: origin}]);
       expect((await visit(admin, `/console/dashboard?lang=${locale}`)).status()).toBe(403);

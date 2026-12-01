@@ -291,14 +291,6 @@ impl CheckoutQuery {
     }
 }
 
-fn checkout_language(chrome: Option<Extension<Chrome>>) -> &'static str {
-    if chrome.is_some_and(|Extension(chrome)| chrome.lang == "en") {
-        "en"
-    } else {
-        "pl"
-    }
-}
-
 async fn page(
     State(service): State<Arc<CoinPurchases>>,
     Extension(session): Extension<BrowserSession>,

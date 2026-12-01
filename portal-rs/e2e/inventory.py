@@ -102,9 +102,21 @@ sections=[]
 for file in sorted((ROOT/'crates').glob('*/src/navigation.rs')):
     source=file.read_text()
     for m in re.finditer(r'registry\.section\((.*?)\);',source,re.S):
-        literals=re.findall(r'"([^"\n]+)"',m[1])
-        section,label,path=literals[-3:]
-        sections.append(dict(section=section,label=label,path=canonical(path),crate=file.parts[-3],group=re.search(r'Group::(\w+)',m[1])[1],footer=m[1].strip().rstrip(',').endswith('true'),source=str(file.relative_to(ROOT))))
+        args = m[1]
+        literals = re.findall(r'"([^"\n]+)"', args)
+        group = re.search(r'Group::(\w+)', args)[1]
+        footer = args.strip().rstrip(',').endswith('true')
+        if args == 'enabled, section, label, path, Group::Account, false':
+            entries = re.search(r'for \(enabled, section, label, path\) in \[(.*?)\] \{', source, re.S)[1]
+            entries = re.sub(r'if pending_closure \{.*?\} else \{(.*?)\}', r'\1', entries, flags=re.S)
+            sections_found = re.findall(r'"(account-[^"]+)",\s*"(shell-[^"]+)",\s*"([^"]+)"', entries)
+        elif args.strip().startswith('true,\n            "account-export",'):
+            path = re.search(r'pub fn export_action\(.*?\.then_some\("([^"]+)"\)', source, re.S)[1]
+            sections_found = [(*literals, path)]
+        else:
+            sections_found = [literals[-3:]]
+        for section,label,path in sections_found:
+            sections.append(dict(section=section,label=label,path=canonical(path),crate=file.parts[-3],group=group,footer=footer,source=str(file.relative_to(ROOT))))
 order = re.findall(r'oteryn_(\w+)::navigation::register', (ROOT/'bin/oteryn-portal/src/main.rs').read_text())
 sections.sort(key=lambda row: order.index(row['crate']) if row['crate'] in order else len(order))
 for row in rows.values():

@@ -282,6 +282,44 @@ where
         &permissions,
     )
     .await?;
+    check_step_up(&mut tx, guard.actor, action.step_up).await?;
+    let Some(change) = mutate(&mut tx, input).await? else {
+        tx.rollback().await?;
+        return Ok(());
+    };
+    let granted_account = match &change {
+        AuditChange::RoleGrant { account, .. } => Some(*account),
+        _ => None,
+    };
+    let request_id = change.request_id();
+    let (event, target, before, after) = change.project();
+    audit::append_with_reason(
+        &mut tx,
+        Entry {
+            context: AuditContext {
+                actor: Some(guard.actor.account),
+                request_id,
+            },
+            action: event,
+            target: &target.to_string(),
+            before,
+            after,
+        },
+        Some(reason),
+    )
+    .await?;
+    for permission in permissions {
+        guard
+            .authority
+            .check(&mut tx, guard.actor, permission)
+            .await?;
+    }
+    check_step_up(&mut tx, guard.actor, action.step_up).await?;
+    if let Some(account) = granted_account {
+        Change::revoke_affected_browser_credentials(&mut tx, guard.actor, Some(account), None)
+            .await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 

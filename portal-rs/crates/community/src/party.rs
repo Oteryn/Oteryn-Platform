@@ -516,8 +516,7 @@ async fn create(
     State(board): State<Board>,
     Path(lang): Path<String>,
     Extension(session): Extension<oteryn_web::session::BrowserSession>,
-    chrome: Option<Extension<oteryn_ui::Chrome>>,
-    Form(draft): Form<Draft>,
+    input: FormInput<Draft>,
 ) -> Result<Response, Error> {
     language(&lang)?;
     let Form(draft) = match input {
@@ -542,6 +541,7 @@ async fn report(
     input: FormInput<Reason>,
 ) -> Result<Response, Error> {
     language(&lang)?;
+    let Form(input) = input.map_err(|_| Error::Invalid)?;
     board
         .report_attempt(
             account(&board, &session).await?,

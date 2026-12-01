@@ -186,7 +186,7 @@ for (const key of [...platformRoles, ...gameRoles]) {
     await waitForLoginBudget(2);
     const challengePath = `/${lang}/mfa/challenge`;
     const response = page.waitForResponse(res => res.request().method() === 'POST'
-      && new URL(res.url()).pathname === `/${lang}/login` && res.status() !== 403);
+      && new URL(res.url()).pathname === `/${lang}/login` && res.request().isNavigationRequest());
     await login(page, lang, account);
     const submitted = await response;
     expect(submitted.status(), `${key} password submission`).toBe(302);

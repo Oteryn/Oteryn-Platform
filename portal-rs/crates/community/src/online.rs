@@ -238,7 +238,7 @@ async fn load_inner(state: &Online, query: &Query) -> Result<Roster, Unavailable
     .map_err(|_| Unavailable::Failure)?
     .map(u64::try_from)
     .transpose()
-    .map_err(|_| Unavailable)?;
+    .map_err(|_| Unavailable::Failure)?;
     let observed_now = now()?;
     let fresh_cut = complete_through.filter(|cut| watermark_is_fresh(*cut, observed_now));
     let mut visible_refs = Vec::new();
@@ -262,12 +262,12 @@ async fn load_inner(state: &Online, query: &Query) -> Result<Roster, Unavailable
         {
             continue;
         }
-        let watermark: i64 = row.try_get("watermark").map_err(|_| Unavailable)?;
-        let observed = u64::try_from(watermark).map_err(|_| Unavailable)?;
+        let watermark: i64 = row.try_get("watermark").map_err(|_| Unavailable::Failure)?;
+        let observed = u64::try_from(watermark).map_err(|_| Unavailable::Failure)?;
         let mut world = World {
             observed,
             id: id.clone(),
-            as_of: row.try_get("as_of").map_err(|_| Unavailable)?,
+            as_of: row.try_get("as_of").map_err(|_| Unavailable::Failure)?,
             stale: snapshot_is_stale(observed, observed_now, state.config.stale_after),
             characters: Vec::new(),
         };
@@ -275,8 +275,11 @@ async fn load_inner(state: &Online, query: &Query) -> Result<Roster, Unavailable
             worlds.push(world);
             continue;
         }
-        let payload: serde_json::Value = row.try_get("payload").map_err(|_| Unavailable)?;
-        let entries = payload["characters"].as_array().ok_or(Unavailable)?;
+        let payload: serde_json::Value =
+            row.try_get("payload").map_err(|_| Unavailable::Failure)?;
+        let entries = payload["characters"]
+            .as_array()
+            .ok_or(Unavailable::Failure)?;
         let refs = entries
             .iter()
             .map(|c| {
@@ -418,7 +421,11 @@ async fn page(
             return StatusCode::NOT_FOUND.into_response();
         }
     }
-    let en = uri.path().starts_with("/en/");
+    let en = match uri.path().split('/').nth(1) {
+        Some("en") => true,
+        Some("pl") => false,
+        _ => oteryn_ui::preferred_language(&headers) == "en",
+    };
     let result = load(&state, &query).await;
     let missing_game_data = matches!(result, Err(Unavailable::MissingGameData));
     let unavailable = result.is_err();

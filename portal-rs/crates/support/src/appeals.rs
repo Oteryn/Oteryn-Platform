@@ -384,19 +384,8 @@ impl<A: Sanctions> Workflow<A> {
     }
 }
 
-#[cfg(test)]
-mod tests;
-
-mod panel_web;
-pub mod web;
+pub(crate) mod panel_web;
 pub use panel_web::with_browser_deadline;
-
-pub fn panel_router(pool: PgPool, origin: &str) -> axum::Router {
-    if std::env::var("OTERYN_PANEL_APPEALS_ENABLED").as_deref() != Ok("true") {
-        return axum::Router::new();
-    }
-    panel_web::router(pool, origin, true)
-}
 
 #[derive(sqlx::FromRow)]
 struct Entry {
@@ -569,3 +558,6 @@ async fn submit_player(
     tx.commit().await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

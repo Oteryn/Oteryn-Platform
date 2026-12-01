@@ -3,7 +3,7 @@ use askama::Template;
 use axum::{
     Extension, Form, Router,
     extract::{OriginalUri, Query, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
@@ -92,7 +92,6 @@ fn configured_service(pool: sqlx::PgPool) -> Option<Credentials> {
 
 #[path = "staff_confirmation_http.rs"]
 mod staff_confirmation_http;
-use staff_confirmation_http::StaffConfirmation;
 pub use staff_confirmation_http::routes as staff_confirmation_routes;
 
 /// Supply the real T16/T21 revoker at composition once those modules are integrated.
@@ -315,6 +314,12 @@ async fn show_sudo(
 fn sudo_target(
     uri: &axum::http::Uri,
 ) -> Result<(SudoReturn, &'static str, Option<uuid::Uuid>), StatusCode> {
+    if matches!(
+        uri.path(),
+        "/en/admin/roles/confirm" | "/pl/admin/roles/confirm"
+    ) {
+        return Ok((SudoReturn::StaffRoles, "", None));
+    }
     if ExportConfig::configured().enabled && uri.query() == Some(EXPORT_REAUTH_QUERY) {
         return Ok((SudoReturn::Export, "?continue=account-export", None));
     }
@@ -425,23 +430,7 @@ async fn change(
     }
     Ok(response)
 }
-#[derive(Default, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum SudoDestination {
-    #[default]
-    Security,
-    Export,
-    Roles,
-}
-
-#[derive(serde::Deserialize)]
-struct SudoQuery {
-    #[serde(default)]
-    return_to: SudoDestination,
-}
-
 async fn sudo(
-    (Query(query), staff): (Query<SudoQuery>, Option<Extension<StaffConfirmation>>),
     Extension(lang): Extension<Language>,
     State(service): State<Credentials>,
     (Extension(session), Extension(limiter)): (Extension<BrowserSession>, Extension<RateLimiter>),
@@ -480,7 +469,11 @@ async fn sudo(
         tx.rollback()
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let mut path = format!("account/sudo{query}");
+        let mut path = if matches!(return_to, SudoReturn::StaffRoles) && query.is_empty() {
+            "admin/roles/confirm".into()
+        } else {
+            format!("account/sudo{query}")
+        };
         if let Some(before) = before {
             path.push_str(&format!("&before={before}"));
         }

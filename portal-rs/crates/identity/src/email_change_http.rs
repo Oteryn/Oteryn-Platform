@@ -57,7 +57,7 @@ fn router(service: Service, sessions: SessionLayer, mail_ready: bool) -> Router 
             )
             .route(
                 &format!("{prefix}/email-change/recover"),
-                get(show_recovery).post(recover),
+                oteryn_web::html::get(show_recovery).post(recover),
             )
             .route(
                 &format!("{prefix}/email-change/confirm/{{token}}"),

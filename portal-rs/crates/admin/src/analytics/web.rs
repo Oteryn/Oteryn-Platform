@@ -11,7 +11,7 @@ use askama::Template;
 use axum::{
     Router,
     extract::{MatchedPath, Request, State},
-    http::{StatusCode, header},
+    http::StatusCode,
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::get,
@@ -147,7 +147,7 @@ pub fn router<I: StaffSession, A: AccountStateReader + 'static>(
     let mut session = SessionLayer::new(pool.clone());
     session.csrf.trusted_origins = vec![panel.csrf_origin()];
     let admin_csrf = session.csrf.clone();
-    let auth = Authorizer::new(pool.clone(), accounts);
+    let auth = view_authorizer(pool.clone(), accounts, config.present);
     let state = Arc::new(Context {
         pool: pool.clone(),
         config,
@@ -265,10 +265,7 @@ async fn authorize<I: StaffSession, A: AccountStateReader>(
     };
     if !identity.mfa_satisfied
         || s.auth.check(check, Permission::Access).await.is_err()
-        || s.auth
-            .check(check, Permission::AdminAnalyticsView)
-            .await
-            .is_err()
+        || view_permission(&s.auth, check).await.is_none()
     {
         return StatusCode::FORBIDDEN.into_response();
     }

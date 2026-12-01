@@ -1307,27 +1307,7 @@ async fn account_mfa(settings: &Settings, args: &Args<'_>) -> Result<Value, Seed
         .map_err(|_| SeedError::Unavailable("TOTP secret"))?;
     let totp = TOTP::new(Algorithm::SHA1, 6, 1, 30, secret)
         .map_err(|_| SeedError::Unavailable("TOTP secret"))?;
-    let clock = || {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-            .map_err(|_| SeedError::Unavailable("clock"))
-    };
-    // Confirm the previous step so the current code can still log in. A step
-    // boundary while acquiring the database lock can make that code too old.
-    let now = clock()?;
-    let mut recovery_codes = mfa
-        .confirm(id, password, &totp.generate(now.saturating_sub(30)))
-        .await?;
-    let after = clock()?;
-    if recovery_codes.is_none() && after / 30 > now / 30 {
-        recovery_codes = mfa
-            .confirm(id, password, &totp.generate(after.saturating_sub(30)))
-            .await?;
-    }
-    let recovery_codes = recovery_codes.ok_or(SeedError::Unavailable(
-        "MFA confirmation was refused; retry",
-    ))?;
+    let recovery_codes = confirm_seed_mfa(mfa, id, password, &totp, unix_seconds()?).await?;
     if supplied.is_some() {
         return Ok(json!({"entity": "account-mfa", "accountId": id.to_string()}));
     }

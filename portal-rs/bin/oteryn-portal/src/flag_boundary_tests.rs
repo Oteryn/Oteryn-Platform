@@ -2886,7 +2886,8 @@ mod flag_boundary {
         } else {
             ""
         };
-        let form = format!("_csrf={CSRF}{fields}{extra_fields}");
+        let csrf = if path.ends_with("/account/notifications") { "" } else { CSRF };
+        let form = format!("_csrf={csrf}{fields}{extra_fields}");
         let target = if path.ends_with("/journal/reports/notes") {
             format!("{path}?kind=session&id=019ad000-0000-7000-8000-000000000001")
         } else {

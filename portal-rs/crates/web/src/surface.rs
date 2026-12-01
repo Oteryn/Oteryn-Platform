@@ -382,17 +382,21 @@ async fn policy(mut request: Request, next: Next) -> Response {
             .extensions()
             .get::<crate::register::PausedRegistration>()
             .is_some();
-    if !matches!(
-        path.as_str(),
-        oteryn_gameauth::locator::PATH
-            | "/internal/v1/game-auth/native-runtime-status"
-            | "/internal/v1/game-auth/native-scope-assignments"
-            | "/internal/v1/game-auth/native-scope-revocations"
-    ) && !registration_paused
-        && matches!(
+    if !oauth_protocol_path(&path)
+        && !matches!(
+            path.as_str(),
+            oteryn_gameauth::locator::PATH
+                | "/internal/v1/game-auth/native-runtime-status"
+                | "/internal/v1/game-auth/native-scope-assignments"
+                | "/internal/v1/game-auth/native-scope-revocations"
+        )
+        && !registration_paused
+        && (matches!(
             status.as_u16(),
             400 | 403 | 404 | 405 | 413 | 422 | 429 | 500 | 503
-        )
+        ) || (status == StatusCode::UNAUTHORIZED
+            && representation == ErrorRepresentation::Html
+            && browser_path(&path)))
         && !form_refusal
         && !(status == StatusCode::UNPROCESSABLE_ENTITY
             && response.extensions().get::<crate::RenderedPage>().is_some())
@@ -421,6 +425,7 @@ async fn policy(mut request: Request, next: Next) -> Response {
         for name in [
             header::ALLOW,
             header::RETRY_AFTER,
+            header::WWW_AUTHENTICATE,
             header::CONTENT_SECURITY_POLICY,
             header::REFERRER_POLICY,
         ] {

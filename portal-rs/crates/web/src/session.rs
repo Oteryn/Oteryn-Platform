@@ -490,14 +490,18 @@ pub fn with_post_deadline(app: Router, matches_path: fn(&str) -> bool) -> Router
     app.layer(middleware::from_fn(
         move |mut request: Request, next: Next| async move {
             if request.method() == Method::POST
-                && request
+                && (request
                     .extensions()
                     .get::<MatchedPath>()
                     .is_some_and(|path| matches_path(path.as_str()))
+                    || matches_path(request.uri().path()))
             {
+                let deadline = *request
+                    .extensions_mut()
+                    .get_or_insert_with(BrowserMutationDeadline::start);
                 request
                     .extensions_mut()
-                    .insert(BrowserMutationDeadline::start());
+                    .get_or_insert(crate::BoundedBrowserRead(deadline.0));
             }
             next.run(request).await
         },
@@ -980,22 +984,10 @@ pub(crate) async fn chrome_account(
     let Ok(Some(session)) = read_signed_in(layer, request).await else {
         return (oteryn_ui::Account::Anonymous, None);
     };
-    let policy: Result<Option<(String, bool, bool)>, _> = sqlx::query_as(
-        "SELECT status, email_verified_at IS NOT NULL, COALESCE(login_mfa_required, true)
-         FROM accounts WHERE id=$1",
-    )
-    .bind(session.account_id)
-    .fetch_optional(&layer.pool)
-    .await;
-    let passkeys_eligible = matches!(
-        policy,
-        Ok(Some((status, verified, mfa_required)))
-            if oteryn_identity::passkeys::account_eligible(&status, verified, mfa_required)
-    );
     (
         oteryn_ui::Account::SignedIn {
             csrf: session.csrf,
-            passkeys_eligible,
+            passkeys_eligible: session.passkeys_eligible,
         },
         Some(session.account_id),
     )

@@ -19,7 +19,6 @@ use oteryn_web::{
     chrome::TurnstileCsp,
     ratelimit::{Denial, Keys, NamedPolicy, RateLimiter},
     session::{self, BrowserSession, PrivilegeChange, SessionKey, SessionLayer},
-    staff_host,
 };
 use sqlx::PgPool;
 use std::net::{IpAddr, SocketAddr};
@@ -31,30 +30,16 @@ pub fn configured_router(pool: PgPool) -> Router {
         .ok()
         .into_iter()
         .collect();
+    if let Ok(host) = std::env::var("OTERYN_ADMIN_HOST")
+        && let Ok(authority) = host.parse::<axum::http::uri::Authority>()
+    {
+        sessions
+            .csrf
+            .trusted_origins
+            .push(format!("https://{authority}"));
+    }
     router(pool, enabled, sessions)
 }
-
-pub(crate) fn configured_staff_authority() -> Option<String> {
-    if std::env::var("OTERYN_ADMIN_PANEL").as_deref() != Ok("true") {
-        return None;
-    }
-    staff_host::canonical_authority(&std::env::var("OTERYN_ADMIN_HOST").ok()?)
-}
-
-pub(crate) async fn staff_session(
-    State((layer, staff_authority)): State<(SessionLayer, Option<String>)>,
-    mut request: Request,
-    next: Next,
-) -> Response {
-    if let Some(authority) = staff_authority
-        && staff_host::matches(request.headers(), &authority)
-    {
-        let csrf = request.extensions_mut().get_or_insert(layer.csrf.clone());
-        csrf.trusted_origins = vec![format!("https://{authority}")];
-    }
-    session::middleware(State(layer), request, next).await
-}
-
 fn router(pool: PgPool, enabled: bool, sessions: SessionLayer) -> Router {
     if !enabled {
         return Router::new();
@@ -449,7 +434,7 @@ async fn establish(
         if valid.is_err() {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
-        return refuse(language, session, staff_dashboard).await;
+        return refuse(language, session).await;
     }
     crate::sessions_http::complete_login(pool, session, id).await?;
     if staff {
@@ -458,13 +443,9 @@ async fn establish(
     let target = take_return(session)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    if staff_dashboard {
-        Ok(redirect("/admin"))
-    } else {
-        Ok(redirect(
-            &target.unwrap_or_else(|| format!("/{}/", language.code())),
-        ))
-    }
+    Ok(redirect(
+        &target.unwrap_or_else(|| format!("/{}/", language.code())),
+    ))
 }
 async fn logout(
     Extension(language): Extension<Language>,
@@ -490,7 +471,8 @@ mod tests;
 const LOGIN_FAILED: SessionKey<bool> = SessionKey::new("login_failed");
 const RETURN: SessionKey<Option<String>> = SessionKey::new(login::RETURN_KEY);
 /// The stored post-login target, read and cleared once a login has succeeded.
-/// Accept only the native OAuth authorize route or exact coin checkout path.
+/// Only the native OAuth authorize route and the exact coin checkout path are
+/// accepted; anything else (absent, malformed, another origin) yields `None`.
 pub(crate) async fn take_return(session: &BrowserSession) -> Result<Option<String>, sqlx::Error> {
     let Some(target) = session.get(RETURN).await?.flatten() else {
         return Ok(None);
@@ -500,29 +482,6 @@ pub(crate) async fn take_return(session: &BrowserSession) -> Result<Option<Strin
 }
 fn accepted(target: &str) -> bool {
     login::authorize_return(target) || oteryn_payments::coin::is_checkout_return(target)
-}
-/// Select the dashboard only from the current request on the configured staff host.
-pub(crate) fn staff_dashboard_requested(query: Option<&str>, headers: &HeaderMap) -> bool {
-    std::env::var("OTERYN_ADMIN_PANEL").as_deref() == Ok("true")
-        && dashboard_return(
-            query,
-            headers,
-            std::env::var("OTERYN_ADMIN_HOST").ok().as_deref(),
-        )
-}
-
-pub(crate) fn login_path(staff_dashboard: bool) -> &'static str {
-    if staff_dashboard {
-        staff_host::DASHBOARD_LOGIN_PATH
-    } else {
-        "/login"
-    }
-}
-
-fn dashboard_return(query: Option<&str>, headers: &HeaderMap, admin_host: Option<&str>) -> bool {
-    admin_host
-        .and_then(staff_host::canonical_authority)
-        .is_some_and(|authority| staff_host::dashboard_return_requested(query, headers, &authority))
 }
 /// Reads the stored target before a session is replaced, so a challenge on
 /// the new session can still return to it.
@@ -547,18 +506,10 @@ fn redirect(path: &str) -> Response {
     *response.status_mut() = StatusCode::FOUND;
     response
 }
-async fn refuse(
-    language: Language,
-    session: &BrowserSession,
-    staff_dashboard: bool,
-) -> Result<Response, StatusCode> {
+async fn refuse(language: Language, session: &BrowserSession) -> Result<Response, StatusCode> {
     session
         .set(LOGIN_FAILED, &true)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(redirect(&format!(
-        "/{}{}",
-        language.code(),
-        login_path(staff_dashboard)
-    )))
+    Ok(redirect(&format!("/{}/login", language.code())))
 }

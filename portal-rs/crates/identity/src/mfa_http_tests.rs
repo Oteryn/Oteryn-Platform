@@ -20,6 +20,9 @@ fn challenge_links_localized_retry_guidance_to_the_code_field() -> Result<(), as
             secret: String::new(),
             codes: vec![],
             devices: vec![],
+            remaining_codes: 0,
+            native_enabled: false,
+            native_devices: vec![],
             turnstile: Widget::default(),
         };
         let rendered = page.render()?;
@@ -326,17 +329,28 @@ async fn browser_flow(
     sqlx::query("DROP TRIGGER refuse_browser_reissue ON web_sessions")
         .execute(&db.pool)
         .await?;
+    let response = app.clone().oneshot(remove_request()?).await?;
     assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(
         response.headers()[header::LOCATION],
         "/en/mfa#remembered-devices"
     );
     assert!(mfa.devices(id).await?.is_empty());
+    let rotated_cookie = response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find(|value| value.starts_with(session::COOKIE_NAME) && !value.contains("Max-Age=0"))
+        .and_then(|value| value.split(';').next())
+        .ok_or("rotated session cookie")?
+        .to_owned();
+    assert_ne!(rotated_cookie, authenticated_cookie);
     let response = app
         .clone()
         .oneshot(
             axum::http::Request::get("/en/mfa")
-                .header(header::COOKIE, authenticated_cookie)
+                .header(header::COOKIE, rotated_cookie)
                 .body(axum::body::Body::empty())?,
         )
         .await?;
@@ -802,7 +816,7 @@ async fn postgres_signed_out_recovery_disables_mfa_without_changing_password()
 
     let mut layer = SessionLayer::new(pool.clone());
     layer.csrf.trusted_origins = vec!["https://portal.example.test".into()];
-    let app = compose(Router::new(), pool.clone(), mfa.clone(), layer);
+    let app = compose(Router::new(), pool.clone(), mfa.clone(), layer, false);
     let path = "/en/mfa/disable";
     let off = app
         .clone()
@@ -977,7 +991,7 @@ async fn mfa_login_native_challenge_child() -> Result<(), Box<dyn std::error::Er
         .ok_or("confirm")?;
     let mut layer = SessionLayer::new(db.pool.clone());
     layer.csrf.trusted_origins = vec!["https://portal.example.test".into()];
-    let app = compose(Router::new(), db.pool.clone(), mfa.clone(), layer);
+    let app = compose(Router::new(), db.pool.clone(), mfa.clone(), layer, false);
     let response = app
         .clone()
         .oneshot(
@@ -1138,6 +1152,7 @@ async fn enrollment_renders_recovery_codes_after_transactional_session_revocatio
         db.pool.clone(),
         mfa.clone(),
         SessionLayer::new(db.pool.clone()),
+        false,
     );
     let attempt = |password: &str, code: &str| -> Result<_, Box<dyn std::error::Error>> {
         let mut request = axum::http::Request::post("/en/mfa/confirm")
@@ -1189,6 +1204,7 @@ async fn mfa_login_displays_recovery_confirmation_once() -> Result<(), Box<dyn s
         db.pool.clone(),
         mfa,
         SessionLayer::new(db.pool.clone()),
+        false,
     );
     let cookie = "a".repeat(64);
     sqlx::query(r#"INSERT INTO web_sessions(id_hash,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,data)

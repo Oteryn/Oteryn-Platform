@@ -715,7 +715,7 @@ impl Receipt {
             recovery_generation,
             state: state.into(),
             result_code: result_code.into(),
-            accepted_decision_revision,
+            accepted_decision_revision: accepted_revision,
             stream_state: stream_state.into(),
         })
     }
@@ -1212,44 +1212,6 @@ async fn latest(
     .await
 }
 
-pub(crate) async fn moderation_state(
-    pool: &PgPool,
-    stream: Uuid,
-    profile: &str,
-) -> Result<Option<(String, oteryn_admin::support::CharacterEnforcement)>, sqlx::Error> {
-    let profile = match profile {
-        "MUTE" => BrowserProfile::Mute,
-        "JAIL" => BrowserProfile::Jail,
-        _ => {
-            return Err(sqlx::Error::Protocol(
-                "unknown character enforcement profile".into(),
-            ));
-        }
-    };
-    let last = sqlx::query_as::<_, Latest>(concat!(
-        "WITH stream_head AS (
-            SELECT * FROM support_enforcement_commands WHERE sanction_stream_id=$1
-            ORDER BY decision_revision DESC,position DESC LIMIT 1
-         ) ",
-        latest_projection!()
-    ))
-    .bind(stream)
-    .fetch_optional(pool)
-    .await?;
-    Ok(last.and_then(|last| {
-        let current = last.confirmed_state();
-        let request = last.request_state();
-        Some((
-            last.platform_status?,
-            oteryn_admin::support::CharacterEnforcement {
-                profile,
-                request,
-                current,
-            },
-        ))
-    }))
-}
-
 impl Latest {
     fn actions(&self) -> &'static [Action] {
         if matches!(self.state.as_deref(), None | Some("ACCEPTED_PENDING")) {
@@ -1720,97 +1682,6 @@ async fn persist_typed_decision(
     .bind(command.expires_at_ms)
     .execute(&mut **tx)
     .await?;
-    Ok(())
-}
-
-/// Prepare the game effect before the appeal updates N009. The caller already
-/// holds the sanction owner's account and workflow locks.
-pub(super) async fn prepare_appeal_revoke(
-    tx: &mut Transaction<'_, Postgres>,
-    stream: Uuid,
-    account: Uuid,
-    character: Uuid,
-    profile: &str,
-) -> Result<Option<Command>, oteryn_admin::support::Error> {
-    use oteryn_admin::support::Error as StaffError;
-    let profile = match profile {
-        "MUTE" => BrowserProfile::Mute,
-        "JAIL" => BrowserProfile::Jail,
-        _ => return Err(StaffError::Unavailable),
-    };
-    lock_publication(tx)
-        .await
-        .map_err(|_| StaffError::Unavailable)?;
-    let last = latest(tx, account, character, profile)
-        .await
-        .map_err(|_| StaffError::Unavailable)?
-        .ok_or(StaffError::Conflict)?;
-    if last.sanction_stream_id != stream || last.actions().contains(&Action::Apply) {
-        // Another stream could only open after this one was confirmed closed.
-        return Ok(None);
-    }
-    if !last.actions().contains(&Action::Revoke) {
-        return Err(StaffError::Conflict);
-    }
-    let code: i32 = sqlx::query_scalar(
-        "SELECT reason_code FROM support_sanction_export_revisions
-         WHERE sanction_stream_id=$1 ORDER BY decision_revision DESC LIMIT 1",
-    )
-    .bind(stream)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(|_| StaffError::Unavailable)?;
-    let now = database_now(tx)
-        .await
-        .map_err(|_| StaffError::Unavailable)?;
-    let operation = Uuid::now_v7();
-    Ok(Some(Command {
-        operation_id: operation,
-        sanction_stream_id: stream,
-        intent: Intent::Revoke,
-        profile: profile.into(),
-        decision_revision: 1,
-        prior_decision_revision: last.accepted_revision,
-        policy_revision: 1,
-        account_id: account,
-        character_id: character,
-        effective_at_ms: None,
-        expires_at_ms: None,
-        reason_code: Some(u16::try_from(code).map_err(|_| StaffError::Unavailable)?),
-        decided_at_ms: now,
-        audit_ref: Uuid::nil(),
-        correlation_id: operation,
-    }))
-}
-
-pub(super) async fn publish_appeal_revoke(
-    tx: &mut Transaction<'_, Postgres>,
-    actor: Uuid,
-    mut command: Command,
-    profiles: Profiles,
-) -> Result<(), oteryn_admin::support::Error> {
-    use oteryn_admin::{audit, support::Error as StaffError};
-    use serde_json::json;
-    // The existing appeal export trigger already wrote the public revision.
-    command.decision_revision = export_revision(tx, command.sanction_stream_id)
-        .await
-        .map_err(|_| StaffError::Unavailable)?;
-    command.audit_ref = audit::append(tx, audit::Entry {
-        context: audit::AuditContext { actor: Some(actor), request_id: command.operation_id },
-        action: "game.enforcement.appeal_revoke_requested", target: &command.sanction_stream_id.to_string(),
-        before: json!({"decision_revision":command.prior_decision_revision}),
-        after: json!({"operation_id":command.operation_id,"decision_revision":command.decision_revision,"state":"pending"}),
-    }).await.map_err(|_| StaffError::Unavailable)?;
-    persist_typed_decision(tx, &command)
-        .await
-        .map_err(|_| StaffError::Unavailable)?;
-    record(tx, &profiles, &command)
-        .await
-        .map_err(|error| match error {
-            Error::Conflict | Error::Stale => StaffError::Conflict,
-            _ => StaffError::Unavailable,
-        })?
-        .ok_or(StaffError::Conflict)?;
     Ok(())
 }
 

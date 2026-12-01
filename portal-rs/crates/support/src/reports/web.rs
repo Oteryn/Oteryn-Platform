@@ -57,7 +57,7 @@ pub fn configured_router(pool: PgPool) -> Router {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Locale(&'static str);
+pub(crate) struct Locale(pub(super) &'static str);
 impl From<oteryn_notify::Locale> for Locale {
     fn from(locale: oteryn_notify::Locale) -> Self {
         match locale {
@@ -343,15 +343,16 @@ async fn store(
                 },
                 |Extension(chrome)| chrome,
             );
-            let mut response = oteryn_ui::error_with_message(
-                &chrome,
-                StatusCode::TOO_MANY_REQUESTS,
-                &locale.text("rate-limited"),
-            );
+            let message = locale.text("rate-limited");
+            let mut response =
+                oteryn_ui::error_with_message(&chrome, StatusCode::TOO_MANY_REQUESTS, &message);
+            response
+                .extensions_mut()
+                .insert(oteryn_ui::RefusalMessage(message));
             response
                 .headers_mut()
                 .insert(header::RETRY_AFTER, header::HeaderValue::from_static("60"));
-            Err(response)
+            Ok(response)
         }
         Err(error @ (Error::Invalid | Error::PendingLimit | Error::UnjustifiedLimit)) => {
             let key = match error {

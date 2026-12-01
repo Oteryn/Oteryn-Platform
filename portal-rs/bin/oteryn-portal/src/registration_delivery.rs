@@ -1,9 +1,12 @@
 //! Delivery of registration verification jobs through the existing outbox worker.
 //! Delivery is at least once: a crash after SMTP acceptance and before outbox acknowledgement can resend the message.
 use crate::worker::{DeliveryFuture, DeliveryOutcome, Handler, HandlerFuture, Registry};
-use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
-use oteryn_admin::rbac::staff::{self, InvitationKey};
-use oteryn_identity::verify::token_hash;
+use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor, message::SinglePart};
+use oteryn_admin::{
+    rbac::staff::{self, InvitationKey},
+    staff_invites,
+};
+use oteryn_identity::{reset::DeliveryKey, verify::token_hash};
 use sqlx::PgPool;
 use std::sync::Arc;
 

@@ -121,6 +121,8 @@ fn auth_path(path: &str) -> bool {
             | "/mfa/enroll"
             | "/mfa/confirm"
             | "/mfa/devices"
+            | "/mfa/manage"
+            | "/mfa/replace/confirm"
             | "/forgot-password"
             | "/recovery-key"
     ) || under(path, "/reset-password")

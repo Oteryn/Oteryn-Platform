@@ -270,7 +270,7 @@ async fn create(
         return invite_page(
             lang,
             StatusCode::SERVICE_UNAVAILABLE,
-            "invite-mail-unavailable",
+            "staff-invite-mail-unavailable",
         );
     };
     let mut email = "";
@@ -377,14 +377,16 @@ fn invite_page(lang: &str, status: StatusCode, message: &'static str) -> Respons
 
 fn failure(lang: &str, error: Error) -> Response {
     match error {
-        Error::Conflict => invite_page(lang, StatusCode::CONFLICT, "invite-refused"),
-        Error::Denied => invite_page(lang, StatusCode::FORBIDDEN, "invite-refused"),
+        Error::Conflict => invite_page(lang, StatusCode::CONFLICT, "staff-invite-refused"),
+        Error::Denied => invite_page(lang, StatusCode::FORBIDDEN, "staff-invite-refused"),
         Error::InvalidInput | Error::RoleNotFound => {
-            invite_page(lang, StatusCode::BAD_REQUEST, "invite-invalid")
+            invite_page(lang, StatusCode::BAD_REQUEST, "staff-invite-invalid")
         }
-        Error::Storage(_) => {
-            invite_page(lang, StatusCode::SERVICE_UNAVAILABLE, "invite-unavailable")
-        }
+        Error::Storage(_) => invite_page(
+            lang,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "staff-invite-unavailable",
+        ),
     }
 }
 
@@ -419,7 +421,7 @@ async fn open(
         return failure(&lang, Error::Denied);
     };
     let Some(identity) = app.identity.resolve(&session).await else {
-        return invite_page(&lang, StatusCode::OK, "invite-sign-in");
+        return invite_page(&lang, StatusCode::OK, "staff-invite-sign-in");
     };
     let matches: bool = match sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM accounts WHERE id=$1 AND lower(email)=$2 AND status='active' AND email_verified_at IS NOT NULL)",
@@ -428,7 +430,7 @@ async fn open(
         Err(error) => return failure(&lang, error.into()),
     };
     if !matches {
-        return invite_page(&lang, StatusCode::FORBIDDEN, "invite-wrong-account");
+        return invite_page(&lang, StatusCode::FORBIDDEN, "staff-invite-wrong-account");
     }
     if !identity.mfa_satisfied {
         let csrf = match session.csrf_token().await {
@@ -437,7 +439,7 @@ async fn open(
         };
         return oteryn_web::render(&Invitation {
             lang: &lang,
-            message: "invite-mfa",
+            message: "staff-invite-mfa",
             token: "",
             csrf: &csrf,
         });
@@ -448,7 +450,7 @@ async fn open(
     };
     oteryn_web::render(&Invitation {
         lang: &lang,
-        message: "invite-confirm",
+        message: "staff-invite-confirm",
         token: &link.token,
         csrf: &csrf,
     })
@@ -468,7 +470,7 @@ async fn accept(
         return *response;
     }
     let Some(identity) = app.identity.resolve(&session).await else {
-        return invite_page(&lang, StatusCode::UNAUTHORIZED, "invite-sign-in");
+        return invite_page(&lang, StatusCode::UNAUTHORIZED, "staff-invite-sign-in");
     };
     if let Err(response) = limit(
         &app,
@@ -482,13 +484,13 @@ async fn accept(
         return *response;
     }
     if !identity.mfa_satisfied {
-        return invite_page(&lang, StatusCode::FORBIDDEN, "invite-mfa");
+        return invite_page(&lang, StatusCode::FORBIDDEN, "staff-invite-mfa");
     }
     let actor = staff_context(&session, identity).await;
     match app.invites.accept(actor, &link.token).await {
         Ok(rotation) => {
             session::apply_rotation(&session, rotation).await;
-            invite_page(&lang, StatusCode::OK, "invite-accepted")
+            invite_page(&lang, StatusCode::OK, "staff-invite-accepted")
         }
         Err(error) => failure(&lang, error),
     }

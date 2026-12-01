@@ -70,7 +70,6 @@ platform-local = Tylko na platformie · Kara nie jest egzekwowana w grze
 game-pending = Oczekiwanie na potwierdzenie z gry
 game-confirmed = Decyzja potwierdzona przez grę
 game-rejected = Gra odrzuciła polecenie
-create = Utwórz karę tymczasową
 tickets-title = Kolejka spraw pomocy
 reports-title = Zgłoszenia graczy
 sanctions-title = Kary platformy
@@ -78,7 +77,6 @@ previous = Poprzednia strona
 filter = Filtruj sprawy
 all = Wszystkie
 account = Konto
-character = Postać
 technical = Techniczne
 payment = Płatność
 other = Inne
@@ -108,12 +106,9 @@ report-evidence = Dowody w zgłoszeniu
 escalate-report = Przekaż do weryfikacji
 dismiss-report = Odrzuć zgłoszenie
 
-tickets = Zgłoszenia pomocy
 
 moderator_reason = Prywatne uzasadnienie
 
 
 enforcement-profile = Sankcja postaci
-platform-decision = Decyzja Platformy
 game-request = Ostatnie żądanie do gry
-game-confirmed = Ostatni potwierdzony stan w grze

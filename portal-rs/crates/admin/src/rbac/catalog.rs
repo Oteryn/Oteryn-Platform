@@ -788,12 +788,7 @@ pub const ADMIN_PANEL_SECTIONS: &[(&str, &str, Permission, Option<&str>)] = &[
         None,
     ),
     ("/admin", "panel-admin", Permission::Access, None),
-    (
-        "/admin/roles?lang={lang}",
-        "panel-roles",
-        Permission::ManageRoles,
-        None,
-    ),
+    ("/admin/roles", "panel-roles", Permission::ManageRoles, None),
     (
         "/admin/players",
         "panel-accounts",

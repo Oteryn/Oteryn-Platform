@@ -340,7 +340,7 @@ fn monster_publication_rejects_unknown_sprite_request_fields() -> TestResult {
     ] {
         document["puzzles"][0]["media"]["request"] = input;
         std::fs::write(&path, serde_json::to_vec(&document)?)?;
-        let parsed = serde_json::to_value(Publication::read(&path)?)?;
+        let parsed = serde_json::to_value(CliPublication::read(&path)?)?;
         assert_eq!(
             parsed["puzzles"][0]["media"]["request"],
             serde_json::to_value(oteryn_world::sprites::Request {
@@ -353,7 +353,7 @@ fn monster_publication_rejects_unknown_sprite_request_fields() -> TestResult {
     document["puzzles"][0]["media"]["request"] =
         serde_json::json!({ "kind": "creature", "appearance_id": 1, "pattren": [1, 2, 3] });
     std::fs::write(&path, serde_json::to_vec(&document)?)?;
-    assert!(matches!(Publication::read(&path), Err(Error::Invalid)));
+    assert!(matches!(CliPublication::read(&path), Err(Error::Invalid)));
     Ok(())
 }
 
@@ -1561,7 +1561,7 @@ async fn postgres_publication_rejects_mixed_catalogues_on_the_same_utc_day() -> 
 
     let publication_id = Uuid::now_v7();
     let tomorrow = db.today.next_day().unwrap();
-    let document = |day: Date| -> Result<Publication, serde_json::Error> {
+    let document = |day: Date| -> Result<CliPublication, serde_json::Error> {
         serde_json::from_value(serde_json::json!({
             "publication_id": publication_id,
             "day": day.to_string(),

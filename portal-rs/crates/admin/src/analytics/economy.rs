@@ -16,7 +16,6 @@ struct EconomyCell {
 enum UnavailableReason {
     GameEvidence,
     GameReleaseDelay,
-    PlatformReleaseDelay,
 }
 
 #[derive(serde::Serialize)]
@@ -66,7 +65,6 @@ impl EconomyPage {
         let key = match group.unavailable_reason {
             Some(UnavailableReason::GameEvidence) => "economy-unavailable",
             Some(UnavailableReason::GameReleaseDelay) => "economy-game-delay",
-            Some(UnavailableReason::PlatformReleaseDelay) => "economy-purchased-delay",
             None => return String::new(),
         };
         self.text(key)

@@ -4,7 +4,7 @@ use axum::{
     extract::{ConnectInfo, FromRequest, Path, Request, State},
     http::{HeaderMap, StatusCode, Uri, header, uri::Authority},
     response::{IntoResponse, Redirect, Response},
-    routing::{get, post},
+    routing::post,
 };
 use oteryn_identity::passkeys::{Completion, Error, Passkeys};
 use oteryn_web::{

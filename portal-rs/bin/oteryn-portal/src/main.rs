@@ -314,6 +314,20 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_web::seo::router(seo));
             let app = app.merge(oteryn_admin::console::configured_router(db.clone())?);
             let app = app.merge(oteryn_admin::web::configured_router(db.clone())?);
+            let staff_confirmation = credentials_http::staff_confirmation_routes(db.clone());
+            let app = if staff_confirmation.has_routes() {
+                app.merge(oteryn_admin::web::configured_guard(
+                    staff_confirmation,
+                    db.clone(),
+                    oteryn_admin::rbac::Permission::GrantRoles,
+                )?)
+            } else {
+                app
+            };
+            let app = app.merge(oteryn_admin::staff_invites::router(
+                db.clone(),
+                registration_delivery::staff_invite_key(&db),
+            )?);
             let app = app.merge(oteryn_admin::status::configured_router(db.clone())?);
             let app = app.merge(oteryn_downloads::admin::configured_router(db.clone())?);
             let app = app.merge(oteryn_admin::analytics::configured_router(db.clone())?);
@@ -346,7 +360,6 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             )));
             let app = app.merge(oteryn_support::reports::configured_router(db.clone()));
             let app = app.merge(oteryn_support::appeals::router(db.clone(), &origin));
-            let app = app.merge(oteryn_support::appeals::panel_router(db.clone(), &origin));
             let app = app.merge(oteryn_admin::players::http::configured_router(db.clone())?);
             let wizard_pool = db.clone();
             let wizard = oteryn_identity::security_wizard::configured(wizard_pool.clone())
@@ -425,8 +438,9 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 ))
                 .merge(oteryn_playerdata::dashboard::configured_router(db.clone()))
                 .layer(axum::Extension(account_reads));
-            let app = app.merge(oteryn_support::tickets::configured_staff_router(
+            let app = app.merge(oteryn_support::tickets::configured_support_router(
                 db.clone(),
+                &origin,
             )?);
             let app = app.merge(oteryn_atlas::spawns::configured_router(db.clone()));
             let app = app.layer(axum::middleware::from_fn(
@@ -614,7 +628,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                                 &pool,
                                 headers,
                                 account,
-                                player_confirmation,
+                                password_confirmation,
                             )
                             .await
                         })
@@ -1040,7 +1054,7 @@ mod email_change_http;
 mod export_http;
 #[cfg(test)]
 #[path = "../../../crates/identity/src/mfa_test_db.rs"]
-mod identity_test_db;
+pub(crate) mod identity_test_db;
 #[path = "../../../crates/identity/src/passkeys_http.rs"]
 mod passkeys_http;
 #[path = "../../../crates/identity/src/privacy_web.rs"]

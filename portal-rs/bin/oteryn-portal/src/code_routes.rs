@@ -396,12 +396,37 @@ async fn redeem_account(
         })
         .await
 }
-fn failure(error: Error) -> Response {
-    failure_status(error).into_response()
+fn localized_extraction_error(lang: &str, response: Response) -> Response {
+    if response.status() == StatusCode::UNPROCESSABLE_ENTITY {
+        invalid_input(lang)
+    } else {
+        response
+    }
+}
+
+fn invalid_input(lang: &str) -> Response {
+    let language = if lang == "pl" {
+        oteryn_web::Language::Pl
+    } else {
+        oteryn_web::Language::En
+    };
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        [(header::CONTENT_LANGUAGE, language.code())],
+        language.text("error-400-description"),
+    )
+        .into_response()
+}
+
+fn failure(lang: &str, error: Error) -> Response {
+    match error {
+        Error::Invalid => invalid_input(lang),
+        other => failure_status(other).into_response(),
+    }
 }
 fn failure_status(error: Error) -> StatusCode {
     match error {
-        Error::Invalid => return invalid_input(lang),
+        Error::Invalid => StatusCode::UNPROCESSABLE_ENTITY,
         Error::Denied | Error::Refused => StatusCode::FORBIDDEN,
         Error::Conflict => StatusCode::CONFLICT,
         Error::Disabled | Error::Unavailable => StatusCode::SERVICE_UNAVAILABLE,

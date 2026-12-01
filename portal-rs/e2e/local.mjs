@@ -134,13 +134,12 @@ function gameCertificate(name, dnsName){
 }
 const commandIdentity='character-commands.e2e.oteryn.test';
 gameCertificate('character-commands', commandIdentity);
-env.PORTAL_CHARACTER_COMMAND_IDENTITIES=JSON.stringify({[commandIdentity]:[]});
 const character=gameCertificate('closure-character'),portfolio=gameCertificate('closure-portfolio');
 const createPeer='panels-characters.e2e';
 gameCertificate('panel-character-commands',createPeer);
 gameCertificate('panel-public-projections',env.PORTAL_PUBLIC_PROJECTIONS_SAN);
 Object.assign(env,{
- PORTAL_CHARACTER_COMMAND_IDENTITIES:JSON.stringify({[createPeer]:[]}),
+ PORTAL_CHARACTER_COMMAND_IDENTITIES:JSON.stringify({[commandIdentity]:[],[createPeer]:[]}),
  PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY:characterSourceAuthority,
 });
 const gameProducer=createGameClosureProducer({baseURL:internalOrigin,ca:fs.readFileSync(`${scratch}/ca.pem`),character,portfolio});

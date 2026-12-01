@@ -857,6 +857,13 @@ async fn limiter_response_preserves_retry_after_and_locale() -> std::result::Res
     Ok(())
 }
 
+fn ticket_path(language: &str, staff: bool, id: Uuid) -> String {
+    format!(
+        "/{language}/{}support/tickets/{id}",
+        if staff { "admin/" } else { "" }
+    )
+}
+
 #[cfg(test)]
 mod route_tests {
     use super::*;

@@ -562,12 +562,6 @@ fn flag(key: &str) -> bool {
     std::env::var(key).as_deref() == Ok("true")
 }
 
-fn creation_enabled() -> bool {
-    flag("OTERYN_CHARACTER_CREATE_WEB_ENABLED")
-        && flag("OTERYN_CHARACTER_COMMANDS_ENABLED")
-        && flag("OTERYN_CHARACTER_COMMAND_CREATE_ENABLED")
-}
-
 /// The existing owner view uses the restricted Game projection configuration.
 pub fn outfit_enabled() -> bool {
     flag("PORTAL_PUBLIC_PROJECTIONS_ENABLED")

@@ -394,7 +394,7 @@ pub(crate) async fn page<B: Backend>(
     Extension(actor): Extension<CheckContext>,
     Extension(session): Extension<oteryn_web::session::BrowserSession>,
     headers: axum::http::HeaderMap,
-    Query(mut input): Query<Input>,
+    Query(input): Query<Input>,
 ) -> Result<Response, Error> {
     if (input.q.is_some() || input.character.is_some()) && !super::trusted_navigation(&headers) {
         return Err(Error::Denied);

@@ -487,7 +487,6 @@ async fn postgres_news_lifecycle() {
         Extension(context),
         Extension(auth.clone()),
         Path(id),
-        axum::http::Method::POST,
         Form(Revision {
             expected_revision: sqlx::query_scalar("SELECT updated_at::text FROM news WHERE id=$1")
                 .bind(id)
@@ -508,7 +507,6 @@ async fn postgres_news_lifecycle() {
             Extension(context),
             Extension(auth.clone()),
             Path(id),
-            axum::http::Method::POST,
             Form(Revision {
                 expected_revision: String::new()
             })

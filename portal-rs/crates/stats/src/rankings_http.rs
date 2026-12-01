@@ -285,13 +285,15 @@ async fn handle(
             page.message = text.get(match e {
                 Error::Disabled | Error::NotFound => "not-found",
                 Error::Invalid => "invalid",
-                Error::Unavailable => "unavailable",
+                Error::Unavailable | Error::MissingGameData => "unavailable",
                 Error::Unsupported => "unsupported",
             });
             match e {
                 Error::Disabled | Error::NotFound => StatusCode::NOT_FOUND,
                 Error::Invalid => StatusCode::BAD_REQUEST,
-                Error::Unavailable | Error::Unsupported => StatusCode::SERVICE_UNAVAILABLE,
+                Error::Unavailable | Error::MissingGameData | Error::Unsupported => {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
             }
         }
     };

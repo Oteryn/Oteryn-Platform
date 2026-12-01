@@ -259,7 +259,7 @@ impl online::PublicVisibility for Authority {
                     .bind(c.observed_at)
                     .fetch_one(&self.db)
                     .await
-                    .map_err(|_| online::Unavailable)?;
+                    .map_err(|_| online::Unavailable::Failure)?;
                 result.push(if let Some((id, true)) = holder {
                     !self
                         .reference(&id, &c.world, &c.name)

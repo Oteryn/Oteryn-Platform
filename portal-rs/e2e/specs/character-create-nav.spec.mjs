@@ -18,7 +18,6 @@ const test = browserTest.extend({
     const port = 18640 + info.parallelIndex * 10;
     await withPortal({
       browser: true,
-      browser: true,
       harnessEnv: {
         PORTAL_E2E_HTTP_PORT: String(port),
         PORTAL_E2E_INTERNAL_PORT: String(port + 1),

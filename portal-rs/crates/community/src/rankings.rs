@@ -497,8 +497,6 @@ impl Entry {
     }
 }
 
-const PAGE_SIZE: usize = 50;
-const MAX_ROWS: usize = 1000;
 const WATERMARK_MAX_AGE: i64 = 29;
 const SNAPSHOT_MAX_AGE: i64 = 299;
 const CLOCK_UNCERTAINTY: i64 = 1;

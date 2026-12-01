@@ -29,7 +29,6 @@ impl<A, B: Backend> Panel<A, B> {
     }
 }
 pub(crate) const REPORTS_PATH: &str = "/admin/moderation/reports";
-pub(crate) const REPORTS_FLAG: &str = "OTERYN_REPORTS_ENABLED";
 const MAX_PAGE: u32 = 10000;
 const APPEALS_PATH: &str = "/admin/moderation/enforcement/appeals";
 const CHARACTER_ENFORCEMENT_FLAG: &str = "PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED";
@@ -45,6 +44,8 @@ struct RecordView {
     create: bool,
     character_cases: bool,
     character_enabled: bool,
+    can_verify: bool,
+    can_link: bool,
     character: Option<CharacterEnforcement>,
 }
 
@@ -165,7 +166,9 @@ fn base(area: Area) -> &'static str {
 /// Apply outside shared chrome to cover enforcement submissions from their first session read.
 pub fn with_browser_deadline(app: Router) -> Router {
     with_post_deadline(app, |path| {
-        path.strip_suffix("/{id}") == Some(base(Area::Enforcement))
+        path.strip_prefix(base(Area::Enforcement))
+            .and_then(|tail| tail.strip_prefix('/'))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
     })
 }
 
@@ -580,15 +583,34 @@ async fn show<A: AccountStateReader, B: Backend>(
             .await,
             Ok(true)
         );
+    let details = match s.backend.details(area, &record).await {
+        Ok(details) => details,
+        Err(error) => return status(error, lang),
+    };
+    let can_manage_report = area == Area::Reports
+        && matches!(record.status.as_str(), "submitted" | "reviewing")
+        && s.auth
+            .check(context, Permission::ManageSupportReports)
+            .await
+            .is_ok();
+    let can_verify = can_manage_report && details.player_report;
+    let can_link = can_manage_report
+        && details.verified_target.is_some()
+        && s.auth
+            .check(context, Permission::ManageSupportEnforcement)
+            .await
+            .is_ok();
     render_record(
         area,
         record,
-        Details::default(),
+        details,
         session,
         headers,
         RecordView {
             character_cases,
             character_enabled,
+            can_verify,
+            can_link,
             character,
             ..Default::default()
         },
@@ -630,15 +652,6 @@ async fn create_page<A: AccountStateReader, B: Backend>(
     .await
 }
 
-enum RecordForm {
-    CreateSanction,
-    Detail {
-        can_verify: bool,
-        can_link: bool,
-        can_open_tickets: bool,
-    },
-}
-
 async fn render_record(
     area: Area,
     record: Record,
@@ -652,6 +665,8 @@ async fn render_record(
         create,
         character_cases,
         character_enabled,
+        can_verify,
+        can_link,
         character,
     } = view;
     let lang = language(&headers);
@@ -712,6 +727,24 @@ async fn render_record(
             escape(&web::text(lang, "character-case-title")),
         ));
     }
+    if let Some(assignee) = details.assigned_to {
+        body.push_str(&format!(
+            "<p>{} <code>{assignee}</code></p>",
+            text(lang, "assigned-to")
+        ));
+    }
+    if let Some(target) = details.verified_target {
+        body.push_str(&format!(
+            "<p>{} <code>{target}</code></p>",
+            text(lang, "verified-target")
+        ));
+    }
+    if let Some(sanction) = details.linked_sanction {
+        body.push_str(&format!(
+            "<p>{} <code>{sanction}</code></p>",
+            text(lang, "linked-sanction")
+        ));
+    }
     if let Some(status) = &record.appeal_status {
         body.push_str(&format!(
             "<p>{}: {}</p>",
@@ -753,7 +786,7 @@ async fn render_record(
             text(lang, "next")
         ));
     }
-    let actions: Vec<(&str, &[&str])> = match area {
+    let mut actions: Vec<(&str, &[&str])> = match area {
         Area::Tickets => vec![("reply", &["body"]), ("ticket_status", &["status"])],
         Area::Reports if report_status_choices(&record.status).is_empty() => vec![],
         Area::Reports => vec![("moderate", &["status", "public_outcome", "moderator_notes"])],
@@ -780,6 +813,20 @@ async fn render_record(
             actions
         }
     };
+    if area == Area::Tickets
+        && matches!(
+            record.status.as_str(),
+            "open" | "waiting_staff" | "waiting_user"
+        )
+    {
+        actions.push(("assign_ticket", &["assignee", "reason"]));
+    }
+    if can_verify {
+        actions.push(("verify_report_target", &["target", "reason"]));
+    }
+    if can_link {
+        actions.push(("link_sanction", &["sanction", "public_outcome", "reason"]));
+    }
     for (action, fields) in &actions {
         if *action == "character_sanction" && create {
             body.push_str(&format!(
@@ -810,7 +857,7 @@ async fn render_record(
                     "revoked" => &["revoked"],
                     _ => &["active", "expired", "revoked"],
                 },
-                ("appeal_status", _) => &["reviewing", "accepted", "rejected"],
+                ("appeal_status", _) => &["accepted", "rejected"],
                 ("category", _) => &["warning", "restriction", "suspension"],
                 ("profile", _) => &["MUTE", "JAIL"],
                 _ => &[],
@@ -862,7 +909,7 @@ async fn render_record(
                     ""
                 };
                 body.push_str(&format!(
-                    "<p><label>{}<select class=\"op-input\" name=\"{field}\">",
+                    "<p><label>{}<select class=\"op-input\" name=\"{field}\"{required}>",
                     text(
                         lang,
                         if *field == "profile" {
@@ -1025,6 +1072,9 @@ async fn change<A: AccountStateReader, B: Backend>(
     };
     let input = match input {
         Ok(Form(input)) => input,
+        Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
+            return invalid_mutation(&headers);
+        }
         Err(error) => return (error.status(), text(lang, "error-invalid")).into_response(),
     };
     if input.command.area() != area {

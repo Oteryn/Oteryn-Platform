@@ -10,13 +10,14 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Redirect, Response},
-    routing::post,
+    routing::{get, post},
 };
 use fluent_bundle::{FluentBundle, FluentResource};
 use oteryn_identity::{
     abuse::turnstile::{Verifier, Widget},
     login::Credentials,
-    mfa::{Authenticated, Mfa},
+    mfa::{Authenticated, ManagementAction, ManagementResult, Mfa},
+    mutation_actor::MutationActor,
     recovery_key::{FEATURE as RECOVERY_FEATURE, FeatureFlags},
 };
 use oteryn_web::{
@@ -29,8 +30,6 @@ use serde::Deserialize;
 use sqlx::{PgPool, types::time::OffsetDateTime};
 use std::net::SocketAddr;
 pub(crate) const PENDING: SessionKey<String> = SessionKey::new("mfa_pending");
-const STAFF_DASHBOARD_CHALLENGE: SessionKey<Option<String>> =
-    SessionKey::new("mfa_staff_dashboard_challenge");
 const REFERRAL: SessionKey<String> = SessionKey::new("referral.code");
 const FAILED: SessionKey<bool> = SessionKey::new("mfa_failed");
 const CHALLENGE_FAILED: SessionKey<bool> = SessionKey::new("mfa_challenge_failed");
@@ -136,6 +135,10 @@ fn compose_with_snapshot(
             routes = routes.route(&format!("{prefix}/mfa/native-devices"), post(revoke_native));
         }
     }
+    let admin_host = std::env::var("OTERYN_ADMIN_HOST").ok().filter(|host| {
+        std::env::var("OTERYN_ADMIN_PANEL").is_ok_and(|flag| flag == "true")
+            && host.parse::<axum::http::uri::Authority>().is_ok()
+    });
     let routes = routes
         .route_layer(axum::middleware::from_fn_with_state(
             context.mfa.pool(),
@@ -146,8 +149,8 @@ fn compose_with_snapshot(
             audit_account_refusal,
         ))
         .route_layer(axum::middleware::from_fn_with_state(
-            (sessions, crate::login_http::configured_staff_authority()),
-            crate::login_http::staff_session,
+            (sessions, admin_host),
+            mfa_session,
         ))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(16 * 1024))
         .with_state(context);
@@ -167,6 +170,26 @@ fn compose_with_snapshot(
     Router::new()
         .fallback_service(oteryn_web::observability::carry_matched_path(app))
         .layer(axum::middleware::from_fn(rewrite_login))
+}
+async fn mfa_session(
+    State((layer, admin_host)): State<(SessionLayer, Option<String>)>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let mut hosts = request.headers().get_all(header::HOST).iter();
+    if let Some(host) = admin_host
+        && hosts
+            .next()
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case(&host))
+        && hosts.next().is_none()
+    {
+        // The outer router can supply its public CSRF policy via an extension.
+        // Keep its other settings while selecting the dedicated host's origin.
+        let csrf = request.extensions_mut().get_or_insert(layer.csrf.clone());
+        csrf.trusted_origins = vec![format!("https://{}", host.to_ascii_lowercase())];
+    }
+    session::middleware(State(layer), request, next).await
 }
 async fn audit_account_refusal(
     State(mfa): State<Mfa>,
@@ -265,6 +288,9 @@ struct Page {
     secret: String,
     codes: Vec<String>,
     devices: Vec<String>,
+    remaining_codes: i64,
+    native_enabled: bool,
+    native_devices: Vec<oteryn_gameauth::devices::RememberedFamily>,
     turnstile: Widget,
 }
 impl Page {
@@ -282,6 +308,9 @@ impl Page {
             secret: String::new(),
             codes: vec![],
             devices: vec![],
+            remaining_codes: 0,
+            native_enabled: false,
+            native_devices: vec![],
             turnstile: Widget::default(),
         }
     }
@@ -540,6 +569,24 @@ fn device_cookie(headers: &HeaderMap) -> Option<String> {
         Some(first)
     }
 }
+/// After a completed login: the stored OAuth authorize or checkout target
+/// (consumed once), otherwise the home page.
+async fn home_or_return(
+    language: Language,
+    session: &BrowserSession,
+) -> Result<Response, StatusCode> {
+    match crate::login_http::take_return(session)
+        .await
+        .map_err(unavailable)?
+    {
+        Some(target) => {
+            let mut response = Redirect::to(&target).into_response();
+            *response.status_mut() = StatusCode::FOUND;
+            Ok(response)
+        }
+        None => Ok(redirect(language, "/")),
+    }
+}
 async fn validate_rotated_session(
     context: &Context,
     session: &BrowserSession,
@@ -571,19 +618,6 @@ async fn establish(
         .await
         .map_err(unavailable)?
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    let staff_dashboard = session
-        .get(STAFF_DASHBOARD_CHALLENGE)
-        .await
-        .map_err(unavailable)?
-        .flatten()
-        .as_deref()
-        == Some(challenge_token);
-    if staff_dashboard {
-        session
-            .set(STAFF_DASHBOARD_CHALLENGE, &None)
-            .await
-            .map_err(unavailable)?;
-    }
     session
         .set(PENDING, &String::new())
         .await
@@ -716,13 +750,6 @@ async fn login(
             .set(PENDING, &challenge.token)
             .await
             .map_err(unavailable)?;
-        if staff_dashboard {
-            // Only this MFA request may complete the dashboard login.
-            session
-                .set(STAFF_DASHBOARD_CHALLENGE, &Some(challenge.token.clone()))
-                .await
-                .map_err(unavailable)?;
-        }
         if let Some(device) = device_cookie(&headers)
             && let Some(auth) = context
                 .mfa
@@ -763,7 +790,7 @@ async fn login(
         }
         return home_or_return(language, &session).await;
     }
-    refusal(language, &session, retry).await
+    refusal(language, &session, "/login").await
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -958,18 +985,14 @@ async fn settings(
     } else {
         vec![]
     };
-    render_page(
-        Page {
-            devices,
-            ..Page::new(
-                language,
-                settings_mode(&context.mfa, id).await?,
-                staff.is_some(),
-            )
-        },
-        &session,
-    )
-    .await?;
+    let mut page = Page {
+        devices,
+        ..Page::new(
+            language,
+            settings_mode(&context.mfa, id).await?,
+            staff.is_some(),
+        )
+    };
     if page.mode == "enabled" {
         page.remaining_codes = context.mfa.remaining_codes(id).await.map_err(unavailable)?;
     }
@@ -980,7 +1003,7 @@ async fn settings(
                 .await
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     }
-    Ok(oteryn_web::render(&page))
+    render_page(page, &session).await
 }
 
 async fn enroll(
@@ -1142,8 +1165,14 @@ async fn remove_device(
         .await
         .map_err(unavailable)?;
     if !removed {
+        tx.commit().await.map_err(unavailable)?;
         return refusal(language, &session, "/mfa#remembered-devices").await;
     }
+    let rotation = session::rotate_in_transaction(&session, &mut tx, None)
+        .await
+        .map_err(unavailable)?;
+    tx.commit().await.map_err(unavailable)?;
+    session::apply_rotation(&session, rotation).await;
     Ok(redirect(language, "/mfa#remembered-devices"))
 }
 #[derive(Deserialize)]
@@ -1169,6 +1198,7 @@ struct ConfirmationInput {
 
 struct SecurityRequest {
     language: Language,
+    staff: bool,
     session: BrowserSession,
     id: uuid::Uuid,
 }
@@ -1209,8 +1239,10 @@ impl axum::extract::FromRequestParts<Context> for SecurityRequest {
             (Some(id.to_string()), None, None),
             &[NamedPolicy::IdentitySecurityMutation],
         )
-        .await?;
+        .await
+        .map_err(|response| *response)?;
         Ok(Self {
+            staff: parts.extensions.get::<StaffHost>().is_some(),
             language,
             session,
             id,
@@ -1231,31 +1263,20 @@ impl SecurityRequest {
         status: StatusCode,
         mode: &'static str,
     ) -> Result<Response, StatusCode> {
-        let page = page_data(
-            self.language,
-            &self.session,
-            mode,
-            true,
-            String::new(),
-            vec![],
-            vec![],
-        )
-        .await?;
+        let page = Page {
+            failed: true,
+            csrf: self.session.csrf_token().await.map_err(unavailable)?,
+            ..Page::new(self.language, mode, self.staff)
+        };
         Ok(oteryn_web::render_form_refusal(status, &page))
     }
 
     async fn codes(&self, codes: Vec<String>) -> Result<Response, StatusCode> {
         session::clear_revoked_session(&self.session).await;
-        page(
-            self.language,
-            &self.session,
-            "codes",
-            false,
-            String::new(),
+        Ok(oteryn_web::render(&Page {
             codes,
-            vec![],
-        )
-        .await
+            ..Page::new(self.language, "codes", self.staff)
+        }))
     }
 }
 
@@ -1295,14 +1316,12 @@ async fn manage(
     };
     match result {
         ManagementResult::Replacement(secret) => {
-            page(
-                request.language,
+            render_page(
+                Page {
+                    secret,
+                    ..Page::new(request.language, "replacement", request.staff)
+                },
                 &request.session,
-                "replacement",
-                false,
-                secret,
-                vec![],
-                vec![],
             )
             .await
         }
@@ -1381,8 +1400,7 @@ async fn revoke_native(
 }
 
 #[cfg(test)]
-#[path = "mfa_test_db.rs"]
-pub(crate) mod test_db;
+pub(crate) use crate::identity_test_db as test_db;
 
 #[cfg(test)]
 #[path = "mfa_http_tests.rs"]

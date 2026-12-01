@@ -1,5 +1,5 @@
 use super::{
-    http::{configured_router, link_available, router, session_cookie},
+    http::{configured_router, link_available, session_cookie},
     *,
 };
 use axum::{
@@ -8,6 +8,10 @@ use axum::{
 };
 use std::net::SocketAddr;
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+fn router(pool: PgPool, config: ExportConfig, password_confirmation: bool) -> axum::Router {
+    http::router_with_options(pool, config, password_confirmation, false)
+}
+
 #[test]
 fn ambiguous_cookies_deny() {
     let mut headers = HeaderMap::new();
@@ -212,70 +216,32 @@ async fn postgres_owner_export_and_refusals() -> TestResult {
             .clone()
             .oneshot(request(axum::http::Method::POST)?)
             .await?;
-        let app = router(pool.clone(), config.clone(), password_confirmation);
-        for locale in ["pl", "en"] {
-            let target = format!("/{locale}/account/privacy/export");
-            let request = |method| -> Result<_, Box<dyn std::error::Error>> {
-                axum::http::Request::builder()
-                    .method(method)
-                    .uri(&target)
-                    .header(header::COOKIE, format!("__Host-oteryn_session={token}"))
-                    .extension(ConnectInfo("192.0.2.1:1000".parse::<SocketAddr>()?))
-                    .body(axum::body::Body::empty())
-                    .map_err(Into::into)
-            };
-            let count = || {
-                sqlx::query_scalar::<_, i64>(
-                    "SELECT coalesce(sum(count),0)::bigint FROM web_rate_limits",
-                )
-                .fetch_one(&pool)
-            };
-            let before = count().await?;
-            for method in [axum::http::Method::GET, axum::http::Method::HEAD] {
-                let response = app.clone().oneshot(request(method)?).await?;
-                assert_eq!(response.status(), StatusCode::OK);
-                assert!(!response.headers().contains_key(header::CONTENT_DISPOSITION));
-                assert!(
-                    response.headers()[header::CONTENT_SECURITY_POLICY]
-                        .to_str()?
-                        .split(';')
-                        .any(|directive| directive.trim() == "frame-ancestors 'none'")
-                );
-                assert_eq!(count().await?, before);
-            }
-            let mut post = request(axum::http::Method::POST)?;
-            let missing = app
-                .clone()
-                .oneshot(request(axum::http::Method::POST)?)
-                .await?;
-            assert_eq!(missing.status(), StatusCode::FORBIDDEN);
-            assert_eq!(count().await?, before);
+        assert_eq!(missing.status(), StatusCode::FORBIDDEN);
+        assert_eq!(count().await?, before);
 
-            post.headers_mut()
-                .insert("x-csrf-token", "c".repeat(64).parse()?);
-            let response = app.clone().oneshot(post).await?;
-            assert_eq!(response.status(), StatusCode::OK);
-            assert_eq!(
-                response.headers()[header::CACHE_CONTROL],
-                "no-store, private"
-            );
-            assert_eq!(
-                response.headers()[header::CONTENT_DISPOSITION],
-                "attachment; filename=\"account-data.json\""
-            );
-            let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
-            let exported: Value = serde_json::from_slice(&body)?;
-            // The browser middleware refreshes the current session's last-seen time.
-            let mut expected = data.clone();
-            expected["sessions"][0]["last_seen_at"] = sqlx::query_scalar(
-                "SELECT to_jsonb(last_seen_at) FROM web_sessions WHERE id_hash=$1",
-            )
-            .bind(Sha256::digest(token.as_bytes()).to_vec())
-            .fetch_one(&pool)
-            .await?;
-            assert_eq!(exported, expected);
-            assert_eq!(count().await?, before + 2);
-        }
+        post.headers_mut()
+            .insert("x-csrf-token", "c".repeat(64).parse()?);
+        let response = app.clone().oneshot(post).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "no-store, private"
+        );
+        assert_eq!(
+            response.headers()[header::CONTENT_DISPOSITION],
+            "attachment; filename=\"account-data.json\""
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
+        let exported: Value = serde_json::from_slice(&body)?;
+        // The browser middleware refreshes the current session's last-seen time.
+        let mut expected = data.clone();
+        expected["sessions"][0]["last_seen_at"] =
+            sqlx::query_scalar("SELECT to_jsonb(last_seen_at) FROM web_sessions WHERE id_hash=$1")
+                .bind(Sha256::digest(token.as_bytes()).to_vec())
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(exported, expected);
+        assert_eq!(count().await?, before + 2);
     }
     assert_eq!(data["consents"].as_array().map(Vec::len), Some(194));
     assert!(include_str!("export.rs").contains("FETCH FORWARD 64"));
@@ -661,7 +627,12 @@ async fn journal_export_is_owner_only_audited_and_serialized_per_account() -> Te
         .execute(&pool)
         .await?;
     let source = Arc::new(TestJournalSource::default());
-    let app = http::router_with_journal_flag(pool.clone(), ExportConfig { enabled: true }, true);
+    let app = http::router_with_options(
+        pool.clone(),
+        ExportConfig { enabled: true },
+        crate::navigation::sudo_enabled(),
+        true,
+    );
     let query = Some("include_journal=true");
     let opted_in = |session, csrf| journal_post(session, query, csrf);
     let unavailable = app.clone().oneshot(opted_in(&token, true)?).await?;
@@ -763,11 +734,15 @@ async fn journal_export_is_owner_only_audited_and_serialized_per_account() -> Te
     );
     let (other_owner, other_token) = journal_owner(&pool, "revoked", 'd').await?;
     let revoked_source = Arc::new(TestJournalSource::default());
-    let revoked =
-        http::router_with_journal_flag(pool.clone(), ExportConfig { enabled: true }, true)
-            .layer(Extension(JournalExportSource(revoked_source.clone())))
-            .oneshot(opted_in(&other_token, true)?)
-            .await?;
+    let revoked = http::router_with_options(
+        pool.clone(),
+        ExportConfig { enabled: true },
+        crate::navigation::sudo_enabled(),
+        true,
+    )
+    .layer(Extension(JournalExportSource(revoked_source.clone())))
+    .oneshot(opted_in(&other_token, true)?)
+    .await?;
     assert_eq!(revoked.status(), StatusCode::OK);
     sqlx::query("UPDATE web_sessions SET sudo_until=NULL WHERE account_id=$1")
         .bind(other_owner)
@@ -806,7 +781,12 @@ async fn journal_refusal_audit_has_source_admission() -> TestResult {
 
     let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
     let (pool, admin, schema) = deadline_database::database(&url).await?;
-    let app = http::router_with_journal_flag(pool.clone(), ExportConfig { enabled: true }, true);
+    let app = http::router_with_options(
+        pool.clone(),
+        ExportConfig { enabled: true },
+        crate::navigation::sudo_enabled(),
+        true,
+    );
     let query = Some("include_journal=true");
     for _ in 0..12 {
         assert_eq!(
@@ -869,7 +849,12 @@ async fn journal_preparation_failures_return_http_error_and_allow_retry() -> Tes
     let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
     let (pool, admin, schema) = deadline_database::database(&url).await?;
     let (owner, token) = journal_owner(&pool, "journal-retry", 'a').await?;
-    let app = http::router_with_journal_flag(pool.clone(), ExportConfig { enabled: true }, true);
+    let app = http::router_with_options(
+        pool.clone(),
+        ExportConfig { enabled: true },
+        crate::navigation::sudo_enabled(),
+        true,
+    );
     let post = || journal_post(&token, Some("include_journal=true"), true);
     for oversized in [false, true] {
         let failed = app

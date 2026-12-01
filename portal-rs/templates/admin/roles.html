@@ -1,9 +1,9 @@
 {% macro role_reason(id) %}<div class="op-field"><label for="{{ id }}">{{ reason_label }}</label><select class="op-input" id="{{ id }}" name="reason"><option value=""></option><option value="role_assignment">{{ reason_assignment }}</option></select></div>{% endmacro %}
 <!doctype html>
 <html lang="{{ lang }}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ title }}</title><link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"></head>
-<body class="op-theme"><main class="op-panel op-stack"><h1>{{ title }}</h1><nav class="op-tabs" aria-label="{{ title }}">
-{% if players %}<a href="/admin/players">{{ players_label }}</a>{% endif %}
-{% if manage %}<a href="/admin/roles">{{ roles_label }}</a>{% endif %}
+<body class="op-theme"><main class="op-panel op-stack"><h1>{{ title }}</h1>{% let panel_links = navigation %}{% let panel_label = title %}{% let panel_name = "admin" %}{% include "components/panel-navigation.html" %}<nav class="op-tabs" aria-label="{{ title }}">
+{% if players && !self.has_panel_link("/admin/players") %}<a href="/admin/players">{{ players_label }}</a>{% endif %}
+{% if manage && !self.has_panel_link("/admin/roles") %}<a href="/admin/roles">{{ roles_label }}</a>{% endif %}
 {% for (href, label) in section_links %}<a href="{{ href }}">{{ label }}</a>{% endfor %}
 {% if moderate_reports %}<a href="/admin/moderation/reports">{{ reports_label }}</a>{% endif %}
 {% if let Some(label) = mail_link %}<a href="/admin/mail-outbox">{{ label }}</a>{% endif %}
@@ -86,6 +86,7 @@
 <button class="op-button" name="action" value="create">{% if lang == "pl" %}Utwórz rolę{% else %}Create role{% endif %}</button>
 </form>
 {% if can_grant %}
+<p><a href="/{{ lang }}/admin/roles/confirm">{{ step_up_label }}</a></p>
 <form method="post" action="/admin/roles" class="op-stack">
 <input type="hidden" name="_csrf" value="{{ csrf }}">
 <label for="grant-role-key">{% if lang == "pl" %}Klucz nowej roli z prawem nadawania ról{% else %}New role key with role-grant authority{% endif %}</label>

@@ -195,6 +195,8 @@ pub enum SudoReturn {
     Closure,
     #[serde(rename = "native-devices")]
     NativeDevices,
+    #[serde(rename = "roles")]
+    StaffRoles,
 }
 
 impl SudoReturn {
@@ -204,6 +206,7 @@ impl SudoReturn {
             Self::Export => "account/privacy/export",
             Self::Closure => "account/privacy/delete",
             Self::NativeDevices => "account/security/native-devices",
+            Self::StaffRoles => return "/admin/roles".into(),
         };
         format!("/{lang}/{path}")
     }
@@ -214,41 +217,15 @@ impl SudoReturn {
             Self::Export => "?return_to=export",
             Self::Closure => "?return_to=closure",
             Self::NativeDevices => "?return_to=native-devices",
+            Self::StaffRoles => "?return_to=roles",
         }
     }
 
     pub fn sudo_path(self, lang: &str) -> String {
-        format!("/{lang}/account/sudo{}", self.query())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sudo_return_targets_are_localized() {
-        assert_eq!(SudoReturn::default().path("pl"), "/pl/account/security");
-        assert_eq!(SudoReturn::Export.path("en"), "/en/account/privacy/export");
-        assert_eq!(SudoReturn::Closure.path("pl"), "/pl/account/privacy/delete");
-    }
-
-    #[test]
-    fn sudo_return_targets_accept_only_named_actions() {
-        use serde::Deserialize;
-        use serde::de::value::{Error, StrDeserializer};
-        let parse = |value| SudoReturn::deserialize(StrDeserializer::<Error>::new(value));
-        assert!(matches!(parse("export"), Ok(SudoReturn::Export)));
-        assert!(matches!(parse("closure"), Ok(SudoReturn::Closure)));
-        for value in [
-            "",
-            "unknown",
-            "/account",
-            "//example.invalid",
-            "https://example.invalid",
-        ] {
-            assert!(parse(value).is_err());
+        if matches!(self, Self::StaffRoles) {
+            return format!("/{lang}/admin/roles/confirm");
         }
+        format!("/{lang}/account/sudo{}", self.query())
     }
 }
 
@@ -279,5 +256,35 @@ pub fn register_identity_panel(registry: &mut oteryn_ui::panels::Registry) {
                 permission: Permission::AccountOwner,
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sudo_return_targets_are_localized() {
+        assert_eq!(SudoReturn::default().path("pl"), "/pl/account/security");
+        assert_eq!(SudoReturn::Export.path("en"), "/en/account/privacy/export");
+        assert_eq!(SudoReturn::Closure.path("pl"), "/pl/account/privacy/delete");
+    }
+
+    #[test]
+    fn sudo_return_targets_accept_only_named_actions() {
+        use serde::Deserialize;
+        use serde::de::value::{Error, StrDeserializer};
+        let parse = |value| SudoReturn::deserialize(StrDeserializer::<Error>::new(value));
+        assert!(matches!(parse("export"), Ok(SudoReturn::Export)));
+        assert!(matches!(parse("closure"), Ok(SudoReturn::Closure)));
+        for value in [
+            "",
+            "unknown",
+            "/account",
+            "//example.invalid",
+            "https://example.invalid",
+        ] {
+            assert!(parse(value).is_err());
+        }
     }
 }

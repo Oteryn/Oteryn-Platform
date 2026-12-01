@@ -930,8 +930,11 @@ mod tests {
                 let header = ShellHeader { chrome: &chrome }.render()?;
                 assert_eq!(header.contains("class=\"account-overview\""), enabled);
                 assert_eq!(header.contains("href=\"/account\""), enabled);
+                assert!(header.contains("class=\"om-fallback-account\""));
                 if !enabled {
-                    assert!(header.contains("href=\"#podglad-konta\" data-account-link"));
+                    assert!(!header.contains("href=\"#podglad-konta\" data-account-link"));
+                    let home = Home::new(&chrome, &HomeData::default()).render()?;
+                    assert!(home.contains("href=\"#podglad-konta\" data-account-link"));
                 }
                 assert!(header.contains(&format!("href=\"/{lang}/password/change\"")));
                 assert!(header.contains("id=\"podglad-konta\""));

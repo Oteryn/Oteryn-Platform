@@ -773,7 +773,7 @@ async fn upload(
     if let Some((key, fingerprint)) = &fingerprint
         && let Some(previous) = upload_receipt(&mut *tx, context.account, *key).await?
     {
-        if previous.as_slice() != fingerprint.as_slice() {
+        if previous[..] != fingerprint[..] {
             return Err(StatusCode::CONFLICT);
         }
         tx.commit().await.map_err(unavailable)?;
@@ -790,7 +790,7 @@ async fn upload(
         .bind(processed.thumbnail.as_ref().map(|b| Sha256::digest(b).to_vec())).bind(name).execute(&mut *tx).await.map_err(unavailable)?;
     if let Some((key, fingerprint)) = fingerprint {
         sqlx::query("INSERT INTO editorial_media_upload_receipts(account_id, upload_key, fingerprint) VALUES($1,$2,$3)")
-            .bind(context.account).bind(key).bind(fingerprint.as_slice())
+            .bind(context.account).bind(key).bind(&fingerprint[..])
             .execute(&mut *tx).await.map_err(unavailable)?;
     }
     record(&mut tx, context, id, "editorial_media.uploaded").await?;

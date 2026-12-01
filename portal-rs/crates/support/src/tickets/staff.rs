@@ -1,8 +1,8 @@
 //! Production staff queue adapter. Domain writes share the admin authorization/audit transaction.
 use super::*;
 use oteryn_admin::support::{
-    Area, Backend, Command, EnforcementDetails, Error as StaffError, Message as StaffMessage,
-    Record,
+    Area, Backend, Command, Details, EnforcementDetails, Error as StaffError,
+    Message as StaffMessage, Record, TicketFilter,
 };
 use sqlx::Row;
 
@@ -107,16 +107,6 @@ pub fn configured_staff_router(
 ) -> std::result::Result<axum::Router, Box<dyn std::error::Error>> {
     configured_staff_router_from(pool, &|key| std::env::var(key).ok())
 }
-/// Wire game-backed appeal decisions to the same validated exchange as the GM panel.
-pub fn configured_staff_router_with_game(
-    pool: PgPool,
-    profiles: crate::sanctions::enforcement::Profiles,
-) -> std::result::Result<axum::Router, Box<dyn std::error::Error>> {
-    let lookup = |key: &str| std::env::var(key).ok();
-    let mut backend = StaffSupport::configured_from(pool.clone(), &lookup)?;
-    backend.sanctions = backend.sanctions.with_game_enforcement(profiles);
-    oteryn_admin::support::web::configured_router_from(pool, backend, &lookup)
-}
 /// [`configured_staff_router`] reading its configuration through `lookup`.
 pub fn configured_staff_router_from(
     pool: PgPool,
@@ -146,7 +136,7 @@ pub(crate) fn configured_support_router_from(
         && oteryn_identity::mfa::challenge_enabled(lookup)
         && oteryn_identity::mfa::Mfa::configured_from(pool.clone(), lookup).is_ok();
     let routes = oteryn_admin::support::web::configured_router_from(pool.clone(), staff, lookup)?;
-    Ok(routes.merge(crate::appeals::web::router(pool, origin, submissions)))
+    Ok(routes.merge(crate::appeals::panel_web::router(pool, origin, submissions)))
 }
 
 impl Backend for StaffSupport {
@@ -169,7 +159,9 @@ impl Backend for StaffSupport {
                     .map_err(|_| StaffError::Unavailable)?
                     .ok_or(StaffError::NotFound)?
             }
-            Command::Moderate { .. } => {
+            Command::Moderate { .. }
+            | Command::VerifyReportTarget { .. }
+            | Command::LinkSanction { .. } => {
                 let (owner, report_type): (Uuid, String) = sqlx::query_as(
                     "SELECT q.reporter_account_id,q.report_type FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas' WHERE q.id=$1 AND ($2 OR p.forum_post_id IS NOT NULL)",
                 )
@@ -207,7 +199,11 @@ impl Backend for StaffSupport {
             Command::Moderate { .. } if atlas_report => {
                 "SELECT id FROM atlas_map_reports WHERE id=$1 FOR UPDATE"
             }
-            Command::Moderate { .. } => "SELECT id FROM player_reports WHERE id=$1 FOR UPDATE",
+            Command::Moderate { .. }
+            | Command::VerifyReportTarget { .. }
+            | Command::LinkSanction { .. } => {
+                "SELECT id FROM player_reports WHERE id=$1 FOR UPDATE"
+            }
             Command::Sanction { create: true, .. } => {
                 "SELECT id FROM sanctions WHERE false AND id=$1 FOR UPDATE"
             }
@@ -286,7 +282,7 @@ impl Backend for StaffSupport {
         self.available(area)?;
         let query = match area {
             Area::Tickets => {
-                "SELECT id,lock_version,subject,status,NULL::text FROM tickets ORDER BY last_message_at DESC,id DESC LIMIT 30 OFFSET $1"
+                "SELECT id,lock_version,subject,status,NULL::text FROM tickets WHERE ($2 = '' OR status=$2) AND ($3 = '' OR category=$3) ORDER BY last_message_at DESC,id DESC LIMIT 30 OFFSET $1"
             }
             Area::Reports => {
                 "SELECT q.id,q.lock_version,q.target_reference,q.status,NULL::text FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas' WHERE ($2 OR p.forum_post_id IS NOT NULL) ORDER BY q.created_at DESC,q.id DESC LIMIT 30 OFFSET $1"
@@ -299,10 +295,10 @@ impl Backend for StaffSupport {
         };
         let rows_query =
             sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(i64::from(page.saturating_sub(1)) * 30);
-        let rows_query = if area == Area::Reports {
-            rows_query.bind(self.reports_enabled)
-        } else {
-            rows_query
+        let rows_query = match area {
+            Area::Reports => rows_query.bind(self.reports_enabled),
+            Area::Tickets => rows_query.bind(&filter.status).bind(&filter.category),
+            Area::Enforcement => rows_query,
         };
         let rows: Vec<(Uuid, i64, String, String, Option<String>)> = rows_query
             .fetch_all(&self.pool)
@@ -334,8 +330,9 @@ impl Backend for StaffSupport {
                 "SELECT assigned_to,NULL::uuid,false FROM tickets WHERE id=$1 AND lock_version=$2"
             }
             Area::Reports => {
-                "SELECT sanction_id,verified_target_account_id,report_type='player'
-                 FROM player_reports WHERE id=$1 AND lock_version=$2"
+                "SELECT p.sanction_id,p.verified_target_account_id,q.report_type='player'
+                 FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas'
+                 WHERE q.id=$1 AND q.lock_version=$2"
             }
             Area::Enforcement => return Ok(Details::default()),
         };
@@ -416,23 +413,6 @@ impl Backend for StaffSupport {
             .await
             .map_err(|_| StaffError::Unavailable)?
             .ok_or(StaffError::NotFound)?;
-        let platform_status = row.try_get("status").map_err(|_| StaffError::Unavailable)?;
-        let character = if area == Area::Enforcement {
-            row.try_get::<Option<String>, _>("enforcement_profile")
-                .map_err(|_| StaffError::Unavailable)?
-        } else {
-            None
-        };
-        let (status, character_enforcement) = if let Some(profile) = character {
-            let (status, state) =
-                crate::sanctions::enforcement::moderation_state(&self.pool, id, &profile)
-                    .await
-                    .map_err(|_| StaffError::Unavailable)?
-                    .ok_or(StaffError::Unavailable)?;
-            (status, Some(state))
-        } else {
-            (platform_status, None)
-        };
         let decode = || -> std::result::Result<Record, sqlx::Error> {
             let mut messages = vec![];
             for (column, internal) in [

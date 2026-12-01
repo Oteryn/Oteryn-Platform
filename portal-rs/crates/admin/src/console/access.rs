@@ -617,16 +617,6 @@ pub(crate) fn language(value: Option<&str>) -> Result<&'static str, Error> {
         _ => Err(Error::BadInput),
     }
 }
-pub(super) fn request_language(
-    value: Option<&str>,
-    headers: &axum::http::HeaderMap,
-) -> Result<&'static str, Error> {
-    match value {
-        Some(value) => language(Some(value)),
-        None => Ok(oteryn_web::negotiate(headers).code()),
-    }
-}
-
 pub(crate) fn tr(lang: &str, key: &str) -> String {
     super::locale::message(lang, key, None, true).unwrap_or_default()
 }
@@ -642,6 +632,7 @@ pub(crate) struct Page {
     pub source: String,
     pub sections: Vec<Section>,
     pub audit_diff: Option<super::audit::DiffLabels>,
+
     pub players: String,
     pub audit: String,
     pub access: String,
@@ -687,6 +678,7 @@ impl Page {
             source: tr(lang, "source"),
             sections: vec![],
             audit_diff: None,
+
             players: tr(lang, "players"),
             audit: tr(lang, "audit"),
             access: tr(lang, "access"),

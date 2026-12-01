@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
-use crate::rbac::{AccountState, AccountStateUnavailable, SessionProof};
+use crate::rbac::{AccountState, AccountStateUnavailable};
 use sha2::{Digest, Sha256};
 #[test]
 fn transitions_success_refusal_and_bad_input() {
@@ -544,7 +544,6 @@ async fn character_enforcement_requests(pool: &PgPool, actor: Uuid) {
         body::Body,
         http::{Request, StatusCode},
     };
-    use sha2::{Digest, Sha256};
     use tower::ServiceExt;
 
     sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'unused','active','en',now())")

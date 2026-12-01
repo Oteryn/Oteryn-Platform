@@ -1038,7 +1038,7 @@ async fn browser_appeals(
 
     let host = "staff.test";
     let origin = format!("https://{host}");
-    let player_app = crate::appeals::web::router(pool.clone(), &origin, true);
+    let player_app = crate::appeals::panel_web::router(pool.clone(), &origin, true);
     let bearer = oteryn_identity::mfa::random_token()?;
     sqlx::query("INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token,authorization_generation) VALUES($1,$2,now()+interval '1 hour',now()+interval '1 hour','test',$3,(SELECT native_security_generation FROM accounts WHERE id=$2))")
         .bind(oteryn_identity::mfa::digest(&bearer)).bind(owner).bind(csrf).execute(pool).await?;
@@ -1360,7 +1360,7 @@ async fn browser_appeals(
         session_lock.rollback().await?;
     }
 
-    let chrome_app = crate::appeals::web::with_browser_deadline(player_app.clone().layer(
+    let chrome_app = crate::appeals::with_browser_deadline(player_app.clone().layer(
         axum::middleware::from_fn_with_state(
             oteryn_web::chrome::Shell {
                 registry: oteryn_ui::Registry::default(),

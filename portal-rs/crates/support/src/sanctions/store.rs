@@ -543,18 +543,6 @@ impl Service {
     }
 }
 
-#[derive(sqlx::FromRow)]
-struct StaffSanction {
-    status: String,
-    lock_version: i64,
-    account_id: Uuid,
-    category: String,
-    effective_at_ms: i64,
-    expires_at_ms: Option<i64>,
-    public_reason: String,
-    moderator_notes: Option<String>,
-}
-
 fn text_digest(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
@@ -723,9 +711,11 @@ impl Service {
                     }
                     if version != 1
                         || status != "active"
-                        || !oteryn_admin::support::valid_sanction_duration(
-                            expires_at - effective_at,
-                        )
+                        || expires_at.is_some_and(|expires| {
+                            !oteryn_admin::support::valid_sanction_duration(
+                                expires.saturating_sub(*effective_at),
+                            )
+                        })
                     {
                         return Err(StaffError::Invalid);
                     }
@@ -799,16 +789,6 @@ impl Service {
                     &row.status
                 };
                 sqlx::query("UPDATE sanctions SET status=$2,lock_version=lock_version+1,updated_at=clock_timestamp() WHERE id=$1").bind(id).bind(next).execute(&mut **tx).await.map_err(|_|StaffError::Unavailable)?;
-                if let Some(command) = game_revoke {
-                    super::enforcement::publish_appeal_revoke(
-                        tx,
-                        actor,
-                        command,
-                        self.game_enforcement,
-                    )
-                    .await?;
-                    game_revoke_requested = true;
-                }
                 next.to_owned()
             }
             _ => return Err(StaffError::Invalid),

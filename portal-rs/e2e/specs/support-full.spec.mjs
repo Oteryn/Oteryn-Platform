@@ -253,14 +253,19 @@ test('moderator creates sanctions, revokes them, and adjudicates requested appea
           a.moderator_notes, a.effective_at, a.expires_at]);
         await expect(staff.locator('main h1')).toHaveText(lang === 'pl' ? 'Pomoc i moderacja' : 'Support and moderation');
         await expect(sanction.locator('button')).toHaveText(a.create);
-        for (const option of ['warning', 'restriction', 'suspension', 'active', 'expired', 'revoked']) {
+        for (const option of ['warning', 'restriction', 'suspension', 'active']) {
           await expect(sanction.locator(`option[value=${option}]`)).toHaveText(a[option]);
         }
+        // New sanctions start active. The terminal states are available only for an existing sanction.
+        await expect(sanction.locator('select[name=status] option')).toHaveCount(1);
         await submitForm(sanction, values, { bad: { expires_at: values.effective_at } });
         await expect(staff).toHaveURL(new RegExp(`${enforcement}/[a-f0-9-]+$`));
         const id = recordId(staff);
         await expect(staff.locator('main > p').first()).toHaveText(a.active);
         await expect(sanction.locator('button')).toHaveText(a.sanction);
+        for (const option of ['expired', 'revoked']) {
+          await expect(sanction.locator(`option[value=${option}]`)).toHaveText(a[option]);
+        }
         await open(staff, enforcement);
         await staff.getByRole('link', { name: values.public_reason }).click();
         await expect(staff).toHaveURL(new RegExp(`${enforcement}/${id}$`));

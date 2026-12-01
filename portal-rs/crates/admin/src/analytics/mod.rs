@@ -233,19 +233,7 @@ pub fn configured_router(pool: sqlx::PgPool) -> Result<Router, Box<dyn std::erro
             let _ = store::purge(&maintenance, now()).await;
         }
     });
-    let bindings = match std::env::var("OTERYN_ADMIN_ANALYTICS_PEER_SAN") {
-        Ok(san) if san == "game-admin-analytics" => vec![guard::Binding {
-            identity: guard::Identity::san(&san)?,
-            group: "game-admin-analytics".into(),
-        }],
-        Ok(_) => return Err(Box::new(guard::ConfigError)),
-        Err(_) => Vec::new(),
-    };
-    let internal = router(
-        pool.clone(),
-        config.clone(),
-        Arc::new(IdentityMap::new(bindings)?),
-    );
+    let internal = router(pool.clone(), config.clone(), Arc::new(identities));
     let presentation = web::configured_router(pool.clone(), config)?;
     audit_retention::start(pool);
     Ok(internal.merge(presentation))

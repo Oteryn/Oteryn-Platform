@@ -191,7 +191,9 @@ impl IntoResponse for Failure {
                     Error::Invalid => "invalid",
                     Error::Conflict => "conflict",
                     Error::Disabled | Error::NotFound => "missing",
-                    Error::Database(_) => "unavailable",
+                    Error::SessionRevoked => "invalid",
+                    Error::SanctionInactive => "conflict",
+                    Error::Deadline | Error::AuditUnavailable | Error::Database(_) => "unavailable",
                 };
                 failure_page(
                     locale,

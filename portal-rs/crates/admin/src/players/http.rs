@@ -153,6 +153,21 @@ struct Page {
     add_note: String,
     note_submission: Uuid,
     support_reason: String,
+    request_email: String,
+    email_help: String,
+    email_label: String,
+    email_pending_label: String,
+    save_status: String,
+    suspended: String,
+    active: String,
+    save_flag: String,
+    review_flag: String,
+    pending_email: bool,
+    needs_review: bool,
+    email_edit: bool,
+    status_edit: bool,
+    flag_edit: bool,
+    account_status: String,
     logout: String,
     reason: String,
     reset: String,
@@ -255,6 +270,21 @@ impl Page {
             csrf: String::new(),
             add_note: text(lang, "add-note"),
             note_submission: Uuid::now_v7(),
+            request_email: text(lang, "request-email"),
+            email_help: text(lang, "email-help"),
+            email_label: text(lang, "new-email"),
+            email_pending_label: text(lang, "email-pending"),
+            save_status: text(lang, "save-status"),
+            suspended: text(lang, "status-suspended"),
+            active: text(lang, "status-active"),
+            save_flag: text(lang, "save-flag"),
+            review_flag: text(lang, "review-flag"),
+            pending_email: false,
+            needs_review: false,
+            email_edit: false,
+            status_edit: false,
+            flag_edit: false,
+            account_status: String::new(),
             support_reason: text(lang, "support-reason"),
             logout: text(lang, "logout"),
             reason: text(lang, "reason"),
@@ -376,6 +406,42 @@ async fn detail<A: AccountStateReader, I: Accounts>(
             "edit-unchanged"
         });
     }
+    if std::env::var("OTERYN_ADMIN_CONSOLE").as_deref() == Ok("true")
+        && s.check(context, Permission::ViewAudit).await.is_ok()
+    {
+        page.audit_label = Some(text(page.lang, "audit"));
+    }
+    page.account_status = account.status.clone();
+    page.flag_edit = can_edit(&s, context, edits::Field::Flag).await?;
+    page.status_edit = s.edits.status
+        && account.email_verified
+        && matches!(account.status.as_str(), "active" | "suspended")
+        && can_edit(&s, context, edits::Field::Status).await?;
+    page.email_edit = s.edits.email_origin.is_some()
+        && account.email_verified
+        && account.status == "active"
+        && can_edit(&s, context, edits::Field::Email).await?;
+    if page.flag_edit || page.status_edit || page.email_edit {
+        let protected = edits::target_state(&mut *s.pool.acquire().await?, id)
+            .await?
+            .is_none_or(|(_, _, protected)| protected);
+        page.flag_edit &= !protected;
+        page.status_edit &= !protected && id != context.account;
+        page.email_edit &= !protected && id != context.account;
+    }
+    if page.flag_edit {
+        page.needs_review = edits::needs_review(&mut *s.pool.acquire().await?, id).await?;
+    }
+    if page.email_edit {
+        page.pending_email = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM account_email_changes WHERE account_id=$1
+             AND initiated_by_staff AND applied_at IS NULL AND cancelled_at IS NULL
+             AND reverted_at IS NULL AND expires_at>clock_timestamp())",
+        )
+        .bind(id)
+        .fetch_one(&s.pool)
+        .await?;
+    }
     account.status = text(page.lang, &format!("status-{}", account.status));
     page.account = Some(account);
     page.can_kick = s.can_kick(context, id).await?;
@@ -456,6 +522,58 @@ async fn change<A: AccountStateReader, I: Accounts>(
     Form(form): Form<Action>,
 ) -> Result<Response, Error> {
     let mut location = format!("/admin/players/{id}");
+    if form.action == "note" && form.submission.is_none() {
+        s.note(context, id, &form.body).await?;
+        return Ok(Redirect::to(&location).into_response());
+    }
+    if let Some(field) = edits::Field::parse(&form.action) {
+        let view_authority = authority.clone();
+        let result = staff_actions::run(
+            &s.pool,
+            staff_actions::Guard {
+                actor: context,
+                authority: &authority,
+                csrf: csrf.map(|Extension(proof)| proof),
+            },
+            staff_actions::Action {
+                permission: field.permission(),
+                reason: &form.reason,
+                reason_codes: &[staff_actions::ACCOUNT_REASON],
+                step_up: staff_actions::StepUp::SessionMfa,
+            },
+            || {
+                if id.is_nil() {
+                    return Err(staff_actions::Error::Invalid);
+                }
+                Ok((
+                    vec![id],
+                    field.validate(&form.body, &s.edits, form.submission)?,
+                ))
+            },
+            move |db, edit| {
+                Box::pin(async move {
+                    use crate::rbac::MutationCheck;
+                    view_authority
+                        .check(db, context, Permission::ManageSupportTickets)
+                        .await?;
+                    edit.apply(db, context.account, id).await
+                })
+            },
+        )
+        .await;
+        let response = match result {
+            Ok(()) => Redirect::to(&location).into_response(),
+            Err(error) => {
+                let fallback = oteryn_ui::Registry::default().chrome(
+                    language(&headers),
+                    &location,
+                    oteryn_ui::Account::Anonymous,
+                );
+                error.response(chrome.as_ref().map_or(&fallback, |Extension(value)| value))
+            }
+        };
+        return Ok(response);
+    }
     if let Some(key) = form.action.strip_prefix("edit-") {
         let field = Field::ALL
             .into_iter()

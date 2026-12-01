@@ -157,8 +157,8 @@ pub fn mail_text(locale: &str, expires_at: OffsetDateTime) -> (String, String) {
         ),
     );
     (
-        crate::web::text(locale, "invite-mail-subject"),
-        crate::web::text_with_args(locale, "invite-mail-body", Some(&args)),
+        crate::web::text(locale, "staff-invite-mail-subject"),
+        crate::web::text_with_args(locale, "staff-invite-mail-body", Some(&args)),
     )
 }
 

@@ -8,10 +8,6 @@ use crate::{
         CheckContext, Error, Permission,
         privileged_grants::{self, PendingGrant},
     },
-    support::{
-        Area,
-        web::{REPORTS_FLAG, REPORTS_PATH},
-    },
 };
 use askama::Template;
 use axum::{
@@ -800,28 +796,6 @@ async fn session_proof(
     })
 }
 
-#[derive(Template)]
-#[template(
-    source = r#"<html lang="{{ lang }}"><meta name="viewport" content="width=device-width, initial-scale=1"><main><h1>{{ message }}</h1></main></html>"#,
-    ext = "html"
-)]
-struct MfaRefusal<'a> {
-    lang: &'a str,
-    message: String,
-}
-
-fn mfa_refusal(lang: &str) -> Response {
-    match (MfaRefusal {
-        lang,
-        message: text(lang, "mfa"),
-    })
-    .render()
-    {
-        Ok(html) => (StatusCode::FORBIDDEN, axum::response::Html(html)).into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
-}
-
 /// Presentation check for the shared account menu.
 pub fn configured_dashboard_link(
     pool: PgPool,
@@ -1029,6 +1003,10 @@ struct Page {
     translations: fluent_bundle::FluentBundle<fluent_bundle::FluentResource>,
 }
 impl Page {
+    fn has_panel_link(&self, href: &str) -> bool {
+        self.navigation.iter().any(|link| link.url == href)
+    }
+
     fn text(&self, key: &str) -> String {
         message(&self.translations, key)
     }
@@ -1345,6 +1323,60 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         },
         None => Vec::new(),
     };
+    let mut registry = panels::Registry::default();
+    for &(route, label, permission, flag) in crate::rbac::ADMIN_PANEL_SECTIONS {
+        registry.register(
+            flag.is_none_or(|key| std::env::var(key).as_deref() == Ok("true"))
+                && s.auth.check(context, permission).await.is_ok(),
+            panels::Entry {
+                panel: PanelKind::Admin,
+                route,
+                label,
+                permission: panels::Permission::Staff(permission.as_str()),
+            },
+        );
+    }
+    if std::env::var("OTERYN_ADMIN_ANALYTICS_PRESENT").as_deref() == Ok("true") {
+        let analytics_auth = crate::analytics::web::view_authorizer(
+            s.pool.clone(),
+            PortalIdentity::configured(s.pool.clone()),
+            true,
+        );
+        if let Some(permission) =
+            crate::analytics::web::view_permission(&analytics_auth, context).await
+        {
+            registry.register(
+                true,
+                panels::Entry {
+                    panel: PanelKind::Admin,
+                    route: crate::analytics::web::OVERVIEW_ROUTE,
+                    label: "ops-analytics",
+                    permission: panels::Permission::Staff(permission.as_str()),
+                },
+            );
+        }
+    }
+    if std::env::var("OTERYN_ADMIN_CONSOLE").as_deref() == Ok("true") {
+        let game_auth = Authorizer::new(s.pool.clone(), PortalIdentity::configured(s.pool.clone()))
+            .with_game_flags(crate::rbac::GamePermissionFlags {
+                enabled: true,
+                deploy: false,
+            });
+        for &(_, _, permission, _) in crate::rbac::GM_PANEL_SECTIONS {
+            if game_auth.check(context, permission).await.is_ok() {
+                registry.register(
+                    true,
+                    panels::Entry {
+                        panel: PanelKind::Admin,
+                        route: PanelKind::Gm.root(),
+                        label: PanelKind::Gm.label(),
+                        permission: panels::Permission::Staff(permission.as_str()),
+                    },
+                );
+                break;
+            }
+        }
+    }
     let can_grant = s.grant_confirmation
         && manage
         && s.auth.check(context, Permission::GrantRoles).await.is_ok();
@@ -1375,7 +1407,7 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         reason_assignment: tr("role-reason-assignment"),
         reason_label: tr("role-reason"),
         step_up_label: tr("role-step-up"),
-        navigation: Vec::new(),
+        navigation: registry.links(PanelKind::Admin, lang, |_| true),
         errors_label,
         client_build_link,
         world_daily_link,
@@ -1495,9 +1527,11 @@ struct RoleForm {
 async fn change<I: StaffSession, A: AccountStateReader + 'static>(
     State(s): State<Arc<Panel<I, A>>>,
     Extension(context): Extension<CheckContext>,
-    grant_flag: Option<Extension<PrivilegedGrantsEnabled>>,
-    Extension(authority): Extension<crate::rbac::MutationAuthorization>,
-    csrf: Option<Extension<oteryn_web::csrf::Verified>>,
+    (grant_flag, Extension(authority), csrf): (
+        Option<Extension<PrivilegedGrantsEnabled>>,
+        Extension<crate::rbac::MutationAuthorization>,
+        Option<Extension<oteryn_web::csrf::Verified>>,
+    ),
     chrome: Option<Extension<oteryn_ui::Chrome>>,
     headers: axum::http::HeaderMap,
     form: Result<Form<RoleForm>, axum::extract::rejection::FormRejection>,

@@ -70,7 +70,6 @@ platform-local = Platform only · Not enforced in Game
 game-pending = Awaiting Game confirmation
 game-confirmed = Decision confirmed by Game
 game-rejected = Game rejected the command
-create = Create temporary sanction
 tickets-title = Ticket queue
 reports-title = Player reports
 sanctions-title = Platform sanctions
@@ -78,7 +77,6 @@ previous = Previous page
 filter = Filter tickets
 all = All
 account = Account
-character = Character
 technical = Technical
 payment = Payment
 other = Other
@@ -108,12 +106,9 @@ report-evidence = Report evidence
 escalate-report = Escalate for review
 dismiss-report = Dismiss report
 
-tickets = Support tickets
 
 moderator_reason = Private reason
 
 
 enforcement-profile = Character restriction
-platform-decision = Platform decision
 game-request = Latest Game request
-game-confirmed = Last confirmed Game state

@@ -647,16 +647,6 @@ impl oteryn_admin::rbac::AccountStateReader for Staff {
     }
 }
 fn test_app(pool: PgPool, actor: Uuid) -> Router {
-    let staff = oteryn_admin::web::configured_staff_preflight_from(
-        pool.clone(),
-        Permission::ManageMedia,
-        &|key| match key {
-            "OTERYN_ADMIN_PANEL" => Some("true".into()),
-            "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
-            _ => None,
-        },
-    )
-    .unwrap();
     oteryn_admin::web::guarded(
         admin_router(pool.clone()),
         pool,
@@ -668,7 +658,7 @@ fn test_app(pool: PgPool, actor: Uuid) -> Router {
         Staff(actor),
         Permission::ManageMedia,
     )
-    .layer(axum::middleware::from_fn_with_state(staff, multipart_csrf))
+    .layer(axum::middleware::from_fn(multipart_csrf))
     .layer(DefaultBodyLimit::max(MAX_BYTES + 16384))
 }
 async fn browser_lifecycle(pool: &PgPool) {
@@ -709,17 +699,17 @@ async fn browser_lifecycle(pool: &PgPool) {
         .split('"')
         .next()
         .unwrap();
-    let upload_body = |form_token: Option<&str>, alt: &str| {
+    let upload_body = |form_token: Option<&str>, alt: &str, mime: &str| {
         let mut body = Vec::new();
         if let Some(token) = form_token {
             body.extend_from_slice(format!("--boundary\r\nContent-Disposition: form-data; name=\"_csrf\"\r\n\r\n{token}\r\n").as_bytes());
         }
-        body.extend_from_slice(format!("--boundary\r\nContent-Disposition: form-data; name=\"alt_text\"\r\n\r\n{alt}\r\n--boundary\r\nContent-Disposition: form-data; name=\"image\"; filename=\"x.png\"\r\nContent-Type: image/png\r\n\r\n").as_bytes());
+        body.extend_from_slice(format!("--boundary\r\nContent-Disposition: form-data; name=\"alt_text\"\r\n\r\n{alt}\r\n--boundary\r\nContent-Disposition: form-data; name=\"image\"; filename=\"x.png\"\r\nContent-Type: {mime}\r\n\r\n").as_bytes());
         body.extend(fixture(ImageFormat::Png, 640, 160));
         body.extend_from_slice(b"\r\n--boundary--\r\n");
         body
     };
-    let make_upload = |token: &str, alt: &str, use_header: bool| {
+    let make_upload = |token: &str, alt: &str, use_header: bool, mime: &str| {
         let mut request = Request::post("/admin/media")
             .header("host", "staff.test")
             .header("origin", "https://staff.test")
@@ -732,10 +722,14 @@ async fn browser_lifecycle(pool: &PgPool) {
             request = request.header("x-csrf-token", token);
         }
         request
-            .body(Body::from(upload_body((!use_header).then_some(token), alt)))
+            .body(Body::from(upload_body(
+                (!use_header).then_some(token),
+                alt,
+                mime,
+            )))
             .unwrap()
     };
-    let make = |token, alt| make_upload(token, alt, false);
+    let make = |token, alt, mime| make_upload(token, alt, false, mime);
     assert_eq!(
         app.clone()
             .oneshot(make("wrong", "Image", "image/png"))
@@ -745,7 +739,7 @@ async fn browser_lifecycle(pool: &PgPool) {
         StatusCode::FORBIDDEN
     );
     for language in [oteryn_web::Language::Pl, oteryn_web::Language::En] {
-        let mut upload = make(csrf, " ");
+        let mut upload = make(csrf, " ", "image/png");
         upload
             .headers_mut()
             .insert(header::ACCEPT_LANGUAGE, language.code().parse().unwrap());
@@ -791,8 +785,8 @@ async fn browser_lifecycle(pool: &PgPool) {
             .status(),
         StatusCode::UNPROCESSABLE_ENTITY
     );
-    let header_upload = upload_body(None, "Incomplete header upload");
-    let form_upload = upload_body(Some(csrf), "Incomplete form upload");
+    let header_upload = upload_body(None, "Incomplete header upload", "image/png");
+    let form_upload = upload_body(Some(csrf), "Incomplete form upload", "image/png");
     assert_incomplete_upload_times_out(app.clone(), &cookie, Some(csrf), &header_upload).await;
     assert_incomplete_upload_times_out(app.clone(), &cookie, None, &form_upload).await;
     let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM media")
@@ -915,7 +909,7 @@ async fn browser_lifecycle(pool: &PgPool) {
     assert_eq!(audit_count, 1);
     assert_eq!(
         app.clone()
-            .oneshot(make_upload(csrf, "Header image", true))
+            .oneshot(make_upload(csrf, "Header image", true, "image/png"))
             .await
             .unwrap()
             .status(),

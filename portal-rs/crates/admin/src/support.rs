@@ -9,7 +9,6 @@ use crate::{
 };
 use oteryn_web::session::SessionMutationDeadline;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::{future::Future, num::NonZeroU16, pin::Pin};
 use uuid::Uuid;
@@ -243,12 +242,6 @@ impl Command {
         Ok(())
     }
 
-    fn creates_sanction(&self) -> bool {
-        matches!(
-            self,
-            Self::Sanction { create: true, .. } | Self::ApplySanction { .. }
-        )
-    }
     pub fn validate(&self) -> Result<(), Error> {
         let valid = match self {
             Self::AssignTicket { assignee } => assignee.is_none_or(|id| !id.is_nil()),

@@ -21,7 +21,17 @@ const APPEAL_DETAIL: &str = "/{lang}/support/appeals/{id}";
 
 /// Apply outside shared chrome so appeal POSTs use one budget from their first lookup.
 pub fn with_browser_deadline(app: Router) -> Router {
-    with_post_deadline(app, |path| path == APPEAL_DETAIL)
+    with_post_deadline(app, |path| {
+        if path == APPEAL_DETAIL {
+            return true;
+        }
+        let mut segments = path.trim_start_matches('/').split('/');
+        matches!(segments.next(), Some("en" | "pl"))
+            && segments.next() == Some("support")
+            && segments.next() == Some("appeals")
+            && segments.next().is_some_and(|id| !id.is_empty())
+            && segments.next().is_none()
+    })
 }
 
 pub(crate) fn router(pool: PgPool, origin: &str, submissions: bool) -> Router {
@@ -44,7 +54,7 @@ pub(crate) fn router(pool: PgPool, origin: &str, submissions: bool) -> Router {
         )
         .layer(Extension(Submissions(submissions)))
         .route_layer(middleware::from_fn(localize_refusal))
-        .layer(middleware::from_fn(crate::tickets::private))
+        .layer(middleware::from_fn(crate::tickets::private_headers))
         .with_state(pool)
 }
 
@@ -145,15 +155,29 @@ fn reauthenticate(lang: &str, path: &str) -> Response {
     refusal(lang, path, StatusCode::FORBIDDEN, Some(message))
 }
 
+struct Refusal(Box<Response>);
+
+impl From<Response> for Refusal {
+    fn from(response: Response) -> Self {
+        Self(Box::new(response))
+    }
+}
+
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        *self.0
+    }
+}
+
 async fn actor(
     pool: &PgPool,
     session: &BrowserSession,
     lang: &str,
     path: &str,
     deadline: Option<&SessionMutationDeadline>,
-) -> Result<(Uuid, Vec<u8>), Response> {
+) -> Result<(Uuid, Vec<u8>), Refusal> {
     if !matches!(lang, "en" | "pl") {
-        return Err(StatusCode::NOT_FOUND.into_response());
+        return Err(StatusCode::NOT_FOUND.into_response().into());
     }
     let id = session
         .account_id()
@@ -170,7 +194,7 @@ async fn actor(
     }
     .map_err(|_| refusal(lang, path, StatusCode::SERVICE_UNAVAILABLE, None))?;
     if expiry.is_none() {
-        return Err(reauthenticate(lang, path));
+        return Err(reauthenticate(lang, path).into());
     }
     Ok((id, hash))
 }
@@ -190,7 +214,7 @@ async fn index(
     Path(lang): Path<String>,
     Extension(session): Extension<BrowserSession>,
     Query(paging): Query<Paging>,
-) -> Result<Response, Response> {
+) -> Result<Response, Refusal> {
     let path = format!("/{lang}/support/appeals");
     let (actor, _) = actor(&pool, &session, &lang, &path, None).await?;
     let mut rows = player_entries(&pool, actor, None, i64::from(paging.page) * 20)
@@ -217,7 +241,7 @@ async fn detail(
     Path((lang, id)): Path<(String, Uuid)>,
     Extension(session): Extension<BrowserSession>,
     Extension(submissions): Extension<Submissions>,
-) -> Result<Response, Response> {
+) -> Result<Response, Refusal> {
     let path = format!("/{lang}/support/appeals/{id}");
     let (actor, _) = actor(&pool, &session, &lang, &path, None).await?;
     let mut rows = player_entries(&pool, actor, Some(id), 0)
@@ -261,7 +285,7 @@ async fn submit(
     peer: Option<ClientSource>,
     deadline: Option<Extension<SessionMutationDeadline>>,
     request: Request,
-) -> Result<Redirect, Response> {
+) -> Result<Redirect, Refusal> {
     let Path((lang, id)) = target.map_err(|rejection| {
         let path = request.uri().path();
         match path.split('/').nth(1) {
@@ -272,7 +296,7 @@ async fn submit(
     let language = match lang.as_str() {
         "pl" => Language::Pl,
         "en" => Language::En,
-        _ => return Err(StatusCode::NOT_FOUND.into_response()),
+        _ => return Err(StatusCode::NOT_FOUND.into_response().into()),
     };
     let path = format!("/{lang}/support/appeals/{id}");
     let error = |status| refusal(&lang, &path, status, None);

@@ -274,7 +274,6 @@ async fn page(
                 if !worlds.iter().any(|(registered, _)| registered == world));
         let selection = requested.ok().flatten().filter(|_| !invalid_filter);
 
-        let en = uri.path().starts_with("/en/");
         let mut page = Page {
             lang: if en { "en" } else { "pl" },
             labels: labels(en),
