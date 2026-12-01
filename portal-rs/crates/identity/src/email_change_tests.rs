@@ -222,12 +222,21 @@ async fn delivery_uses_frozen_recipients_and_clears_tokens() -> TestResult {
     };
     s.request(id, input(true, false)).await?;
     let (confirm, _) = tokens(&db.pool).await?;
-    s.confirm(&confirm).await?;
+    // Keep the old-address mail pending until the new address has taken effect.
+    sqlx::query("UPDATE account_email_change_mail SET next_attempt_at='infinity' WHERE recipient='old@example.invalid'")
+        .execute(&db.pool)
+        .await?;
     let sender = Arc::new(oteryn_notify::CaptureSender::default());
     let worker = Worker {
-        service: s,
+        service: s.clone(),
         sender: sender.clone(),
+        previous_origin: None,
     };
+    worker.tick().await.map_err(std::io::Error::other)?;
+    assert_eq!(s.confirm(&confirm).await?, Outcome::Changed);
+    sqlx::query("UPDATE account_email_change_mail SET next_attempt_at=now() WHERE recipient='old@example.invalid'")
+        .execute(&db.pool)
+        .await?;
     worker.tick().await.map_err(std::io::Error::other)?;
     worker.tick().await.map_err(std::io::Error::other)?;
     {
@@ -667,6 +676,7 @@ async fn email_change_mail_quarantines_invalid_links_and_retries_other_origins()
     let worker = super::mail::Worker {
         service,
         sender: sender.clone(),
+        previous_origin: None,
     };
     #[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
     struct MailState {
@@ -721,6 +731,333 @@ async fn email_change_mail_quarantines_invalid_links_and_retries_other_origins()
 }
 
 #[tokio::test]
+async fn worker_reconciles_mail_from_an_explicit_previous_origin() -> TestResult {
+    const TEST: &str =
+        "email_change::tests::worker_reconciles_mail_from_an_explicit_previous_origin";
+    const SCHEMA: &str = "PORTAL_TEST_EMAIL_CHANGE_RECONCILE_SCHEMA";
+    const PHASE: &str = "PORTAL_TEST_EMAIL_CHANGE_RECONCILE_PHASE";
+    const PREVIOUS: &str = "https://previous.example.invalid:8443";
+    const CURRENT: &str = "https://current.example.invalid";
+
+    #[derive(Debug, Default)]
+    struct RetryRevert(oteryn_notify::CaptureSender);
+    impl oteryn_notify::EmailSender for RetryRevert {
+        fn send<'a>(
+            &'a self,
+            email: &'a oteryn_notify::Email,
+        ) -> oteryn_notify::NotifyFuture<'a, ()> {
+            Box::pin(async move {
+                self.0.send(email).await?;
+                RejectOld.send(email).await
+            })
+        }
+    }
+
+    if let Ok(schema) = std::env::var(SCHEMA) {
+        let phase = std::env::var(PHASE)?;
+        let options = std::env::var("PORTAL_TEST_DATABASE_URL")?
+            .parse::<sqlx::postgres::PgConnectOptions>()?
+            .options([("search_path", schema)]);
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_with(options)
+            .await?;
+        let worker = Worker::configured(pool).map_err(std::io::Error::other);
+        match phase.as_str() {
+            "off" => assert!(worker?.is_none()),
+            "bad-config" => assert!(worker.is_err()),
+            "reconcile" | "retry" => {
+                let mut worker = worker?.ok_or("worker must be enabled")?;
+                if phase == "reconcile" {
+                    // Leave the old-address revert in SMTP backoff so a
+                    // restarted worker must use the durable rewritten URL.
+                    let sender = Arc::new(RetryRevert::default());
+                    worker.sender = sender.clone();
+                    oteryn_db::outbox::Cleanup::clean(&worker)
+                        .await
+                        .map_err(std::io::Error::other)?;
+                    let emails = sender.0.emails.lock().unwrap();
+                    assert_eq!(emails.len(), 4);
+                    for locale in ["pl", "en"] {
+                        let notice = emails
+                            .iter()
+                            .find(|email| {
+                                email.recipient == format!("owner-{locale}@example.invalid")
+                            })
+                            .unwrap();
+                        let url = format!("{CURRENT}/{locale}/account/security/email");
+                        assert_eq!(notice.subject, text(locale, "title")?);
+                        assert!(notice.text.starts_with(&text(locale, "assisted")?));
+                        assert!(notice.text.ends_with(&url));
+                        assert!(notice.html.contains(&format!("href=\"{url}\"")));
+                    }
+                    let confirmation = emails
+                        .iter()
+                        .find(|email| email.recipient == "new@example.invalid")
+                        .unwrap();
+                    let url = confirmation.text.rsplit_once("\n\n").unwrap().1;
+                    assert!(url.starts_with(&format!("{CURRENT}/email-change/confirm/")));
+                    assert!(confirmation.html.contains(&format!("href=\"{url}\"")));
+                } else {
+                    let sender = Arc::new(oteryn_notify::CaptureSender::default());
+                    worker.sender = sender.clone();
+                    oteryn_db::outbox::Cleanup::clean(&worker)
+                        .await
+                        .map_err(std::io::Error::other)?;
+                    oteryn_db::outbox::Cleanup::clean(&worker)
+                        .await
+                        .map_err(std::io::Error::other)?;
+                    let emails = sender.emails.lock().unwrap();
+                    assert_eq!(emails.len(), 1);
+                    assert_eq!(emails[0].recipient, "old@example.invalid");
+                    let url = emails[0].text.rsplit_once("\n\n").unwrap().1;
+                    assert!(url.starts_with(&format!("{CURRENT}/email-change/revert/")));
+                    assert!(emails[0].html.contains(&format!("href=\"{url}\"")));
+                }
+            }
+            _ => return Err("unknown worker phase".into()),
+        }
+        return Ok(());
+    }
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (db, mut service, account) = setup().await?.ok_or("PostgreSQL is required")?;
+    service.origin = PREVIOUS.into();
+    assert_eq!(
+        service.request(account, input(true, false)).await?,
+        Outcome::Requested
+    );
+    let (confirm, revert) = tokens(&db.pool).await?;
+    let mut owner_notice_ids = Vec::new();
+    for locale in ["pl", "en"] {
+        // Shape queued by the staff edit before worker-origin gating.
+        let id: Uuid = sqlx::query_scalar(
+            "WITH owner AS (
+                INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+                VALUES ($1,'fixture','active',$2,now()) RETURNING id,email
+             ), change AS (
+                INSERT INTO account_email_changes(account_id,kind,old_email,new_email,
+                    confirmation_hash,revert_hash,immediate,apply_after,expires_at,revert_until,
+                    initiated_by_staff)
+                SELECT id,'primary',email,$3,sha256(uuidv7()::text::bytea),
+                    sha256(uuidv7()::text::bytea),false,now()+interval '7 days',
+                    now()+interval '8 days',now()+interval '30 days',true FROM owner
+                RETURNING id,old_email
+             )
+             INSERT INTO account_email_change_mail(change_id,recipient,subject,body)
+             SELECT id,old_email,$4,$5 FROM change RETURNING id",
+        )
+        .bind(format!("owner-{locale}@example.invalid"))
+        .bind(locale)
+        .bind(format!("next-{locale}@example.invalid"))
+        .bind(text(locale, "title")?)
+        .bind(format!(
+            "{}\n\nnext-{locale}@example.invalid\n\n{PREVIOUS}/{locale}/account/security/email",
+            text(locale, "assisted")?
+        ))
+        .fetch_one(&db.pool)
+        .await?;
+        owner_notice_ids.push(id);
+    }
+    // Valid-looking links may only be moved for the intended change and recipient.
+    sqlx::query(
+        "INSERT INTO account_email_change_mail(change_id,recipient,subject,body)
+         SELECT change_id,mail.recipient,subject,mail.body
+         FROM account_email_change_mail CROSS JOIN (VALUES ($1,$2),($3,$4),($5,$6)) AS mail(recipient,body)
+         WHERE account_email_change_mail.recipient='new@example.invalid'",
+    )
+    .bind("wrong-recipient@example.invalid")
+    .bind(format!("Confirm\n\n{PREVIOUS}/email-change/confirm/{confirm}"))
+    .bind("new@example.invalid")
+    .bind(format!("Confirm\n\n{PREVIOUS}/email-change/confirm/{}", "a".repeat(64)))
+    .bind("other-origin@example.invalid")
+    .bind(format!("Confirm\n\nhttps://unrelated.example.invalid/email-change/confirm/{confirm}"))
+    .execute(&db.pool)
+    .await?;
+    let schema: String = sqlx::query_scalar("SELECT current_schema()")
+        .fetch_one(&db.pool)
+        .await?;
+    let run_worker = |phase, enabled, previous: Option<&str>| -> TestResult {
+        let mut child = std::process::Command::new(std::env::current_exe()?);
+        child
+            .args(["--exact", TEST, "--nocapture"])
+            .env(SCHEMA, &schema)
+            .env(PHASE, phase)
+            .env("OTERYN_ACCOUNT_EMAIL_CHANGE", enabled)
+            .env("OTERYN_PUBLIC_ORIGIN", CURRENT)
+            .env("OTERYN_MFA_KEY", "19".repeat(32))
+            .env("OTERYN_SMTP_HOST", "localhost")
+            .env("OTERYN_SMTP_FROM", "sender@example.invalid")
+            .env("OTERYN_SMTP_USERNAME", "fixture")
+            .env("OTERYN_SMTP_PASSWORD", "fixture")
+            .env("OTERYN_SMTP_TLS_MODE", "starttls")
+            .env_remove("OTERYN_SMTP_PORT")
+            .env_remove("OTERYN_EMAIL_CHANGE_PREVIOUS_ORIGIN");
+        if let Some(origin) = previous {
+            child.env("OTERYN_EMAIL_CHANGE_PREVIOUS_ORIGIN", origin);
+        }
+        assert!(child.status()?.success(), "worker phase {phase}");
+        Ok(())
+    };
+    run_worker("off", "false", Some(PREVIOUS))?;
+    let untouched: bool = sqlx::query_scalar(
+        "SELECT bool_and(delivered_at IS NULL AND body <> '' AND delivery_attempts=0)
+         FROM account_email_change_mail",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(untouched);
+    run_worker("reconcile", "true", Some(PREVIOUS))?;
+
+    let delivered: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM account_email_change_mail
+         WHERE delivered_at IS NOT NULL AND body='' AND (id=ANY($1) OR recipient='new@example.invalid')",
+    )
+    .bind(&owner_notice_ids)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(delivered, 3);
+    let awaiting_owner: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM account_email_changes WHERE initiated_by_staff
+         AND owner_approved_at IS NULL AND confirmed_at IS NULL AND applied_at IS NULL
+         AND cancelled_at IS NULL AND expires_at>now()",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(awaiting_owner, 2);
+    let refused: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM account_email_change_mail
+         WHERE delivered_at IS NULL AND body='' AND next_attempt_at='infinity'",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(refused, 2);
+    let deferred: bool = sqlx::query_scalar(
+        "SELECT delivered_at IS NULL AND delivery_attempts=1 AND body LIKE '%unrelated.example.invalid%'
+         FROM account_email_change_mail WHERE recipient='other-origin@example.invalid'",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(deferred);
+    let pending: (Uuid, String, i32) = sqlx::query_as(
+        "SELECT id,body,delivery_attempts FROM account_email_change_mail
+         WHERE recipient='old@example.invalid' AND delivered_at IS NULL AND next_attempt_at>now()",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(pending.2, 1);
+    assert!(
+        pending
+            .1
+            .ends_with(&format!("{CURRENT}/email-change/revert/{revert}"))
+    );
+    run_worker(
+        "bad-config",
+        "true",
+        Some("https://user@previous.example.invalid"),
+    )?;
+
+    sqlx::query("UPDATE account_email_change_mail SET next_attempt_at=now() WHERE id=$1")
+        .bind(pending.0)
+        .execute(&db.pool)
+        .await?;
+    run_worker("retry", "true", None)?;
+    let delivered: bool = sqlx::query_scalar(
+        "SELECT delivered_at IS NOT NULL AND body='' AND delivery_attempts=1
+         FROM account_email_change_mail WHERE id=$1",
+    )
+    .bind(pending.0)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(delivered);
+    let session = "b".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,
+                                  idle_expires_at,absolute_expires_at,sudo_until)
+         VALUES ($1,$2,$3,'test',now()+interval '1 hour',now()+interval '1 day',now()+interval '5 minutes')",
+    )
+    .bind(token_hash(&session))
+    .bind(account)
+    .bind("c".repeat(64))
+    .execute(&db.pool)
+    .await?;
+    let export = crate::export::download(
+        &db.pool,
+        &crate::export::ExportConfig { enabled: true },
+        &session,
+    )
+    .await
+    .map_err(|status| std::io::Error::other(status.to_string()))?;
+    let mail = export["account_email_change_mail"]
+        .as_array()
+        .ok_or("missing mail metadata")?;
+    let retry_mail = mail
+        .iter()
+        .find(|row| row["id"] == pending.0.to_string())
+        .ok_or("missing retry metadata")?;
+    assert!(retry_mail["delivered_at"].is_string());
+    assert!(mail.iter().all(|row| row.get("body").is_none()));
+    assert!(
+        mail.iter()
+            .all(|row| !row["recipient"].as_str().unwrap().starts_with("owner-"))
+    );
+    service.origin = CURRENT.into();
+    assert_eq!(service.confirm(&confirm).await?, Outcome::Changed);
+    assert_eq!(service.confirm(&confirm).await?, Outcome::Refused);
+    let current_email = || {
+        sqlx::query_scalar::<_, String>("SELECT email FROM accounts WHERE id=$1")
+            .bind(account)
+            .fetch_one(&db.pool)
+    };
+    assert_eq!(current_email().await?, "new@example.invalid");
+    assert_eq!(service.revert(&revert).await?, Outcome::Reverted);
+    assert_eq!(service.revert(&revert).await?, Outcome::Refused);
+    assert_eq!(current_email().await?, "old@example.invalid");
+    db.close().await
+}
+
+#[tokio::test]
+async fn worker_discards_expired_confirmation_but_delivers_live_revert() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (db, service, account) = setup().await?.ok_or("PostgreSQL is required")?;
+    assert_eq!(
+        service.request(account, input(false, false)).await?,
+        Outcome::Requested
+    );
+    let (confirm, revert) = tokens(&db.pool).await?;
+    sqlx::query(
+        "UPDATE account_email_changes SET expires_at=clock_timestamp()-interval '1 second'",
+    )
+    .execute(&db.pool)
+    .await?;
+    let sender = Arc::new(oteryn_notify::CaptureSender::default());
+    let worker = Worker {
+        service: service.clone(),
+        sender: sender.clone(),
+        previous_origin: None,
+    };
+    worker.tick().await.map_err(std::io::Error::other)?;
+    {
+        let emails = sender.emails.lock().unwrap();
+        assert_eq!(emails.len(), 1);
+        assert!(
+            emails[0]
+                .text
+                .ends_with(&format!("{}/email-change/revert/{revert}", service.origin))
+        );
+    }
+    let suppressed: bool = sqlx::query_scalar(
+        "SELECT delivered_at IS NULL AND body='' AND next_attempt_at='infinity'
+         FROM account_email_change_mail WHERE recipient='new@example.invalid'",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(suppressed);
+    assert_eq!(service.confirm(&confirm).await?, Outcome::Refused);
+    assert_eq!(service.revert(&revert).await?, Outcome::Cancelled);
+    db.close().await
+}
+
+#[tokio::test]
 async fn bzb_failed_email_does_not_starve_later_delivery() -> TestResult {
     let started = std::time::Instant::now();
     let Some((db, service, account)) = setup().await? else {
@@ -731,6 +1068,7 @@ async fn bzb_failed_email_does_not_starve_later_delivery() -> TestResult {
     let worker = super::mail::Worker {
         service,
         sender: Arc::new(RejectOld),
+        previous_origin: None,
     };
     worker.tick().await?;
     let rows: Vec<(String, bool, i32, bool)> = sqlx::query_as("SELECT recipient,delivered_at IS NOT NULL,delivery_attempts,next_attempt_at>clock_timestamp() FROM account_email_change_mail ORDER BY recipient").fetch_all(&db.pool).await?;

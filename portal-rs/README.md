@@ -122,7 +122,19 @@ retries, epoch raises nor watermarks reconcile that fence.
 All production email senders share `OTERYN_SMTP_TLS_MODE` (`starttls`, the default,
 or `implicit`) and optional `OTERYN_SMTP_PORT` (default 587 or 465 respectively).
 Both modes require certificate validation and SMTP credentials. There is no
-plaintext production mode. `TRUSTED_PROXIES` is a comma-separated list of exact IP
+plaintext production mode.
+
+To recover pending email-change notices after a public origin change, set
+`OTERYN_EMAIL_CHANGE_PREVIOUS_ORIGIN` on the email-change worker to the exact
+trusted HTTPS origin stored in the old notices. Keep `OTERYN_PUBLIC_ORIGIN` set to
+the current public origin. With `OTERYN_ACCOUNT_EMAIL_CHANGE=true`, the worker
+reconciles eligible mail when it next becomes due for delivery. SMTP failures
+retain the updated URL and use the regular retry schedule. Remove the previous
+origin setting after the backlog drains. Other origin mismatches remain
+deferred. Staff notices require a live proposal and confirmation mail requires
+a live, unused confirmation. Revert mail retains its own deadline.
+
+`TRUSTED_PROXIES` is a comma-separated list of exact IP
 addresses, validated once per process; absent/empty trusts no forwarding headers.
 Every browser limiter and abuse adapter uses this policy. Invalid entries refuse
 startup. Proxies must append/overwrite `X-Forwarded-For` correctly.

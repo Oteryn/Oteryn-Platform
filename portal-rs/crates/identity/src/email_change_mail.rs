@@ -44,17 +44,27 @@ pub(super) async fn enqueue(
     Ok(())
 }
 
-fn link_origin(link: &str) -> Option<&str> {
+const CONFIRM: &str = "/email-change/confirm/";
+const REVERT: &str = "/email-change/revert/";
+
+enum MailLink<'a> {
+    OwnerNotice,
+    Confirm(&'a str),
+    Revert(&'a str),
+}
+
+fn token_link(link: &str) -> Option<(&str, MailLink<'_>)> {
     const HTTPS: &str = "https://";
-    let (authority, route) = link.strip_prefix(HTTPS)?.split_once('/')?;
-    let token = route
-        .strip_prefix("email-change/confirm/")
-        .or_else(|| route.strip_prefix("email-change/revert/"))?;
-    if !valid_token(token) {
-        return None;
-    }
+    let (authority, _) = link.strip_prefix(HTTPS)?.split_once('/')?;
     let origin = &link[..HTTPS.len() + authority.len()];
-    valid_origin(origin).then_some(origin)
+    let path = &link[origin.len()..];
+    let (token, kind) = if let Some(token) = path.strip_prefix(CONFIRM) {
+        (token, MailLink::Confirm(token))
+    } else {
+        let token = path.strip_prefix(REVERT)?;
+        (token, MailLink::Revert(token))
+    };
+    (valid_origin(origin) && valid_token(token)).then_some((origin, kind))
 }
 
 /// T36's sender is reused; its current account-only recipient policy cannot
@@ -62,7 +72,20 @@ fn link_origin(link: &str) -> Option<&str> {
 pub struct Worker {
     pub service: Service,
     pub sender: Arc<dyn oteryn_notify::EmailSender>,
+    pub(super) previous_origin: Option<String>,
 }
+
+#[derive(sqlx::FromRow)]
+struct PendingMail {
+    id: Uuid,
+    change_id: Uuid,
+    recipient: String,
+    subject: String,
+    body: String,
+    owner_proposal: bool,
+    confirmation_usable: bool,
+}
+
 impl std::fmt::Debug for Worker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("EmailChangeWorker { redacted }")
@@ -73,6 +96,11 @@ impl Worker {
         if std::env::var("OTERYN_ACCOUNT_EMAIL_CHANGE").as_deref() != Ok("true") {
             return Ok(None);
         }
+        let previous_origin = match std::env::var("OTERYN_EMAIL_CHANGE_PREVIOUS_ORIGIN") {
+            Ok(origin) if valid_origin(&origin) => Some(origin),
+            Err(std::env::VarError::NotPresent) => None,
+            _ => return Err("previous email change origin invalid".into()),
+        };
         let env = |key| {
             std::env::var(key).map_err(|_| "email delivery configuration unavailable".to_owned())
         };
@@ -93,6 +121,7 @@ impl Worker {
                 origin: env("OTERYN_PUBLIC_ORIGIN")?,
             },
             sender: Arc::new(sender),
+            previous_origin,
         }))
     }
     pub async fn tick(&self) -> Result<(), String> {
@@ -127,12 +156,14 @@ impl Worker {
             .begin()
             .await
             .map_err(|_| "email delivery unavailable".to_owned())?;
-        let row: Option<(Uuid, String, String, String, bool)> = sqlx::query_as(
-            "SELECT m.id,m.recipient,m.subject,m.body,
-                    c.initiated_by_staff AND c.owner_approved_at IS NULL
+        let row: Option<PendingMail> = sqlx::query_as(
+            "SELECT m.id,m.change_id,m.recipient,m.subject,m.body,
+                    c.initiated_by_staff AND c.owner_approved_at IS NULL AS owner_proposal,
+                    c.confirmed_at IS NULL AND c.applied_at IS NULL
+                        AND c.expires_at>clock_timestamp() AS confirmation_usable
              FROM account_email_change_mail m JOIN account_email_changes c ON c.id=m.change_id
              WHERE m.delivered_at IS NULL AND m.next_attempt_at<=clock_timestamp()
-               AND c.revert_until>now() AND c.cancelled_at IS NULL AND c.reverted_at IS NULL
+               AND c.revert_until>clock_timestamp() AND c.cancelled_at IS NULL AND c.reverted_at IS NULL
                AND (NOT c.initiated_by_staff OR c.owner_approved_at IS NOT NULL
                     OR (c.expires_at>clock_timestamp() AND m.recipient=c.old_email))
              ORDER BY m.created_at,m.id LIMIT 1 FOR UPDATE OF m SKIP LOCKED",
@@ -140,67 +171,126 @@ impl Worker {
         .fetch_optional(&mut *tx)
         .await
         .map_err(|_| "email delivery unavailable".to_owned())?;
-        let Some((id, recipient, subject, text, owner_proposal)) = row else {
+        let Some(PendingMail {
+            id,
+            change_id,
+            recipient,
+            subject,
+            body,
+            owner_proposal,
+            confirmation_usable,
+        }) = row
+        else {
             return Ok(false);
-        };
-        let link_origin: fn(&str) -> Option<&str> = if owner_proposal {
-            owner_notice_origin
-        } else {
-            link_origin
         };
         if Instant::now() >= last_send {
             return Ok(false);
         }
-        let Some((message, url, origin)) = text
-            .rsplit_once("\n\n")
-            .and_then(|(message, url)| Some((message, url, link_origin(url)?)))
-        else {
-            // An invalid stored payload cannot heal on retry. Keep the row
-            // distinguishable from a successful send and remove its token.
-            sqlx::query(
-                "UPDATE account_email_change_mail
-                 SET body='', next_attempt_at='infinity', updated_at=clock_timestamp()
-                 WHERE id=$1",
-            )
-            .bind(id)
-            .execute(&mut *tx)
+        let link = body.rsplit_once("\n\n").and_then(|(message, url)| {
+            let (origin, kind) = if owner_proposal {
+                (owner_notice_origin(url)?, MailLink::OwnerNotice)
+            } else {
+                token_link(url)?
+            };
+            (confirmation_usable || !matches!(kind, MailLink::Confirm(_)))
+                .then_some((message, url, origin, kind))
+        });
+        let Some((message, url, origin, kind)) = link else {
+            return Self::discard(tx, id).await;
+        };
+        let (delivery_url, text) = if origin == self.service.origin {
+            (url.to_owned(), body.clone())
+        } else if self.previous_origin.as_deref() == Some(origin) {
+            // Reconcile only the explicitly configured origin. Before moving
+            // a bearer link, bind both its token and recipient to this change.
+            if !Self::reconciliation_matches(&mut tx, change_id, &recipient, kind).await? {
+                return Self::discard(tx, id).await;
+            }
+            let url = format!("{}{}", self.service.origin, &url[origin.len()..]);
+            let text = format!("{message}\n\n{url}");
+            (url, text)
+        } else {
+            eprintln!("email-change mail deferred: public origin mismatch");
+            return Self::finish_delivery(tx, id, Some(&body)).await;
+        };
+        let escape = |value: &str| {
+            value
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+        };
+        let html = format!(
+            "<p><a href=\"{}\">{}</a></p>",
+            escape(&delivery_url),
+            escape(message)
+        );
+        let email = oteryn_notify::Email {
+            id,
+            recipient,
+            subject,
+            text,
+            html,
+            unsubscribe: None,
+        };
+        let send_deadline = last_send.min(Instant::now() + Duration::from_secs(5));
+        let sent = matches!(
+            timeout_at(send_deadline, self.sender.send(&email)).await,
+            Ok(Ok(()))
+        );
+        Self::finish_delivery(tx, id, (!sent).then_some(email.text.as_str())).await
+    }
+
+    async fn reconciliation_matches(
+        tx: &mut Transaction<'_, Postgres>,
+        change_id: Uuid,
+        recipient: &str,
+        kind: MailLink<'_>,
+    ) -> Result<bool, String> {
+        let (token, confirmation) = match kind {
+            MailLink::OwnerNotice => return Ok(true), // Selection already requires the old address.
+            MailLink::Confirm(token) => (token, true),
+            MailLink::Revert(token) => (token, false),
+        };
+        sqlx::query_scalar(
+            "SELECT CASE WHEN $4 THEN new_email=$2 AND confirmation_hash=$3
+                        ELSE old_email=$2 AND revert_hash=$3 END
+             FROM account_email_changes WHERE id=$1",
+        )
+        .bind(change_id)
+        .bind(recipient)
+        .bind(token_hash(token))
+        .bind(confirmation)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|_| "email delivery unavailable".to_owned())
+    }
+
+    /// Keep invalid or unusable mail distinguishable from a successful send
+    /// and erase its token.
+    async fn discard(mut tx: Transaction<'_, Postgres>, id: Uuid) -> Result<bool, String> {
+        sqlx::query(
+            "UPDATE account_email_change_mail
+             SET body='', next_attempt_at='infinity', updated_at=clock_timestamp()
+             WHERE id=$1",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| "email delivery unavailable".to_owned())?;
+        tx.commit()
             .await
             .map_err(|_| "email delivery unavailable".to_owned())?;
-            tx.commit()
-                .await
-                .map_err(|_| "email delivery unavailable".to_owned())?;
-            return Ok(true);
-        };
-        let sent = if origin == self.service.origin {
-            let escape = |value: &str| {
-                value
-                    .replace('&', "&amp;")
-                    .replace('<', "&lt;")
-                    .replace('>', "&gt;")
-                    .replace('"', "&quot;")
-            };
-            let html = format!("<p><a href=\"{}\">{}</a></p>", escape(url), escape(message));
-            let email = oteryn_notify::Email {
-                id,
-                recipient,
-                subject,
-                text,
-                html,
-                unsubscribe: None,
-            };
-            let send_deadline = last_send.min(Instant::now() + Duration::from_secs(5));
-            matches!(
-                timeout_at(send_deadline, self.sender.send(&email)).await,
-                Ok(Ok(()))
-            )
-        } else {
-            // An origin change can be temporary. Preserve the original link and
-            // share SMTP's per-message backoff without logging either origin.
-            eprintln!("email-change mail deferred: public origin mismatch");
-            false
-        };
-        if !sent {
-            sqlx::query("UPDATE account_email_change_mail SET delivery_attempts=delivery_attempts+1,next_attempt_at=clock_timestamp()+make_interval(secs=>LEAST(3600,30*power(2,LEAST(delivery_attempts,7)))::double precision),updated_at=clock_timestamp() WHERE id=$1").bind(id).execute(&mut *tx).await.map_err(|_| "email delivery unavailable".to_owned())?;
+        Ok(true)
+    }
+
+    async fn finish_delivery(
+        mut tx: Transaction<'_, Postgres>,
+        id: Uuid,
+        retry_body: Option<&str>,
+    ) -> Result<bool, String> {
+        if let Some(body) = retry_body {
+            sqlx::query("UPDATE account_email_change_mail SET body=$2,delivery_attempts=delivery_attempts+1,next_attempt_at=clock_timestamp()+make_interval(secs=>LEAST(3600,30*power(2,LEAST(delivery_attempts,7)))::double precision),updated_at=clock_timestamp() WHERE id=$1").bind(id).bind(body).execute(&mut *tx).await.map_err(|_| "email delivery unavailable".to_owned())?;
         } else {
             sqlx::query("UPDATE account_email_change_mail SET delivered_at=now(),body='',updated_at=now() WHERE id=$1").bind(id).execute(&mut *tx).await.map_err(|_|"email delivery unavailable".to_owned())?;
         }
@@ -227,7 +317,7 @@ impl oteryn_db::outbox::Cleanup for Worker {
 
 #[cfg(test)]
 mod tests {
-    use super::{link_origin, owner_notice_origin, text, valid_origin};
+    use super::{owner_notice_origin, text, token_link, valid_origin};
 
     #[test]
     fn staff_owner_notice_is_localized() -> Result<(), sqlx::Error> {
@@ -266,7 +356,7 @@ mod tests {
         for lang in ["pl", "en"] {
             let url = format!("{origin}/{lang}/account/security/email");
             assert_eq!(owner_notice_origin(&url), Some(origin));
-            assert_eq!(link_origin(&url), None);
+            assert!(token_link(&url).is_none());
         }
         for invalid in [
             "http://portal.example.invalid/en/account/security/email",
