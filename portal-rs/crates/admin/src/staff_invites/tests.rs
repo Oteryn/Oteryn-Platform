@@ -330,6 +330,41 @@ async fn escalation_is_refused_at_issue_and_after_loss_of_role() -> TestResult {
 }
 
 #[tokio::test]
+async fn issuance_refuses_normalized_self_invite_without_side_effects() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let f = Fixture::open().await?;
+    let result = f
+        .invites
+        .create(
+            f.inviter,
+            &f.key,
+            " Manager@Example.Invalid ",
+            vec![f.role],
+            "en",
+            request(Uuid::now_v7()),
+        )
+        .await;
+    assert!(matches!(result, Err(Error::InvalidInput)), "{result:?}");
+
+    let effects: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM staff_invites),
+                (SELECT count(*) FROM outbox WHERE kind=$1),
+                (SELECT count(*) FROM audit_log WHERE action='staff.invite.created')",
+    )
+    .bind(MAIL_KIND)
+    .fetch_one(&f.invites.pool)
+    .await?;
+    assert_eq!(effects, (0, 0, 0));
+
+    let (id, _) = f.create().await?;
+    assert_eq!(
+        f.actions(id).await?,
+        [("staff.invite.created".into(), f.inviter.account)]
+    );
+    f.close().await
+}
+
+#[tokio::test]
 async fn invalid_delivery_mailboxes_cannot_be_issued() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let f = Fixture::open().await?;
