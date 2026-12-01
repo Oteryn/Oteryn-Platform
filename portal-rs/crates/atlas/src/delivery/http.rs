@@ -415,15 +415,20 @@ async fn page(
                     .into_iter()
                     .collect()
             }
+            WikiCreatures::Legacy if !data.sources.is_empty() => {
+                // Check the active version and current approvals in the same read.
+                match service.store.public_snapshot(&["Creature"]).await {
+                    Ok(Some((version, creatures))) if version == data.version => {
+                        creatures.into_iter().map(|creature| creature.key).collect()
+                    }
+                    _ => HashSet::new(),
+                }
+            }
             _ => HashSet::new(),
         };
-        // Legacy results already contain only visible creatures from the Wiki's
-        // legacy source, provided Atlas is still on the active world version.
-        let same_legacy_world = matches!(service.wiki_creatures, WikiCreatures::Legacy)
-            && service.store.active_version_id().await.ok().flatten() == Some(data.version);
         for s in data.sources {
             let name = escape(&s.creature);
-            let creature = if same_legacy_world || wiki_keys.contains(&s.creature) {
+            let creature = if wiki_keys.contains(&s.creature) {
                 format!(
                     "<a href=\"/{lang}/wiki/creatures/{}\">{name}</a>",
                     encode(&s.creature)

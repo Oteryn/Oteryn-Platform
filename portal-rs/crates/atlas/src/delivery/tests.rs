@@ -432,6 +432,138 @@ async fn postgres_http_delivery_renders_rare_drop_percentiles() {
 }
 
 #[tokio::test]
+async fn postgres_http_delivery_omits_revoked_legacy_wiki_link() {
+    use axum::{body::Body, body::to_bytes, http::Request};
+    use oteryn_world::WorldOptions;
+    use sqlx::postgres::PgPoolOptions;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tower::ServiceExt;
+
+    let Some((pool, schema)) = database().await else {
+        return;
+    };
+    let world = WorldOptions { enabled: true };
+    let store = WorldStore::new(pool.clone(), world);
+    let version = store.active_version_id().await.unwrap().unwrap();
+    sqlx::query(
+        "INSERT INTO world_entities(version_id, kind, key, data, publishable)
+         SELECT version_id, kind, 'creature:mouse', data, publishable FROM world_entities
+         WHERE version_id=$1 AND kind='Creature' AND key='creature:rat'",
+    )
+    .bind(version)
+    .execute(&pool)
+    .await
+    .unwrap();
+    store.allow("Creature", "creature:mouse").await.unwrap();
+
+    let make_app = |pool, enabled, wiki| {
+        http::with_static(
+            pool,
+            Options { enabled },
+            world,
+            "static".into(),
+            None,
+            wiki,
+        )
+    };
+    let request = async |app: axum::Router, uri: String| {
+        let response = app
+            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let bytes = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    };
+    let mut raced_pages = Vec::new();
+    for lang in ["en", "pl"] {
+        let uri = format!("/{lang}/atlas/delivery?item=item%3Aore&version={version}");
+        let rat_href = format!(r#"href="/{lang}/wiki/creatures/creature%3Arat""#);
+        let legacy = make_app(pool.clone(), true, http::WikiCreatures::Legacy);
+        store.allow("Creature", "creature:rat").await.unwrap();
+        let (status, visible) = request(legacy.clone(), uri.clone()).await;
+        assert_eq!(status, 200);
+        assert!(visible.contains(&rat_href));
+
+        let (status, wiki_off) = request(
+            make_app(pool.clone(), true, http::WikiCreatures::Disabled),
+            uri.clone(),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(wiki_off.contains("<h2>creature:rat</h2>"));
+        assert!(!wiki_off.contains("/wiki/creatures/"));
+
+        let (status, delivery_off) = request(
+            make_app(pool.clone(), false, http::WikiCreatures::Legacy),
+            uri.clone(),
+        )
+        .await;
+        assert_eq!(status, 404);
+        assert!(!delivery_off.contains("/wiki/creatures/"));
+        let (status, invalid) = request(legacy.clone(), format!("{uri}&count=0")).await;
+        assert_eq!(status, 400);
+        assert!(!invalid.contains("/wiki/creatures/"));
+
+        // Commit the denial on a different connection after the request's snapshot
+        // query returns, before the reader connection can run its next query.
+        let writer = store.clone();
+        let first_release = AtomicBool::new(true);
+        let reader = PgPoolOptions::new()
+            .max_connections(1)
+            .after_release(move |_, _| {
+                let writer = writer.clone();
+                let first = first_release.swap(false, Ordering::Relaxed);
+                Box::pin(async move {
+                    if first {
+                        writer
+                            .deny("Creature", "creature:rat")
+                            .await
+                            .map_err(|err| sqlx::Error::Protocol(err.to_string()))?;
+                    }
+                    Ok(true)
+                })
+            })
+            .connect_lazy_with(
+                (*pool.connect_options())
+                    .clone()
+                    .options([("search_path", schema.as_str())]),
+            );
+        let (status, raced) = request(
+            make_app(reader.clone(), true, http::WikiCreatures::Legacy),
+            uri.clone(),
+        )
+        .await;
+        reader.close().await;
+        assert_eq!(status, 200);
+        assert_eq!(store.active_version_id().await.unwrap(), Some(version));
+        // Legacy Wiki detail uses this public lookup and returns 404 for None.
+        assert!(
+            store
+                .get_entity("Creature", "creature:rat")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let (status, retried) = request(legacy, uri).await;
+        assert_eq!(status, 200);
+        assert!(!retried.contains("creature:rat"));
+        raced_pages.push((lang, rat_href, raced));
+    }
+    cleanup(pool, schema).await;
+    for (lang, rat_href, html) in raced_pages {
+        assert!(
+            !html.contains(&rat_href),
+            "{lang}: linked to the revoked creature"
+        );
+        assert!(html.contains("<h2>creature:rat</h2>"));
+        assert!(html.contains(&format!(
+            r#"href="/{lang}/wiki/creatures/creature%3Amouse""#
+        )));
+    }
+}
+
+#[tokio::test]
 async fn postgres_http_delivery_links_only_selected_wiki_creatures() {
     use axum::{body::Body, body::to_bytes, http::Request};
     use oteryn_world::catalog::{CatalogStore, Fence, Source};
