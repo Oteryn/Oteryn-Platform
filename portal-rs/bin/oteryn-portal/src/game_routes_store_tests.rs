@@ -16,6 +16,9 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, postgres::PgPoolOptions};
 use uuid::Uuid;
 
+#[path = "game_routes_restore_receipt_tests.rs"]
+mod restore_receipts;
+
 const ACCOUNT: &str = "0192b6a0-4c00-7000-8000-000000000101";
 const MODERATOR: &str = "0192b6a0-4c00-7000-8000-000000000102";
 const STORE: &str = "store.oteryn.internal";
@@ -173,6 +176,10 @@ struct Database {
 }
 impl Database {
     async fn new() -> Option<Self> {
+        Self::at_version(None).await
+    }
+
+    async fn at_version(version: Option<i64>) -> Option<Self> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!(
                 "SKIPPED store purchase route PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset"
@@ -206,7 +213,11 @@ impl Database {
             .connect(&url)
             .await
             .unwrap();
-        oteryn_db::migrate(&pool).await.unwrap();
+        if let Some(version) = version {
+            oteryn_db::MIGRATOR.run_to(version, &pool).await.unwrap();
+        } else {
+            oteryn_db::migrate(&pool).await.unwrap();
+        }
         for (id, email) in [
             (ACCOUNT, "buyer@example.test"),
             (MODERATOR, "moderator@example.test"),
