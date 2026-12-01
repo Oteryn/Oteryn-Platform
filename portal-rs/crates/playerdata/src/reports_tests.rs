@@ -780,52 +780,14 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         id(5)
     );
     let export = "/en/account/journal/reports/notes/export";
-    sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority='fixture',complete_through=$1,observed_at=$1 WHERE id=1")
-        .bind(now).execute(&db.pool).await?;
-    sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,'fixture','1','1',$3,decode(repeat('00',32),'hex')),($2,'fixture','1','1',$3,decode(repeat('00',32),'hex'))")
-        .bind(id(1)).bind(id(2)).bind(now).execute(&db.pool).await?;
-    sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,'Report Fixture','AVAILABLE')")
-        .bind(id(1)).bind(id(5)).bind(id(6)).execute(&db.pool).await?;
-    sqlx::query("INSERT INTO pd_ownership_baselines(character_id,account_id,world_id,character_revision,from_projection_revision,to_projection_revision,projection_epoch,recovery_generation,accepted_at) VALUES($1,$2,$3,1,1,1,1,1,to_timestamp($4))")
-        .bind(id(5)).bind(id(1)).bind(id(6)).bind(week).execute(&db.pool).await?;
-    sqlx::query("INSERT INTO pd_g9_streams(source_authority,account_id,stream_generation,admitted,highest_seen,stored_through,applied_through) VALUES('game.test',$1,$2,true,2,2,2)")
-        .bind(id(1)).bind(id(9)).execute(&db.pool).await?;
-    let contract = include_str!(
-        "../../../../docs/contracts/OTERYN_V2_GAME_JOURNAL_SESSIONS_CONTRACT_PROPOSAL.md"
-    );
-    use sha2::{Digest, Sha256};
-    for (idx, kind) in ["HUNT_SEGMENT", "RARE_DROP"].into_iter().enumerate() {
-        let bytes = contract
-            .lines()
-            .find(|line| {
-                line.starts_with('{') && line.contains(&format!("\"record_kind\":\"{kind}\""))
-            })
-            .ok_or("missing G-9 golden record")?
-            .replace(&id(2).to_string(), &id(1).to_string())
-            .replacen(&id(1).to_string(), &id(9).to_string(), 1)
-            .replace("1793836800", &(week + 10).to_string())
-            .replace("1793836830", &(week + 40).to_string())
-            .replace("1793836860", &(week + 70).to_string())
-            .into_bytes();
-        let envelope: serde_json::Value = serde_json::from_slice(&bytes)?;
-        let business_id = if idx == 0 { id(4) } else { id(8) };
-        sqlx::query("INSERT INTO pd_g9_records(source_authority,account_id,stream_generation,source_revision,record_kind,session_id,segment_id,business_id,segment_index,character_id,digest,canonical_bytes,record,resolved,expires_at) VALUES('game.test',$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,true,$13)")
-            .bind(id(1)).bind(id(9)).bind(idx as i64 + 1).bind(kind).bind(id(3)).bind(id(4))
-            .bind(business_id).bind((idx == 0).then_some(0_i32)).bind(id(5))
-            .bind(Sha256::digest(&bytes).to_vec()).bind(bytes).bind(&envelope["record"])
-            .bind(week + 70 + 90 * 86400).execute(&db.pool).await?;
-    }
+    seed_report_journal(&db, week, now).await?;
 
     let disabled = http::configured_router_from(db.pool.clone(), |_| None);
     assert_eq!(
         journal_request(&disabled, &report, "a", None).await?.0,
         StatusCode::SERVICE_UNAVAILABLE
     );
-    let app = http::configured_router_from(db.pool.clone(), |key| match key {
-        "OTERYN_JOURNAL_REPORTS_ENABLED" => Some("true".into()),
-        "PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY" => Some("game.test".into()),
-        _ => None,
-    });
+    let app = configured_journal_router(&db, true);
     for (format, expected) in [
         ("html", None),
         ("csv&dataset=drops", Some("item:ruby")),
@@ -1003,16 +965,356 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
     db.close().await
 }
 
+#[tokio::test]
+async fn postgres_language_switch_keeps_historical_report_week() -> TestResult {
+    let db = Database::new()
+        .await?
+        .ok_or("set PORTAL_TEST_DATABASE_URL")?;
+    let (week, now) = historical_report_week();
+    seed_report_journal(&db, week, now).await?;
+    let app = report_chrome(&db, configured_journal_router(&db, true));
+    let mut url = format!("/en/account/journal/reports?week={week}&format=html&dataset=sessions");
+    for lang in ["pl", "en"] {
+        let (status, html) = report_browser_request(&app, &url, "a", None).await?;
+        assert_eq!(status, StatusCode::OK);
+        url = report_footer_destination(&html, lang)?;
+        assert_eq!(url, format!("/{lang}/account/journal/reports?week={week}"));
+        let (status, html) = report_browser_request(&app, &url, "a", None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(&format!(r#"<html lang="{lang}""#)));
+        assert!(html.contains(&id(3).to_string()));
+        assert!(html.contains(&format!(r#"href="reports/weekly-note?week={week}""#)));
+        for (link, expected) in [
+            (
+                format!("?week={week}&format=json"),
+                format!(r#""start":{week}"#),
+            ),
+            (
+                format!("?week={week}&format=csv&dataset=sessions"),
+                id(3).to_string(),
+            ),
+            (
+                format!("?week={week}&format=csv&dataset=drops"),
+                "item:ruby".into(),
+            ),
+        ] {
+            assert!(html.contains(&format!(r#"href="{}""#, link.replace('&', "&amp;"))));
+            let (status, body) = report_browser_request(
+                &app,
+                &format!("/{lang}/account/journal/reports{link}"),
+                "a",
+                None,
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.contains(&expected));
+        }
+    }
+    for query in [
+        "week=invalid",
+        "week=1",
+        "format=html&dataset=drops",
+        "unexpected=value",
+    ] {
+        let (status, html) = report_browser_request(
+            &app,
+            &format!("/pl/account/journal/reports?{query}"),
+            "a",
+            None,
+        )
+        .await?;
+        assert!(status.is_client_error());
+        assert!(!html.contains(&format!("/en/account/journal/reports?{query}")));
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_language_switch_keeps_unavailable_report_week() -> TestResult {
+    let db = Database::new()
+        .await?
+        .ok_or("set PORTAL_TEST_DATABASE_URL")?;
+    let (week, _) = historical_report_week();
+    let app = http::configured_router_from(db.pool.clone(), |key| {
+        (key == "OTERYN_JOURNAL_REPORTS_ENABLED").then(|| "true".into())
+    });
+    let app = report_chrome(&db, app);
+    let mut url = format!("/pl/account/journal/reports?week={week}");
+    for lang in ["en", "pl"] {
+        let (status, html) = report_browser_request(&app, &url, "a", None).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(html.contains(&format!(r#"href="reports/weekly-note?week={week}""#)));
+        url = report_footer_destination(&html, lang)?;
+        assert_eq!(url, format!("/{lang}/account/journal/reports?week={week}"));
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_language_switch_keeps_session_note_target() -> TestResult {
+    check_note_language_switch("session", id(3)).await
+}
+
+#[tokio::test]
+async fn postgres_language_switch_keeps_character_note_target() -> TestResult {
+    check_note_language_switch("character", id(5)).await
+}
+
+async fn check_note_language_switch(kind: &str, target: Uuid) -> TestResult {
+    let db = Database::new()
+        .await?
+        .ok_or("set PORTAL_TEST_DATABASE_URL")?;
+    let (week, now) = historical_report_week();
+    seed_report_journal(&db, week, now).await?;
+    let granted = sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='support'",
+    )
+    .bind(id(2))
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(granted.rows_affected(), 1);
+    let app = report_chrome(&db, configured_journal_router(&db, true));
+    let report = format!("/en/account/journal/reports?week={week}");
+    let (status, html) = report_browser_request(&app, &report, "a", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let query = format!("kind={kind}&id={target}");
+    assert!(html.contains(&format!(
+        r#"href="reports/notes?{}""#,
+        query.replace('&', "&amp;")
+    )));
+    let mut note = format!("/en/account/journal/reports/notes?{query}");
+    let form = |body| format!("_csrf={}&body={body}", "c".repeat(64));
+    assert_eq!(
+        report_browser_request(&app, &note, "a", Some(&form("existing-note")))
+            .await?
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    for (lang, saved, edited) in [
+        ("pl", "existing-note", "polish-edit"),
+        ("en", "polish-edit", "english-edit"),
+    ] {
+        let (status, html) = report_browser_request(&app, &note, "a", None).await?;
+        assert_eq!(status, StatusCode::OK);
+        note = report_footer_destination(&html, lang)?;
+        assert_eq!(
+            note,
+            format!("/{lang}/account/journal/reports/notes?{query}")
+        );
+        let (status, html) = report_browser_request(&app, &note, "a", None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(&format!(r#"<html lang="{lang}""#)));
+        assert!(html.contains(saved));
+        let forbidden_edit = form("foreign-edit");
+        for (actor, body, expected) in [
+            ("b", None, StatusCode::NOT_FOUND),
+            ("b", Some(forbidden_edit.as_str()), StatusCode::NOT_FOUND),
+            ("a", Some("_csrf=wrong&body=bad"), StatusCode::FORBIDDEN),
+        ] {
+            let (status, html) = report_browser_request(&app, &note, actor, body).await?;
+            assert_eq!(status, expected);
+            assert!(!html.contains(saved));
+            assert!(!html.contains(&target.to_string()));
+        }
+        let (status, _) = report_browser_request(
+            &app,
+            &format!("/{lang}/account/journal/reports/notes?kind={kind}&id=invalid"),
+            "a",
+            None,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            report_browser_request(&app, &note, "a", Some(&form(edited)))
+                .await?
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        let (status, exported) = report_browser_request(
+            &app,
+            &format!("/{lang}/account/journal/reports/notes/export"),
+            "a",
+            None,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let notes: serde_json::Value = serde_json::from_str(&exported)?;
+        assert_eq!(
+            notes,
+            serde_json::json!([{"target": {"kind": kind, "id": target}, "body": edited}])
+        );
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_weekly_note_return_link_keeps_week_and_respects_report_flag() -> TestResult {
+    let db = Database::new()
+        .await?
+        .ok_or("set PORTAL_TEST_DATABASE_URL")?;
+    let (week, now) = historical_report_week();
+    seed_report_journal(&db, week, now).await?;
+    let disabled = report_chrome(&db, configured_journal_router(&db, false));
+    let enabled = report_chrome(&db, configured_journal_router(&db, true));
+    for lang in ["en", "pl"] {
+        let note = format!("/{lang}/account/journal/reports/weekly-note?week={week}");
+        let report = format!("/{lang}/account/journal/reports?week={week}");
+        let invalid_form = format!("_csrf={}&body={}", "c".repeat(64), "x".repeat(4001));
+        for (form, expected) in [
+            (None, StatusCode::OK),
+            (
+                Some(invalid_form.as_str()),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+        ] {
+            let (status, html) = report_browser_request(&enabled, &note, "a", form).await?;
+            assert_eq!(status, expected);
+            assert!(html.contains(&format!(r#"href="../reports?week={week}""#)));
+            let (status, html) = report_browser_request(&disabled, &note, "a", form).await?;
+            assert_eq!(status, expected);
+            assert!(!html.contains(r#"href="../reports"#));
+            assert!(!html.contains(&format!(r#"href="{report}""#)));
+        }
+        let (status, html) = report_browser_request(&enabled, &report, "a", None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(&id(3).to_string()));
+        let (status, html) = report_browser_request(&disabled, &report, "a", None).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!html.contains(&format!("weekly-note?week={week}")));
+        let target = format!(
+            "/{lang}/account/journal/reports/notes?kind=session&id={}",
+            id(3)
+        );
+        assert_eq!(
+            report_browser_request(&disabled, &target, "a", None)
+                .await?
+                .0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+    let expired = format!(
+        "/en/account/journal/reports/weekly-note?week={}",
+        week - 13 * 604800
+    );
+    let (status, html) = report_browser_request(&enabled, &expired, "a", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!html.contains(r#"href="../reports"#));
+    db.close().await
+}
+
+fn historical_report_week() -> (i64, i64) {
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    (now - (now - 345600).rem_euclid(604800) - 2 * 604800, now)
+}
+
+fn report_chrome(db: &Database, app: axum::Router) -> axum::Router {
+    app.layer(axum::middleware::from_fn_with_state(
+        oteryn_web::chrome::Shell {
+            registry: oteryn_ui::Registry::default(),
+            sessions: oteryn_web::session::SessionLayer::new(db.pool.clone()),
+        },
+        oteryn_web::chrome::middleware,
+    ))
+}
+
+fn report_footer_destination(
+    html: &str,
+    lang: &str,
+) -> std::result::Result<String, Box<dyn std::error::Error>> {
+    let footer = html
+        .split_once(r#"<nav class="foot-langs""#)
+        .ok_or("missing language menu")?
+        .1;
+    let anchor = footer
+        .split_once(&format!(r#"" lang="{lang}" hreflang="{lang}""#))
+        .ok_or("missing language link")?
+        .0;
+    let url = anchor
+        .rsplit_once(r#"href=""#)
+        .ok_or("missing language destination")?
+        .1;
+    Ok(url.replace("&#38;", "&").replace("&amp;", "&"))
+}
+
+async fn seed_report_journal(db: &Database, week: i64, now: i64) -> TestResult {
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority='fixture',complete_through=$1,observed_at=$1 WHERE id=1")
+        .bind(now).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,'fixture','1','1',$3,decode(repeat('00',32),'hex')),($2,'fixture','1','1',$3,decode(repeat('00',32),'hex'))")
+        .bind(id(1)).bind(id(2)).bind(now).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,'Report Fixture','AVAILABLE')")
+        .bind(id(1)).bind(id(5)).bind(id(6)).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO pd_ownership_baselines(character_id,account_id,world_id,character_revision,from_projection_revision,to_projection_revision,projection_epoch,recovery_generation,accepted_at) VALUES($1,$2,$3,1,1,1,1,1,to_timestamp($4))")
+        .bind(id(5)).bind(id(1)).bind(id(6)).bind(week).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO pd_g9_streams(source_authority,account_id,stream_generation,admitted,highest_seen,stored_through,applied_through) VALUES('game.test',$1,$2,true,2,2,2)")
+        .bind(id(1)).bind(id(9)).execute(&db.pool).await?;
+    let contract = include_str!(
+        "../../../../docs/contracts/OTERYN_V2_GAME_JOURNAL_SESSIONS_CONTRACT_PROPOSAL.md"
+    );
+    use sha2::{Digest, Sha256};
+    for (idx, kind) in ["HUNT_SEGMENT", "RARE_DROP"].into_iter().enumerate() {
+        let bytes = contract
+            .lines()
+            .find(|line| {
+                line.starts_with('{') && line.contains(&format!("\"record_kind\":\"{kind}\""))
+            })
+            .ok_or("missing G-9 golden record")?
+            .replace(&id(2).to_string(), &id(1).to_string())
+            .replacen(&id(1).to_string(), &id(9).to_string(), 1)
+            .replace("1793836800", &(week + 10).to_string())
+            .replace("1793836830", &(week + 40).to_string())
+            .replace("1793836860", &(week + 70).to_string())
+            .into_bytes();
+        let envelope: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let business_id = if idx == 0 { id(4) } else { id(8) };
+        sqlx::query("INSERT INTO pd_g9_records(source_authority,account_id,stream_generation,source_revision,record_kind,session_id,segment_id,business_id,segment_index,character_id,digest,canonical_bytes,record,resolved,expires_at) VALUES('game.test',$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,true,$13)")
+            .bind(id(1)).bind(id(9)).bind(idx as i64 + 1).bind(kind).bind(id(3)).bind(id(4))
+            .bind(business_id).bind((idx == 0).then_some(0_i32)).bind(id(5))
+            .bind(Sha256::digest(&bytes).to_vec()).bind(bytes).bind(&envelope["record"])
+            .bind(week + 70 + 90 * 86400).execute(&db.pool).await?;
+    }
+    Ok(())
+}
+
+fn configured_journal_router(db: &Database, enabled: bool) -> axum::Router {
+    http::configured_router_from(db.pool.clone(), |key| match key {
+        "OTERYN_JOURNAL_REPORTS_ENABLED" if enabled => Some("true".into()),
+        "PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY" => Some("game.test".into()),
+        _ => None,
+    })
+}
+
 async fn journal_request(
     app: &axum::Router,
     uri: &str,
     token: &str,
     form: Option<&str>,
 ) -> std::result::Result<(StatusCode, String), Box<dyn std::error::Error>> {
+    journal_request_with_chrome(app, uri, token, form, false).await
+}
+
+async fn report_browser_request(
+    app: &axum::Router,
+    uri: &str,
+    token: &str,
+    form: Option<&str>,
+) -> std::result::Result<(StatusCode, String), Box<dyn std::error::Error>> {
+    journal_request_with_chrome(app, uri, token, form, true).await
+}
+
+async fn journal_request_with_chrome(
+    app: &axum::Router,
+    uri: &str,
+    token: &str,
+    form: Option<&str>,
+    with_chrome: bool,
+) -> std::result::Result<(StatusCode, String), Box<dyn std::error::Error>> {
     let mut request = Request::builder().uri(uri).header(
         header::COOKIE,
         format!("__Host-oteryn_session={}", token.repeat(64)),
     );
+    if with_chrome {
+        request = request.header(header::ACCEPT, "text/html");
+    }
     let body = if let Some(form) = form {
         request = request
             .method("POST")
@@ -1022,10 +1324,13 @@ async fn journal_request(
         Body::empty()
     };
     let response = app.clone().oneshot(request.body(body)?).await?;
-    assert_eq!(
-        response.headers()[header::CACHE_CONTROL],
-        "private, no-store"
-    );
+    let cache = &response.headers()[header::CACHE_CONTROL];
+    if with_chrome && form.is_none() && !response.status().is_success() {
+        // The shared error page replaces the route's cache header with no-store.
+        assert!(cache == "no-store" || cache == "private, no-store");
+    } else {
+        assert_eq!(cache, "private, no-store");
+    }
     Ok((
         response.status(),
         String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?,

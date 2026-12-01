@@ -115,16 +115,19 @@ async fn report(
     let report = match service.weekly(account, query.week, now()?).await {
         Ok(report) => report,
         Err(Error::Unavailable) if format == "html" => {
-            return Ok((
+            return Ok(report_page(
+                locale,
                 StatusCode::SERVICE_UNAVAILABLE,
-                Html(render::unavailable(locale, query.week).map_err(status)?),
-            )
-                .into_response());
+                render::unavailable(locale, query.week).map_err(status)?,
+                &format!("?week={}", query.week),
+            ));
         }
         Err(error) => return Err(status(error)),
     };
     match (format, dataset) {
-        ("html", "sessions") => Ok(Html(
+        ("html", "sessions") => Ok(report_page(
+            locale,
+            StatusCode::OK,
             render::weekly(
                 locale,
                 &report,
@@ -132,8 +135,8 @@ async fn report(
                 service.email_enabled(account).await.map_err(status)?,
             )
             .map_err(status)?,
-        )
-        .into_response()),
+            &format!("?week={}", report.week.start),
+        )),
         ("json", "sessions" | "drops") => Ok((
             [(
                 header::CONTENT_DISPOSITION,
@@ -173,7 +176,12 @@ async fn note(
         .await
         .map_err(status)?
         .unwrap_or_default();
-    Ok(Html(render::note(locale, &token, &body).map_err(status)?).into_response())
+    Ok(report_page(
+        locale,
+        StatusCode::OK,
+        render::note(locale, &token, &body).map_err(status)?,
+        &format!("/notes?kind={}&id={}", target.kind(), target.id),
+    ))
 }
 async fn save_note(
     State(service): State<Reports>,
@@ -257,6 +265,7 @@ async fn weekly_note(
         clock,
         &token,
         note.as_ref().map_or("", |note| &note.body),
+        service.flags.enabled,
         false,
     )
     .map_err(status)?;
@@ -264,6 +273,16 @@ async fn weekly_note(
 }
 
 fn weekly_note_response(locale: Locale, week: Week, status: StatusCode, html: String) -> Response {
+    report_page(
+        locale,
+        status,
+        html,
+        &format!("/weekly-note?week={}", week.start),
+    )
+}
+
+/// The shared footer needs the page's validated selection in the alternate locale.
+fn report_page(locale: Locale, status: StatusCode, html: String, suffix: &str) -> Response {
     let other = match locale {
         Locale::En => "pl",
         Locale::Pl => "en",
@@ -272,8 +291,7 @@ fn weekly_note_response(locale: Locale, week: Week, status: StatusCode, html: St
     response
         .extensions_mut()
         .insert(oteryn_web::chrome::AlternateUrl(format!(
-            "/{other}/account/journal/reports/weekly-note?week={}",
-            week.start
+            "/{other}/account/journal/reports{suffix}"
         )));
     response
 }
@@ -296,8 +314,16 @@ async fn save_weekly_note(
     let body = form.body.replace("\r\n", "\n");
     if let Err(error) = service.save_weekly_note(account, week, &body).await {
         if error == Error::Invalid {
-            let html =
-                render::weekly_note(locale, week, clock, &token, &body, true).map_err(status)?;
+            let html = render::weekly_note(
+                locale,
+                week,
+                clock,
+                &token,
+                &body,
+                service.flags.enabled,
+                true,
+            )
+            .map_err(status)?;
             return Ok(weekly_note_response(
                 locale,
                 week,

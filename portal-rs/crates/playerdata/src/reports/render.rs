@@ -168,7 +168,7 @@ pub fn unavailable(locale: Locale, week: i64) -> Result<String> {
 struct WeeklyNote<'a> {
     lang: &'static str,
     title: String,
-    reports: String,
+    reports: Option<String>,
     label: String,
     hint: String,
     save: String,
@@ -192,6 +192,7 @@ pub fn weekly_note(
     clock: i64,
     csrf: &str,
     body: &str,
+    reports_enabled: bool,
     invalid: bool,
 ) -> Result<String> {
     let date = |seconds| {
@@ -202,7 +203,9 @@ pub fn weekly_note(
     WeeklyNote {
         lang: locale.code(),
         title: message(locale, "weekly-notes")?,
-        reports: message(locale, "title")?,
+        reports: (reports_enabled && Week::new(week.start, clock).is_ok())
+            .then(|| message(locale, "title"))
+            .transpose()?,
         label: message(locale, "notes")?,
         hint: message(locale, "hint")?,
         save: message(locale, "save")?,
