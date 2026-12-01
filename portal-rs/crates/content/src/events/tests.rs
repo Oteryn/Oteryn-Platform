@@ -1214,3 +1214,218 @@ async fn postgres_event_detail_alias_resolves_only_published_localized_slugs() {
     }
     db.close().await;
 }
+
+#[tokio::test]
+async fn events_archive_alias_negotiates_language_with_pagination() {
+    let pool = oteryn_db::lazy_pool("postgres://localhost/unreachable").unwrap();
+    let app = web::public_router(pool);
+    for (cookie, accept, expected) in [
+        ("", "en-GB", "/en/events?page=2"),
+        ("portal_language=en", "pl", "/en/events?page=2"),
+        ("portal_language=pl", "en", "/pl/events?page=2"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get("/events?page=2")
+                    .header(header::COOKIE, cookie)
+                    .header(header::ACCEPT_LANGUAGE, accept)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()[header::LOCATION], expected);
+    }
+}
+
+async fn insert_slug_collision(pool: &PgPool) -> (Uuid, Uuid) {
+    let owner = Uuid::now_v7();
+    let (legacy, other) = (Uuid::now_v7(), Uuid::now_v7());
+    sqlx::query(
+        "INSERT INTO events(id,status,starts_at,ends_at,created_by,updated_by,published_by)
+         VALUES ($1,'published','2096-04-01 01:00Z','2096-04-01 02:00Z',$3,$3,$3),
+                ($2,'published','2096-04-01 01:00Z','2096-04-01 02:00Z',$3,$3,$3)",
+    )
+    .bind(legacy)
+    .bind(other)
+    .bind(owner)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO event_translations(event_id,locale,title,slug,summary,body)
+         VALUES ($1,'pl','Wiosenne zawody','spring','Opis','Treść'),
+                ($1,'en','Spring tournament','spring-tournament','Summary','Body'),
+                ($2,'en','Spring market','spring','Summary','Body')",
+    )
+    .bind(legacy)
+    .bind(other)
+    .execute(pool)
+    .await
+    .unwrap();
+    (legacy, other)
+}
+
+#[tokio::test]
+async fn postgres_event_alias_keeps_legacy_identity_across_languages() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("disposable PostgreSQL");
+    let (legacy, other) = insert_slug_collision(&db.pool).await;
+    let app = web::public_router(db.pool.clone());
+
+    for (language, location) in [
+        ("en", "/en/events/spring-tournament"),
+        ("pl", "/pl/events/spring"),
+    ] {
+        for _ in 0..2 {
+            let reply = app
+                .clone()
+                .oneshot(
+                    Request::get("/events/spring")
+                        .header(header::COOKIE, format!("portal_language={language}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(reply.status(), StatusCode::SEE_OTHER);
+            assert_eq!(reply.headers()[header::LOCATION], location);
+            let export = public_html(&app, &format!("{location}/event.ics")).await;
+            assert!(export.contains(&format!("UID:{legacy}@oteryn.com")));
+        }
+    }
+
+    // A suspended bookmark does not acquire the other event's identity.
+    sqlx::query("UPDATE events SET status='archived' WHERE id=$1")
+        .bind(legacy)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        request(app.clone(), "/events/spring").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let export = public_html(&app, "/en/events/spring/event.ics").await;
+    assert!(export.contains(&format!("UID:{other}@oteryn.com")));
+    db.close().await;
+}
+
+fn event_shell(pool: &PgPool) -> Router {
+    let mut registry = oteryn_ui::Registry::default();
+    crate::navigation::register(&mut registry);
+    web::public_router(pool.clone()).layer(axum::middleware::from_fn_with_state(
+        oteryn_web::chrome::Shell {
+            registry,
+            sessions: oteryn_web::session::SessionLayer::new(pool.clone()),
+        },
+        crate::discovery::shell,
+    ))
+}
+
+fn footer_language_link<'a>(html: &'a str, locale: &str) -> &'a str {
+    let (_, footer) = html.split_once("class=\"foot-langs\"").unwrap();
+    let (before, _) = footer.split_once(&format!("\" lang=\"{locale}\"")).unwrap();
+    before.rsplit_once("href=\"").unwrap().1
+}
+
+#[tokio::test]
+async fn postgres_event_detail_footer_keeps_event_without_discovery_metadata() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("disposable PostgreSQL");
+    insert_slug_collision(&db.pool).await;
+    let app = event_shell(&db.pool);
+
+    let mut lock = db.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE editorial_discovery IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+
+    for (source, other_locale, target, title) in [
+        (
+            "/pl/events/spring",
+            "en",
+            "/en/events/spring-tournament",
+            "Spring tournament",
+        ),
+        (
+            "/en/events/spring-tournament",
+            "pl",
+            "/pl/events/spring",
+            "Wiosenne zawody",
+        ),
+    ] {
+        let html = public_html(&app, source).await;
+        let alternate = footer_language_link(&html, other_locale);
+        assert_eq!(alternate, target);
+        assert!(public_html(&app, alternate).await.contains(title));
+    }
+    let english_only = public_html(&app, "/en/events/spring").await;
+    assert_eq!(footer_language_link(&english_only, "pl"), "/language/pl");
+
+    lock.rollback().await.unwrap();
+    db.close().await;
+}
+
+async fn seed_bilingual_event_pages(pool: &PgPool) {
+    sqlx::query(
+        "WITH added AS (
+            INSERT INTO events(status, starts_at, ends_at, created_by, updated_by, published_by)
+            SELECT 'published', start, start + interval '1 minute', $1, $1, $1
+            FROM generate_series('2096-04-01 01:00Z'::timestamptz,
+                                 '2096-04-01 07:40Z'::timestamptz, interval '1 minute') start
+            RETURNING id, starts_at
+        )
+        INSERT INTO event_translations(event_id, locale, title, slug, summary, body)
+        SELECT id, locale, CASE WHEN starts_at = '2096-04-01 07:40Z' THEN 'Final event'
+                                ELSE 'Earlier event' END, id::text, 'Summary', 'Body'
+        FROM added CROSS JOIN (VALUES ('en'), ('pl')) AS locales(locale)",
+    )
+    .bind(Uuid::now_v7())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn postgres_event_archive_footer_preserves_page() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("disposable PostgreSQL");
+    seed_bilingual_event_pages(&db.pool).await;
+    let app = event_shell(&db.pool);
+
+    for (from, to) in [("pl", "en"), ("en", "pl")] {
+        let html = public_html(&app, &format!("/{from}/events?page=2")).await;
+        let alternate = footer_language_link(&html, to);
+        assert_eq!(alternate, format!("/{to}/events?page=2"));
+        let target = public_html(&app, alternate).await;
+        assert!(target.contains("Final event"));
+        assert!(!target.contains("Earlier event"));
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_event_calendar_footer_preserves_month_and_page() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("disposable PostgreSQL");
+    seed_bilingual_event_pages(&db.pool).await;
+    let app = event_shell(&db.pool);
+
+    for (from, to) in [("en", "pl"), ("pl", "en")] {
+        let path = format!("/{from}/events/calendar/month?month=2096-04&page=2");
+        let html = public_html(&app, &path).await;
+        let alternate = footer_language_link(&html, to);
+        assert_eq!(
+            alternate,
+            format!("/{to}/events/calendar/month?month=2096-04&#38;page=2")
+        );
+        let target = public_html(&app, &alternate.replace("&#38;", "&")).await;
+        assert!(target.contains("Final event"));
+        assert!(!target.contains("Earlier event"));
+        assert!(target.contains("id=\"day-2096-04-01\""));
+    }
+    db.close().await;
+}

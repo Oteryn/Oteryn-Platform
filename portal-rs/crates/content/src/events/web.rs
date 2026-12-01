@@ -22,6 +22,7 @@ use oteryn_admin::{
 };
 use oteryn_web::{
     Language,
+    chrome::AlternateUrl,
     ratelimit::{self, ClientSource, Keys, NamedPolicy, RateLimiter},
     session::{self, BrowserSession, SessionLayer},
 };
@@ -68,12 +69,26 @@ pub fn public_router(pool: PgPool) -> Router {
         .layer(middleware::from_fn(headers))
 }
 
-async fn redirect_archive(Query(pagination): Query<crate::Pagination>) -> Redirect {
-    if pagination.page == 0 {
-        Redirect::to("/pl/events")
+async fn redirect_archive(
+    headers: HeaderMap,
+    Query(pagination): Query<crate::Pagination>,
+) -> Redirect {
+    Redirect::to(&archive_path(
+        Language::negotiate(&headers).code(),
+        pagination.page,
+    ))
+}
+
+fn archive_path(lang: &str, page: u32) -> String {
+    if page == 0 {
+        format!("/{lang}/events")
     } else {
-        Redirect::to(&format!("/pl/events?page={}", pagination.page))
+        format!("/{lang}/events?page={page}")
     }
+}
+
+fn other_locale(lang: &str) -> &'static str {
+    if lang == "pl" { "en" } else { "pl" }
 }
 
 async fn redirect_event(
@@ -292,7 +307,7 @@ async fn index(
             } else {
                 String::new()
             };
-            oteryn_web::render(&PublicPage {
+            let mut page = oteryn_web::render(&PublicPage {
                 lang: &lang,
                 title: text(&lang, "events"),
                 calendar_label: text(&lang, "calendar"),
@@ -308,7 +323,10 @@ async fn index(
                     .collect(),
                 detail: false,
                 preview_notice: String::new(),
-            })
+            });
+            page.extensions_mut()
+                .insert(AlternateUrl(archive_path(other_locale(&lang), q.page)));
+            page
         }
         Err(e) => response(e),
     }
@@ -327,20 +345,29 @@ async fn show(
     };
     match events.public_page(&lang, Some(&slug), 0, 1, &zone).await {
         Ok(mut rows) => match rows.pop() {
-            Some(row) => oteryn_web::render(&PublicPage {
-                lang: &lang,
-                title: row.event.title.clone(),
-                calendar_label: text(&lang, "calendar"),
-                zone_label: text(&lang, "time-zone"),
-                export_label: text(&lang, "export-event"),
-                zone,
-                empty: String::new(),
-                events: vec![EventCard::new(&lang, row)],
-                detail: true,
-                preview_notice: String::new(),
-                next_label: String::new(),
-                next: 0,
-            }),
+            Some(row) => {
+                let other = other_locale(&lang);
+                let alternate = match &row.alternate_slug {
+                    Some(slug) => format!("/{other}/events/{slug}"),
+                    None => format!("/language/{other}"),
+                };
+                let mut page = oteryn_web::render(&PublicPage {
+                    lang: &lang,
+                    title: row.event.title.clone(),
+                    calendar_label: text(&lang, "calendar"),
+                    zone_label: text(&lang, "time-zone"),
+                    export_label: text(&lang, "export-event"),
+                    zone,
+                    empty: String::new(),
+                    events: vec![EventCard::new(&lang, row)],
+                    detail: true,
+                    preview_notice: String::new(),
+                    next_label: String::new(),
+                    next: 0,
+                });
+                page.extensions_mut().insert(AlternateUrl(alternate));
+                page
+            }
             None => StatusCode::NOT_FOUND.into_response(),
         },
         Err(e) => response(e),
@@ -363,6 +390,7 @@ fn detail(lang: &str, event: PublicEvent, preview_notice: String) -> Response {
                 event,
                 local_start,
                 local_end,
+                alternate_slug: None,
             },
         )],
         detail: true,

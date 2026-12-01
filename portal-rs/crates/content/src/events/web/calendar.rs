@@ -1,4 +1,4 @@
-use super::{TimeLabel, display_date, locale, response, text};
+use super::{AlternateUrl, TimeLabel, display_date, locale, other_locale, response, text};
 use crate::{
     Pagination,
     events::{Error, Events, repository::CalendarEvent},
@@ -218,7 +218,7 @@ async fn render_month(
     cells.extend(days.iter().map(Some));
     cells.resize(cells.len().next_multiple_of(7), None);
 
-    Ok(oteryn_web::render(&CalendarPage {
+    let mut page = oteryn_web::render(&CalendarPage {
         lang,
         heading: text(lang, "calendar"),
         title: format!("{month_name} {year}"),
@@ -247,7 +247,13 @@ async fn render_month(
         csrf: session.csrf_token().await?,
         zone,
         zones: &zones,
-    }))
+    });
+    page.extensions_mut().insert(AlternateUrl(month_path(
+        other_locale(lang),
+        Some(first),
+        query.page,
+    )));
+    Ok(page)
 }
 
 #[derive(Deserialize)]
@@ -288,14 +294,19 @@ async fn save_zone(
         form.zone
     ))
     .map_err(|_| Error::Invalid)?;
+    let target = month_path(lang, month, query.page);
+    Ok(([(header::SET_COOKIE, cookie)], Redirect::to(&target)).into_response())
+}
+
+fn month_path(lang: &str, month: Option<Date>, page: u32) -> String {
     let mut target = format!("/{lang}/events/calendar/month");
     if let Some(first) = month {
         target.push_str("?month=");
         target.push_str(&month_key(first));
     }
-    if query.page > 0 {
+    if page > 0 {
         target.push(if month.is_some() { '&' } else { '?' });
-        target.push_str(&format!("page={}", query.page));
+        target.push_str(&format!("page={page}"));
     }
-    Ok(([(header::SET_COOKIE, cookie)], Redirect::to(&target)).into_response())
+    target
 }
