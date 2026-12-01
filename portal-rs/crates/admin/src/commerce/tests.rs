@@ -1416,6 +1416,264 @@ async fn a3_commerce_queue_pagination_and_terminal_disposition() {
 }
 
 #[tokio::test]
+async fn postgres_staff_approval_preserves_settled_checkout_capacity() {
+    use oteryn_payments::{
+        AccountReader, AccountState, Amount, IntentState, PaymentEvent, PaymentFlags, Payments,
+        TestProvider, WebhookOutcome,
+    };
+    struct Payer(PgPool);
+    impl AccountReader for Payer {
+        async fn state(&self, account: Uuid) -> Result<AccountState, oteryn_payments::Error> {
+            self.state_in(&mut *self.0.acquire().await?, account).await
+        }
+
+        async fn state_in(
+            &self,
+            connection: &mut PgConnection,
+            account: Uuid,
+        ) -> Result<AccountState, oteryn_payments::Error> {
+            Ok(
+                if wallet::value_eligible_in(connection, account)
+                    .await
+                    .unwrap()
+                {
+                    AccountState::Active
+                } else {
+                    AccountState::Restricted
+                },
+            )
+        }
+    }
+
+    let h = Harness::new().await.expect("PostgreSQL required");
+    let ledger = h.effects().wallet;
+    let balance = wallet::MAX_BALANCE - 100;
+    ledger
+        .adjust(
+            Uuid::now_v7(),
+            h.target,
+            balance,
+            h.actor,
+            "Opening balance",
+        )
+        .await
+        .unwrap();
+    let provider = TestProvider::new(&[7; 32]).unwrap();
+    let payments = Payments::new(
+        h.pool.clone(),
+        provider.clone(),
+        Payer(h.pool.clone()),
+        PaymentFlags { enabled: true },
+    );
+    let intent = payments
+        .create_intent(
+            h.target,
+            Amount {
+                minor_units: 250,
+                currency: "PLN".into(),
+            },
+        )
+        .await
+        .unwrap();
+    // The checkout predates intended_payment_intent_id.
+    sqlx::query(
+        "INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency,payment_intent_id)
+         VALUES($1,$2,'fixture',100,250,'PLN',$1)",
+    ).bind(intent.id).bind(h.target).execute(&h.pool).await.unwrap();
+    let body = serde_json::to_vec(&PaymentEvent {
+        event_id: "settled".into(),
+        intent_id: intent.id,
+        provider_reference: intent.provider_reference,
+        amount: intent.amount,
+        state: IntentState::Succeeded,
+    })
+    .unwrap();
+    let signature = provider.sign(&body).unwrap();
+    assert_eq!(
+        payments.webhook(&body, &signature).await.unwrap(),
+        WebhookOutcome::Applied
+    );
+
+    let app_for = |actor, flags| {
+        crate::web::guarded(
+            http::configured_routes(h.pool.clone(), flags, None),
+            h.pool.clone(),
+            crate::web::PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            Session(actor, h.pool.clone()),
+            Authority(h.pool.clone()),
+            rbac::Permission::Access,
+        )
+    };
+    let proposer = app_for(h.actor, flags());
+    let reviewer = app_for(h.second, flags());
+    let disabled = app_for(
+        h.actor,
+        Flags {
+            wallet: false,
+            ..flags()
+        },
+    );
+    let payments_off = app_for(
+        h.second,
+        Flags {
+            payments: false,
+            ..flags()
+        },
+    );
+    let (cookie, csrf) = login(proposer.clone()).await;
+    let (reviewer_cookie, reviewer_csrf) = login(reviewer.clone()).await;
+    let (disabled_cookie, disabled_csrf) = login(disabled.clone()).await;
+    let (payments_off_cookie, payments_off_csrf) = login(payments_off.clone()).await;
+    let id = Uuid::now_v7();
+    let submit = |token: &str, amount| {
+        format!(
+            "_csrf={token}&request_id={id}&target={}&reason=Reviewed+correction&amount={amount}",
+            h.target
+        )
+    };
+    let approval = format!("/admin/commerce/approvals/{id}");
+    let approve = |token: &str| format!("_csrf={token}&reason=value_verified");
+    let post = |path: &str, cookie: &str, lang: &str, body: String| {
+        HttpRequest::post(path)
+            .header("host", "staff.test")
+            .header("origin", "https://staff.test")
+            .header("cookie", cookie)
+            .header("accept-language", lang)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .unwrap()
+    };
+
+    for lang in ["en", "pl"] {
+        let page = disabled
+            .clone()
+            .oneshot(
+                HttpRequest::get("/admin/commerce")
+                    .header("host", "staff.test")
+                    .header("cookie", &disabled_cookie)
+                    .header("accept-language", lang)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.status(), StatusCode::OK);
+        let html =
+            String::from_utf8(to_bytes(page.into_body(), 200_000).await.unwrap().to_vec()).unwrap();
+        assert!(html.contains("/admin/commerce/grant"));
+        assert!(!html.contains("/admin/commerce/adjust"));
+        let response = disabled
+            .clone()
+            .oneshot(post(
+                "/admin/commerce/adjust",
+                &disabled_cookie,
+                lang,
+                submit(&disabled_csrf, 1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    let response = proposer
+        .clone()
+        .oneshot(post(
+            "/admin/commerce/adjust",
+            &cookie,
+            "en",
+            submit(&csrf, 0),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let response = proposer
+        .clone()
+        .oneshot(post(
+            "/admin/commerce/adjust",
+            &cookie,
+            "en",
+            submit(&csrf, 1),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let response = proposer
+        .oneshot(post(&approval, &cookie, "en", approve(&csrf)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = reviewer
+        .clone()
+        .oneshot(post(&approval, &reviewer_cookie, "en", approve("invalid")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    for (app, cookie, csrf, lang) in [
+        (reviewer.clone(), &reviewer_cookie, &reviewer_csrf, "en"),
+        (payments_off, &payments_off_cookie, &payments_off_csrf, "pl"),
+    ] {
+        let response = app
+            .oneshot(post(&approval, cookie, lang, approve(csrf)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let html = String::from_utf8(
+            to_bytes(response.into_body(), 200_000)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains(&format!("lang=\"{lang}\"")));
+    }
+    assert!(ledger.operation(id).await.unwrap().is_none());
+    assert_eq!(ledger.balance(h.target).await.unwrap().available, balance);
+    let pending: bool = sqlx::query_scalar(
+        "SELECT approved_by IS NULL AND result IS NULL FROM commerce_operations WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert!(pending);
+    assert_eq!(
+        payments.webhook(&body, &signature).await.unwrap(),
+        WebhookOutcome::Replay
+    );
+
+    ledger
+        .adjust(Uuid::now_v7(), h.target, -1, h.actor, "Free headroom")
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let response = reviewer
+            .clone()
+            .oneshot(post(
+                &approval,
+                &reviewer_cookie,
+                "pl",
+                approve(&reviewer_csrf),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    }
+    assert_eq!(ledger.balance(h.target).await.unwrap().available, balance);
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE request_id=$1 AND action='commerce.wallet.adjusted'",
+    )
+    .bind(id)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(audits, 1);
+    h.close().await;
+}
+
+#[tokio::test]
 async fn a3_l6_02_staff_routes_refuse_restricted_acquisitions() {
     let started = std::time::Instant::now();
     let h = Harness::new().await.expect("PostgreSQL required");

@@ -744,7 +744,6 @@ async fn credit_return(
     .await?;
     ledger::insert_entry(db, settlement, account, -total, 0).await?;
     let after = before.apply(remaining, reserved_delta)?;
-    after.apply(ledger::incoming_capacity_in(db, account).await?, 0)?;
     for (id, (order, owed, coins)) in payments {
         if coins == 0 {
             continue;
@@ -771,6 +770,10 @@ async fn credit_return(
         .bind(settlement)
         .execute(&mut *db)
         .await?;
+    }
+    // Pending checkouts can only rely on debt still outstanding after the return.
+    if i128::from(gross) + i128::from(reserved_delta) > 0 {
+        after.apply(ledger::incoming_capacity_in(db, account).await?, 0)?;
     }
     Ok(surplus - remaining)
 }

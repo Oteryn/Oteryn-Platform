@@ -856,6 +856,92 @@ async fn store_debit_spends_inherited_proceeds_before_older_direct_lots() {
 }
 
 #[tokio::test]
+async fn linked_debt_refund_preserves_capacity_for_paid_checkout() {
+    let db = maturity_db().await.expect("PostgreSQL required");
+    let (ledger, proceeds) = inherited_proceeds(&db, false).await;
+    let (seller, purchase, refund) = (proceeds.seller, id(), id());
+    let mut tx = db.pool.begin().await.unwrap();
+    ledger
+        .clone()
+        .with_adjustment_kind(AdjustmentKind::StorePurchase)
+        .adjust_in(
+            &mut tx,
+            purchase,
+            seller,
+            -SALE_PROCEEDS,
+            seller,
+            &format!("store-purchase:{purchase}"),
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    ledger
+        .adjust(id(), seller, MAX_BALANCE, proceeds.buyer, "Opening balance")
+        .await
+        .unwrap();
+    let (debited, _) = charge_back_sale(&db, &proceeds).await;
+    assert_eq!(debited, 0);
+    let intent = id();
+    sqlx::query(
+        "WITH paid AS (
+             INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+             VALUES($1,$2,'test',$1::uuid::text,250,'PLN','succeeded') RETURNING id
+         )
+         INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency,payment_intent_id)
+         SELECT id,$2,'fixture',$3,250,'PLN',id FROM paid",
+    )
+    .bind(intent)
+    .bind(seller)
+    .bind(SALE_PROCEEDS)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let mut tx = db.pool.begin().await.unwrap();
+    refused(
+        ledger
+            .refund_in(&mut tx, refund, seller, purchase, SALE_PROCEEDS)
+            .await,
+        Refusal::Overflow,
+    );
+    tx.rollback().await.unwrap();
+    assert!(ledger.operation(refund).await.unwrap().is_none());
+    let mut conn = db.pool.acquire().await.unwrap();
+    assert_eq!(
+        outstanding_debt(&mut conn, seller).await.unwrap(),
+        SALE_PROCEEDS
+    );
+    drop(conn);
+
+    ledger
+        .adjust(
+            id(),
+            seller,
+            -SALE_PROCEEDS,
+            proceeds.buyer,
+            "Free headroom",
+        )
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let mut tx = db.pool.begin().await.unwrap();
+        ledger
+            .refund_in(&mut tx, refund, seller, purchase, SALE_PROCEEDS)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let mut conn = db.pool.acquire().await.unwrap();
+    assert_eq!(outstanding_debt(&mut conn, seller).await.unwrap(), 0);
+    drop(conn);
+    assert_eq!(
+        ledger.balance(seller).await.unwrap().available,
+        MAX_BALANCE - SALE_PROCEEDS
+    );
+    db.close().await;
+}
+
+#[tokio::test]
 async fn game_cancellation_repays_linked_seller_liability_before_older_debt() {
     let db = maturity_db().await.expect("real PostgreSQL required");
     let (ledger, proceeds) = inherited_proceeds(&db, false).await;

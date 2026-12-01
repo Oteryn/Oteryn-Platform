@@ -145,6 +145,319 @@ impl Database {
 fn id() -> Uuid {
     Uuid::now_v7()
 }
+
+async fn settled_checkout(pool: &PgPool, account: Uuid, coins: i64) -> Uuid {
+    let intent = id();
+    // Exercise the interrupted checkout shape as well as the settled intent:
+    // the final checkout link can be missing until the browser retries.
+    sqlx::query(
+        "INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+         VALUES($1,$2,'test',$1::uuid::text,250,'PLN','succeeded')",
+    )
+    .bind(intent)
+    .bind(account)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency,
+                                     intended_payment_intent_id)
+         VALUES($1,$2,'fixture',$3,250,'PLN',$1)",
+    )
+    .bind(intent)
+    .bind(account)
+    .bind(coins)
+    .execute(pool)
+    .await
+    .unwrap();
+    intent
+}
+
+#[tokio::test]
+async fn credit_cannot_spend_debt_already_counted_toward_paid_checkout() {
+    let db = Database::open().await.expect("PostgreSQL required");
+    let ledger = db.ledger();
+    let (account, actor, key) = (id(), id(), id());
+    let balance = MAX_BALANCE - 80;
+    ledger
+        .adjust(id(), account, balance, actor, "Opening balance")
+        .await
+        .unwrap();
+    let debt = db.debt(account, 20, 1).await;
+    let intent = settled_checkout(&db.pool, account, 100).await;
+
+    refused(
+        ledger.adjust(key, account, 1, actor, "Correction").await,
+        Refusal::Overflow,
+    );
+    assert_eq!(db.owed_on(debt).await, 20);
+    assert_eq!(db.available(account).await, balance);
+
+    let mut tx = db.pool.begin().await.unwrap();
+    let delivery = db.ledger().with_adjustment_kind(AdjustmentKind::TopUp);
+    let reason = format!("wallet-top-up:{intent}");
+    delivery
+        .adjust_in(&mut tx, intent, account, 100, account, &reason)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(db.owed_on(debt).await, 20);
+    refused(
+        ledger.adjust(key, account, 1, actor, "Correction").await,
+        Refusal::Overflow,
+    );
+    let mut tx = db.pool.begin().await.unwrap();
+    delivery
+        .adjust_in(&mut tx, intent, account, 100, account, &reason)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(db.owed_on(debt).await, 0);
+    assert_eq!(db.available(account).await, MAX_BALANCE);
+
+    let mut tx = db.pool.begin().await.unwrap();
+    assert!(
+        delivery
+            .adjust_in(&mut tx, intent, account, 100, account, &reason)
+            .await
+            .unwrap()
+            .replayed
+    );
+    tx.commit().await.unwrap();
+    db.close().await;
+}
+
+#[tokio::test]
+async fn neutral_release_and_debit_can_recover_legacy_overbooking() {
+    let db = Database::open().await.expect("PostgreSQL required");
+    let ledger = db.ledger().with_coin_maturity(true);
+    let (account, actor, reservation, release) = (id(), id(), id(), id());
+    ledger
+        .adjust(id(), account, MAX_BALANCE - 100, actor, "Opening balance")
+        .await
+        .unwrap();
+    ledger
+        .reserve_offer(reservation, account, MAX_BALANCE - 100, None)
+        .await
+        .unwrap();
+    let intent = settled_checkout(&db.pool, account, 101).await;
+
+    let released = ledger.release(release, account, reservation).await.unwrap();
+    assert_eq!(
+        (released.available_after, released.reserved_after),
+        (MAX_BALANCE - 100, 0)
+    );
+    assert!(
+        ledger
+            .release(release, account, reservation)
+            .await
+            .unwrap()
+            .replayed
+    );
+    ledger
+        .adjust(id(), account, -1, actor, "Free headroom")
+        .await
+        .unwrap();
+    let mut tx = db.pool.begin().await.unwrap();
+    ledger
+        .with_adjustment_kind(AdjustmentKind::TopUp)
+        .adjust_in(
+            &mut tx,
+            intent,
+            account,
+            101,
+            account,
+            &format!("wallet-top-up:{intent}"),
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(db.available(account).await, MAX_BALANCE);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn concurrent_transfers_only_use_capacity_left_after_paid_checkout() {
+    let db = Database::open().await.expect("PostgreSQL required");
+    let ledger = db.ledger();
+    let (sender, recipient, actor) = (id(), id(), id());
+    ledger
+        .adjust(id(), sender, 2, actor, "Opening balance")
+        .await
+        .unwrap();
+    ledger
+        .adjust(id(), recipient, MAX_BALANCE - 101, actor, "Opening balance")
+        .await
+        .unwrap();
+    settled_checkout(&db.pool, recipient, 100).await;
+
+    let (first, second) = (id(), id());
+    let (a, b) = tokio::join!(
+        ledger.transfer(first, sender, recipient, 1),
+        ledger.transfer(second, sender, recipient, 1)
+    );
+    let (accepted, rejected, refusal) = if a.is_ok() {
+        (first, second, b)
+    } else {
+        (second, first, a)
+    };
+    refused(refusal, Refusal::Overflow);
+    assert_eq!(db.available(sender).await, 1);
+    assert_eq!(db.available(recipient).await, MAX_BALANCE - 100);
+    assert!(
+        ledger
+            .transfer(accepted, sender, recipient, 1)
+            .await
+            .unwrap()
+            .replayed
+    );
+    assert!(ledger.operation(rejected).await.unwrap().is_none());
+    db.close().await;
+}
+
+#[tokio::test]
+async fn reward_grant_preserves_paid_checkout_capacity() {
+    let db = Database::open().await.expect("PostgreSQL required");
+    let ledger = db.ledger();
+    let (account, actor, key) = (id(), id(), id());
+    ledger
+        .adjust(id(), account, MAX_BALANCE - 101, actor, "Opening balance")
+        .await
+        .unwrap();
+    settled_checkout(&db.pool, account, 100).await;
+    refused(
+        ledger
+            .grant(key, account, 2, actor, "Reward", GrantKind::Reward)
+            .await,
+        Refusal::Overflow,
+    );
+    assert!(ledger.operation(key).await.unwrap().is_none());
+    let grant = || ledger.grant(key, account, 1, actor, "Reward", GrantKind::Reward);
+    assert_eq!(grant().await.unwrap().available_after, MAX_BALANCE - 100);
+    assert!(grant().await.unwrap().replayed);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn market_fill_rolls_back_when_buyer_capacity_is_promised() {
+    let db = Database::open().await.expect("PostgreSQL required");
+    let ledger = db.ledger();
+    let (seller, buyer, actor, offer, fill) = (id(), id(), id(), id(), id());
+    ledger
+        .adjust(id(), seller, 1, actor, "Opening balance")
+        .await
+        .unwrap();
+    ledger
+        .adjust(id(), buyer, MAX_BALANCE - 100, actor, "Opening balance")
+        .await
+        .unwrap();
+    ledger.reserve_offer(offer, seller, 1, None).await.unwrap();
+    settled_checkout(&db.pool, buyer, 100).await;
+    refused(
+        ledger.settle(fill, offer, buyer, 1).await,
+        Refusal::Overflow,
+    );
+    assert_eq!(ledger.balance(seller).await.unwrap().reserved, 1);
+    assert!(ledger.operation(fill).await.unwrap().is_none());
+    ledger
+        .adjust(id(), buyer, -1, actor, "Free headroom")
+        .await
+        .unwrap();
+    ledger.settle(fill, offer, buyer, 1).await.unwrap();
+    assert!(ledger.settle(fill, offer, buyer, 1).await.unwrap().replayed);
+    assert_eq!(db.available(buyer).await, MAX_BALANCE - 100);
+    assert_eq!(ledger.balance(seller).await.unwrap().reserved, 0);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn transfer_reversal_rolls_back_when_sender_capacity_is_promised() {
+    let db = Database::open().await.expect("PostgreSQL required");
+    let ledger = db.ledger();
+    let (sender, recipient, transfer, actor, reversal) =
+        (id(), id(), id(), create_account(&db).await.unwrap(), id());
+    ledger
+        .adjust(id(), sender, MAX_BALANCE - 99, actor, "Opening balance")
+        .await
+        .unwrap();
+    ledger
+        .transfer(transfer, sender, recipient, 1)
+        .await
+        .unwrap();
+    settled_checkout(&db.pool, sender, 100).await;
+    let mut tx = db.pool.begin().await.unwrap();
+    refused(
+        reverse_transfer_in(&mut tx, reversal, transfer, actor, "Reviewed reversal").await,
+        Refusal::Overflow,
+    );
+    tx.rollback().await.unwrap();
+    assert!(ledger.operation(reversal).await.unwrap().is_none());
+    assert_eq!(db.available(recipient).await, 1);
+    ledger
+        .adjust(id(), sender, -1, actor, "Free headroom")
+        .await
+        .unwrap();
+    for replayed in [false, true] {
+        let mut tx = db.pool.begin().await.unwrap();
+        let receipt = reverse_transfer_in(&mut tx, reversal, transfer, actor, "Reviewed reversal")
+            .await
+            .unwrap();
+        assert_eq!(receipt.replayed, replayed);
+        tx.commit().await.unwrap();
+    }
+    assert_eq!(db.available(sender).await, MAX_BALANCE - 100);
+    assert_eq!(db.available(recipient).await, 0);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn payout_reservation_and_paid_checkout_share_headroom() {
+    let db = Database::open().await.expect("PostgreSQL required");
+    let ledger = db.ledger();
+    let (account, actor, payout) = (id(), id(), id());
+    ledger
+        .adjust(id(), account, MAX_BALANCE - 100, actor, "Opening balance")
+        .await
+        .unwrap();
+    let intent = settled_checkout(&db.pool, account, 100).await;
+    let mut tx = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT account_id FROM wallet_accounts WHERE account_id=$1 FOR UPDATE")
+        .bind(account)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    refused(
+        reserve_incoming_in(&mut tx, payout, account, 1).await,
+        Refusal::Overflow,
+    );
+    tx.rollback().await.unwrap();
+
+    sqlx::query("UPDATE payment_intents SET state='refunded' WHERE id=$1")
+        .bind(intent)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let mut tx = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT account_id FROM wallet_accounts WHERE account_id=$1 FOR UPDATE")
+        .bind(account)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    reserve_incoming_in(&mut tx, payout, account, 1)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    refused(
+        ledger.adjust(id(), account, 100, actor, "Correction").await,
+        Refusal::Overflow,
+    );
+    ledger
+        .adjust(id(), account, 99, actor, "Correction")
+        .await
+        .unwrap();
+    assert_eq!(db.available(account).await, MAX_BALANCE - 1);
+    db.close().await;
+}
 fn refused<T: std::fmt::Debug>(result: Result<T, Error>, expected: Refusal) {
     assert!(
         matches!(result, Err(Error::Refused(reason)) if reason == expected),

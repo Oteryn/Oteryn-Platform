@@ -940,7 +940,8 @@ pub(crate) async fn credit_deltas(
     if amount == 0 && reserved == 0 {
         return Ok(0);
     }
-    // Gross credit and debt debit commit together. Validate their net effect.
+    // Check the balance and pending promises after debt settlement. The same
+    // debt cannot absorb both this credit and a later paid top-up.
     insert_entry(tx, key, account, amount, reserved).await?;
     let repaid = if amount > 0 {
         crate::debt::settle(tx, key, account, amount).await?
@@ -948,8 +949,11 @@ pub(crate) async fn credit_deltas(
         0
     };
     let after = before.apply(amount - repaid, reserved)?;
-    let incoming = incoming_capacity_in(tx, account).await?;
-    after.apply(incoming, 0)?;
+    // A return from reserved to available cannot consume headroom, even when
+    // some of the return pays down debt and increases a checkout's net promise.
+    if i128::from(amount) + i128::from(reserved) > 0 {
+        after.apply(incoming_capacity_in(tx, account).await?, 0)?;
+    }
     Ok(repaid)
 }
 pub(crate) async fn entry(
@@ -1681,20 +1685,16 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
     }
 }
 
-/// Capacity promised to irreversible incoming payouts. Caller holds the wallet
-/// row lock, as do all credits and reservation writers.
+/// Capacity promised to incoming payouts and undelivered paid checkouts.
+/// For a mutation the caller holds the wallet row lock, as do credits,
+/// reservation writers and checkout settlement.
 pub async fn incoming_capacity_in(db: &mut PgConnection, account: Uuid) -> Result<i64, Error> {
-    Ok(sqlx::query_scalar(
-        "SELECT COALESCE(sum(amount),0)::bigint FROM wallet_incoming_capacity WHERE account_id=$1",
-    )
-    .bind(account)
-    .fetch_one(db)
-    .await?)
+    incoming_capacity_with_topup_in(db, account, 0).await
 }
 
-/// Project incoming capacity under the wallet lock, including a proposed
-/// browser checkout. A succeeded checkout promises its package until delivery
-/// claims the intent's top_up operation. Refunds before delivery end the promise.
+/// Include a proposed browser checkout in the existing promises. A succeeded
+/// checkout reserves its package until delivery claims the intent's top_up
+/// operation in the credit transaction, or a refund or chargeback settles.
 /// All pending packages share the debt that is still available to repay.
 pub async fn incoming_capacity_with_topup_in(
     db: &mut PgConnection,
@@ -1704,29 +1704,29 @@ pub async fn incoming_capacity_with_topup_in(
     if proposed_coins < 0 {
         return Err(Refusal::InvalidAmount.into());
     }
-    let repayable: i64 = crate::debt::repayable_debts(db, account, proposed_coins)
-        .await?
-        .iter()
-        .map(|(_, _, owed)| owed)
-        .sum();
-    Ok(sqlx::query_scalar(
-        "WITH packages AS (
-            SELECT COALESCE(sum(t.coins), 0) + $2::bigint AS gross
-            FROM store_web_topups t
-            JOIN payment_intents i ON i.id=COALESCE(t.payment_intent_id,t.intended_payment_intent_id) AND i.account_id=t.account_id
-            WHERE t.account_id=$1 AND i.state='succeeded'
-              AND NOT EXISTS (SELECT 1 FROM wallet_operations w
-                              WHERE w.id=i.id AND w.account_id=t.account_id AND w.kind='top_up')
-        )
-        SELECT ((SELECT COALESCE(sum(amount), 0) FROM wallet_incoming_capacity WHERE account_id=$1)
-                + CASE WHEN gross > 0 THEN GREATEST(0, gross - $3::bigint) ELSE 0 END)::bigint
-        FROM packages",
+    let (gross, payouts): (i64, i64) = sqlx::query_as(
+        "SELECT (COALESCE(sum(t.coins), 0) + $2::bigint)::bigint,
+                (SELECT COALESCE(sum(amount), 0)::bigint FROM wallet_incoming_capacity WHERE account_id=$1)
+         FROM store_web_topups t
+         JOIN payment_intents i ON i.id=COALESCE(t.payment_intent_id,t.intended_payment_intent_id) AND i.account_id=t.account_id
+         WHERE t.account_id=$1 AND i.state='succeeded'
+           AND NOT EXISTS (SELECT 1 FROM wallet_operations w
+                           WHERE w.id=i.id AND w.account_id=t.account_id AND w.kind='top_up')",
     )
     .bind(account)
     .bind(proposed_coins)
-    .bind(repayable)
-    .fetch_one(db)
-    .await?)
+    .fetch_one(&mut *db)
+    .await?;
+    if gross == 0 {
+        return Ok(payouts);
+    }
+    let repayable = crate::debt::repayable_debts(db, account, proposed_coins)
+        .await?
+        .into_iter()
+        .fold(0_i64, |sum, (_, _, owed)| sum.saturating_add(owed));
+    payouts
+        .checked_add(gross - gross.min(repayable))
+        .ok_or_else(|| Refusal::Overflow.into())
 }
 
 /// Reserve the gross payout conservatively: competing debt repayments cannot
