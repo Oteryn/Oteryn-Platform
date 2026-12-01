@@ -2097,6 +2097,9 @@ pub(super) mod cutover_tests {
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+    #[path = "sandbox_refund_recovery_tests.rs"]
+    mod sandbox_refund_recovery_tests;
+
     #[derive(Clone)]
     pub(crate) struct Host(pub(crate) PgPool);
 

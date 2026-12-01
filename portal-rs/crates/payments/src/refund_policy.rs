@@ -152,16 +152,19 @@ impl Dispatch {
         Self::configured_stripe(pool, lookup)
     }
 
-    /// Stripe readback remains available for existing obligations. The refund
-    /// flag also permits an initial POST for an undispatched wallet booking.
+    /// The refund flag enables sandbox settlement and permits an initial POST
+    /// for an undispatched Stripe wallet booking. Stripe readback remains
+    /// available for existing obligations.
     pub fn configured_recovery(
         pool: PgPool,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Option<impl outbox::Cleanup> {
-        if CoinSettings::from_lookup(&lookup).enabled {
-            return None;
-        }
         let allow_initial_post = lookup("OTERYN_REFUNDS_ENABLED").as_deref() == Some("true");
+        let sandbox = CoinSettings::from_lookup(&lookup);
+        if sandbox.enabled {
+            return allow_initial_post
+                .then(|| Self::for_checkout(pool, sandbox.environment, None).recovery(false));
+        }
         Self::configured_stripe(pool, lookup).map(|dispatch| dispatch.recovery(allow_initial_post))
     }
 
@@ -888,24 +891,37 @@ impl outbox::Cleanup for Recovery {
 
 impl Dispatch {
     async fn recover_dead(&self, allow_initial_post: bool) -> Result<(), Error> {
-        let Some(stripe) = &self.stripe else {
-            return Ok(());
-        };
+        let sandbox = self.stripe.is_none();
         // Throttle recovery on the original job while preserving its attempt
-        // count and provider idempotency key.
+        // count and provider idempotency key. The sandbox debit also identifies
+        // already-settled jobs whose worker stopped before acknowledging them.
         let job: Option<(Uuid, String)> = sqlx::query_as(
             "WITH due AS (
                  SELECT j.id FROM outbox j
                  JOIN coin_purchase_orders o ON o.id::text=j.idempotency_key
-                 JOIN stripe_capture_evidence c ON c.order_id=o.id
                  WHERE j.kind=$1 AND j.state='dead' AND j.run_after<=clock_timestamp()
                    AND j.payload->>'order'=j.idempotency_key
-                   AND o.environment=$2 AND c.environment=$2 AND c.merchant=$3
-                   AND (EXISTS (SELECT FROM wallet_incoming_capacity w
-                               WHERE w.id::text=j.payload->>'request_id'
-                                 AND w.account_id=o.payer_account_id)
-                        OR EXISTS (SELECT FROM stripe_pre_credit_refunds p
-                                   WHERE p.order_id=o.id AND p.outcome IS NULL))
+                   AND o.environment=$2
+                   AND (
+                     ($4 AND EXISTS (
+                         SELECT FROM payment_intents i
+                         JOIN wallet_operations w ON w.account_id=i.account_id
+                         WHERE i.id=o.payment_intent_id AND i.account_id=o.payer_account_id
+                           AND i.id::text=j.payload->>'intent' AND i.provider='test'
+                           AND w.reference_id=o.id AND w.reason='coin-purchase-refund'
+                           AND w.id::text=j.payload->>'request_id'
+                     ))
+                     OR (NOT $4 AND EXISTS (
+                          SELECT FROM stripe_capture_evidence c
+                          WHERE c.order_id=o.id AND c.environment=$2 AND c.merchant=$3
+                     ) AND (
+                          EXISTS (SELECT FROM wallet_incoming_capacity w
+                                  WHERE w.id::text=j.payload->>'request_id'
+                                    AND w.account_id=o.payer_account_id)
+                          OR EXISTS (SELECT FROM stripe_pre_credit_refunds p
+                                     WHERE p.order_id=o.id AND p.outcome IS NULL)
+                     ))
+                   )
                  ORDER BY j.run_after,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
              )
              UPDATE outbox j SET run_after=clock_timestamp()+interval '5 minutes'
@@ -913,16 +929,19 @@ impl Dispatch {
         )
         .bind(JOB_KIND)
         .bind(&self.environment)
-        .bind(stripe.merchant())
+        .bind(self.stripe.as_ref().and_then(StripeProvider::merchant))
+        .bind(sandbox)
         .fetch_optional(&self.pool)
         .await?;
         let Some((job, payload)) = job else {
             return Ok(());
         };
         let refund = Refund::from_payload(&payload)?;
-        // The locked dispatch path records a first attempt before sending.
+        // For Stripe, dispatch records a first attempt before sending.
         // Once that record exists, exhausted jobs recover through readback.
-        let posting = if allow_initial_post && refund.coins > 0 {
+        let posting = if sandbox {
+            StripePosting::Retry
+        } else if allow_initial_post && refund.coins > 0 {
             StripePosting::FirstAttempt
         } else {
             StripePosting::ReadOnly
