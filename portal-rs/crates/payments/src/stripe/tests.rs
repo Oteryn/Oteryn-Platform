@@ -2246,7 +2246,7 @@ async fn postgres_checkout_review_preserves_binding_and_projects_unbound_review(
         fail_first: Some(Timeout::BeforeCommit),
         ..QualifiedRemote::default()
     });
-    let (h, mut worker) = Harness::qualified_at(remote.clone(), Some(20261130200000)).await?;
+    let (h, mut worker) = Harness::qualified(remote.clone()).await?;
     let order = h.new_order().await?;
     assert!(matches!(
         h.coins.checkout(h.payer, order.order_id).await,
@@ -2333,19 +2333,34 @@ async fn postgres_checkout_review_preserves_binding_and_projects_unbound_review(
         .await?,
         1
     );
-    // Recreate both stored forms of review from before the fix and upgrade.
-    sqlx::query("UPDATE stripe_checkout_requests SET status='review' WHERE order_id=$1")
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_checkout_review_migration_repairs_legacy_orders() -> TestResult {
+    let remote = Arc::new(QualifiedRemote {
+        fail_first: Some(Timeout::BeforeCommit),
+        ..QualifiedRemote::default()
+    });
+    let (h, _) = Harness::qualified_at(remote, Some(20261130200000)).await?;
+    let unbound = h.new_order().await?;
+    assert!(matches!(
+        h.coins.checkout(h.payer, unbound.order_id).await,
+        Err(CoinError::Unavailable)
+    ));
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+
+    // Old review handling overwrote the binding and left unbound checkout links visible.
+    sqlx::query("UPDATE stripe_checkout_requests SET status='review' WHERE order_id IN ($1,$2)")
         .bind(order.order_id)
+        .bind(unbound.order_id)
         .execute(&h.pool)
         .await?;
-    sqlx::query(
-        "UPDATE coin_purchase_orders SET state='awaiting_payment',review_required=false,
-             checkout_url=$2,code='COIN_ORDER_AWAITING_PAYMENT' WHERE id=$1",
-    )
-    .bind(unbound.order_id)
-    .bind(unbound.checkout_url)
-    .execute(&h.pool)
-    .await?;
+    let before = h.coins.order(h.payer, unbound.request_id).await?;
+    assert_eq!(before.state, OrderState::AwaitingPayment);
+    assert_eq!(before.checkout_url, unbound.checkout_url);
+
     oteryn_db::migrate(&h.pool).await?;
     let repaired: Vec<String> = sqlx::query_scalar(
         "SELECT status FROM stripe_checkout_requests WHERE order_id IN ($1,$2) ORDER BY (order_id=$1) DESC",
@@ -2360,6 +2375,19 @@ async fn postgres_checkout_review_preserves_binding_and_projects_unbound_review(
     assert!(public.review_required);
     assert_eq!(public.code, crate::coin::REVIEW_CODE);
     assert_eq!(public.checkout_url, None);
+    assert_eq!(public.revision, before.revision + 1);
+
+    bind_qualified_order(&h, &order, true).await?;
+    h.deliver(
+        &charge_capture(
+            &order,
+            "legacy_review_capture",
+            webhook::now()?,
+            authenticated_card(),
+        ),
+        StatusCode::OK,
+    )
+    .await?;
     h.assert_state(&order, OrderState::Paid, 100).await?;
     h.close().await
 }
