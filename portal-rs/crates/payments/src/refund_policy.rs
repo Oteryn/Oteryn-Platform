@@ -160,8 +160,8 @@ impl Dispatch {
         }
     }
 
-    /// Keep booked refunds for other provider environments off this worker.
-    /// Use the order key and its stored intent, including for older jobs.
+    /// Keep refunds for other providers, environments or Stripe merchants off this worker.
+    /// Use the order key and stored intent and capture, including for older jobs.
     /// Orphaned or malformed jobs still go through normal delivery validation.
     pub fn restrict_claim(&self, query: &mut QueryBuilder<Postgres>) {
         query
@@ -171,6 +171,7 @@ impl Dispatch {
                 " OR NOT EXISTS (
                     SELECT FROM coin_purchase_orders o
                     JOIN payment_intents i ON i.id=o.payment_intent_id
+                    LEFT JOIN stripe_capture_evidence c ON c.order_id=o.id AND i.provider='stripe'
                     WHERE o.id=CASE WHEN pg_input_is_valid(outbox.idempotency_key,'uuid')
                                     THEN outbox.idempotency_key::uuid END
                       AND (i.provider <> ",
@@ -178,7 +179,9 @@ impl Dispatch {
             .push_bind(self.provider_name())
             .push(" OR o.environment <> ")
             .push_bind(&self.environment)
-            .push(")))");
+            .push(" OR (c.merchant IS NOT NULL AND c.merchant IS DISTINCT FROM ")
+            .push_bind(self.stripe.as_ref().and_then(StripeProvider::merchant))
+            .push("))))");
     }
 
     /// Staff authorization and four-eyes approval belong to Commerce.
