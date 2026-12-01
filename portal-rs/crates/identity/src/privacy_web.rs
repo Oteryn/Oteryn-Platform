@@ -76,6 +76,7 @@ async fn private_response(request: Request, next: axum::middleware::Next) -> Res
 #[derive(Template)]
 #[template(
     source = r#"<!doctype html><html lang="{{ lang }}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ title }}</title><link rel="stylesheet" href="/static/css/app.css"><link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"></head><body class="op-theme"><main class="op-stack"><h1>{{ title }}</h1>{% if invalid %}<p role="alert">{{ error }}</p>{% endif %}<form method="post" class="op-stack"><input type="hidden" name="_csrf" value="{{ csrf }}"><label class="op-row"><input type="checkbox" name="public_account_association" value="1"{% if prefs.public_account_association %} checked{% endif %}>{{ association }}</label><label class="op-row"><input type="checkbox" name="public_status_visible" value="1"{% if prefs.public_status_visible %} checked{% endif %}>{{ status }}</label><label for="locale">{{ language }}</label><select class="op-input" id="locale" name="locale"><option value="pl"{% if prefs.locale == "pl" %} selected{% endif %}>Polski</option><option value="en"{% if prefs.locale == "en" %} selected{% endif %}>English</option></select><button class="op-button" type="submit">{{ save }}</button></form>
+<p><a href="/{{ lang }}/account/privacy?action=journal-opt-out">{{ journal_opt_out }}</a></p>
 {% if let Some(path) = self.export_action() %}<p><a href="/{{ lang }}/{{ path }}">{{ self.shell_text("shell-account-export") }}</a></p>{% endif %}
 {% if closure_available %}<p><a href="/{{ lang }}/account/privacy/delete">{{ self.closure_label() }}</a></p>{% endif %}
 {% if self.overview_enabled() %}<p><a href="/account">{{ self.shell_text("shell-account-overview-back") }}</a></p>{% endif %}
@@ -90,6 +91,7 @@ struct Page {
     language: String,
     save: String,
     error: String,
+    journal_opt_out: String,
     invalid: bool,
     prefs: Preferences,
     csrf: String,
@@ -177,6 +179,7 @@ async fn page(
         language: text(lang, "language")?,
         save: text(lang, "save")?,
         error: text(lang, "invalid")?,
+        journal_opt_out: text(lang, "journal-opt-out")?,
         invalid,
         prefs,
         pending_closure,
@@ -309,6 +312,7 @@ mod tests {
                 "language",
                 "save",
                 "invalid",
+                "journal-opt-out",
             ] {
                 assert!(
                     !text(lang, key)
@@ -327,9 +331,166 @@ mod http_tests {
     use super::*;
     use axum::{
         body::{Body, to_bytes},
-        http::Request as HttpRequest,
+        extract::ConnectInfo,
+        http::{Method, Request as HttpRequest},
     };
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn privacy_journal_opt_out_http_postgresql() -> Result<(), Box<dyn std::error::Error>> {
+        let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+        let (pool, admin, schema) = test_support::database(&url).await?;
+        let web = oteryn_web::router_with_portal_entry_points(
+            oteryn_web::AppState { db: pool.clone() },
+            "static",
+        );
+        let app = web.clone().merge(router(pool.clone(), true));
+        let disabled = web.merge(router(pool.clone(), false));
+        let peer = std::net::SocketAddr::from(([192, 0, 2, 1], 12345));
+        for (lang, label, confirmation) in [
+            ("en", "Journal opt-out", "Journal disabled in the portal"),
+            (
+                "pl",
+                "Rezygnacja z dziennika w portalu",
+                "Dziennik w portalu wyłączony",
+            ),
+        ] {
+            let owner = uuid::Uuid::now_v7();
+            let token = owner.simple().to_string().repeat(2);
+            let csrf = "c".repeat(64);
+            sqlx::query(
+                "INSERT INTO accounts(id,email,password_hash,locale,status,email_verified_at)
+                 VALUES($1,$2,'!fixture',$3,'active',now())",
+            )
+            .bind(owner)
+            .bind(format!("{owner}@example.test"))
+            .bind(lang)
+            .execute(&pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,
+                                          idle_expires_at,absolute_expires_at)
+                 VALUES(sha256($1::text::bytea),$2,$3,'fixture',now()+interval '1 hour',
+                        now()+interval '1 day')",
+            )
+            .bind(&token)
+            .bind(owner)
+            .bind(&csrf)
+            .execute(&pool)
+            .await?;
+            let cookie = format!("__Host-oteryn_session={token}");
+            let request = |method, path: &str, body: String| {
+                HttpRequest::builder()
+                    .method(method)
+                    .uri(path)
+                    .extension(ConnectInfo(peer))
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(body))
+            };
+            let durable_state = || async {
+                sqlx::query_as::<_, (bool, i64)>(
+                    "SELECT journal_opted_out,
+                            (SELECT count(*) FROM pd_erasure_jobs WHERE account_id=$2)
+                     FROM accounts WHERE id=$1",
+                )
+                .bind(owner)
+                .bind(owner.to_string())
+                .fetch_one(&pool)
+                .await
+            };
+            let settings = format!("/{lang}/account/privacy");
+            let action = format!("{settings}?action=journal-opt-out");
+            let form = format!("_csrf={csrf}");
+            for (method, path) in [
+                (Method::GET, settings.as_str()),
+                (Method::GET, action.as_str()),
+                (Method::POST, action.as_str()),
+            ] {
+                let response = disabled
+                    .clone()
+                    .oneshot(request(method, path, form.clone())?)
+                    .await?;
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+                let body = to_bytes(response.into_body(), 16384).await?;
+                assert!(!std::str::from_utf8(&body)?.contains("action=journal-opt-out"));
+            }
+            for (method, body, expected) in [
+                (Method::GET, String::new(), StatusCode::OK),
+                (
+                    Method::POST,
+                    format!("{form}&locale=xx"),
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                ),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(request(method, &settings, body)?)
+                    .await?;
+                assert_eq!(response.status(), expected);
+                let body = to_bytes(response.into_body(), 16384).await?;
+                let html = std::str::from_utf8(&body)?;
+                assert!(
+                    html.contains(&format!("<a href=\"{action}\">{label}</a>")),
+                    "{lang} settings omit the journal opt-out link"
+                );
+            }
+            let response = app
+                .clone()
+                .oneshot(HttpRequest::get(&action).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let response = app
+                .clone()
+                .oneshot(request(Method::GET, &action, String::new())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 4096).await?;
+            let html = std::str::from_utf8(&body)?;
+            assert!(html.contains("method=\"post\" action=\"?action=journal-opt-out\""));
+            assert!(html.contains(&format!("name=\"_csrf\" value=\"{csrf}\"")));
+            for (path, body, expected) in [
+                (action.clone(), String::new(), StatusCode::FORBIDDEN),
+                (
+                    action.clone(),
+                    format!("{form}&account_id={owner}"),
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                ),
+                (
+                    format!("{action}&other=1"),
+                    form.clone(),
+                    StatusCode::BAD_REQUEST,
+                ),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(request(Method::POST, &path, body)?)
+                    .await?;
+                assert_eq!(response.status(), expected);
+            }
+            assert_eq!(durable_state().await?, (false, 0));
+            for _ in 0..2 {
+                let response = app
+                    .clone()
+                    .oneshot(request(Method::POST, &action, form.clone())?)
+                    .await?;
+                assert_eq!(response.status(), StatusCode::SEE_OTHER);
+                assert_eq!(response.headers()[header::LOCATION], action.as_str());
+                assert_eq!(durable_state().await?, (true, 1));
+            }
+            let response = app
+                .clone()
+                .oneshot(request(Method::GET, &action, String::new())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 4096).await?;
+            let html = std::str::from_utf8(&body)?;
+            assert!(html.contains(confirmation));
+            assert!(!html.contains("<form"));
+        }
+        test_support::close(pool, admin, schema).await?;
+        Ok(())
+    }
     #[tokio::test]
     async fn privacy_http_postgresql() -> Result<(), Box<dyn std::error::Error>> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
