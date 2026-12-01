@@ -8,6 +8,33 @@ use tower::ServiceExt;
 type TestResult = std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 #[tokio::test]
+async fn postgres_retained_character_sanctions_hide_unsupported_form() -> TestResult {
+    configured_staff_fixture(
+        "postgres_retained_character_sanctions_hide_unsupported_form",
+        Some("retained_enforcement_form"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn postgres_retained_character_appeals_require_deliverable_revocation() -> TestResult {
+    configured_staff_fixture(
+        "postgres_retained_character_appeals_require_deliverable_revocation",
+        Some("retained_enforcement"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn postgres_staff_ticket_actions_share_recipient_policy() -> TestResult {
+    configured_staff_fixture(
+        "postgres_staff_ticket_actions_share_recipient_policy",
+        Some("ticket_recipients"),
+    )
+    .await
+}
+
+#[tokio::test]
 async fn postgres_configured_staff_support_domain_actions() -> TestResult {
     configured_staff_fixture("postgres_configured_staff_support_domain_actions", None).await
 }
@@ -121,6 +148,7 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
             .env("OTERYN_ADMIN_PANEL", "true")
             .env("OTERYN_ADMIN_HOST", "staff.test")
             .env("OTERYN_SUPPORT_TICKETS", "true")
+            .env("OTERYN_PUBLIC_ORIGIN", "https://portal.test")
             .env("OTERYN_REPORTS_ENABLED", "true")
             .env("OTERYN_MFA_KEY", "07".repeat(32))
             .env("OTERYN_NOTIFY_UNSUBSCRIBE_KEY", "07".repeat(32))
@@ -297,6 +325,7 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
                 "https://portal.test",
                 &|key| match key {
                     "PORTAL_GAME_ENFORCEMENT_ENABLED" => Some("true".into()),
+                    "PORTAL_GAME_ENFORCEMENT_PROFILES" => Some(r#"["MUTE"]"#.into()),
                     "PORTAL_GAME_ENFORCEMENT_POLICY_REVISION" => revision.map(str::to_owned),
                     _ => lookup(key),
                 },
@@ -348,6 +377,30 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&root)
             .await?;
+        return result;
+    }
+    if matches!(
+        scenario,
+        Some("retained_enforcement" | "retained_enforcement_form")
+    ) {
+        let result = retained_character_appeals(
+            &pool,
+            staff,
+            owner,
+            &cookie,
+            &csrf,
+            &lookup,
+            scenario == Some("retained_enforcement_form"),
+        )
+        .await;
+        pool.close().await;
+        oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
+        return result;
+    }
+    if scenario == Some("ticket_recipients") {
+        let result = ticket_recipient_policy(&pool, app, owner, &cookie, &csrf).await;
+        pool.close().await;
+        oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
         return result;
     }
     if scenario == Some("typed appeals") {
@@ -1163,6 +1216,405 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
     eprintln!("{test_name} duration: {:?}", started.elapsed());
     Ok(())
 }
+async fn retained_character_appeals(
+    pool: &PgPool,
+    staff: Uuid,
+    owner: Uuid,
+    cookie: &str,
+    csrf: &str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    check_form: bool,
+) -> TestResult {
+    use crate::sanctions::enforcement::{self, Command, Intent, Profile, Profiles};
+
+    let profiles = Profiles::parse(Some(r#"["MUTE","JAIL"]"#))?;
+    let mute_only = Profiles::parse(Some(r#"["MUTE"]"#))?;
+    let mount = |qualified, configured: Option<&str>| {
+        super::staff::compose_support_router(
+            pool.clone(),
+            "https://portal.test",
+            &|key| match key {
+                "PORTAL_GAME_ENFORCEMENT_ENABLED" => configured.map(|_| "true".into()),
+                "PORTAL_GAME_ENFORCEMENT_PROFILES" => configured.map(str::to_owned),
+                _ => lookup(key),
+            },
+            Some(qualified),
+        )
+        .map_err(|e| e.to_string())
+    };
+    let all = r#"["MUTE","JAIL"]"#;
+    let enabled = mount(profiles, Some(all))?;
+    let disabled = mount(profiles, None)?;
+    let unqualified = mount(Profiles::default(), Some(all))?;
+    let profile_disabled = mount(mute_only, Some(r#"["MUTE"]"#))?;
+    let (start, end): (i64, i64) = sqlx::query_as(
+        "SELECT floor(extract(epoch FROM now()))::bigint, floor(extract(epoch FROM now()))::bigint+1800",
+    ).fetch_one(pool).await?;
+    for typed in [false, true] {
+        let profile = Profile::Jail;
+        let kind = 2_i16;
+        let stream = Uuid::now_v7();
+        let character = Uuid::now_v7();
+        let operation = Uuid::now_v7();
+        let mut tx = pool.begin().await?;
+        if typed {
+            sqlx::query(
+                "INSERT INTO support_enforcement_decisions
+                    (id,account_id,character_id,profile,revision,command_revision,local_only,revoked,
+                     effective_at_ms,expires_at_ms,policy_revision,reason_code,public_reason)
+                 VALUES($1,$2,$3,$4,1,1,false,false,$5,$6,9,7,'Retained restriction')",
+            ).bind(stream).bind(owner).bind(character).bind(profile.as_str())
+                .bind(start*1000).bind(end*1000).execute(&mut *tx).await?;
+        }
+        sqlx::query("SELECT support_sanction_export_append($1,$2,$3,$4,7,'Retained restriction',$5,$6,false)")
+            .bind(stream).bind(owner).bind(character).bind(kind).bind(start*1000).bind(end*1000)
+            .execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO support_appeal_workflows(sanction_id,owner_id,typed_enforcement,status,message) VALUES($1,$2,$3,'requested','Please review')")
+            .bind(stream).bind(owner).bind(typed).execute(&mut *tx).await?;
+        let audit = oteryn_admin::audit::append(
+            &mut tx,
+            oteryn_admin::audit::Entry {
+                context: oteryn_admin::audit::AuditContext {
+                    actor: Some(staff),
+                    request_id: operation,
+                },
+                action: "support.enforcement_created",
+                target: &stream.to_string(),
+                before: serde_json::Value::Null,
+                after: serde_json::Value::Null,
+            },
+        )
+        .await?;
+        enforcement::record(
+            &mut tx,
+            &profiles,
+            &Command {
+                operation_id: operation,
+                sanction_stream_id: stream,
+                intent: Intent::Apply,
+                profile,
+                decision_revision: 1,
+                prior_decision_revision: None,
+                policy_revision: 9,
+                account_id: owner,
+                character_id: character,
+                effective_at_ms: Some(start * 1000),
+                expires_at_ms: Some(end * 1000),
+                decided_at_ms: start * 1000,
+                reason_code: Some(7),
+                audit_ref: audit,
+                correlation_id: operation,
+            },
+        )
+        .await?
+        .ok_or("missing seed command")?;
+        tx.commit().await?;
+
+        let area = "moderation/enforcement";
+        if check_form {
+            for lang in ["pl", "en"] {
+                for app in [&disabled, &enabled] {
+                    let response = app
+                        .clone()
+                        .oneshot(
+                            Request::get(format!("/admin/{area}/{stream}"))
+                                .header("host", "staff.test")
+                                .header("cookie", cookie)
+                                .header("accept-language", lang)
+                                .body(Body::empty())?,
+                        )
+                        .await?;
+                    assert_eq!(response.status(), StatusCode::OK);
+                    let html = String::from_utf8(
+                        to_bytes(response.into_body(), 64 * 1024).await?.to_vec(),
+                    )?;
+                    assert!(!html.contains("value=\"character_sanction\""));
+                    assert!(html.contains("value=\"appeal\""));
+                }
+            }
+            let legacy = format!(
+                "action=character_sanction&create=false&status=revoked&lock_version=1&target={owner}&character_id={character}&profile={}&public_reason=Retained+restriction&moderator_notes=&effective_at={start}&expires_at={end}",
+                profile.as_str(),
+            );
+            assert_eq!(
+                staff_post(
+                    enabled.clone(),
+                    "staff.test",
+                    cookie,
+                    csrf,
+                    area,
+                    stream,
+                    &legacy
+                )
+                .await?,
+                StatusCode::NOT_FOUND
+            );
+            continue;
+        }
+        if typed {
+            use crate::sanctions::{
+                EnforcementAction, EnforcementTerms, EnforcementVersion, Error as DecisionError,
+                Features, Service,
+            };
+            sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority='fixture',complete_through=$1,observed_at=$1 WHERE id=1")
+                .bind(start).execute(pool).await?;
+            sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,'fixture','1','1',$2,decode(repeat('00',32),'hex'))")
+                .bind(owner).bind(start).execute(pool).await?;
+            sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,'Retained','AVAILABLE')")
+                .bind(owner).bind(character).bind(Uuid::now_v7()).execute(pool).await?;
+            let current = EnforcementVersion {
+                sanction_stream_id: stream,
+                revision: 1,
+            };
+            let context = oteryn_admin::rbac::CheckContext {
+                account: staff,
+                require_staff_mfa: true,
+                mfa_verified: true,
+                session_proof: Some(crate::test_staff::proof(pool, staff).await?),
+            };
+            let disabled_service = Service::new(
+                pool.clone(),
+                Features {
+                    sanctions: true,
+                    game_access: false,
+                },
+            );
+            let terms = EnforcementTerms {
+                effective_at_ms: start * 1000,
+                expires_at_ms: end * 1000,
+                reason_code: 7,
+                policy_revision: 9,
+                public_reason: "Retained restriction",
+            };
+            for correction in [
+                EnforcementAction::Replace { current, terms },
+                EnforcementAction::Revoke { current },
+            ] {
+                assert!(matches!(
+                    disabled_service
+                        .decide_enforcement(context, Uuid::now_v7(), correction)
+                        .await,
+                    Err(DecisionError::Unavailable)
+                ));
+            }
+        }
+        let accept =
+            "action=appeal&lock_version=1&appeal_status=accepted&appeal_outcome=Restriction+lifted";
+        assert_eq!(
+            staff_post(
+                enabled.clone(),
+                "staff.test",
+                cookie,
+                "bad",
+                area,
+                stream,
+                accept
+            )
+            .await?,
+            StatusCode::FORBIDDEN
+        );
+        let pre_attempt_notices: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM notifications WHERE account_id=$1")
+                .bind(owner)
+                .fetch_one(pool)
+                .await?;
+        for app in [&disabled, &unqualified, &profile_disabled] {
+            assert_eq!(
+                staff_post(
+                    app.clone(),
+                    "staff.test",
+                    cookie,
+                    csrf,
+                    area,
+                    stream,
+                    accept
+                )
+                .await?,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+        let snapshot = || async {
+            sqlx::query_as::<_, (String, String, i64, i64, i64, i64)>(
+                "SELECT q.status,q.appeal_status,q.lock_version,
+                   (SELECT count(*) FROM support_sanction_export_revisions WHERE sanction_stream_id=$1 AND revoked),
+                   (SELECT count(*) FROM support_enforcement_commands WHERE sanction_stream_id=$1 AND intent='REVOKE'),
+                   (SELECT count(*) FROM audit_log WHERE target=$1::uuid::text AND action='support.enforcement_appeal_updated')
+                 FROM support_staff_sanction_queue q WHERE q.id=$1",
+            ).bind(stream).fetch_one(pool).await
+        };
+        let notices = || async {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM notifications WHERE account_id=$1 AND body LIKE '%Restriction lifted%'")
+                .bind(owner).fetch_one(pool).await
+        };
+        let prior_notices = notices().await?;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM notifications WHERE account_id=$1")
+                .bind(owner)
+                .fetch_one(pool)
+                .await?,
+            pre_attempt_notices
+        );
+        assert_eq!(
+            snapshot().await?,
+            ("active".into(), "requested".into(), 1, 0, 0, 0)
+        );
+        assert_eq!(
+            staff_post(
+                enabled.clone(),
+                "staff.test",
+                cookie,
+                csrf,
+                area,
+                stream,
+                accept
+            )
+            .await?,
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(
+            staff_post(
+                enabled.clone(),
+                "staff.test",
+                cookie,
+                csrf,
+                area,
+                stream,
+                accept
+            )
+            .await?,
+            StatusCode::CONFLICT
+        );
+        let (status, appeal, version, exports, commands, audits) = snapshot().await?;
+        assert_eq!(
+            (status.as_str(), appeal.as_str(), exports, commands, audits),
+            ("revoked", "accepted", 1, 1, 1)
+        );
+        assert!(version > 1);
+        assert_eq!(notices().await?, prior_notices + 1);
+        let prior: i64 = sqlx::query_scalar(
+            "SELECT (convert_from(command,'UTF8')::jsonb->>'prior_decision_revision')::bigint
+             FROM support_enforcement_commands WHERE sanction_stream_id=$1 AND intent='REVOKE'",
+        )
+        .bind(stream)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(prior, 1);
+        let page: serde_json::Value = serde_json::from_slice(
+            &enforcement::read_stream(
+                pool,
+                enforcement::Page {
+                    after: None,
+                    limit: 20,
+                },
+            )
+            .await?,
+        )?;
+        assert!(
+            page["items"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|command| {
+                    command["sanction_stream_id"] == stream.to_string()
+                        && command["intent"] == "REVOKE"
+                }))
+        );
+    }
+    Ok(())
+}
+
+async fn ticket_recipient_policy(
+    pool: &PgPool,
+    queue: Router,
+    owner: Uuid,
+    cookie: &str,
+    csrf: &str,
+) -> TestResult {
+    let app = queue.merge(super::web::configured_router(pool.clone()).map_err(|e| e.to_string())?);
+    for (lang, status, verified) in [
+        ("pl", "suspended", true),
+        ("en", "pending_verification", false),
+    ] {
+        sqlx::query("UPDATE accounts SET status=$2,locale=$3,email_verified_at=CASE WHEN $4 THEN now() END WHERE id=$1")
+            .bind(owner).bind(status).bind(lang).bind(verified).execute(pool).await?;
+        for localized in [true, false] {
+            let ticket: Uuid = sqlx::query_scalar(
+                "INSERT INTO tickets(account_id,request_key,category,subject)
+                 VALUES($1,uuidv7(),'account','Recipient policy') RETURNING id",
+            )
+            .bind(owner)
+            .fetch_one(pool)
+            .await?;
+            let path = if localized {
+                format!("/{lang}/admin/support/tickets/{ticket}")
+            } else {
+                format!("/admin/support/tickets/{ticket}")
+            };
+            let get = app
+                .clone()
+                .oneshot(
+                    Request::get(&path)
+                        .header("host", "staff.test")
+                        .header("cookie", cookie)
+                        .header("accept-language", lang)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(get.status(), StatusCode::OK);
+            let send = async |suffix: &str, token: &str, form: &str| {
+                let request = Request::post(format!("{path}{suffix}"))
+                    .header("host", "staff.test")
+                    .header("origin", "https://staff.test")
+                    .header("cookie", cookie)
+                    .header("accept-language", lang)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                        [127, 0, 0, 1],
+                        12345,
+                    ))))
+                    .body(Body::from(format!(
+                        "_csrf={token}&reason=Reviewed+ticket&{form}"
+                    )))?;
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                    app.clone().oneshot(request).await?.status(),
+                )
+            };
+            let (reply, change, success) = if localized {
+                ("/reply", "/status", StatusCode::FOUND)
+            } else {
+                ("", "", StatusCode::SEE_OTHER)
+            };
+            let reply_form = "action=reply&lock_version=1&body=Public+reply";
+            let status_form = "action=ticket_status&lock_version=2&status=resolved";
+            assert_eq!(
+                send(reply, "invalid", reply_form).await?,
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(send(reply, csrf, reply_form).await?, success);
+            assert_eq!(send(reply, csrf, reply_form).await?, StatusCode::CONFLICT);
+            assert_eq!(send(change, csrf, status_form).await?, success);
+            assert_eq!(send(change, csrf, status_form).await?, StatusCode::CONFLICT);
+            let state: (String, i64, i64, i64) = sqlx::query_as(
+                "SELECT status,lock_version,
+                   (SELECT count(*) FROM ticket_messages WHERE ticket_id=$1 AND body='Public reply'),
+                   (SELECT count(*) FROM audit_log WHERE target=$1::uuid::text)
+                 FROM tickets WHERE id=$1",
+            ).bind(ticket).fetch_one(pool).await?;
+            assert_eq!(state, ("resolved".into(), 3, 1, 2));
+            let link = format!("%/{lang}/support/tickets/{ticket}%");
+            let delivery: (i64, i64) = sqlx::query_as(
+                "SELECT
+                   (SELECT count(*) FROM notifications WHERE account_id=$1 AND body LIKE $2),
+                   (SELECT count(*) FROM email_outbox WHERE account_id=$1 AND text_body LIKE $2)",
+            )
+            .bind(owner)
+            .bind(link)
+            .fetch_one(pool)
+            .await?;
+            assert_eq!(delivery, (2, if verified { 2 } else { 0 }));
+        }
+    }
+    Ok(())
+}
+
 async fn check_timed_sanction(
     pool: &PgPool,
     app: &Router,

@@ -456,6 +456,47 @@ async fn player_entries(
         .await?)
 }
 
+async fn browser_identity(
+    session: &oteryn_web::session::BrowserSession,
+) -> Option<(Uuid, Vec<u8>)> {
+    Some((session.account_id().await?, session.identity_hash().await?))
+}
+
+async fn lock_browser_session(
+    tx: &mut sqlx::PgConnection,
+    actor: Uuid,
+    session_hash: &[u8],
+) -> Result<(), Error> {
+    // Callers lock the account first, in the same order as session revocation.
+    sqlx::query(
+        "SELECT id_hash FROM web_sessions WHERE id_hash = $1 AND account_id = $2 FOR UPDATE",
+    )
+    .bind(session_hash)
+    .bind(actor)
+    .execute(&mut *tx)
+    .await?;
+    browser_session_expiry(tx, actor, session_hash)
+        .await?
+        .ok_or(Error::SessionRevoked)?;
+    Ok(())
+}
+
+async fn commit_browser_mutation(
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    actor: Uuid,
+    session_hash: &[u8],
+) -> Result<(), Error> {
+    oteryn_db::mutation_budget(&mut tx).await?;
+    let expiry = browser_session_expiry(&mut *tx, actor, session_hash)
+        .await?
+        .ok_or(Error::SessionRevoked)?;
+    if !oteryn_db::transaction::arm_commit(&mut tx, Some(expiry)).await? {
+        return Err(Error::Deadline);
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 async fn browser_session_expiry<'e>(
     db: impl sqlx::PgExecutor<'e>,
     actor: Uuid,
@@ -503,20 +544,7 @@ async fn submit_player(
         .execute(&mut *tx)
         .await?;
     oteryn_db::mutation_budget(&mut tx).await?;
-    // Lock the exact session first, then evaluate its eligibility using the live clock.
-    sqlx::query(
-        "SELECT id_hash FROM web_sessions WHERE id_hash = $1 AND account_id = $2 FOR UPDATE",
-    )
-    .bind(session_hash)
-    .bind(actor)
-    .execute(&mut *tx)
-    .await?;
-    if browser_session_expiry(&mut *tx, actor, session_hash)
-        .await?
-        .is_none()
-    {
-        return Err(Error::SessionRevoked);
-    }
+    lock_browser_session(&mut tx, actor, session_hash).await?;
     oteryn_db::mutation_budget(&mut tx).await?;
     // Evaluate activity with the live clock after locking the authoritative decision.
     let query = concat!(
@@ -598,15 +626,7 @@ async fn submit_player(
     )
     .await
     .map_err(|_| Error::AuditUnavailable)?;
-    oteryn_db::mutation_budget(&mut tx).await?;
-    let expiry = browser_session_expiry(&mut *tx, actor, session_hash)
-        .await?
-        .ok_or(Error::SessionRevoked)?;
-    if !oteryn_db::transaction::arm_commit(&mut tx, Some(expiry)).await? {
-        return Err(Error::Deadline);
-    }
-    tx.commit().await?;
-    Ok(())
+    commit_browser_mutation(tx, actor, session_hash).await
 }
 
 #[cfg(test)]

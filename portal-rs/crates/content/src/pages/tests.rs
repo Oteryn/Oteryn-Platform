@@ -63,6 +63,62 @@ async fn drop_pages_schema(root: PgPool, pool: PgPool, schema: &str) -> Result<(
 }
 
 #[tokio::test]
+async fn postgres_help_ticket_links_follow_flag() -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = pages_database()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required for this test")?;
+    let visit = async |app: &Router, path: String| {
+        let response = app
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        Ok::<_, Box<dyn std::error::Error>>(String::from_utf8(
+            to_bytes(response.into_body(), 64 * 1024).await?.to_vec(),
+        )?)
+    };
+    for published in [true, false] {
+        if !published {
+            sqlx::query(
+                "UPDATE editorial_pages SET published_at=NULL
+                 WHERE page_id IN (SELECT id FROM pages WHERE slug IN ('support','report-a-bug'))",
+            )
+            .execute(&pool)
+            .await?;
+        }
+        for enabled in [false, true] {
+            let app = router_with_tickets(pool.clone(), enabled);
+            for lang in ["en", "pl"] {
+                for path in ["help", "support", "support/report-a-bug"] {
+                    let html = visit(&app, format!("/{lang}/{path}")).await?;
+                    if !published || path != "support/report-a-bug" {
+                        assert!(html.contains(&format!("href=\"/{lang}/forgot-password\"")));
+                    }
+                    assert_eq!(
+                        html.contains(&format!("href=\"/{lang}/support/tickets/create\"")),
+                        enabled,
+                        "{lang}/{path}"
+                    );
+                    assert_eq!(
+                        html.contains(&format!("href=\"/{lang}/support/tickets\"")),
+                        enabled && published && path != "support/report-a-bug",
+                        "{lang}/{path}"
+                    );
+                }
+                let faq = visit(&app, format!("/{lang}/faq/ticket-replies")).await?;
+                assert_eq!(
+                    faq.contains(&format!("href=\"/{lang}/support/tickets\"")),
+                    enabled,
+                );
+            }
+        }
+    }
+    drop_pages_schema(root, pool, &schema).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn faq_lists_only_current_published_editions() -> Result<(), Box<dyn std::error::Error>> {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
     let (root, pool, schema) = pages_database()

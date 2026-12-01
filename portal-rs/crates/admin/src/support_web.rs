@@ -693,7 +693,8 @@ async fn show<A: AccountStateReader, B: Backend>(
         headers,
         RecordView {
             character_cases,
-            character_enabled,
+            character_enabled: character_enabled
+                && s.backend.legacy_character_sanctions_available(),
             can_verify,
             can_link,
             character,
@@ -730,7 +731,7 @@ async fn create_page<A: AccountStateReader, B: Backend>(
         RecordView {
             create: true,
             character_enabled: config.character_enabled
-                && s.backend.legacy_character_creation_available(),
+                && s.backend.legacy_character_sanctions_available(),
             ..Default::default()
         },
         s.game_profiles(),
@@ -1225,8 +1226,8 @@ async fn change<A: AccountStateReader, B: Backend>(
     if input.command.area() != area {
         return status(Error::Invalid, lang);
     }
-    if let Command::CharacterSanction { create, .. } = &input.command
-        && (!character_enabled || (*create && !s.backend.legacy_character_creation_available()))
+    if matches!(&input.command, Command::CharacterSanction { .. })
+        && (!character_enabled || !s.backend.legacy_character_sanctions_available())
     {
         return status(Error::NotFound, lang);
     }

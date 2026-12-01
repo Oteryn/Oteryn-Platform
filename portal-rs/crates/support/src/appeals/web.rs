@@ -1,5 +1,5 @@
 use super::{
-    Error,
+    Error, browser_identity, browser_session_expiry,
     player::{self, LAST_PAGE, PAGE_SIZE, PlayerAction, Sanction},
 };
 use askama::Template;
@@ -218,8 +218,19 @@ fn failure_page(locale: Locale, key: &'static str, status: StatusCode) -> Respon
     .response(status)
 }
 
-async fn owner(session: &BrowserSession, locale: Locale) -> Result<Uuid, Failure> {
-    session.account_id().await.ok_or(Failure::Login(locale))
+async fn owner(
+    pool: &PgPool,
+    session: &BrowserSession,
+    locale: Locale,
+) -> Result<(Uuid, Vec<u8>), Failure> {
+    let (owner, hash) = browser_identity(session)
+        .await
+        .ok_or(Failure::Login(locale))?;
+    browser_session_expiry(pool, owner, &hash)
+        .await
+        .map_err(|error| Failure::Sanction(locale, error.into()))?
+        .ok_or(Failure::Login(locale))?;
+    Ok((owner, hash))
 }
 
 #[derive(Deserialize)]
@@ -234,7 +245,7 @@ async fn history(
     paging: Result<Query<Paging>, QueryRejection>,
 ) -> Result<Response, Failure> {
     let locale = Locale::parse(&lang)?;
-    let owner = owner(&session, locale).await?;
+    let (owner, _) = owner(&pool, &session, locale).await?;
     let Query(paging) = paging.map_err(|_| Failure::BadRequest(locale))?;
     let page = paging.page.unwrap_or(1);
     let mut rows = player::history(&pool, owner, page)
@@ -255,12 +266,13 @@ async fn history(
 }
 
 async fn target(
+    pool: &PgPool,
     lang: &str,
     raw_id: &str,
     session: &BrowserSession,
-) -> Result<(Locale, Uuid, Uuid), Failure> {
+) -> Result<(Locale, (Uuid, Vec<u8>), Uuid), Failure> {
     let locale = Locale::parse(lang)?;
-    let owner = owner(session, locale).await?;
+    let owner = owner(pool, session, locale).await?;
     let id = raw_id.parse().map_err(|_| Failure::BadRequest(locale))?;
     crate::sanctions::valid_id(id).map_err(|_| Failure::BadRequest(locale))?;
     Ok((locale, owner, id))
@@ -271,7 +283,7 @@ async fn detail(
     Path((lang, id)): Path<(String, String)>,
     Extension(session): Extension<BrowserSession>,
 ) -> Result<Response, Failure> {
-    let (locale, owner, id) = target(&lang, &id, &session).await?;
+    let (locale, (owner, _), id) = target(&pool, &lang, &id, &session).await?;
     let row = player::detail(&pool, owner, id)
         .await
         .map_err(|e| Failure::Sanction(locale, e))?;
@@ -327,7 +339,7 @@ async fn submit(
     source: ClientSource,
     form: Result<Form<SanctionAction>, FormRejection>,
 ) -> Result<Redirect, Failure> {
-    let target = target(&lang, &id, &session).await?;
+    let target = target(&pool, &lang, &id, &session).await?;
     let Form(form) = form.map_err(|error| Failure::Form(target.0, error.status()))?;
     let action = match &form.action {
         SubmittedAction::Acknowledge => PlayerAction::Acknowledge,
@@ -344,7 +356,7 @@ async fn acknowledge(
     source: ClientSource,
     form: Result<Form<Acknowledgment>, FormRejection>,
 ) -> Result<Redirect, Failure> {
-    let target = target(&lang, &id, &session).await?;
+    let target = target(&pool, &lang, &id, &session).await?;
     let Form(form) = form.map_err(|error| Failure::Form(target.0, error.status()))?;
     change(
         &pool,
@@ -365,7 +377,7 @@ async fn appeal(
     source: ClientSource,
     form: Result<Form<Appeal>, FormRejection>,
 ) -> Result<Redirect, Failure> {
-    let target = target(&lang, &id, &session).await?;
+    let target = target(&pool, &lang, &id, &session).await?;
     let Form(form) = form.map_err(|error| Failure::Form(target.0, error.status()))?;
     change(
         &pool,
@@ -382,7 +394,7 @@ async fn change(
     pool: &PgPool,
     limiter: &RateLimiter,
     source: ClientSource,
-    (locale, owner, id): (Locale, Uuid, Uuid),
+    (locale, (owner, hash), id): (Locale, (Uuid, Vec<u8>), Uuid),
     version: i64,
     action: PlayerAction<'_>,
 ) -> Result<Redirect, Failure> {
@@ -396,10 +408,11 @@ async fn change(
         .check(policy, &[key])
         .await
         .map_err(|error| Failure::Limits(locale, error))?;
-    player::change(pool, owner, id, version, action)
+    player::change(pool, (owner, &hash), id, version, action)
         .await
         .map_err(|e| match e {
             Error::Conflict => Failure::Stale(locale, id),
+            Error::SessionRevoked => Failure::Login(locale),
             _ => Failure::Sanction(locale, e),
         })?;
     Ok(Redirect::to(&format!("{}/{id}", locale.base())))

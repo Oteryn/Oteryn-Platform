@@ -95,14 +95,30 @@ struct Page {
     unpublished_notice: String,
     preview_notice: String,
     help_links: bool,
+    ticket_link: bool,
     tickets_label: String,
     password_label: String,
     faq_label: String,
 }
 pub fn router(pool: PgPool) -> Router {
+    router_with_tickets(pool, tickets_enabled())
+}
+
+fn tickets_enabled() -> bool {
+    std::env::var("OTERYN_SUPPORT_TICKETS").as_deref() == Ok("true")
+}
+
+fn router_with_tickets(pool: PgPool, tickets_enabled: bool) -> Router {
     let mut app = Router::new();
     for lang in ["pl", "en"] {
-        app = app.route(&format!("/{lang}/pages/{{slug}}"), get(custom));
+        app = app.route(
+            &format!("/{lang}/pages/{{slug}}"),
+            get(
+                move |State(pool): State<PgPool>, Path(slug): Path<String>| async move {
+                    custom(&pool, lang, &slug, tickets_enabled).await
+                },
+            ),
+        );
         app = app
             .route(
                 &format!("/{lang}/faq"),
@@ -117,7 +133,14 @@ pub fn router(pool: PgPool) -> Router {
                         if !valid_slug(&slug) || slug.len() > MAX_SLUG_LENGTH - FAQ_PREFIX.len() {
                             return StatusCode::NOT_FOUND.into_response();
                         }
-                        show(&pool, lang, &format!("{FAQ_PREFIX}{slug}")).await
+                        show_page(
+                            &pool,
+                            lang,
+                            &format!("{FAQ_PREFIX}{slug}"),
+                            None,
+                            tickets_enabled,
+                        )
+                        .await
                     },
                 ),
             );
@@ -132,6 +155,7 @@ pub fn router(pool: PgPool) -> Router {
                             lang,
                             "getting-started",
                             chrome.map(|Extension(chrome)| chrome),
+                            tickets_enabled,
                         )
                         .await
                     },
@@ -149,7 +173,9 @@ pub fn router(pool: PgPool) -> Router {
         ] {
             app = app.route(
                 &format!("/{lang}/{route}"),
-                get(move |State(pool): State<PgPool>| async move { show(&pool, lang, slug).await }),
+                get(move |State(pool): State<PgPool>| async move {
+                    show_page(&pool, lang, slug, None, tickets_enabled).await
+                }),
             );
         }
     }
@@ -219,20 +245,11 @@ async fn faq_index(pool: &PgPool, lang: &str, query: FaqQuery) -> Response {
     })
 }
 
-async fn custom(
-    State(pool): State<PgPool>,
-    Path(slug): Path<String>,
-    uri: axum::http::Uri,
-) -> Response {
-    if !valid_slug(&slug) || reserved(&slug) {
+async fn custom(pool: &PgPool, lang: &str, slug: &str, tickets_enabled: bool) -> Response {
+    if !valid_slug(slug) || reserved(slug) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let lang = if uri.path().starts_with("/en/") {
-        "en"
-    } else {
-        "pl"
-    };
-    show(&pool, lang, &slug).await
+    show_page(pool, lang, slug, None, tickets_enabled).await
 }
 #[derive(Template)]
 #[template(path = "pages/start.html", config = "src/pages/askama.toml")]
@@ -242,15 +259,12 @@ struct StartPage {
     body: String,
 }
 
-async fn show(pool: &PgPool, lang: &str, slug: &str) -> Response {
-    show_page(pool, lang, slug, None).await
-}
-
 async fn show_page(
     pool: &PgPool,
     lang: &str,
     slug: &str,
     chrome: Option<oteryn_ui::Chrome>,
+    tickets_enabled: bool,
 ) -> Response {
     let result = sqlx::query("SELECT e.title,e.body,COALESCE(e.legal_version,'') AS version,COALESCE(e.legal_effective_date::text,'') AS effective FROM pages p JOIN editorial_pages e ON e.page_id=p.id JOIN editorial_pages source ON source.page_id=p.id AND source.locale='en' WHERE p.slug=$1 AND e.locale=$2 AND e.published_at<=now() AND source.published_at<=now() AND (e.expires_at IS NULL OR now()<e.expires_at) AND (source.expires_at IS NULL OR now()<source.expires_at) AND (e.locale='en' OR e.source_revision=source.revision) AND (p.slug NOT IN ('terms-of-service','privacy-policy','cookie-policy') OR (e.legal_version IS NOT NULL AND e.legal_effective_date IS NOT NULL))").bind(slug).bind(lang).fetch_optional(pool).await;
     let nav_title = match slug {
@@ -270,7 +284,7 @@ async fn show_page(
             (
                 StatusCode::OK,
                 title,
-                render_markdown(&body),
+                render_markdown(&body, tickets_enabled),
                 edition_line(&version, &row.get::<String, _>("effective")),
                 draft_notice,
             )
@@ -332,6 +346,7 @@ async fn show_page(
         },
         preview_notice: String::new(),
         help_links,
+        ticket_link: help_links && tickets_enabled,
         tickets_label: text(lang, "help-tickets"),
         password_label: text(lang, "help-password"),
         faq_label: if slug.starts_with(FAQ_PREFIX) {
@@ -365,10 +380,33 @@ fn edition_line(version: &str, effective: &str) -> String {
     format!("{version} {effective}").trim().to_owned()
 }
 
-fn render_markdown(markdown: &str) -> String {
+fn render_markdown(markdown: &str, tickets_enabled: bool) -> String {
     let mut html = String::new();
     pulldown_cmark::html::push_html(&mut html, pulldown_cmark::Parser::new(markdown));
-    ammonia::clean(&html)
+    if tickets_enabled {
+        return ammonia::clean(&html);
+    }
+    ammonia::Builder::default()
+        .attribute_filter(|element, attribute, value| {
+            // Stored editions may link directly to the ticket routes. Keep
+            // the editorial text and suppress only links to those routes.
+            let path = value.split(['?', '#']).next().unwrap_or_default();
+            let ticket_path = path
+                .strip_prefix("/en")
+                .or_else(|| path.strip_prefix("/pl"))
+                .unwrap_or(path);
+            let ticket_route = ["/support/tickets", "/admin/support/tickets"]
+                .into_iter()
+                .any(|base| {
+                    ticket_path
+                        .strip_prefix(base)
+                        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+                });
+            (element != "a" || attribute != "href" || !ticket_route)
+                .then_some(std::borrow::Cow::Borrowed(value))
+        })
+        .clean(&html)
+        .to_string()
 }
 
 pub(crate) async fn public_headers(

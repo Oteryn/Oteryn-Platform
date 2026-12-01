@@ -161,6 +161,13 @@ impl Profiles {
         }
         Ok(profiles)
     }
+    pub(crate) fn intersection(self, other: Self) -> Self {
+        Self {
+            mute: self.mute && other.mute,
+            jail: self.jail && other.jail,
+        }
+    }
+
     pub fn enabled(&self, profile: Profile) -> bool {
         match profile {
             Profile::Mute => self.mute,

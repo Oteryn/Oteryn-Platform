@@ -467,7 +467,7 @@ async fn preview(
     let draft_notice = legal_notice(&lang, &slug, &version, &title, &markdown);
     let page = Page {
         title,
-        body: render_markdown(&markdown),
+        body: render_markdown(&markdown, tickets_enabled()),
         version: edition_line(&version, &effective),
         draft_notice,
         preview_notice: preview::notice(&lang),
@@ -475,6 +475,7 @@ async fn preview(
         faq_label: String::new(),
         lang,
         help_links: false,
+        ticket_link: false,
         tickets_label: String::new(),
         password_label: String::new(),
     };

@@ -1,6 +1,18 @@
 use super::*;
 use sqlx::postgres::PgPoolOptions;
 
+async fn session(pool: &PgPool, owner: Uuid) -> Result<Vec<u8>, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO web_sessions
+            (id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token,authorization_generation)
+         SELECT sha256(uuid_send(id)),id,now()+interval '1 hour',now()+interval '1 hour','test',
+                repeat('a',64),native_security_generation FROM accounts WHERE id=$1 RETURNING id_hash",
+    )
+    .bind(owner)
+    .fetch_one(pool)
+    .await
+}
+
 #[tokio::test]
 async fn postgres_confirmed_sanction_history_and_player_actions()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -33,6 +45,8 @@ async fn postgres_confirmed_sanction_history_and_player_actions()
         sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES($1,$2,'fixture','active','en')")
             .bind(id).bind(format!("{id}@example.invalid")).execute(&pool).await?;
     }
+    let owner_session = session(&pool, owner).await?;
+    let other_session = session(&pool, other).await?;
     let active: Uuid = sqlx::query_scalar(
         "INSERT INTO sanctions(account_id,category,status,public_reason,effective_at,expires_at,created_by)
          VALUES ($1,'restriction','active','Timed decision',now()-interval '1 hour',now()+interval '1 hour',$2)
@@ -80,13 +94,27 @@ async fn postgres_confirmed_sanction_history_and_player_actions()
         Err(Error::Invalid)
     ));
     assert!(matches!(
-        change(&pool, other, active, 1, PlayerAction::Acknowledge).await,
+        change(
+            &pool,
+            (other, &other_session),
+            active,
+            1,
+            PlayerAction::Acknowledge
+        )
+        .await,
         Err(Error::NotFound)
     ));
 
     for message in ["  ".into(), "x".repeat(4001)] {
         assert!(matches!(
-            change(&pool, owner, active, 1, PlayerAction::Appeal(&message)).await,
+            change(
+                &pool,
+                (owner, &owner_session),
+                active,
+                1,
+                PlayerAction::Appeal(&message)
+            )
+            .await,
             Err(Error::Invalid)
         ));
     }
@@ -99,8 +127,20 @@ async fn postgres_confirmed_sanction_history_and_player_actions()
     assert!(!initialized);
 
     let (first, replay) = tokio::join!(
-        change(&pool, owner, active, 1, PlayerAction::Acknowledge),
-        change(&pool, owner, active, 1, PlayerAction::Acknowledge),
+        change(
+            &pool,
+            (owner, &owner_session),
+            active,
+            1,
+            PlayerAction::Acknowledge
+        ),
+        change(
+            &pool,
+            (owner, &owner_session),
+            active,
+            1,
+            PlayerAction::Acknowledge
+        ),
     );
     first?;
     replay?;
@@ -108,12 +148,19 @@ async fn postgres_confirmed_sanction_history_and_player_actions()
     assert!(acknowledged.acknowledged_at.is_some());
     assert_eq!(acknowledged.version, 2);
     assert!(matches!(
-        change(&pool, owner, active, 1, PlayerAction::Appeal("Outdated")).await,
+        change(
+            &pool,
+            (owner, &owner_session),
+            active,
+            1,
+            PlayerAction::Appeal("Outdated")
+        )
+        .await,
         Err(Error::Conflict)
     ));
     change(
         &pool,
-        owner,
+        (owner, &owner_session),
         active,
         2,
         PlayerAction::Appeal("  Please review  "),
@@ -127,7 +174,7 @@ async fn postgres_confirmed_sanction_history_and_player_actions()
     assert!(matches!(
         change(
             &pool,
-            owner,
+            (owner, &owner_session),
             active,
             filed.version,
             PlayerAction::Appeal("Another reason")
@@ -137,7 +184,14 @@ async fn postgres_confirmed_sanction_history_and_player_actions()
     ));
 
     let reason = "🌳".repeat(4000);
-    change(&pool, owner, expired, 1, PlayerAction::Appeal(&reason)).await?;
+    change(
+        &pool,
+        (owner, &owner_session),
+        expired,
+        1,
+        PlayerAction::Appeal(&reason),
+    )
+    .await?;
     let prior = detail(&pool, owner, expired).await?;
     assert_eq!(prior.message.as_deref(), Some(reason.as_str()));
     assert_eq!(prior.acknowledged_at, rows[0].acknowledged_at);
@@ -151,7 +205,7 @@ async fn postgres_confirmed_sanction_history_and_player_actions()
         std::time::Duration::from_secs(6),
         change(
             &pool,
-            owner,
+            (owner, &owner_session),
             active,
             filed.version,
             PlayerAction::Acknowledge,
@@ -201,6 +255,8 @@ async fn owner_history_and_appeal_submission() -> Result<(), Box<dyn std::error:
         sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES($1,$2,'fixture','active','en')")
             .bind(id).bind(format!("{id}@example.invalid")).execute(&pool).await?;
     }
+    let owner_session = session(&pool, owner).await?;
+    let other_session = session(&pool, other).await?;
     let sanction: Uuid = sqlx::query_scalar(
         "INSERT INTO sanctions(account_id,category,status,public_reason,moderator_notes,effective_at,expires_at,created_by)
          VALUES ($1,'restriction','active','Public reason','Staff note',now(),now()+interval '1 day',$2) RETURNING id",
@@ -228,7 +284,14 @@ async fn owner_history_and_appeal_submission() -> Result<(), Box<dyn std::error:
         Err(Error::NotFound)
     ));
     assert!(matches!(
-        change(&pool, other, sanction, 1, PlayerAction::Acknowledge).await,
+        change(
+            &pool,
+            (other, &other_session),
+            sanction,
+            1,
+            PlayerAction::Acknowledge
+        )
+        .await,
         Err(Error::NotFound)
     ));
 
@@ -236,22 +299,50 @@ async fn owner_history_and_appeal_submission() -> Result<(), Box<dyn std::error:
         PlayerAction::Appeal(message)
     }
     assert!(matches!(
-        change(&pool, owner, sanction, 1, submit("   ")).await,
+        change(&pool, (owner, &owner_session), sanction, 1, submit("   ")).await,
         Err(Error::Invalid)
     ));
     assert_eq!(detail(&pool, owner, sanction).await?.version, 1);
-    change(&pool, owner, sanction, 1, PlayerAction::Acknowledge).await?;
+    change(
+        &pool,
+        (owner, &owner_session),
+        sanction,
+        1,
+        PlayerAction::Acknowledge,
+    )
+    .await?;
     assert!(matches!(
-        change(&pool, owner, sanction, 1, submit("Please review")).await,
+        change(
+            &pool,
+            (owner, &owner_session),
+            sanction,
+            1,
+            submit("Please review")
+        )
+        .await,
         Err(Error::Conflict)
     ));
-    change(&pool, owner, sanction, 2, submit("Please review")).await?;
+    change(
+        &pool,
+        (owner, &owner_session),
+        sanction,
+        2,
+        submit("Please review"),
+    )
+    .await?;
     let item = detail(&pool, owner, sanction).await?;
     assert!(item.acknowledged_at.is_some());
     assert_eq!(item.appeal_status, "requested");
     assert_eq!(item.message.as_deref(), Some("Please review"));
     assert!(matches!(
-        change(&pool, owner, sanction, 3, submit("Please review again")).await,
+        change(
+            &pool,
+            (owner, &owner_session),
+            sanction,
+            3,
+            submit("Please review again")
+        )
+        .await,
         Err(Error::Conflict)
     ));
 

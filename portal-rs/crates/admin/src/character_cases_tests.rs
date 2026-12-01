@@ -278,6 +278,8 @@ async fn postgres_character_case_scope_review_and_audit() -> Result<(), Box<dyn 
         ]
     );
 
+    assert_retained_character_case_ticket_link(&pool, requester, replacement, ticket).await?;
+
     sqlx::query(
         "UPDATE tickets SET status='closed', closed_at=now()-interval '181 days' WHERE id=$1",
     )
@@ -321,5 +323,60 @@ async fn postgres_character_case_scope_review_and_audit() -> Result<(), Box<dyn 
     sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&root)
         .await?;
+    Ok(())
+}
+
+async fn assert_retained_character_case_ticket_link(
+    pool: &PgPool,
+    requester: Uuid,
+    case: Uuid,
+    ticket: Uuid,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use axum::{
+        Extension,
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+    let (_, cookie) = crate::test_staff::proof_with_cookie(pool, requester).await?;
+    let identity = PortalIdentity::configured_from(pool.clone(), &|key| {
+        (key == "OTERYN_MFA_KEY").then(|| "07".repeat(32))
+    });
+    let panel = crate::web::router(
+        pool.clone(),
+        crate::web::PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        identity.clone(),
+        identity,
+    );
+    for tickets_enabled in [false, true] {
+        let app = panel
+            .clone()
+            .layer(Extension(crate::web::PortalNavigation::with_tickets(
+                tickets_enabled,
+            )));
+        for lang in ["en", "pl"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/admin/character-cases?id={case}"))
+                        .header("host", "staff.test")
+                        .header("cookie", &cookie)
+                        .header("accept-language", lang)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html =
+                String::from_utf8(to_bytes(response.into_body(), 64 * 1024).await?.to_vec())?;
+            assert!(html.contains(&ticket.to_string()));
+            assert_eq!(
+                html.contains(&format!("href=\"/admin/support/tickets/{ticket}\"")),
+                tickets_enabled
+            );
+        }
+    }
     Ok(())
 }

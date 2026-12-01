@@ -539,8 +539,8 @@ pub trait GameSanctionIssuer: Send + Sync {
 }
 
 pub trait Backend: Clone + Send + Sync + 'static {
-    /// Whether this backend can create a legacy character sanction from a new ID.
-    fn legacy_character_creation_available(&self) -> bool {
+    /// Whether this backend implements legacy character sanction mutations.
+    fn legacy_character_sanctions_available(&self) -> bool {
         true
     }
 

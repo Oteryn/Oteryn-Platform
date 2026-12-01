@@ -4,7 +4,7 @@ use oteryn_admin::{
     rbac::{self, Authorizer, CheckContext, Permission},
     web::PortalIdentity,
 };
-use oteryn_notify::{EmailTemplate, Notifications};
+use oteryn_notify::Notifications;
 use sqlx::{PgPool, Postgres, Transaction};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -434,36 +434,20 @@ impl Tickets {
             .map_err(|_| Error::Denied)?;
         }
         if notify {
-            let owner_locale =
-                oteryn_identity::accounts::Accounts::find_by_id_in(tx, ticket.account_id)
-                    .await?
-                    .ok_or(Error::Denied)?
-                    .locale;
-            let body = format!(
-                "{} /{}/support/tickets/{}",
-                text::text(
-                    &owner_locale,
-                    if reply {
-                        "notification-reply"
-                    } else {
-                        "notification-status"
-                    }
-                ),
-                owner_locale,
-                id
-            );
-            if matches!(source, MutationSource::Direct(_)) {
-                self.notifications
-                    .enqueue(tx, ticket.account_id, &EmailTemplate::Support { body })
-                    .await
-                    .map_err(|_| Error::Notification)?;
-            } else {
-                // Queue mutations use the locked account snapshot, so a caller
-                // holding the sole pool connection never re-enters the pool.
-                staff::notify(tx, &self.notifications, ticket.account_id, |_| body)
-                    .await
-                    .map_err(|_| Error::Notification)?;
-            }
+            staff::notify(tx, &self.notifications, ticket.account_id, |locale| {
+                let lang = match locale {
+                    oteryn_notify::Locale::Pl => "pl",
+                    oteryn_notify::Locale::En => "en",
+                };
+                let key = if reply {
+                    "notification-reply"
+                } else {
+                    "notification-status"
+                };
+                format!("{} /{lang}/support/tickets/{id}", text::text(lang, key))
+            })
+            .await
+            .map_err(|_| Error::Notification)?;
         }
         Ok((ticket, before, message_id))
     }

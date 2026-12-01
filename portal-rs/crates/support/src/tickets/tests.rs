@@ -4,6 +4,7 @@ use axum::{
     extract::ConnectInfo,
     http::{Request, StatusCode},
 };
+use oteryn_notify::EmailTemplate;
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 type TestResult = std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;

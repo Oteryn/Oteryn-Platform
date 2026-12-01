@@ -202,12 +202,22 @@ pub(crate) fn config_from(
 }
 
 /// Links to other staff routes composed by the portal.
-#[derive(Clone, Copy)]
-struct PortalNavigation {
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PortalNavigation {
     reports_enabled: bool,
     console_enabled: bool,
-    tickets_enabled: bool,
+    pub(crate) tickets_enabled: bool,
     commerce_enabled: bool,
+}
+
+#[cfg(test)]
+impl PortalNavigation {
+    pub(crate) fn with_tickets(tickets_enabled: bool) -> Self {
+        Self {
+            tickets_enabled,
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

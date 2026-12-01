@@ -4,6 +4,7 @@ use oteryn_admin::support::{
     Area, Backend, CharacterEnforcement, Command, Details, EnforcementDetails, Error as StaffError,
     GameSanctionIssuer, Message as StaffMessage, Record, TicketFilter,
 };
+use oteryn_notify::EmailTemplate;
 use sqlx::Row;
 
 #[derive(Debug, Clone)]
@@ -36,6 +37,11 @@ impl StaffSupport {
             && unjustified_limit > 0;
         let sanctions_enabled = lookup("OTERYN_ADMIN_PANEL").as_deref() == Some("true");
         let enforcement = crate::sanctions::enforcement::Settings::from_lookup(lookup);
+        let report_profiles = if enforcement.reader_enabled {
+            enforcement.profiles
+        } else {
+            Default::default()
+        };
         let notifications = if tickets_enabled || reports_enabled || sanctions_enabled {
             Some(Arc::new(Notifications {
                 pool: pool.clone(),
@@ -61,11 +67,6 @@ impl StaffSupport {
         } else {
             None
         };
-        let enforcement_profiles = if enforcement.reader_enabled {
-            enforcement.profiles
-        } else {
-            Default::default()
-        };
         Ok(Self {
             reports: crate::reports::Reports::new(
                 pool.clone(),
@@ -75,16 +76,14 @@ impl StaffSupport {
                     unjustified_limit,
                 },
             )
-            .with_enforcement_profiles(enforcement_profiles),
+            .with_enforcement_profiles(report_profiles),
             sanctions: crate::sanctions::Service::new(
                 pool.clone(),
                 crate::sanctions::Features {
                     sanctions: sanctions_enabled,
                     game_access: false,
                 },
-            )
-            .with_enforcement_profiles(enforcement_profiles)
-            .with_staff_enforcement(enforcement),
+            ),
             pool,
             tickets,
             notifications,
@@ -93,6 +92,17 @@ impl StaffSupport {
             issuer: None,
         })
     }
+    pub(crate) fn with_enforcement_exchange(
+        mut self,
+        settings: crate::sanctions::enforcement::Settings,
+    ) -> Self {
+        self.sanctions = self
+            .sanctions
+            .with_enforcement_profiles(settings.profiles)
+            .with_staff_enforcement(settings);
+        self
+    }
+
     fn available(&self, area: Area) -> std::result::Result<(), StaffError> {
         if match area {
             Area::Tickets => self.tickets.is_some(),
@@ -154,18 +164,23 @@ pub(super) fn compose_support_router(
     lookup: &dyn Fn(&str) -> Option<String>,
     profiles: Option<crate::sanctions::enforcement::Profiles>,
 ) -> std::result::Result<axum::Router, Box<dyn std::error::Error>> {
-    let mut staff = StaffSupport::configured_from(pool.clone(), lookup)?;
-    staff.issuer =
-        profiles
-            .zip(staff.notifications.clone())
-            .and_then(|(profiles, notifications)| {
-                crate::sanctions::enforcement::StaffIssuer::configured_from(
-                    pool.clone(),
-                    profiles,
-                    notifications,
-                    lookup,
-                )
-            });
+    let mut settings = crate::sanctions::enforcement::Settings::from_lookup(lookup);
+    let qualified = if settings.reader_enabled && settings.results_enabled {
+        settings.profiles.intersection(profiles.unwrap_or_default())
+    } else {
+        Default::default()
+    };
+    settings.profiles = qualified;
+    let mut staff =
+        StaffSupport::configured_from(pool.clone(), lookup)?.with_enforcement_exchange(settings);
+    staff.issuer = staff.notifications.clone().and_then(|notifications| {
+        crate::sanctions::enforcement::StaffIssuer::configured_from(
+            pool.clone(),
+            qualified,
+            notifications,
+            lookup,
+        )
+    });
     let submissions = staff.available(Area::Enforcement).is_ok()
         && oteryn_identity::mfa::challenge_enabled(lookup)
         && oteryn_identity::mfa::Mfa::configured_from(pool.clone(), lookup).is_ok();
@@ -174,7 +189,7 @@ pub(super) fn compose_support_router(
 }
 
 impl Backend for StaffSupport {
-    fn legacy_character_creation_available(&self) -> bool {
+    fn legacy_character_sanctions_available(&self) -> bool {
         false
     }
 

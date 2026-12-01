@@ -1,4 +1,7 @@
-use super::{AppealVersions, Entry, Error, browser_session_expiry, player_entries, submit_player};
+use super::{
+    AppealVersions, Entry, Error, browser_identity, browser_session_expiry, player_entries,
+    submit_player,
+};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
@@ -179,12 +182,7 @@ async fn actor(
     if !matches!(lang, "en" | "pl") {
         return Err(StatusCode::NOT_FOUND.into_response().into());
     }
-    let id = session
-        .account_id()
-        .await
-        .ok_or_else(|| reauthenticate(lang, path))?;
-    let hash = session
-        .identity_hash()
+    let (id, hash) = browser_identity(session)
         .await
         .ok_or_else(|| reauthenticate(lang, path))?;
     let expiry = browser_session_expiry(pool, id, &hash);

@@ -24,6 +24,130 @@ async fn postgres_restored_replacement_refusal_rearms_surviving_restriction() ->
     with_schema(|pool| restored_replacement_refusal(pool, true)).await
 }
 
+#[tokio::test]
+async fn postgres_sanction_history_requires_current_browser_session() -> TestResult {
+    use axum::{
+        body::Body,
+        extract::ConnectInfo,
+        http::{Request, StatusCode, header},
+    };
+    use tower::ServiceExt;
+    with_schema(|pool| async move {
+        oteryn_db::migrate(&pool).await?;
+        let owner = Uuid::now_v7();
+        let other = Uuid::now_v7();
+        for account in [owner, other] {
+            sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES($1,$2,'fixture','active','en')")
+                .bind(account).bind(format!("{account}@example.invalid")).execute(&pool).await?;
+        }
+        let (proof, cookie) = crate::test_staff::proof_with_cookie(&pool, owner).await?;
+        let (_, foreign_cookie) = crate::test_staff::proof_with_cookie(&pool, other).await?;
+        let session_hash = proof.session_hash.as_slice();
+        let csrf: String = sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+            .bind(session_hash).fetch_one(&pool).await?;
+        let legacy = crate::appeals::router(pool.clone(), "https://portal.test");
+        let panel = crate::appeals::panel_web::router(pool.clone(), "https://portal.test", true);
+        for (lang, peer) in [("pl", 1), ("en", 2)] {
+            let id: Uuid = sqlx::query_scalar(
+                "INSERT INTO sanctions(account_id,category,status,public_reason,effective_at,expires_at,created_by)
+                 VALUES ($1,'restriction','active','Session test',now()-interval '1 minute',now()+interval '1 hour',$2)
+                 RETURNING id",
+            ).bind(owner).bind(other).fetch_one(&pool).await?;
+            let history = format!("/{lang}/account/sanctions");
+            let detail = format!("{history}/{id}");
+            let panel_index = format!("/{lang}/support/appeals");
+            let panel_detail = format!("{panel_index}/{id}");
+            let read = async |app: &axum::Router, path: &str, session: &str| {
+                let request = Request::get(path).header(header::COOKIE, session).body(Body::empty())?;
+                Ok::<_, Box<dyn std::error::Error>>(app.clone().oneshot(request).await?)
+            };
+            let request = |path: &str, session: &str, token: &str, input: &str| {
+                Request::post(path)
+                    .header(header::COOKIE, session)
+                    .header(header::ORIGIN, "https://portal.test")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .extension(ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, peer], 12345))))
+                    .body(Body::from(format!("_csrf={token}&{input}")))
+            };
+            let post = async |path: &str, session: &str, token: &str, input: &str| {
+                Ok::<_, Box<dyn std::error::Error>>(legacy.clone().oneshot(request(path, session, token, input)?).await?)
+            };
+            for path in [&history, &detail] {
+                assert_eq!(read(&legacy, path, &cookie).await?.status(), StatusCode::OK);
+            }
+            assert_eq!(read(&legacy, &detail, &foreign_cookie).await?.status(), StatusCode::NOT_FOUND);
+            assert_eq!(post(&detail, &cookie, "bad-csrf", "action=submit&version=1&message=Please+review").await?.status(), StatusCode::FORBIDDEN);
+
+            // A request admitted before the kick must recheck the generation
+            // after obtaining its account lock.
+            let mut kick = pool.begin().await?;
+            let pid: i32 = sqlx::query_scalar(
+                "SELECT pg_backend_pid() FROM accounts WHERE id=$1 FOR UPDATE",
+            ).bind(owner).fetch_one(&mut *kick).await?;
+            let waiting = tokio::spawn(legacy.clone().oneshot(request(
+                &detail, &cookie, &csrf, "action=acknowledge&version=1",
+            )?));
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let blocked: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+                    ).bind(pid).fetch_one(&pool).await?;
+                    if blocked {
+                        return Ok::<_, sqlx::Error>(());
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }).await??;
+            // Staff kick advances this generation while retaining the web session.
+            sqlx::query("UPDATE accounts SET native_security_generation=native_security_generation+1 WHERE id=$1")
+                .bind(owner).execute(&mut *kick).await?;
+            kick.commit().await?;
+            let raced = waiting.await??;
+            assert_eq!(raced.status(), StatusCode::SEE_OTHER);
+            assert_eq!(raced.headers()[header::LOCATION], format!("/{lang}/login"));
+            for path in [&history, &detail] {
+                let response = read(&legacy, path, &cookie).await?;
+                assert_eq!(response.status(), StatusCode::SEE_OTHER);
+                assert_eq!(response.headers()[header::LOCATION], format!("/{lang}/login"));
+            }
+            for path in [&panel_index, &panel_detail] {
+                assert_eq!(read(&panel, path, &cookie).await?.status(), StatusCode::FORBIDDEN);
+            }
+            for (path, form) in [
+                (detail.clone(), "action=submit&version=1&message=Please+review"),
+                (detail.clone(), "action=acknowledge&version=1"),
+                (format!("{detail}/appeal"), "version=1&message=Please+review"),
+                (format!("{detail}/acknowledge"), "version=1"),
+            ] {
+                let response = post(&path, &cookie, &csrf, form).await?;
+                assert_eq!(response.status(), StatusCode::SEE_OTHER);
+                assert_eq!(response.headers()[header::LOCATION], format!("/{lang}/login"));
+            }
+            let workflow: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM support_appeal_workflows WHERE sanction_id=$1)")
+                .bind(id).fetch_one(&pool).await?;
+            assert!(!workflow);
+
+            sqlx::query("UPDATE web_sessions s SET authorization_generation=a.native_security_generation FROM accounts a WHERE a.id=s.account_id AND s.id_hash=$1")
+                .bind(session_hash).execute(&pool).await?;
+            let acknowledge = format!("{detail}/acknowledge");
+            let appeal = format!("{detail}/appeal");
+            for _ in 0..2 {
+                let response = post(&acknowledge, &cookie, &csrf, "version=1").await?;
+                assert_eq!(response.headers()[header::LOCATION], detail);
+            }
+            let form = "version=2&message=Please+review";
+            let response = post(&appeal, &cookie, &csrf, form).await?;
+            assert_eq!(response.headers()[header::LOCATION], detail);
+            assert_eq!(post(&appeal, &cookie, &csrf, form).await?.status(), StatusCode::CONFLICT);
+            let workflow: (String, bool, i64) = sqlx::query_as(
+                "SELECT status,acknowledged,version FROM support_appeal_workflows WHERE sanction_id=$1",
+            ).bind(id).fetch_one(&pool).await?;
+            assert_eq!(workflow, ("requested".into(), true, 3));
+        }
+        Ok(())
+    }).await
+}
+
 async fn with_schema<F>(run: impl FnOnce(PgPool) -> F) -> TestResult
 where
     F: Future<Output = TestResult>,
@@ -122,15 +246,17 @@ async fn appeal_revocation(pool: PgPool) -> TestResult {
 }
 
 fn backend(pool: &PgPool, enabled: bool) -> Result<StaffSupport, String> {
-    StaffSupport::configured_from(pool.clone(), &|key| match key {
+    let lookup = |key: &str| match key {
         "OTERYN_ADMIN_PANEL" => Some("true".into()),
         "PORTAL_GAME_ENFORCEMENT_ENABLED" if enabled => Some("true".into()),
-        "PORTAL_GAME_ENFORCEMENT_PROFILES" => Some(r#"["MUTE","JAIL"]"#.into()),
+        "PORTAL_GAME_ENFORCEMENT_PROFILES" if enabled => Some(r#"["MUTE","JAIL"]"#.into()),
         "OTERYN_NOTIFY_UNSUBSCRIBE_KEY" => Some("f".repeat(32)),
         "OTERYN_NOTIFY_UNSUBSCRIBE_URL" => Some("https://portal.example.test/unsubscribe".into()),
         _ => None,
-    })
-    .map_err(|error| error.to_string())
+    };
+    StaffSupport::configured_from(pool.clone(), &lookup)
+        .map(|staff| staff.with_enforcement_exchange(enforcement::Settings::from_lookup(lookup)))
+        .map_err(|error| error.to_string())
 }
 
 #[tokio::test]
@@ -307,10 +433,17 @@ async fn typed_appeals(
         (true, true, false),
         (true, false, false),
         (false, true, false),
+        (false, false, false),
         (true, true, true),
     ] {
-        let should_revoke = issue && enabled;
-        let backend = backend(pool, enabled)?;
+        let should_revoke = issue;
+        let active_backend = backend(pool, true)?;
+        let inactive_backend = backend(pool, false)?;
+        let backend = if enabled {
+            active_backend.clone()
+        } else {
+            inactive_backend
+        };
         let stream = Uuid::now_v7();
         let character = Uuid::now_v7();
         let (kind, profile) = if direct {
@@ -402,7 +535,7 @@ async fn typed_appeals(
             expires_at: Some(ends / 1000),
         };
         let command = if direct { &revoke } else { &accept };
-        let (version, display_revision) = if should_revoke && !direct {
+        let (version, display_revision) = if issue && enabled && !direct {
             let review = Command::Appeal {
                 appeal_status: "reviewing".into(),
                 appeal_outcome: String::new(),
@@ -423,7 +556,7 @@ async fn typed_appeals(
         } else {
             (detail.version, 1)
         };
-        if should_revoke && !direct {
+        if issue && enabled && !direct {
             // An outbox write failure rolls back the workflow, N009 and audit.
             sqlx::query("ALTER TABLE support_enforcement_commands ADD CONSTRAINT fixture_reject_revoke CHECK (intent <> 'REVOKE')")
                 .execute(pool).await?;
@@ -449,6 +582,17 @@ async fn typed_appeals(
             .await?;
         }
 
+        if issue && !enabled {
+            assert_eq!(
+                execute(pool, auth, &backend, context, stream, version, command).await,
+                Err(Error::Unavailable)
+            );
+            let unchanged = backend.load(Area::Enforcement, stream, None).await?;
+            assert_eq!(unchanged.version, version);
+            assert_eq!(unchanged.status, "active");
+            assert_eq!(unchanged.appeal_status.as_deref(), Some("requested"));
+        }
+        let backend = if issue { active_backend } else { backend };
         execute(pool, auth, &backend, context, stream, version, command).await?;
         assert_eq!(
             execute(pool, auth, &backend, context, stream, version, command).await,

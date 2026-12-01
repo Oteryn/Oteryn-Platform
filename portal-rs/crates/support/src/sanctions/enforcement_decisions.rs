@@ -419,6 +419,14 @@ impl Service {
         };
         let enabled = publication.profiles.enabled(profile);
         let prior = publication.prior_revision;
+        // A decision previously published to Game cannot become local-only
+        // when the exchange or its profile is disabled.
+        if matches!(publication.intent, Some(Intent::Replace | Intent::Revoke))
+            && (!state.local_only || prior.is_some())
+            && (!enabled || prior.is_none())
+        {
+            return Err(Error::Unavailable);
+        }
         let dispatch = publication
             .intent
             .filter(|intent| enabled && (*intent == Intent::Apply || prior.is_some()));

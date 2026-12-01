@@ -1054,11 +1054,10 @@ impl Service {
         (id, account): (Uuid, Uuid),
         decision: &StaffCharacterSanction,
     ) -> Result<(), StaffError> {
-        let profile = decision.profile()?;
-        let settings = self.staff_enforcement;
-        if !settings.reader_enabled || !settings.profiles.enabled(profile) {
-            return Ok(());
-        }
+        // Serialize the command head read with publication and receipt intake.
+        enforcement::lock_publication(tx)
+            .await
+            .map_err(|_| StaffError::Unavailable)?;
         // Display-only N009 revisions can advance independently of the Game
         // precondition. Use the last issued command and the new N009 revision.
         let prior: Option<(i64, i64)> = sqlx::query_as(
@@ -1071,6 +1070,8 @@ impl Service {
         .await
         .map_err(|_| StaffError::Unavailable)?;
         let Some((prior_revision, policy_revision)) = prior else {
+            // This stream was only published through N009. Its revoke is
+            // already in the durable export journal and needs no Game command.
             return Ok(());
         };
         self.publish_staff_revocation(
@@ -1096,7 +1097,10 @@ impl Service {
         use enforcement::Intent;
         let profile = decision.profile()?;
         let settings = self.staff_enforcement;
-        if !settings.reader_enabled || !settings.profiles.enabled(profile) {
+        if !settings.reader_enabled
+            || !settings.results_enabled
+            || !settings.profiles.enabled(profile)
+        {
             return Err(StaffError::Unavailable);
         }
         let operation_id = Uuid::now_v7();

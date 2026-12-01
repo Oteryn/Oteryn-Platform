@@ -1,5 +1,5 @@
 //! Owner-scoped history for confirmed Platform sanctions.
-use super::{Action, Appeals, Error, Status};
+use super::{Action, Appeals, Error, Status, commit_browser_mutation, lock_browser_session};
 use crate::sanctions::valid_id;
 use sqlx::{PgConnection, PgPool};
 use time::OffsetDateTime;
@@ -103,7 +103,7 @@ pub(super) enum PlayerAction<'a> {
 
 pub(super) async fn change(
     pool: &PgPool,
-    owner: Uuid,
+    (owner, session_hash): (Uuid, &[u8]),
     id: Uuid,
     expected: i64,
     action: PlayerAction<'_>,
@@ -116,6 +116,8 @@ pub(super) async fn change(
     oteryn_db::mutation_budget(&mut tx).await?;
     // Use the same account, sanction, workflow lock order as staff enforcement.
     require_account(&mut tx, owner).await?;
+    lock_browser_session(&mut tx, owner, session_hash).await?;
+    oteryn_db::mutation_budget(&mut tx).await?;
     let (sanction_version, acknowledged_at): (i64, Option<OffsetDateTime>) = sqlx::query_as(
         "SELECT lock_version, acknowledged_at FROM sanctions
          WHERE id = $1 AND account_id = $2 AND status <> 'pending' FOR UPDATE",
@@ -166,8 +168,7 @@ pub(super) async fn change(
             },
         )
         .await?;
-    tx.commit().await?;
-    Ok(())
+    commit_browser_mutation(tx, owner, session_hash).await
 }
 
 async fn require_account(db: &mut PgConnection, owner: Uuid) -> Result<(), Error> {

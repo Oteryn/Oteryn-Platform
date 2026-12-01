@@ -328,6 +328,23 @@ test('players appeal their own sanctions and staff uphold or overturn them', asy
     } finally {
       await expiryTab.close();
     }
+    const [{ id: kickTarget }] = await query(
+      `INSERT INTO sanctions (account_id, category, status, public_reason, effective_at, expires_at, created_by)
+       SELECT $1, 'restriction', 'active', $2, clock_timestamp() - interval '1 minute',
+              clock_timestamp() + interval '1 hour', id FROM accounts WHERE email = $3 RETURNING id`,
+      [owner.id, unique(), staff.account.email],
+    );
+    const sanctions = `/${lang}/account/sanctions`;
+    const sanctionPath = `${sanctions}/${kickTarget}`;
+    expect((await page.goto(sanctionPath)).status()).toBe(200);
+    const oldForm = page.locator('form:has(input[value=submit])');
+    const legacyAppeal = {
+      _csrf: await oldForm.locator('[name=_csrf]').inputValue(),
+      version: await oldForm.locator('[name=version]').inputValue(),
+      action: 'submit',
+      message: 'Appeal from a revoked session',
+    };
+    const origin = new URL(page.url()).origin;
     const playerAdmin = `/admin/players/${owner.id}`;
     expect((await staff.page.goto(playerAdmin)).status()).toBe(200);
     await action(staff.page, 'form:has(button[value=kick])', { reason: 'Close game sessions' }, 'kick');
@@ -340,6 +357,19 @@ test('players appeal their own sanctions and staff uphold or overturn them', asy
       );
       await expect(page.locator('main form')).toHaveCount(0);
     }
+    for (const path of [sanctions, sanctionPath]) {
+      const response = await page.request.get(path, { maxRedirects: 0 });
+      expect(response.status()).toBe(303);
+      expect(response.headers().location).toBe(`/${lang}/login`);
+    }
+    const refused = await page.request.post(sanctionPath, {
+      form: legacyAppeal,
+      headers: { origin },
+      maxRedirects: 0,
+    });
+    expect(refused.status()).toBe(303);
+    expect(refused.headers().location).toBe(`/${lang}/login`);
+    expect(await query('SELECT status FROM support_appeal_workflows WHERE sanction_id=$1', [kickTarget])).toEqual([]);
   } finally {
     await staff.context.close();
   }
