@@ -428,7 +428,7 @@ def canonical(path):
 def discovery_paths(source):
     arms = section(source, r"fn name\(self\) -> &'static str \{\s*match self \{(.*?)\}")
     names = dict(re.findall(r'Self::(\w+) => "([^"]+)",', arms))
-    kinds = section(source, r"for kind in \[((?:Kind::\w+\s*,?\s*)+)\] \{")
+    kinds = section(source, r"for kind in \[([^\]]*)\] \{")
     pattern = section(source, r'&format!\("([^"]+)", kind.name\(\)\)')
     return [pattern.format(names[kind]) for kind in re.findall(r"Kind::(\w+)", kinds)]
 
