@@ -17,7 +17,7 @@ pub type DeliveryFuture<'a> =
 
 pub enum DeliveryOutcome {
     Complete,
-    Deferred,
+    Deferred(Option<&'static str>),
 }
 
 /// Domain handlers validate payloads and deduplicate effects using the stable job ID.
@@ -389,17 +389,18 @@ async fn execute_observed(
     let acknowledged = match result {
         Ok(DeliveryOutcome::Complete) => outbox::finish(pool, &job, None, false).await?,
         Err(error) => outbox::finish(pool, &job, Some(&error), false).await?,
-        Ok(DeliveryOutcome::Deferred) => {
+        Ok(DeliveryOutcome::Deferred(reason)) => {
             // The handler has finished and no further acknowledgement can use
             // this claim. Release the live lease and return its attempt together.
             sqlx::query(
                 "UPDATE outbox SET state='pending', attempts=attempts-1,
                     run_after=clock_timestamp()+interval '1 minute', leased_until=NULL,
-                    last_error=NULL, updated_at=clock_timestamp()
+                    last_error=$3, updated_at=clock_timestamp()
                  WHERE id=$1 AND attempts=$2 AND state='running' AND leased_until>clock_timestamp()",
             )
             .bind(job.id)
             .bind(job.attempts)
+            .bind(reason)
             .execute(pool)
             .await?
             .rows_affected()

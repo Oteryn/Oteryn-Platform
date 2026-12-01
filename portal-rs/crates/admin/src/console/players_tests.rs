@@ -47,12 +47,16 @@ impl Backend for Fake {
             .as_ref()
             .map(|snapshot| super::super::audit::LedgerSnapshot {
                 query_id: snapshot.request_id,
+                next_cursor: None,
                 rows: vec![super::super::audit::LedgerRow {
                     request_id: snapshot.request_id,
                     ledger_id: "test-ledger".into(),
                     admin: actor.account.to_string(),
                     operation: "player.character.get".into(),
-                    target: "c-1".into(),
+                    target: super::super::audit::LedgerTarget {
+                        character: Some("c-1".into()),
+                        ..Default::default()
+                    },
                     status: "succeeded".into(),
                     observed_at: snapshot.observed_at.clone(),
                 }],

@@ -66,7 +66,8 @@ impl InvitationKey {
         Self::from_secret(&secret)
     }
 
-    pub(super) fn from_secret(secret: &str) -> Option<Self> {
+    /// Derive the invitation key from a configured hex-encoded MFA secret.
+    pub fn from_secret(secret: &str) -> Option<Self> {
         if secret.len() != 64 || !secret.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return None;
         }
@@ -441,25 +442,38 @@ impl std::fmt::Debug for InvitationMail {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum MailError {
+    #[error("staff invitation signing key does not match")]
+    SigningKeyMismatch,
+    #[error("staff invitation delivery lookup failed")]
+    Database(#[from] sqlx::Error),
+}
+
 /// Resolve the recipient and content only while the invitation is pending.
 pub async fn mail(
     pool: &PgPool,
     key: &InvitationKey,
     invitation: Uuid,
     origin: &str,
-) -> Result<Option<InvitationMail>, sqlx::Error> {
-    let token = key.token(invitation);
-    let recipient: Option<(String, String)> = sqlx::query_as(
-        "SELECT i.email,coalesce(a.locale,i.locale)
+) -> Result<Option<InvitationMail>, MailError> {
+    let pending: Option<(String, String, Vec<u8>)> = sqlx::query_as(
+        "SELECT i.email,coalesce(a.locale,i.locale),i.token_hash
         FROM staff_invitations i LEFT JOIN accounts a ON lower(a.email)=i.email
-        WHERE i.id=$1 AND i.token_hash=$2 AND i.accepted_at IS NULL AND i.revoked_at IS NULL
+        WHERE i.id=$1 AND i.accepted_at IS NULL AND i.revoked_at IS NULL
           AND i.expires_at>clock_timestamp()",
     )
     .bind(invitation)
-    .bind(token_hash(&token))
     .fetch_optional(pool)
     .await?;
-    Ok(recipient.map(|(recipient, locale)| InvitationMail {
+    let Some((recipient, locale, issued_hash)) = pending else {
+        return Ok(None);
+    };
+    let token = key.token(invitation);
+    if token_hash(&token) != issued_hash {
+        return Err(MailError::SigningKeyMismatch);
+    }
+    Ok(Some(InvitationMail {
         recipient,
         subject: crate::web::text(&locale, "invite-mail-subject"),
         body: format!(

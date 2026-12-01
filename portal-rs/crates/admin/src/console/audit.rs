@@ -40,6 +40,78 @@ impl FromStr for Cursor {
         })
     }
 }
+impl Cursor {
+    fn encode(self) -> Result<String, Error> {
+        let timestamp = self
+            .created_at
+            .to_offset(UtcOffset::UTC)
+            .format(&Rfc3339)
+            .map_err(|_| Error::Unavailable)?;
+        Ok(format!("{timestamp}~{}", self.id))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GameCursor {
+    pub(super) day: OffsetDateTime,
+    pub(super) peer: String,
+}
+
+impl FromStr for GameCursor {
+    type Err = &'static str;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        const INVALID: &str = "Invalid Game audit cursor";
+        let (day, peer) = input.split_once('~').ok_or(INVALID)?;
+        let day = OffsetDateTime::from_unix_timestamp(day.parse().map_err(|_| INVALID)?)
+            .map_err(|_| INVALID)?;
+        if day.time() != time::Time::MIDNIGHT
+            || peer.is_empty()
+            || peer.len() > 512
+            || peer.chars().any(char::is_control)
+        {
+            return Err(INVALID);
+        }
+        Ok(Self {
+            day,
+            peer: peer.to_owned(),
+        })
+    }
+}
+
+impl GameCursor {
+    fn encode(&self) -> String {
+        format!("{}~{}", self.day.unix_timestamp(), self.peer)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetKind {
+    Character,
+    World,
+}
+
+impl FromStr for TargetKind {
+    type Err = &'static str;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        match input {
+            "character" => Ok(Self::Character),
+            "world" => Ok(Self::World),
+            _ => Err("Invalid Game audit target kind"),
+        }
+    }
+}
+
+impl TargetKind {
+    fn form_value(self) -> &'static str {
+        match self {
+            Self::Character => "character",
+            Self::World => "world",
+        }
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Filter {
@@ -54,6 +126,10 @@ pub struct Filter {
     pub target: Option<String>,
     #[serde(default, deserialize_with = "optional")]
     pub before: Option<Cursor>,
+    #[serde(default, deserialize_with = "optional")]
+    pub game_before: Option<GameCursor>,
+    #[serde(default, deserialize_with = "optional")]
+    pub target_kind: Option<TargetKind>,
 }
 fn optional<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
@@ -79,13 +155,64 @@ impl Filter {
                 return Err(Error::BadInput);
             }
         }
+        let today = OffsetDateTime::now_utc().replace_time(time::Time::MIDNIGHT);
+        if self.game_before.as_ref().is_some_and(|cursor| {
+            cursor.day > today || cursor.day < today - time::Duration::days(1)
+        }) {
+            return Err(Error::BadInput);
+        }
         Ok(())
     }
+
+    pub(super) fn game_params(&self, day: OffsetDateTime) -> Result<Value, Error> {
+        // A continuation uses the original query window across UTC midnight.
+        let timestamp =
+            |date: OffsetDateTime| date.format(&Rfc3339).map_err(|_| Error::Unavailable);
+        let mut params = serde_json::json!({
+            "limit": PAGE_SIZE,
+            "admin_id": self.admin,
+            "operation": self.operation,
+            "from": timestamp(day - time::Duration::days(30))?,
+            "to": timestamp(day + time::Duration::days(1))?
+        });
+        for (key, value) in [
+            ("character_id", self.target_for(TargetKind::Character)),
+            ("world_id", self.target_for(TargetKind::World)),
+            (
+                "cursor",
+                self.game_before.as_ref().map(|cursor| cursor.peer.as_str()),
+            ),
+        ] {
+            if let Some(value) = value {
+                params[key] = Value::from(value);
+            }
+        }
+        Ok(params)
+    }
+
+    pub(super) fn game_day(&self) -> OffsetDateTime {
+        self.game_before.as_ref().map_or_else(
+            || OffsetDateTime::now_utc().replace_time(time::Time::MIDNIGHT),
+            |cursor| cursor.day,
+        )
+    }
+
+    fn target_for(&self, kind: TargetKind) -> Option<&str> {
+        (self.target_kind == Some(kind))
+            .then_some(self.target.as_deref())
+            .flatten()
+    }
+
+    fn has_local_game_filter(&self) -> bool {
+        self.request_id.is_some() || (self.target.is_some() && self.target_kind.is_none())
+    }
 }
+
 #[derive(Debug, Clone)]
 pub struct LedgerSnapshot {
     pub query_id: Uuid,
     pub rows: Vec<LedgerRow>,
+    pub next_cursor: Option<GameCursor>,
 }
 #[derive(Debug, Clone)]
 pub struct LedgerRow {
@@ -93,10 +220,45 @@ pub struct LedgerRow {
     pub ledger_id: String,
     pub admin: String,
     pub operation: String,
-    pub target: String,
+    pub target: LedgerTarget,
     pub status: String,
     pub observed_at: String,
 }
+#[derive(Debug, Clone, Default)]
+pub struct LedgerTarget {
+    pub character: Option<String>,
+    pub world: Option<String>,
+    pub node: Option<String>,
+    pub account: Option<String>,
+}
+
+impl LedgerTarget {
+    fn selected(&self, kind: Option<TargetKind>) -> Option<&str> {
+        match kind {
+            Some(TargetKind::Character) => self.character.as_deref(),
+            Some(TargetKind::World) => self.world.as_deref(),
+            None => self
+                .character
+                .as_deref()
+                .or(self.world.as_deref())
+                .or(self.node.as_deref())
+                .or(self.account.as_deref()),
+        }
+    }
+
+    fn matches(&self, filter: &Filter) -> bool {
+        filter
+            .target
+            .as_deref()
+            .is_none_or(|target| match filter.target_kind {
+                Some(kind) => self.selected(Some(kind)) == Some(target),
+                None => [&self.character, &self.world, &self.node, &self.account]
+                    .into_iter()
+                    .any(|value| value.as_deref() == Some(target)),
+            })
+    }
+}
+
 pub(crate) struct Rows {
     pub heading: String,
     pub count: String,
@@ -115,6 +277,17 @@ pub(crate) struct Entry {
 #[template(path = "audit.html", config = "src/console/templates/askama.toml")]
 struct AuditPage {
     page: Page,
+    game_filters: Option<GameFilters>,
+    game_next: Option<String>,
+    game_partial: Option<String>,
+}
+
+struct GameFilters {
+    label: String,
+    any: String,
+    character: String,
+    world: String,
+    kind: Option<&'static str>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -173,10 +346,15 @@ async fn platform_rows(pool: &PgPool, filter: &Filter, lang: &str) -> Result<Row
     let has_more = events.len() > PAGE_SIZE;
     events.truncate(PAGE_SIZE);
     let next_query = if has_more {
-        Some(next_query(
+        let last = events.last().ok_or(Error::Unavailable)?;
+        Some(page_query(
             filter,
             lang,
-            events.last().ok_or(Error::Unavailable)?,
+            Some(Cursor {
+                created_at: last.created_at,
+                id: last.id,
+            }),
+            filter.game_before.as_ref(),
         )?)
     } else {
         None
@@ -212,13 +390,14 @@ async fn platform_rows(pool: &PgPool, filter: &Filter, lang: &str) -> Result<Row
     })
 }
 
-fn next_query(filter: &Filter, lang: &str, last: &Event) -> Result<String, Error> {
-    let timestamp = last
-        .created_at
-        .to_offset(UtcOffset::UTC)
-        .format(&Rfc3339)
-        .map_err(|_| Error::Unavailable)?;
-    let cursor = format!("{timestamp}~{}", last.id);
+fn page_query(
+    filter: &Filter,
+    lang: &str,
+    before: Option<Cursor>,
+    game_before: Option<&GameCursor>,
+) -> Result<String, Error> {
+    let platform_cursor = before.map(Cursor::encode).transpose()?;
+    let game_cursor = game_before.map(GameCursor::encode);
     let request_id = filter.request_id.map(|id| id.to_string());
     let admin = filter.admin.map(|id| id.to_string());
     let pairs = [
@@ -227,7 +406,12 @@ fn next_query(filter: &Filter, lang: &str, last: &Event) -> Result<String, Error
         ("admin", admin.as_deref()),
         ("operation", filter.operation.as_deref()),
         ("target", filter.target.as_deref()),
-        ("before", Some(cursor.as_str())),
+        (
+            "target_kind",
+            filter.target_kind.map(TargetKind::form_value),
+        ),
+        ("before", platform_cursor.as_deref()),
+        ("game_before", game_cursor.as_deref()),
     ];
     serde_urlencoded::to_string(
         pairs
@@ -330,7 +514,7 @@ pub(crate) async fn page<B: Backend>(
     Extension(actor): Extension<CheckContext>,
     Extension(session): Extension<oteryn_web::session::BrowserSession>,
     headers: axum::http::HeaderMap,
-    Query(filter): Query<Filter>,
+    Query(mut filter): Query<Filter>,
 ) -> Result<Response, Error> {
     let platform = state.check(actor, "audit.view").await.is_ok();
     let game = state.check(actor, "game.audit.read").await.is_ok();
@@ -338,76 +522,122 @@ pub(crate) async fn page<B: Backend>(
         return Err(Error::Denied);
     }
     filter.validate()?;
+    let game_available = game && state.backend.advertised("admin.ledger.query").await;
+    if !game_available {
+        filter.game_before = None;
+        filter.target_kind = None;
+    } else if filter.target.is_none() {
+        filter.target_kind = None;
+    }
     let lang = super::locale::select(filter.lang.as_deref(), &headers).ok_or(Error::BadInput)?;
+    filter.lang = Some(lang.to_owned());
     let mut page = Page::new(lang, "audit");
     if platform {
         page.audit_rows = Some(platform_rows(&state.pool, &filter, lang).await?);
     }
-    let ledger = if game && state.backend.advertised("admin.ledger.query").await {
-        state
-            .backend
-            .for_navigation(session, &headers)
-            .ledger(actor, &filter)
-            .await?
+    let ledger = if game_available {
+        let backend = state.backend.for_navigation(session, &headers);
+        let result = async {
+            let ledger = backend.ledger(actor, &filter).await?;
+            if let Some(snapshot) = &ledger {
+                super::players::record_read(
+                    &state.pool,
+                    actor,
+                    snapshot.query_id,
+                    "ledger",
+                    "admin.ledger.query",
+                )
+                .await?;
+            }
+            Ok(ledger)
+        }
+        .await;
+        match result {
+            Ok(ledger) => ledger,
+            Err(_) if platform => None,
+            Err(error) => return Err(error),
+        }
     } else {
         None
     };
-    if let Some(snapshot) = &ledger {
-        super::players::record_read(
-            &state.pool,
-            actor,
-            snapshot.query_id,
-            "ledger",
-            "admin.ledger.query",
-        )
-        .await?;
-    }
-    page.section(
-        "game-source",
-        ledger.map(|snapshot| {
-            snapshot
-                .rows
-                .into_iter()
-                .filter(|r| {
-                    filter.request_id.is_none_or(|id| id == r.request_id)
-                        && filter.admin.is_none_or(|id| id.to_string() == r.admin)
-                        && filter
-                            .operation
-                            .as_ref()
-                            .is_none_or(|op| op == &r.operation)
-                        && filter
+    let game_filters = game_available.then(|| GameFilters {
+        label: tr(lang, "game-target-kind"),
+        any: tr(lang, "game-target-any"),
+        character: tr(lang, "character"),
+        world: tr(lang, "game-target-world"),
+        kind: filter.target_kind.map(TargetKind::form_value),
+    });
+    let mut game_next = None;
+    let mut game_partial = None;
+    if game {
+        let lines = if let Some(snapshot) = ledger {
+            if let Some(cursor) = snapshot.next_cursor.filter(|next| {
+                filter
+                    .game_before
+                    .as_ref()
+                    .is_none_or(|cursor| cursor.peer != next.peer)
+            }) {
+                game_next = Some(page_query(&filter, lang, filter.before, Some(&cursor))?);
+            }
+            if filter.has_local_game_filter() {
+                game_partial = Some(tr(lang, "game-audit-partial"));
+            }
+            let scope_free = tr(lang, "game-target-none");
+            Some(
+                snapshot
+                    .rows
+                    .into_iter()
+                    .filter(|r| {
+                        filter.request_id.is_none_or(|id| id == r.request_id)
+                            && filter.admin.is_none_or(|id| id.to_string() == r.admin)
+                            && filter
+                                .operation
+                                .as_ref()
+                                .is_none_or(|op| op == &r.operation)
+                            && r.target.matches(&filter)
+                    })
+                    .take(PAGE_SIZE)
+                    .map(|r| {
+                        let target = filter
                             .target
-                            .as_ref()
-                            .is_none_or(|target| target == &r.target)
-                })
-                .take(100)
-                .map(|r| {
-                    format!(
-                        "{} · {} · {} · {} · {} · {} · {}",
-                        r.request_id,
-                        r.ledger_id,
-                        r.admin,
-                        r.operation,
-                        r.target,
-                        r.status,
-                        r.observed_at
-                    )
-                })
-                .collect()
-        }),
-    );
+                            .as_deref()
+                            .or_else(|| r.target.selected(filter.target_kind))
+                            .unwrap_or(&scope_free);
+                        format!(
+                            "{} · {} · {} · {} · {} · {} · {}",
+                            r.request_id,
+                            r.ledger_id,
+                            r.admin,
+                            r.operation,
+                            target,
+                            r.status,
+                            r.observed_at,
+                        )
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        page.section("game-source", lines);
+    }
     page.source = tr(
         lang,
-        if platform {
-            "combined-source"
-        } else {
-            "game-source"
+        match (platform, game) {
+            (true, true) => "combined-source",
+            (true, false) => "platform-audit-source",
+            _ => "game-source",
         },
     );
     page.audit_filter = Some(filter);
-    let html = AuditPage { page }
-        .render()
-        .map_err(|_| Error::Unavailable)?;
+    let html = AuditPage {
+        page,
+        game_filters,
+        game_next,
+        game_partial,
+    }
+    .render()
+    .map_err(|_| Error::Unavailable)?;
     Ok((
         [
             (header::CACHE_CONTROL, "no-store"),

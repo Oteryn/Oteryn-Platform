@@ -230,6 +230,11 @@ async fn invites_validate_scope_lifetime_and_recipient() {
         .await
         .unwrap();
     assert_eq!(payload, serde_json::json!({"invitation": id}));
+    let rotated = InvitationKey::from_secret(&"34".repeat(32)).unwrap();
+    assert!(matches!(
+        staff::mail(pool, &rotated, id, "https://portal.example.invalid").await,
+        Err(staff::MailError::SigningKeyMismatch)
+    ));
     let message = staff::mail(pool, &key, id, "https://portal.example.invalid")
         .await
         .unwrap()
@@ -331,6 +336,12 @@ async fn invites_validate_scope_lifetime_and_recipient() {
             .unwrap()
             .is_none()
     );
+    assert!(
+        staff::mail(pool, &rotated, revoked, "https://portal.example.invalid")
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(matches!(
         staff::accept(
             pool,
@@ -408,6 +419,12 @@ async fn invites_validate_scope_lifetime_and_recipient() {
     .await
     .unwrap();
     assert_eq!(accepted, 1);
+    assert!(
+        staff::mail(pool, &rotated, id, "https://portal.example.invalid")
+            .await
+            .unwrap()
+            .is_none()
+    );
     db.close().await;
 }
 

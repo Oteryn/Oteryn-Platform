@@ -1,6 +1,6 @@
 //! Delivery of registration verification jobs through the existing outbox worker.
 //! Delivery is at least once: a crash after SMTP acceptance and before outbox acknowledgement can resend the message.
-use crate::worker::{Handler, HandlerFuture, Registry};
+use crate::worker::{DeliveryFuture, DeliveryOutcome, Handler, HandlerFuture, Registry};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use oteryn_admin::rbac::staff::{self, InvitationKey};
 use oteryn_identity::verify::token_hash;
@@ -12,6 +12,7 @@ struct Mailer {
     smtp: AsyncSmtpTransport<Tokio1Executor>,
     from: lettre::message::Mailbox,
     origin: String,
+    invitation_key: Option<InvitationKey>,
 }
 impl std::fmt::Debug for Mailer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -62,9 +63,10 @@ pub fn register(registry: &mut Registry, pool: PgPool) -> Result<(), Box<dyn std
         smtp,
         from: std::env::var("OTERYN_MAIL_FROM")?.parse()?,
         origin: origin.trim_end_matches('/').into(),
+        invitation_key: InvitationKey::configured(),
     });
     registry.register("email.verify", mailer.clone())?;
-    if InvitationKey::configured().is_some() {
+    if mailer.invitation_key.is_some() {
         registry.register(staff::MAIL_JOB, mailer.clone())?;
     }
     registry.register("email.account_exists", mailer)?;
@@ -87,28 +89,50 @@ struct InvitationPayload {
     invitation: uuid::Uuid,
 }
 
+const INVITATION_KEY_MISMATCH: &str = "staff invitation signing key does not match";
+
 impl Mailer {
-    async fn prepare_invitation(
+    async fn deliver_invitation(
         &self,
         payload: InvitationPayload,
-    ) -> Result<Option<Message>, String> {
-        let key = InvitationKey::configured().ok_or("invitation mail configuration unavailable")?;
-        let mail = staff::mail(&self.pool, &key, payload.invitation, &self.origin)
-            .await
-            .map_err(|_| "invitation delivery unavailable")?;
-        mail.map(|mail| {
-            Message::builder()
-                .from(self.from.clone())
-                .to(mail
-                    .recipient
-                    .parse()
-                    .map_err(|_| "invalid invitation recipient")?)
-                .subject(mail.subject)
-                .body(mail.body)
-                .map_err(|_| "invitation message unavailable".into())
-        })
-        .transpose()
+    ) -> Result<DeliveryOutcome, String> {
+        let key = self
+            .invitation_key
+            .as_ref()
+            .ok_or("invitation mail configuration unavailable")?;
+        let mail = match staff::mail(&self.pool, key, payload.invitation, &self.origin).await {
+            Ok(Some(mail)) => mail,
+            Ok(None) => return Ok(DeliveryOutcome::Complete),
+            // Release the lease without consuming the SMTP retry budget. Restoring the
+            // issuing key can deliver the same link while the invitation is pending.
+            Err(staff::MailError::SigningKeyMismatch) => {
+                return Ok(DeliveryOutcome::Deferred(Some(INVITATION_KEY_MISMATCH)));
+            }
+            Err(staff::MailError::Database(_)) => {
+                return Err("invitation delivery unavailable".into());
+            }
+        };
+        let message = Message::builder()
+            .from(self.from.clone())
+            .to(mail
+                .recipient
+                .parse()
+                .map_err(|_| "invalid invitation recipient")?)
+            .subject(mail.subject)
+            .body(mail.body)
+            .map_err(|_| "invitation message unavailable")?;
+        self.send(message).await?;
+        Ok(DeliveryOutcome::Complete)
     }
+
+    async fn send(&self, message: Message) -> Result<(), String> {
+        self.smtp
+            .send(message)
+            .await
+            .map(|_| ())
+            .map_err(|_| "outbox mail delivery failed".into())
+    }
+
     async fn prepare_existing(&self, payload: &ExistingPayload) -> Result<Option<Message>, String> {
         // Primary email changes permanently advance the hold from its initial -infinity.
         // A legacy payload has no address to match once that has happened.
@@ -187,27 +211,35 @@ impl Mailer {
 impl Handler for Mailer {
     fn run<'a>(&'a self, job: &'a oteryn_db::outbox::Job) -> HandlerFuture<'a> {
         Box::pin(async move {
+            match self.deliver(job).await? {
+                DeliveryOutcome::Complete => Ok(()),
+                DeliveryOutcome::Deferred(reason) => {
+                    Err(reason.unwrap_or(INVITATION_KEY_MISMATCH).into())
+                }
+            }
+        })
+    }
+
+    fn deliver<'a>(&'a self, job: &'a oteryn_db::outbox::Job) -> DeliveryFuture<'a> {
+        Box::pin(async move {
+            if job.kind == staff::MAIL_JOB {
+                let payload =
+                    serde_json::from_str(&job.payload).map_err(|_| "invalid invitation payload")?;
+                return self.deliver_invitation(payload).await;
+            }
             let message = if job.kind == "email.account_exists" {
                 let payload = serde_json::from_str(&job.payload)
                     .map_err(|_| "invalid account-exists payload")?;
                 self.prepare_existing(&payload).await?
-            } else if job.kind == staff::MAIL_JOB {
-                let payload =
-                    serde_json::from_str(&job.payload).map_err(|_| "invalid invitation payload")?;
-                self.prepare_invitation(payload).await?
             } else {
                 let payload = serde_json::from_str(&job.payload)
                     .map_err(|_| "invalid verification payload")?;
                 self.prepare(&payload).await?
             };
-            let Some(message) = message else {
-                return Ok(());
-            };
-            self.smtp
-                .send(message)
-                .await
-                .map(|_| ())
-                .map_err(|_| "outbox mail delivery failed".into())
+            if let Some(message) = message {
+                self.send(message).await?;
+            }
+            Ok(DeliveryOutcome::Complete)
         })
     }
 }
@@ -216,6 +248,206 @@ impl Handler for Mailer {
 mod tests {
     use super::*;
     use crate::reset_http::tests::db;
+
+    async fn receive_smtp(listener: tokio::net::TcpListener) -> std::io::Result<String> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (stream, _) = listener.accept().await?;
+        let mut smtp = BufReader::new(stream);
+        smtp.write_all(b"220 fixture.test SMTP\r\n").await?;
+        let mut data = String::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if smtp.read_line(&mut line).await? == 0 {
+                return Err(std::io::Error::other("SMTP session closed before DATA"));
+            }
+            if line == "DATA\r\n" {
+                smtp.write_all(b"354 End with a dot\r\n").await?;
+                loop {
+                    line.clear();
+                    if smtp.read_line(&mut line).await? == 0 {
+                        return Err(std::io::Error::other("SMTP session closed during DATA"));
+                    }
+                    if line == ".\r\n" {
+                        break;
+                    }
+                    data.push_str(&line);
+                }
+                smtp.write_all(b"250 Message accepted\r\n").await?;
+                return Ok(data);
+            }
+            smtp.write_all(b"250 OK\r\n").await?;
+        }
+    }
+
+    fn invitation_worker(
+        pool: &PgPool,
+        secret: &str,
+        port: u16,
+    ) -> Result<Registry, Box<dyn std::error::Error>> {
+        let mut registry = Registry::default();
+        registry.register(
+            staff::MAIL_JOB,
+            Arc::new(Mailer {
+                pool: pool.clone(),
+                smtp: AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("127.0.0.1")
+                    .port(port)
+                    .build(),
+                from: "portal@example.test".parse()?,
+                origin: "https://portal.example.test".into(),
+                invitation_key: InvitationKey::from_secret(secret),
+            }),
+        )?;
+        Ok(registry)
+    }
+
+    #[tokio::test]
+    async fn postgres_staff_mail_recovers_after_worker_key_rotation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let db = db::Database::open()
+            .await?
+            .ok_or("PORTAL_TEST_DATABASE_URL required")?;
+        let inviter: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,locale,status)
+             VALUES ('inviter@example.test','unused','en','active') RETURNING id",
+        )
+        .fetch_one(&db.pool)
+        .await?;
+        let issuing = "12".repeat(32);
+        let rotated = "34".repeat(32);
+        // Existing-format rows contain only a token hash and an invitation ID in the
+        // outbox. These deterministic fixtures use the original v1 signer.
+        for (id, locale, token) in [
+            (
+                "01940000-0000-7000-8000-000000000001",
+                "pl",
+                "F7xqBxNt1UOuIz1JDp_gUfjm1SnLga2mhnMzJInprLIHxWFBCndk_bWMZcyweEjnSCOlKTFzWyQOcv5OZrYGBg",
+            ),
+            (
+                "01940000-0000-7000-8000-000000000002",
+                "en",
+                "i3m6UxMo9wYmkiEQwqyjXQq9_UilhLsGdUbv9wnYH1L4DSW-pek2656aqUMLN6RT_VaBJqVaduFaxxuv92isBA",
+            ),
+        ] {
+            let invitation: uuid::Uuid = id.parse()?;
+            let mut tx = db.pool.begin().await?;
+            let recipient = format!("invite-{locale}@example.test");
+            let due = sqlx::query_scalar(
+                "INSERT INTO staff_invitations(id,inviter,email,role_id,locale,token_hash,expires_at)
+                 SELECT $1,$2,$3,id,$4,$5,now()+interval '1 hour' FROM roles WHERE key='support'
+                 RETURNING created_at",
+            ).bind(invitation).bind(inviter).bind(&recipient).bind(locale).bind(token_hash(token))
+                .fetch_one(&mut *tx).await?;
+            oteryn_db::outbox::enqueue(
+                &mut tx,
+                staff::MAIL_JOB,
+                &serde_json::json!({"invitation": invitation}).to_string(),
+                id,
+                due,
+                10,
+            )
+            .await?;
+            tx.commit().await?;
+
+            let state = || async {
+                sqlx::query_as::<_, (String, i32, Option<String>, bool)>(
+                    "SELECT state, attempts, last_error, leased_until IS NULL
+                     FROM outbox WHERE kind=$1 AND idempotency_key=$2",
+                )
+                .bind(staff::MAIL_JOB)
+                .bind(id)
+                .fetch_one(&db.pool)
+                .await
+            };
+            let make_due = || async {
+                sqlx::query(
+                    "UPDATE outbox SET run_after=now() WHERE kind=$1 AND idempotency_key=$2",
+                )
+                .bind(staff::MAIL_JOB)
+                .bind(id)
+                .execute(&db.pool)
+                .await
+            };
+            for _ in 0..2 {
+                let worker = invitation_worker(&db.pool, &rotated, 1)?;
+                let other = invitation_worker(&db.pool, &rotated, 1)?;
+                let (first, second) = tokio::join!(worker.batch(&db.pool), other.batch(&db.pool));
+                assert_eq!(first? + second?, 1);
+                assert_eq!(
+                    state().await?,
+                    (
+                        "pending".into(),
+                        0,
+                        Some(INVITATION_KEY_MISMATCH.into()),
+                        true
+                    )
+                );
+                make_due().await?;
+            }
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+            let worker = invitation_worker(&db.pool, &issuing, listener.local_addr()?.port())?;
+            let smtp = tokio::spawn(receive_smtp(listener));
+            assert_eq!(worker.batch(&db.pool).await?, 1);
+            let raw = tokio::time::timeout(std::time::Duration::from_secs(3), smtp).await???;
+            let raw = raw.replace("=\r\n", "").replace("=3D", "=");
+            assert!(raw.contains(&recipient));
+            assert!(raw.contains(&format!("/{locale}/staff-invitation?token={token}")));
+            assert_eq!(state().await?, ("done".into(), 1, None, true));
+            assert_eq!(worker.batch(&db.pool).await?, 0);
+
+            // Replaying a job after revocation/expiry is a successful no-op even
+            // with the wrong key, and cannot reach SMTP.
+            if locale == "pl" {
+                sqlx::query("UPDATE staff_invitations SET revoked_at=now() WHERE id=$1")
+                    .bind(invitation)
+                    .execute(&db.pool)
+                    .await?;
+            } else {
+                sqlx::query(
+                    "UPDATE staff_invitations SET created_at=now()-interval '2 hours',
+                             expires_at=now()-interval '1 hour' WHERE id=$1",
+                )
+                .bind(invitation)
+                .execute(&db.pool)
+                .await?;
+            }
+            sqlx::query("UPDATE outbox SET state='pending', run_after=now() WHERE kind=$1 AND idempotency_key=$2")
+                .bind(staff::MAIL_JOB).bind(id).execute(&db.pool).await?;
+            assert_eq!(
+                invitation_worker(&db.pool, &rotated, 1)?
+                    .batch(&db.pool)
+                    .await?,
+                1
+            );
+            assert_eq!(state().await?, ("done".into(), 2, None, true));
+        }
+        let mut tx = db.pool.begin().await?;
+        oteryn_db::outbox::enqueue(
+            &mut tx,
+            staff::MAIL_JOB,
+            "{}",
+            "malformed",
+            time::OffsetDateTime::now_utc(),
+            10,
+        )
+        .await?;
+        tx.commit().await?;
+        assert_eq!(
+            invitation_worker(&db.pool, &rotated, 1)?
+                .batch(&db.pool)
+                .await?,
+            1
+        );
+        let (state, error): (String, String) =
+            sqlx::query_as("SELECT state,last_error FROM outbox WHERE idempotency_key='malformed'")
+                .fetch_one(&db.pool)
+                .await?;
+        assert_eq!(
+            (state.as_str(), error.as_str()),
+            ("pending", "invalid invitation payload")
+        );
+        db.close().await
+    }
 
     #[tokio::test]
     async fn unavailable_delivery_blocks_resend_aliases() -> Result<(), Box<dyn std::error::Error>>
@@ -264,6 +496,7 @@ mod tests {
             smtp: AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("127.0.0.1").build(),
             from: "portal@example.test".parse()?,
             origin: "https://portal.example.test".into(),
+            invitation_key: None,
         };
         let raw = String::from_utf8(
             mailer
@@ -353,6 +586,7 @@ mod account_exists_tests {
             smtp: AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("127.0.0.1").build(),
             from: "portal@example.test".parse()?,
             origin: "https://portal.example.test".into(),
+            invitation_key: None,
         };
         let mut registry = Registry::default();
         registry.register("email.account_exists", Arc::new(mailer))?;
@@ -388,6 +622,7 @@ mod account_exists_tests {
             smtp: AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("127.0.0.1").build(),
             from: "portal@example.test".parse()?,
             origin: "https://portal.example.test".into(),
+            invitation_key: None,
         };
         let payload = ExistingPayload {
             account_id: id,

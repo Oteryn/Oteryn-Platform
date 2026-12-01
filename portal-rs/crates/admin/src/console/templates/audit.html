@@ -37,6 +37,14 @@
       <input class="op-input" id="operation" name="operation" maxlength="128"{% if let Some(value) = filter.operation %} value="{{ value }}"{% endif %}>
       <label for="target">{{ page.target_label }}</label>
       <input class="op-input" id="target" name="target" maxlength="128"{% if let Some(value) = filter.target %} value="{{ value }}"{% endif %}>
+      {% if let Some(filters) = game_filters %}
+      <label for="target_kind">{{ filters.label }}</label>
+      <select class="op-input" id="target_kind" name="target_kind">
+        <option value="">{{ filters.any }}</option>
+        <option value="character"{% if filters.kind == Some("character") %} selected{% endif %}>{{ filters.character }}</option>
+        <option value="world"{% if filters.kind == Some("world") %} selected{% endif %}>{{ filters.world }}</option>
+      </select>
+      {% endif %}
       <button class="op-button" type="submit">{{ page.submit }}</button>
     </form>
     {% endif %}
@@ -62,7 +70,11 @@
     {% for section in page.sections %}
     <section class="op-stack">
       <h2>{{ section.title }}</h2>
+      {% if let Some(partial) = game_partial %}<p>{{ partial }}</p>{% endif %}
       <ul>{% for line in section.lines %}<li><p>{{ line }}</p></li>{% endfor %}</ul>
+      {% if let Some(next) = game_next %}
+      <p><a rel="next" href="{{ page.path }}?{{ next }}">{% if page.lang == "pl" %}Starsze wpisy gry{% else %}Older Game entries{% endif %}</a></p>
+      {% endif %}
     </section>
     {% endfor %}
   </main>

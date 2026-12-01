@@ -304,16 +304,7 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
             return Err(Error::Unavailable);
         };
         let lang = language(filter.lang.as_deref())?;
-        let day = time::OffsetDateTime::now_utc().replace_time(time::Time::MIDNIGHT);
-        let timestamp = |date: time::OffsetDateTime| {
-            date.format(&time::format_description::well_known::Rfc3339)
-                .map_err(|_| Error::Unavailable)
-        };
-        let params = serde_json::json!({
-            "limit":100,"admin_id":filter.admin,"operation":filter.operation,
-            "from":timestamp(day - time::Duration::days(30))?,
-            "to":timestamp(day + time::Duration::days(1))?
-        });
+        let day = filter.game_day();
         let Some((query_id, _, value)) = channel
             .snapshot(
                 actor,
@@ -321,17 +312,14 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
                 "admin.ledger.query",
                 "game.audit.read",
                 None,
-                params,
+                filter.game_params(day)?,
             )
             .await
             .map_err(|error| Error::from_query(error, lang))?
         else {
             return Ok(None);
         };
-        Ok(Some(super::audit::LedgerSnapshot {
-            query_id,
-            rows: super::projection::ledger(&value)?,
-        }))
+        Ok(Some(super::projection::ledger(query_id, day, &value)?))
     }
 
     async fn access(&self) -> Result<AccessSnapshot, Error> {

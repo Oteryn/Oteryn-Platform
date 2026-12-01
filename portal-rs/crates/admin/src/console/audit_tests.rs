@@ -79,12 +79,16 @@ impl Backend for BackendFixture {
         assert!(self.game, "Game ledger called without game.audit.read");
         Ok(Some(LedgerSnapshot {
             query_id: self.request,
+            next_cursor: None,
             rows: vec![LedgerRow {
                 request_id: self.request,
                 ledger_id: "verified-ledger-row".into(),
                 admin: actor.account.to_string(),
                 operation: "rbac.role.granted".into(),
-                target: "fixture & target".into(),
+                target: LedgerTarget {
+                    character: Some("fixture & target".into()),
+                    ..Default::default()
+                },
                 status: "succeeded".into(),
                 observed_at: "2026-11-25T00:00:00Z".into(),
             }],
@@ -178,6 +182,95 @@ async fn get(app: &Router, path: &str) -> TestResult<(StatusCode, String)> {
     Ok((status, html))
 }
 
+#[test]
+fn game_cursor_round_trips_opaque_peer_value_and_original_window() -> TestResult {
+    let today = OffsetDateTime::now_utc().replace_time(time::Time::MIDNIGHT);
+    let previous_day = today - time::Duration::days(1);
+    let peer = "opaque+/=&~2";
+    let cursor = format!("{}~{peer}", previous_day.unix_timestamp());
+    let inputs = serde_urlencoded::to_string([("game_before", &cursor)])?;
+    let filter: Filter = serde_urlencoded::from_str(&inputs)?;
+    filter
+        .validate()
+        .map_err(|_| "previous day's cursor was refused")?;
+    let day = filter.game_day();
+    assert_eq!(day, previous_day);
+    let params = filter
+        .game_params(day)
+        .map_err(|_| "cursor window unavailable")?;
+    assert_eq!(params["cursor"], peer);
+    assert_eq!(params["to"], today.format(&Rfc3339)?);
+    for invalid in [
+        format!("{}~", today.unix_timestamp()),
+        format!("{}~x", today.unix_timestamp() + 1),
+        format!("{}~{}", today.unix_timestamp(), "x".repeat(513)),
+    ] {
+        assert!(invalid.parse::<GameCursor>().is_err());
+    }
+    let expired = Filter {
+        game_before: Some(GameCursor {
+            day: previous_day - time::Duration::days(1),
+            peer: peer.into(),
+        }),
+        ..Default::default()
+    };
+    assert!(matches!(expired.validate(), Err(Error::BadInput)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_console_flag_off_leaves_roles_available_without_audit_link() -> TestResult {
+    const CHILD: &str = "PORTAL_TEST_AUDIT_FLAG_OFF_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let module = module_path!()
+            .split_once("::")
+            .ok_or("missing test module")?
+            .1;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                &format!(
+                    "{module}::postgres_console_flag_off_leaves_roles_available_without_audit_link"
+                ),
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_ADMIN_CONSOLE", "false")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (pool, root, schema) = with_db()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL required")?;
+    let actor: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+         VALUES ('audit-off@example.test','fixture','active',now(),'en') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(actor).execute(&pool).await?;
+    let panel = crate::web::router(
+        pool.clone(),
+        PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        Staff(actor),
+        Staff(actor),
+    )
+    .merge(super::super::access::configured_router(pool.clone())?);
+    for lang in ["pl", "en"] {
+        let (status, html) = get(&panel, &format!("/admin/roles?lang={lang}")).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!html.contains("/admin/console/audit"));
+        let (status, _) = get(&panel, &format!("/admin/console/audit?lang={lang}")).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+    cleanup(pool, root, schema).await
+}
+
 #[tokio::test]
 async fn postgres_platform_audit_pages_ties_with_filters() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
@@ -193,6 +286,10 @@ async fn postgres_platform_audit_pages_ties_with_filters() -> TestResult {
         },
     )
     .await?;
+    let (status, html) = get(&app, "/admin/console/audit?lang=pl").await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!html.contains("target_kind"));
+    assert!(!html.contains("Starsze wpisy gry"));
     let requests: Vec<_> = (1..=205).map(|n| Uuid::from_u128(1000 + n)).collect();
     let event_ids: Vec<_> = (1..=205)
         .map(|n| Uuid::from_u128(if n <= 5 { 500 + n } else { n }))

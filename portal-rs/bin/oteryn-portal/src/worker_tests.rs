@@ -193,23 +193,26 @@ async fn rollback_worker_preserves_new_producer_jobs_without_claiming_them() -> 
         return Ok(());
     };
     let invite = db.enqueue("email.staff-invite", "invite", 5).await?;
+    let current_invite = db.enqueue(oteryn_admin::rbac::staff::MAIL_JOB, "current-invite", 5).await?;
     let unknown = db.enqueue("unknown.rollback", "unknown", 5).await?;
 
     let registry = configured(db.pool.clone()).await?;
     registry.batch(&db.pool).await?;
 
-    let invite_state: (String, i32, bool) =
-        outbox::query_as("SELECT state, attempts, leased_until IS NULL FROM outbox WHERE id=$1")
-            .bind(invite)
-            .fetch_one(&db.pool)
-            .await?;
+    for job in [invite, current_invite] {
+        let invite_state: (String, i32, bool) =
+            outbox::query_as("SELECT state, attempts, leased_until IS NULL FROM outbox WHERE id=$1")
+                .bind(job)
+                .fetch_one(&db.pool)
+                .await?;
+        assert_eq!(invite_state, ("pending".into(), 0, true));
+    }
     let unknown_state: (String, i32, String) =
         outbox::query_as("SELECT state, attempts, last_error FROM outbox WHERE id=$1")
             .bind(unknown)
             .fetch_one(&db.pool)
             .await?;
     db.close().await?;
-    assert_eq!(invite_state, ("pending".into(), 0, true));
     assert_eq!(
         unknown_state,
         ("dead".into(), 1, "unknown job kind: unknown.rollback".into())

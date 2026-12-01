@@ -2,7 +2,7 @@
 use super::{
     Field, FieldLabel as L, FieldValue, Operation, Record, RecordName,
     access::{Error, Policy},
-    audit::LedgerRow,
+    audit::{GameCursor, LedgerRow, LedgerSnapshot, LedgerTarget},
     players,
 };
 use serde_json::Value;
@@ -267,21 +267,41 @@ pub(super) fn snapshot(
     }
     Ok(snapshot)
 }
-pub(super) fn ledger(v: &Value) -> Result<Vec<LedgerRow>, Error> {
-    array(v, "entries")?
+pub(super) fn ledger(
+    query_id: Uuid,
+    day: time::OffsetDateTime,
+    v: &Value,
+) -> Result<LedgerSnapshot, Error> {
+    let rows = array(v, "entries")?
         .iter()
         .map(|r| {
+            let target = r
+                .get("target")
+                .filter(|target| target.is_object())
+                .ok_or_else(bad)?;
             Ok(LedgerRow {
                 request_id: text(r, "request_id")?.parse().map_err(|_| bad())?,
                 ledger_id: text(r, "ledger_id")?,
                 admin: text(r, "admin_id")?,
                 operation: text(r, "operation")?,
-                target: target(r.get("target").ok_or_else(bad)?)?,
+                target: LedgerTarget {
+                    character: optional(target, "character_id").filter(|id| !id.is_empty()),
+                    world: optional(target, "world_id").filter(|id| !id.is_empty()),
+                    node: optional(target, "node_id").filter(|id| !id.is_empty()),
+                    account: optional(target, "account_ref").filter(|id| !id.is_empty()),
+                },
                 status: text(r, "status")?,
                 observed_at: text(r, "finished_at")?,
             })
         })
-        .collect()
+        .collect::<Result<_, Error>>()?;
+    Ok(LedgerSnapshot {
+        query_id,
+        rows,
+        next_cursor: optional(v, "next_cursor")
+            .filter(|cursor| !cursor.is_empty())
+            .map(|peer| GameCursor { day, peer }),
+    })
 }
 pub(super) fn policy(v: &Value) -> Result<Vec<Policy>, Error> {
     array(v, "operations")?
