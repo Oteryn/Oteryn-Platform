@@ -8,7 +8,7 @@ use crate::{
 use oteryn_db::outbox::{self, Job};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder, Transaction};
 
 use uuid::Uuid;
 
@@ -152,6 +152,35 @@ impl Dispatch {
         })
     }
 
+    fn provider_name(&self) -> &'static str {
+        if self.stripe.is_some() {
+            crate::stripe::NAME
+        } else {
+            "test"
+        }
+    }
+
+    /// Keep booked refunds for other provider environments off this worker.
+    /// Use the order key and its stored intent, including for older jobs.
+    /// Orphaned or malformed jobs still go through normal delivery validation.
+    pub fn restrict_claim(&self, query: &mut QueryBuilder<Postgres>) {
+        query
+            .push(" AND (outbox.kind <> ")
+            .push_bind(JOB_KIND)
+            .push(
+                " OR NOT EXISTS (
+                    SELECT FROM coin_purchase_orders o
+                    JOIN payment_intents i ON i.id=o.payment_intent_id
+                    WHERE o.id=CASE WHEN pg_input_is_valid(outbox.idempotency_key,'uuid')
+                                    THEN outbox.idempotency_key::uuid END
+                      AND (i.provider <> ",
+            )
+            .push_bind(self.provider_name())
+            .push(" OR o.environment <> ")
+            .push_bind(&self.environment)
+            .push(")))");
+    }
+
     /// Staff authorization and four-eyes approval belong to Commerce.
     pub async fn preview_in(
         &self,
@@ -244,18 +273,13 @@ impl Dispatch {
         coins: Option<i64>,
         payer: Option<Uuid>,
     ) -> Result<Refund, Refusal> {
-        let provider = if self.stripe.is_some() {
-            "stripe"
-        } else {
-            "test"
-        };
         let (state, account, captured_minor, captured_currency): (String, Uuid, i64, String) =
             sqlx::query_as(
                 "SELECT state,account_id,amount,currency FROM payment_intents
              WHERE id=$1 AND provider=$2 AND ($3::uuid IS NULL OR account_id=$3) FOR UPDATE",
             )
             .bind(intent)
-            .bind(provider)
+            .bind(self.provider_name())
             .bind(payer)
             .fetch_optional(&mut *tx)
             .await?
@@ -339,7 +363,13 @@ impl Dispatch {
         let refund: Refund = serde_json::from_str(&job.payload).map_err(|_| Error::InvalidInput)?;
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
-        let purchase = lock_delivery_in(&mut tx, &refund, &self.environment).await?;
+        let purchase = lock_delivery_in(
+            &mut tx,
+            &refund,
+            &self.environment,
+            Some(self.provider_name()),
+        )
+        .await?;
         if payout_in(&mut tx, refund.request_id).await?.is_some() {
             return Ok(());
         }
@@ -468,7 +498,13 @@ impl Dispatch {
     async fn finish(&self, refund: &Refund, outcome: RefundOutcome) -> Result<(), Error> {
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
-        let purchase = lock_delivery_in(&mut tx, refund, &self.environment).await?;
+        let purchase = lock_delivery_in(
+            &mut tx,
+            refund,
+            &self.environment,
+            Some(self.provider_name()),
+        )
+        .await?;
         if payout_in(&mut tx, refund.request_id).await?.is_none() {
             if refund.coins == 0 {
                 settle_pre_credit_in(&mut tx, &purchase, refund, outcome).await?;
@@ -494,15 +530,20 @@ async fn lock_delivery_in(
     tx: &mut PgConnection,
     refund: &Refund,
     environment: &str,
+    provider: Option<&str>,
 ) -> Result<Purchase, Error> {
-    let intent: Uuid = sqlx::query_scalar("SELECT id FROM payment_intents WHERE id=$1 FOR UPDATE")
-        .bind(refund.intent)
-        .fetch_one(&mut *tx)
-        .await?;
+    let intent: Uuid = sqlx::query_scalar(
+        "SELECT id FROM payment_intents WHERE id=$1 AND ($2::text IS NULL OR provider=$2) FOR UPDATE",
+    )
+    .bind(refund.intent)
+    .bind(provider)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(Error::InvalidInput)?;
     let purchase: Purchase = sqlx::query_as(
         "SELECT id,payer_account_id,coins,minor_units,currency,state,review_required
          FROM coin_purchase_orders WHERE id=$1 AND payment_intent_id=$2 AND environment=$3 FOR UPDATE",
-    ).bind(refund.order).bind(intent).bind(environment).fetch_one(&mut *tx).await?;
+    ).bind(refund.order).bind(intent).bind(environment).fetch_optional(&mut *tx).await?.ok_or(Error::InvalidInput)?;
     let expected_minor = if refund.coins == 0 {
         let booked: Option<Uuid> = sqlx::query_scalar(
             "SELECT request_id FROM stripe_pre_credit_refunds WHERE order_id=$1",
@@ -835,7 +876,7 @@ pub(crate) async fn resolve_reversal_refund_in(
         coins,
         amount,
     };
-    let purchase = lock_delivery_in(tx, &refund, &environment).await?;
+    let purchase = lock_delivery_in(tx, &refund, &environment, None).await?;
     settle_in(tx, &purchase, &refund, outcome).await?;
     Ok(true)
 }
@@ -881,7 +922,13 @@ impl Dispatch {
         let refund: Refund = serde_json::from_str(&payload).map_err(|_| Error::InvalidInput)?;
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
-        lock_delivery_in(&mut tx, &refund, &self.environment).await?;
+        lock_delivery_in(
+            &mut tx,
+            &refund,
+            &self.environment,
+            Some(self.provider_name()),
+        )
+        .await?;
         let tagged: bool = sqlx::query_scalar(
             "SELECT NOT EXISTS (SELECT FROM audit_log WHERE request_id=$1
                  AND action='coin_purchase.refund_attempted'
