@@ -21,18 +21,19 @@ async fn translation_snapshot(
     Ok(rows
         .into_iter()
         .map(|(locale, slug, title, summary, body)| {
-            let fingerprint = |text: &str| format!("{:x}", Sha256::digest(text.as_bytes()));
-            (
-                locale,
-                json!({
-                    "slug": slug,
-                    "title_sha256": fingerprint(&title),
-                    "summary_sha256": fingerprint(&summary),
-                    "body_sha256": fingerprint(&body),
-                }),
-            )
+            (locale, translation_evidence(&slug, &title, &summary, &body))
         })
         .collect())
+}
+
+fn translation_evidence(slug: &str, title: &str, summary: &str, body: &str) -> Value {
+    let fingerprint = |text: &str| format!("{:x}", Sha256::digest(text.as_bytes()));
+    json!({
+        "slug": slug,
+        "title_sha256": fingerprint(title),
+        "summary_sha256": fingerprint(summary),
+        "body_sha256": fingerprint(body),
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -305,7 +306,19 @@ impl Events {
         auth: &Authorizer<A>,
         context: CheckContext,
         existing: Option<(Uuid, i64)>,
+        draft: Draft,
+    ) -> Result<Uuid, Error> {
+        self.save_with_request(auth, context, existing, draft, None)
+            .await
+    }
+
+    pub(super) async fn save_with_request<A: AccountStateReader>(
+        &self,
+        auth: &Authorizer<A>,
+        context: CheckContext,
+        existing: Option<(Uuid, i64)>,
         mut draft: Draft,
+        request_id: Option<Uuid>,
     ) -> Result<Uuid, Error> {
         let mut tx = self.pool.begin().await?;
         oteryn_admin::rbac::authorize_mutation_with_resources(
@@ -332,6 +345,64 @@ impl Events {
             .await?;
         draft.validate()?;
         let reason = audit_reason(&draft.reason)?;
+        let mut create_snapshot = None;
+        if existing.is_none() {
+            if request_id.is_some_and(|id| id.get_version_num() != 7) {
+                return Err(Error::Invalid);
+            }
+            let evidence =
+                |t: &Translation| translation_evidence(&t.slug, &t.title, &t.summary, &t.body);
+            let mut translations = Map::new();
+            translations.insert("en".into(), evidence(&draft.en));
+            if let Some(pl) = &draft.pl {
+                translations.insert("pl".into(), evidence(pl));
+            }
+            let mut after = json!({
+                "status": "draft", "version": 1, "featured": draft.featured,
+                "starts_at": draft.starts_at.unix_timestamp(), "ends_at": draft.ends_at.unix_timestamp(),
+                "reason": reason, "translations": translations, "published_by": null,
+            });
+            let window = json!([
+                draft.starts_at.unix_timestamp_nanos().to_string(),
+                draft.ends_at.unix_timestamp_nanos().to_string(),
+            ]);
+            let receipt: Option<(String, Value, bool)> = sqlx::query_as(
+                "SELECT a.target,a.after,COALESCE(e.starts_at=$4 AND e.ends_at=$5,false)
+                 FROM audit_log a LEFT JOIN events e
+                   ON e.id=CASE WHEN a.action='events.event_created' THEN a.target::uuid END
+                 WHERE a.actor=$1 AND a.action='events.event_created' AND
+                   (a.request_id=$2 OR ($2::uuid IS NULL AND
+                    e.id=(SELECT event_id FROM event_translations WHERE locale='en' AND slug=$3)))",
+            )
+            .bind(context.account)
+            .bind(request_id)
+            .bind(&draft.en.slug)
+            .bind(draft.starts_at)
+            .bind(draft.ends_at)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((target, mut previous, current_window_matches)) = receipt {
+                let previous_window = previous
+                    .as_object_mut()
+                    .and_then(|v| v.remove("creation_window"));
+                if previous != after
+                    || !previous_window.map_or(current_window_matches, |v| v == window)
+                {
+                    return Err(Error::Invalid);
+                }
+                crate::revalidate(
+                    auth,
+                    &mut tx,
+                    context,
+                    &[Permission::Access, Permission::ManageEvents],
+                )
+                .await?;
+                tx.commit().await?;
+                return target.parse().map_err(|_| Error::Conflict);
+            }
+            after["creation_window"] = window;
+            create_snapshot = Some(after);
+        }
         let id = existing.map_or_else(Uuid::now_v7, |v| v.0);
         let mut permissions = vec![Permission::Access, Permission::ManageEvents];
         let (before, published_by): (_, Option<Uuid>) = if let Some((_, version)) = existing {
@@ -374,13 +445,24 @@ impl Events {
                 sqlx::query("INSERT INTO event_translations (event_id,locale,title,slug,summary,body) VALUES ($1,$2,$3,$4,$5,$6)").bind(id).bind(locale).bind(t.title).bind(t.slug).bind(t.summary).bind(t.body).execute(&mut *tx).await.map_err(constraint)?;
             }
         }
-        let translations = translation_snapshot(&mut tx, id).await?;
+        let after = if let Some(after) = create_snapshot {
+            after
+        } else {
+            let translations = translation_snapshot(&mut tx, id).await?;
+            json!({
+                "status": "draft", "version": existing.map_or(1, |(_, version)| version + 1),
+                "starts_at": draft.starts_at.unix_timestamp(), "ends_at": draft.ends_at.unix_timestamp(),
+                "featured": draft.featured, "reason": reason, "translations": translations, "published_by": published_by,
+            })
+        };
         audit::append(
             &mut tx,
             Entry {
                 context: AuditContext {
                     actor: Some(context.account),
-                    request_id: Uuid::now_v7(),
+                    request_id: request_id
+                        .filter(|_| existing.is_none())
+                        .unwrap_or_else(Uuid::now_v7),
                 },
                 action: if existing.is_some() {
                     "events.event_updated"
@@ -389,11 +471,7 @@ impl Events {
                 },
                 target: &id.to_string(),
                 before,
-                after: json!({
-                    "status": "draft", "version": existing.map_or(1, |(_, version)| version + 1),
-                    "starts_at": draft.starts_at.unix_timestamp(), "ends_at": draft.ends_at.unix_timestamp(),
-                    "featured": draft.featured, "reason": reason, "translations": translations, "published_by": published_by,
-                }),
+                after,
             },
         )
         .await?;

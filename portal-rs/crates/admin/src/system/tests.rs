@@ -70,6 +70,32 @@ fn flag_values_account_for_legacy_aliases() {
 }
 
 #[test]
+fn effective_puzzle_flag_requires_world_for_both_locales() {
+    for lang in ["pl", "en"] {
+        let locale = Locale::new(lang);
+        for (primary, legacy, puzzle, expected) in [
+            (None, Some("1"), "true", true),
+            (Some("true"), None, "true", true),
+            (Some("true"), Some("0"), "true", false),
+            (None, None, "true", false),
+            (None, Some("1"), "false", false),
+        ] {
+            let flags = registry::flags(&locale, |name| match name {
+                "OTERYN_WORLD_ENABLED" => primary.map(Into::into),
+                "PORTAL_WORLD_ENABLED" => legacy.map(Into::into),
+                "OTERYN_DAILY_PUZZLES_ENABLED" => Some(puzzle.into()),
+                _ => None,
+            });
+            let row = flags
+                .iter()
+                .find(|flag| flag.name == "OTERYN_DAILY_PUZZLES_ENABLED");
+            assert_eq!(row.map(|flag| flag.enabled), Some(expected));
+            assert!(row.is_some_and(|flag| !flag.description.is_empty()));
+        }
+    }
+}
+
+#[test]
 fn configuration_reports_presence_even_when_a_value_looks_boolean() {
     let lookup = |key: &str| match key {
         "OTERYN_DATABASE_URL" => Some(OsString::from("synthetic-value")),

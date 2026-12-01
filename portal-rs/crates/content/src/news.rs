@@ -133,6 +133,7 @@ enum Kind {
 
 #[derive(Debug, Default, Deserialize)]
 struct Input {
+    request_id: Option<Uuid>,
     #[serde(default)]
     kind: Option<Kind>,
     #[serde(default)]
@@ -576,6 +577,7 @@ async fn new(
         editorial::staff_language(chrome.as_deref(), &headers),
         None,
         Input {
+            request_id: Some(Uuid::now_v7()),
             media_id: q.media_id.map(|id| id.to_string()),
             ..Input::default()
         },
@@ -686,6 +688,11 @@ fn form(
         "<input type=\"hidden\" name=\"expected_revision\" value=\"{}\">",
         escape(&input.expected_revision)
     ));
+    if let Some(request_id) = input.request_id {
+        html.push_str(&format!(
+            "<input type=\"hidden\" name=\"request_id\" value=\"{request_id}\">"
+        ));
+    }
     let (news_selected, changelog_selected) = match input.kind.unwrap_or_default() {
         Kind::News => (" selected", ""),
         Kind::Changelog => ("", " selected"),
@@ -1031,6 +1038,42 @@ async fn save_change(
         "cms.news_created"
     };
     let end = paired.as_ref().and_then(|window| window.end);
+    if id.is_none() {
+        if input.request_id.is_some_and(|id| id.get_version_num() != 7) {
+            return Err(StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        let receipt: Option<(String, serde_json::Value)> = sqlx::query_as(
+            "SELECT target, after FROM audit_log
+             WHERE actor=$1 AND action='cms.news_created' AND
+                (request_id=$2 OR ($2::uuid IS NULL AND
+                 target=(SELECT id::text FROM news WHERE slug=$3)))",
+        )
+        .bind(context.account)
+        .bind(input.request_id)
+        .bind(&input.slug)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        if let Some((target, previous)) = receipt {
+            let expiry = end.map(|end| editorial::format_timestamp(Some(end)));
+            let after = news_snapshot(
+                &input,
+                is_changelog.unwrap_or_default(),
+                tags.as_deref().unwrap_or_default(),
+                expiry.as_deref(),
+                media_id,
+            );
+            if after != previous {
+                return Err(StatusCode::UNPROCESSABLE_ENTITY);
+            }
+            crate::revalidate(auth, &mut tx, context, &permissions)
+                .await
+                .map_err(crate::media::authorization_status)?;
+            tx.commit().await.map_err(unavailable)?;
+            let id = target.parse::<Uuid>().map_err(unavailable)?;
+            return Ok(saved_response(id, input.lang.as_deref()));
+        }
+    }
     let (id, is_changelog, tags, expiry): (Uuid, bool, Vec<String>, Option<String>) = if let Some(
         id,
     ) = id
@@ -1121,22 +1164,24 @@ async fn save_change(
         .append(&mut tx, context.account, restored_from)
         .await
         .map_err(unavailable)?;
-    let mut after = json!({"slug":input.slug,"title":input.title,"body":input.body,"published_at":input.published_at,"title_pl":input.title_pl,"body_pl":input.body_pl,"translation_published_at":input.translation_published_at,"is_changelog":is_changelog,"tags":tags,"expires_at":expiry,"media_id":media_id});
+    let mut after = news_snapshot(&input, is_changelog, &tags, expiry.as_deref(), media_id);
     if let Some(source) = restored_from {
         after["restored_from"] = json!(source);
     }
-    for row in [&mut before, &mut after] {
-        editorial::normalize_audit_timestamps(
-            row,
-            &["published_at", "translation_published_at", "expires_at"],
-        );
-    }
+    editorial::normalize_audit_timestamps(
+        &mut before,
+        &["published_at", "translation_published_at", "expires_at"],
+    );
     audit::append(
         &mut tx,
         Entry {
             context: AuditContext {
                 actor: Some(context.account),
-                request_id: Uuid::now_v7(),
+                request_id: if action == "cms.news_created" {
+                    input.request_id.unwrap_or_else(Uuid::now_v7)
+                } else {
+                    Uuid::now_v7()
+                },
             },
             action,
             target: &id.to_string(),
@@ -1150,19 +1195,43 @@ async fn save_change(
         .await
         .map_err(crate::media::authorization_status)?;
     tx.commit().await.map_err(unavailable)?;
-    let locale = match input.lang.as_deref() {
+    Ok(saved_response(id, input.lang.as_deref()))
+}
+
+fn news_snapshot(
+    input: &Input,
+    is_changelog: bool,
+    tags: &[impl serde::Serialize],
+    expires_at: Option<&str>,
+    media_id: Option<Uuid>,
+) -> serde_json::Value {
+    let mut record = json!({
+        "slug": input.slug, "title": input.title, "body": input.body,
+        "published_at": input.published_at, "title_pl": input.title_pl, "body_pl": input.body_pl,
+        "translation_published_at": input.translation_published_at,
+        "is_changelog": is_changelog, "tags": tags, "expires_at": expires_at, "media_id": media_id,
+    });
+    editorial::normalize_audit_timestamps(
+        &mut record,
+        &["published_at", "translation_published_at", "expires_at"],
+    );
+    record
+}
+
+fn saved_response(id: Uuid, lang: Option<&str>) -> Response {
+    let locale = match lang {
         Some("en") => "?lang=en",
         Some("pl") => "?lang=pl",
         _ => "",
     };
-    Ok((
+    (
         StatusCode::FOUND,
         [(
             axum::http::header::LOCATION,
             format!("/admin/news/{id}/edit{locale}"),
         )],
     )
-        .into_response())
+        .into_response()
 }
 async fn delete(
     State(pool): State<PgPool>,

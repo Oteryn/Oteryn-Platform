@@ -6,6 +6,20 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 pub mod secret_file;
 
+/// World reads require at least one flag and every supplied flag must enable reads.
+pub fn world_enabled_from(lookup: &dyn Fn(&str) -> Option<String>) -> bool {
+    let primary = lookup("OTERYN_WORLD_ENABLED");
+    let legacy = lookup("PORTAL_WORLD_ENABLED");
+    (primary.is_some() || legacy.is_some())
+        && primary.as_deref().is_none_or(|v| v == "true")
+        && legacy.as_deref().is_none_or(|v| v == "1")
+}
+
+/// Daily puzzle routes and links require both the puzzle flag and World reads.
+pub fn daily_puzzles_enabled_from(lookup: &dyn Fn(&str) -> Option<String>) -> bool {
+    lookup("OTERYN_DAILY_PUZZLES_ENABLED").as_deref() == Some("true") && world_enabled_from(lookup)
+}
+
 /// Deployment environment. Features that touch the game or money stay off unless enabled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

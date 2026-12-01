@@ -436,6 +436,100 @@ async fn postgres_http_public_visibility_staff_form_and_csrf() {
         .unwrap();
     assert!(html.contains("name=\"en_body\""));
     assert!(html.contains("name=\"status\""));
+    let new_form = request(app.clone(), "/admin/events/create").await;
+    assert_eq!(new_form.status(), StatusCode::OK);
+    let form_html = to_bytes(new_form.into_body(), 100_000).await.unwrap();
+    let form_html = std::str::from_utf8(&form_html).unwrap();
+    let request_id = form_html
+        .split("name=\"request_id\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let create = |lang: &str, token: &str, key: &str, reason: &str| {
+        let payload = format!(
+            "_csrf={token}{key}&reason={reason}&starts_at=2027-01-01T12%3A00&ends_at=2027-01-02T12%3A00&en_title=English&en_slug=replay-event&en_summary=Summary&en_body=Body&pl_title=Polski&pl_slug=wydarzenie&pl_summary=Opis&pl_body=Tresc"
+        );
+        staff(db.pool.clone(), identity.clone()).oneshot(
+            Request::post("/admin/events")
+                .header("host", "staff.test")
+                .header("origin", "https://staff.test")
+                .header("cookie", &cookie)
+                .header("accept-language", lang)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+    };
+    let key = format!("&request_id={request_id}");
+    assert_eq!(
+        create("pl", "bad", &key, "Create").await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let (first, retry) = tokio::join!(
+        create("pl", csrf, &key, "Create"),
+        create("en", csrf, &key, "Create"),
+    );
+    let first = first.unwrap();
+    let retry = retry.unwrap();
+    assert_eq!(first.status(), StatusCode::SEE_OTHER);
+    assert_eq!(retry.status(), StatusCode::SEE_OTHER);
+    assert_eq!(first.headers()["location"], retry.headers()["location"]);
+    let event_id: Uuid = sqlx::query_scalar(
+        "SELECT event_id FROM event_translations WHERE locale='en' AND slug='replay-event'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        first.headers()["location"],
+        format!("/admin/events/{event_id}/edit")
+    );
+    let older_form = create("en", csrf, "", "Create").await.unwrap();
+    assert_eq!(older_form.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        first.headers()["location"],
+        older_form.headers()["location"]
+    );
+    assert_eq!(
+        create("en", csrf, &key, "Competing")
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let (saved, _, polish) = events.load(event_id).await.unwrap();
+    assert_eq!(saved.lock_version, 1);
+    assert_eq!(polish.unwrap().slug, "wydarzenie");
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action='events.event_created' AND target=$1",
+    )
+    .bind(event_id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(audits, 1);
+    events
+        .transition(
+            &auth,
+            context(actor),
+            event_id,
+            1,
+            "published",
+            "Publish the draft",
+        )
+        .await
+        .unwrap();
+    let after_publication = create("pl", csrf, &key, "Create").await.unwrap();
+    assert_eq!(after_publication.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        after_publication.headers()["location"],
+        first.headers()["location"]
+    );
+    let (published, _, _) = events.load(event_id).await.unwrap();
+    assert_eq!(published.status, "published");
+    assert_eq!(published.lock_version, 2);
     for (language, expected) in [
         (
             "en",

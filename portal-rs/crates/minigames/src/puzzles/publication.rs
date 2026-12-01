@@ -10,7 +10,8 @@ use axum::{
     routing::post,
 };
 use oteryn_world::{WorldStore, sprites};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::{future::Future, path::PathBuf, sync::Arc};
 use time::Date;
@@ -22,9 +23,14 @@ const MAX_BODY_BYTES: usize = 16 * 1024;
 pub trait PublicationAuthority: Send + Sync {
     fn account(&self) -> Uuid;
 
-    /// Recheck the live staff session and editorial grant and append the audit record.
-    /// The actor and puzzle source are already locked. An error rolls back publication.
-    fn authorize_and_audit(
+    /// Recheck the live staff session and editorial grant after resource locks.
+    fn authorize(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+
+    /// Append evidence for a new publication within its write transaction.
+    fn audit(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         publication: &Publication,
@@ -46,7 +52,7 @@ pub struct PublicationDirectories {
     pub sprites: Option<PathBuf>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
     day: String,
@@ -54,7 +60,7 @@ struct Input {
     media: Option<MediaSelection>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 enum MediaSelection {
     Atlas {
@@ -191,6 +197,8 @@ async fn publish_request<A: PublicationAuthority>(
         time::macros::format_description!("[year]-[month]-[day]"),
     )
     .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let request_sha256: [u8; 32] =
+        Sha256::digest(serde_json::to_vec(&input).map_err(|_| StatusCode::BAD_REQUEST)?).into();
     let definition = input.definition;
     definition.validate_publication().map_err(status)?;
     let kind = input
@@ -200,21 +208,24 @@ async fn publish_request<A: PublicationAuthority>(
     if kind != definition.kind {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let media = if let Some(selection) = input.media {
-        let commit = state
-            .puzzles
-            .source_commit(definition.world_version)
-            .await
-            .map_err(status)?;
-        let directories = state.directories.clone();
-        tokio::task::spawn_blocking(move || selection.load(directories, &commit))
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-            .map(Some)
-            .map_err(status)?
-    } else {
-        None
+    // Load outside the lock. A committed receipt can still be returned when the
+    // original artifacts or World version are no longer available.
+    let load_media = async {
+        if let Some(selection) = input.media {
+            let commit = state
+                .puzzles
+                .source_commit(definition.world_version)
+                .await?;
+            let directories = state.directories.clone();
+            tokio::task::spawn_blocking(move || selection.load(directories, &commit))
+                .await
+                .map_err(|_| Error::Unavailable)?
+                .map(Some)
+        } else {
+            Ok(None)
+        }
     };
+    let media = load_media.await;
     let mut tx = crate::browser::begin(&state.pool)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -224,16 +235,59 @@ async fn publish_request<A: PublicationAuthority>(
         .fetch_optional(&mut *tx)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    if actor.is_none() {
-        return Err(StatusCode::FORBIDDEN);
+    let actor = actor.ok_or(StatusCode::FORBIDDEN)?;
+    Puzzles::lock_publication_day(&mut tx, day)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let receipt: Option<Uuid> = sqlx::query_scalar(
+        "SELECT puzzle_id FROM puzzle_browser_publication_receipts
+         WHERE actor=$1 AND request_sha256=$2",
+    )
+    .bind(actor)
+    .bind(request_sha256.as_slice())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let replay = if receipt.is_some() {
+        receipt
+    } else if let Ok(media) = &media {
+        // Older publications have ownership evidence in the audit and the
+        // materialized request in the immutable slot.
+        sqlx::query_scalar(
+            "SELECT p.id FROM puzzles_daily p WHERE p.day=$1 AND p.kind=$2
+               AND p.definition=$3 AND p.image IS NOT DISTINCT FROM $4
+               AND EXISTS (SELECT 1 FROM audit_log a WHERE a.actor=$5
+                   AND a.action='puzzles.daily.published' AND a.target=p.id::text
+                   AND NOT EXISTS (SELECT 1 FROM puzzle_browser_publication_receipts r
+                                   WHERE r.puzzle_id=p.id))",
+        )
+        .bind(day)
+        .bind(kind.key())
+        .bind(sqlx::types::Json(&definition))
+        .bind(media.as_ref().map(|media| media.bytes.as_slice()))
+        .bind(authority.account())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    } else {
+        None
+    };
+    if let Some(id) = replay {
+        authority.authorize(&mut tx).await.map_err(status)?;
+        tx.commit()
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        return Ok(id);
     }
+
     let id = state
         .puzzles
-        .insert_publication(&mut tx, day, &definition, media)
+        .insert_daily(&mut tx, day, &definition, media.map_err(status)?, None)
         .await
         .map_err(status)?;
+    authority.authorize(&mut tx).await.map_err(status)?;
     authority
-        .authorize_and_audit(
+        .audit(
             &mut tx,
             &Publication {
                 id,
@@ -244,6 +298,16 @@ async fn publish_request<A: PublicationAuthority>(
         )
         .await
         .map_err(status)?;
+    sqlx::query(
+        "INSERT INTO puzzle_browser_publication_receipts (actor,request_sha256,puzzle_id)
+         VALUES ($1,$2,$3)",
+    )
+    .bind(actor)
+    .bind(request_sha256.as_slice())
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     // Authorization and auditing may wait across UTC midnight.
     let still_current: bool =
         sqlx::query_scalar("SELECT $1 >= (clock_timestamp() AT TIME ZONE 'UTC')::date")

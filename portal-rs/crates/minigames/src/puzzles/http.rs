@@ -59,15 +59,19 @@ pub fn configured_router(pool: PgPool) -> Router {
 }
 /// Read the daily puzzles feature flag shared by the web and operator entry points.
 pub fn configured_flags() -> Flags {
+    flags_from(&|key| std::env::var(key).ok())
+}
+
+pub fn flags_from(lookup: &dyn Fn(&str) -> Option<String>) -> Flags {
     Flags {
-        daily_puzzles: std::env::var("OTERYN_DAILY_PUZZLES_ENABLED").as_deref() == Ok("true"),
+        daily_puzzles: oteryn_core::daily_puzzles_enabled_from(lookup),
     }
 }
 pub(super) fn configured_world(pool: PgPool) -> WorldStore {
     WorldStore::new(
         pool,
         WorldOptions {
-            enabled: std::env::var("OTERYN_WORLD_ENABLED").as_deref() == Ok("true"),
+            enabled: oteryn_world::configured_world_enabled(),
         },
     )
 }

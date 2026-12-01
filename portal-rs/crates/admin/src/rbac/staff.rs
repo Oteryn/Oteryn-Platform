@@ -181,6 +181,7 @@ async fn can_delegate(
 }
 
 pub(crate) struct NewInvitation<'a> {
+    pub request_id: Option<Uuid>,
     pub email: &'a str,
     pub role: Uuid,
     pub days: i32,
@@ -199,6 +200,9 @@ pub(crate) async fn create(
     {
         return Err(Error::InvalidInput.into());
     }
+    if input.request_id.is_some_and(|id| id.get_version_num() != 7) {
+        return Err(Error::InvalidInput.into());
+    }
     let mut tx = pool.begin().await?;
     super::mutation_budget(&mut tx).await?;
     auth.check_in(&mut tx, actor, Permission::CreateStaffInvite)
@@ -210,17 +214,70 @@ pub(crate) async fn create(
     if own_email == email || !can_delegate(&mut tx, actor.account, input.role).await? {
         return Err(Error::Denied.into());
     }
-    let (recent, pending, duplicate): (i64, i64, bool) = sqlx::query_as("SELECT
+    // The actor and RBAC locks serialize both replay and the pending/rate checks.
+    let receipt: Option<(Uuid, Option<bool>)> = sqlx::query_as(
+        "SELECT a.target::uuid,
+                (i.email,i.role_id,i.locale,i.expires_at-i.created_at) =
+                    ($3,$4,$5,$6::int * interval '24 hours')
+           FROM audit_log a LEFT JOIN staff_invitations i ON i.id=CASE WHEN a.action='rbac.invitation.created' THEN a.target::uuid END
+          WHERE a.action='rbac.invitation.created' AND a.actor=$1 AND a.request_id=$2",
+    )
+    .bind(actor.account)
+    .bind(input.request_id)
+    .bind(&email)
+    .bind(input.role)
+    .bind(input.locale)
+    .bind(input.days)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some((id, exact)) = receipt {
+        match exact {
+            Some(true) => {
+                crate::rbac::MutationCheck::check(
+                    auth,
+                    &mut tx,
+                    actor,
+                    Permission::CreateStaffInvite,
+                )
+                .await?;
+                tx.commit().await?;
+                return Ok(id);
+            }
+            Some(false) => return Err(InviteError::Duplicate),
+            None => return Err(InviteError::Unavailable),
+        }
+    }
+
+    let pending_match: Option<(Uuid, bool)> = sqlx::query_as(
+        "SELECT id, locale=$4 AND expires_at-created_at=$5::int * interval '24 hours'
+         FROM staff_invitations
+         WHERE inviter=$1 AND email=$2 AND role_id=$3 AND expires_at>clock_timestamp()
+           AND accepted_at IS NULL AND revoked_at IS NULL
+         ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(actor.account)
+    .bind(&email)
+    .bind(input.role)
+    .bind(input.locale)
+    .bind(input.days)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some((id, exact)) = pending_match {
+        if !exact || input.request_id.is_some() {
+            return Err(InviteError::Duplicate);
+        }
+        crate::rbac::MutationCheck::check(auth, &mut tx, actor, Permission::CreateStaffInvite)
+            .await?;
+        tx.commit().await?;
+        return Ok(id);
+    }
+
+    let (recent, pending): (i64, i64) = sqlx::query_as("SELECT
         count(*) FILTER (WHERE created_at>clock_timestamp()-interval '24 hours'),
-        count(*) FILTER (WHERE expires_at>clock_timestamp() AND accepted_at IS NULL AND revoked_at IS NULL),
-        count(*) FILTER (WHERE expires_at>clock_timestamp() AND accepted_at IS NULL AND revoked_at IS NULL
-            AND email=$2 AND role_id=$3)>0
+        count(*) FILTER (WHERE expires_at>clock_timestamp() AND accepted_at IS NULL AND revoked_at IS NULL)
         FROM staff_invitations WHERE inviter=$1 AND (created_at>clock_timestamp()-interval '24 hours'
             OR (expires_at>clock_timestamp() AND accepted_at IS NULL AND revoked_at IS NULL))")
-        .bind(actor.account).bind(&email).bind(input.role).fetch_one(&mut *tx).await?;
-    if duplicate {
-        return Err(InviteError::Duplicate);
-    }
+        .bind(actor.account).fetch_one(&mut *tx).await?;
     if recent >= INVITATION_LIMIT || pending >= INVITATION_LIMIT {
         return Err(InviteError::Limit);
     }
@@ -247,7 +304,7 @@ pub(crate) async fn create(
         Entry {
             context: AuditContext {
                 actor: Some(actor.account),
-                request_id: Uuid::now_v7(),
+                request_id: input.request_id.unwrap_or_else(Uuid::now_v7),
             },
             action: "rbac.invitation.created",
             target: &id.to_string(),

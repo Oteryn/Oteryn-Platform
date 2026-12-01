@@ -349,7 +349,7 @@ async fn postgres_operator_contributions_require_staff_guards()
         }
         // Use the same configured composition as serve, with the real publisher.
         let publication_config = |key: &str| match key {
-            "OTERYN_WORLD_ENABLED" => Some("true".into()),
+            "PORTAL_WORLD_ENABLED" => Some("1".into()),
             "OTERYN_COLLECTION_SETS_ENABLED" => None,
             _ => lookup(key),
         };
@@ -403,7 +403,7 @@ async fn postgres_operator_contributions_require_staff_guards()
         let payload = document.to_string();
         let staff_host = "staff.example.invalid";
         let submit = |token, body| publish(publication_app.clone(), staff_host, token, body);
-        for flag in ["OTERYN_DAILY_PUZZLES_ENABLED", "OTERYN_WORLD_ENABLED"] {
+        for flag in ["OTERYN_DAILY_PUZZLES_ENABLED", "PORTAL_WORLD_ENABLED"] {
             let off = |key: &str| if key == flag { None } else { publication_config(key) };
             let disabled = operator_routes::mount_configured(Router::new(), pool.clone(), &off)?;
             assert_eq!(
@@ -447,7 +447,27 @@ async fn postgres_operator_contributions_require_staff_guards()
         let json: serde_json::Value =
             serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 4096).await?)?;
         let id: uuid::Uuid = serde_json::from_value(json["id"].clone())?;
-        assert_eq!(submit(&csrf, payload).await?.status(), StatusCode::CONFLICT);
+        let replay_app =
+            operator_routes::mount_configured(Router::new(), pool.clone(), &publication_config)?;
+        let replay = publish(replay_app, staff_host, &csrf, payload.clone()).await?;
+        assert_eq!(replay.status(), StatusCode::CREATED);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &axum::body::to_bytes(replay.into_body(), 4096).await?
+            )?,
+            json
+        );
+        let mut competing: serde_json::Value = serde_json::from_str(&payload)?;
+        competing["definition"]["correct_choice"] = 0.into();
+        assert_eq!(submit(&csrf, competing.to_string()).await?.status(), StatusCode::CONFLICT);
+        let veto = |key: &str| match key {
+            "OTERYN_WORLD_ENABLED" => Some("true".into()),
+            "PORTAL_WORLD_ENABLED" => Some("0".into()),
+            _ => publication_config(key),
+        };
+        let disabled = operator_routes::mount_configured(Router::new(), pool.clone(), &veto)?;
+        assert_eq!(publish(disabled, staff_host, &csrf, payload).await?.status(), StatusCode::NOT_FOUND);
+
         let ids: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM puzzles_daily")
             .fetch_all(&pool)
             .await?;
@@ -462,6 +482,10 @@ async fn postgres_operator_contributions_require_staff_guards()
         assert_eq!(fields, serde_json::json!({
             "day": day.to_string(), "kind": "quiz", "world_version": world,
         }));
+        let audits: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE action='puzzles.daily.published' AND target=$1")
+            .bind(id.to_string()).fetch_one(&pool).await?;
+        assert_eq!(audits, 1);
         Ok::<(), Box<dyn std::error::Error>>(())
     }
     .await;

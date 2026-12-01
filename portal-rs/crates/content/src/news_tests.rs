@@ -665,6 +665,78 @@ async fn postgres_news_lifecycle() {
         .fetch_one(&pool)
         .await
         .unwrap();
+    // Retrying a previously rendered form without a request ID uses its
+    // original create audit. The current editor and audit still see one draft.
+    for lang in ["pl", "en"] {
+        let mut retry = mutation(token);
+        *retry.uri_mut() = format!("/admin/news?lang={lang}").parse().unwrap();
+        let reply = guarded().oneshot(retry).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::FOUND);
+        assert_eq!(
+            reply.headers()[header::LOCATION],
+            format!("/admin/news/{browser_id}/edit?lang={lang}")
+        );
+    }
+    let request_id = body
+        .split("name=\"request_id\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let keyed = |slug: &str, title: &str| {
+        let mut request = mutation(token);
+        *request.body_mut() = Body::from(format!(
+            "_csrf={token}&request_id={request_id}&slug={slug}&title={title}&body=Body&published_at=&title_pl=Polski&body_pl=Tresc"
+        ));
+        request
+    };
+    let (first, retry) = tokio::join!(
+        guarded().oneshot(keyed("keyed-news", "English")),
+        guarded().oneshot(keyed("keyed-news", "English")),
+    );
+    let first = first.unwrap();
+    let retry = retry.unwrap();
+    assert_eq!(first.status(), StatusCode::FOUND);
+    assert_eq!(retry.status(), StatusCode::FOUND);
+    assert_eq!(
+        first.headers()[header::LOCATION],
+        retry.headers()[header::LOCATION]
+    );
+    let keyed_id: Uuid = sqlx::query_scalar("SELECT id FROM news WHERE slug='keyed-news'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        first.headers()[header::LOCATION],
+        format!("/admin/news/{keyed_id}/edit")
+    );
+    assert_eq!(
+        guarded()
+            .oneshot(keyed("keyed-news", "Competing"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        guarded()
+            .oneshot(keyed("browser-news", "Browser"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    for id in [browser_id, keyed_id] {
+        let audit_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE action='cms.news_created' AND target=$1",
+        )
+        .bind(id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(audit_count, 1);
+    }
     let edit_path = format!("/admin/news/{browser_id}/edit");
     let update_path = format!("/admin/news/{browser_id}");
     let stale = browser_news_revision(guarded(), &cookie, &edit_path).await;

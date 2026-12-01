@@ -3642,6 +3642,7 @@ dependencies = [
  "jsonschema",
  "lzma-rs",
  "oteryn-admin",
+ "oteryn-core",
  "oteryn-db",
  "oteryn-web",
  "prost",

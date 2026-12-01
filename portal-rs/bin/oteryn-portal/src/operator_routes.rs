@@ -32,18 +32,21 @@ impl PublicationAuthority for PuzzlePublisher {
         self.context.account
     }
 
-    async fn authorize_and_audit(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
-        publication: &Publication,
-    ) -> Result<(), puzzles::Error> {
+    async fn authorize(&self, tx: &mut Transaction<'_, Postgres>) -> Result<(), puzzles::Error> {
         self.authority
             .check_in(tx, self.context, PUZZLE_PERMISSION)
             .await
             .map_err(|error| match error {
                 RbacError::Storage(error) => puzzles::Error::Database(error),
                 _ => puzzles::Error::Forbidden,
-            })?;
+            })
+    }
+
+    async fn audit(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        publication: &Publication,
+    ) -> Result<(), puzzles::Error> {
         audit::append(
             tx,
             Entry {
@@ -78,12 +81,8 @@ pub(crate) fn mount_configured(
             .filter(|value| !value.is_empty())
             .map(Into::into)
     };
-    let world = lookup("OTERYN_WORLD_ENABLED");
-    let legacy_world = lookup("PORTAL_WORLD_ENABLED");
-    let world_enabled = (world.is_some() || legacy_world.is_some())
-        && world.as_deref().is_none_or(|value| value == "true")
-        && legacy_world.as_deref().is_none_or(|value| value == "1");
-    let puzzles = (enabled("OTERYN_DAILY_PUZZLES_ENABLED") && world_enabled).then(|| {
+    let puzzle_flags = puzzles::flags_from(lookup);
+    let puzzles = puzzle_flags.daily_puzzles.then(|| {
         let world = oteryn_world::WorldStore::new(
             pool.clone(),
             oteryn_world::WorldOptions { enabled: true },
@@ -92,9 +91,7 @@ pub(crate) fn mount_configured(
             puzzles::publication_router(
                 pool.clone(),
                 world,
-                puzzles::Flags {
-                    daily_puzzles: true,
-                },
+                puzzle_flags,
                 PublicationDirectories {
                     atlas: directory("OTERYN_ATLAS_DIRECTORY"),
                     sprites: directory("OTERYN_PUZZLE_SPRITES_DIRECTORY"),

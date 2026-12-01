@@ -89,8 +89,7 @@ impl Page {
             operation: Uuid::now_v7(),
             overview,
             show_operator: false,
-            show_puzzles_link: std::env::var("OTERYN_DAILY_PUZZLES_ENABLED").as_deref()
-                == Ok("true"),
+            show_puzzles_link: crate::puzzles::configured_flags().daily_puzzles,
         }
     }
     fn t(&self, key: &str) -> String {

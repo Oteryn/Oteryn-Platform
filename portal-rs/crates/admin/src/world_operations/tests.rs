@@ -2,6 +2,7 @@
 
 use super::model::{Action, DraftForm, MessageLocale, check_review};
 use super::*;
+use crate::test_clock;
 use uuid::Uuid;
 
 fn input(action: Action) -> DraftForm {
@@ -69,9 +70,14 @@ async fn only_current_scoped_staff_can_record_a_window_decision()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::{
         rbac::{Authorizer, CheckContext},
-        web::PortalIdentity,
+        web::{self, PanelConfig, PortalIdentity},
+    };
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
     };
     use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
+    use tower::ServiceExt;
     let Some(_guard) = oteryn_db::test_support::global_lock_guard().await? else {
         return Ok(());
     };
@@ -81,7 +87,7 @@ async fn only_current_scoped_staff_can_record_a_window_decision()
     sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&root)
         .await?;
-    let search_path = format!("SET search_path TO {schema}");
+    let search_path = format!("SET search_path TO {schema}, pg_catalog");
     let pool = PgPoolOptions::new()
         .after_connect(move |conn, _| {
             let search_path = search_path.clone();
@@ -95,6 +101,11 @@ async fn only_current_scoped_staff_can_record_a_window_decision()
         .connect(&url)
         .await?;
     oteryn_db::migrate(&pool).await?;
+    let instant: time::OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&pool)
+        .await?;
+    // Keep the test clock ahead of the fixture timestamps assigned by table defaults.
+    test_clock::install(&pool, instant + time::Duration::minutes(1)).await?;
 
     async fn staff(pool: &PgPool, email: &str) -> Result<CheckContext, sqlx::Error> {
         let account = sqlx::query_scalar(
@@ -137,8 +148,8 @@ async fn only_current_scoped_staff_can_record_a_window_decision()
             .await?;
 
         let (starts, ends): (String, String) = sqlx::query_as(
-            "SELECT to_char(timezone('UTC',now())+interval '1 hour','YYYY-MM-DD\"T\"HH24:MI'),
-                    to_char(timezone('UTC',now())+interval '2 hours','YYYY-MM-DD\"T\"HH24:MI')",
+            "SELECT to_char(timezone('UTC',now())+interval '10 minutes','YYYY-MM-DD\"T\"HH24:MI'),
+                    to_char(timezone('UTC',now())+interval '20 minutes','YYYY-MM-DD\"T\"HH24:MI')",
         )
         .fetch_one(&pool)
         .await?;
@@ -151,12 +162,66 @@ async fn only_current_scoped_staff_can_record_a_window_decision()
             Err(Error::Denied)
         ));
 
-        let mut draft = input(Action::Restart);
-        draft.world = world;
-        draft.target = Some(Uuid::now_v7());
-        draft.starts = starts;
-        draft.ends = ends;
-        let id = store::create(&pool, &auth, proposer, draft).await?;
+        let identity = PortalIdentity::configured_from(pool.clone(), &|key| {
+            (key == "OTERYN_MFA_KEY").then(|| "12".repeat(32))
+        });
+        let app = |enabled| web::router(pool.clone(), PanelConfig {
+            admin_panel: enabled, host: "staff.test".into(),
+        }, identity.clone(), identity.clone());
+        let form_session = async |actor| {
+            let (proof, cookie) = crate::test_staff::proof_with_cookie(&pool, actor).await?;
+            let csrf: String = sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+                .bind(proof.session_hash.as_slice()).fetch_one(&pool).await?;
+            Ok::<_, sqlx::Error>((cookie, csrf))
+        };
+        let (cookie, csrf) = form_session(proposer.account).await?;
+        let (other_cookie, other_csrf) = form_session(scoped_reader.account).await?;
+        let id = Uuid::now_v7();
+        let target = Uuid::now_v7();
+        let endpoint = "/admin/world-operations";
+        let post = |cookie: &str, csrf: &str, lang: &str, ticket: &str| {
+            Request::post(endpoint)
+                .header(header::HOST, "staff.test")
+                .header(header::ORIGIN, "https://staff.test")
+                .header(header::COOKIE, cookie)
+                .header(header::ACCEPT_LANGUAGE, lang)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "_csrf={csrf}&id={id}&world={world}&action=restart&starts={starts}&ends={ends}&target={target}&ticket={ticket}"
+                )))
+        };
+        assert_eq!(app(false).oneshot(post(&cookie, &csrf, "en", "Ticket")?).await?.status(),
+            StatusCode::NOT_FOUND);
+        assert_eq!(app(true).oneshot(post(&cookie, "bad", "en", "Ticket")?).await?.status(),
+            StatusCode::FORBIDDEN);
+        let invalid = app(true).oneshot(post(&cookie, &csrf, "pl", "")?).await?;
+        let status = invalid.status();
+        let body = to_bytes(invalid.into_body(), 8192).await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{}", std::str::from_utf8(&body)?);
+        let (first, retry) = tokio::join!(
+            app(true).oneshot(post(&cookie, &csrf, "en", "Ticket")?),
+            app(true).oneshot(post(&cookie, &csrf, "pl", "Ticket")?),
+        );
+        let detail = format!("{endpoint}/{id}");
+        for response in [first?, retry?] {
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            assert_eq!(response.headers()[header::LOCATION], detail);
+        }
+        assert_eq!(app(true).oneshot(post(&cookie, &csrf, "en", "Competing")?).await?.status(),
+            StatusCode::CONFLICT);
+        assert_eq!(app(true).oneshot(post(&other_cookie, &other_csrf, "pl", "Ticket")?).await?.status(),
+            StatusCode::CONFLICT);
+        for lang in ["pl", "en"] {
+            for path in [endpoint, &detail] {
+                let response = app(true).oneshot(Request::get(path)
+                    .header(header::HOST, "staff.test").header(header::COOKIE, &cookie)
+                    .header(header::ACCEPT_LANGUAGE, lang).body(Body::empty())?).await?;
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = to_bytes(response.into_body(), 65536).await?;
+                let html = std::str::from_utf8(&bytes)?;
+                assert!(html.contains(if path == endpoint { &detail } else { "Ticket" }));
+            }
+        }
         assert!(matches!(store::review(&pool, &auth, proposer, id, true).await, Err(Error::Denied)));
         assert!(matches!(store::review(&pool, &auth, scoped_reader, id, true).await, Err(Error::Denied)));
 
@@ -173,6 +238,8 @@ async fn only_current_scoped_staff_can_record_a_window_decision()
             .await?;
 
         store::review(&pool, &auth, reviewer, id, true).await?;
+        assert_eq!(app(true).oneshot(post(&cookie, &csrf, "en", "Ticket")?).await?.status(),
+            StatusCode::SEE_OTHER);
         assert!(matches!(store::review(&pool, &auth, reviewer, id, false).await, Err(Error::Conflict)));
         let plan = store::plan(&pool, proposer.account, id).await?;
         assert_eq!(plan.reviewer, Some(reviewer.account));
@@ -186,6 +253,13 @@ async fn only_current_scoped_staff_can_record_a_window_decision()
         .fetch_all(&pool)
         .await?;
         assert_eq!(actors, [proposer.account, reviewer.account]);
+        test_clock::set(&pool, instant + time::Duration::minutes(25)).await?;
+        assert_eq!(app(true).oneshot(post(&cookie, &csrf, "pl", "Ticket")?).await?.status(),
+            StatusCode::SEE_OTHER);
+        let mut late = post(&cookie, &csrf, "en", "Ticket")?;
+        let payload = to_bytes(std::mem::take(late.body_mut()), 8192).await?;
+        *late.body_mut() = Body::from(std::str::from_utf8(&payload)?.replace(&id.to_string(), &Uuid::now_v7().to_string()));
+        assert_eq!(app(true).oneshot(late).await?.status(), StatusCode::CONFLICT);
         Ok(())
     }
     .await;

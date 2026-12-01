@@ -9,7 +9,7 @@ pub use cli_publication::{PreparedPublication, Publication as CliPublication};
 mod store;
 
 pub use assets::Media;
-pub use http::{configured_flags, configured_router, router};
+pub use http::{configured_flags, configured_router, flags_from, router};
 pub use publication::{
     Publication, PublicationAuthority, PublicationDirectories, configured_publication_router,
     publication_router,

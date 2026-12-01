@@ -39,6 +39,10 @@ mod newsletter;
 mod begin_guard_tests;
 
 #[cfg(test)]
+#[path = "../../../test-support/clock.rs"]
+mod test_clock;
+
+#[cfg(test)]
 pub mod test_staff;
 
 #[cfg(test)]

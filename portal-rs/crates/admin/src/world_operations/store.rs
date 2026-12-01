@@ -142,6 +142,34 @@ pub(super) async fn create<A: AccountStateReader>(
     auth.check_in(&mut tx, context, Permission::Access).await?;
     let action = form.action.key();
     check_scope(&mut tx, context.account, form.world, action, false).await?;
+    let ticket = form.ticket.trim();
+    let locale = form.locale.map(model::MessageLocale::key);
+    let message = form.message.as_deref().map(str::trim);
+    let replay: Option<bool> = sqlx::query_scalar(
+        "SELECT (world_id,action,requester,starts,ends,ticket,target,event,locale,message)
+             IS NOT DISTINCT FROM ($2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+         FROM world_operation_plans WHERE id=$1",
+    )
+    .bind(form.id)
+    .bind(form.world)
+    .bind(action)
+    .bind(context.account)
+    .bind(starts)
+    .bind(ends)
+    .bind(ticket)
+    .bind(form.target)
+    .bind(form.event)
+    .bind(locale)
+    .bind(message)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(exact) = replay {
+        if !exact {
+            return Err(Error::Conflict);
+        }
+        tx.commit().await?;
+        return Ok(form.id);
+    }
     model::check_schedule(starts, now(&mut tx).await?)?;
 
     let saved = sqlx::query(
@@ -155,11 +183,11 @@ pub(super) async fn create<A: AccountStateReader>(
     .bind(context.account)
     .bind(starts)
     .bind(ends)
-    .bind(form.ticket.trim())
+    .bind(ticket)
     .bind(form.target)
     .bind(form.event)
-    .bind(form.locale.map(model::MessageLocale::key))
-    .bind(form.message.as_deref().map(str::trim))
+    .bind(locale)
+    .bind(message)
     .execute(&mut *tx)
     .await?;
     if saved.rows_affected() != 1 {

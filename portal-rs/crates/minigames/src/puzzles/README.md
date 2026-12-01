@@ -4,10 +4,10 @@ T93 implements §4 and §5.10 of the portal plan. No existing puzzle route or
 puzzle wire contract was found in the Laravel routes or `docs/contracts`.
 The feature does not consume or produce a game API message.
 
-`OTERYN_DAILY_PUZZLES_ENABLED=true` mounts `/pl/puzzles` and `/en/puzzles`,
-their `/{id}/image` reads and `/{id}/answer` form submissions. The flag is
-false by default and accepts only the exact string `true`. Public world reads
-also require `OTERYN_WORLD_ENABLED=true`. Configure `OTERYN_PUBLIC_ORIGIN`
+`OTERYN_DAILY_PUZZLES_ENABLED=true` and [enabled World reads](#publish-a-utc-day)
+mount `/pl/puzzles` and `/en/puzzles`, their `/{id}/image` reads and
+`/{id}/answer` form submissions. The puzzle flag defaults to false and accepts
+only the exact string `true`. Configure `OTERYN_PUBLIC_ORIGIN`
 for browser Origin verification. Authentication uses the existing browser
 session; only active, verified accounts may read or answer puzzles.
 
@@ -20,7 +20,9 @@ constructs `PublicationAuthority` from the guard's `CheckContext` and
 `MutationAuthorization` extensions. On the supplied transaction it rechecks
 `Access` and `PublishWiki` via `rbac::authorize_mutation` and appends
 `puzzles.daily.published` via `audit::append`, targeting the puzzle ID.
-The audit record carries only the date, kind and world UUID.
+The audit record carries only the date, kind and world UUID. An authorized
+retry of the same request by the same staff account returns the original
+puzzle ID. A competing request for an occupied slot returns a conflict.
 
 The staff request sends JSON with `day` (YYYY-MM-DD), `definition` (the
 serialized `Definition`) and optional `media`. Supply the staff Origin and

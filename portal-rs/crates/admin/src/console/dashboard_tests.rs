@@ -1,7 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-#[path = "../../../../test-support/clock.rs"]
-mod test_clock;
 use super::*;
+use crate::test_clock;
 use axum::{
     body::{Body, to_bytes},
     http::{Request, header},

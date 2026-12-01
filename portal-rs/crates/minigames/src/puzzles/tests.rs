@@ -605,14 +605,21 @@ async fn postgres_staff_atlas_publication_requires_editorial_authority() -> Test
             self.account
         }
 
-        async fn authorize_and_audit(
+        async fn authorize(
             &self,
-            tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-            publication: &Publication,
+            _: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         ) -> Result<(), Error> {
             if !self.permitted {
                 return Err(Error::Forbidden);
             }
+            Ok(())
+        }
+
+        async fn audit(
+            &self,
+            tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+            publication: &Publication,
+        ) -> Result<(), Error> {
             sqlx::query("INSERT INTO audit_log (actor,action,target,before,after,request_id) VALUES ($1,'puzzles.daily.published',$2,'{}',$3,$4)")
                 .bind(self.account)
                 .bind(publication.id.to_string())
@@ -698,11 +705,31 @@ async fn postgres_staff_atlas_publication_requires_editorial_authority() -> Test
     let id: Uuid = serde_json::from_value(response["id"].clone())?;
     assert_eq!(response, serde_json::json!({ "id": id }));
     assert_eq!(db.service.today(db.account).await?[0].id, id);
+    let replay = submit(Some(editor), payload.clone()).await?;
+    assert_eq!(replay.status(), StatusCode::CREATED);
     assert_eq!(
-        submit(Some(editor), payload.clone()).await?.status(),
+        serde_json::from_slice::<serde_json::Value>(&to_bytes(replay.into_body(), 4096).await?)?,
+        serde_json::json!({ "id": id })
+    );
+    let mut competing = payload.clone();
+    competing["definition"]["correct_choice"] = 0.into();
+    assert_eq!(
+        submit(Some(editor), competing).await?.status(),
         StatusCode::CONFLICT
     );
-    let mut future = payload;
+    assert_eq!(
+        submit(
+            Some(Editor {
+                permitted: false,
+                ..editor
+            }),
+            payload.clone()
+        )
+        .await?
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    let mut future = payload.clone();
     future["day"] = db.today.next_day().unwrap().to_string().into();
     assert_eq!(
         submit(None, future.clone()).await?.status(),
@@ -742,7 +769,26 @@ async fn postgres_staff_atlas_publication_requires_editorial_authority() -> Test
         submit(Some(editor), future.clone()).await?.status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
+    let replay_without_assets = submit(Some(editor), payload.clone()).await?;
+    assert_eq!(replay_without_assets.status(), StatusCode::CREATED);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(
+            &to_bytes(replay_without_assets.into_body(), 4096).await?
+        )?,
+        serde_json::json!({ "id": id })
+    );
     std::fs::write(active_manifest, manifest_bytes)?;
+    // Represent a publication committed before browser receipts were introduced.
+    sqlx::query("DELETE FROM puzzle_browser_publication_receipts WHERE puzzle_id=$1")
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
+    let older = submit(Some(editor), payload).await?;
+    assert_eq!(older.status(), StatusCode::CREATED);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&to_bytes(older.into_body(), 4096).await?)?,
+        serde_json::json!({ "id": id })
+    );
     db.world.deny("synthetic-creature", "wolf").await?;
     assert_eq!(
         submit(Some(editor), future).await?.status(),
@@ -1840,5 +1886,100 @@ async fn postgres_staged_publication_can_replace_stale_slots_only_before_release
         Err(Error::Conflict)
     ));
     tx.rollback().await?;
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_configured_world_flags_gate_puzzles_and_links() -> TestResult {
+    let mode = "OTERYN_TEST_PUZZLE_WORLD_FLAGS";
+    let Some(expected) = std::env::var_os(mode) else {
+        for (primary, legacy, puzzle, enabled) in [
+            (None, Some("1"), "true", true),
+            (Some("true"), None, "true", true),
+            (Some("true"), Some("0"), "true", false),
+            (None, Some("1"), "false", false),
+            (None, None, "true", false),
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe()?);
+            child
+                .args([
+                    "--exact",
+                    "puzzles::tests::postgres_configured_world_flags_gate_puzzles_and_links",
+                    "--nocapture",
+                ])
+                .env(mode, if enabled { "on" } else { "off" })
+                .env("OTERYN_DAILY_PUZZLES_ENABLED", puzzle)
+                .env("OTERYN_SEASON_PASS_ENABLED", "true")
+                .env_remove("OTERYN_WORLD_ENABLED")
+                .env_remove("PORTAL_WORLD_ENABLED");
+            if let Some(primary) = primary {
+                child.env("OTERYN_WORLD_ENABLED", primary);
+            }
+            if let Some(legacy) = legacy {
+                child.env("PORTAL_WORLD_ENABLED", legacy);
+            }
+            assert!(
+                child.status()?.success(),
+                "{primary:?}, {legacy:?}, {puzzle}"
+            );
+        }
+        return Ok(());
+    };
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let enabled = expected == "on";
+    let id = db.publish(Kind::Quiz).await?;
+    sqlx::query(
+        "WITH season AS (
+        INSERT INTO pass_seasons(id,starts_at,ends_at,price)
+        VALUES(uuidv7(),now()-interval '1 day',now()+interval '48 days',10) RETURNING id
+    ) INSERT INTO pass_challenges(id,season_id,source,metric,target,xp)
+      SELECT uuidv7(),id,'portal','daily_puzzles.solved',1,5 FROM season",
+    )
+    .execute(&db.pool)
+    .await?;
+    let (cookie, _) = db.login().await?;
+    let app = configured_router(db.pool.clone())
+        .merge(crate::pass::web::configured_router(db.pool.clone()));
+    let mut nav = oteryn_ui::Registry::default();
+    crate::navigation::register(&mut nav);
+    for lang in ["pl", "en"] {
+        let puzzle = format!("/{lang}/puzzles");
+        let chrome = nav.chrome(lang, "/", oteryn_ui::Account::Anonymous);
+        assert_eq!(
+            chrome.entries.iter().any(|link| link.url == puzzle),
+            enabled
+        );
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(&puzzle)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        if enabled {
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = to_bytes(response.into_body(), 65536).await?;
+            assert!(std::str::from_utf8(&html)?.contains(&format!("{puzzle}/{id}/answer")));
+        } else {
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+        let pass = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/{lang}/pass"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(pass.status(), StatusCode::OK);
+        let html = to_bytes(pass.into_body(), 65536).await?;
+        assert_eq!(
+            std::str::from_utf8(&html)?.contains(&format!("href=\"{puzzle}\"")),
+            enabled
+        );
+    }
     db.close().await
 }

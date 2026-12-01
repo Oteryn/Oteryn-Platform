@@ -22,6 +22,7 @@
       {% else %}
       <form method="post" action="/admin/roles/invitations" class="op-stack">
         <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <input type="hidden" name="request_id" value="{{ request_id }}">
         <div class="op-field">
           <label for="email">{{ self.label("invite-email") }}</label>
           <input class="op-input" id="email" name="email" type="email" maxlength="254" required>
