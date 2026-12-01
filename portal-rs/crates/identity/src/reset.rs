@@ -44,12 +44,14 @@ pub fn valid_email(email: &str) -> bool {
 #[derive(Clone)]
 pub struct DeliveryKey([u8; 32]);
 impl DeliveryKey {
-    /// The browser reset routes require both the flag and a valid delivery key.
+    /// Configuration required to issue a new reset link.
     pub fn configured_for_browser() -> Option<Self> {
-        if std::env::var("OTERYN_ACCOUNT_PASSWORD_RESET").as_deref() != Ok("true") {
+        if !enabled() {
             return None;
         }
-        Self::parse(&std::env::var("OTERYN_RESET_DELIVERY_KEY").ok()?)
+        let key = Self::parse(&std::env::var("OTERYN_RESET_DELIVERY_KEY").ok()?)?;
+        oteryn_notify::smtp::AccountMail::configured().ok()?;
+        Some(key)
     }
 
     pub fn parse(value: &str) -> Option<Self> {
@@ -85,6 +87,10 @@ impl DeliveryKey {
         String::from_utf8(plain).ok()
     }
 }
+pub fn enabled() -> bool {
+    std::env::var("OTERYN_ACCOUNT_PASSWORD_RESET").as_deref() == Ok("true")
+}
+
 fn unavailable() -> sqlx::Error {
     sqlx::Error::Protocol("recovery unavailable".into())
 }
@@ -137,8 +143,8 @@ async fn request_with_policy(
     if let Some(id) = candidate {
         let token = new_token()?;
         // Lock the delivery witness against a worker claim. A live link can
-        // be replaced if the job has never run or delivery has failed terminally.
-        // Missing evidence leaves the link valid until its original expiry.
+        // be replaced only before the first claim. SMTP acceptance can outlive
+        // both the worker's acknowledgement and a subsequent terminal failure.
         let issued: Option<bool> = sqlx::query_scalar(
             "WITH owners AS (
                 SELECT a.id,a.status,b.verified_at FROM accounts a
@@ -149,15 +155,13 @@ async fn request_with_policy(
                 SELECT id,verified_at FROM owners WHERE id=$1 AND status IN ('active','pending_verification')
                     AND NOT EXISTS(SELECT FROM owners WHERE id<>$1)
             ), replaceable_delivery AS MATERIALIZED (
-                SELECT o.state FROM outbox o
+                SELECT 1 FROM outbox o
                 JOIN account_password_resets r ON r.account_id=$1
                 WHERE $4 AND EXISTS(SELECT FROM eligible)
                   AND o.kind='email.password-reset' AND o.payload->>'account_id'=$1::uuid::text
                   AND o.mail_reset_issued_at=r.created_at
                   AND r.used_at IS NULL AND r.expires_at>clock_timestamp()
-                  AND ((o.state='pending' AND o.attempts=0) OR
-                       (o.state='dead' AND o.mail_cancelled_at IS NULL
-                        AND o.last_error='reset delivery failed'))
+                  AND o.state='pending' AND o.attempts=0 AND o.mail_cancelled_at IS NULL
                 FOR UPDATE OF o SKIP LOCKED
             ), issued AS (
                 INSERT INTO account_password_resets(account_id,token_hash,expires_at,recovery_email,backup_verified_at)
@@ -166,10 +170,9 @@ async fn request_with_policy(
                     SELECT FROM account_password_resets r
                     WHERE r.account_id=$1 AND (
                         (r.created_at>clock_timestamp()-interval '60 seconds' AND NOT (
-                            EXISTS(SELECT FROM replaceable_delivery WHERE state='dead')
-                            OR (eligible.verified_at IS NOT NULL AND r.backup_verified_at IS NULL
-                                AND r.recovery_email IS DISTINCT FROM $3
-                                AND EXISTS(SELECT FROM replaceable_delivery))
+                            eligible.verified_at IS NOT NULL AND r.backup_verified_at IS NULL
+                            AND r.recovery_email IS DISTINCT FROM $3
+                            AND EXISTS(SELECT FROM replaceable_delivery)
                         ))
                         OR (r.used_at IS NULL AND r.expires_at>clock_timestamp()
                             AND NOT EXISTS(SELECT FROM replaceable_delivery) AND (
@@ -352,6 +355,20 @@ pub async fn issue_key_reissue(
         return Err(Error::InvalidInput);
     }
     let email = normalize_email(email);
+    let token_hash = token_hash(token);
+    let preview: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT token_hash FROM account_password_resets
+         WHERE recovery_email=$1 AND backup_verified_at IS NOT NULL
+           AND used_at IS NULL AND expires_at>clock_timestamp() AND token_hash=$2",
+    )
+    .bind(&email)
+    .bind(&token_hash)
+    .fetch_optional(pool)
+    .await?;
+    if preview.is_none() {
+        return Err(Error::Rejected);
+    }
+    let (recovery_key, digest) = recovery_key::generate_candidate().await?;
     let mut tx = oteryn_db::transaction::begin_mutation(pool).await?;
     claim_lock(&mut tx, &email).await?;
     let id = lock_reset_owner(&mut tx, &email)
@@ -367,10 +384,9 @@ pub async fn issue_key_reissue(
     .bind(id)
     .fetch_optional(&mut *tx)
     .await?;
-    if !stored.is_some_and(|stored| bool::from(stored.ct_eq(&token_hash(token)))) {
+    if !stored.is_some_and(|stored| bool::from(stored.ct_eq(&token_hash))) {
         return Err(Error::Rejected);
     }
-    let (recovery_key, digest) = recovery_key::generate_candidate().await?;
     let grant = new_token()?;
     let consumed = sqlx::query(
         "UPDATE account_password_resets SET used_at=clock_timestamp(),updated_at=clock_timestamp(),
@@ -407,15 +423,18 @@ pub async fn confirm_key_reissue(
     }
     recovery_key::validate_key(raw)?;
     let hash = reissue_grant_hash(grant, browser);
-    let mut tx = oteryn_db::transaction::begin_mutation(pool).await?;
-    let owner: Option<(AccountId, String)> = sqlx::query_as(
-        "SELECT account_id,recovery_email FROM account_password_resets
+    let owner: Option<(AccountId, String, String)> = sqlx::query_as(
+        "SELECT account_id,recovery_email,key_reissue_key_hash FROM account_password_resets
          WHERE key_reissue_grant_hash=$1 AND key_reissue_expires_at>clock_timestamp()",
     )
     .bind(&hash)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(pool)
     .await?;
-    let (id, email) = owner.ok_or(Error::Rejected)?;
+    let (id, email, digest) = owner.ok_or(Error::Rejected)?;
+    if !recovery_key::matches_digest(Some(digest.clone()), raw).await? {
+        return Err(Error::Rejected);
+    }
+    let mut tx = oteryn_db::transaction::begin_mutation(pool).await?;
     claim_lock(&mut tx, &email).await?;
     let account: Option<AccountId> =
         sqlx::query_scalar("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
@@ -425,25 +444,15 @@ pub async fn confirm_key_reissue(
     if account.is_none() || !live_backup(&mut tx, id, &email).await? {
         return Err(Error::Rejected);
     }
-    let digest: Option<String> = sqlx::query_scalar(
-        "SELECT key_reissue_key_hash FROM account_password_resets
-         WHERE account_id=$1 AND key_reissue_grant_hash=$2 AND key_reissue_expires_at>clock_timestamp()",
-    )
-    .bind(id)
-    .bind(&hash)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let digest = digest.ok_or(Error::Rejected)?;
-    if !recovery_key::matches_digest(Some(digest.clone()), raw).await? {
-        return Err(Error::Rejected);
-    }
     let consumed = sqlx::query(
         "UPDATE account_password_resets SET key_reissue_grant_hash=NULL,
             key_reissue_key_hash=NULL,key_reissue_expires_at=NULL
-         WHERE account_id=$1 AND key_reissue_grant_hash=$2 AND key_reissue_expires_at>clock_timestamp()",
+         WHERE account_id=$1 AND key_reissue_grant_hash=$2 AND key_reissue_key_hash=$3
+           AND key_reissue_expires_at>clock_timestamp()",
     )
     .bind(id)
     .bind(&hash)
+    .bind(&digest)
     .execute(&mut *tx)
     .await?;
     if consumed.rows_affected() != 1 {

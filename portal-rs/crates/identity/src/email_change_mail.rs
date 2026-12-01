@@ -132,8 +132,17 @@ impl Worker {
             .begin()
             .await
             .map_err(|_| "email delivery unavailable".to_owned())?;
-        let row:Option<(Uuid,String,String,String)>=sqlx::query_as("SELECT m.id,m.recipient,m.subject,m.body FROM account_email_change_mail m JOIN account_email_changes c ON c.id=m.change_id WHERE m.delivered_at IS NULL AND m.next_attempt_at<=clock_timestamp() AND c.revert_until>now() AND c.cancelled_at IS NULL AND c.reverted_at IS NULL ORDER BY m.created_at,m.id LIMIT 1 FOR UPDATE OF m SKIP LOCKED").fetch_optional(&mut *tx).await.map_err(|_|"email delivery unavailable".to_owned())?;
-        let Some((id, recipient, subject, text)) = row else {
+        let row: Option<(Uuid, String, String, String, bool)> = sqlx::query_as(
+            "SELECT m.id,m.recipient,m.subject,m.body,c.expires_at>clock_timestamp()
+             FROM account_email_change_mail m JOIN account_email_changes c ON c.id=m.change_id
+             WHERE m.delivered_at IS NULL AND m.next_attempt_at<=clock_timestamp()
+               AND c.revert_until>clock_timestamp() AND c.cancelled_at IS NULL AND c.reverted_at IS NULL
+             ORDER BY m.created_at,m.id LIMIT 1 FOR UPDATE OF m SKIP LOCKED",
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| "email delivery unavailable".to_owned())?;
+        let Some((id, recipient, subject, text, confirmation_live)) = row else {
             return Ok(false);
         };
         if Instant::now() >= last_send {
@@ -142,9 +151,12 @@ impl Worker {
         let Some((message, url, origin)) = text
             .rsplit_once("\n\n")
             .and_then(|(message, url)| Some((message, url, link_origin(url)?)))
+            .filter(|(_, url, origin)| {
+                confirmation_live || url[origin.len()..].starts_with("/email-change/revert/")
+            })
         else {
-            // An invalid stored payload cannot heal on retry. Keep the row
-            // distinguishable from a successful send and remove its token.
+            // Expired confirmations and invalid payloads cannot heal on retry.
+            // Remove the token and keep the row distinguishable from a send.
             sqlx::query(
                 "UPDATE account_email_change_mail
                  SET body='', next_attempt_at='infinity', updated_at=clock_timestamp()

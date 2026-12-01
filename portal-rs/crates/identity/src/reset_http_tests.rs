@@ -9,7 +9,7 @@ async fn browser_forms_csrf_and_limits() -> Result<(), Box<dyn std::error::Error
     };
     let app = router(
         db.pool.clone(),
-        DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?,
+        Some(DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?),
         SessionLayer::new(db.pool.clone()),
         Enabled(false),
     )
@@ -124,7 +124,7 @@ async fn browser_reset_success_and_bad_input() -> TestResult {
     let id:uuid::Uuid=sqlx::query_scalar("INSERT INTO accounts(email,password_hash,locale,status,email_verified_at) VALUES ('browser@example.test','old','en','active',now()) RETURNING id").fetch_one(&db.pool).await?;
     let app = router(
         db.pool.clone(),
-        key.clone(),
+        Some(key.clone()),
         SessionLayer::new(db.pool.clone()),
         Enabled(false),
     )
@@ -259,7 +259,7 @@ async fn missing_source_and_cross_origin_deny() -> TestResult {
     };
     let app = router(
         db.pool.clone(),
-        DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?,
+        Some(DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?),
         SessionLayer::new(db.pool.clone()),
         Enabled(false),
     );
@@ -319,7 +319,7 @@ async fn reset_and_source_limits_and_authenticated_refusal() -> TestResult {
     };
     let app = router(
         db.pool.clone(),
-        DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?,
+        Some(DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?),
         SessionLayer::new(db.pool.clone()),
         Enabled(false),
     );
@@ -430,7 +430,7 @@ async fn r9_bare_forgot_password_redirects() -> Result<(), Box<dyn std::error::E
     let db = db::Database::open().await?.ok_or("PostgreSQL required")?;
     let app = router(
         db.pool.clone(),
-        DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?,
+        Some(DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?),
         SessionLayer::new(db.pool.clone()),
         Enabled(false),
     )
@@ -494,7 +494,7 @@ async fn browser_backup_key_reissue() -> TestResult {
             .ok_or("recovery email token")?;
         let app = router(
             db.pool.clone(),
-            key,
+            Some(key),
             SessionLayer::new(db.pool.clone()),
             Enabled(case != "disabled"),
         )
@@ -704,7 +704,7 @@ impl ForgotBrowser {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let app = router(
             pool.clone(),
-            key,
+            Some(key),
             SessionLayer::new(pool.clone()),
             Enabled(false),
         )
@@ -874,5 +874,61 @@ async fn forgot_password_replaces_primary_link_through_verified_backup() -> Test
     browser.request(backup).await?;
     browser.request(RESET_PRIMARY).await?;
     assert_replacement_is_single_use(&db.pool, &key, &original, backup).await?;
+    db.close().await
+}
+
+#[tokio::test]
+async fn r2_offline_mail_refuses_new_issuance_but_keeps_existing_reset_links() -> TestResult {
+    use axum::{body::Body, http::Request};
+    let db = db::Database::open().await?.ok_or("PostgreSQL required")?;
+    let key = DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?;
+    resend_account(&db.pool).await?;
+    reset::request(&db.pool, RESET_PRIMARY, &key).await?;
+    let token = queued_reset_tokens(&db.pool, &key)
+        .await?
+        .pop()
+        .ok_or("reset issuance")?;
+    let app = router(
+        db.pool.clone(),
+        None,
+        SessionLayer::new(db.pool.clone()),
+        Enabled(false),
+    )
+    .layer(Extension(ConnectInfo(
+        "127.0.0.2:2345".parse::<SocketAddr>()?,
+    )));
+    for prefix in ["", "/en", "/pl"] {
+        let response = app
+            .clone()
+            .oneshot(Request::post(format!("{prefix}/forgot-password")).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    let link = format!("/en/reset-password/{token}");
+    let (cookie, html) = reissue_browser(&app, &link).await?;
+    let csrf = reissue_field(&html, "_csrf")?;
+    let password = "a long offline reset password";
+    let digest = oteryn_identity::breach::sha1_hex(password);
+    sqlx::query("INSERT INTO registration_password_ranges(prefix,suffixes,expires_at,complete,complete_xact) VALUES($1,ARRAY[]::text[],now()+interval '1 hour',true,pg_current_xact_id())")
+        .bind(&digest[..5]).execute(&db.pool).await?;
+    let encoded = password.replace(' ', "+");
+    let body = format!(
+        "email=resend%40example.test&token={token}&password={encoded}&password_confirmation={encoded}"
+    );
+    let blocked = app
+        .clone()
+        .oneshot(post("/en/reset-password", &cookie, body.clone()))
+        .await?;
+    assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+    let success = app
+        .oneshot(post(
+            "/en/reset-password",
+            &cookie,
+            format!("_csrf={csrf}&{body}"),
+        ))
+        .await?;
+    assert_eq!(success.status(), StatusCode::FOUND);
+    assert_eq!(success.headers()["location"], "/en/login");
+    assert!(queued_reset_tokens(&db.pool, &key).await? == vec![token]);
     db.close().await
 }

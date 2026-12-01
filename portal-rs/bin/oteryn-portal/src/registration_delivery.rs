@@ -4,6 +4,7 @@ use crate::worker::{Handler, HandlerFuture, Registry};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use oteryn_admin::rbac::staff::{self, InvitationKey};
 use oteryn_identity::verify::token_hash;
+use oteryn_notify::smtp::AccountMail;
 use sqlx::PgPool;
 use std::sync::Arc;
 
@@ -40,28 +41,16 @@ pub fn register(registry: &mut Registry, pool: PgPool) -> Result<(), Box<dyn std
     if !mail_configured() {
         return Ok(());
     }
-    let host =
-        std::env::var("OTERYN_SMTP_HOST").map_err(|_| "registration SMTP host is required")?;
-    let origin = std::env::var("OTERYN_PUBLIC_ORIGIN")?;
-    let uri: axum::http::Uri = origin.parse()?;
-    if uri.scheme_str() != Some("https")
-        || uri.authority().is_none()
-        || uri.path() != "/"
-        || uri.query().is_some()
-    {
-        return Err("registration mail origin must be an HTTPS origin".into());
-    }
-    let smtp = oteryn_notify::smtp::transport(
-        &host,
-        std::env::var("OTERYN_SMTP_USERNAME")?,
-        std::env::var("OTERYN_SMTP_PASSWORD")?,
-    )
-    .map_err(|_| "SMTP configuration invalid")?;
+    let AccountMail {
+        transport,
+        from,
+        origin,
+    } = AccountMail::configured().map_err(|_| "registration mail configuration invalid")?;
     let mailer = Arc::new(Mailer {
         pool,
-        smtp,
-        from: std::env::var("OTERYN_MAIL_FROM")?.parse()?,
-        origin: origin.trim_end_matches('/').into(),
+        smtp: transport,
+        from,
+        origin,
     });
     registry.register("email.verify", mailer.clone())?;
     if InvitationKey::configured().is_some() {
@@ -216,6 +205,95 @@ impl Handler for Mailer {
 mod tests {
     use super::*;
     use crate::reset_http::tests::db;
+
+    #[tokio::test]
+    async fn r2_mail_admission_requires_the_worker_security_sender()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use axum::{
+            Router,
+            body::Body,
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+
+        const TEST: &str =
+            "registration_delivery::tests::r2_mail_admission_requires_the_worker_security_sender";
+        if let Ok(case) = std::env::var("R2_ACCOUNT_MAIL_CASE") {
+            let pool =
+                sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
+            let ready_expected = case == "valid";
+            let mut registry = Registry::default();
+            assert_eq!(
+                register(&mut registry, pool.clone()).is_ok(),
+                ready_expected
+            );
+            assert_eq!(
+                crate::reset_delivery::register(&mut Registry::default(), pool).is_ok(),
+                ready_expected
+            );
+            assert_eq!(
+                oteryn_identity::reset::DeliveryKey::configured_for_browser().is_some(),
+                ready_expected
+            );
+            let app = admission(Router::new().fallback(|| async { StatusCode::OK }));
+            for prefix in ["", "/en", "/pl"] {
+                for route in [
+                    "/register",
+                    "/verify-email/resend",
+                    "/verify-email/correct",
+                    "/verify-email",
+                ] {
+                    let response = app
+                        .clone()
+                        .oneshot(Request::post(format!("{prefix}{route}")).body(Body::empty())?)
+                        .await?;
+                    let expected = if ready_expected || route == "/verify-email" {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    };
+                    assert_eq!(response.status(), expected, "{prefix}{route}");
+                }
+            }
+            return Ok(());
+        }
+        for case in [
+            "valid",
+            "missing-sender",
+            "malformed-sender",
+            "missing-host",
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe()?);
+            child
+                .args(["--exact", TEST])
+                .env("R2_ACCOUNT_MAIL_CASE", case)
+                .env("OTERYN_SMTP_HOST", "smtp.example.test")
+                .env("OTERYN_SMTP_USERNAME", "fixture-user")
+                .env("OTERYN_SMTP_PASSWORD", "fixture-password")
+                .env("OTERYN_SMTP_FROM", "security@example.test")
+                .env("OTERYN_MAIL_FROM", "account@example.test")
+                .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test")
+                .env("OTERYN_ACCOUNT_LOGIN", "true")
+                .env("OTERYN_ACCOUNT_PASSWORD_RESET", "true")
+                .env("OTERYN_RESET_DELIVERY_KEY", "11".repeat(32))
+                .env_remove("OTERYN_SMTP_PORT")
+                .env_remove("OTERYN_SMTP_TLS_MODE");
+            match case {
+                "missing-sender" => {
+                    child.env_remove("OTERYN_SMTP_FROM");
+                }
+                "malformed-sender" => {
+                    child.env("OTERYN_SMTP_FROM", "bad");
+                }
+                "missing-host" => {
+                    child.env_remove("OTERYN_SMTP_HOST");
+                }
+                _ => {}
+            }
+            assert!(child.status()?.success(), "{case}");
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn unavailable_delivery_blocks_resend_aliases() -> Result<(), Box<dyn std::error::Error>>
@@ -481,12 +559,12 @@ mod account_exists_tests {
 
 /// Freeze delivery readiness at startup, before registration body/session work.
 /// Serve and worker use the identical validated configuration.
-pub fn admission(app: axum::Router, pool: PgPool) -> axum::Router {
-    admission_with_readiness(app, ready(pool), oteryn_identity::login::enabled())
+pub fn admission(app: axum::Router) -> axum::Router {
+    admission_with_readiness(app, ready(), oteryn_identity::login::enabled())
 }
 
-pub fn ready(pool: PgPool) -> bool {
-    mail_configured() && register(&mut Registry::default(), pool).is_ok()
+pub fn ready() -> bool {
+    mail_configured() && AccountMail::configured().is_ok()
 }
 fn admission_with_readiness(app: axum::Router, ready: bool, login: bool) -> axum::Router {
     app.layer(axum::middleware::from_fn(

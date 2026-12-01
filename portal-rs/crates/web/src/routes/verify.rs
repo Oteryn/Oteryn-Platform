@@ -559,3 +559,25 @@ pub async fn protect_token(
 #[cfg(test)]
 #[path = "verify_budget_tests.rs"]
 mod budget_tests;
+
+#[cfg(test)]
+#[test]
+fn r2_expired_anonymous_verification_offers_resend() -> Result<(), askama::Error> {
+    for language in [Language::En, Language::Pl] {
+        let mut page = VerifyPage {
+            lang: language.code(),
+            language,
+            key: "verify-invalid",
+            csrf: "fixture".into(),
+            authenticated: false,
+            correction_enabled: false,
+        };
+        let resend = format!("href=\"/{}/verify-email/resend\"", language.code());
+        let html = page.render()?;
+        assert!(html.contains(&resend));
+        assert!(!html.contains(&format!("href=\"/{}/login\"", language.code())));
+        page.key = "verify-success";
+        assert!(!page.render()?.contains(&resend));
+    }
+    Ok(())
+}

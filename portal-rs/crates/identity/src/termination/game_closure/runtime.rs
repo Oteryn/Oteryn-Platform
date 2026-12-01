@@ -5,6 +5,7 @@ use super::*;
 pub struct Config {
     pub enabled: bool,
     pub authority: String,
+    pub portfolio_authority: String,
     pub key_id: String,
     pub public_key: Option<VerifyingKey>,
     pub recovery_generation: Option<u64>,
@@ -60,6 +61,7 @@ impl Config {
         Ok(Self {
             enabled,
             authority,
+            portfolio_authority: get("OTERYN_LCFA_SOURCE_AUTHORITY").unwrap_or_default(),
             key_id,
             public_key,
             recovery_generation,
@@ -96,6 +98,7 @@ impl Config {
         Ok(Some(Arc::new(
             boundary
                 .with_limits(self.limits)?
+                .with_portfolio_authority(self.portfolio_authority.clone())
                 .with_final_disposition(self.final_disposition),
         )))
     }

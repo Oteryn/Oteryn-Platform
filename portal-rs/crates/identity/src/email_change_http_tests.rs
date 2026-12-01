@@ -115,9 +115,18 @@ async fn postgres_browser_token_form_csrf_refusal_and_bad_input() -> TestResult 
     Ok(())
 }
 struct Authority;
-type SecurityFuture<'a> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, sqlx::Error>> + Send + 'a>>;
+type SecurityFuture<'a, T = bool> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, sqlx::Error>> + Send + 'a>>;
 impl Security for Authority {
+    fn prepare_recovery<'a>(
+        &'a self,
+        _: &'a PgPool,
+        _: Option<Uuid>,
+        raw: &'a str,
+    ) -> SecurityFuture<'a, Option<String>> {
+        Box::pin(async move { Ok(Some(raw.to_owned())) })
+    }
+
     fn proof<'a>(
         &'a self,
         _: &'a mut sqlx::PgConnection,

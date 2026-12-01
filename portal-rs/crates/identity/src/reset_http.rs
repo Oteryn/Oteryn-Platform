@@ -29,9 +29,10 @@ use std::{
 use tokio::sync::Mutex;
 
 pub fn configured_router(pool: PgPool) -> Router {
-    let Some(key) = DeliveryKey::configured_for_browser() else {
+    if !reset::enabled() {
         return Router::new();
-    };
+    }
+    let key = DeliveryKey::configured_for_browser();
     let mut sessions = SessionLayer::new(pool.clone());
     sessions.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
         .ok()
@@ -40,18 +41,26 @@ pub fn configured_router(pool: PgPool) -> Router {
     let reissue = Enabled(std::env::var("OTERYN_ACCOUNT_RECOVERY_KEYS").as_deref() == Ok("true"));
     router(pool, key, sessions, reissue)
 }
-fn router(pool: PgPool, key: DeliveryKey, sessions: SessionLayer, reissue: Enabled) -> Router {
+fn router(
+    pool: PgPool,
+    key: Option<DeliveryKey>,
+    sessions: SessionLayer,
+    reissue: Enabled,
+) -> Router {
     let limiter = RateLimiter::new(pool.clone());
-    let mut routes = Router::new();
-    routes = routes
-        .route("/forgot-password", axum::routing::post(submit_forgot))
-        .route("/reset-password", get(show_reset).post(submit_reset));
+    let requests_enabled = key.is_some();
+    let mut routes = Router::new().route("/reset-password", get(show_reset).post(submit_reset));
+    if requests_enabled {
+        routes = routes.route("/forgot-password", axum::routing::post(submit_forgot));
+    }
     for prefix in ["/pl", "/en"] {
-        routes = routes
-            .route(
+        if requests_enabled {
+            routes = routes.route(
                 &format!("{prefix}/forgot-password"),
                 get(forgot).post(submit_forgot),
-            )
+            );
+        }
+        routes = routes
             .route(
                 &format!("{prefix}/reset-password"),
                 get(show_reset).post(submit_reset),
@@ -72,36 +81,39 @@ fn router(pool: PgPool, key: DeliveryKey, sessions: SessionLayer, reissue: Enabl
                 );
         }
     }
-    oteryn_web::ratelimit::finish_routes(
-        routes
-            .route_layer(axum::middleware::from_fn_with_state(
-                pool.clone(),
-                crate::login_http::turnstile_submission,
-            ))
-            .route_layer(axum::middleware::from_fn_with_state(
-                sessions,
-                session::middleware,
-            ))
-            .layer(Extension(RecoveryState {
+    let routes = routes
+        .route_layer(axum::middleware::from_fn_with_state(
+            pool.clone(),
+            crate::login_http::turnstile_submission,
+        ))
+        .route_layer(axum::middleware::from_fn_with_state(
+            sessions,
+            session::middleware,
+        ))
+        .layer(Extension(RecoveryState {
+            pool: pool.clone(),
+            key,
+            reissue,
+        }))
+        .layer(axum::middleware::from_fn_with_state(
+            limiter,
+            oteryn_web::ratelimit::supply,
+        ))
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(16 * 1024))
+        .layer(axum::middleware::from_fn_with_state(
+            RefusalAudit {
                 pool: pool.clone(),
-                key,
-                reissue,
-            }))
-            .layer(axum::middleware::from_fn_with_state(
-                limiter,
-                oteryn_web::ratelimit::supply,
-            ))
-            .layer(tower_http::limit::RequestBodyLimitLayer::new(16 * 1024))
-            .layer(axum::middleware::from_fn_with_state(
-                RefusalAudit {
-                    pool: pool.clone(),
-                    last_sample: Arc::default(),
-                },
-                audit_refusals,
-            ))
-            .with_state(pool)
-            .route("/forgot-password", get(oteryn_web::redirects::redirect)),
-    )
+                last_sample: Arc::default(),
+            },
+            audit_refusals,
+        ))
+        .with_state(pool);
+    let routes = if requests_enabled {
+        routes.route("/forgot-password", get(oteryn_web::redirects::redirect))
+    } else {
+        routes
+    };
+    oteryn_web::ratelimit::finish_routes(routes)
 }
 #[derive(Template)]
 #[template(
@@ -315,7 +327,7 @@ async fn charge(
 #[derive(Clone)]
 struct RecoveryState {
     pool: PgPool,
-    key: DeliveryKey,
+    key: Option<DeliveryKey>,
     reissue: Enabled,
 }
 async fn submit_forgot(
@@ -334,6 +346,7 @@ async fn submit_forgot(
         return forgot(Extension(language), Extension(session), turnstile).await;
     }
     let RecoveryState { pool, key, .. } = state;
+    let key = key.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let input = form.ok().map(|Form(i)| i);
     if let Err(e) = charge(
         &limiter,
@@ -431,6 +444,7 @@ struct ReissuePage<'a> {
     raw: &'a str,
     failed: bool,
     confirmed: bool,
+    requests_enabled: bool,
 }
 impl ReissuePage<'_> {
     fn text(&self, key: &str) -> String {
@@ -442,6 +456,7 @@ async fn reissue_page(
     session: &BrowserSession,
     result: Result<Option<reset::KeyReissue>, KeyError>,
     retry_grant: &str,
+    requests_enabled: bool,
 ) -> Result<Response, StatusCode> {
     let (grant, raw, status, confirmed) = match &result {
         Ok(Some(issued)) => (
@@ -470,6 +485,7 @@ async fn reissue_page(
         raw,
         failed: !status.is_success(),
         confirmed,
+        requests_enabled,
     };
     let mut response = oteryn_web::render(&page);
     if response.status().is_success() {
@@ -511,7 +527,14 @@ async fn start_reissue(
         &browser,
     )
     .await;
-    reissue_page(language, &session, issued.map(Some), "").await
+    reissue_page(
+        language,
+        &session,
+        issued.map(Some),
+        "",
+        state.key.is_some(),
+    )
+    .await
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -553,7 +576,14 @@ async fn confirm_reissue(
         &browser,
     )
     .await;
-    reissue_page(language, &session, confirmed.map(|()| None), &input.grant).await
+    reissue_page(
+        language,
+        &session,
+        confirmed.map(|()| None),
+        &input.grant,
+        state.key.is_some(),
+    )
+    .await
 }
 
 #[cfg(test)]

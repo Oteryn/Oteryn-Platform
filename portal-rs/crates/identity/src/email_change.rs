@@ -12,10 +12,18 @@ mod mail;
 pub use mail::{Worker, text};
 
 type FutureResult<'a, T> = Pin<Box<dyn Future<Output = Result<T, sqlx::Error>> + Send + 'a>>;
-/// Verify account-bound MFA or consume a recovery key in the supplied transaction.
+/// Verify account-bound MFA or consume a prepared recovery proof in the transaction.
 /// A true result must be based on authoritative, replay-protected evidence.
 /// Revocation must cover OAuth families and device sessions, or return false.
 pub trait Security: Send + Sync {
+    /// Prepare the proof without holding writer locks. The transaction must
+    /// still verify that the exact proof belongs to the current account state.
+    fn prepare_recovery<'a>(
+        &'a self,
+        pool: &'a PgPool,
+        account: Option<AccountId>,
+        raw: &'a str,
+    ) -> FutureResult<'a, Option<String>>;
     fn proof<'a>(
         &'a self,
         db: &'a mut PgConnection,
@@ -29,6 +37,15 @@ pub trait Security: Send + Sync {
 #[derive(Debug)]
 pub struct DenySecurity;
 impl Security for DenySecurity {
+    fn prepare_recovery<'a>(
+        &'a self,
+        _: &'a PgPool,
+        _: Option<AccountId>,
+        _: &'a str,
+    ) -> FutureResult<'a, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn proof<'a>(
         &'a self,
         _: &'a mut PgConnection,
@@ -46,6 +63,25 @@ impl Security for DenySecurity {
 #[derive(Debug)]
 pub struct TransactionalSecurity(pub crate::mfa::Mfa);
 impl Security for TransactionalSecurity {
+    fn prepare_recovery<'a>(
+        &'a self,
+        pool: &'a PgPool,
+        account: Option<AccountId>,
+        raw: &'a str,
+    ) -> FutureResult<'a, Option<String>> {
+        Box::pin(async move {
+            let stored: Option<String> = sqlx::query_scalar(
+                "SELECT key_hash FROM account_recovery_keys WHERE account_id=$1
+                 AND confirmed_at IS NOT NULL AND used_at IS NULL AND revoked_at IS NULL",
+            )
+            .bind(account)
+            .fetch_optional(pool)
+            .await?;
+            let valid = verify_recovery_key(stored.clone(), raw).await?;
+            Ok(stored.filter(|_| valid))
+        })
+    }
+
     fn proof<'a>(
         &'a self,
         db: &'a mut PgConnection,
@@ -57,10 +93,18 @@ impl Security for TransactionalSecurity {
             if !recovery {
                 return self.0.verify_totp_in_connection(db, account, proof).await;
             }
-            let stored: Option<String> = sqlx::query_scalar("SELECT key_hash FROM account_recovery_keys WHERE account_id=$1 AND confirmed_at IS NOT NULL AND used_at IS NULL AND revoked_at IS NULL FOR UPDATE").bind(account).fetch_optional(&mut *db).await?;
-            let valid = verify_recovery_key(stored, proof).await?;
-            if valid {
-                sqlx::query("UPDATE account_recovery_keys SET used_at=now(),updated_at=now() WHERE account_id=$1").bind(account).execute(&mut *db).await?;
+            let consumed = sqlx::query(
+                "UPDATE account_recovery_keys SET used_at=now(),updated_at=now()
+                 WHERE account_id=$1 AND key_hash=$2 AND confirmed_at IS NOT NULL
+                   AND used_at IS NULL AND revoked_at IS NULL",
+            )
+            .bind(account)
+            .bind(proof)
+            .execute(&mut *db)
+            .await?
+            .rows_affected()
+                == 1;
+            if consumed {
                 sqlx::query(
                     "INSERT INTO account_recovery_key_events(account_id,kind) VALUES($1,'used')",
                 )
@@ -68,7 +112,7 @@ impl Security for TransactionalSecurity {
                 .execute(db)
                 .await?;
             }
-            Ok(valid)
+            Ok(consumed)
         })
     }
     fn revoke<'a>(
@@ -82,10 +126,11 @@ impl Security for TransactionalSecurity {
         })
     }
 }
+static RECOVERY_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
 async fn verify_recovery_key(stored: Option<String>, proof: &str) -> Result<bool, sqlx::Error> {
     // Match the Argon2 work for accounts without a usable key, with bounded concurrency.
-    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-    let permit = SLOTS
+    let permit = RECOVERY_SLOTS
         .acquire()
         .await
         .map_err(|_| sqlx::Error::Protocol("proof verification unavailable".into()))?;
@@ -254,13 +299,55 @@ impl Service {
         input: Request,
     ) -> Result<Outcome, sqlx::Error> {
         let new = normalize_email(&input.email);
-        let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
-        // The address claim precedes the account row, as on registration.
-        crate::accounts::claim_lock(&mut tx, &new).await?;
         let (account, current_email) = match &requester {
             Requester::SignedIn(actor) => (Some(actor.account), None),
             Requester::Recovery(email) => (None, Some(email.as_str())),
         };
+        let preview: Option<(Uuid, String)> = sqlx::query_as(
+            "SELECT id,password_hash FROM accounts
+             WHERE (id=$1 OR lower(email)=$2) AND status='active' AND email_verified_at IS NOT NULL
+               AND email_change_blocked_until<=clock_timestamp()",
+        )
+        .bind(account)
+        .bind(current_email)
+        .fetch_optional(&self.pool)
+        .await?;
+        let prepared = if input.recovery {
+            self.security
+                .prepare_recovery(
+                    &self.pool,
+                    preview.as_ref().map(|(id, _)| *id),
+                    &input.proof,
+                )
+                .await?
+        } else {
+            None
+        };
+        let Some((expected_account, expected_hash)) = preview else {
+            return Ok(Outcome::Refused);
+        };
+        let proof = if input.recovery {
+            let Some(prepared) = prepared.as_deref() else {
+                return Ok(Outcome::Refused);
+            };
+            prepared
+        } else {
+            input.proof.as_str()
+        };
+        let signed_in = matches!(&requester, Requester::SignedIn(_));
+        if signed_in {
+            let password = input.current_password;
+            let hash = expected_hash.clone();
+            let verified = tokio::task::spawn_blocking(move || password::verify(&password, &hash))
+                .await
+                .map_err(|_| sqlx::Error::Protocol("password verifier unavailable".into()))?;
+            if !verified {
+                return Ok(Outcome::Refused);
+            }
+        }
+        let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
+        // The address claim precedes the account row, as on registration.
+        crate::accounts::claim_lock(&mut tx, &new).await?;
         let row: Option<(Uuid, String, String, String)> = sqlx::query_as(
             "SELECT id,email,password_hash,locale FROM accounts
              WHERE (id=$1 OR lower(email)=$2) AND status='active' AND email_verified_at IS NOT NULL
@@ -271,27 +358,19 @@ impl Service {
         .fetch_optional(&mut *tx)
         .await?;
         let Some((account, old, hash, locale)) = row else {
-            if current_email.is_some() {
-                tx.rollback().await?;
-                verify_recovery_key(None, &input.proof).await?;
-            }
             return Ok(Outcome::Refused);
         };
-        if let Requester::SignedIn(actor) = requester {
-            if !actor.live(&mut tx).await? {
-                return Ok(Outcome::Refused);
-            }
-            let password = input.current_password;
-            let verified = tokio::task::spawn_blocking(move || password::verify(&password, &hash))
-                .await
-                .map_err(|_| sqlx::Error::Protocol("password verifier unavailable".into()))?;
-            if !verified {
-                return Ok(Outcome::Refused);
-            }
+        if account != expected_account || (signed_in && hash != expected_hash) {
+            return Ok(Outcome::Refused);
+        }
+        if let Requester::SignedIn(actor) = requester
+            && !actor.live(&mut tx).await?
+        {
+            return Ok(Outcome::Refused);
         }
         if !self
             .security
-            .proof(&mut tx, account, input.recovery, &input.proof)
+            .proof(&mut tx, account, input.recovery, proof)
             .await?
             || new == old
             || !available(&mut tx, account, &new).await?
@@ -547,15 +626,25 @@ impl Service {
             .execute(&mut **tx)
             .await?;
         if revert {
-            // The swap itself and mark_applied share the address installation timestamp.
+            // Legacy requests used the transaction start timestamp for both
+            // the change and its mail. The database generated those mail IDs
+            // after acquiring the account lock. Their truncated timestamp is
+            // a lower bound, so it only preserves demonstrably earlier backups.
+            // The swap itself and mark_applied share the installation timestamp.
             sqlx::query(
-                "DELETE FROM account_backup_emails WHERE account_id=$1 AND verified_at>$2
+                "DELETE FROM account_backup_emails WHERE account_id=$1
+                 AND verified_at > GREATEST($2, (
+                    SELECT min(uuid_extract_timestamp(id))
+                    FROM account_email_change_mail
+                    WHERE change_id=$5 AND created_at=$2
+                 ))
                  AND NOT (email=$3 AND verified_at IS NOT DISTINCT FROM $4)",
             )
             .bind(c.account_id)
             .bind(c.created_at)
             .bind(&c.old_email)
             .bind(c.applied_at)
+            .bind(c.id)
             .execute(&mut **tx)
             .await?;
         }

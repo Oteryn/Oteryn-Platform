@@ -573,6 +573,156 @@ async fn postgres_retained_close_finalizes_only_after_fresh_restore_projections(
 }
 
 #[tokio::test]
+async fn r2_first_historical_close_receipt_requires_fresh_independent_portfolio() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let recovery = Arc::new(Recovery(AtomicU64::new(3)));
+    let b = Arc::new(
+        GameBoundary::new(
+            settings(),
+            Arc::new(Local),
+            recovery.clone(),
+            seed().verifying_key(),
+            "oteryn:character-authority:primary".into(),
+        )?
+        .with_portfolio_authority("oteryn:portfolio-authority".into()),
+    );
+    let s = service(&db, b.clone());
+    let account = db.account().await?;
+    let (_, intent) = issue(&db, &s, account).await;
+    let now: i64 = sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::bigint")
+        .fetch_one(&db.pool)
+        .await?;
+    let (receipt, mut projection, mut watermark) = publications(&intent, now, &b.authority);
+    publish_empty_portfolio(&db, &b, &intent, now).await;
+
+    recovery.0.store(5, Ordering::SeqCst);
+    assert!(
+        b.ingest_receipt(&db.pool, &receipt, &[0; 64])
+            .await
+            .is_err()
+    );
+    b.ingest_receipt(&db.pool, &receipt, &seed().sign(&receipt).to_bytes())
+        .await?;
+    assert_eq!(s.run_worker(100).await?.blocked, 1);
+
+    let now: i64 = sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::bigint")
+        .fetch_one(&db.pool)
+        .await?;
+    watermark.observed_at = now.to_string();
+    watermark.complete_through = now.to_string();
+    projection.projection_epoch = "4".into();
+    projection.source_observed_at = now.to_string();
+    let snapshot = serde_json::to_vec(&projection)?;
+    b.ingest_projection(&db.pool, &snapshot, &seed().sign(&snapshot).to_bytes())
+        .await?;
+    watermark.projection_epoch = projection.projection_epoch;
+    let watermark = serde_json::to_vec(&watermark)?;
+    b.ingest_watermark(&db.pool, &watermark, &seed().sign(&watermark).to_bytes())
+        .await?;
+    assert_eq!(s.run_worker(100).await?.blocked, 1);
+
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='4',watermark_epoch='4',complete_through=$1,observed_at=$1 WHERE id=1")
+        .bind(now).execute(&db.pool).await?;
+    sqlx::query("UPDATE account_character_snapshots SET projection_epoch='4',projection_revision='1',source_observed_at=$2 WHERE account_id=$1")
+        .bind(account).bind(now).execute(&db.pool).await?;
+    assert_eq!(s.run_worker(100).await?.blocked, 1, "wrong LCFA authority");
+    sqlx::query("UPDATE account_character_feed SET source_authority=$1")
+        .bind(&b.portfolio_authority)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(
+        s.run_worker(100).await?.blocked,
+        1,
+        "wrong snapshot authority"
+    );
+    sqlx::query("UPDATE account_character_snapshots SET source_authority=$1 WHERE account_id=$2")
+        .bind(&b.portfolio_authority)
+        .bind(account)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(s.run_worker(100).await?.finalized, 1);
+
+    let receipts: Vec<Vec<u8>> = sqlx::query_scalar("SELECT receipt FROM plat3_closure_receipts")
+        .fetch_all(&db.pool)
+        .await?;
+    assert_eq!(receipts, vec![receipt]);
+    let resolve: Vec<u8> = sqlx::query_scalar(
+        "SELECT intent FROM plat3_closure_commands WHERE command='ResolveAccountClosure'",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(Intent::parse(&resolve)?.expected_recovery_generation, "5");
+    db.close().await
+}
+
+#[tokio::test]
+async fn r2_operator_releases_historical_close_only_with_fresh_matching_proof() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let recovery = Arc::new(Recovery(AtomicU64::new(3)));
+    let b = boundary(settings(), recovery.clone());
+    let s = service(&db, b.clone());
+    let actor = db.account().await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(actor).execute(&db.pool).await?;
+    let account = db.account().await?;
+    let (termination, intent) = issue(&db, &s, account).await;
+    let (_, mut projection) = publish(&db, &b, &intent, true).await;
+    let archived = serde_json::to_vec(&projection)?;
+    let mut conflict = projection.clone();
+    conflict.closures.clear();
+    let raw = serde_json::to_vec(&conflict)?;
+    assert!(matches!(
+        b.ingest_projection(&db.pool, &raw, &seed().sign(&raw).to_bytes())
+            .await,
+        Err(Error::Conflict)
+    ));
+
+    recovery.0.store(5, Ordering::SeqCst);
+    assert!(
+        b.reconcile_quarantine(&db.pool, actor, termination.id, &digest(&archived))
+            .await
+            .is_err()
+    );
+    let now: i64 = sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::bigint")
+        .fetch_one(&db.pool)
+        .await?;
+    let (_, _, mut watermark) = publications(&intent, now, &b.authority);
+    projection.projection_epoch = "4".into();
+    projection.source_observed_at = now.to_string();
+    let raw = serde_json::to_vec(&projection)?;
+    assert!(matches!(
+        b.ingest_projection(&db.pool, &raw, &seed().sign(&raw).to_bytes())
+            .await,
+        Err(Error::UnknownState)
+    ));
+    watermark.projection_epoch = "4".into();
+    let wm = serde_json::to_vec(&watermark)?;
+    b.ingest_watermark(&db.pool, &wm, &seed().sign(&wm).to_bytes())
+        .await?;
+    let hash = digest(&raw);
+    assert!(
+        b.reconcile_quarantine(&db.pool, actor, termination.id, &hash)
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='4',watermark_epoch='4',complete_through=$1,observed_at=$1 WHERE id=1")
+        .bind(now).execute(&db.pool).await?;
+    sqlx::query("UPDATE account_character_snapshots SET projection_epoch='4',projection_revision='1',source_observed_at=$2 WHERE account_id=$1")
+        .bind(account).bind(now).execute(&db.pool).await?;
+    assert!(matches!(
+        b.reconcile_quarantine(&db.pool, account, termination.id, &hash)
+            .await,
+        Err(Error::Unauthorized)
+    ));
+    assert!(
+        b.reconcile_quarantine(&db.pool, actor, termination.id, &hash)
+            .await?
+    );
+    assert_eq!(s.run_worker(100).await?.finalized, 1);
+    db.close().await
+}
+
+#[tokio::test]
 async fn postgres_missing_lcfa_stale_recovery_withdrawal_and_conflicting_receipt_stay_pending()
 -> TestResult {
     let Some(db) = Database::new().await? else {
@@ -979,6 +1129,7 @@ fn runtime_config(enabled: bool) -> runtime::Config {
     runtime::Config::load(|key| match key {
         "PORTAL_ACCOUNT_CLOSURE_ENABLED" => Some(enabled.to_string()),
         "PORTAL_ACCOUNT_CLOSURE_RECOVERY_GENERATION" => Some("3".into()),
+        "OTERYN_LCFA_SOURCE_AUTHORITY" => Some("oteryn:character-authority:primary".into()),
         _ => None,
     })
     .unwrap()

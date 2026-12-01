@@ -66,6 +66,47 @@ pub fn transport(
 ) -> crate::Result<AsyncSmtpTransport<Tokio1Executor>> {
     Ok(TransportConfig::from_env()?.transport(host, Credentials::new(username, password))?)
 }
+/// Shared prerequisites for registration and password-reset mail. The worker
+/// also starts the security sender whenever an SMTP host is configured.
+pub struct AccountMail {
+    pub transport: AsyncSmtpTransport<Tokio1Executor>,
+    pub from: lettre::message::Mailbox,
+    pub origin: String,
+}
+
+impl std::fmt::Debug for AccountMail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AccountMail([redacted])")
+    }
+}
+
+impl AccountMail {
+    pub fn configured() -> crate::Result<Self> {
+        let origin = std::env::var("OTERYN_PUBLIC_ORIGIN")?;
+        let uri: http::Uri = origin.parse()?;
+        if uri.scheme_str() != Some("https")
+            || uri
+                .authority()
+                .is_none_or(|authority| authority.as_str().contains('@'))
+            || uri.path() != "/"
+            || uri.query().is_some()
+            || origin.contains('#')
+        {
+            return Err("account mail origin must be an HTTPS origin".into());
+        }
+        let _: lettre::message::Mailbox = std::env::var("OTERYN_SMTP_FROM")?.parse()?;
+        Ok(Self {
+            transport: transport(
+                &std::env::var("OTERYN_SMTP_HOST")?,
+                std::env::var("OTERYN_SMTP_USERNAME")?,
+                std::env::var("OTERYN_SMTP_PASSWORD")?,
+            )?,
+            from: std::env::var("OTERYN_MAIL_FROM")?.parse()?,
+            origin: origin.trim_end_matches('/').into(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

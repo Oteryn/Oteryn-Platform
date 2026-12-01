@@ -338,7 +338,7 @@ pub(crate) async fn matches_digest(digest: Option<String>, raw: &str) -> Result<
 
 // The permit belongs to the blocking closure: cancelling a request must not
 // admit more Argon2 work while its uncancellable computation is still running.
-static ARGON2_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+pub(super) static ARGON2_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 async fn expensive<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, Error> {
