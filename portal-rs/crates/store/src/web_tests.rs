@@ -1341,6 +1341,90 @@ impl TopUps for QuotedCheckout {
 }
 
 #[tokio::test]
+async fn postgres_sandbox_topup_requires_payments_and_wallet_and_keeps_checkout_status()
+-> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL required")?;
+    let account = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
+         VALUES($1,'topup-gate@example.invalid',now(),'unused-test-hash','active','en')",
+    )
+    .bind(account)
+    .execute(&db.pool)
+    .await?;
+    let (cookie, csrf) = session(&db.pool, account).await?;
+    let intent = Uuid::now_v7();
+    let checkout = format!("/en/shop/test-checkout/{intent}");
+    let status = format!("/en/shop/coins?checkout={intent}");
+
+    for (payments, wallet) in [(true, false), (false, true), (true, true)] {
+        let enabled = payments && wallet;
+        let app = configured_router_from_lookup(
+            db.pool.clone(),
+            Some(Arc::new(QuotedCheckout(CheckoutTransferability::Immediate))),
+            |key| match key {
+                "OTERYN_SHOP_ENABLED" | "OTERYN_SHOP_TOP_UPS_ENABLED" => Some("true".into()),
+                "OTERYN_PAYMENTS_ENABLED" => Some(payments.to_string()),
+                "OTERYN_WALLET_ENABLED" => Some(wallet.to_string()),
+                "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.test".into()),
+                _ => None,
+            },
+        );
+        let pay = app
+            .clone()
+            .oneshot(post_request(
+                &checkout,
+                &cookie,
+                format!("_csrf={csrf}&action=pay"),
+            )?)
+            .await?;
+        let page = app
+            .clone()
+            .oneshot(
+                HttpRequest::get(&checkout)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        if enabled {
+            assert_eq!(pay.status(), StatusCode::SEE_OTHER);
+            assert_eq!(pay.headers()[header::LOCATION], status);
+            assert_eq!(page.status(), StatusCode::OK);
+            assert!(body(page).await?.contains("value=\"pay\""));
+            let invalid = app
+                .clone()
+                .oneshot(post_request(
+                    &checkout,
+                    &cookie,
+                    format!("_csrf={csrf}&action=unknown"),
+                )?)
+                .await?;
+            assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        } else {
+            assert_eq!(pay.status(), StatusCode::NOT_FOUND);
+            assert_eq!(page.status(), StatusCode::NOT_FOUND);
+        }
+        let status_page = app
+            .oneshot(
+                HttpRequest::get(&status)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(status_page.status(), StatusCode::OK);
+        assert!(
+            body(status_page)
+                .await?
+                .contains("Choose a test payment result.")
+        );
+    }
+    db.close().await
+}
+
+#[tokio::test]
 async fn postgres_maturity_quote_precedes_checkout_confirmation() -> TestResult {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = Database::new().await?.expect("test database required");
