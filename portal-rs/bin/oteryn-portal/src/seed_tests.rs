@@ -600,6 +600,7 @@ async fn staging_seed_provisions_staff_with_supplied_totp_and_an_unverified_play
 #[tokio::test]
 async fn every_seed_action_refuses_outside_testing() -> TestResult {
     for args in [
+        ["channel-directory".to_owned(), "{}".to_owned()],
         [
             "account-mfa".to_owned(),
             r#"{"accountId":"019a0000-0000-7000-8000-00000000a001","password":"x"}"#.to_owned(),
@@ -636,6 +637,92 @@ async fn every_seed_action_refuses_outside_testing() -> TestResult {
 }
 
 const CHANNEL: &str = "019a0000-0000-7000-8000-00000000c001";
+
+#[test]
+fn channel_directory_accepts_valid_metadata_and_explicit_clear() -> TestResult {
+    let name = "é".repeat(48);
+    let region = "é".repeat(16);
+    for pvp_type in ["OPTIONAL_PVP", "OPEN_PVP"] {
+        let input = json!({"name": name, "pvpType": pvp_type, "region": region});
+        assert_eq!(
+            directory_metadata(&Args::new(&input)?)?,
+            (Some(name.as_str()), Some(pvp_type), Some(region.as_str()))
+        );
+    }
+    let clear = json!({"name": null, "pvpType": null, "region": null});
+    assert_eq!(directory_metadata(&Args::new(&clear)?)?, (None, None, None));
+    Ok(())
+}
+
+#[test]
+fn channel_directory_refuses_invalid_and_partial_metadata() -> TestResult {
+    let valid = json!({"name": "Entry", "pvpType": "OPEN_PVP", "region": "local"});
+    for (key, value) in [
+        ("name", json!("")),
+        ("name", json!("é".repeat(49))),
+        ("name", json!("Entry\n")),
+        ("name", json!("Entry\0")),
+        ("pvpType", json!("open_pvp")),
+        ("pvpType", json!(true)),
+        ("region", json!("")),
+        ("region", json!("é".repeat(17))),
+        ("region", json!("local\u{0085}")),
+        ("region", Value::Null),
+    ] {
+        let mut input = valid.clone();
+        input[key] = value;
+        assert!(matches!(
+            directory_metadata(&Args::new(&input)?),
+            Err(SeedError::BadInput(reason)) if reason.starts_with(key)
+        ));
+    }
+    for input in [json!({"name": null, "region": null}), json!({})] {
+        assert!(matches!(
+            directory_metadata(&Args::new(&input)?),
+            Err(SeedError::BadInput(_))
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn channel_directory_sets_and_clears_stored_metadata() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    db.seed("world", json!({"worldId": WORLD, "name": "Entry"}))
+        .await?;
+    let epoch = "SELECT revision FROM client_directory_epoch WHERE id=1";
+    let before = db.count(epoch).await?;
+    let read = "SELECT jsonb_build_object('name', directory_name, 'pvpType', directory_pvp_type, \
+                'region', directory_region) FROM game_channels WHERE world_id=$1 AND channel_id=$2";
+    let world = Uuid::parse_str(WORLD)?;
+    let channel = Uuid::parse_str(CHANNEL)?;
+
+    for (epoch_delta, metadata) in [
+        (
+            1,
+            json!({"name": "Entry One", "pvpType": "OPEN_PVP", "region": "local"}),
+        ),
+        (2, json!({"name": null, "pvpType": null, "region": null})),
+    ] {
+        let mut input = metadata.clone();
+        input["worldId"] = json!(WORLD);
+        input["channelId"] = json!(CHANNEL);
+        let output = db.twice("channel-directory", input.clone()).await?;
+        input["entity"] = json!("channelDirectory");
+        assert_eq!(output, input);
+        let stored: Value = sqlx::query_scalar(read)
+            .bind(world)
+            .bind(channel)
+            .fetch_one(&db.pool)
+            .await?;
+        assert_eq!(stored, metadata);
+        assert_eq!(db.count(epoch).await?, before + epoch_delta);
+    }
+
+    db.close().await
+}
 
 #[tokio::test]
 async fn channel_and_route_records_are_ensured_rotated_and_refused() -> TestResult {

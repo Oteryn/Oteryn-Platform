@@ -65,10 +65,11 @@ without consuming it. Invalid bearers return 401. The disabled route returns
 responses carry `Cache-Control: no-store, private`, `Pragma: no-cache` and
 `Vary: Authorization`.
 
-The directory uses world names from `world_status`. In an authorized Registry
-database change, set `game_channels.directory_name`, `directory_pvp_type` and
-`directory_region` together to publish a channel's display metadata. Setting all
-three to NULL withdraws it. The region is a display and latency grouping label.
+The directory uses world names from `world_status`. In testing, use
+`oteryn-portal seed channel-directory` to publish a channel's display metadata
+with `worldId`, `channelId`, `name`, `pvpType` and `region`. Pass explicit JSON
+`null` for all three metadata fields to withdraw the channel. The region is a
+display and latency grouping label.
 The epoch tracks committed public metadata revisions and, for an authenticated
 owner, that account's LCFA snapshot revisions. Gameplay route data is outside
 the directory projection.

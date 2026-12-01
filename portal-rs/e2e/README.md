@@ -302,7 +302,8 @@ After stopping the harness, remove the temporary seed plan.
 `OTERYN_ENV=testing` and `OTERYN_DATABASE_URL`, prints one JSON object on
 stdout and exits 0 (done), 2 (`bad_input` / `conflict`), 3 (`not_applicable`) or 1 (`unavailable`). Every command is an idempotent
 ensure: the same input gives the same output and no new row; other input for
-an existing key is a `conflict`. A seed plan is `{"steps":[{"name","entity","args"}]}`;
+an existing key is a `conflict` unless the entity supports updates. A seed plan
+is `{"steps":[{"name","entity","args"}]}`;
 `"${name.field}"` in later arguments is replaced by that step's output.
 
 | entity | arguments | output |
@@ -314,6 +315,7 @@ an existing key is a `conflict`. A seed plan is `{"steps":[{"name","entity","arg
 | `bootstrap-intent` | `accountId`, `operationId`, `targetWorldId`, `requestedName`, `requestedSex` (`Female`/`Male`), `requestedVocation` (`Knight`/`Paladin`/`Sorcerer`/`Druid`/`Monk`), `profileRevision`, `rulesetRevision`, `contentRevision`, `starterTemplateRevision`, optional `ttlSeconds` (1..=300, default 300) | `operationId`, `issuerDecisionId`, `sourceRevision`, `accountId`, `targetWorldId`, `issuedAtSource`, `expiresAtSource`, `intentSha256` |
 | `character-service-order` | `accountId`, `characterId`, `requestId` (UUIDv7), `action` (`schedule`, `cancel` with `deletionOperationId`, or `rename` with `name` and `acceptedPrice` as a decimal string). Requires the disposable outbox database and published Game ownership and service state. | `operationId` for a historical order that the Game exchange can drain while browser admission is closed |
 | `channel` | `worldId` (a seeded world), `channelId` (UUIDv7, not the world id) | the channel's record: `worldId`, `channelId`, route fields (`null` until a `route`), `nativeLoginEnabled` (`false`) |
+| `channel-directory` | `worldId` and `channelId` as for `channel`, `name` (1–96 bytes), `pvpType` (`OPTIONAL_PVP` or `OPEN_PVP`), `region` (1–32 bytes). Name and region must be free of control characters. | `worldId`, `channelId`, `name`, `pvpType`, `region`, tagged `channelDirectory`. Replaces display metadata or withdraws the channel when all three metadata fields are explicitly `null`. |
 | `route` | `worldId`, `channelId`, `host` (IP literal or DNS name), `port` (1..=65535), `tlsServerName` (DNS name), `version` (positive), optional `nativeLoginEnabled` (default `true`) | `worldId`, `channelId`, `host`, `port`, `tlsServerName`, `version`, `routeRevision` (computed, gateway contract §7.3), `nativeLoginEnabled`; a higher `version` rotates the record, the same version with other values or a lower one is a `conflict` |
 | `native-evidence` | - | `not_applicable`: evidence is observed live; the first observation bootstraps the retained witness |
 | `signing-custody` | `directory` (absolute; created mode 0700 when absent, its parent must exist; an existing one must be owner-only), optional `purpose` (default and required match: `GAME_AUTH_NATIVE_EVIDENCE_FRESH_KEY_PURPOSE`), optional `keyId` (`[A-Za-z0-9._-]{1,64}`, generated `fresh-<hex>` otherwise) | `issuer`, `profile`, `purpose`, `keyId`, `publicKey` (base64url), `state` (`active`), `custodyFile`, `wrappingKeyFile`, `witnessDirectory` and `env` (the four issuer variables below); also runs with `OTERYN_ENV=preprod` |
