@@ -483,7 +483,7 @@ async fn multi_world_player_search(
     })).await?;
     let html = browser_get(reads, cookie, search_path).await?;
     let path = "/admin/console/players?lang=en&character=c-2&world=world-b";
-    assert!(html.contains(&path.replace('&', "&amp;")));
+    assert!(html.replace("&#38;", "&").contains(path));
     assert!(html.contains("Verified Ranger"));
     let wrong = browser_response(
         reads,
