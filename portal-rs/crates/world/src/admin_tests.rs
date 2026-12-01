@@ -82,11 +82,14 @@ fn app(pool: PgPool, identity: Identity) -> Router {
     )
 }
 async fn get(app: Router, uri: &str) -> Response {
+    get_localized(app, uri, "en").await
+}
+async fn get_localized(app: Router, uri: &str, lang: &str) -> Response {
     use tower::ServiceExt;
     app.oneshot(
         Request::get(uri)
             .header("host", "staff.test")
-            .header("accept-language", "en")
+            .header("accept-language", lang)
             .body(axum::body::Body::empty())
             .unwrap(),
     )
@@ -537,56 +540,81 @@ async fn postgres_staff_publication_visibility_names_diff_and_refusals() {
     root.close().await;
 }
 
-// Native review runs in its own schema: the exact-rollback flow above leaves an
-// operator selection that pauses automatic publication by design.
+struct NativeReviewDb {
+    pool: PgPool,
+    root: PgPool,
+    schema: String,
+    identity: Identity,
+}
+impl NativeReviewDb {
+    async fn open() -> Option<Self> {
+        use oteryn_admin::rbac::AccountState;
+        use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
+        let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+            eprintln!("SKIPPED PostgreSQL native review test: PORTAL_TEST_DATABASE_URL is unset");
+            return None;
+        };
+        let root = PgPool::connect(&url).await.unwrap();
+        let schema = format!("world_review_{}", Uuid::now_v7().simple());
+        sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&root)
+            .await
+            .unwrap();
+        let path = schema.clone();
+        let pool = PgPoolOptions::new()
+            .max_connections(5)
+            .after_connect(move |c, _| {
+                let path = path.clone();
+                Box::pin(async move {
+                    sqlx::query("SELECT set_config('search_path',$1,false)")
+                        .bind(path)
+                        .execute(c)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&url)
+            .await
+            .unwrap();
+        oteryn_db::migrate(&pool).await.unwrap();
+        let identity = Identity {
+            account: Uuid::now_v7(),
+            mfa: true,
+            state: AccountState::Active,
+        };
+        sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'").bind(identity.account).execute(&pool).await.unwrap();
+        sqlx::query("CREATE FUNCTION fail_world_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'test audit failure'; END; $$").execute(&pool).await.unwrap();
+        Some(Self {
+            pool,
+            root,
+            schema,
+            identity,
+        })
+    }
+    async fn close(self) {
+        use sqlx::AssertSqlSafe;
+        let Self {
+            pool, root, schema, ..
+        } = self;
+        pool.close().await;
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&root)
+            .await
+            .unwrap();
+        root.close().await;
+    }
+}
+
 #[tokio::test]
 async fn postgres_native_review_authorizes_only_current_pin() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
-    use oteryn_admin::rbac::AccountState;
-    use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
-    let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
-        eprintln!("SKIPPED PostgreSQL native review test: PORTAL_TEST_DATABASE_URL is unset");
+    let Some(db) = NativeReviewDb::open().await else {
         return;
     };
-    let root = PgPool::connect(&url).await.unwrap();
-    let schema = format!("world_review_{}", Uuid::now_v7().simple());
-    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&root)
-        .await
-        .unwrap();
-    let path = schema.clone();
-    let pool = PgPoolOptions::new()
-        .max_connections(5)
-        .after_connect(move |c, _| {
-            let path = path.clone();
-            Box::pin(async move {
-                sqlx::query("SELECT set_config('search_path',$1,false)")
-                    .bind(path)
-                    .execute(c)
-                    .await?;
-                Ok(())
-            })
-        })
-        .connect(&url)
-        .await
-        .unwrap();
-    oteryn_db::migrate(&pool).await.unwrap();
-    let identity = Identity {
-        account: Uuid::now_v7(),
-        mfa: true,
-        state: AccountState::Active,
-    };
-    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'").bind(identity.account).execute(&pool).await.unwrap();
-    sqlx::query("CREATE FUNCTION fail_world_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'test audit failure'; END; $$").execute(&pool).await.unwrap();
     let fixture = catalog_fixture::supported();
-    publish_fixture(&pool, &fixture).await.unwrap();
-    native_review_authorizes_only_current_pin(&pool, &identity, &fixture).await;
-    pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await
-        .unwrap();
-    root.close().await;
+    publish_fixture(&db.pool, &fixture).await.unwrap();
+    native_review_authorizes_only_current_pin(&db.pool, &db.identity, &fixture).await;
+    db.close().await;
 }
 
 fn fixture_source(fixture: &catalog_fixture::Fixture) -> Source {
@@ -1070,4 +1098,470 @@ async fn exact_snapshot_rollback(
         )]
     );
     Ok(())
+}
+
+fn form_value<'a>(html: &'a str, name: &str) -> &'a str {
+    html.split_once(&format!("name=\"{name}\" value=\""))
+        .unwrap()
+        .1
+        .split_once('"')
+        .unwrap()
+        .0
+}
+
+async fn staff_page(app: Router, path: &str, lang: &str) -> (String, String) {
+    let response = get_localized(app, path, lang).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response
+        .headers()
+        .get(header::SET_COOKIE)
+        .map(|value| {
+            value
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_owned()
+        })
+        .unwrap_or_default();
+    let bytes = axum::body::to_bytes(response.into_body(), 200000)
+        .await
+        .unwrap();
+    (String::from_utf8(bytes.to_vec()).unwrap(), cookie)
+}
+
+async fn post_form(app: Router, path: &str, cookie: &str, csrf: &str, body: String) -> Response {
+    use tower::ServiceExt;
+    app.oneshot(
+        Request::post(path)
+            .header("host", "staff.test")
+            .header("origin", "https://staff.test")
+            .header("cookie", cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from(format!("_csrf={csrf}&{body}")))
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+}
+
+async fn select_retained(db: &NativeReviewDb, pin: &Source, version: Uuid) {
+    let (html, cookie) = staff_page(
+        native_app(&db.pool, &db.identity, pin.clone(), true),
+        &format!("/admin/world?version={version}"),
+        "en",
+    )
+    .await;
+    let revision = form_value(&html, "selection_revision");
+    let response = post_form(
+        native_app(&db.pool, &db.identity, pin.clone(), true),
+        "/admin/world",
+        &cookie,
+        form_value(&html, "_csrf"),
+        format!("action=rollback&version={version}&selection_revision={revision}"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+}
+
+async fn refresh_catalog(
+    pool: &PgPool,
+    source: Source,
+    publication: bool,
+) -> Result<Option<String>, catalog::Error> {
+    catalog::refresh_source_in_background(
+        pool.clone(),
+        source,
+        publication,
+        catalog::RetryPolicy::new(1, 1, 1)?,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    )
+    .await
+    .unwrap()
+}
+
+async fn revised_fixture(pool: &PgPool, revision: char) -> (Source, Uuid) {
+    let mut input = catalog_fixture::supported_source();
+    input["source_revision"] = revision.to_string().repeat(40).into();
+    input["entities"][0]["data"]["name"] = format!("Training Sword {revision}").into();
+    publish_fixture(pool, &catalog_fixture::emit(input))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn postgres_catalog_reselecting_configured_pin_resumes_publication() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = NativeReviewDb::open().await else {
+        return;
+    };
+    let pool = &db.pool;
+    let (_, av) = revised_fixture(pool, 'a').await;
+    let (b, bv) = revised_fixture(pool, 'b').await;
+    let pin = &b.fence.snapshot_id;
+    select_retained(&db, &b, av).await;
+
+    let app = |enabled| native_app(pool, &db.identity, b.clone(), enabled);
+    let path = format!("/admin/world?version={bv}");
+    let (en, cookie) = staff_page(app(true), &path, "en").await;
+    assert!(en.contains("Resume publication with this Wiki snapshot"));
+    assert!(en.contains("Automatic Wiki publication is paused"));
+    let (pl, _) = staff_page(app(true), &path, "pl").await;
+    assert!(pl.contains("Wznów publikację tej migawki wiki"));
+    let (off, _) = staff_page(app(false), &path, "en").await;
+    assert!(!off.contains("Resume publication"));
+    assert!(!off.contains("Automatic Wiki publication is paused"));
+    assert!(off.contains(pin));
+
+    let revision = form_value(&en, "selection_revision");
+    let csrf = form_value(&en, "_csrf");
+    let review_path = format!("/admin/world?candidate={pin}");
+    let (review_en, _) = staff_page(app(true), &review_path, "en").await;
+    assert!(review_en.contains(&format!(
+        "href=\"{path}\">Inspect the configured Wiki snapshot to resume publication"
+    )));
+    let (review_pl, _) = staff_page(app(true), &review_path, "pl").await;
+    assert!(review_pl.contains("Wyświetl skonfigurowaną migawkę wiki, aby wznowić publikację"));
+    let route = "/admin/world/catalog/authorize";
+    assert!(!review_en.contains(route));
+    assert!(
+        !staff_page(app(false), &review_path, "en")
+            .await
+            .0
+            .contains("resume publication")
+    );
+    let cut = review::cut(pool, false).await.unwrap();
+    let authorize_b = authorization_body(&b, cut.active.as_deref().unwrap(), pin);
+    assert_eq!(
+        post_form(
+            app(true),
+            route,
+            &cookie,
+            csrf,
+            format!("{authorize_b}&rollback_selected=true&selection_revision={revision}")
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    let body = format!("action=rollback&version={bv}&selection_revision={revision}");
+    let submit = |router, proof| post_form(router, "/admin/world", &cookie, proof, body.clone());
+    assert_eq!(
+        submit(app(false), csrf).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        submit(app(true), "wrong").await.status(),
+        StatusCode::FORBIDDEN
+    );
+    let without_mfa = Identity {
+        mfa: false,
+        ..db.identity.clone()
+    };
+    assert_eq!(
+        submit(native_app(pool, &without_mfa, b.clone(), true), csrf)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let mut wrong = b.clone();
+    wrong.expected_sha256 = "0".repeat(64);
+    assert_eq!(
+        submit(native_app(pool, &db.identity, wrong, true), csrf)
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        post_form(
+            app(true),
+            "/admin/world",
+            &cookie,
+            csrf,
+            format!("action=rollback&version={bv}&selection_revision=bad")
+        )
+        .await
+        .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    sqlx::query("DELETE FROM role_permissions WHERE permission='game_catalog.snapshots.activate' AND role_id=(SELECT id FROM roles WHERE key='platform_admin')")
+        .execute(pool).await.unwrap();
+    assert!(
+        !staff_page(app(true), &path, "en")
+            .await
+            .0
+            .contains("Resume publication")
+    );
+    assert_eq!(
+        submit(app(true), csrf).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("INSERT INTO role_permissions(role_id, permission) SELECT id, 'game_catalog.snapshots.activate' FROM roles WHERE key='platform_admin'")
+        .execute(pool).await.unwrap();
+
+    let reader = CatalogStore::new(pool.clone(), Some(b.clone()));
+    sqlx::query("CREATE TRIGGER fail_world_audit BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION fail_world_audit()")
+        .execute(pool).await.unwrap();
+    assert_eq!(
+        submit(app(true), csrf).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(reader.active_version_id().await.unwrap(), Some(av));
+    sqlx::query("DROP TRIGGER fail_world_audit ON audit_log")
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let (first, second) = tokio::join!(submit(app(true), csrf), submit(app(true), csrf));
+    let mut statuses = [first.status(), second.status()];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::SEE_OTHER, StatusCode::CONFLICT]);
+    let cut = review::cut(pool, false).await.unwrap();
+    assert_eq!(cut.active.as_deref(), Some(pin.as_str()));
+    assert_eq!(cut.configured, cut.active);
+    assert!(!cut.rollback_selected);
+    let audit: (Option<Uuid>, String, serde_json::Value, serde_json::Value) = sqlx::query_as(
+        "SELECT actor,target,before,after FROM audit_log WHERE action='world.catalog.resumed'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(audit.0, Some(db.identity.account));
+    assert_eq!(&audit.1, pin);
+    assert_eq!(audit.2["rollback_selected"], true);
+    assert_eq!(audit.3["active"], *pin);
+    assert_eq!(audit.3["configured"], *pin);
+    assert_eq!(audit.3["rollback_selected"], false);
+    assert_eq!(audit.3["selection_revision"], json!(cut.selection_revision));
+    assert_eq!(
+        refresh_catalog(pool, b.clone(), true)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(pin)
+    );
+    sqlx::query("INSERT INTO world_visibility(kind,key,allowed) VALUES ('Item','oteryn:item.training_sword',true)")
+        .execute(pool).await.unwrap();
+    let key = "oteryn:item.training_sword";
+    assert_eq!(
+        reader.get_entity("Item", key).await.unwrap().unwrap().data["name"],
+        "Training Sword b"
+    );
+    assert_eq!(
+        reader.list_by_kind("Item", None, 10).await.unwrap()[0].version_id,
+        bv
+    );
+    let (resumed, _) = staff_page(app(true), &path, "en").await;
+    assert!(resumed.contains("<dd>Selected for publication</dd>"));
+    assert!(!resumed.contains("Automatic Wiki publication is paused"));
+    assert!(!resumed.contains("Resume publication"));
+
+    select_retained(&db, &b, av).await;
+    assert_eq!(submit(app(true), csrf).await.status(), StatusCode::CONFLICT);
+    assert_eq!(reader.active_version_id().await.unwrap(), Some(av));
+    // Apply the additive migration over the old paused state with equal pointers.
+    sqlx::query(
+        "UPDATE world_catalog_publication SET snapshot_id=configured_snapshot_id WHERE singleton",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("ALTER TABLE world_catalog_publication DROP COLUMN selection_revision")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../../../migrations/20261215001470_world_catalog_selection_revision.sql"
+    ))
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        review::cut(pool, false).await.unwrap().selection_revision,
+        None
+    );
+    assert!(review::cut(pool, false).await.unwrap().paused());
+    assert!(
+        staff_page(app(true), &path, "en")
+            .await
+            .0
+            .contains("Resume publication")
+    );
+    select_retained(&db, &b, bv).await;
+    assert!(!review::cut(pool, false).await.unwrap().paused());
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_catalog_review_after_rollback_resumes_on_refresh() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = NativeReviewDb::open().await else {
+        return;
+    };
+    let pool = &db.pool;
+    let (_, av) = revised_fixture(pool, 'a').await;
+    let (_, dv) = revised_fixture(pool, 'd').await;
+    let (b, _) = revised_fixture(pool, 'b').await;
+    select_retained(&db, &b, av).await;
+    let reader = CatalogStore::new(pool.clone(), Some(b.clone()));
+
+    let mut input = catalog_fixture::supported_source();
+    input["source_revision"] = "c".repeat(40).into();
+    let fixture = catalog_fixture::emit(input);
+    let mut c = fixture_source(&fixture);
+    let artifact = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(artifact.path(), &fixture.bytes).unwrap();
+    c.file = artifact.path().into();
+    let id = &c.fence.snapshot_id;
+    assert_eq!(
+        refresh_catalog(pool, c.clone(), true)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(id)
+    );
+    let c_reader = CatalogStore::new(pool.clone(), Some(c.clone()));
+    assert_eq!(c_reader.active_version_id().await.unwrap(), None);
+
+    let app = |enabled| native_app(pool, &db.identity, c.clone(), enabled);
+    let review_path = format!("/admin/world?candidate={id}");
+    let (list, _) = staff_page(app(true), "/admin/world", "en").await;
+    assert!(list.contains(&review_path));
+    let (en, cookie) = staff_page(app(true), &review_path, "en").await;
+    let (pl, _) = staff_page(app(true), &review_path, "pl").await;
+    let route = "/admin/world/catalog/authorize";
+    assert!(en.contains("Authorize this snapshot to resume publication on refresh"));
+    assert!(pl.contains("Zatwierdź wznowienie publikacji tej migawki przy odświeżeniu"));
+    assert!(
+        !staff_page(app(false), &review_path, "en")
+            .await
+            .0
+            .contains(route)
+    );
+    let body = |html: &str| {
+        let active = form_value(html, "active");
+        let configured = form_value(html, "configured");
+        let rollback = form_value(html, "rollback_selected");
+        let revision = form_value(html, "selection_revision");
+        format!(
+            "{}&rollback_selected={rollback}&selection_revision={revision}",
+            authorization_body(&c, active, configured)
+        )
+    };
+    let csrf = form_value(&en, "_csrf");
+    let submit = |enabled, proof, form| post_form(app(enabled), route, &cookie, proof, form);
+    assert_eq!(
+        submit(false, csrf, body(&en)).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        submit(true, "wrong", body(&en)).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        submit(
+            true,
+            csrf,
+            body(&en).replace("rollback_selected=true", "rollback_selected=false")
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        submit(true, csrf, body(&en)).await.status(),
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(reader.active_version_id().await.unwrap(), Some(av));
+
+    // The pointers can repeat while the rollback selection changes.
+    select_retained(&db, &b, dv).await;
+    select_retained(&db, &b, av).await;
+    assert_eq!(
+        submit(true, csrf, body(&en)).await.status(),
+        StatusCode::CONFLICT
+    );
+    refresh_catalog(pool, c.clone(), true).await.unwrap();
+    assert_eq!(reader.active_version_id().await.unwrap(), Some(av));
+    assert_eq!(c_reader.active_version_id().await.unwrap(), None);
+    let (current, _) = staff_page(app(true), &review_path, "en").await;
+    for _ in 0..2 {
+        assert_eq!(
+            submit(true, csrf, body(&current)).await.status(),
+            StatusCode::SEE_OTHER
+        );
+    }
+    refresh_catalog(pool, c.clone(), false).await.unwrap();
+    assert_eq!(reader.active_version_id().await.unwrap(), Some(av));
+    artifact.close().unwrap();
+
+    sqlx::query(
+        "CREATE TRIGGER fail_world_audit BEFORE INSERT ON audit_log FOR EACH ROW
+                 WHEN (NEW.action = 'world.catalog.activated') EXECUTE FUNCTION fail_world_audit()",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        refresh_catalog(pool, c.clone(), true).await,
+        Err(catalog::Error::Unavailable)
+    );
+    assert_eq!(reader.active_version_id().await.unwrap(), Some(av));
+    assert!(review::cut(pool, false).await.unwrap().paused());
+    sqlx::query("DROP TRIGGER fail_world_audit ON audit_log")
+        .execute(pool)
+        .await
+        .unwrap();
+    let (one, two) = tokio::join!(
+        refresh_catalog(pool, c.clone(), true),
+        refresh_catalog(pool, c.clone(), true)
+    );
+    assert_eq!(one.unwrap().as_ref(), Some(id));
+    assert_eq!(two.unwrap().as_ref(), Some(id));
+    let cut = review::cut(pool, false).await.unwrap();
+    assert_eq!(cut.active.as_ref(), Some(id));
+    assert_eq!(cut.configured, cut.active);
+    assert!(!cut.rollback_selected);
+    assert!(c_reader.active_version_id().await.unwrap().is_some());
+    assert_eq!(reader.active_version_id().await.unwrap(), None);
+
+    let audits: Vec<(Option<Uuid>, serde_json::Value, serde_json::Value)> = sqlx::query_as(
+        "SELECT a.actor,a.before,r.before FROM audit_log a
+         JOIN audit_log r ON a.after->>'authorization_id'=r.id::text
+         WHERE a.action='world.catalog.activated' AND r.action=$1 AND a.target=$2",
+    )
+    .bind(review::AUTHORIZE)
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].0, Some(db.identity.account));
+    assert_eq!(audits[0].1, audits[0].2);
+    assert_eq!(audits[0].1["rollback_selected"], true);
+    assert_eq!(
+        audits[0].1["selection_revision"],
+        form_value(&current, "selection_revision")
+    );
+    let authorization_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action=$1 AND target=$2")
+            .bind(review::AUTHORIZE)
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(authorization_count, 2);
+    assert!(
+        !staff_page(app(true), "/admin/world", "en")
+            .await
+            .0
+            .contains("Automatic Wiki publication is paused")
+    );
+    assert_eq!(
+        submit(true, csrf, body(&current)).await.status(),
+        StatusCode::CONFLICT
+    );
+    db.close().await;
 }

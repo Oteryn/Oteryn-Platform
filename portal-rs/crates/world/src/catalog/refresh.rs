@@ -66,6 +66,16 @@ async fn read_observed(
     observed: &mut Option<review::Cut>,
 ) -> Result<String> {
     if publish {
+        // Capture the authorization cut before checking the retained pin. If a
+        // peer activates it during this attempt, either the fast path sees the
+        // completed switch or the original cut still identifies the approval.
+        if observed.is_none() {
+            *observed = Some(
+                review::cut(db, false)
+                    .await
+                    .map_err(|_| Error::Unavailable)?,
+            );
+        }
         // Match CatalogStore's publication and source fences in the same read
         // that selects the retained bytes.
         let fence = &source.fence;
@@ -106,13 +116,6 @@ async fn read_observed(
             .await
             .map_err(|_| Error::Unavailable)?;
         }
-    }
-    if publish && observed.is_none() {
-        *observed = Some(
-            review::cut(db, false)
-                .await
-                .map_err(|_| Error::Unavailable)?,
-        );
     }
     let pin = review::Pin::from(source);
     let authorized = match observed.as_ref() {

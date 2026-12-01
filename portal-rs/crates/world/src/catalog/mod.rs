@@ -8,6 +8,7 @@ pub(crate) mod review;
 mod transport;
 pub use cache::CachedEntity;
 pub use publication::CatalogStore;
+pub(crate) use publication::RollbackTarget;
 pub use refresh::{RetryPolicy, refresh_source_in_background};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

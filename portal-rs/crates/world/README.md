@@ -58,13 +58,24 @@ and gain saved coverage when verified again.
 
 A staff member with confirmed MFA and `game_catalog.snapshots.activate` can
 authorize the exact configured snapshot after review. The audit receipt records
-its SHA-256, source revision, epoch, ruleset, profile and both publication
-pointers at review time. Refresh uses the persisted verified artifact after
+its SHA-256, source revision, epoch, ruleset, profile and the publication
+selection at review time. Refresh uses the persisted verified artifact after
 authorization. Restart serve to run the next refresh. A different candidate or
 changed publication pointers require a new review. A retired epoch remains
 blocked by the authority fence.
 Refresh records the activation against the original authorization in the
 publication transaction. Existing exact-match active snapshots remain usable.
+
+Rolling back to a retained Wiki snapshot keeps the configured pin and pauses
+ordinary publication. To return to that pin, inspect its version in
+`/admin/world` and select **Resume publication with this Wiki snapshot**.
+This verifies the retained artifact, restores it immediately and records
+`world.catalog.resumed`. To publish a different pin, stage and authorize it
+against the current rollback selection and restart serve. The selected
+rollback snapshot remains active until the reviewed publication commits and
+clears the pause. A subsequent operator selection requires a fresh review.
+Authorizations recorded while paused before this upgrade also require a fresh
+review.
 
 Only `supported + complete` categories are projected from verified cache carriers. Unsupported, partial or unknown
 categories return 503. A category missing required wiki names (or quest

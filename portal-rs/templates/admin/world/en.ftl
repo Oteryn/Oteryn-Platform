@@ -44,6 +44,8 @@ importing = Importing
 ready = Ready
 failed = Failed
 rollback = Roll back to this Wiki snapshot
+resume_publication = Resume publication with this Wiki snapshot
+review_resume = Inspect the configured Wiki snapshot to resume publication
 rollback_paused = Automatic Wiki publication is paused while an operator selection is active.
 
 review = Compare with active snapshot
@@ -58,3 +60,4 @@ record_change_limit = Showing the first 50 record changes.
 candidate_retired = This snapshot or its authority epoch has been retired.
 candidate_authorized = Authorized for the next refresh.
 authorize_candidate = Authorize publication
+authorize_resume = Authorize this snapshot to resume publication on refresh

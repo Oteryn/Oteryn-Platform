@@ -44,6 +44,8 @@ importing = Importowanie
 ready = Gotowa
 failed = Nieudana
 rollback = Przywróć tę migawkę wiki
+resume_publication = Wznów publikację tej migawki wiki
+review_resume = Wyświetl skonfigurowaną migawkę wiki, aby wznowić publikację
 rollback_paused = Automatyczna publikacja wiki jest wstrzymana, gdy obowiązuje wybór operatora.
 
 review = Porównaj z aktywną migawką
@@ -58,3 +60,4 @@ record_change_limit = Wyświetlono pierwsze 50 zmian rekordów.
 candidate_retired = Ta migawka lub epoka jej źródła została wycofana.
 candidate_authorized = Zatwierdzono do następnego odświeżenia.
 authorize_candidate = Zatwierdź publikację
+authorize_resume = Zatwierdź wznowienie publikacji tej migawki przy odświeżeniu

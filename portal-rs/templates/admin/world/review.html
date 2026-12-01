@@ -34,6 +34,7 @@
 {% endif %}
 {% if review.truncated %}<p>{{ self.label("record_change_limit") }}</p>{% endif %}
 {% if review.candidate.retired %}<p>{{ self.label("candidate_retired") }}</p>
+{% else if let Some(version) = resume_version %}<a href="/admin/world?version={{ version }}">{{ self.label("review_resume") }}</a>
 {% else if review.authorized %}<p>{{ self.label("candidate_authorized") }}</p>
 {% else if !csrf.is_empty() %}
 <form method="post" action="/admin/world/catalog/authorize">
@@ -46,7 +47,9 @@
 <input type="hidden" name="content_profile_id" value="{{ review.candidate.pin.content_profile_id }}">
 <input type="hidden" name="active" value="{% if let Some(active) = review.cut.active %}{{ active }}{% endif %}">
 <input type="hidden" name="configured" value="{% if let Some(configured) = review.cut.configured %}{{ configured }}{% endif %}">
-<button class="op-button" type="submit">{{ self.label("authorize_candidate") }}</button>
+<input type="hidden" name="rollback_selected" value="{{ review.cut.rollback_selected }}">
+<input type="hidden" name="selection_revision" value="{% if let Some(revision) = review.cut.selection_revision %}{{ revision }}{% endif %}">
+<button class="op-button" type="submit">{% if review.cut.paused() %}{{ self.label("authorize_resume") }}{% else %}{{ self.label("authorize_candidate") }}{% endif %}</button>
 </form>
 {% endif %}
 </main></body></html>

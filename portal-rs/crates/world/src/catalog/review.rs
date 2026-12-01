@@ -17,13 +17,26 @@ pub(crate) fn valid_snapshot_id(id: &str) -> bool {
 pub(crate) struct Cut {
     pub active: Option<String>,
     pub configured: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub rollback_selected: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection_revision: Option<Uuid>,
+}
+impl Cut {
+    pub fn paused(&self) -> bool {
+        self.rollback_selected && self.active.is_some()
+    }
+
+    pub fn paused_on_pin(&self, id: &str) -> bool {
+        self.paused() && self.configured.as_deref() == Some(id)
+    }
 }
 pub(crate) async fn cut<'e>(db: impl PgExecutor<'e>, lock: bool) -> Result<Cut, sqlx::Error> {
     let query = if lock {
-        "SELECT snapshot_id AS active, configured_snapshot_id AS configured
+        "SELECT snapshot_id AS active, configured_snapshot_id AS configured, rollback_selected, selection_revision
          FROM world_catalog_publication WHERE singleton FOR UPDATE"
     } else {
-        "SELECT snapshot_id AS active, configured_snapshot_id AS configured
+        "SELECT snapshot_id AS active, configured_snapshot_id AS configured, rollback_selected, selection_revision
          FROM world_catalog_publication WHERE singleton"
     };
     sqlx::query_as(query).fetch_one(db).await
@@ -70,6 +83,7 @@ pub(crate) struct ReviewCandidate {
     #[sqlx(flatten)]
     pub pin: Pin,
     pub retired: bool,
+    pub version_id: Option<Uuid>,
 }
 
 pub(crate) async fn candidate<'e>(
@@ -77,13 +91,14 @@ pub(crate) async fn candidate<'e>(
     snapshot_id: &str,
 ) -> Result<Option<ReviewCandidate>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT snapshot_id, artifact_sha256, source_revision, authority_epoch, ruleset_id,
-                content_profile_id,
+        "SELECT c.snapshot_id, artifact_sha256, source_revision, authority_epoch, ruleset_id,
+                content_profile_id, v.version_id,
                 (EXISTS(SELECT 1 FROM world_catalog_retired_epochs r
                         WHERE r.authority_epoch=c.authority_epoch)
                  OR EXISTS(SELECT 1 FROM world_catalog_retired_snapshots r
                            WHERE r.snapshot_id=c.snapshot_id)) AS retired
-         FROM world_catalog_candidates c WHERE snapshot_id=$1",
+         FROM world_catalog_candidates c LEFT JOIN world_catalog_versions v USING(snapshot_id)
+         WHERE c.snapshot_id=$1",
     )
     .bind(snapshot_id)
     .fetch_optional(db)

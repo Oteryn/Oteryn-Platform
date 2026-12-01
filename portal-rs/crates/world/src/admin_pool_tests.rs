@@ -101,6 +101,7 @@ use axum::http::StatusCode;
 use std::sync::Arc;
 fn form(version: Uuid) -> ChangeForm {
     ChangeForm {
+        selection_revision: None,
         action: "visibility".into(),
         version,
         kind: Some("monster".into()),

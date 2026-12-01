@@ -188,7 +188,7 @@ struct Page {
     versions: Vec<Version>,
     candidates: Vec<Candidate>,
     can_publish: bool,
-    rollback_target: Option<String>,
+    rollback_target: Option<catalog::RollbackTarget>,
     rollback_paused: bool,
     can_change_visibility: bool,
     can_change_names: bool,
@@ -210,6 +210,7 @@ struct Labels {
     active: String,
     publish: String,
     rollback: String,
+    resume_publication: String,
     rollback_paused: String,
     entities: String,
     allowed: String,
@@ -372,6 +373,7 @@ struct ReviewPage {
     lang: &'static str,
     review: review::Review,
     csrf: String,
+    resume_version: Option<Uuid>,
 }
 impl ReviewPage {
     fn label(&self, key: &str) -> String {
@@ -391,29 +393,43 @@ async fn load_review<A: AccountStateReader>(
         .map_err(unavailable)?
         .ok_or(StatusCode::NOT_FOUND)?;
     let eligible = native.publication
-        && !review.authorized
         && !review.candidate.retired
-        && review.cut.active.as_deref() != Some(id)
         && native
             .source
             .as_ref()
             .is_some_and(|source| review::Pin::from(source) == review.candidate.pin);
-    let csrf = if eligible {
+    let rolled_back_pin = review.cut.paused_on_pin(id);
+    let resume_version = if eligible && rolled_back_pin {
+        review.candidate.version_id
+    } else {
+        None
+    };
+    let can_authorize = eligible
+        && !rolled_back_pin
+        && !review.authorized
+        && review.cut.active.as_deref() != Some(id);
+    let (csrf, resume_version) = if resume_version.is_some() || can_authorize {
         match s
             .auth
             .check(context, Permission::ActivateGameCatalogSnapshots)
             .await
         {
-            Ok(()) => session.csrf_token().await.map_err(unavailable)?,
+            Ok(()) if can_authorize => (session.csrf_token().await.map_err(unavailable)?, None),
+            Ok(()) => (String::new(), resume_version),
             Err(oteryn_admin::rbac::Error::Storage(_)) => {
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
-            Err(_) => String::new(),
+            Err(_) => (String::new(), None),
         }
     } else {
-        String::new()
+        (String::new(), None)
     };
-    Ok(ReviewPage { lang, review, csrf })
+    Ok(ReviewPage {
+        lang,
+        review,
+        csrf,
+        resume_version,
+    })
 }
 async fn load_page<A: AccountStateReader>(
     s: &Panel<A>,
@@ -529,7 +545,6 @@ async fn load_page<A: AccountStateReader>(
         (Some(Extension(source)), Some(version))
             if import_ready
                 && catalog
-                && !current_catalog
                 && has_permission(Permission::ActivateGameCatalogSnapshots).await? =>
         {
             CatalogStore::rollback_target(&s.pool, source, version)
@@ -562,6 +577,7 @@ async fn load_page<A: AccountStateReader>(
             active,
             publish,
             rollback,
+            resume_publication,
             rollback_paused,
             entities,
             allowed,
@@ -632,6 +648,8 @@ async fn load_page<A: AccountStateReader>(
 struct ChangeForm {
     action: String,
     version: Uuid,
+    #[serde(default, deserialize_with = "optional_uuid")]
+    selection_revision: Option<Uuid>,
     kind: Option<String>,
     key: Option<String>,
     allowed: Option<String>,
@@ -666,6 +684,10 @@ struct AuthorizationForm {
     pin: review::Pin,
     active: String,
     configured: String,
+    #[serde(default)]
+    rollback_selected: bool,
+    #[serde(default, deserialize_with = "optional_uuid")]
+    selection_revision: Option<Uuid>,
 }
 async fn authorize_candidate<A: AccountStateReader + 'static>(
     State(s): State<Arc<Panel<A>>>,
@@ -697,6 +719,9 @@ async fn record_authorization<A: AccountStateReader>(
     if form.pin != pin
         || cut.active.as_deref().unwrap_or_default() != form.active
         || cut.configured.as_deref().unwrap_or_default() != form.configured
+        || cut.rollback_selected != form.rollback_selected
+        || cut.selection_revision != form.selection_revision
+        || cut.paused_on_pin(&pin.snapshot_id)
         || cut.active.as_deref() == Some(pin.snapshot_id.as_str())
     {
         return Err(StatusCode::CONFLICT);
@@ -818,7 +843,10 @@ async fn mutate_with_rollback<A: AccountStateReader>(
             .await
             .map_err(catalog_error)?
             .ok_or(StatusCode::CONFLICT)?;
-        CatalogStore::validate_retained(&s.pool, &target)
+        if form.selection_revision != target.selection_revision {
+            return Err(StatusCode::CONFLICT);
+        }
+        CatalogStore::validate_retained(&s.pool, &target.snapshot_id)
             .await
             .map_err(catalog_error)?;
         Some((source, target))
@@ -849,12 +877,8 @@ async fn mutate_with_rollback<A: AccountStateReader>(
             .fetch_optional(&mut *tx)
             .await
             .map_err(unavailable)?;
-    let (catalog_active,): (Option<String>,) = sqlx::query_as(
-        "SELECT snapshot_id FROM world_catalog_publication WHERE singleton FOR UPDATE",
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(unavailable)?;
+    let catalog_cut = review::cut(&mut *tx, false).await.map_err(unavailable)?;
+    let catalog_active = &catalog_cut.active;
     // Serialize with role writers, then recheck current grants before any change.
     for required in [
         Permission::Access,
@@ -872,27 +896,46 @@ async fn mutate_with_rollback<A: AccountStateReader>(
     if catalog_snapshot.is_some() && !matches!(form.action.as_str(), "visibility" | "rollback") {
         return Err(StatusCode::CONFLICT);
     }
+    let mut action = format!("world.{}", form.action);
     let (target, before, after) = if let Some((source, target)) = rollback {
         // Recheck against the source high-water mark under the publication lock.
         if CatalogStore::rollback_target(&mut *tx, source, form.version)
             .await
             .map_err(catalog_error)?
-            .as_deref()
-            != Some(target.as_str())
+            .as_ref()
+            != Some(&target)
         {
             return Err(StatusCode::CONFLICT);
         }
+        let selection_revision = Uuid::now_v7();
         sqlx::query(
             "UPDATE world_catalog_publication
              SET configured_snapshot_id=COALESCE(configured_snapshot_id,snapshot_id),
-                 snapshot_id=$1,rollback_selected=true WHERE singleton",
+                 snapshot_id=$1,rollback_selected=$2,selection_revision=$3 WHERE singleton",
         )
-        .bind(&target)
+        .bind(&target.snapshot_id)
+        .bind(!target.resumes_publication)
+        .bind(selection_revision)
         .execute(&mut *tx)
         .await
         .map_err(unavailable)?;
-        let after = json!({"snapshot_id":target});
-        (target, json!({"snapshot_id":catalog_active}), after)
+        if target.resumes_publication {
+            action = "world.catalog.resumed".to_owned();
+            let after = json!({
+                "active": target.snapshot_id,
+                "configured": target.snapshot_id,
+                "rollback_selected": false,
+                "selection_revision": selection_revision,
+            });
+            (target.snapshot_id, json!(catalog_cut), after)
+        } else {
+            let after = json!({"snapshot_id":target.snapshot_id});
+            (
+                target.snapshot_id,
+                json!({"snapshot_id":catalog_active}),
+                after,
+            )
+        }
     } else if form.action == "publish" {
         if active == Some(form.version) {
             return Err(StatusCode::CONFLICT);
@@ -904,7 +947,7 @@ async fn mutate_with_rollback<A: AccountStateReader>(
             json!({"version":form.version}),
         )
     } else {
-        let current_catalog = catalog_snapshot.is_some() && catalog_snapshot == catalog_active;
+        let current_catalog = catalog_snapshot.is_some() && &catalog_snapshot == catalog_active;
         if active != Some(form.version) && !current_catalog {
             return Err(StatusCode::CONFLICT);
         }
@@ -982,7 +1025,7 @@ async fn mutate_with_rollback<A: AccountStateReader>(
                 actor: Some(context.account),
                 request_id: Uuid::now_v7(),
             },
-            action: &format!("world.{}", form.action),
+            action: &action,
             target: &target,
             before,
             after,
