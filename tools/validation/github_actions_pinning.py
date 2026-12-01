@@ -12,7 +12,7 @@ from pathlib import Path
 
 USES_RE = re.compile(r"""^\s*(?:-\s*)?(?:"uses"|'uses'|uses)\s*:\s*(.*?)\s*$""")
 INLINE_FLOW_USES_RE = re.compile(
-    r"""^\s*(?:-\s*)?\{.*(?:"uses"|'uses'|uses)\s*:"""
+    r"""(?:\{|,)\s*(?:"uses"|'uses'|uses)\s*:"""
 )
 FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 EXTERNAL_TARGET_RE = re.compile(
@@ -88,7 +88,7 @@ def scan_files(files: list[Path], display_root: Path | None = None) -> tuple[lis
             shown = str(path.relative_to(display_root)) if display_root else str(path)
             match = USES_RE.match(line)
             if not match:
-                if INLINE_FLOW_USES_RE.match(line):
+                if INLINE_FLOW_USES_RE.search(line):
                     findings.append(
                         Finding(
                             shown,
