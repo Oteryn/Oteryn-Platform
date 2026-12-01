@@ -5,6 +5,7 @@ use crate::{
     rbac::{AccountStateReader, Authorizer, CheckContext, Permission},
 };
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
 use std::future::Future;
 use uuid::Uuid;
@@ -302,6 +303,9 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
     /// and discloses nothing else about the account or its tickets.
     pub async fn kick_view(&self, context: CheckContext, id: Uuid) -> Result<(), Error> {
         self.check(context, Permission::KickAccountSessions).await?;
+        if !self.flags.game_revocation_export {
+            return Err(Error::NotFound);
+        }
         self.target(id).await?;
         self.record(context, "players.kick.view", id).await
     }
@@ -435,10 +439,19 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
     /// Staff kick. Only the native security generation advances (published with
     /// cause 4 on the security revocation stream; device sessions are revoked by
     /// the existing trigger). No status, sanction or credential changes. The
-    /// audit row (actor, target, time, reason) commits in the same transaction.
-    pub async fn kick(&self, context: CheckContext, id: Uuid, reason: &str) -> Result<i64, Error> {
+    /// audit row and request receipt commit in the same transaction.
+    pub async fn kick(
+        &self,
+        context: CheckContext,
+        id: Uuid,
+        request: Uuid,
+        reason: &str,
+    ) -> Result<i64, Error> {
         self.check_kick(context, id).await?;
+        valid_id(request)?;
         valid_text(reason, 500)?;
+        let reason = reason.trim();
+        let reason_digest: [u8; 32] = Sha256::digest(reason.as_bytes()).into();
         self.target(id).await?;
         let mut tx = self.pool.begin().await?;
         crate::rbac::mutation_budget(&mut tx).await?;
@@ -452,6 +465,24 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
         .await?;
         self.check_in(&mut tx, context, Permission::KickAccountSessions)
             .await?;
+        // The mutation fence serializes receipt lookup and insertion, even
+        // when two submissions with the same key name different accounts.
+        let prior: Option<(Uuid, Uuid, Vec<u8>, i64)> = sqlx::query_as(
+            "SELECT actor_id, target_id, reason_digest, native_security_generation
+             FROM admin_player_kick_requests WHERE request_id=$1",
+        )
+        .bind(request)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((actor, target, digest, generation)) = prior {
+            if actor != context.account || target != id || digest.as_slice() != reason_digest {
+                return Err(Error::Conflict);
+            }
+            self.check_in(&mut tx, context, Permission::KickAccountSessions)
+                .await?;
+            tx.commit().await?;
+            return Ok(generation);
+        }
         // A self-kick intentionally advances the generation in the retained proof.
         let expiry = if id == context.account {
             Some(crate::rbac::SessionExpiry::capture(&mut tx, context).await?)
@@ -477,8 +508,20 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
             context,
             "players.kick",
             id,
-            json!({"reason":reason.trim(),"native_security_generation":generation}),
+            json!({"reason":reason,"native_security_generation":generation}),
         )
+        .await?;
+        sqlx::query(
+            "INSERT INTO admin_player_kick_requests
+             (request_id, actor_id, target_id, reason_digest, native_security_generation)
+             VALUES ($1,$2,$3,$4,$5)",
+        )
+        .bind(request)
+        .bind(context.account)
+        .bind(id)
+        .bind(&reason_digest[..])
+        .bind(generation)
+        .execute(&mut *tx)
         .await?;
         if let Some(expiry) = expiry {
             expiry.check(&mut tx).await?;
