@@ -110,6 +110,10 @@ impl<T> SessionKey<T> {
             marker: std::marker::PhantomData,
         }
     }
+
+    pub const fn name(&self) -> &'static str {
+        self.name
+    }
 }
 
 struct Record {
@@ -117,6 +121,7 @@ struct Record {
     id: String,
     csrf: String,
     account_id: Option<Uuid>,
+    resolved_guest_expiry: Option<(OffsetDateTime, OffsetDateTime)>,
 }
 struct Inner {
     record: Option<Record>,
@@ -166,6 +171,7 @@ impl BrowserSession {
             id,
             csrf,
             account_id: None,
+            resolved_guest_expiry: None,
         });
         Ok(())
     }
@@ -358,6 +364,82 @@ pub async fn rotate_in_transaction(
         account: Some(account),
     })
 }
+impl CommittedRotation {
+    /// Hash of the pending session for security recording in the issuance transaction.
+    pub fn identity_hash(&self) -> Vec<u8> {
+        hash(&self.id)
+    }
+}
+
+/// Rotate a CSRF-validated guest into an authenticated session. The caller holds
+/// the account lock and commits the transaction before applying the rotation.
+pub async fn rotate_guest_login_in_transaction(
+    session: &BrowserSession,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account: Uuid,
+    generation: i64,
+    clear_keys: &[&str],
+) -> Result<CommittedRotation, sqlx::Error> {
+    let inner = session.inner.lock().await;
+    let record = inner.record.as_ref().ok_or(sqlx::Error::RowNotFound)?;
+    let Some((idle_expiry, absolute_expiry)) = record.resolved_guest_expiry else {
+        return Err(sqlx::Error::RowNotFound);
+    };
+
+    let id = random_token()?;
+    let csrf = random_token()?;
+    let id_hash = hash(&id);
+    let changed = sqlx::query(
+        "UPDATE web_sessions SET id_hash=$2,csrf_token=$3,account_id=$4,
+             authorization_generation=$5,data=data-$6::text[],sudo_until=NULL,
+             updated_at=clock_timestamp()
+         WHERE id_hash=$1 AND account_id IS NULL AND csrf_token=$7
+             AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()",
+    )
+    .bind(hash(&record.id))
+    .bind(&id_hash)
+    .bind(&csrf)
+    .bind(account)
+    .bind(generation)
+    .bind(clear_keys)
+    .bind(&record.csrf)
+    .execute(&mut **tx)
+    .await?;
+
+    let session_id = if changed.rows_affected() == 1 {
+        record.session_id
+    } else {
+        // Verification can remove the guest after CSRF. A surviving stable ID
+        // signals a competing rotation or a row we were unable to authenticate.
+        sqlx::query_scalar(
+            "INSERT INTO web_sessions
+                 (id_hash,csrf_token,account_id,authorization_generation,ip,
+                  user_agent_summary,idle_expires_at,absolute_expires_at)
+             SELECT $1,$2,$3,$4,$5::text::inet,$6,$7,$8
+             WHERE $7>clock_timestamp() AND $8>clock_timestamp()
+               AND NOT EXISTS (SELECT 1 FROM web_sessions WHERE session_id=$9)
+             RETURNING session_id",
+        )
+        .bind(&id_hash)
+        .bind(&csrf)
+        .bind(account)
+        .bind(generation)
+        .bind(session.ip.map(|ip| ip.to_string()))
+        .bind(&session.agent)
+        .bind(idle_expiry)
+        .bind(absolute_expiry)
+        .bind(record.session_id)
+        .fetch_one(&mut **tx)
+        .await?
+    };
+    Ok(CommittedRotation {
+        session_id,
+        id,
+        csrf,
+        account: Some(account),
+    })
+}
+
 pub async fn apply_rotation(session: &BrowserSession, rotation: CommittedRotation) {
     let mut inner = session.inner.lock().await;
     inner.cookie = Some(cookie(&rotation.id));
@@ -366,6 +448,7 @@ pub async fn apply_rotation(session: &BrowserSession, rotation: CommittedRotatio
         id: rotation.id,
         csrf: rotation.csrf,
         account_id: rotation.account,
+        resolved_guest_expiry: None,
     });
 }
 impl BrowserSession {
@@ -525,6 +608,7 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
         id,
         csrf,
         account_id: account,
+        resolved_guest_expiry: None,
     });
     Ok(())
 }
@@ -655,13 +739,13 @@ async fn run(
         .unwrap_or_default();
     let session = BrowserSession::new(layer.pool.clone(), layer.config, ip, agent);
     if let Some(id) = cookie_id(request.headers())? {
-        let row: Option<(Uuid, String, Option<Uuid>)> = if refresh {
+        let row: Option<(Uuid, String, Option<Uuid>, OffsetDateTime, OffsetDateTime)> = if refresh {
             sqlx::query_as(
                 "UPDATE web_sessions SET last_seen_at=now(), updated_at=now(),
                 idle_expires_at=LEAST(absolute_expires_at,now()+make_interval(secs=>$2))
              WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
                 AND absolute_expires_at>clock_timestamp()
-             RETURNING session_id,csrf_token,account_id",
+             RETURNING session_id,csrf_token,account_id,idle_expires_at,absolute_expires_at",
             )
             .bind(hash(id))
             .bind(f64::from(layer.config.idle_seconds))
@@ -669,7 +753,7 @@ async fn run(
             .await?
         } else {
             sqlx::query_as(
-                "SELECT session_id,csrf_token,account_id FROM web_sessions
+                "SELECT session_id,csrf_token,account_id,idle_expires_at,absolute_expires_at FROM web_sessions
                  WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
                  AND absolute_expires_at>clock_timestamp()",
             )
@@ -677,12 +761,13 @@ async fn run(
             .fetch_optional(&layer.pool)
             .await?
         };
-        if let Some((session_id, csrf, account_id)) = row {
+        if let Some((session_id, csrf, account_id, idle, absolute)) = row {
             session.inner.lock().await.record = Some(Record {
                 session_id,
                 id: id.into(),
                 csrf,
                 account_id,
+                resolved_guest_expiry: account_id.is_none().then_some((idle, absolute)),
             });
         }
     }

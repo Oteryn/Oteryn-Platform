@@ -469,7 +469,7 @@ async fn logout(
 mod tests;
 
 const LOGIN_FAILED: SessionKey<bool> = SessionKey::new("login_failed");
-const RETURN: SessionKey<Option<String>> = SessionKey::new(login::RETURN_KEY);
+pub(crate) const RETURN: SessionKey<Option<String>> = SessionKey::new(login::RETURN_KEY);
 /// The stored post-login target, read and cleared once a login has succeeded.
 /// Only the native OAuth authorize route and the exact coin checkout path are
 /// accepted; anything else (absent, malformed, another origin) yields `None`.
@@ -480,7 +480,7 @@ pub(crate) async fn take_return(session: &BrowserSession) -> Result<Option<Strin
     session.set(RETURN, &None).await?;
     Ok(Some(target).filter(|t| accepted(t)))
 }
-fn accepted(target: &str) -> bool {
+pub(crate) fn accepted(target: &str) -> bool {
     login::authorize_return(target) || oteryn_payments::coin::is_checkout_return(target)
 }
 /// Reads the stored target before a session is replaced, so a challenge on

@@ -715,6 +715,7 @@ async fn nwave_consent_forms_accept_public_origin_and_reject_forgery() -> TestRe
         id: "test-session".into(),
         csrf: token.clone(),
         account_id: Some(Uuid::now_v7()),
+        resolved_guest_expiry: None,
     });
     for (origin, csrf, granted, expected) in [
         (

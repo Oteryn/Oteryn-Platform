@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Postgres, Transaction, types::time::OffsetDateTime};
+use sqlx::{PgExecutor, PgPool, Postgres, Transaction, types::time::OffsetDateTime};
 use uuid::Uuid;
 use webauthn_rs::prelude::*;
 
@@ -94,10 +94,19 @@ impl Passkeys {
         self.audit(account, "passkey.challenge").await?;
         Ok(Challenge { token, options })
     }
-    /// A DELETE statement commits before parsing or verification. Even invalid proofs burn state.
-    /// Returns the ceremony expiry too: callers recheck it after their account lock wait.
+    /// Consume the bound ceremony. Callers recheck its expiry after the account lock wait.
     async fn consume<T: serde::de::DeserializeOwned>(
         &self,
+        binding: &str,
+        token: &str,
+        purpose: &str,
+        account: Option<Uuid>,
+    ) -> Result<(T, OffsetDateTime), Error> {
+        Self::consume_on(&self.pool, binding, token, purpose, account).await
+    }
+
+    async fn consume_on<'e, T: serde::de::DeserializeOwned>(
+        executor: impl PgExecutor<'e>,
         binding: &str,
         token: &str,
         purpose: &str,
@@ -107,7 +116,7 @@ impl Passkeys {
             return Err(Error::Refused);
         }
         let row: Option<(Value, Option<Uuid>, bool, OffsetDateTime)> = sqlx::query_as("DELETE FROM passkey_ceremonies WHERE token_hash=$1 AND session_hash=$2 AND purpose=$3 RETURNING state,account_id,expires_at>clock_timestamp(),expires_at")
-            .bind(hash(token)).bind(hash(binding)).bind(purpose).fetch_optional(&self.pool).await?;
+            .bind(hash(token)).bind(hash(binding)).bind(purpose).fetch_optional(executor).await?;
         let Some((state, owner, true, expires_at)) = row else {
             return Err(Error::Refused);
         };
@@ -239,19 +248,47 @@ impl Passkeys {
         binding: &str,
         input: Completion,
     ) -> Result<Authentication, Error> {
-        let (state, expires_at): (DiscoverableAuthentication, _) = self
+        let (state, expires_at) = self
             .consume(binding, &input.token, "authenticate", None)
             .await?;
-        let response: PublicKeyCredential = decode(input.credential)?;
+        let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
+        let proof = self
+            .verify_authentication(&mut tx, input.credential, state, expires_at)
+            .await?;
+        tx.commit().await?;
+        Ok(proof)
+    }
+
+    /// Use the same transaction for assertion consumption and browser session issuance.
+    /// The caller commits a refusal to burn an invalid assertion, or rolls back a storage failure.
+    pub async fn finish_authorized_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        binding: &str,
+        input: Completion,
+    ) -> Result<Authentication, Error> {
+        let (state, expires_at) =
+            Self::consume_on(&mut **tx, binding, &input.token, "authenticate", None).await?;
+        self.verify_authentication(tx, input.credential, state, expires_at)
+            .await
+    }
+
+    async fn verify_authentication(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        credential: Value,
+        state: DiscoverableAuthentication,
+        expires_at: OffsetDateTime,
+    ) -> Result<Authentication, Error> {
+        let response: PublicKeyCredential = decode(credential)?;
         let (account, credential_id) = self
             .webauthn
             .identify_discoverable_authentication(&response)
             .map_err(|_| Error::Refused)?;
-        let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
-        eligible(&mut tx, account).await?;
-        live(&mut tx, expires_at).await?;
+        eligible(tx, account).await?;
+        live(tx, expires_at).await?;
         let value: Option<Value> = sqlx::query_scalar("SELECT credential FROM account_passkeys WHERE account_id=$1 AND credential_id=$2 FOR UPDATE")
-            .bind(account).bind(credential_id).fetch_optional(&mut *tx).await?;
+            .bind(account).bind(credential_id).fetch_optional(&mut **tx).await?;
         let mut key: Passkey = decode(value.ok_or(Error::Refused)?)?;
         let result = self
             .webauthn
@@ -261,14 +298,13 @@ impl Passkeys {
             return Err(Error::Refused);
         }
         sqlx::query("UPDATE account_passkeys SET credential=$3,updated_at=now() WHERE account_id=$1 AND credential_id=$2")
-            .bind(account).bind(credential_id).bind(encode(&key)?).execute(&mut *tx).await?;
+            .bind(account).bind(credential_id).bind(encode(&key)?).execute(&mut **tx).await?;
         let generation =
             sqlx::query_scalar("SELECT native_security_generation FROM accounts WHERE id=$1")
                 .bind(account)
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut **tx)
                 .await?;
-        audit_tx(&mut tx, Some(account), "passkey.authenticated").await?;
-        tx.commit().await?;
+        audit_tx(tx, Some(account), "passkey.authenticated").await?;
         Ok(Authentication {
             account,
             generation,

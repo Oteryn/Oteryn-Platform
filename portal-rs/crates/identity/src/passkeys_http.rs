@@ -339,34 +339,49 @@ async fn end_authenticate(
     if session.account_id().await.is_some() {
         return Err(Error::Refused);
     }
-    let proof = match service.finish_authorized(binding, input).await {
+    let mut tx = oteryn_db::transaction::begin_mutation(&service.pool).await?;
+    let proof = match service.finish_authorized_in(&mut tx, binding, input).await {
         Err(Error::Refused) => {
+            tx.commit().await?;
             crate::login_http::record_failure(&service.pool).await;
             return Err(Error::Refused);
         }
         result => result?,
     };
-    let account = proof.account;
-    session
-        .set(crate::mfa_http::PENDING, &String::new())
-        .await?;
-    session.set(crate::mfa_http::GRANT, &String::new()).await?;
-    session::rotate(
+    let target = session
+        .get_in(&mut tx, crate::login_http::RETURN)
+        .await?
+        .flatten()
+        .filter(|url| crate::login_http::accepted(url));
+    let rotation = session::rotate_guest_login_in_transaction(
         session,
-        PrivilegeChange::AuthorizedLogin(account, proof.generation()),
+        &mut tx,
+        proof.account,
+        proof.generation(),
+        &[
+            crate::mfa_http::PENDING.name(),
+            crate::mfa_http::GRANT.name(),
+            crate::login_http::RETURN.name(),
+        ],
     )
     .await?;
-    let valid = service.authentication_current(&proof).await;
-    if !matches!(valid, Ok(true)) {
-        session::rotate(session, PrivilegeChange::Logout).await?;
-        valid?;
-        return Err(Error::Refused);
+    oteryn_identity::sessions::Sessions {
+        pool: service.pool(),
     }
-    crate::sessions_http::complete_login(&service.pool(), session, account)
-        .await
-        .map_err(|_| Error::Refused)?;
+    .record_login_in(
+        &mut tx,
+        &oteryn_identity::sessions::Actor {
+            account: proof.account,
+            hash: rotation.identity_hash(),
+        },
+    )
+    .await
+    .map_err(|_| Error::Refused)?;
+    // The account and credential checks stay locked through session issuance.
+    tx.commit().await?;
+    session::apply_rotation(session, rotation).await;
     let mut result = serde_json::json!({"ok":true});
-    if let Some(target) = crate::login_http::take_return(session).await? {
+    if let Some(target) = target {
         result["location"] = target.into();
     }
     Ok(result)
