@@ -91,6 +91,109 @@ fn validation_and_translations() {
     }
     assert!(mail::text("unknown", "title").is_err());
 }
+
+#[test]
+fn email_change_readiness_requires_a_browser_serialized_origin() {
+    for origin in [
+        "https://portal.example.invalid",
+        "https://portal.example.invalid:8443",
+        "https://[2001:db8::1]",
+    ] {
+        assert!(valid_origin(origin), "{origin}");
+    }
+    for origin in [
+        "https://portal.example.invalid:443",
+        "https://PORTAL.example.invalid",
+        "https://portal.example.invalid:08443",
+        "https://[2001:0db8::1]",
+        "https://portal.example.invalid/",
+        "https://user@portal.example.invalid",
+    ] {
+        assert!(!valid_origin(origin), "{origin}");
+    }
+}
+
+#[tokio::test]
+async fn postgres_email_change_origin_rejects_misconfiguration_and_recovers_queued_notices()
+-> TestResult {
+    let Some(db) = database::Database::open().await? else {
+        return Ok(());
+    };
+    let origin = "https://portal.example.invalid";
+    let old_origin = format!("{origin}:443");
+    let mut links = Vec::new();
+    for locale in ["pl", "en"] {
+        let address = format!("{locale}@example.invalid");
+        let link = format!("{old_origin}/{locale}/account/security/email");
+        sqlx::query(
+            "WITH account AS (
+                INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+                VALUES ($1,'!fixture','active',$2,now()) RETURNING id
+             ), change AS (
+                INSERT INTO account_email_changes(account_id,kind,old_email,new_email,
+                    confirmation_hash,revert_hash,immediate,apply_after,expires_at,revert_until,
+                    initiated_by_staff)
+                SELECT id,'primary',$1,$3,sha256(convert_to($1,'UTF8')),
+                    sha256(convert_to($3,'UTF8')),false,now()+interval '7 days',
+                    now()+interval '8 days',now()+interval '30 days',true
+                FROM account RETURNING id
+             )
+             INSERT INTO account_email_change_mail(change_id,recipient,subject,body)
+             SELECT id,$1,$2,$4 FROM change",
+        )
+        .bind(&address)
+        .bind(locale)
+        .bind(format!("next-{address}"))
+        .bind(format!("{}\n\n{link}", text(locale, "assisted")?))
+        .execute(&db.pool)
+        .await?;
+        links.push(link);
+    }
+    let sender = Arc::new(oteryn_notify::CaptureSender::default());
+    let worker = |enabled, origin: &str| Worker {
+        service: Service {
+            pool: db.pool.clone(),
+            enabled,
+            origin: origin.into(),
+            security: Arc::new(DenySecurity),
+        },
+        sender: sender.clone(),
+    };
+    let delivery_state = || {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT count(*) FILTER (WHERE delivered_at IS NULL AND body<>''),
+                    count(*) FILTER (WHERE delivered_at IS NOT NULL AND body='')
+             FROM account_email_change_mail",
+        )
+        .fetch_one(&db.pool)
+    };
+    for rejected in [worker(false, origin), worker(true, &old_origin)] {
+        assert!(!rejected.service.ready());
+        assert!(rejected.tick().await.is_err());
+        assert_eq!(delivery_state().await?, (2, 0));
+        assert!(sender.emails.lock().unwrap().is_empty());
+    }
+
+    worker(true, origin).tick().await?;
+    assert_eq!(delivery_state().await?, (0, 2));
+    worker(true, origin).tick().await?;
+    assert_eq!(delivery_state().await?, (0, 2));
+    let awaiting_owner: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM account_email_changes c JOIN accounts a ON a.id=c.account_id
+         WHERE c.owner_approved_at IS NULL AND c.applied_at IS NULL AND a.email=c.old_email",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(awaiting_owner, 2);
+    {
+        let emails = sender.emails.lock().unwrap();
+        assert_eq!(emails.len(), 2);
+        for link in links {
+            assert!(emails.iter().any(|email| email.text.ends_with(&link)));
+        }
+    }
+    db.close().await
+}
 #[tokio::test]
 async fn immediate_change_revert_and_cooldown() -> TestResult {
     let Some((db, s, id)) = setup().await? else {

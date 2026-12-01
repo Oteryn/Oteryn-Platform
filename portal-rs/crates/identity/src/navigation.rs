@@ -264,6 +264,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn email_change_links_follow_origin_readiness() -> Result<(), Box<dyn std::error::Error>> {
+        const CASE: &str = "OTERYN_TEST_EMAIL_CHANGE_LINKS";
+        const ORIGIN: &str = "https://portal.example.invalid";
+        if let Ok(case) = std::env::var(CASE) {
+            let mut registry = Registry::default();
+            register(&mut registry);
+            for lang in ["pl", "en"] {
+                let chrome = registry.chrome(
+                    lang,
+                    &format!("/{lang}/account"),
+                    Account::SignedIn {
+                        csrf: String::new(),
+                        passkeys_eligible: false,
+                    },
+                );
+                let email = format!("/{lang}/account/security/email");
+                let visible = case == "ready";
+                assert_eq!(chrome.entries.iter().any(|link| link.url == email), visible);
+                assert_eq!(
+                    chrome
+                        .player_navigation
+                        .iter()
+                        .any(|link| link.url == email),
+                    visible
+                );
+                assert!(
+                    chrome
+                        .entries
+                        .iter()
+                        .any(|link| link.url == format!("/{lang}/account/notifications"))
+                );
+            }
+        } else {
+            for (case, flag, origin) in [
+                ("ready", "true", ORIGIN.to_owned()),
+                ("disabled", "false", ORIGIN.to_owned()),
+                ("noncanonical", "true", format!("{ORIGIN}:443")),
+            ] {
+                let status = std::process::Command::new(std::env::current_exe()?)
+                    .args([
+                        "--exact",
+                        "navigation::tests::email_change_links_follow_origin_readiness",
+                    ])
+                    .env(CASE, case)
+                    .env("OTERYN_ACCOUNT_EMAIL_CHANGE", flag)
+                    .env("OTERYN_PUBLIC_ORIGIN", origin)
+                    .env("OTERYN_MFA_KEY", "ab".repeat(32))
+                    .status()?;
+                assert!(status.success(), "{case}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn sudo_return_targets_are_localized() {
         assert_eq!(SudoReturn::default().path("pl"), "/pl/account/security");
         assert_eq!(SudoReturn::Export.path("en"), "/en/account/privacy/export");

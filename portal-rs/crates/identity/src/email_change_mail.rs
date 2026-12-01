@@ -44,7 +44,7 @@ pub(super) async fn enqueue(
     Ok(())
 }
 
-fn link_origin(link: &str) -> Option<&str> {
+fn link_origin(link: &str) -> Option<String> {
     const HTTPS: &str = "https://";
     let (authority, route) = link.strip_prefix(HTTPS)?.split_once('/')?;
     let token = route
@@ -53,8 +53,7 @@ fn link_origin(link: &str) -> Option<&str> {
     if !valid_token(token) {
         return None;
     }
-    let origin = &link[..HTTPS.len() + authority.len()];
-    valid_origin(origin).then_some(origin)
+    serialized_origin(&link[..HTTPS.len() + authority.len()])
 }
 
 /// T36's sender is reused; its current account-only recipient policy cannot
@@ -143,7 +142,7 @@ impl Worker {
         let Some((id, recipient, subject, text, owner_proposal)) = row else {
             return Ok(false);
         };
-        let link_origin: fn(&str) -> Option<&str> = if owner_proposal {
+        let link_origin: fn(&str) -> Option<String> = if owner_proposal {
             owner_notice_origin
         } else {
             link_origin
@@ -171,6 +170,8 @@ impl Worker {
                 .map_err(|_| "email delivery unavailable".to_owned())?;
             return Ok(true);
         };
+        // Links queued before an origin configuration correction can still
+        // spell the same browser origin differently (for example with :443).
         let sent = if origin == self.service.origin {
             let escape = |value: &str| {
                 value
@@ -210,10 +211,10 @@ impl Worker {
         Ok(true)
     }
 }
-fn owner_notice_origin(link: &str) -> Option<&str> {
+fn owner_notice_origin(link: &str) -> Option<String> {
     for suffix in ["/pl/account/security/email", "/en/account/security/email"] {
         if let Some(origin) = link.strip_suffix(suffix) {
-            return valid_origin(origin).then_some(origin);
+            return serialized_origin(origin);
         }
     }
     None
@@ -244,7 +245,7 @@ mod tests {
         let origin = "https://portal.example.invalid:8443";
         assert!(valid_origin(origin));
         assert_eq!(
-            owner_notice_origin(&format!("{origin}/en/account/security/email")),
+            owner_notice_origin(&format!("{origin}/en/account/security/email")).as_deref(),
             Some(origin)
         );
         for origin in [
@@ -265,7 +266,7 @@ mod tests {
         let origin = "https://portal.example.invalid";
         for lang in ["pl", "en"] {
             let url = format!("{origin}/{lang}/account/security/email");
-            assert_eq!(owner_notice_origin(&url), Some(origin));
+            assert_eq!(owner_notice_origin(&url).as_deref(), Some(origin));
             assert_eq!(link_origin(&url), None);
         }
         for invalid in [

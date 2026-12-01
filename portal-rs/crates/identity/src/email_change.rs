@@ -209,13 +209,21 @@ struct Change {
     revert_until: OffsetDateTime,
 }
 pub(crate) fn valid_origin(origin: &str) -> bool {
-    let Some(authority) = origin.strip_prefix("https://") else {
-        return false;
-    };
-    origin.len() <= 2048
-        && !authority.contains(['@', '/', '?', '#', '<', '>', '"', '\'', ' ', '\r', '\n'])
-        && authority.parse::<axum::http::uri::Authority>().is_ok()
-        && url::Url::parse(origin).is_ok()
+    // Browser POSTs must match the configured CSRF origin byte for byte.
+    serialized_origin(origin).as_deref() == Some(origin)
+}
+
+fn serialized_origin(origin: &str) -> Option<String> {
+    let authority = origin.strip_prefix("https://")?;
+    if origin.len() > 2048
+        || authority.contains([
+            '@', '/', '?', '#', '<', '>', '"', '\'', ' ', '\r', '\n', '\\',
+        ])
+    {
+        return None;
+    }
+    authority.parse::<axum::http::uri::Authority>().ok()?;
+    Some(url::Url::parse(origin).ok()?.origin().ascii_serialization())
 }
 
 impl Service {
