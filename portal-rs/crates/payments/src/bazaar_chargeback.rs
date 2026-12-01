@@ -346,13 +346,14 @@ impl CoinPurchases {
         .bind(order.id)
         .fetch_one(&mut **tx)
         .await?;
+        let can_resolve_booking = match phase {
+            CapturePhase::Refund => minor == order.minor_units || payout.is_some(),
+            CapturePhase::Lost(..) => minor == order.minor_units && payout.is_some(),
+            _ => false,
+        };
         let voluntary = match crate::refund_policy::paid_refund_in(tx, order.id).await {
             Ok(voluntary) => voluntary,
-            Err(Error::Unavailable)
-                if qualified
-                    && matches!(phase, CapturePhase::Refund)
-                    && (minor == order.minor_units || payout.is_some()) =>
-            {
+            Err(Error::Unavailable) if qualified && can_resolve_booking => {
                 let needs_dispute_proof = minor < order.minor_units
                     && (1..order.minor_units).contains(&totals.disputed)
                     && !totals.dispute_debit_proven;

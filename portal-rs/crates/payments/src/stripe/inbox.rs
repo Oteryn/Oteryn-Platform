@@ -421,7 +421,8 @@ impl Service {
         // Commit verified evidence before applying it. A database or authority
         // failure during application cannot lose the provider delivery.
         tx.commit().await?;
-        self.process_event(merchant, &journal.event_id, false).await
+        self.process_event(merchant, &journal.event_id, false, None)
+            .await
     }
 
     pub(super) async fn recover_event(&self, merchant: &str) -> Result<(), Error> {
@@ -456,7 +457,7 @@ impl Service {
             {
                 result?;
             }
-            self.process_event(merchant, &event, true).await?;
+            self.process_event(merchant, &event, true, None).await?;
         }
         Ok(())
     }
@@ -466,6 +467,7 @@ impl Service {
         merchant: &str,
         id: &str,
         recover: bool,
+        dispute_payout: Option<&(Uuid, RefundOutcome)>,
     ) -> Result<Delivery, Error> {
         let environment = &self.provider.environment;
         let mut tx = self.provider.pool.begin().await?;
@@ -497,7 +499,7 @@ impl Service {
         };
         let (outcome, missing_capture) = match &journal.effect {
             Some(effect) => {
-                self.apply_qualified(&mut tx, merchant, &journal, effect, expired)
+                self.apply_qualified(&mut tx, merchant, &journal, effect, expired, dispute_payout)
                     .await?
             }
             None => (Some(Outcome::Ignored), false),
@@ -580,6 +582,7 @@ impl Service {
         event: &Journal,
         effect: &Effect,
         expired: bool,
+        dispute_payout: Option<&(Uuid, RefundOutcome)>,
     ) -> Result<(Option<Outcome>, bool), Error> {
         let environment = &self.provider.environment;
         let order_id = match effect.action {
@@ -767,8 +770,13 @@ impl Service {
                 Action::Dispute(dispute) => CapturePhase::Lost(&dispute.id, dispute.debit_proven),
                 _ => return Err(Error::InvalidInput),
             };
+            let payout = match &effect.action {
+                Action::Refund { payout, .. } => payout.as_ref(),
+                Action::Dispute(_) if !partial => dispute_payout,
+                _ => None,
+            };
             return self
-                .apply_capture_reversal(tx, merchant, event, &coin_event, phase, &effect.action)
+                .apply_capture_reversal(tx, merchant, event, &coin_event, phase, payout)
                 .await;
         }
         match self.coins.verified_webhook_in(tx, &coin_event).await {
@@ -801,7 +809,7 @@ impl Service {
         event: &Journal,
         coin_event: &CoinEvent,
         phase: CapturePhase<'_>,
-        action: &Action,
+        payout: Option<&(Uuid, RefundOutcome)>,
     ) -> Result<(Option<Outcome>, bool), Error> {
         let mut attempt = tx.begin().await?;
         // Link the shared reversal journal to the authenticated inbox digest
@@ -820,15 +828,7 @@ impl Service {
         .await?;
         match self
             .coins
-            .capture_reversal_with_payout_in(
-                &mut attempt,
-                coin_event,
-                phase,
-                match action {
-                    Action::Refund { payout, .. } => payout.as_ref(),
-                    _ => None,
-                },
-            )
+            .capture_reversal_with_payout_in(&mut attempt, coin_event, phase, payout)
             .await
         {
             Ok(outcome) => {
@@ -1076,17 +1076,42 @@ pub(crate) struct RefundReadback {
 }
 
 impl StripeProvider {
-    /// Send authoritative cumulative refund readback through the same journal and
-    /// transaction as signed refunds. This event namespace is local only.
-    pub(crate) async fn apply_refund_readback(
+    /// Locate signed full loss evidence. The inbox revalidates its binding and
+    /// finality before the worker may dispose of the booking.
+    pub(crate) async fn full_loss_in(
         &self,
-        capture: RefundReadback,
-        refunded: i64,
-        refund: &crate::refund_policy::Refund,
-        outcome: RefundOutcome,
-    ) -> Result<(), Error> {
-        let merchant = self.merchant().ok_or(Error::Disabled)?;
-        let service = Service {
+        tx: &mut PgConnection,
+        order: Uuid,
+    ) -> Result<Option<String>, Error> {
+        Ok(sqlx::query_scalar(
+            "SELECT e.event_id FROM stripe_capture_evidence c
+             JOIN LATERAL (
+                 SELECT event_id,outcome,received_at,effect FROM stripe_verified_events
+                 WHERE environment=c.environment AND merchant=c.merchant AND outcome='pending'
+                   AND effect->>'payment_intent'=c.payment_intent
+                 UNION ALL
+                 SELECT e.event_id,e.outcome,e.received_at,e.effect FROM stripe_dispute_revisions d
+                 JOIN stripe_verified_events e USING(environment,merchant,event_id)
+                 WHERE d.order_id=c.order_id AND d.environment=c.environment AND d.merchant=c.merchant
+                   AND d.status='lost' AND e.outcome IN ('applied','review')
+             ) e ON true
+             WHERE c.order_id=$1 AND c.environment=$2 AND c.merchant=$3
+               AND e.effect->>'payment_intent'=c.payment_intent
+               AND e.effect->'amount'->>'currency'=c.currency
+               AND (e.effect->'amount'->>'minor_units')::bigint=c.minor_units
+               AND e.effect->'action'->'Dispute'->>'capture'=c.capture_id
+               AND e.effect->'action'->'Dispute'->>'status'='lost'
+             ORDER BY (e.outcome='applied') DESC,e.received_at,e.event_id LIMIT 1",
+        )
+        .bind(order)
+        .bind(&self.environment)
+        .bind(self.merchant())
+        .fetch_optional(tx)
+        .await?)
+    }
+
+    fn readback_service(&self) -> Service {
+        Service {
             provider: self.clone(),
             coins: std::sync::Arc::new(crate::coin_store::CoinPurchases::with_stripe(
                 self.pool.clone(),
@@ -1099,7 +1124,43 @@ impl StripeProvider {
                 self.clone(),
                 std::sync::Arc::new(super::settlement::Host(self.pool.clone())),
             )),
-        };
+        }
+    }
+
+    /// Resume the original signed full loss with the verified booking outcome.
+    pub(crate) async fn apply_dispute_readback(
+        &self,
+        event: &str,
+        payout: (Uuid, RefundOutcome),
+    ) -> Result<(), Error> {
+        let merchant = self.merchant().ok_or(Error::Disabled)?;
+        match self
+            .readback_service()
+            .process_event(merchant, event, true, Some(&payout))
+            .await?
+        {
+            Delivery::Accepted {
+                outcome: Outcome::Applied,
+                ..
+            }
+            | Delivery::Replay {
+                outcome: Outcome::Applied,
+                ..
+            } => Ok(()),
+            _ => Err(Error::Unavailable),
+        }
+    }
+
+    /// Send authoritative cumulative refund readback through the same journal and
+    /// transaction as signed refunds. This event namespace is local only.
+    pub(crate) async fn apply_refund_readback(
+        &self,
+        capture: RefundReadback,
+        refunded: i64,
+        refund: &crate::refund_policy::Refund,
+        outcome: RefundOutcome,
+    ) -> Result<(), Error> {
+        let merchant = self.merchant().ok_or(Error::Disabled)?;
         let effect = Effect {
             payment_intent: Some(capture.payment_intent),
             amount: Amount {
@@ -1118,7 +1179,11 @@ impl StripeProvider {
             kind: "charge.refunded".into(),
             effect: Some(effect),
         };
-        match service.ingest(merchant, &event, &digest).await? {
+        match self
+            .readback_service()
+            .ingest(merchant, &event, &digest)
+            .await?
+        {
             Delivery::Accepted { .. }
             | Delivery::Replay {
                 outcome: Outcome::Applied | Outcome::Ignored,

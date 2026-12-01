@@ -390,7 +390,10 @@ impl Dispatch {
         };
         let mut tagged = true;
         let mut may_post = send;
-        if self.stripe.is_some() {
+        let mut full_loss = None;
+        if let Some(stripe) = &self.stripe {
+            full_loss = stripe.full_loss_in(&mut tx, refund.order).await?;
+            may_post &= full_loss.is_none();
             // Preserve the exact POST for attempts created before tagging was
             // introduced. An expired key authorizes only provider reads.
             let attempted: Option<(bool, bool)> = sqlx::query_as(
@@ -434,10 +437,10 @@ impl Dispatch {
                     .await
                 {
                     Ok(outcome) => outcome,
-                    Err(_) => return self.recover_stripe(stripe, refund, tagged).await,
+                    Err(_) => return self.recover_stripe(stripe, refund, tagged, None).await,
                 }
             }
-            Some(stripe) => return self.recover_stripe(stripe, refund, tagged).await,
+            Some(stripe) => return self.recover_stripe(stripe, refund, tagged, full_loss).await,
             None if send => RefundOutcome::Paid(crate::TestProvider::refund_reference(
                 refund.intent,
                 &refund.amount,
@@ -452,6 +455,7 @@ impl Dispatch {
         stripe: &StripeProvider,
         refund: &Refund,
         tagged: bool,
+        full_loss: Option<String>,
     ) -> Result<(), Error> {
         let capture: RefundReadback = sqlx::query_as(
             "SELECT c.capture_id,c.payment_intent,c.minor_units AS principal
@@ -471,33 +475,55 @@ impl Dispatch {
         .fetch_optional(&self.pool)
         .await?
         .ok_or(Error::Unavailable)?;
-        let (refunded, outcome) = stripe.read_refund(&capture, refund, tagged).await?;
-        let payout_minor = if matches!(outcome, RefundOutcome::Paid(_)) {
-            refund.amount.minor_units
-        } else {
-            0
+        // Select the loss before listing refunds so absence is observed after
+        // Stripe has declared the full loss, including after an in-flight POST.
+        let full_loss = match full_loss {
+            Some(id) => Some(id),
+            None => {
+                stripe
+                    .full_loss_in(&mut *self.pool.acquire().await?, refund.order)
+                    .await?
+            }
         };
-        // Readback includes every successful refund on the capture. Settle the
-        // booking through the reversal journal when it also proves another loss.
-        if refunded == capture.principal || refunded > payout_minor {
+        let (refunded, outcome) = stripe.read_refund(&capture, refund, tagged).await?;
+        let outcome = if let Some(loss) = full_loss {
+            let outcome = match outcome {
+                Some(paid @ RefundOutcome::Paid(_)) => paid,
+                _ => RefundOutcome::Superseded(loss.clone()),
+            };
+            stripe
+                .apply_dispute_readback(&loss, (refund.request_id, outcome.clone()))
+                .await?;
+            outcome
+        } else {
+            let outcome = outcome.ok_or(Error::Unavailable)?;
+            let payout_minor = if matches!(outcome, RefundOutcome::Paid(_)) {
+                refund.amount.minor_units
+            } else {
+                0
+            };
+            // Readback includes every successful refund on the capture. Settle the
+            // booking through the reversal journal when it also proves another loss.
+            if refunded < capture.principal && refunded <= payout_minor {
+                return self.finish(refund, outcome).await;
+            }
             stripe
                 .apply_refund_readback(capture, refunded, refund, outcome.clone())
                 .await?;
-            // A replay may have been acknowledged after another delivery
-            // settled the order. The booking still needs a durable disposition.
-            if refund.coins == 0 {
-                return self.finish(refund, outcome).await;
-            }
-            let mut connection = self.pool.acquire().await?;
-            if payout_in(&mut connection, refund.request_id)
-                .await?
-                .is_none()
-            {
-                return Err(Error::Unavailable);
-            }
-            return Ok(());
+            outcome
+        };
+
+        // A replay may have acknowledged an already-applied loss. Pre-credit
+        // bookings need a disposition, and credited bookings must already be
+        // settled in the reversal transaction before the job can finish.
+        if refund.coins == 0 {
+            return self.finish(refund, outcome).await;
         }
-        self.finish(refund, outcome).await
+        let mut connection = self.pool.acquire().await?;
+        payout_in(&mut connection, refund.request_id)
+            .await?
+            .map(|_| ())
+            .ok_or(Error::Unavailable)
     }
 
     async fn finish(&self, refund: &Refund, outcome: RefundOutcome) -> Result<(), Error> {
@@ -609,7 +635,13 @@ async fn settle_pre_credit_in(
             (reference, "superseded", "coin_purchase.refund_superseded")
         }
     };
-    if disposition != "refused" {
+    // The native loss path already fenced an uncredited order for review.
+    let charged_back: bool =
+        sqlx::query_scalar("SELECT state='chargeback' FROM payment_intents WHERE id=$1")
+            .bind(refund.intent)
+            .fetch_one(&mut *tx)
+            .await?;
+    if disposition != "refused" && !charged_back {
         let updated = sqlx::query(
             "UPDATE coin_purchase_orders SET state='refunded',review_required=false,
                  code='COIN_ORDER_REFUNDED_BEFORE_CREDIT',revision=revision+1,updated_at=now()
@@ -642,7 +674,7 @@ async fn settle_pre_credit_in(
         .bind(purchase.coins)
         .execute(&mut *tx)
         .await?;
-    } else {
+    } else if !charged_back {
         sqlx::query(
             "UPDATE coin_purchase_orders SET code=$2,revision=revision+1,updated_at=now()
              WHERE id=$1 AND code=$3",

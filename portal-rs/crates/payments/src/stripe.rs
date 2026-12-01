@@ -506,12 +506,13 @@ impl StripeProvider {
     /// Read the authenticated refund list for the captured charge. An
     /// untagged historical request is attributable only by its original
     /// idempotent POST, so a matching amount leaves that booking unresolved.
+    /// A complete, unambiguous list can show that the booking has no refund.
     pub(crate) async fn read_refund(
         &self,
         capture: &RefundReadback,
         refund: &crate::refund_policy::Refund,
         tagged: bool,
-    ) -> Result<(i64, RefundOutcome), Error> {
+    ) -> Result<(i64, Option<RefundOutcome>), Error> {
         let merchant = self.merchant().ok_or(Error::Disabled)?;
         self.verify_merchant(merchant).await?;
         #[derive(Deserialize)]
@@ -586,15 +587,18 @@ impl StripeProvider {
                 let full = succeeded == capture.principal;
                 let outcome = match (own, ambiguous, last_success) {
                     (Some(RefundOutcome::Refused(reference)), _, _) if full => {
-                        RefundOutcome::Superseded(reference)
+                        Some(RefundOutcome::Superseded(reference))
                     }
-                    (Some(outcome), _, _) => outcome,
-                    (None, false, Some(reference)) if full => RefundOutcome::Superseded(reference),
+                    (Some(outcome), _, _) => Some(outcome),
+                    (None, false, Some(reference)) if full => {
+                        Some(RefundOutcome::Superseded(reference))
+                    }
                     (None, false, Some(reference))
                         if succeeded > capture.principal - refund.amount.minor_units =>
                     {
-                        RefundOutcome::Refused(reference)
+                        Some(RefundOutcome::Refused(reference))
                     }
+                    (None, false, _) => None,
                     _ => return Err(Error::Unavailable),
                 };
                 return Ok((succeeded, outcome));

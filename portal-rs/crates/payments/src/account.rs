@@ -472,4 +472,4 @@ async fn receipt(
 
 #[cfg(test)]
 #[path = "account_tests.rs"]
-mod tests;
+pub(crate) mod tests;

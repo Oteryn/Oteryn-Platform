@@ -153,7 +153,10 @@ async fn login(
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
-async fn cookie(pool: &PgPool, account: Uuid) -> Result<String, Box<dyn std::error::Error>> {
+pub(crate) async fn cookie(
+    pool: &PgPool,
+    account: Uuid,
+) -> Result<String, Box<dyn std::error::Error>> {
     sqlx::query("INSERT INTO accounts(id,email,password_hash,status,email_verified_at,locale) VALUES($1,$1::text||'@example.invalid','test','active',clock_timestamp(),'en') ON CONFLICT (id) DO NOTHING")
         .bind(account)
         .execute(pool)
