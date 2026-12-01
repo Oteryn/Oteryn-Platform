@@ -60,10 +60,11 @@ pub(crate) async fn recovery_deadline(
 ) -> Result<(MaturityBalance, OffsetDateTime), Error> {
     let as_of = maturity::clock(db).await?;
     let balance = maturity::balance_at(db, account, Some(as_of)).await?;
+    if amount.is_some_and(|amount| amount > balance.available) {
+        return Err(Refusal::InsufficientFunds.into());
+    }
     let mut deadline = until;
-    if let Some(amount) =
-        amount.filter(|amount| *amount > balance.transferable && *amount <= balance.available)
-    {
+    if let Some(amount) = amount.filter(|amount| *amount > balance.transferable) {
         let matures_at: OffsetDateTime = sqlx::query_scalar(
             "SELECT matures_at FROM (
                  SELECT matures_at,sum(remaining) OVER (ORDER BY matures_at) AS running
@@ -91,9 +92,6 @@ pub(crate) async fn check_browser_transfer(
         && coin_maturity
     {
         let (balance, eligible_at) = recovery_deadline(db, sender, Some(amount), *until).await?;
-        if amount > balance.available {
-            return Err(Refusal::InsufficientFunds.into());
-        }
         if amount > balance.transferable {
             return Err(Refusal::CoinsPendingMaturity {
                 transferable: balance.transferable,

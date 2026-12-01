@@ -13,8 +13,12 @@ fn player_spend_paths_check_the_locked_payer() {
         if debit.is_none() && !purchase_adjustment {
             continue;
         }
+        let own_use_reservation = function == "reserve_in";
+        if own_use_reservation {
+            assert!(part.contains("check_provider_loss("), "{function}");
+        }
         let check = part
-            .find(if purchase_adjustment {
+            .find(if purchase_adjustment || own_use_reservation {
                 "check_spendable_balance_in("
             } else {
                 "check_payer_in("
@@ -42,7 +46,7 @@ fn player_spend_paths_check_the_locked_payer() {
         .nth(1)
         .and_then(|body| body.split("async fn ").next())
         .unwrap_or_default();
-    assert!(reserve.contains("self.reserve_in(&mut tx, key, account, amount)"));
+    assert!(reserve.contains("self.reserve_offer(key, account, amount, None)"));
     let offer = ledger
         .split("async fn reserve_offer(")
         .nth(1)
