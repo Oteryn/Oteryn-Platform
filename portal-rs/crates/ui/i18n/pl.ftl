@@ -486,9 +486,10 @@ staff-action-reason = Powód działania
 staff-action-reason-invalid = Wybierz zatwierdzony powód.
 error-409-title = Konflikt zmian
 error-409-description = Rekord został zmieniony lub działanie jest sprzeczne z jego bieżącym stanem.
+error-409-ticket-title = Konflikt zmian
 error-409-open-form = Otwórz aktualny formularz
-error-409-stale-description = Formularz jest nieaktualny. Otwórz bieżącą stronę i spróbuj ponownie.
-error-409-ticket-state-description = Ta czynność jest niedostępna w obecnym stanie zgłoszenia.
+error-409-stale-description = Ten formularz jest nieaktualny.
+error-409-ticket-state-description = Ta akcja jest niedostępna w bieżącym stanie zgłoszenia.
 
 panel-identity-profile = Profil konta
 panel-identity-mfa = Uwierzytelnianie dwuskładnikowe

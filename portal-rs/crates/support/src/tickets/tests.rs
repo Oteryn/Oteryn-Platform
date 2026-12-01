@@ -2,7 +2,7 @@ use super::*;
 use axum::{
     body::{Body, to_bytes},
     extract::ConnectInfo,
-    http::{Request, StatusCode},
+    http::{Request, StatusCode, header},
 };
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
@@ -708,30 +708,63 @@ async fn postgres_player_reply_conflicts_render_localized_recovery() -> TestResu
         return Ok(());
     };
     let tickets = db.tickets(10)?;
-    let app = router(tickets.clone(), "http://localhost:3000").layer(
-        axum::middleware::from_fn_with_state(
+    let player_origin = "http://localhost:3000";
+    let staff_host = "staff.test";
+    let staff_origin = "https://staff.test";
+    let staff_account = db.account("en").await?;
+    let (staff_cookie, staff_csrf) = db.cookie(staff_account).await?;
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='support'",
+    )
+    .bind(staff_account)
+    .execute(&db.pool)
+    .await?;
+    let identity = oteryn_admin::web::PortalIdentity::configured_from(db.pool.clone(), &|key| {
+        (key == "OTERYN_MFA_KEY").then(|| Uuid::now_v7().simple().to_string().repeat(2))
+    });
+    let app = router(tickets.clone(), player_origin)
+        .merge(staff_router(
+            tickets.clone(),
+            oteryn_admin::web::PanelConfig {
+                admin_panel: true,
+                host: staff_host.into(),
+            },
+            identity.clone(),
+            identity,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
             oteryn_web::chrome::Shell {
                 registry: oteryn_ui::Registry::default(),
                 sessions: oteryn_web::session::SessionLayer::new(db.pool.clone()),
             },
             oteryn_web::chrome::middleware,
-        ),
+        ));
+    let off = router(
+        Tickets {
+            enabled: false,
+            ..tickets.clone()
+        },
+        player_origin,
     );
     let outsider = db.account("en").await?;
     let (outsider_cookie, outsider_csrf) = db.cookie(outsider).await?;
     let peer = ConnectInfo("127.0.0.1:3210".parse::<std::net::SocketAddr>()?);
-    for (language, stale_description, label, state_description) in [
+    for (language, other, heading, stale_description, label, state_description) in [
         (
             "en",
-            "The form is out of date. Open the current page and try again.",
-            "Open current form",
-            "This action is unavailable in the current ticket state.",
+            "pl",
+            "Update conflict",
+            "This form is out of date.",
+            "Open the latest form",
+            "This action is unavailable in the ticket’s current state.",
         ),
         (
             "pl",
-            "Formularz jest nieaktualny. Otwórz bieżącą stronę i spróbuj ponownie.",
+            "en",
+            "Konflikt zmian",
+            "Ten formularz jest nieaktualny.",
             "Otwórz aktualny formularz",
-            "Ta czynność jest niedostępna w obecnym stanie zgłoszenia.",
+            "Ta akcja jest niedostępna w bieżącym stanie zgłoszenia.",
         ),
     ] {
         let owner = db.account(language).await?;
@@ -759,17 +792,50 @@ async fn postgres_player_reply_conflicts_render_localized_recovery() -> TestResu
             )
             .await?;
         let path = format!("/{language}/support/tickets/{}", ticket.id);
+        let staff_path = format!("/{language}/admin/support/tickets/{}", ticket.id);
         let reply = |cookie: &str, csrf: &str, version, body| {
             Request::post(format!("{path}/reply"))
-                .header("cookie", cookie)
-                .header("origin", "http://localhost:3000")
-                .header("accept", "text/html")
-                .header("content-type", "application/x-www-form-urlencoded")
+                .header(header::COOKIE, cookie)
+                .header(header::ORIGIN, player_origin)
+                .header(header::ACCEPT, "text/html;q=1, application/json;q=0.1")
+                .header(header::ACCEPT_LANGUAGE, other)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                 .extension(peer)
                 .body(Body::from(format!(
                     "_csrf={csrf}&lock_version={version}&body={body}"
                 )))
         };
+        let staff_reply = |csrf: &str, version, body| {
+            Request::post(format!("{staff_path}/reply"))
+                .header(header::HOST, staff_host)
+                .header(header::COOKIE, &staff_cookie)
+                .header(header::ORIGIN, staff_origin)
+                .header(header::ACCEPT, "text/html;q=1, application/json;q=0.1")
+                .header(header::ACCEPT_LANGUAGE, other)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .extension(peer)
+                .body(Body::from(format!(
+                    "_csrf={csrf}&lock_version={version}&body={body}&reason=Reviewed"
+                )))
+        };
+        for request in [
+            reply(&cookie, &csrf, current.lock_version, "Disabled")?,
+            staff_reply(&staff_csrf, current.lock_version, "Disabled")?,
+        ] {
+            assert_eq!(
+                off.clone().oneshot(request).await?.status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        for request in [
+            reply(&cookie, "invalid", current.lock_version, "No CSRF")?,
+            staff_reply("invalid", current.lock_version, "No CSRF")?,
+        ] {
+            assert_eq!(
+                app.clone().oneshot(request).await?.status(),
+                StatusCode::FORBIDDEN
+            );
+        }
         let response = app
             .clone()
             .oneshot(reply(
@@ -783,35 +849,68 @@ async fn postgres_player_reply_conflicts_render_localized_recovery() -> TestResu
         let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
         assert!(!html.contains(&format!("href=\"{path}\"")));
 
-        let response = app
-            .clone()
-            .oneshot(reply(&cookie, &csrf, ticket.lock_version, "Stale")?)
-            .await?;
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
-        assert!(
-            html.contains(&format!("href=\"{path}\">{label}</a>")),
-            "missing named {language} recovery link"
-        );
-        assert!(
-            html.contains(stale_description),
-            "missing {language} stale-form explanation"
-        );
+        for (request, recovery, host, session) in [
+            (
+                reply(&cookie, &csrf, ticket.lock_version, "Stale")?,
+                &path,
+                "localhost:3000",
+                &cookie,
+            ),
+            (
+                staff_reply(&staff_csrf, ticket.lock_version, "Stale")?,
+                &staff_path,
+                staff_host,
+                &staff_cookie,
+            ),
+        ] {
+            let response = app.clone().oneshot(request).await?;
+            assert_eq!(response.status(), StatusCode::CONFLICT, "{recovery}");
+            assert_eq!(
+                response.headers().get(header::CONTENT_LANGUAGE),
+                Some(&header::HeaderValue::from_static(language)),
+                "{recovery}"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get_all(header::CONTENT_LANGUAGE)
+                    .iter()
+                    .count(),
+                1
+            );
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "text/html; charset=utf-8"
+            );
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+            assert!(html.contains(&format!("<html lang=\"{language}\"")));
+            assert!(html.contains(&format!("<h1>{heading}</h1>")));
+            assert!(
+                html.contains(&format!("href=\"{recovery}\">{label}</a>")),
+                "missing named {language} recovery link"
+            );
+            assert!(
+                html.contains(&format!("<p>{stale_description}</p>")),
+                "missing {language} stale-form explanation"
+            );
 
-        let response = app
-            .clone()
-            .oneshot(
-                Request::get(&path)
-                    .header("cookie", &cookie)
-                    .body(Body::empty())?,
-            )
-            .await?;
-        assert_eq!(response.status(), StatusCode::OK);
-        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
-        assert!(html.contains(&format!(
-            "name=\"lock_version\" value=\"{}\"",
-            current.lock_version
-        )));
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(recovery)
+                        .header(header::HOST, host)
+                        .header(header::COOKIE, session)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+            assert!(html.contains(&format!(
+                "name=\"lock_version\" value=\"{}\"",
+                current.lock_version
+            )));
+        }
 
         let response = app
             .clone()
@@ -824,25 +923,56 @@ async fn postgres_player_reply_conflicts_render_localized_recovery() -> TestResu
             .oneshot(reply(&cookie, &csrf, current.lock_version + 1, "Blocked")?)
             .await?;
         assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response.headers()[header::CONTENT_LANGUAGE], language);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        assert!(html.contains(&format!("<h1>{heading}</h1>")));
         assert!(
-            html.contains(state_description),
+            html.contains(&format!("<p>{state_description}</p>")),
             "missing {language} ticket-state explanation"
         );
         assert!(!html.contains(stale_description));
+        assert!(!html.contains(label));
         assert!(!html.contains(&format!("href=\"{path}\"")));
 
+        let staff_retry = || staff_reply(&staff_csrf, current.lock_version + 1, "Staff reply");
+        let reply_saved = app.clone().oneshot(staff_retry()?).await?;
+        assert_eq!(reply_saved.status(), StatusCode::FOUND);
+        assert_eq!(reply_saved.headers()[header::LOCATION], staff_path);
+        let replay = app.clone().oneshot(staff_retry()?).await?;
+        assert_eq!(replay.status(), StatusCode::CONFLICT);
+        assert_eq!(replay.headers()[header::CONTENT_LANGUAGE], language);
+
         let (saved, messages) = tickets.show(owner, false, ticket.id).await?;
-        assert_eq!(saved.lock_version, current.lock_version + 1);
+        assert_eq!(saved.lock_version, current.lock_version + 2);
         assert_eq!(
             messages
                 .iter()
                 .map(|message| message.body.as_str())
                 .collect::<Vec<_>>(),
-            ["Original message", "Recovered"]
+            ["Original message", "Recovered", "Staff reply"]
         );
     }
     db.finish().await
+}
+
+#[test]
+fn ticket_navigation_follows_support_flag() {
+    let enabled = std::env::var("OTERYN_SUPPORT_TICKETS").as_deref() == Ok("true");
+    let mut registry = oteryn_ui::Registry::default();
+    crate::navigation::register(&mut registry);
+    for language in ["en", "pl"] {
+        let account = oteryn_ui::Account::SignedIn {
+            csrf: String::new(),
+            passkeys_eligible: false,
+        };
+        let chrome = registry.chrome(language, &format!("/{language}/account"), account);
+        assert_eq!(
+            chrome.link("tickets").map(|link| link.url.clone()),
+            enabled.then(|| format!("/{language}/support/tickets"))
+        );
+        assert!(chrome.link("sanctions").is_some());
+    }
 }
 
 #[test]

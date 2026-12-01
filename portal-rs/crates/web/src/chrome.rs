@@ -217,13 +217,9 @@ pub async fn with_chrome(
                 (
                     axum::http::StatusCode::CONFLICT,
                     Some(TicketConflict::StaleVersion { recovery_path }),
-                ) => oteryn_ui::stale_form(&chrome, recovery_path),
+                ) => oteryn_ui::ticket_conflict(&chrome, Some(recovery_path)),
                 (axum::http::StatusCode::CONFLICT, Some(TicketConflict::State)) => {
-                    oteryn_ui::error_with_message(
-                        &chrome,
-                        status,
-                        &chrome.text("error-409-ticket-state-description"),
-                    )
+                    oteryn_ui::ticket_conflict(&chrome, None)
                 }
                 _ => oteryn_ui::error(&chrome, status),
             };
@@ -250,6 +246,12 @@ pub async fn with_chrome(
                 for value in response.headers().get_all(&name) {
                     replacement.headers_mut().append(&name, value.clone());
                 }
+            }
+            if status == axum::http::StatusCode::CONFLICT && ticket_conflict.is_some() {
+                replacement.headers_mut().insert(
+                    header::CONTENT_LANGUAGE,
+                    header::HeaderValue::from_static(lang),
+                );
             }
             for (name, value) in [
                 ("content-security-policy", PORTAL_CONTENT_SECURITY_POLICY),

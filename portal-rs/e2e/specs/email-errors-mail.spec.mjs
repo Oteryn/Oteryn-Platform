@@ -356,6 +356,9 @@ supportTest.describe('support email and ticket errors', () => {
     for (const [browserPage, path] of [[page, ticket], [localizedStaff, staffTicket]]) {
       const form = browserPage.locator(replySelector);
       await expect(form).toHaveAttribute('action', `${path}/reply`);
+      if (browserPage === localizedStaff) {
+        await form.locator('[name=reason]').fill('Reviewed support ticket');
+      }
       localizedForms.push({ browserPage, path, fields: await form.evaluate(
         element => Object.fromEntries(new FormData(element)),
       ) });
