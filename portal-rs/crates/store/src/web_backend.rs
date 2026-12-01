@@ -44,6 +44,7 @@ pub trait TopUps: Send + Sync {
 
 /// Purchase adapter uses the public T29 API, preserving its transactional decisions.
 pub trait Buy: Send + Sync {
+    /// An exact decision is account-bound. A fresh decision requires current target access.
     fn buy<'a>(&'a self, bytes: Vec<u8>, access: &'a dyn Access) -> FutureResult<'a, Vec<u8>>;
     fn authority(&self) -> &str;
     fn allows_browser_offer(&self, _offer: &Offer) -> bool {

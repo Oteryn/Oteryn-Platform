@@ -683,6 +683,67 @@ async fn configured_purchase(case: CheckoutCase) -> TestResult {
             assert_eq!(orders, 1);
             assert_eq!(domain.wallet.balance(buyer).await?.available, 25);
         }
+        if offered && case == CheckoutCase::Flags {
+            // The purchase has committed. Simulate a lost redirect and an expired feed.
+            sqlx::query(
+                "UPDATE account_character_feed SET complete_through=complete_through-30 WHERE id=1",
+            )
+            .execute(&db.pool)
+            .await?;
+            let retry = app
+                .clone()
+                .oneshot(post_request("/en/shop", &cookie, form.clone())?)
+                .await?;
+            assert_eq!(retry.status(), StatusCode::SEE_OTHER);
+            assert_eq!(retry.headers()[header::LOCATION], "/en/shop/history");
+
+            sqlx::query(
+                "UPDATE account_character_feed SET complete_through=observed_at WHERE id=1",
+            )
+            .execute(&db.pool)
+            .await?;
+            sqlx::query("DELETE FROM account_characters WHERE account_id=$1")
+                .bind(buyer)
+                .execute(&db.pool)
+                .await?;
+            let (other_cookie, other_csrf) = session(&db.pool, other).await?;
+            for (cookie, body, expected) in [
+                (&cookie, form.clone(), StatusCode::SEE_OTHER),
+                (
+                    &cookie,
+                    form.replace(&operation.to_string(), &Uuid::now_v7().to_string()),
+                    StatusCode::FORBIDDEN,
+                ),
+                (
+                    &cookie,
+                    form.replace("price=25", "price=26"),
+                    StatusCode::CONFLICT,
+                ),
+                (
+                    &other_cookie,
+                    form.replace(&csrf, &other_csrf),
+                    StatusCode::FORBIDDEN,
+                ),
+                (
+                    &cookie,
+                    form.replace(&csrf, "invalid"),
+                    StatusCode::FORBIDDEN,
+                ),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(post_request("/en/shop", cookie, body)?)
+                    .await?;
+                assert_eq!(response.status(), expected);
+            }
+            assert_eq!(domain.wallet.balance(buyer).await?.available, 25);
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM store_orders")
+                    .fetch_one(&db.pool)
+                    .await?,
+                1
+            );
+        }
     }
     db.close().await
 }

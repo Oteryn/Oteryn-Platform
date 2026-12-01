@@ -374,20 +374,34 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             PurchaseChannel::Native(proof) => Some(proof),
             _ => None,
         };
-        if let Some(row)=sqlx::query("SELECT account_id,request_bytes,answer_bytes,result FROM store_purchase_requests WHERE purchase_request_id=$1").bind(key).fetch_optional(&mut *tx).await? {
-            if matches!(channel, PurchaseChannel::Browser(_)) && row.try_get::<Uuid,_>("account_id")? != account {
+        if let Some(row) = sqlx::query(
+            "SELECT account_id,request_bytes,answer_bytes,result
+             FROM store_purchase_requests WHERE purchase_request_id=$1",
+        )
+        .bind(key)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            if matches!(channel, PurchaseChannel::Browser(_))
+                && row.try_get::<Uuid, _>("account_id")? != account
+            {
                 return Err(Error::Unauthorized.into());
             }
-            if row.try_get::<Vec<u8>,_>("request_bytes")? != raw {
+            if row.try_get::<Vec<u8>, _>("request_bytes")? != raw {
                 tracing::warn!("products_entitlements.store_purchase_request_conflict");
                 return Err(Error::Conflict.into());
             }
             if let Some(proof) = native
-                && !can_read_decision(&mut tx, proof, row.try_get::<String,_>("result")? == "ACCEPTED").await?
+                && !can_read_decision(
+                    &mut tx,
+                    proof,
+                    row.try_get::<String, _>("result")? == "ACCEPTED",
+                )
+                .await?
             {
                 return Err(Error::Unauthorized.into());
             }
-            let answer=row.try_get("answer_bytes")?;
+            let answer = row.try_get("answer_bytes")?;
             tx.commit().await?;
             return Ok(answer);
         }
@@ -861,7 +875,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                 let kind = match entry.kind.as_str() {
                     "store_purchase" => "STORE_PURCHASE",
                     "top_up" => "COIN_PACKAGE_CREDIT",
-                    "adjustment" => {
+                    "adjustment" if entry.available_delta < 0 => {
                         let reversed: bool = sqlx::query_scalar(
                             "SELECT EXISTS (
                                 SELECT FROM coin_purchase_reversals
@@ -899,6 +913,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                             "OPERATOR_ADJUSTMENT"
                         }
                     }
+                    "adjustment" => "OPERATOR_ADJUSTMENT",
                     "reserve" | "release" | "capture" => {
                         let bazaar: bool = sqlx::query_scalar(
                             "SELECT COALESCE(reason='Bazaar authority v1'
