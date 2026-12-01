@@ -25,10 +25,17 @@ pub fn configured_router(pool: PgPool) -> Router {
     let Ok(mfa) = oteryn_identity::mfa::Mfa::configured(pool.clone()) else {
         return Router::new();
     };
-    let mail_ready = matches!(
-        Worker::configured(pool.clone()),
-        Ok(Some(worker)) if worker.service.ready()
-    );
+    // Split-host staging exports the worker's origin before overriding the HTTP
+    // origin. The worker compares link origins verbatim. An unset override
+    // preserves the shared-origin configuration.
+    let worker_origin = std::env::var_os("OTERYN_ADMIN_ACCOUNT_EMAIL_WORKER_ORIGIN");
+    let mail_ready = worker_origin
+        .as_deref()
+        .is_none_or(|worker_origin| worker_origin == std::ffi::OsStr::new(&origin))
+        && matches!(
+            Worker::configured(pool.clone()),
+            Ok(Some(worker)) if worker.service.ready()
+        );
     router(
         Service {
             pool,

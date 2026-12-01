@@ -488,3 +488,252 @@ async fn postgres_email_change_without_delivery_preserves_recovery_key_and_sessi
     db.close().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn postgres_player_email_posts_require_worker_origin() -> TestResult {
+    const CHILD: &str = "OTERYN_TEST_PLAYER_EMAIL_WORKER";
+    const PUBLIC: &str = "https://portal.example.invalid";
+    const LOOPBACK: &str = "https://127.0.0.1:8443";
+    let mode = match std::env::var(CHILD) {
+        Ok(mode) => mode,
+        Err(_) => {
+            for (mode, worker, flag) in [
+                ("split", LOOPBACK, "true"),
+                ("shared", PUBLIC, "true"),
+                ("off", LOOPBACK, "false"),
+            ] {
+                let output = std::process::Command::new(std::env::current_exe()?)
+                    .args(["--exact", "email_change_http::tests::postgres_player_email_posts_require_worker_origin", "--nocapture"])
+                    .env(CHILD, mode)
+                    .env("OTERYN_ACCOUNT_EMAIL_CHANGE", flag)
+                    .env("OTERYN_PUBLIC_ORIGIN", PUBLIC)
+                    .env("OTERYN_ADMIN_ACCOUNT_EMAIL_WORKER_ORIGIN", worker)
+                    .env("OTERYN_ADMIN_ACCOUNT_SECURITY_EDITS_ENABLED", "false")
+                    .env("OTERYN_MFA_KEY", "19".repeat(32))
+                    .env("OTERYN_SMTP_HOST", "smtp.example.invalid")
+                    .env("OTERYN_SMTP_USERNAME", "fixture")
+                    .env("OTERYN_SMTP_PASSWORD", "fixture")
+                    .env("OTERYN_SMTP_FROM", "sender@example.invalid")
+                    .env("OTERYN_SMTP_TLS_MODE", "starttls")
+                    .env("OTERYN_SMTP_PORT", "587")
+                    .output()?;
+                assert!(
+                    output.status.success(),
+                    "{mode}: {}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return Ok(());
+        }
+    };
+    if mode == "off" {
+        let app = configured_router(oteryn_db::lazy_pool(
+            "postgres://portal@127.0.0.1:1/unreachable",
+        )?);
+        assert!(!app.has_routes());
+        for locale in ["pl", "en"] {
+            assert!(
+                oteryn_identity::navigation::overview_actions(locale, false, false)
+                    .iter()
+                    .all(|link| link.section != "account-email-change")
+            );
+            for route in ["account/security/email", "email-change/recover"] {
+                for method in ["GET", "POST"] {
+                    let path = format!("/{locale}/{route}");
+                    assert_eq!(
+                        app.clone()
+                            .oneshot(req(method, &path, "", "")?)
+                            .await?
+                            .status(),
+                        StatusCode::NOT_FOUND
+                    );
+                }
+            }
+        }
+        return Ok(());
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let app = configured_router(db.pool.clone());
+    let password_hash = oteryn_identity::password::hash("test-password")?;
+    let recovery_proof = "abcdef123456";
+    let recovery_hash =
+        oteryn_identity::password::hash(&oteryn_identity::recovery_key::normalize(recovery_proof))?;
+    let mfa = oteryn_identity::mfa::Mfa::configured(db.pool.clone())?;
+    let secret = [3; 20];
+    let totp = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret.to_vec())?;
+
+    for locale in ["pl", "en"] {
+        for flow in ["primary", "backup", "assisted", "recovery"] {
+            let old = format!("{locale}-{flow}@example.invalid");
+            let new = format!("{locale}-{flow}-new@example.invalid");
+            let id: Uuid = sqlx::query_scalar(
+                "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+                 VALUES($1,$2,'active',$3,now()) RETURNING id",
+            )
+            .bind(&old)
+            .bind(&password_hash)
+            .bind(locale)
+            .fetch_one(&db.pool)
+            .await?;
+            let recovery = flow == "recovery";
+            let assisted = flow == "assisted";
+            if assisted {
+                sqlx::query(
+                    "INSERT INTO account_email_changes(account_id,kind,old_email,new_email,
+                         confirmation_hash,revert_hash,immediate,apply_after,expires_at,revert_until,initiated_by_staff)
+                     VALUES($1,'primary',$2,$3,sha256(convert_to($2,'UTF8')),sha256(convert_to($3,'UTF8')),
+                         false,now()+interval '7 days',now()+interval '8 days',now()+interval '30 days',true)",
+                ).bind(id).bind(&old).bind(&new).execute(&db.pool).await?;
+            }
+            let proof = if recovery {
+                sqlx::query(
+                    "INSERT INTO account_recovery_keys(account_id,key_hash,confirmed_at)
+                     VALUES($1,$2,now())",
+                )
+                .bind(id)
+                .bind(&recovery_hash)
+                .execute(&db.pool)
+                .await?;
+                recovery_proof.to_owned()
+            } else {
+                assert!(
+                    mfa.enroll_with_secret(id, "test-password", secret)
+                        .await?
+                        .is_some()
+                );
+                sqlx::query("UPDATE account_mfa_totp SET confirmed=true WHERE account_id=$1")
+                    .bind(id)
+                    .execute(&db.pool)
+                    .await?;
+                totp.generate_current()?
+            };
+            let csrf = "c".repeat(64);
+            let signed_in = format!("{:x}", sha2::Sha256::digest(old.as_bytes()));
+            let guest = format!("{:x}", sha2::Sha256::digest(new.as_bytes()));
+            for (raw, account) in [(&signed_in, Some(id)), (&guest, None)] {
+                sqlx::query(
+                    "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+                     VALUES(sha256($1::bytea),$2,$3,'worker origin test',now()+interval '1 hour',now()+interval '1 day')",
+                ).bind(raw.as_bytes()).bind(account).bind(&csrf).execute(&db.pool).await?;
+            }
+            let (route, raw) = if recovery {
+                ("email-change/recover", guest)
+            } else {
+                ("account/security/email", signed_in)
+            };
+            let path = format!("/{locale}/{route}");
+            let cookie = format!("{}={raw}", session::COOKIE_NAME);
+            let peer = ConnectInfo(SocketAddr::from((
+                [192, 0, 2, if locale == "pl" { 44 } else { 45 }],
+                1234,
+            )));
+            let post = |csrf: &str, proof: &str| -> Result<_, Box<dyn std::error::Error>> {
+                let mut request = req(
+                    "POST",
+                    &path,
+                    &cookie,
+                    &format!(
+                        "_csrf={csrf}&current_email={old}&email={new}&email_confirmation={new}&current_password=test-password&proof={proof}{}",
+                        if flow == "backup" { "&backup=true" } else { "" }
+                    ),
+                )?;
+                request.extensions_mut().insert(peer);
+                request
+                    .headers_mut()
+                    .insert(header::ORIGIN, header::HeaderValue::from_static(PUBLIC));
+                Ok(request)
+            };
+            let state = || {
+                sqlx::query_as::<_, (i64, i64, i64, bool, bool)>(
+                "SELECT
+                    (SELECT count(*) FROM account_email_changes WHERE account_id=$1 AND cancelled_at IS NULL),
+                    (SELECT count(*) FROM account_email_changes WHERE account_id=$1 AND owner_approved_at IS NOT NULL),
+                    (SELECT count(*) FROM account_email_change_mail m
+                        JOIN account_email_changes c ON c.id=m.change_id WHERE c.account_id=$1),
+                    EXISTS(SELECT FROM web_sessions WHERE account_id=$1),
+                    EXISTS(SELECT FROM account_recovery_keys WHERE account_id=$1 AND used_at IS NOT NULL)
+                    OR EXISTS(SELECT FROM account_mfa_totp WHERE account_id=$1 AND last_step>=0)",
+            ).bind(id).fetch_one(&db.pool)
+            };
+            let before = (i64::from(assisted), 0, 0, true, false);
+            assert_eq!(
+                app.clone().oneshot(post("", &proof)?).await?.status(),
+                StatusCode::FORBIDDEN
+            );
+            if mode == "shared" {
+                assert_eq!(
+                    app.clone()
+                        .oneshot(post(&csrf, "bad-proof")?)
+                        .await?
+                        .status(),
+                    StatusCode::FOUND
+                );
+                assert_eq!(state().await?, before, "{locale} {flow} bad proof");
+            }
+            let response = app.clone().oneshot(post(&csrf, &proof)?).await?;
+            if mode == "split" {
+                assert_eq!(
+                    response.status(),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{locale} {flow}"
+                );
+                assert_eq!(state().await?, before, "{locale} {flow}");
+            } else {
+                assert_eq!(response.status(), StatusCode::FOUND, "{locale} {flow}");
+                let committed = (1, i64::from(assisted), 2, !recovery, true);
+                assert_eq!(state().await?, committed, "{locale} {flow}");
+                assert_eq!(
+                    app.clone().oneshot(post(&csrf, &proof)?).await?.status(),
+                    StatusCode::FOUND
+                );
+                assert_eq!(state().await?, committed, "{locale} {flow} replay");
+            }
+        }
+    }
+    if mode == "shared" {
+        let mut worker = Worker::configured(db.pool.clone())?.ok_or("worker disabled")?;
+        let sender = Arc::new(oteryn_notify::CaptureSender::default());
+        worker.sender = sender.clone();
+        // A worker started with the staging loopback origin must preserve queued links.
+        worker.service.origin = LOOPBACK.into();
+        worker.tick().await?;
+        assert!(
+            sender
+                .emails
+                .lock()
+                .map_err(|_| "capture poisoned")?
+                .is_empty()
+        );
+        assert_eq!(
+            sqlx::query(
+                "UPDATE account_email_change_mail SET next_attempt_at=now()
+                         WHERE delivered_at IS NULL AND delivery_attempts=1 AND body<>''"
+            )
+            .execute(&db.pool)
+            .await?
+            .rows_affected(),
+            16
+        );
+        // Restart with the shared origin and retry the preserved rows.
+        let mut restarted = Worker::configured(db.pool.clone())?.ok_or("worker disabled")?;
+        restarted.sender = sender.clone();
+        restarted.tick().await?;
+        restarted.tick().await?;
+        let delivered: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM account_email_change_mail WHERE delivered_at IS NOT NULL AND body=''",
+        ).fetch_one(&db.pool).await?;
+        assert_eq!(delivered, 16);
+        let emails = sender.emails.lock().map_err(|_| "capture poisoned")?;
+        assert_eq!(emails.len(), 16);
+        for email in emails.iter() {
+            let locale = email.recipient.split('-').next().ok_or("missing locale")?;
+            assert_eq!(email.subject, super::text(locale, "title")?);
+            let (_, link) = email.text.rsplit_once("\n\n").ok_or("missing link")?;
+            assert!(link.starts_with(&format!("{PUBLIC}/email-change/")));
+        }
+    }
+    db.close().await
+}
