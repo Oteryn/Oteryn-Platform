@@ -94,6 +94,63 @@ impl Boundary for Local {
         })
     }
 }
+// Pause a restore disposition after its exclusive fence, before its actor and
+// RBAC locks. Observe the real caller waiting in PostgreSQL before continuing.
+async fn during_restore<T>(
+    pool: &PgPool,
+    restore_actor: Uuid,
+    check_rbac: bool,
+    call: impl Future<Output = T>,
+) -> std::result::Result<T, Box<dyn std::error::Error>> {
+    let mut restore = pool.begin().await?;
+    sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR UPDATE")
+        .execute(&mut *restore)
+        .await?;
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *restore)
+        .await?;
+    let wait = async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                 WHERE wait_event_type='Lock' AND $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(holder)
+            .fetch_one(pool)
+            .await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::pin!(call);
+    tokio::select! {
+        _ = &mut call => return Err("closure finished without waiting for restore".into()),
+        waiting = tokio::time::timeout(std::time::Duration::from_secs(2), wait) => waiting??,
+    }
+    sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR SHARE NOWAIT")
+        .bind(restore_actor)
+        .fetch_one(&mut *restore)
+        .await?;
+    if check_rbac {
+        let held: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory'
+                AND classid=0 AND objid=71010 AND objsubid=1 AND mode='ExclusiveLock'
+                AND granted AND $1=ANY(pg_blocking_pids(pid)))",
+        )
+        .bind(holder)
+        .fetch_one(&mut *restore)
+        .await?;
+        assert!(
+            !held,
+            "closure must wait for restore before taking the exclusive RBAC fence"
+        );
+    }
+    restore.commit().await?;
+    Ok(call.await)
+}
+
 fn boundary(settings: Settings, recovery: Arc<Recovery>) -> Arc<GameBoundary> {
     Arc::new(
         GameBoundary::new(
@@ -1184,11 +1241,24 @@ async fn postgres_production_factory_and_guarded_http_pull_read_signed_receipt()
         request
             .extensions_mut()
             .insert(VerifiedClient::from_verified_tls13_http11(identity.clone()));
-        assert_eq!(
-            app.clone().oneshot(request).await?.status(),
-            StatusCode::OK,
-            "{path}"
-        );
+        let call = app.clone().oneshot(request);
+        let response = if path.ends_with("/receipt") {
+            // Two authenticated deliveries race behind restore. Both acknowledge,
+            // and the later delivery must reread the immutable receipt.
+            let mut duplicate = raw_request(path, &body);
+            duplicate
+                .extensions_mut()
+                .insert(VerifiedClient::from_verified_tls13_http11(identity.clone()));
+            let (first, second) = during_restore(&db.pool, account, false, async {
+                tokio::join!(call, app.clone().oneshot(duplicate))
+            })
+            .await?;
+            assert_eq!(second?.status(), StatusCode::OK);
+            first?
+        } else {
+            call.await?
+        };
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
     }
     publish_empty_portfolio(&db, &b, &intent, now).await;
     let receipt = raw;
@@ -1202,9 +1272,51 @@ async fn postgres_production_factory_and_guarded_http_pull_read_signed_receipt()
     request
         .extensions_mut()
         .insert(VerifiedClient::from_verified_tls13_http11(identity));
-    assert_eq!(app.oneshot(request).await?.status(), StatusCode::OK);
+    let mut restore = db.pool.begin().await?;
+    sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR UPDATE")
+        .execute(&mut *restore)
+        .await?;
+    lock(&mut restore, account).await?.ok_or("test account")?;
+    let notice = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation)
+         VALUES ($1,'{}','00000000000000000003')",
+    )
+    .bind(notice)
+    .execute(&mut *restore)
+    .await?;
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        app.clone().oneshot(request),
+    )
+    .await??;
+    assert_eq!(response.status(), StatusCode::OK);
+    restore.commit().await?;
+    assert!(matches!(
+        b.read_lifecycle(&db.pool, &lifecycle_raw).await,
+        Err(Error::UnknownState)
+    ));
+    sqlx::query(
+        "UPDATE character_restore_notices SET acknowledged_at=now() WHERE restore_event_id=$1",
+    )
+    .bind(notice)
+    .execute(&db.pool)
+    .await?;
+    let (stored, queued): (Vec<u8>, i64) = sqlx::query_as(
+        "SELECT r.receipt,(SELECT count(*) FROM plat3_closure_audit_outbox a
+                          WHERE a.operation_id=r.operation_id)
+         FROM plat3_closure_receipts r WHERE operation_id=$1",
+    )
+    .bind(wire::id(&intent.operation_id)?)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(stored, receipt);
+    assert_eq!(queued, 1);
     assert_eq!(s.run_worker(100).await?.finalized, 1);
     let mut tx = db.pool.begin().await?;
+    sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR SHARE")
+        .execute(&mut *tx)
+        .await?;
     assert!(
         runtime::DurableRecoveryFence { generation: 2 }
             .current(&mut tx)
@@ -1353,7 +1465,16 @@ async fn postgres_lifecycle_current_state_and_unknown_refusal() -> TestResult {
         return Ok(());
     };
     let account = db.account().await?;
-    let b = boundary(settings(), Arc::new(Recovery(AtomicU64::new(3))));
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use oteryn_internal_api::guard::{Binding, Identity, IdentityMap, VerifiedClient};
+    use tower::ServiceExt;
+
+    let b = runtime_config(true)
+        .boundary(Arc::new(Local), true)?
+        .ok_or("closure boundary")?;
     let s = service(&db, b.clone());
     let t = request(&s, account).await;
     let mut req = wire::LifecycleRequest {
@@ -1366,8 +1487,30 @@ async fn postgres_lifecycle_current_state_and_unknown_refusal() -> TestResult {
         audience: "OTERYN_PLATFORM_CHARACTER_AUTHORITY".into(),
     };
     let raw = serde_json::to_vec(&req)?;
+    let identity = Identity::san("test-character-lifecycle")?;
+    let app = http::router(
+        db.pool.clone(),
+        b.clone(),
+        "closure-test".into(),
+        Arc::new(IdentityMap::new(vec![Binding {
+            identity: identity.clone(),
+            group: http::GROUP.into(),
+        }])?),
+    );
+    let path = "/internal/v1/game-auth/account-closure/lifecycle/read";
+    let bad_request = Request::post(path).body(Body::from(raw.clone()))?;
+    assert_eq!(
+        app.clone().oneshot(bad_request).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let request = Request::post(path)
+        .header("content-type", "application/json")
+        .extension(VerifiedClient::from_verified_tls13_http11(identity))
+        .body(Body::from(raw.clone()))?;
+    let response = during_restore(&db.pool, account, false, app.oneshot(request)).await??;
+    assert_eq!(response.status(), StatusCode::OK);
     let observation: wire::LifecycleObservation =
-        serde_json::from_slice(&b.read_lifecycle(&db.pool, &raw).await?)?;
+        serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 4096).await?)?;
     assert_eq!(observation.phase, "CLOSE");
     assert!(observation.financial_obligations_clear);
     sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES($1) ON CONFLICT DO NOTHING")
@@ -1637,6 +1780,72 @@ async fn r7_cancel_at_capacity() -> TestResult {
 }
 
 #[tokio::test]
+async fn postgres_due_worker_orders_restore_before_account() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let mut config = runtime_config(true);
+    config.public_key = Some(seed().verifying_key());
+    let b = config
+        .boundary(Arc::new(Local), true)?
+        .ok_or("closure boundary")?;
+    let s = service(&db, b.clone());
+    let account = db.account().await?;
+    let other_admin = db.account().await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key IN ('platform_admin','game_master_senior')")
+        .bind(account).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(other_admin).execute(&db.pool).await?;
+    let t = request(&s, account).await;
+    db.due(t.id).await?;
+
+    let pass = during_restore(&db.pool, account, false, s.run_worker(100)).await??;
+    assert_eq!(
+        pass,
+        WorkerResult {
+            finalized: 0,
+            blocked: 1
+        }
+    );
+    let raw: Vec<u8> = sqlx::query_scalar(
+        "SELECT intent FROM plat3_closure_commands WHERE termination_id=$1 AND command='CloseAccount'",
+    )
+    .bind(t.id)
+    .fetch_one(&db.pool)
+    .await?;
+    let close = Intent::parse(&raw)?;
+    publish(&db, &b, &close, true).await;
+
+    let restarted = service(
+        &db,
+        config
+            .boundary(Arc::new(Local), true)?
+            .ok_or("closure boundary")?,
+    );
+    let pass = during_restore(&db.pool, account, false, restarted.run_worker(100)).await??;
+    assert_eq!(
+        pass,
+        WorkerResult {
+            finalized: 1,
+            blocked: 0
+        }
+    );
+    let (closed, event_count, work): (bool, i64, String) = sqlx::query_as(
+        "SELECT t.finalized_at IS NOT NULL AND a.status='closed',
+                (SELECT count(*) FROM account_termination_events e
+                 WHERE e.termination_id=t.id AND e.kind='finalized'), w.resolution
+         FROM account_terminations t JOIN accounts a ON a.id=t.account_id
+         JOIN plat3_closure_work w ON w.termination_id=t.id WHERE t.id=$1",
+    )
+    .bind(t.id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!((closed, event_count, work.as_str()), (true, 1, "FINALIZE"));
+    assert_eq!(restarted.run_worker(100).await?, WorkerResult::default());
+    db.close().await
+}
+
+#[tokio::test]
 async fn r9_receipt_retry_after_recovery_advances() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());
@@ -1737,7 +1946,25 @@ async fn delayed_closure_rejections_retry_under_current_generation() -> TestResu
                 .ingest_receipt(&db.pool, &raw, &seed().sign(&raw).to_bytes())
                 .await;
             assert!(result.is_ok(), "delayed rejection: {result:?}");
-            s.run_worker(100).await?;
+            let mut config = runtime_config(true);
+            config.recovery_generation = Some(4);
+            let restarted = config
+                .boundary(Arc::new(Local), true)?
+                .ok_or("closure boundary")?;
+            let worker = service(&db, restarted.clone());
+            during_restore(&db.pool, account, false, worker.run_worker(100)).await??;
+            let count: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM plat3_closure_commands c
+                 WHERE c.termination_id=$1 AND c.command=$2",
+            )
+            .bind(wire::id(&intent.termination_id)?)
+            .bind(&intent.command)
+            .fetch_one(&db.pool)
+            .await?;
+            assert_eq!(
+                count, 2,
+                "the worker committed the retry before a pending rescan"
+            );
             let pending = b.pending_intents(&db.pool, 0, 40).await?;
             let fresh = pending
                 .iter()
@@ -2279,10 +2506,31 @@ async fn postgres_operator_reconciles_only_matching_current_closure_evidence() -
     .execute(&db.pool)
     .await?;
     let hash = digest(&matching);
-    let (first, second) = tokio::join!(
-        b.reconcile_quarantine(&db.pool, actor, t.id, &hash),
-        b.reconcile_quarantine(&db.pool, actor, t.id, &hash),
-    );
+    let restore_actor = db.account().await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_master_senior'")
+        .bind(restore_actor).execute(&db.pool).await?;
+    let current = runtime_config(true)
+        .boundary(Arc::new(Local), true)?
+        .ok_or("closure boundary")?;
+    assert!(matches!(
+        current
+            .reconcile_quarantine(&db.pool, restore_actor, t.id, &hash)
+            .await,
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        current
+            .reconcile_quarantine(&db.pool, actor, t.id, &hash[..31])
+            .await,
+        Err(Error::InvalidInput)
+    ));
+    let (first, second) = during_restore(&db.pool, restore_actor, true, async {
+        tokio::join!(
+            current.reconcile_quarantine(&db.pool, actor, t.id, &hash),
+            current.reconcile_quarantine(&db.pool, actor, t.id, &hash),
+        )
+    })
+    .await?;
     assert_ne!(
         first?, second?,
         "only one operator may release the quarantine"

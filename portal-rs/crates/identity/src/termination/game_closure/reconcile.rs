@@ -87,9 +87,12 @@ impl GameBoundary {
         let Some(account) = account else {
             return Ok(false);
         };
+        // Restore dispositions hold the restore fence before touching accounts or RBAC.
+        oteryn_db::mutation_budget(&mut tx).await?;
+        lock_restore(&mut tx).await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
         // Match the admin RBAC mutation protocol: order account locks by UUID,
         // then acquire the role mutation fence and recheck grants.
-        oteryn_db::mutation_budget(&mut tx).await?;
         sqlx::query("SELECT id FROM accounts WHERE id=ANY($1) ORDER BY id FOR UPDATE")
             .bind(&[actor, account][..])
             .execute(&mut *tx)

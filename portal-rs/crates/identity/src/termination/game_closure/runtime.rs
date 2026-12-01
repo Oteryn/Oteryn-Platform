@@ -131,10 +131,6 @@ impl RecoveryFence for DurableRecoveryFence {
             if self.generation == 0 {
                 return Err(Error::UnknownState);
             }
-            sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR SHARE")
-                .fetch_optional(&mut **tx)
-                .await?
-                .ok_or(Error::UnknownState)?;
             let blocked:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM character_restore_notices WHERE acknowledged_at IS NULL OR new_recovery_generation::numeric>$1::numeric) OR EXISTS(SELECT 1 FROM plat3_closure_receipts WHERE recovery_generation::numeric>$1::numeric) OR EXISTS(SELECT 1 FROM plat3_closure_commands WHERE convert_from(intent,'UTF8')::jsonb->>'expected_recovery_generation' IS NULL OR (convert_from(intent,'UTF8')::jsonb->>'expected_recovery_generation')::numeric>$1::numeric)")
                 .bind(self.generation.to_string()).fetch_one(&mut **tx).await?;
             if blocked {
@@ -154,7 +150,9 @@ impl GameBoundary {
         let account = wire::id(&request.account_id)?;
         let termination = wire::id(&request.termination_id)?;
         let mut tx = pool.begin().await?;
-        let locked = lock(&mut tx, account).await?.ok_or(Error::NoPending)?;
+        let locked = lock_lifecycle_account(&mut tx, account)
+            .await?
+            .ok_or(Error::NoPending)?;
         if self.recovery(&mut tx).await? != wire::number(&request.recovery_generation, true)? {
             return Err(Error::UnknownState);
         }
@@ -256,16 +254,11 @@ pub(super) fn lifecycle_observation(
 }
 
 /// Shared financial check for local termination and Game lifecycle attestation.
-/// The caller holds the account lock.
+/// The caller holds the restore fence followed by the account lock.
 pub async fn financial_obligations_clear(
     tx: &mut Transaction<'_, Postgres>,
     account: Uuid,
 ) -> Result<bool> {
-    // Restore/publication fences precede wallet locks, as in the Game lifecycle read.
-    sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR SHARE")
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or(Error::UnknownState)?;
     sqlx::query("SELECT account_id FROM wallet_accounts WHERE account_id=$1 FOR UPDATE")
         .bind(account)
         .execute(&mut **tx)

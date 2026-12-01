@@ -1035,6 +1035,160 @@ mod deletion_tests {
         }
     }
 
+    async fn post_during_restore(
+        pool: &PgPool,
+        account: Uuid,
+        call: impl std::future::Future<Output = Result<Response, std::convert::Infallible>>,
+    ) -> Result<Response, Box<dyn std::error::Error>> {
+        let mut restore = pool.begin().await?;
+        sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR UPDATE")
+            .execute(&mut *restore)
+            .await?;
+        let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *restore)
+            .await?;
+        tokio::pin!(call);
+        tokio::select! {
+            _ = &mut call => return Err("closure did not wait for restore".into()),
+            waiting = tokio::time::timeout(Duration::from_secs(2), wait_for_session_lock(pool, holder)) => waiting??,
+        }
+        sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR SHARE NOWAIT")
+            .bind(account)
+            .fetch_one(&mut *restore)
+            .await?;
+        restore.commit().await?;
+        Ok(call.await?)
+    }
+
+    #[tokio::test]
+    async fn postgres_cancel_with_issued_work_orders_restore_before_account_pl()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Some(_guard) = oteryn_db::test_support::global_lock_guard().await? else {
+            eprintln!("SKIPPED PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
+            return Ok(());
+        };
+        let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+        let (pool, admin, schema) = crate::privacy_web::test_support::database(&url).await?;
+        let result = cancel_issued_work(&pool).await;
+        crate::privacy_web::test_support::close(pool, admin, schema).await?;
+        result
+    }
+
+    async fn cancel_issued_work(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
+        let account: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+             VALUES('cancel-closure@example.test','!fixture','active','pl',now()) RETURNING id",
+        )
+        .fetch_one(pool)
+        .await?;
+        sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_master_senior'")
+            .bind(account).execute(pool).await?;
+        let password = "closure fixture password";
+        let service = test_game_terminations(pool)?;
+        let actor = test_termination_actor(pool, account, password).await?;
+        let t = service
+            .request(account, &actor, password, "TERMINATE")
+            .await?;
+        sqlx::query("UPDATE account_terminations SET created_at=now()-interval '15 days',scheduled_for=now()-interval '1 day' WHERE id=$1")
+            .bind(t.id).execute(pool).await?;
+        assert_eq!(service.run_worker(100).await?.blocked, 1);
+        let actor = test_termination_actor(pool, account, password).await?;
+        let cookie = format!("{}={}", oteryn_web::session::COOKIE_NAME, actor.0);
+        let csrf: String =
+            sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+                .bind(Sha256::digest(actor.0.as_bytes()).to_vec())
+                .fetch_one(pool)
+                .await?;
+        let peer: SocketAddr = "127.0.0.1:12345".parse()?;
+        let path = "/pl/account/privacy/delete";
+        let cancel = |token: &str| -> Result<Request<Body>, Box<dyn std::error::Error>> {
+            Ok(Request::post(format!("{path}/cancel"))
+                .header("cookie", &cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(serde_urlencoded::to_string([
+                    ("_csrf", token),
+                    ("current_password", password),
+                    ("confirmation", "TERMINATE"),
+                ])?))?)
+        };
+        let get = || {
+            Request::get(path)
+                .header("cookie", &cookie)
+                .body(Body::empty())
+        };
+        let off = router(
+            pool.clone(),
+            termination::Terminations::new(
+                pool.clone(),
+                Default::default(),
+                Arc::new(TerminationBoundary),
+            )?,
+            false,
+        )
+        .layer(Extension(Language::Pl))
+        .layer(Extension(ConnectInfo(peer)));
+        let page = off.clone().oneshot(get()?).await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(page.into_body(), 64 * 1024).await?;
+        assert!(!String::from_utf8_lossy(&body).contains("/pl/account/privacy/delete/cancel"));
+        assert_eq!(
+            off.oneshot(cancel(&csrf)?).await?.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        let app = router(pool.clone(), service.clone(), true)
+            .layer(Extension(Language::Pl))
+            .layer(Extension(ConnectInfo(peer)));
+        let page = app.clone().oneshot(get()?).await?;
+        let body = axum::body::to_bytes(page.into_body(), 64 * 1024).await?;
+        assert!(String::from_utf8_lossy(&body).contains("/pl/account/privacy/delete/cancel"));
+        assert_eq!(
+            app.clone().oneshot(cancel("wrong-csrf")?).await?.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert!(service.has_pending(account).await?);
+        let response =
+            post_during_restore(pool, account, app.clone().oneshot(cancel(&csrf)?)).await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()["location"], path);
+        assert_eq!(
+            app.clone().oneshot(cancel(&csrf)?).await?.status(),
+            StatusCode::NOT_FOUND
+        );
+        let persisted: (bool, String, i64) = sqlx::query_as(
+            "SELECT t.cancelled_at IS NOT NULL,w.resolution,
+                    (SELECT count(*) FROM plat3_closure_commands c
+                     WHERE c.termination_id=t.id AND c.command='ResolveAccountClosure')
+             FROM account_terminations t JOIN plat3_closure_work w ON w.termination_id=t.id
+             WHERE t.id=$1",
+        )
+        .bind(t.id)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(persisted, (true, "CANCEL".into(), 1));
+
+        let page = app.oneshot(get()?).await?;
+        let html = axum::body::to_bytes(page.into_body(), 64 * 1024).await?;
+        assert!(!String::from_utf8_lossy(&html).contains("/pl/account/privacy/delete/cancel"));
+        let status = termination::status::operator_status(pool, &t.id.to_string())
+            .await?
+            .ok_or("closure details")?;
+        assert_eq!(status.platform, PlatformState::Cancelled);
+
+        let export = oteryn_identity::export::stream_download(
+            pool,
+            &oteryn_identity::export::ExportConfig { enabled: true },
+            &actor.0,
+        )
+        .await
+        .map_err(|status| status.to_string())?;
+        let export: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(export, 1024 * 1024).await?)?;
+        assert_eq!(export["account_terminations"][0]["id"], t.id.to_string());
+        assert!(export["account_terminations"][0]["cancelled_at"].is_string());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn postgres_delete_with_character_creates_pending_game_closure()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1056,6 +1210,8 @@ mod deletion_tests {
         )
         .fetch_one(pool)
         .await?;
+        sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_master_senior'")
+            .bind(account).execute(pool).await?;
         sqlx::query(
             "INSERT INTO account_email_changes
                 (account_id,kind,old_email,new_email,confirmation_hash,revert_hash,
@@ -1090,19 +1246,47 @@ mod deletion_tests {
             ("confirmation", "TERMINATE"),
         ])?;
         let peer: SocketAddr = "127.0.0.1:12345".parse()?;
-        let response = router(pool.clone(), test_game_terminations(pool)?, true)
+        let request = |body: String| {
+            Request::post("/en/account/privacy/delete")
+                .header(
+                    "cookie",
+                    format!("{}={}", oteryn_web::session::COOKIE_NAME, actor.0),
+                )
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+        };
+        let service = test_game_terminations(pool)?;
+        let off = router(pool.clone(), service.clone(), false)
             .layer(Extension(Language::En))
-            .layer(Extension(ConnectInfo(peer)))
-            .oneshot(
-                Request::post("/en/account/privacy/delete")
-                    .header(
-                        "cookie",
-                        format!("{}={}", oteryn_web::session::COOKIE_NAME, actor.0),
-                    )
-                    .header("content-type", "application/x-www-form-urlencoded")
-                    .body(Body::from(form))?,
+            .layer(Extension(ConnectInfo(peer)));
+        let off_page = Request::get("/en/account/privacy/delete")
+            .header(
+                "cookie",
+                format!("{}={}", oteryn_web::session::COOKIE_NAME, actor.0),
             )
-            .await?;
+            .body(Body::empty())?;
+        assert_eq!(
+            off.clone().oneshot(off_page).await?.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            off.oneshot(request(form.clone())?).await?.status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        let app = router(pool.clone(), service.clone(), true)
+            .layer(Extension(Language::En))
+            .layer(Extension(ConnectInfo(peer)));
+        let bad_form = serde_urlencoded::to_string([
+            ("_csrf", csrf.as_str()),
+            ("current_password", password),
+            ("confirmation", "WRONG"),
+        ])?;
+        assert_eq!(
+            app.clone().oneshot(request(bad_form)?).await?.status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert!(!service.has_pending(account).await?);
+        let response = post_during_restore(pool, account, app.oneshot(request(form)?)).await?;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert_eq!(
             response
