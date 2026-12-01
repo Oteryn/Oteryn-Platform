@@ -73,23 +73,34 @@ struct Session {
 impl StripeProvider {
     /// The caller gives the configured sandbox precedence. Stripe requires an
     /// explicit flag, both secret files, an HTTPS origin and a PLN catalogue.
-    /// Checkout admission and the provider-to-ledger scan share the same gates.
     pub fn configured_checkout(
         pool: PgPool,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Option<(CoinSettings, Self)> {
-        if lookup("OTERYN_PAYMENTS_ENABLED").as_deref() != Some("true")
-            || CoinSettings::from_lookup(&lookup).enabled
-        {
+        if !Self::selected(&lookup) {
             return None;
         }
         Self::configured(pool, lookup)
+    }
+
+    fn selected(lookup: impl Fn(&str) -> Option<String>) -> bool {
+        lookup("OTERYN_PAYMENTS_ENABLED").as_deref() == Some("true")
+            && !CoinSettings::from_lookup(lookup).enabled
     }
 
     pub fn configured(
         pool: PgPool,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Option<(CoinSettings, Self)> {
+        let packages = Self::sale_packages(&lookup)?;
+        let (mut settings, provider) = Self::configured_settlement(pool, lookup)?;
+        settings.packages = packages;
+        Some((settings, provider))
+    }
+
+    fn sale_packages(
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Option<Vec<crate::coin::PackageDef>> {
         let packages = parse_packages(&lookup("PORTAL_COIN_PACKAGES")?)?;
         if packages.is_empty()
             || packages
@@ -98,9 +109,7 @@ impl StripeProvider {
         {
             return None;
         }
-        let (mut settings, provider) = Self::configured_settlement(pool, lookup)?;
-        settings.packages = packages;
-        Some((settings, provider))
+        Some(packages)
     }
 
     /// Authenticate ongoing Stripe obligations independently of the sale catalogue.
@@ -155,15 +164,18 @@ impl StripeProvider {
         ))
     }
 
-    /// The live offer remains closed until the method-bound maturity quote
-    /// is available before payment authorization.
+    /// Keep existing orders accessible with settlement credentials when sales
+    /// are paused. Live issuance remains closed pending method-bound quotes.
     pub fn configured_coin_purchases(
         pool: PgPool,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Option<(CoinSettings, Self)> {
-        let (mut settings, provider) = Self::configured_checkout(pool, lookup)?;
-        if provider.live {
-            settings.packages.clear();
+        if !Self::selected(&lookup) {
+            return None;
+        }
+        let (mut settings, provider) = Self::configured_settlement(pool, &lookup)?;
+        if !provider.live {
+            settings.packages = Self::sale_packages(lookup).unwrap_or_default();
         }
         Some((settings, provider))
     }
@@ -257,7 +269,7 @@ impl StripeProvider {
         self.request_with_status(method, resource, operation, body)
             .await
             .map_err(|error| match error {
-                Error::NotFound => Error::Unavailable,
+                Error::NotFound | Error::ProviderResponseTooLarge => Error::Unavailable,
                 other => other,
             })
     }

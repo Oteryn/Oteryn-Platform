@@ -33,6 +33,9 @@ WITH captures AS NOT MATERIALIZED (
     SELECT dispute_id FROM stripe_dispute_revisions
     WHERE environment = $1 AND merchant = $2 AND provider_time >= $3 AND provider_time < $4
     UNION
+    SELECT dispute_id FROM stripe_dispute_revisions
+    WHERE environment = $1 AND merchant = $2 AND status IN ('open','inquiry')
+    UNION
     SELECT unnest($7::text[])
 ), disputes AS (
     SELECT d.* FROM dispute_candidates keys CROSS JOIN LATERAL (
@@ -42,6 +45,12 @@ WITH captures AS NOT MATERIALIZED (
         ORDER BY provider_time DESC,
                  (status IN ('won','lost','withdrawn','prevented')) DESC, event_id LIMIT 1
     ) d
+    WHERE d.status IN ('open','inquiry') OR d.dispute_id = ANY($7)
+        OR EXISTS (
+            SELECT FROM stripe_dispute_revisions r
+            WHERE r.environment = $1 AND r.merchant = $2 AND r.dispute_id = d.dispute_id
+                AND r.provider_time >= $3 AND r.provider_time < $4
+        )
 )
 SELECT 'charge' AS kind, capture_id AS reference, minor_units AS amount, currency,
        payment_intent AS binding, NULL::text AS status, order_id, NULL::bigint AS reversal_amount

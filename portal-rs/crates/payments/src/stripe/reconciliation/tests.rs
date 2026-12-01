@@ -15,6 +15,12 @@ const MERCHANT: &str = "acct_fixture";
 struct StripeMock {
     calls: AtomicUsize,
     bad_merchant: AtomicBool,
+    fail_verification: AtomicBool,
+    transition_at: Option<i64>,
+    late_settled: AtomicBool,
+    wrong_refund_binding: AtomicBool,
+    oversized_continuation: bool,
+    require_single: bool,
     prevented: AtomicBool,
     unavailable: AtomicBool,
     fail_charge_continuation: AtomicBool,
@@ -43,6 +49,9 @@ impl Transport for StripeMock {
                 form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes()).collect();
             let list = |data| json!({"data": data, "has_more": false});
             let reply = match request.uri().path() {
+                "/v1/account" if self.fail_verification.load(Ordering::Relaxed) => {
+                    return Err(Error::Unavailable);
+                }
                 "/v1/account" => {
                     json!({"id": if self.bad_merchant.load(Ordering::Relaxed) { "acct_other" } else { MERCHANT }})
                 }
@@ -51,6 +60,14 @@ impl Transport for StripeMock {
                         query.contains_key("created[gte]") && query.contains_key("created[lt]")
                     );
                     let continued = query.contains_key("starting_after");
+                    let limit = query["limit"]
+                        .parse::<usize>()
+                        .map_err(|_| Error::InvalidInput)?;
+                    if (self.oversized_continuation && continued && limit > 12)
+                        || self.require_single
+                    {
+                        return Err(Error::ProviderResponseTooLarge);
+                    }
                     if (continued && self.fail_charge_continuation.load(Ordering::Relaxed))
                         || (!continued && self.refuse_charge_restart.load(Ordering::Relaxed))
                     {
@@ -79,7 +96,7 @@ impl Transport for StripeMock {
                             0
                         };
                         let start = if self.repeat_page { 0 } else { offset };
-                        let end = (start + 50).min(self.charge_count);
+                        let end = (start + limit).min(self.charge_count);
                         let rows: Vec<_> = (start..end)
                             .map(|i| charge(&format!("bulk_{i}"), 499, 0))
                             .collect();
@@ -91,6 +108,50 @@ impl Transport for StripeMock {
                         json!({"data":[charge("match", 499, 0), charge("mismatch", 699, 0)], "has_more":true})
                     }
                 }
+                "/v1/refunds" | "/v1/disputes" if self.transition_at.is_some() => {
+                    assert!(query.contains_key("created[gte]"));
+                    let start = query["created[gte]"]
+                        .parse::<i64>()
+                        .map_err(|_| Error::InvalidInput)?;
+                    list(if Some(start) == self.transition_at {
+                        if request.uri().path() == "/v1/refunds" {
+                            vec![json!({"id":"re_late","charge":"ch_older","status":"pending"})]
+                        } else {
+                            vec![
+                                json!({"id":"dp_match","charge":"ch_match","amount":499,
+                                    "currency":"pln","status":"needs_response","livemode":false}),
+                                json!({"id":"dp_pending","charge":"ch_mismatch","amount":499,
+                                    "currency":"pln","status":"lost","livemode":false}),
+                            ]
+                        }
+                    } else {
+                        vec![]
+                    })
+                }
+                "/v1/refunds/re_late" => json!({
+                    "id":"re_late","status":"succeeded",
+                    "charge":if self.wrong_refund_binding.load(Ordering::Relaxed) {
+                        "ch_wrong"
+                    } else {
+                        "ch_older"
+                    }
+                }),
+                "/v1/disputes/dp_match" => json!({
+                    "id":"dp_match","charge":"ch_match","amount":499,
+                    "currency":"pln","status":"lost","livemode":false
+                }),
+                "/v1/charges/ch_match" => charge("match", 499, 0),
+                "/v1/charges/ch_mismatch" => charge("mismatch", 499, 0),
+                "/v1/payouts" if self.transition_at.is_some() => list(vec![]),
+                "/v1/charges/ch_older" if self.transition_at.is_some() => charge(
+                    "older",
+                    499,
+                    if self.late_settled.load(Ordering::Relaxed) {
+                        250
+                    } else {
+                        200
+                    },
+                ),
                 "/v1/refunds" if self.unavailable.load(Ordering::Relaxed) => {
                     return Err(Error::Unavailable);
                 }
@@ -478,7 +539,7 @@ async fn reconciliation_reads_past_twenty_pages_and_refuses_a_repeated_cursor() 
         start: end - Duration::days(3),
         end,
     };
-    let records = provider.list_facts(window, None).await?;
+    let records = provider.list_facts(window, None).await?.facts;
     assert_eq!(records.keys().filter(|key| key.0 == "charge").count(), 1001);
     assert!(records.contains_key(&("charge", "ch_bulk_1000".into())));
     provider.transport = Arc::new(StripeMock {
@@ -549,6 +610,142 @@ async fn postgres_round_two_reconciliation_bridges_outage_from_completed_window(
     .fetch_one(&pool)
     .await?;
     assert!(following.0 <= bridged.1 && following.1 > bridged.1);
+    pool.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn round_three_reconciliation_reduces_oversized_pages_without_skipping_the_cursor()
+-> TestResult {
+    let mut provider = mock_provider(
+        PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?,
+        Arc::new(StripeMock {
+            charge_count: 83,
+            oversized_continuation: true,
+            ..StripeMock::default()
+        }),
+    );
+    let window = Window {
+        start: OffsetDateTime::UNIX_EPOCH,
+        end: OffsetDateTime::UNIX_EPOCH + Duration::days(3),
+    };
+    let facts = provider.list_facts(window, None).await?.facts;
+    for i in 0..83 {
+        assert!(facts.contains_key(&("charge", format!("ch_bulk_{i}"))));
+    }
+    assert_eq!(facts.keys().filter(|key| key.0 == "charge").count(), 83);
+    provider.transport = Arc::new(StripeMock {
+        require_single: true,
+        ..StripeMock::default()
+    });
+    assert!(matches!(
+        provider.list_facts(window, None).await,
+        Err(Error::Unavailable)
+    ));
+    Ok(())
+}
+
+fn mock_provider(pool: PgPool, transport: Arc<StripeMock>) -> StripeProvider {
+    StripeProvider {
+        pool,
+        environment: ENVIRONMENT.into(),
+        merchant: Some(MERCHANT.into()),
+        live: false,
+        origin: "https://example.test".into(),
+        key: "sk_test_fixture".into(),
+        webhook_secret: "whsec_fixture".into(),
+        transport,
+    }
+}
+
+#[tokio::test]
+async fn postgres_round_three_reconciliation_resumes_before_first_provider_page() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = reconciliation_database().await?;
+    let original: OffsetDateTime =
+        sqlx::query_scalar("SELECT date_trunc('hour',clock_timestamp(),'UTC') - interval '7 days'")
+            .fetch_one(&pool)
+            .await?;
+    let remote = Arc::new(StripeMock {
+        fail_verification: AtomicBool::new(true),
+        gap_capture_at: Some((original + Duration::hours(1)).unix_timestamp()),
+        ..StripeMock::default()
+    });
+    let job = Reconciliation(mock_provider(pool.clone(), remote.clone()));
+    assert!(matches!(
+        job.scan(Window {
+            start: original,
+            end: original + Duration::days(3)
+        })
+        .await,
+        Err(Error::Unavailable)
+    ));
+    assert_eq!(remote.calls.load(Ordering::Relaxed), 1);
+    remote.fail_verification.store(false, Ordering::Relaxed);
+    job.run().await?;
+    let start: OffsetDateTime = sqlx::query_scalar(
+        "SELECT r.window_start FROM payment_reconciliation_runs r
+         JOIN payment_reconciliation_discrepancies d ON d.first_run_id=r.id
+         WHERE d.reference='ch_outage_capture' AND d.reason='missing_local'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(start, original);
+    pool.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_round_three_reconciliation_revisits_old_open_disputes_and_pending_refunds()
+-> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = reconciliation_database().await?;
+    let first = Window {
+        start: OffsetDateTime::UNIX_EPOCH + Duration::days(60),
+        end: OffsetDateTime::UNIX_EPOCH + Duration::days(63),
+    };
+    let later = Window {
+        start: first.start + Duration::days(7),
+        end: first.end + Duration::days(7),
+    };
+    fixture(&pool, first).await?;
+    let remote = Arc::new(StripeMock {
+        transition_at: Some(first.start.unix_timestamp()),
+        ..StripeMock::default()
+    });
+    let job = Reconciliation(mock_provider(pool.clone(), remote.clone()));
+    job.scan(first).await?;
+    remote.late_settled.store(true, Ordering::Relaxed);
+    remote.wrong_refund_binding.store(true, Ordering::Relaxed);
+    assert!(matches!(job.scan(later).await, Err(Error::Unavailable)));
+    remote.wrong_refund_binding.store(false, Ordering::Relaxed);
+    job.scan(later).await?;
+    let results: Vec<(String, String)> = sqlx::query_as(
+        "SELECT d.reference,d.reason FROM payment_reconciliation_discrepancies d
+         JOIN payment_reconciliation_runs r ON r.id=d.first_run_id WHERE r.window_start=$1
+         ORDER BY d.reference",
+    )
+    .bind(later.start)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        results,
+        [
+            ("ch_older".into(), "amount_mismatch".into()),
+            ("dp_match".into(), "status_mismatch".into()),
+        ],
+    );
+    let pending: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM stripe_reconciliation_pending_refunds")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(pending, 0);
     pool.close().await;
     sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&root)

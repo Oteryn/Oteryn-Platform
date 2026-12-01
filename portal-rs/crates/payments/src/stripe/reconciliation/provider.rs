@@ -34,6 +34,12 @@ struct Refund {
     status: String,
 }
 
+pub(super) struct ProviderScan {
+    pub facts: BTreeMap<Key, Remote>,
+    pub pending_refunds: BTreeMap<String, String>,
+    pub resolved_refunds: Vec<String>,
+}
+
 #[derive(Deserialize, Serialize)]
 struct Dispute {
     id: String,
@@ -78,13 +84,14 @@ impl StripeProvider {
         let mut rows = Vec::new();
         let mut seen = BTreeSet::new();
         let mut cursor: Option<String> = None;
+        let mut limit = PAGE_SIZE;
         // The caller fixes the observation window (or payout ID). Keep
         // advancing through bounded responses until Stripe proves exhaustion.
         loop {
             let query = {
                 let mut form = form_urlencoded::Serializer::new(String::new());
                 form.extend_pairs(params.iter().copied());
-                form.append_pair("limit", "50");
+                form.append_pair("limit", &limit.to_string());
                 if let Some(cursor) = &cursor {
                     form.append_pair("starting_after", cursor);
                 }
@@ -98,9 +105,22 @@ impl StripeProvider {
             };
             let (page, persist): (List<T>, _) = match cached {
                 Some(page) => (page, false),
-                None => (self.get(&resource).await?, true),
+                None => match self
+                    .request_with_status("GET", &resource, None, String::new())
+                    .await
+                {
+                    Ok(page) => (page, true),
+                    Err(Error::ProviderResponseTooLarge) if limit > 1 => {
+                        limit /= 2;
+                        continue;
+                    }
+                    Err(Error::ProviderResponseTooLarge | Error::NotFound) => {
+                        return Err(Error::Unavailable);
+                    }
+                    Err(error) => return Err(error),
+                },
             };
-            if page.data.len() > PAGE_SIZE || (page.has_more && page.data.is_empty()) {
+            if page.data.len() > limit || (page.has_more && page.data.is_empty()) {
                 return Err(Error::Unavailable);
             }
             for item in &page.data {
@@ -170,7 +190,7 @@ impl StripeProvider {
         &self,
         window: Window,
         checkpoint: Option<OffsetDateTime>,
-    ) -> Result<BTreeMap<Key, Remote>, Error> {
+    ) -> Result<ProviderScan, Error> {
         let start = window.start.unix_timestamp().to_string();
         let end = window.end.unix_timestamp().to_string();
         let created = [
@@ -214,14 +234,61 @@ impl StripeProvider {
         let (charges, refunds, disputes, payouts) =
             tokio::try_join!(charges, refunds, disputes, payouts)?;
 
+        let tracked: Vec<(String, String)> = if checkpoint.is_some() {
+            sqlx::query_as(
+                "SELECT refund_id,charge_id FROM stripe_reconciliation_pending_refunds
+                 WHERE environment=$1 AND merchant=$2",
+            )
+            .bind(&self.environment)
+            .bind(self.merchant().ok_or(Error::Disabled)?)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            Vec::new()
+        };
+        let mut refunds: BTreeMap<_, _> = refunds
+            .into_iter()
+            .map(|refund| (refund.id.clone(), refund))
+            .collect();
+        let mut resolved_refunds = Vec::new();
+        for (id, charge) in tracked {
+            if !stripe_id(&id, "re_") {
+                return Err(Error::Unavailable);
+            }
+            let refund = match refunds.remove(&id) {
+                Some(refund) => Some(refund),
+                None => self.lookup::<Refund>("refunds", &id).await?,
+            };
+            if let Some(refund) = refund {
+                if refund.id != id || refund.charge.as_deref() != Some(&charge) {
+                    return Err(Error::Unavailable);
+                }
+                if !matches!(refund.status.as_str(), "pending" | "requires_action") {
+                    resolved_refunds.push(id.clone());
+                }
+                refunds.insert(id, refund);
+            }
+        }
+
         let mut facts = BTreeMap::new();
         let mut refund_charges = BTreeSet::new();
-        for refund in refunds.into_iter().filter(|row| row.status == "succeeded") {
-            let charge = refund
-                .charge
-                .filter(|id| stripe_id(id, "ch_"))
-                .ok_or(Error::Unavailable)?;
-            refund_charges.insert(charge);
+        let mut pending_refunds = BTreeMap::new();
+        for refund in refunds.into_values() {
+            match refund.status.as_str() {
+                "succeeded" | "pending" | "requires_action" => {
+                    let charge = refund
+                        .charge
+                        .filter(|id| stripe_id(id, "ch_"))
+                        .ok_or(Error::Unavailable)?;
+                    if refund.status == "succeeded" {
+                        refund_charges.insert(charge);
+                    } else {
+                        pending_refunds.insert(refund.id, charge);
+                    }
+                }
+                "failed" | "canceled" => {}
+                _ => return Err(Error::Unavailable),
+            }
         }
         for charge in &charges {
             if let Some(fact) = self.charge_fact(charge, "charge")? {
@@ -251,7 +318,11 @@ impl StripeProvider {
             let id = payout.id.clone();
             facts.insert(("payout", id), self.payout_fact(payout, checkpoint).await?);
         }
-        Ok(facts)
+        Ok(ProviderScan {
+            facts,
+            pending_refunds,
+            resolved_refunds,
+        })
     }
 
     async fn lookup<T: DeserializeOwned>(

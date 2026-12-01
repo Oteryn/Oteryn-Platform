@@ -944,8 +944,8 @@ impl CoinPurchases {
     }
 
     fn public_order(&self, mut row: OrderRow) -> CoinOrder {
-        if stripe_environment(&row.environment)
-            && (row.environment != self.settings.environment || self.issuance_enabled().is_err())
+        if row.environment != self.environment()
+            || (stripe_environment(&row.environment) && self.issuance_enabled().is_err())
         {
             row.order.checkout_url = None;
         }
@@ -1006,6 +1006,7 @@ impl CoinPurchases {
             .ok_or(CoinError::NotFound)?;
         let order = order_row(&order)?;
         if order.payer != payer
+            || order.environment != self.environment()
             || order.order.request_id != request
             || intent.try_get::<Uuid, _>("account_id")? != payer
             || intent.try_get::<i64, _>("amount")? != order.order.price.minor_units
@@ -1217,28 +1218,41 @@ impl CoinPurchases {
             .await
     }
 
-    /// Read the local status on return from Stripe.
-    pub(crate) async fn checkout_status(
-        &self,
-        payer: Uuid,
-        order: Uuid,
-    ) -> Result<CoinOrder, CoinError> {
-        self.enabled()?;
-        Ok(self.find_order(payer, order).await?.order)
+    pub(crate) fn environment(&self) -> &str {
+        &self.settings.environment
     }
 
     pub(crate) fn sandbox_enabled(&self) -> bool {
         self.provider.sandbox()
     }
 
+    pub(crate) async fn checkout_for_browser(
+        &self,
+        payer: Uuid,
+        order: Uuid,
+        returned: bool,
+    ) -> Result<(CoinOrder, bool), CoinError> {
+        self.enabled()?;
+        let row = if returned || (!self.sandbox_enabled() && self.issuance_enabled().is_err()) {
+            // Stripe returns and paused sales only display the local state.
+            self.find_order(payer, order).await?
+        } else {
+            self.checkout_row(payer, order).await?
+        };
+        let same_environment = row.environment == self.environment();
+        Ok((self.public_order(row), same_environment))
+    }
+
     /// The hosted page can start checkout. A verified event settles payment.
     pub async fn checkout(&self, payer: Uuid, order: Uuid) -> Result<CoinOrder, CoinError> {
+        Ok(self.checkout_row(payer, order).await?.order)
+    }
+
+    async fn checkout_row(&self, payer: Uuid, order: Uuid) -> Result<OrderRow, CoinError> {
         self.enabled()?;
         let mut row = self.find_order(payer, order).await?;
         if row.order.state == OrderState::AwaitingPayment {
-            if stripe_environment(&row.environment) == self.provider.sandbox()
-                || (!self.provider.sandbox() && row.environment != self.settings.environment)
-            {
+            if row.environment != self.environment() {
                 return Err(CoinError::Unavailable);
             }
             if !self.provider.sandbox() && self.settings.packages.is_empty() {
@@ -1260,7 +1274,7 @@ impl CoinPurchases {
                 }
             }
         }
-        Ok(row.order)
+        Ok(row)
     }
 
     /// Sandbox decision by the payer: signs a `TestProvider` event and applies it
@@ -1273,11 +1287,11 @@ impl CoinPurchases {
     ) -> Result<CoinOrder, CoinError> {
         self.enabled()?;
         let row = self.find_order(payer, order).await?;
+        if !self.sandbox_enabled() || row.environment != self.environment() {
+            return Err(CoinError::Forbidden);
+        }
         if row.order.state != OrderState::AwaitingPayment {
             return Ok(row.order);
-        }
-        if stripe_environment(&row.environment) || !self.provider.sandbox() {
-            return Err(CoinError::Forbidden);
         }
         let has_policy = self.payable(payer, order, "sandbox_payment").await?;
         let intent = self
@@ -1312,6 +1326,20 @@ impl CoinPurchases {
             return Err(CoinError::Unavailable);
         }
         Ok(row.order)
+    }
+
+    pub(crate) async fn sandbox_reconcile(
+        &self,
+        payer: Uuid,
+        order: Uuid,
+    ) -> Result<(), CoinError> {
+        self.enabled()?;
+        if !self.sandbox_enabled() {
+            return Err(CoinError::Forbidden);
+        }
+        let row = self.find_order(payer, order).await?;
+        self.reconcile(payer, row.order.request_id).await?;
+        Ok(())
     }
 
     /// Verified provider events only. In one transaction: lock intent and order,
@@ -1475,7 +1503,8 @@ impl CoinPurchases {
         // nothing and is audited by the caller.
         let amount: i64 = intent.try_get("amount")?;
         let currency: String = intent.try_get("currency")?;
-        if amount != event.amount.minor_units
+        if order.environment != self.environment()
+            || amount != event.amount.minor_units
             || currency != event.amount.currency
             || intent.try_get::<String, _>("provider_reference")? != event.provider_reference
             || intent.try_get::<Uuid, _>("account_id")? != order.payer
@@ -2183,19 +2212,32 @@ pub(super) mod cutover_tests {
             coins: i64,
         ) -> HostFuture<'a, Result<(), CoinError>> {
             Box::pin(async move {
-                self.ledger()
+                let mut attempt = tx.begin().await?;
+                let result = self
+                    .ledger()
                     .with_adjustment_kind(AdjustmentKind::TopUp)
                     .adjust_in(
-                        tx,
+                        &mut attempt,
                         key,
                         payer,
                         coins,
                         payer,
                         &format!("wallet-top-up:{key}"),
                     )
-                    .await
-                    .map(|_| ())
-                    .map_err(|_| CoinError::Unavailable)
+                    .await;
+                match result {
+                    Ok(_) => {
+                        attempt.commit().await?;
+                        Ok(())
+                    }
+                    Err(error) => {
+                        attempt.rollback().await?;
+                        Err(match error {
+                            oteryn_wallet::Error::Refused(Refusal::Overflow) => CoinError::Conflict,
+                            _ => CoinError::Unavailable,
+                        })
+                    }
+                }
             })
         }
 
@@ -2327,6 +2369,250 @@ pub(super) mod cutover_tests {
                 character_id: None,
             })
         }
+    }
+
+    async fn checkout_session(pool: &PgPool, payer: Uuid) -> TestResult<(String, String)> {
+        let token = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
+        let csrf = "1".repeat(64);
+        sqlx::query(
+            "INSERT INTO web_sessions(id_hash,csrf_token,account_id,user_agent_summary,
+                 idle_expires_at,absolute_expires_at)
+             VALUES($1,$2,$3,'fixture',now()+interval '30 minutes',now()+interval '1 day')",
+        )
+        .bind(Sha256::digest(token.as_bytes()).to_vec())
+        .bind(&csrf)
+        .bind(payer)
+        .execute(pool)
+        .await?;
+        Ok((
+            format!("{}={token}", oteryn_web::session::COOKIE_NAME),
+            csrf,
+        ))
+    }
+
+    #[tokio::test]
+    async fn postgres_round_three_sandbox_checkout_retries_held_credit_with_owner_and_csrf()
+    -> TestResult {
+        use axum::{
+            body::{Body, to_bytes},
+            http::{Request, StatusCode, header},
+        };
+        use tower::ServiceExt;
+
+        let mut db = Fixture::open().await?;
+        db.service.coin_maturity = false;
+        let payer = db.payer;
+        let request = db.request().await?;
+        let order = db.service.create_order(payer, &request).await?;
+        let ledger = Host(db.pool.clone()).ledger();
+        ledger
+            .adjust(
+                Uuid::now_v7(),
+                payer,
+                oteryn_wallet::MAX_BALANCE,
+                payer,
+                "fixture",
+            )
+            .await?;
+        let (owner, token) = checkout_session(&db.pool, payer).await?;
+        let other: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
+             VALUES(uuidv7(),'other@example.invalid',now(),'unused','active','pl') RETURNING id",
+        )
+        .fetch_one(&db.pool)
+        .await?;
+        let (stranger, stranger_token) = checkout_session(&db.pool, other).await?;
+        let service = Arc::new(crate::coin_store::CoinPurchases::new(
+            db.pool.clone(),
+            db.service.settings.clone(),
+            TestProvider::new(&[9; 32])?,
+            Arc::new(Host(db.pool.clone())),
+        ));
+        let app = crate::coin_http::router(db.pool.clone(), Some(service.clone()));
+        let path = format!("{}?lang=pl", crate::coin::checkout_path(order.order_id));
+        let post = |action: &str, cookie: &str, csrf: &str| {
+            Request::post(&path)
+                .header(header::COOKIE, cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header("sec-fetch-site", "same-origin")
+                .body(Body::from(format!("action={action}&_csrf={csrf}")))
+        };
+        let response = app.clone().oneshot(post("pay", &owner, &token)?).await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            service.order(payer, request.request_id).await?.state,
+            OrderState::Processing
+        );
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(&path)
+                    .header(header::COOKIE, &owner)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 8192).await?.to_vec())?;
+        assert!(html.contains("value=\"retry_credit\""));
+        assert!(html.contains("Ponów dodawanie monet"));
+
+        ledger
+            .adjust(Uuid::now_v7(), payer, -200, payer, "fixture-spend")
+            .await?;
+        for (action, cookie, csrf, status) in [
+            (
+                "retry_credit",
+                owner.as_str(),
+                "invalid",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "retry_credit",
+                stranger.as_str(),
+                stranger_token.as_str(),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "unknown",
+                owner.as_str(),
+                token.as_str(),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "retry_credit",
+                owner.as_str(),
+                token.as_str(),
+                StatusCode::SEE_OTHER,
+            ),
+            (
+                "retry_credit",
+                owner.as_str(),
+                token.as_str(),
+                StatusCode::SEE_OTHER,
+            ),
+        ] {
+            let response = app.clone().oneshot(post(action, cookie, csrf)?).await?;
+            assert_eq!(response.status(), status);
+        }
+        assert_eq!(
+            service.order(payer, request.request_id).await?.state,
+            OrderState::Paid
+        );
+        assert_eq!(
+            service.balance(payer).await?.total_coins,
+            oteryn_wallet::MAX_BALANCE - 100
+        );
+        db.close().await
+    }
+
+    #[tokio::test]
+    async fn postgres_round_three_sandbox_rejects_restored_payment_and_reversal() -> TestResult {
+        use crate::provider_webhook::{Delivery, Outcome, ProviderWebhook, WebhookSettings};
+        use axum::http::HeaderMap;
+        let mut db = Fixture::open().await?;
+        db.service.coin_maturity = false;
+        let payer = db.payer;
+        let order = db.service.create_order(payer, &db.request().await?).await?;
+        let another = db.service.create_order(payer, &db.request().await?).await?;
+        let paid = db
+            .service
+            .sandbox_complete(payer, another.order_id, true)
+            .await?;
+        assert_eq!(paid.state, OrderState::Paid);
+        let reference: String = sqlx::query_scalar(
+            "SELECT i.provider_reference FROM payment_intents i JOIN coin_purchase_orders o
+             ON o.payment_intent_id=i.id WHERE o.id=$1",
+        )
+        .bind(another.order_id)
+        .fetch_one(&db.pool)
+        .await?;
+        let signer = TestProvider::new(&[9; 32])?;
+        let mut preprod_settings = db.service.settings.clone();
+        preprod_settings.environment = "preprod".into();
+        let preprod = Arc::new(crate::coin_store::CoinPurchases::new(
+            db.pool.clone(),
+            preprod_settings,
+            signer.clone(),
+            Arc::new(Host(db.pool.clone())),
+        ));
+        assert!(matches!(
+            preprod.checkout(payer, order.order_id).await,
+            Err(CoinError::Unavailable)
+        ));
+        for paid in [true, false] {
+            assert!(matches!(
+                preprod.sandbox_complete(payer, order.order_id, paid).await,
+                Err(CoinError::Forbidden)
+            ));
+        }
+        let restored = preprod.order(payer, order.request_id).await?;
+        assert_eq!(restored.state, OrderState::AwaitingPayment);
+        assert!(restored.checkout_url.is_none());
+
+        let secret = "webhook-fixture-secret-for-testing-only";
+        let settings = || {
+            WebhookSettings::from_lookup(|key| match key {
+                "PORTAL_PAYMENTS_PROVIDER_WEBHOOK_ENABLED" => Some("true".into()),
+                "PORTAL_PAYMENTS_PROVIDER_WEBHOOK_SECRET" => Some(secret.into()),
+                _ => None,
+            })
+            .ok_or("invalid webhook fixture")
+        };
+        let other_webhook = ProviderWebhook::new(
+            db.pool.clone(),
+            preprod.clone(),
+            signer.clone(),
+            settings()?,
+        );
+        let testing = Arc::new(crate::coin_store::CoinPurchases::new(
+            db.pool.clone(),
+            db.service.settings.clone(),
+            signer.clone(),
+            Arc::new(Host(db.pool.clone())),
+        ));
+        let correct_webhook =
+            ProviderWebhook::new(db.pool.clone(), testing.clone(), signer, settings()?);
+        for (webhook, id, expected) in [
+            (&other_webhook, "restored-refund", Outcome::UnknownOrder),
+            (
+                &correct_webhook,
+                "same-environment-refund",
+                Outcome::Applied,
+            ),
+        ] {
+            let body = serde_json::to_vec(&json!({
+                "version": 1, "event_id": id, "type": "refund", "order_reference": reference,
+                "amount": {"minor_units": 499, "currency": "EUR"}
+            }))?;
+            let timestamp = OffsetDateTime::now_utc().unix_timestamp();
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                crate::provider_webhook::TIMESTAMP_HEADER,
+                timestamp.to_string().parse()?,
+            );
+            headers.insert(
+                crate::provider_webhook::SIGNATURE_HEADER,
+                crate::provider_webhook::sign(secret.as_bytes(), timestamp, &body)
+                    .ok_or("signing fixture")?
+                    .parse()?,
+            );
+            let result = webhook.deliver(&headers, &body).await;
+            assert!(
+                match result {
+                    Delivery::Accepted { outcome, .. } | Delivery::Refused { outcome, .. } =>
+                        outcome == expected,
+                    _ => false,
+                },
+                "{result:?}"
+            );
+        }
+        assert_eq!(
+            testing.order(payer, another.request_id).await?.state,
+            OrderState::Refunded
+        );
+        assert_eq!(testing.balance(payer).await?.total_coins, 0);
+        db.close().await
     }
 
     #[tokio::test]
