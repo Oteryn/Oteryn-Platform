@@ -536,7 +536,7 @@ async fn take_return(session: &BrowserSession) -> Result<Option<String>, sqlx::E
         .flatten()
         .filter(|t| login::authorize_return(t)))
 }
-fn accepted_return(target: &str) -> bool {
+pub(crate) fn accepted_return(target: &str) -> bool {
     login::authorize_return(target)
         || oteryn_payments::coin::is_checkout_return(target)
         || create_return(target)

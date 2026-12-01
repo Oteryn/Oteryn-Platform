@@ -643,6 +643,11 @@ pub struct CommittedRotation {
     account: Option<Uuid>,
 }
 impl CommittedRotation {
+    /// The response token, for sealing a short-lived MFA delivery receipt.
+    pub fn token(&self) -> &str {
+        &self.id
+    }
+
     pub fn identity_hash(&self) -> Vec<u8> {
         hash(&self.id)
     }
@@ -746,6 +751,20 @@ pub async fn apply_rotation(session: &BrowserSession, rotation: CommittedRotatio
     });
 }
 impl BrowserSession {
+    /// Bind MFA delivery to the browser's primary cookie. An anonymous restart
+    /// can recover delivery only after separately proving password and factor.
+    pub async fn mfa_delivery_binding(&self) -> Option<(String, bool)> {
+        let inner = self.inner.lock().await;
+        let record = inner
+            .record
+            .as_ref()
+            .filter(|record| record.account_id.is_none())?;
+        Some(match &self.restart_for {
+            Some(primary) => (primary.clone(), true),
+            None => (proof_digest(&record.id), false),
+        })
+    }
+
     /// Hash of the current server-issued identity, for transactional security recording.
     pub async fn identity_hash(&self) -> Option<Vec<u8>> {
         self.inner
@@ -891,6 +910,15 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
     });
     Ok(())
 }
+/// Serialize a validated authenticated session token for MFA response delivery.
+pub fn authentication_cookie(id: &str) -> Result<HeaderValue, sqlx::Error> {
+    if !valid_id(id) {
+        return Err(sqlx::Error::Protocol("invalid session cookie".into()));
+    }
+    HeaderValue::from_str(&cookie(COOKIE_NAME, id))
+        .map_err(|_| sqlx::Error::Protocol("invalid session cookie".into()))
+}
+
 fn cookie(name: &str, id: &str) -> String {
     format!("{name}={id}; Secure; HttpOnly; SameSite=Lax; Path=/")
 }

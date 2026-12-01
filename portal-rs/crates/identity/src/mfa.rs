@@ -11,6 +11,8 @@ use subtle::ConstantTimeEq;
 use totp_rs::{Algorithm, TOTP};
 use uuid::Uuid;
 
+pub mod completion;
+
 type Tx<'a> = Transaction<'a, Postgres>;
 const DUMMY_PASSWORD_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$M0Iyek83amFsS1J0cWNnLg$5wDTmQ1PJJorXDWlZfJnbjZkEATuPz4DMxaPpZ9azV0";
 static RECOVERY_HASH_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
@@ -192,6 +194,9 @@ impl Mfa {
         Ok(Self::new(pool, key))
     }
     fn encrypt(&self, id: AccountId, plain: &[u8]) -> Result<Vec<u8>, sqlx::Error> {
+        self.encrypt_with_context(id.as_bytes(), plain)
+    }
+    fn encrypt_with_context(&self, context: &[u8], plain: &[u8]) -> Result<Vec<u8>, sqlx::Error> {
         let cipher = Aes256Gcm::new_from_slice(&self.key).map_err(|_| error())?;
         let mut nonce = [0; 12];
         getrandom::fill(&mut nonce).map_err(|_| error())?;
@@ -200,13 +205,16 @@ impl Mfa {
                 &Nonce::from(nonce),
                 Payload {
                     msg: plain,
-                    aad: id.as_bytes(),
+                    aad: context,
                 },
             )
             .map_err(|_| error())?;
         Ok([nonce.to_vec(), body].concat())
     }
     fn decrypt(&self, id: AccountId, data: &[u8]) -> Result<Vec<u8>, sqlx::Error> {
+        self.decrypt_with_context(id.as_bytes(), data)
+    }
+    fn decrypt_with_context(&self, context: &[u8], data: &[u8]) -> Result<Vec<u8>, sqlx::Error> {
         if data.len() < 28 {
             return Err(error());
         }
@@ -216,7 +224,7 @@ impl Mfa {
                 &Nonce::from(<[u8; 12]>::try_from(&data[..12]).map_err(|_| error())?),
                 Payload {
                     msg: &data[12..],
-                    aad: id.as_bytes(),
+                    aad: context,
                 },
             )
             .map_err(|_| error())
@@ -659,6 +667,7 @@ impl Mfa {
             Self::audit(tx, None, "mfa.refused").await?;
             return Ok(None);
         };
+        let mut attempt = sqlx::Acquire::begin(&mut **tx).await?;
         let code = code.trim();
         let mut factor = "totp";
         let accepted = if let Some(step) = self.step(id, &state, code, now()?)? {
@@ -667,7 +676,7 @@ impl Mfa {
             )
             .bind(id)
             .bind(step)
-            .execute(&mut **tx)
+            .execute(&mut *attempt)
             .await?;
             true
         } else if valid_token(code) {
@@ -676,7 +685,7 @@ impl Mfa {
             )
             .bind(id)
             .bind(digest(&code.to_ascii_lowercase()))
-            .execute(&mut **tx)
+            .execute(&mut *attempt)
             .await?
             .rows_affected();
             if used == 1 {
@@ -684,19 +693,33 @@ impl Mfa {
                 true
             } else {
                 factor = "email";
-                sqlx::query("DELETE FROM account_mfa_tokens WHERE token_hash=$1 AND parent_hash=$2 AND purpose='email' AND account_id=$3 AND generation=$4 AND credential_hash=$5 AND expires_at>clock_timestamp()").bind(digest(code)).bind(digest(challenge)).bind(id).bind(state.generation).bind(digest(&hash)).execute(&mut **tx).await?.rows_affected()==1
+                sqlx::query("DELETE FROM account_mfa_tokens WHERE token_hash=$1 AND parent_hash=$2 AND purpose='email' AND account_id=$3 AND generation=$4 AND credential_hash=$5 AND expires_at>clock_timestamp()").bind(digest(code)).bind(digest(challenge)).bind(id).bind(state.generation).bind(digest(&hash)).execute(&mut *attempt).await?.rows_affected()==1
             }
         } else {
             false
         };
         if !accepted {
+            attempt.rollback().await?;
             Self::audit(tx, Some(id), "mfa.refused").await?;
             return Ok(None);
         }
-        sqlx::query("DELETE FROM account_mfa_tokens WHERE token_hash=$1 OR (purpose='email' AND parent_hash=$1)")
+        let consumed = sqlx::query(
+            "DELETE FROM account_mfa_tokens WHERE token_hash=$1 AND purpose='challenge'
+               AND expires_at>clock_timestamp()",
+        )
+        .bind(digest(challenge))
+        .execute(&mut *attempt)
+        .await?;
+        if consumed.rows_affected() != 1 {
+            attempt.rollback().await?;
+            Self::audit(tx, Some(id), "mfa.refused").await?;
+            return Ok(None);
+        }
+        sqlx::query("DELETE FROM account_mfa_tokens WHERE purpose='email' AND parent_hash=$1")
             .bind(digest(challenge))
-            .execute(&mut **tx)
+            .execute(&mut *attempt)
             .await?;
+        attempt.commit().await?;
         let grant = Self::token(tx, id, &state, &hash, "grant", None, 86400).await?;
         let trusted = if remember {
             Some(Self::token(tx, id, &state, &hash, "trusted", None, 30 * 86400).await?)

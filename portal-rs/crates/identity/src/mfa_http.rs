@@ -17,7 +17,10 @@ use fluent_bundle::{FluentBundle, FluentResource};
 use oteryn_identity::{
     abuse::turnstile::{Verifier, Widget},
     login::Credentials,
-    mfa::{Authenticated, Mfa},
+    mfa::{
+        Authenticated, Mfa,
+        completion::{Delivery, Factor, Receipt},
+    },
     recovery_key::{FEATURE as RECOVERY_FEATURE, FeatureFlags},
 };
 use oteryn_web::{
@@ -575,14 +578,14 @@ async fn establish(
     mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
     challenge: &str,
     auth: Authenticated,
-    staff: bool,
+    delivery: Delivery<'_>,
 ) -> Result<Response, StatusCode> {
     let (rotation, data) =
         session::finish_mfa_in(session, &mut tx, auth.account, challenge, &auth.grant)
             .await
             .map_err(unavailable)?;
-    let mut response = if staff {
-        staff_host::login_destination(data["identity.staff_return"].as_str())
+    let target = if delivery.staff {
+        data["identity.staff_return"].as_str().map(str::to_owned)
     } else {
         let (target, key) = crate::login_http::mfa_return(&data);
         if let Some(key) = key {
@@ -607,15 +610,24 @@ async fn establish(
                 }
             }
         }
-        crate::login_http::login_destination(language, target)
+        target
     };
-    if let Some(device) = auth.trusted {
-        let value = HeaderValue::from_str(&format!(
-            "{TRUSTED}={device}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000"
-        ))
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        response.headers_mut().append(header::SET_COOKIE, value);
-    }
+    let mut response = if delivery.staff {
+        staff_host::login_destination(target.as_deref())
+    } else {
+        crate::login_http::login_destination(language, target.clone())
+    };
+    let receipt = Receipt {
+        session: rotation.token().to_owned(),
+        device: auth.trusted,
+        target,
+    };
+    set_device_cookie(&mut response, receipt.device.as_deref())?;
+    context
+        .mfa
+        .save_completion(&mut tx, auth.account, &delivery, &receipt)
+        .await
+        .map_err(unavailable)?;
     oteryn_identity::sessions::Sessions {
         pool: context.mfa.pool(),
     }
@@ -635,6 +647,60 @@ async fn establish(
         .insert(crate::sessions_http::LoginRecorded);
     Ok(response)
 }
+fn set_device_cookie(response: &mut Response, device: Option<&str>) -> Result<(), StatusCode> {
+    if let Some(device) = device {
+        let value = HeaderValue::from_str(&format!(
+            "{TRUSTED}={device}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000"
+        ))
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        response.headers_mut().append(header::SET_COOKIE, value);
+    }
+    Ok(())
+}
+
+async fn redeliver(
+    context: &Context,
+    language: Language,
+    session: &BrowserSession,
+    challenge: &str,
+    delivery: &Delivery<'_>,
+) -> Result<Option<Response>, StatusCode> {
+    let browser_hash = session
+        .identity_hash()
+        .await
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let Some(receipt) = context
+        .mfa
+        .replay_completion(challenge, &browser_hash, delivery)
+        .await
+        .map_err(unavailable)?
+    else {
+        return Ok(None);
+    };
+    let mut response = if delivery.staff {
+        staff_host::login_destination(receipt.target.as_deref())
+    } else {
+        let target = receipt.target.filter(|target| {
+            if oteryn_payments::coin::is_checkout_return(target) {
+                oteryn_payments::coin::CoinSettings::from_lookup(|key| std::env::var(key).ok())
+                    .enabled
+            } else {
+                crate::login_http::accepted_return(target)
+            }
+        });
+        crate::login_http::login_destination(language, target)
+    };
+    set_device_cookie(&mut response, receipt.device.as_deref())?;
+    response.headers_mut().append(
+        header::SET_COOKIE,
+        session::authentication_cookie(&receipt.session).map_err(unavailable)?,
+    );
+    response
+        .extensions_mut()
+        .insert(crate::sessions_http::LoginRecorded);
+    Ok(Some(response))
+}
+
 type LoginRequest = (
     Option<Extension<RateLimiter>>,
     Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -746,16 +812,34 @@ async fn login(
             data.insert("referral.code".into(), code.into());
         }
         data.insert("mfa_pending".into(), challenge.token.clone().into());
+        let device = (step_up.is_none())
+            .then(|| device_cookie(&headers))
+            .flatten();
+        let binding = session.mfa_delivery_binding().await;
+        let delivery = device
+            .as_deref()
+            .zip(binding.as_ref())
+            .map(|(device, (source, _))| Delivery {
+                source,
+                factor: Factor::Device(device),
+                staff: staff.is_some(),
+            });
+        if let (Some(delivery), Some((_, true))) = (&delivery, &binding)
+            && let Some(response) =
+                redeliver(&context, language, &session, &challenge.token, delivery).await?
+        {
+            return Ok(response);
+        }
         session::rotate_for_mfa(&session, data, step_up)
             .await
             .map_err(unavailable)?;
-        if step_up.is_none()
-            && let Some(device) = device_cookie(&headers)
+        if let Some(delivery) = delivery
+            && let Factor::Device(device) = delivery.factor
         {
             let mut tx = pool.begin().await.map_err(unavailable)?;
             if let Some(auth) = context
                 .mfa
-                .trust_in(&mut tx, &challenge.token, &device)
+                .trust_in(&mut tx, &challenge.token, device)
                 .await
                 .map_err(unavailable)?
             {
@@ -766,7 +850,7 @@ async fn login(
                     tx,
                     &challenge.token,
                     auth,
-                    staff.is_some(),
+                    delivery,
                 )
                 .await;
             }
@@ -871,6 +955,20 @@ async fn challenge(
         return Ok(*r);
     }
     let input = form.map(|v| v.0).unwrap_or_default();
+    let (source, restarting) = session
+        .mfa_delivery_binding()
+        .await
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let delivery = Delivery {
+        source: &source,
+        factor: Factor::Code(&input.code),
+        staff: staff.is_some(),
+    };
+    if restarting
+        && let Some(response) = redeliver(&context, language, &session, &token, &delivery).await?
+    {
+        return Ok(response);
+    }
     let pool = context.mfa.pool();
     let mut tx = pool.begin().await.map_err(unavailable)?;
     if let Some(auth) = context
@@ -884,16 +982,7 @@ async fn challenge(
         .await
         .map_err(unavailable)?
     {
-        return establish(
-            &context,
-            language,
-            &session,
-            tx,
-            &token,
-            auth,
-            staff.is_some(),
-        )
-        .await;
+        return establish(&context, language, &session, tx, &token, auth, delivery).await;
     }
     tx.commit().await.map_err(unavailable)?;
     crate::login_http::record_failure(&context.mfa.pool()).await;
@@ -1212,3 +1301,7 @@ pub(crate) mod test_db;
 #[cfg(test)]
 #[path = "mfa_http_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "mfa_http_delivery_tests.rs"]
+mod delivery_tests;
