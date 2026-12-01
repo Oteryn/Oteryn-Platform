@@ -298,10 +298,10 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
             Err(error) => Err(error),
         }
     }
-    /// The kick view for staff who may only kick: it proves the target exists
-    /// and discloses nothing else about the account or its tickets.
+    /// The kick view for staff who may only kick. Once the action is available,
+    /// it proves the target exists without disclosing account or ticket details.
     pub async fn kick_view(&self, context: CheckContext, id: Uuid) -> Result<(), Error> {
-        self.check(context, Permission::KickAccountSessions).await?;
+        self.check_kick(context, id).await?;
         self.target(id).await?;
         self.record(context, "players.kick.view", id).await
     }

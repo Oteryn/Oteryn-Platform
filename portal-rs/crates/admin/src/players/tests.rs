@@ -2106,6 +2106,138 @@ async fn drc_kick_rechecks_grant_after_revocation_counter_wait() {
     db.close().await;
 }
 #[tokio::test]
+async fn postgres_http_kick_view_gates_target_lookup_and_audit() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Db::open().await else { return };
+    kick_fixture(&db).await;
+    let moderator = Uuid::now_v7();
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='moderator'")
+        .bind(moderator)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let legacy = Uuid::parse_str("c2797fd7-7180-410e-868d-b6729056320c").unwrap();
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,'legacy-target@example.invalid','fixture','active','pl',now())")
+        .bind(legacy)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let missing = Uuid::now_v7();
+    let app = |account, game_revocation_export| {
+        http::router(
+            db.pool.clone(),
+            Flags {
+                players: true,
+                game_revocation_export,
+                ..Flags::default()
+            },
+            PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            KickBrowser { account, mfa: true },
+            Staff,
+            IdentityAccounts {
+                accounts: oteryn_identity::accounts::Accounts {
+                    pool: db.pool.clone(),
+                },
+                projection: None,
+            },
+        )
+    };
+    let request = |path: String, lang| {
+        Request::get(path)
+            .header("host", "staff.test")
+            .header("accept-language", lang)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let detail = |id| format!("/admin/players/{id}");
+    for (lang, kick_label) in [
+        ("pl", "Zleć wylogowanie z gry"),
+        ("en", "Request Game sign-out"),
+    ] {
+        for enabled in [false, true] {
+            for (id, when_enabled) in [
+                (db.target, StatusCode::OK),
+                (missing, StatusCode::NOT_FOUND),
+                (legacy, StatusCode::BAD_REQUEST),
+            ] {
+                let expected = if enabled {
+                    when_enabled
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                };
+                let response = app(moderator, enabled)
+                    .oneshot(request(detail(id), lang))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    expected,
+                    "{lang}, export={enabled}, target={id}"
+                );
+                let body = to_bytes(response.into_body(), 100_000).await.unwrap();
+                let html = std::str::from_utf8(&body).unwrap();
+                if expected == StatusCode::OK {
+                    assert!(html.contains(kick_label));
+                    assert!(html.contains("value=\"kick\""));
+                    assert!(!html.contains("value=\"note\""));
+                } else {
+                    assert!(body.is_empty());
+                }
+            }
+            let search = format!("/admin/players?q={}", db.target);
+            let refused = app(moderator, enabled)
+                .oneshot(request(search.clone(), lang))
+                .await
+                .unwrap();
+            assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+            let results = app(db.support, enabled)
+                .oneshot(request(search, lang))
+                .await
+                .unwrap();
+            assert_eq!(results.status(), StatusCode::OK);
+            let body = to_bytes(results.into_body(), 100_000).await.unwrap();
+            let html = std::str::from_utf8(&body).unwrap();
+            assert!(html.contains(&format!("href=\"{}\"", detail(db.target))));
+            assert!(!html.contains("value=\"kick\""));
+            for (actor, id, may_kick) in [
+                (db.support, db.target, false),
+                (db.approver, db.target, enabled),
+                (db.approver, legacy, false),
+            ] {
+                let response = app(actor, enabled)
+                    .oneshot(request(detail(id), lang))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = to_bytes(response.into_body(), 100_000).await.unwrap();
+                let html = std::str::from_utf8(&body).unwrap();
+                assert!(html.contains("value=\"note\""));
+                assert_eq!(html.contains("value=\"kick\""), may_kick);
+            }
+        }
+    }
+    let audits: Vec<(String, String)> = sqlx::query_as(
+        "SELECT target,action FROM audit_log WHERE actor=$1 AND action LIKE 'players.%'",
+    )
+    .bind(moderator)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audits,
+        vec![(db.target.to_string(), "players.kick.view".into()); 2]
+    );
+    assert_eq!(
+        kick_state(&db).await,
+        (1, "active".into(), "synthetic-hash".into(), 0)
+    );
+    db.close().await;
+}
+
+#[tokio::test]
 async fn postgres_http_kick_only_moderator_sees_only_the_kick_view() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Some(db) = Db::open().await else {
