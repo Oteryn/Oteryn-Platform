@@ -404,6 +404,26 @@ class StagingDeploy(unittest.TestCase):
                 self.assertFalse(any(volume.get('source') == str(path)
                                      for volume in service.get('volumes', [])))
 
+    def test_staff_character_search_uses_sample_authority(self):
+        staging = self.staging
+        (self.root / 'staging.compose.yml').write_bytes((HERE / 'staging.compose.yml').read_bytes())
+        (self.root / 'public-origin').write_text('https://staging.example.com\n')
+        for staff_host in ('', 'staging-admin.example.com'):
+            with self.subTest(staff_host=staff_host):
+                if staff_host:
+                    (self.root / 'admin-origin').write_text(f'https://{staff_host}\n')
+                staging.configure(self.root, SHA)
+                raw = staging.compose(self.root, 'config', '--format', 'json', output=True)
+                services = json.loads(raw)['services']
+                public = services['portal-public']['environment']
+                self.assertEqual(public['OTERYN_ADMIN_HOST'], staff_host)
+                for flag in ('OTERYN_ADMIN_PANEL', 'OTERYN_ADMIN_PLAYERS', 'OTERYN_ADMIN_PLAYER_CHARACTERS'):
+                    self.assertEqual(public[flag], 'true' if staff_host else 'false')
+                if staff_host:
+                    for service in ('portal-public', 'portal'):
+                        self.assertEqual(services[service]['environment'].get('OTERYN_ACCOUNT_CHARACTERS_AUTHORITY'),
+                                         'staging-sample')
+
     def test_env_is_fresh_private_and_partitioned(self):
         staging = self.staging
         _, _, _, first = staging.configure(self.root, SHA)
