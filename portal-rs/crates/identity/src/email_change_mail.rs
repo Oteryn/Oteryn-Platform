@@ -134,11 +134,15 @@ impl Worker {
             .begin()
             .await
             .map_err(|_| "email delivery unavailable".to_owned())?;
+        // Leave pending staff proposals to a worker that supports owner notices.
+        // JSON field access also works before the staff proposal columns exist.
         let row: Option<(Uuid, String, String, String, bool)> = sqlx::query_as(
             "SELECT m.id,m.recipient,m.subject,m.body,c.expires_at>clock_timestamp()
              FROM account_email_change_mail m JOIN account_email_changes c ON c.id=m.change_id
              WHERE m.delivered_at IS NULL AND m.next_attempt_at<=clock_timestamp()
                AND c.revert_until>clock_timestamp() AND c.cancelled_at IS NULL AND c.reverted_at IS NULL
+               AND (NOT COALESCE((to_jsonb(c)->>'initiated_by_staff')::boolean, false)
+                    OR to_jsonb(c)->>'owner_approved_at' IS NOT NULL)
              ORDER BY m.created_at,m.id LIMIT 1 FOR UPDATE OF m SKIP LOCKED",
         )
         .fetch_optional(&mut *tx)

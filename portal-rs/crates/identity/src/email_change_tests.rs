@@ -721,6 +721,66 @@ async fn email_change_mail_quarantines_invalid_links_and_retries_other_origins()
 }
 
 #[tokio::test]
+async fn rollback_email_change_worker_preserves_pending_staff_notice() -> TestResult {
+    let (db, service, account) = setup().await?.ok_or("PostgreSQL is required")?;
+    // The staff proposal columns exist when integration-19 has been deployed.
+    sqlx::query(
+        "ALTER TABLE account_email_changes
+             ADD COLUMN initiated_by_staff boolean NOT NULL DEFAULT false,
+             ADD COLUMN owner_approved_at timestamptz",
+    )
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(
+        service.request(account, input(false, false)).await?,
+        Outcome::Requested
+    );
+    let body = "Proposed email change\n\nnew-staff@example.invalid\n\nhttps://portal.example.invalid/pl/account/security/email";
+    let notice: Uuid = sqlx::query_scalar(
+        "WITH account AS (
+            INSERT INTO accounts(email,password_hash,status,locale)
+            VALUES ('staff-target@example.invalid','!fixture','active','pl') RETURNING id
+         ), change AS (
+            INSERT INTO account_email_changes(account_id,kind,old_email,new_email,
+                confirmation_hash,revert_hash,immediate,apply_after,expires_at,revert_until,
+                initiated_by_staff)
+            SELECT id,'primary','staff-target@example.invalid','new-staff@example.invalid',
+                sha256('confirm'::bytea),sha256('revert'::bytea),false,
+                now()+interval '7 days',now()+interval '8 days',now()+interval '30 days',true
+            FROM account RETURNING id,old_email
+         )
+         INSERT INTO account_email_change_mail(change_id,recipient,subject,body,created_at)
+         SELECT id,old_email,'Fixture',$1,now()-interval '1 day' FROM change RETURNING id",
+    )
+    .bind(body)
+    .fetch_one(&db.pool)
+    .await?;
+    let worker = Worker {
+        service,
+        sender: Arc::new(RejectOld),
+    };
+    worker.tick().await?;
+    let state: (bool, bool, i32, bool) = sqlx::query_as(
+        "SELECT body=$2, delivered_at IS NULL, delivery_attempts, next_attempt_at='-infinity'
+         FROM account_email_change_mail WHERE id=$1",
+    )
+    .bind(notice)
+    .bind(body)
+    .fetch_one(&db.pool)
+    .await?;
+    let confirmation_delivered: bool = sqlx::query_scalar(
+        "SELECT delivered_at IS NOT NULL FROM account_email_change_mail
+         WHERE recipient='new@example.invalid'",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    db.close().await?;
+    assert_eq!(state, (true, true, 0, true));
+    assert!(confirmation_delivered);
+    Ok(())
+}
+
+#[tokio::test]
 async fn bzb_failed_email_does_not_starve_later_delivery() -> TestResult {
     let started = std::time::Instant::now();
     let Some((db, service, account)) = setup().await? else {
