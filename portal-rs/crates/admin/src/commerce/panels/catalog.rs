@@ -176,7 +176,7 @@ async fn revision_page(
     .fetch_one(pool)
     .await?;
     // Keep pending approvals first and use the same ordering for the cursor.
-    let mut rows = sqlx::query_as::<_, (String, Vec<u8>, Option<Uuid>, Option<Uuid>)>(
+    let mut rows = sqlx::query_as::<_, (String, Vec<u8>, Uuid, Option<Uuid>, Option<Uuid>)>(
         r#"WITH revisions AS NOT MATERIALIZED (
                SELECT i.catalog_revision,i.canonical_bytes,i.created_at,i.imported_by,r.request_id,r.requested_by,
                       (r.request_id IS NOT NULL) AS pending
@@ -185,9 +185,8 @@ async fn revision_page(
                  ON r.catalog_revision=i.catalog_revision AND r.generation=$2
                  AND r.previous_revision IS NOT DISTINCT FROM $1
            )
-           SELECT catalog_revision,canonical_bytes,request_id,requested_by FROM revisions
+           SELECT catalog_revision,canonical_bytes,imported_by,request_id,requested_by FROM revisions
            WHERE catalog_revision IS DISTINCT FROM $1
-             AND imported_by <> $5
              AND position(convert_to('"schema":"OTERYN_STORE_RUNTIME_CATALOGUE/v1"','UTF8')
                           IN canonical_bytes)>0
              AND ($3::text IS NULL OR (pending,created_at,catalog_revision) < (
@@ -199,7 +198,6 @@ async fn revision_page(
     .bind(generation)
     .bind(cursor)
     .bind((REVISION_PAGE_SIZE + 1) as i64)
-    .bind(actor)
     .fetch_all(pool)
     .await?;
     let has_older = rows.len() > REVISION_PAGE_SIZE;
@@ -223,7 +221,7 @@ async fn revision_page(
         std::collections::BTreeMap::new()
     };
     let mut revisions = Vec::new();
-    for (revision, bytes, request, requester) in rows {
+    for (revision, bytes, imported_by, request, requester) in rows {
         if !Catalog::verified_game_import(&bytes, &revision) {
             continue;
         }
@@ -247,10 +245,10 @@ async fn revision_page(
             before,
             after: String::new(),
         }));
-        let request = if requester == Some(actor) {
-            None
-        } else {
-            Some(request.map_or_else(|| "new".to_owned(), |id| id.to_string()))
+        let request = match request {
+            None => Some("new".to_owned()),
+            Some(id) if imported_by != actor && requester != Some(actor) => Some(id.to_string()),
+            Some(_) => None,
         };
         revisions.push(Comparison {
             revision,
@@ -481,10 +479,6 @@ async fn apply_activation(
     if !Catalog::verified_game_import(&bytes, &revision) {
         return Err(Error::Invalid);
     }
-    if imported_by == actor {
-        return Err(Error::Forbidden);
-    }
-
     if prior.as_deref() == Some(&revision) && decision == ActivationDecision::Request {
         return Ok(None);
     }
@@ -512,6 +506,9 @@ async fn apply_activation(
             .into()
         }));
     };
+    if imported_by == actor {
+        return Err(Error::Forbidden);
+    }
 
     // The pointer lock serializes request creation and consumption with all activations.
     let requester: Uuid = sqlx::query_scalar(

@@ -41,6 +41,13 @@ impl Staff {
         Ok(Self { id, cookie, csrf })
     }
 
+    fn page(&self, path: &str) -> Result<Request<Body>, axum::http::Error> {
+        Request::get(path)
+            .header(header::HOST, "staff.test")
+            .header(header::COOKIE, &self.cookie)
+            .body(Body::empty())
+    }
+
     fn approval(
         &self,
         current: &str,
@@ -48,7 +55,7 @@ impl Staff {
         generation: i64,
         request: &str,
     ) -> Result<Request<Body>, axum::http::Error> {
-        Request::post(ROUTE)
+        Request::post(format!("{ROUTE}?lang=pl"))
             .header(header::HOST, "staff.test")
             .header(header::ORIGIN, "https://staff.test")
             .header(header::COOKIE, &self.cookie)
@@ -63,6 +70,35 @@ impl Staff {
 #[tokio::test]
 async fn postgres_catalog_activation_requires_independent_approval_at_current_generation()
 -> Result<(), Box<dyn std::error::Error>> {
+    const CASE: &str = "OTERYN_TEST_CATALOG_ACTIVATION_FLAG";
+    const FLAG: &str = "OTERYN_PANEL_STORE_CATALOG_ENABLED";
+    let Ok(flag) = std::env::var(CASE) else {
+        for flag in ["false", "true"] {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    concat!(
+                        module_path!(),
+                        "::postgres_catalog_activation_requires_independent_approval_at_current_generation"
+                    ).trim_start_matches("oteryn_admin::"),
+                    "--nocapture",
+                ])
+                .env(CASE, flag)
+                .env(FLAG, flag)
+                .env("OTERYN_ADMIN_PANEL", "true")
+                .env("OTERYN_ADMIN_HOST", "staff.test")
+                .env("OTERYN_MFA_KEY", "01".repeat(32))
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{FLAG}={flag}: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return Ok(());
+    };
+
     let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let root = PgPool::connect(&url).await?;
@@ -108,28 +144,40 @@ async fn postgres_catalog_activation_requires_independent_approval_at_current_ge
     .await?;
     tx.commit().await?;
     let (first, next) = (first.revision(), next.revision());
-    let app = crate::web::configured_guard_from(
-        activation(pool.clone()),
-        pool.clone(),
-        Permission::ActivateStoreCatalog,
-        &|key| match key {
-            "OTERYN_ADMIN_PANEL" => Some("true".into()),
-            "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
-            "OTERYN_MFA_KEY" => Some("01".repeat(32)),
-            _ => None,
-        },
-    )?
-    .layer(Extension(oteryn_ui::Registry::default().chrome(
-        "en",
-        ROUTE,
-        oteryn_ui::Account::Anonymous,
-    )));
+    let router = || -> Result<Router, Box<dyn std::error::Error>> {
+        Ok(crate::web::configured_router(pool.clone())?
+            .merge(super::super::configured(pool.clone())?)
+            .layer(Extension(Chrome::default())))
+    };
+    let app = router()?;
+
+    let admin = app.clone().oneshot(importer.page("/admin")?).await?;
+    assert_eq!(admin.status(), StatusCode::OK);
+    let admin = to_bytes(admin.into_body(), 200_000).await?;
+    let admin = std::str::from_utf8(&admin)?;
+    assert_eq!(admin.contains(ROUTE), flag == "true");
+    if flag == "false" {
+        for request in [
+            importer.page(ROUTE)?,
+            importer.approval("", first, 0, "new")?,
+        ] {
+            assert_eq!(
+                app.clone().oneshot(request).await?.status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM store_catalog_activation_requests")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(count, 0);
+        pool.close().await;
+        oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
+        return Ok(());
+    }
+    assert_eq!(flag, "true");
 
     for (request, status) in [
-        (
-            importer.approval("", first, 0, "new")?,
-            StatusCode::FORBIDDEN,
-        ),
         (
             approver.approval("", "bad", 0, "new")?,
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -151,21 +199,20 @@ async fn postgres_catalog_activation_requires_independent_approval_at_current_ge
             response.headers().get(header::LOCATION)
         );
     }
-    for staff in [&importer, &approver] {
+    for (staff, revision) in [(&importer, first), (&approver, next)] {
         let response = app
             .clone()
-            .oneshot(
-                Request::get(ROUTE)
-                    .header(header::HOST, "staff.test")
-                    .header(header::COOKIE, &staff.cookie)
-                    .body(Body::empty())?,
-            )
+            .oneshot(staff.page(&format!("{ROUTE}?lang=pl"))?)
             .await?;
         assert_eq!(response.status(), StatusCode::OK);
         let body = to_bytes(response.into_body(), 100_000).await?;
         let body = std::str::from_utf8(&body)?;
-        assert_eq!(body.contains(first), staff.id == approver.id);
-        assert_eq!(body.contains(next), staff.id == importer.id);
+        assert!(body.contains("<html lang=\"pl\">"));
+        assert!(body.contains("Poproś o aktywację"));
+        assert!(body.contains(&format!(
+            "name=\"revision\" value=\"{revision}\">\n<input type=\"hidden\" name=\"request\" value=\"new\""
+        )));
+        assert!(!body.contains(&mismatched));
     }
     assert_eq!(
         sqlx::query_scalar::<_, Option<String>>(CURRENT)
@@ -179,19 +226,56 @@ async fn postgres_catalog_activation_requires_independent_approval_at_current_ge
             .await?,
         0
     );
-    assert_eq!(
-        app.clone()
-            .oneshot(requester.approval("", first, 0, "new")?)
-            .await?
-            .status(),
-        StatusCode::SEE_OTHER
-    );
+    for (staff, revision) in [(&importer, first), (&requester, next)] {
+        let response = app
+            .clone()
+            .oneshot(staff.approval("", revision, 0, "new")?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            format!("{ROUTE}?lang=pl")
+        );
+    }
     let request_id: Uuid = sqlx::query_scalar(
         "SELECT request_id FROM store_catalog_activation_requests WHERE catalog_revision=$1",
     )
     .bind(first)
     .fetch_one(&pool)
     .await?;
+    let other_request: Uuid = sqlx::query_scalar(
+        "SELECT request_id FROM store_catalog_activation_requests WHERE catalog_revision=$1",
+    )
+    .bind(next)
+    .fetch_one(&pool)
+    .await?;
+    // Rebuild the router before reading or approving the durable requests.
+    drop(app);
+    let app = router()?;
+    let page = app
+        .clone()
+        .oneshot(approver.page(&format!("{ROUTE}?lang=pl"))?)
+        .await?;
+    assert_eq!(page.status(), StatusCode::OK);
+    let body = to_bytes(page.into_body(), 100_000).await?;
+    let body = std::str::from_utf8(&body)?;
+    assert!(body.contains(next));
+    assert!(body.contains("Oczekuje na zatwierdzenie przez drugą osobę"));
+    assert!(!body.contains(&other_request.to_string()));
+    assert!(body.contains(&request_id.to_string()));
+    assert_eq!(
+        app.clone()
+            .oneshot(approver.approval("", next, 0, &other_request.to_string())?)
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(GENERATION)
+            .fetch_one(&pool)
+            .await?,
+        0
+    );
     assert_eq!(
         app.clone()
             .oneshot(approver.approval("", first, 0, &request_id.to_string())?)
@@ -201,12 +285,23 @@ async fn postgres_catalog_activation_requires_independent_approval_at_current_ge
     );
     let generation: i64 = sqlx::query_scalar(GENERATION).fetch_one(&pool).await?;
     assert!(generation > 0);
+    for staff in [&importer, &approver] {
+        assert_eq!(
+            app.clone()
+                .oneshot(staff.approval(first, first, generation, "new")?)
+                .await?
+                .status(),
+            StatusCode::SEE_OTHER
+        );
+    }
     assert_eq!(
-        app.clone()
-            .oneshot(approver.approval(first, first, generation, "new")?)
-            .await?
-            .status(),
-        StatusCode::SEE_OTHER
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM store_catalog_activation_requests WHERE generation=$1",
+        )
+        .bind(generation)
+        .fetch_one(&pool)
+        .await?,
+        0
     );
 
     // Simulate two CLI activations while the browser POST waits on the pointer.

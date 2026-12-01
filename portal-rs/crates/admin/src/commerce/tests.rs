@@ -1161,12 +1161,21 @@ async fn postgres_catalog_activation_requires_matching_request_and_distinct_appr
             .unwrap()
             .contains("name=\"request\" value=\"new\"")
     );
-    for _ in 0..2 {
+    assert!(
+        std::str::from_utf8(&submit_page)
+            .unwrap()
+            .contains("Request activation")
+    );
+    for (actor, csrf) in [(0, false), (2, true)] {
         assert_eq!(
-            post(0, &new, true).await.unwrap().status(),
-            StatusCode::SEE_OTHER
+            post(actor, &new, csrf).await.unwrap().status(),
+            StatusCode::FORBIDDEN
         );
     }
+    assert_eq!(h.count("store_catalog_activation_requests").await, 0);
+    let (first, second) = tokio::join!(post(0, &new, true), post(0, &new, true));
+    assert_eq!(first.unwrap().status(), StatusCode::SEE_OTHER);
+    assert_eq!(second.unwrap().status(), StatusCode::SEE_OTHER);
     let request: Uuid =
         sqlx::query_scalar("SELECT request_id FROM store_catalog_activation_requests")
             .fetch_one(&h.pool)
