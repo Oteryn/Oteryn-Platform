@@ -1001,12 +1001,24 @@ async fn database_navigation_authorization_csrf_and_owner() {
         .await
         .unwrap();
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let grants = panel_router_with_confirmation(
+        pool.clone(),
+        PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        Identity(identity),
+        Identity(identity),
+        false,
+        true,
+    );
     for (account, action, status) in [
         (target.to_string(), "grant", StatusCode::SEE_OTHER),
         (target.to_string(), "revoke", StatusCode::SEE_OTHER),
         ("invalid".into(), "grant", StatusCode::UNPROCESSABLE_ENTITY),
     ] {
-        let response = app(pool.clone(), identity, true)
+        let response = grants
+            .clone()
             .oneshot(
                 Request::post("/admin/roles")
                     .header("host", "staff.test")

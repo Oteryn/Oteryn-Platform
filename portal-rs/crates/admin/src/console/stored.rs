@@ -694,16 +694,18 @@ impl Channel for StoredChannel {
         let status = selected.as_ref().map_or(QueryStatus::Pending, |request| {
             use control::Status;
             match request.status {
-                Status::Queued
-                | Status::Delivered
-                | Status::Accepted
-                | Status::InProgress
-                | Status::Expired
+                Status::Queued | Status::Delivered | Status::Expired
                     if request.expires_at <= OffsetDateTime::now_utc() =>
                 {
                     QueryStatus::Expired
                 }
                 Status::Queued | Status::Delivered => QueryStatus::Pending,
+                Status::Accepted if request.expires_at <= OffsetDateTime::now_utc() => {
+                    QueryStatus::Pending
+                }
+                Status::InProgress if request.expires_at <= OffsetDateTime::now_utc() => {
+                    QueryStatus::InProgress
+                }
                 _ if verified.is_none() => QueryStatus::Unavailable,
                 Status::Accepted => QueryStatus::Pending,
                 Status::InProgress => QueryStatus::InProgress,

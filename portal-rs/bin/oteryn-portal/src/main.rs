@@ -351,6 +351,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             };
             let app = app.merge(oteryn_admin::web::configured_router(db.clone())?);
             let app = app.merge(oteryn_payments::account::configured_router(db.clone()));
+            let app = app.merge(oteryn_store::web::mount_order_history(db.clone()));
             let app = app.merge(coin_purchases::configured_router(db.clone()));
             let app = app.merge(oteryn_atlas::web::configured_router(db.clone()));
             let app = app.merge(login_http::configured_router(db.clone()));
@@ -611,6 +612,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             oteryn_characters::navigation::register(&mut navigation);
             oteryn_characters::overview::register_navigation(&mut navigation);
             oteryn_store::navigation::register(&mut navigation);
+            oteryn_store::web::register_order_history(&mut navigation.panels);
             oteryn_content::navigation::register(&mut navigation);
             oteryn_wiki::navigation::register(&mut navigation);
             oteryn_community::navigation::register(&mut navigation);

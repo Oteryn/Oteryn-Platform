@@ -63,7 +63,9 @@ impl Fixture {
         Ok(())
     }
 }
-use crate::web::{PanelConfig, PortalIdentity, StaffIdentity, StaffSession, router};
+use crate::web::{
+    PanelConfig, PortalIdentity, StaffIdentity, StaffSession, panel_router_with_confirmation, router,
+};
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -88,7 +90,7 @@ fn app(db: &Fixture) -> Router {
     app_for(db, db.actor.account)
 }
 fn app_for(db: &Fixture, actor: Uuid) -> Router {
-    router(
+    panel_router_with_confirmation(
         db.pool.clone(),
         PanelConfig {
             admin_panel: true,
@@ -96,6 +98,8 @@ fn app_for(db: &Fixture, actor: Uuid) -> Router {
         },
         Session(actor, db.pool.clone()),
         PortalIdentity::configured(db.pool.clone()),
+        false,
+        true,
     )
 }
 async fn insert_account(db: &Fixture, id: Uuid, status: &str) -> TestResult {
@@ -317,6 +321,7 @@ async fn panel_creates_and_edits_roles_with_csrf_and_privilege_guards() -> TestR
         .await?;
     let target = Uuid::now_v7();
     insert_account(&db, target, "active").await?;
+    crate::test_staff::recent_password(&db.pool, &cookie).await?;
     assert_eq!(
         post(
             &db,

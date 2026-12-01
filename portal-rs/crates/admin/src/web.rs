@@ -539,7 +539,7 @@ fn panel_router<I: StaffSession, A: AccountStateReader + 'static>(
     )
 }
 
-fn panel_router_with_confirmation<I: StaffSession, A: AccountStateReader + 'static>(
+pub(crate) fn panel_router_with_confirmation<I: StaffSession, A: AccountStateReader + 'static>(
     pool: PgPool,
     config: PanelConfig,
     identity: I,
@@ -1811,7 +1811,7 @@ async fn change<I: StaffSession, A: AccountStateReader + 'static>(
             Ok(()) => StatusCode::FORBIDDEN.into_response(),
             Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         },
-        Err(Error::InvalidInput | Error::RoleNotFound) => StatusCode::BAD_REQUEST.into_response(),
+        Err(Error::InvalidInput | Error::RoleNotFound) => invalid(),
         Err(Error::Conflict) => StatusCode::CONFLICT.into_response(),
         Err(Error::ReasonRequired) => staff_actions::Error::Invalid.response(chrome),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),

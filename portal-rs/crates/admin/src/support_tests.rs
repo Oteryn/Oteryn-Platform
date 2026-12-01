@@ -568,21 +568,14 @@ async fn character_enforcement_requests(pool: &PgPool, actor: Uuid) {
     };
     use tower::ServiceExt;
 
-    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'unused','active','en',now())")
-        .bind(actor).bind(format!("{actor}@local.test")).execute(pool).await.unwrap();
-    sqlx::query("INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES($1,$2,true)")
-        .bind(actor)
-        .bind([1_u8; 32].as_slice())
-        .execute(pool)
+    let (proof, cookie) = crate::test_staff::proof_with_cookie(pool, actor)
         .await
         .unwrap();
-    let session = format!("{:x}", Sha256::digest(Uuid::now_v7().as_bytes()));
-    let grant = format!("{:x}", Sha256::digest(Uuid::now_v7().as_bytes()));
-    let csrf = format!("{:x}", Sha256::digest(Uuid::now_v7().as_bytes()));
-    sqlx::query("INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,expires_at) SELECT $1,account_id,generation,$2,'grant',now()+interval '1 hour' FROM account_mfa_totp WHERE account_id=$3")
-        .bind(Sha256::digest(&grant).to_vec()).bind(Sha256::digest(b"unused").to_vec()).bind(actor).execute(pool).await.unwrap();
-    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,idle_expires_at,absolute_expires_at,data,csrf_token,authorization_generation) SELECT $1,id,'staff-test',now()+interval '1 hour',now()+interval '1 day',jsonb_build_object('mfa_grant',$3::text),$4,native_security_generation FROM accounts WHERE id=$2")
-        .bind(Sha256::digest(&session).to_vec()).bind(actor).bind(&grant).bind(&csrf).execute(pool).await.unwrap();
+    let csrf: String = sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+        .bind(proof.session_hash.as_slice())
+        .fetch_one(pool)
+        .await
+        .unwrap();
     sqlx::query("ALTER TABLE audit_log DROP CONSTRAINT reject_support")
         .execute(pool)
         .await
@@ -611,7 +604,7 @@ async fn character_enforcement_requests(pool: &PgPool, actor: Uuid) {
             Request::post(&path)
                 .header("host", "staff.test")
                 .header("origin", "https://staff.test")
-                .header("cookie", format!("__Host-oteryn_session={session}"))
+                .header("cookie", &cookie)
                 .header("x-csrf-token", csrf_token)
                 .header("content-type", "application/x-www-form-urlencoded")
                 .body(Body::from(form.to_owned()))
@@ -664,7 +657,7 @@ async fn character_enforcement_requests(pool: &PgPool, actor: Uuid) {
             Request::get(path)
                 .header("host", "staff.test")
                 .header("accept-language", "en")
-                .header("cookie", format!("__Host-oteryn_session={session}"))
+                .header("cookie", &cookie)
                 .body(Body::empty())
                 .unwrap(),
         )

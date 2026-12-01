@@ -68,7 +68,11 @@ fn signed_result_with_status(
         game_ledger_id: None,
         audit_event_ids: vec![],
         effective_revision: None,
-        progress: None,
+        progress: (status == signer::Status::InProgress).then(|| signer::Progress {
+            step: 1,
+            of: 2,
+            text: "Reading character".into(),
+        }),
         completed_at: if matches!(
             status,
             signer::Status::Accepted | signer::Status::InProgress

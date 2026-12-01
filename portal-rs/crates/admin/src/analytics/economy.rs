@@ -71,19 +71,15 @@ impl EconomyPage {
     }
 
     fn group_label(&self, group: &Group, field: &str) -> String {
-        self.group_text(group, field)
-    }
-
-    fn group_text(&self, group: &Group, field: &str) -> String {
         let family = match group.family.as_str() {
             "economy_circulation_daily" => "circulation",
             "economy_flows_daily" => "flows",
             "economy_trades_daily" => "trades",
             "economy_market_daily" => "market",
             "economy_store_daily" => "store",
-            _ => "purchases",
+            _ => "purchased",
         };
-        self.text(&format!("ops-economy-{family}-{field}"))
+        self.text(&format!("economy-{family}-{field}"))
     }
 }
 pub(super) async fn read<I: StaffSession, A: AccountStateReader>(

@@ -1380,7 +1380,11 @@ mod tests;
 #[path = "web_checkout.rs"]
 mod checkout;
 pub use checkout::{Checkout, CheckoutTransferability};
+
+#[path = "web_orders.rs"]
+mod orders;
 use checkout::{CheckoutStatus, checkout_page, checkout_post};
+pub use orders::{mount as mount_order_history, register as register_order_history};
 
 #[cfg(test)]
 mod maturity_browser_tests {
