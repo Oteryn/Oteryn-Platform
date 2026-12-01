@@ -13,14 +13,16 @@ Current account permission, independent LCFA/service freshness, the shared epoch
 restore readiness, lifecycle and pending conflicts are checked again in the request
 transaction. Old owners, absent facts and inconsistent projections are denied.
 Owner responses are private/no-store. The page lists the latest 20 operation states.
+Forms require an available sudo route and no outstanding Bazaar custody. Browser
+submissions also require the qualified private v2 exchange with the same command
+authority as the browser settings.
 
 `web::internal_character_services_router` composes the five proposed v2 routes, v1 commands and restore notices on
 the dedicated verified TLS listener. It takes the existing identity map: command
 peers use `OTERYN_GAME_CHARACTER_COMMANDS`, service publishers use the separate
 `OTERYN_GAME_CHARACTER_SERVICES` group. Never mount this as an unverified public
-endpoint. Composition probes v2 exchange readiness before allowing restore to
-reopen work. The existing v1/restore implementation remains unchanged; v1
-pending/read cannot reveal v2 operations. No new worker or outbound Game call is
+endpoint. Restore checks the exchange for each command family it needs to reopen.
+The v1 pending and read routes cannot reveal v2 service operations. No new worker or outbound Game call is
 needed: Game pulls the shared durable command outbox.
 
 ## Activation
