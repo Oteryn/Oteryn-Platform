@@ -1,7 +1,7 @@
 //! Delivery of registration verification jobs through the existing outbox worker.
 //! Delivery is at least once: a crash after SMTP acceptance and before outbox acknowledgement can resend the message.
 use crate::worker::{Handler, HandlerFuture, Registry};
-use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor, message::SinglePart};
 use oteryn_admin::rbac::staff::{self, InvitationKey};
 use oteryn_identity::verify::token_hash;
 use oteryn_notify::smtp::AccountMail;
@@ -93,17 +93,20 @@ impl Mailer {
                     .parse()
                     .map_err(|_| "invalid invitation recipient")?)
                 .subject(mail.subject)
-                .body(mail.body)
+                .singlepart(SinglePart::plain(mail.body))
                 .map_err(|_| "invitation message unavailable".into())
         })
         .transpose()
     }
     async fn prepare_existing(&self, payload: &ExistingPayload) -> Result<Option<Message>, String> {
-        // Primary email changes permanently advance the hold from its initial -infinity.
-        // A legacy payload has no address to match once that has happened.
+        // Legacy jobs lack a recipient snapshot. Pending signup correction can
+        // change the address without advancing the primary email change hold.
+        let Some(original_email) = payload.email.as_deref() else {
+            return Ok(None);
+        };
         let account: Option<(String, String)> = sqlx::query_as(
-            "SELECT email,locale FROM accounts WHERE id=$1 AND (lower(email)=$2 OR ($2::text IS NULL AND email_change_blocked_until='-infinity')) AND status IN ('active','pending_verification','suspended')"
-        ).bind(payload.account_id).bind(&payload.email).fetch_optional(&self.pool).await
+            "SELECT email,locale FROM accounts WHERE id=$1 AND lower(email)=$2 AND status IN ('active','pending_verification','suspended')"
+        ).bind(payload.account_id).bind(original_email).fetch_optional(&self.pool).await
             .map_err(|_| "account-exists delivery unavailable")?;
         let Some((email, locale)) = account else {
             return Ok(None);
@@ -130,7 +133,10 @@ impl Mailer {
                 .parse()
                 .map_err(|_| "invalid account-exists recipient")?)
             .subject(subject)
-            .body(format!("{body}\n\n{}/{locale}/login", self.origin))
+            .singlepart(SinglePart::plain(format!(
+                "{body}\n\n{}/{locale}/login",
+                self.origin
+            )))
             .map(Some)
             .map_err(|_| "account-exists message unavailable".into())
     }
@@ -165,10 +171,10 @@ impl Mailer {
                 .parse()
                 .map_err(|_| "invalid verification recipient")?)
             .subject(subject)
-            .body(format!(
+            .singlepart(SinglePart::plain(format!(
                 "{introduction}\n\n{}/{locale}/verify-email?token={}",
                 self.origin, payload.token
-            ))
+            )))
             .map(Some)
             .map_err(|_| "verification message unavailable".into())
     }
@@ -407,6 +413,8 @@ mod tests {
         .replace("=\r\n", "")
         .replace("=3D", "=");
         assert!(raw.contains(&format!("/pl/verify-email?token={}", payload.token)));
+        assert!(raw.contains("MIME-Version: 1.0"));
+        assert!(raw.contains("Content-Type: text/plain; charset=utf-8"));
         payload.locale = "en".into();
         assert!(mailer.prepare(&payload).await.is_err());
         payload.locale = "pl".into();
@@ -530,7 +538,12 @@ mod account_exists_tests {
         // Pending jobs created by the reviewed base carry only account ID/locale.
         let legacy: ExistingPayload =
             serde_json::from_value(serde_json::json!({"account_id": id, "locale": "en"}))?;
-        assert!(mailer.prepare_existing(&legacy).await?.is_some());
+        assert!(mailer.prepare_existing(&legacy).await?.is_none());
+        // The correction route changes the address without advancing the hold.
+        sqlx::query("UPDATE accounts SET email='corrected@example.test',status='pending_verification',email_verified_at=NULL WHERE id=$1")
+            .bind(id).execute(&db.pool).await?;
+        assert!(mailer.prepare_existing(&legacy).await?.is_none());
+        assert!(mailer.prepare_existing(&payload).await?.is_none());
         sqlx::query("UPDATE accounts SET email='changed@example.test',email_change_blocked_until=now()-interval '1 day' WHERE id=$1")
             .bind(id)
             .execute(&db.pool)

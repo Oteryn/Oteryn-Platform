@@ -66,6 +66,30 @@ pub fn transport(
 ) -> crate::Result<AsyncSmtpTransport<Tokio1Executor>> {
     Ok(TransportConfig::from_env()?.transport(host, Credentials::new(username, password))?)
 }
+
+/// Parse a configured origin and serialize it as browsers do in the Origin header.
+pub fn canonical_origin(value: &str) -> Option<String> {
+    let uri: http::Uri = value.parse().ok()?;
+    if !matches!(uri.scheme_str(), Some("http" | "https"))
+        || uri.authority()?.as_str().contains('@')
+        || uri.path() != "/"
+        || uri.query().is_some()
+        || value.contains(['#', '\\'])
+    {
+        return None;
+    }
+    Some(url::Url::parse(value).ok()?.origin().ascii_serialization())
+}
+
+/// Check a bare recipient with the same address parser used by SMTP delivery.
+pub fn valid_recipient(email: &str) -> bool {
+    email
+        .parse::<lettre::message::Mailbox>()
+        .is_ok_and(|mailbox| {
+            mailbox.name.is_none() && AsRef::<str>::as_ref(&mailbox.email) == email
+        })
+}
+
 /// Shared prerequisites for registration and password-reset mail. The worker
 /// also starts the security sender whenever an SMTP host is configured.
 pub struct AccountMail {
@@ -82,18 +106,9 @@ impl std::fmt::Debug for AccountMail {
 
 impl AccountMail {
     pub fn configured() -> crate::Result<Self> {
-        let origin = std::env::var("OTERYN_PUBLIC_ORIGIN")?;
-        let uri: http::Uri = origin.parse()?;
-        if uri.scheme_str() != Some("https")
-            || uri
-                .authority()
-                .is_none_or(|authority| authority.as_str().contains('@'))
-            || uri.path() != "/"
-            || uri.query().is_some()
-            || origin.contains('#')
-        {
-            return Err("account mail origin must be an HTTPS origin".into());
-        }
+        let origin = canonical_origin(&std::env::var("OTERYN_PUBLIC_ORIGIN")?)
+            .filter(|origin| origin.starts_with("https://"))
+            .ok_or("account mail origin must be an HTTPS origin")?;
         let _: lettre::message::Mailbox = std::env::var("OTERYN_SMTP_FROM")?.parse()?;
         Ok(Self {
             transport: transport(
@@ -102,7 +117,7 @@ impl AccountMail {
                 std::env::var("OTERYN_SMTP_PASSWORD")?,
             )?,
             from: std::env::var("OTERYN_MAIL_FROM")?.parse()?,
-            origin: origin.trim_end_matches('/').into(),
+            origin,
         })
     }
 }
@@ -110,6 +125,30 @@ impl AccountMail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_origin_matches_browser_serialization() {
+        for (configured, expected) in [
+            (
+                "https://PORTAL.example.test:443/",
+                "https://portal.example.test",
+            ),
+            ("http://localhost:3000/", "http://localhost:3000"),
+        ] {
+            assert_eq!(canonical_origin(configured).as_deref(), Some(expected));
+        }
+        for invalid in [
+            "https://name@portal.example.test/",
+            "https://portal.example.test/extra",
+            "https://portal.example.test/?",
+            "https://portal.example.test/#",
+            "https://portal.example.test:99999",
+            "javascript://portal.example.test/",
+        ] {
+            assert_eq!(canonical_origin(invalid), None, "{invalid}");
+        }
+    }
+
     #[test]
     fn shared_tls_mode_and_port_are_explicit_and_validated() {
         assert_eq!(

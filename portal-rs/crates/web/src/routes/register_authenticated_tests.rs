@@ -128,6 +128,18 @@ async fn r7_registration_leaves_both_sessions_anonymous() -> Result<(), Box<dyn 
         )));
     let version = oteryn_identity::consents::DEFAULT_LEGAL_VERSION;
     oteryn_db::test_support::seed_final_signup_editions(&db.pool, version).await?;
+    let csrf = "b".repeat(64);
+    let raw = "d".repeat(64);
+    sqlx::query("INSERT INTO web_sessions(id_hash,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at) VALUES($1,'registration validation',$2,now()+interval '1 hour',now()+interval '1 day')")
+        .bind(Sha256::digest(raw.as_bytes()).to_vec()).bind(&csrf).execute(&db.pool).await?;
+    let refused = app.clone().oneshot(Request::post("/en/register")
+        .header("cookie", format!("{}={raw}", crate::session::COOKIE_NAME))
+        .header("x-csrf-token", &csrf)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(format!("email=owner%40%5B192.0.2.1%5D&password=long-test-password99&password_confirmation=long-test-password99&terms={version}&privacy={version}")))?).await?;
+    assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let mutations: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM accounts) OR EXISTS (SELECT FROM outbox WHERE kind='email.verify')").fetch_one(&db.pool).await?;
+    assert!(!mutations);
     for raw in ["a".repeat(64), "c".repeat(64)] {
         let csrf = "b".repeat(64);
         sqlx::query("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at) VALUES($1,NULL,'registration-test',$2,now()+interval '1 hour',now()+interval '1 day')").bind(Sha256::digest(raw.as_bytes()).to_vec()).bind(&csrf).execute(&db.pool).await?;

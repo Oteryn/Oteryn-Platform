@@ -874,6 +874,64 @@ mod tests {
     include!("flag_boundary_tests.rs");
 
     #[test]
+    fn reset_key_configuration_does_not_block_verification_delivery() -> TestResult {
+        const CHILD: &str = "PORTAL_TEST_WORKER_RESET_KEY";
+        const RESET_JOB: &str = "email.password-reset";
+        if let Ok(phase) = std::env::var(CHILD) {
+            return tokio::runtime::Runtime::new()?.block_on(async {
+                let pool = PgPool::connect_lazy("postgres://localhost/unused")?;
+                let registry = configured(pool).await?;
+                assert!(registry.handlers.contains_key("email.verify"));
+                assert!(registry.handlers.contains_key("email.account_exists"));
+                assert_eq!(registry.handlers.contains_key(RESET_JOB), phase == "valid");
+                assert_eq!(
+                    registry.disabled.iter().any(|kind| kind == RESET_JOB),
+                    phase != "valid"
+                );
+                assert_eq!(
+                    oteryn_identity::reset::DeliveryKey::configured_for_browser().is_some(),
+                    phase == "valid"
+                );
+                Ok(())
+            });
+        }
+        let valid = "ab".repeat(32);
+        for (phase, key) in [
+            ("missing", None),
+            ("malformed", Some("invalid")),
+            ("valid", Some(valid.as_str())),
+        ] {
+            let mut command = std::process::Command::new(std::env::current_exe()?);
+            command
+                .args([
+                    "--exact",
+                    "worker::tests::reset_key_configuration_does_not_block_verification_delivery",
+                ])
+                .env_clear()
+                .env(CHILD, phase)
+                .env("OTERYN_ACCOUNT_PASSWORD_RESET", "true")
+                .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test/")
+                .env("OTERYN_SMTP_HOST", "smtp.example.test")
+                .env("OTERYN_SMTP_USERNAME", "test")
+                .env("OTERYN_SMTP_PASSWORD", "test")
+                .env("OTERYN_SMTP_FROM", "portal@example.test")
+                .env("OTERYN_MAIL_FROM", "portal@example.test");
+            if let Some(key) = key {
+                command.env("OTERYN_RESET_DELIVERY_KEY", key);
+            }
+            let result = command.output()?;
+            assert!(
+                result.status.success(),
+                "{phase}: {} {}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn postgres_stats_watches_pending_slot_survives_disable_and_resume() -> TestResult {
         const CHILD: &str = "PORTAL_TEST_STATS_WATCHES_PHASE";
         const JOB: &str = "stats.watches";
