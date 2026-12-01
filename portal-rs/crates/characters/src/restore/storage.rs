@@ -79,12 +79,17 @@ impl Restore {
                 .await?;
                 return Err(Error::Conflict);
             }
-            // Existing character-only acknowledgements remain replayable with
-            // enforcement disabled, provided Store has no outstanding work.
+            // Legacy receipt triggers could acknowledge before every participant
+            // finished. Check persisted evidence even with enforcement disabled.
             if self.enforcement.is_none()
                 && row.try_get::<bool, _>("acknowledged")?
                 && (!store_installed || store_outstanding(&mut tx, notice.id).await? == 0)
             {
+                if enforcement_restore_pending(&mut tx, notice.id).await? {
+                    return self
+                        .reject_unavailable_exchange(tx, notice.id, EXCHANGE_UNAVAILABLE)
+                        .await;
+                }
                 let response = wire::status(notice.id, row.try_get("reopened_count")?, 0);
                 tx.commit().await?;
                 return Ok(response);
@@ -257,4 +262,24 @@ async fn enforcement_results_exist(tx: &mut Transaction<'_, Postgres>) -> Result
             .fetch_one(&mut **tx)
             .await?,
     )
+}
+
+async fn enforcement_restore_pending(
+    tx: &mut Transaction<'_, Postgres>,
+    event: Uuid,
+) -> Result<bool, Error> {
+    let installed: bool =
+        sqlx::query_scalar("SELECT to_regclass('support_enforcement_restore_events') IS NOT NULL")
+            .fetch_one(&mut **tx)
+            .await?;
+    if !installed {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM support_enforcement_outstanding_restore_operations
+                       WHERE restore_event_id=$1)",
+    )
+    .bind(event)
+    .fetch_one(&mut **tx)
+    .await?)
 }
