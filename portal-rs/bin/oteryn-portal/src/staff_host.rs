@@ -16,6 +16,8 @@ use oteryn_web::{
 use serde::Deserialize;
 
 const RETURN: SessionKey<Option<String>> = SessionKey::new("identity.staff_return");
+pub(crate) const CHALLENGE_RETURN_KEY: &str = "identity.staff_challenge_return";
+const CHALLENGE_RETURN: SessionKey<Option<String>> = SessionKey::new(CHALLENGE_RETURN_KEY);
 
 #[derive(Clone)]
 pub(crate) struct StaffHost {
@@ -172,13 +174,39 @@ pub(crate) async fn return_after_login(session: &BrowserSession) -> Result<Respo
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     }
-    Ok(Redirect::to(
+    Ok(login_redirect(target.as_deref()))
+}
+
+pub(crate) async fn return_after_challenge(
+    session: &BrowserSession,
+) -> Result<Response, StatusCode> {
+    let target = session
+        .get(CHALLENGE_RETURN)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .flatten();
+    if target.is_some() {
+        session
+            .set(CHALLENGE_RETURN, &None)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    }
+    // Discard any target staged by another tab. An older challenge has no
+    // bound target and falls back to the staff home.
+    session
+        .set(RETURN, &None)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(login_redirect(target.as_deref()))
+}
+
+fn login_redirect(target: Option<&str>) -> Response {
+    Redirect::to(
         target
-            .as_deref()
             .and_then(oteryn_admin::web::admin_return_path)
             .unwrap_or("/admin"),
     )
-    .into_response())
+    .into_response()
 }
 
 pub(crate) fn title(language: Language) -> String {

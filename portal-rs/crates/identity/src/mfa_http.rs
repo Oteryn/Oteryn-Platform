@@ -608,7 +608,7 @@ async fn establish(
     validate_rotated_session(context, session, &authorization).await?;
     crate::sessions_http::complete_login(&context.mfa.pool(), session, auth.account).await?;
     let mut response = if staff {
-        staff_host::return_after_login(session).await?
+        staff_host::return_after_challenge(session).await?
     } else {
         return_after_challenge(language, session).await?
     };
@@ -700,7 +700,7 @@ async fn login(
                 .await
                 .map_err(unavailable)?
             {
-                data.insert("identity.staff_return".into(), target.into());
+                data.insert(staff_host::CHALLENGE_RETURN_KEY.into(), target.into());
             }
         } else {
             let target = match native_target {

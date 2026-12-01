@@ -8,6 +8,7 @@ use axum::{
 use oteryn_admin::web::PortalIdentity;
 use oteryn_identity::mfa::Mfa;
 use oteryn_web::session::{COOKIE_NAME, SessionLayer};
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::{
     net::SocketAddr,
@@ -141,20 +142,33 @@ fn assert_staff_layout(html: &str, title: &str) {
     }
 }
 
-async fn finish_mfa(
+fn mfa_post(path: &str, host: &str, cookie: &str, data: String) -> TestResult<Request<Body>> {
+    Ok(browser_request(path, host)
+        .method(Method::POST)
+        .header(header::COOKIE, cookie)
+        .header(header::ORIGIN, format!("https://{host}"))
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(data))?)
+}
+
+async fn begin_mfa(
     app: &Router,
     host: &str,
     sign_in: &str,
-    recovery_code: &str,
-    destination: &str,
-) -> TestResult<String> {
+    language: Language,
+) -> TestResult<(String, String)> {
+    let staff_title = match language {
+        Language::En => "Admin panel sign-in",
+        Language::Pl => "Logowanie do panelu administracyjnego",
+    };
+    let prefix = language.code();
     let response = app
         .clone()
         .oneshot(browser_request(sign_in, host).body(Body::empty())?)
         .await?;
     let (cookie, csrf, html) = form_page(response).await?;
     if host == STAFF {
-        assert_staff_layout(&html, "Admin panel sign-in");
+        assert_staff_layout(&html, staff_title);
     } else {
         assert!(html.contains("<title>Sign in · Oteryn</title>"));
         assert!(html.contains("id=\"portal-navigation\""));
@@ -162,30 +176,24 @@ async fn finish_mfa(
         assert!(html.contains("href=\"/en/register\""));
     }
 
-    let post = |path: &str, cookie: &str, data: String| {
-        browser_request(path, host)
-            .method(Method::POST)
-            .header(header::COOKIE, cookie)
-            .header(header::ORIGIN, format!("https://{host}"))
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(Body::from(data))
-    };
     let response = app
         .clone()
-        .oneshot(post(
-            "/en/login",
+        .oneshot(mfa_post(
+            &format!("/{prefix}/login"),
+            host,
             &cookie,
             format!("_csrf={csrf}&email=operator%40example.test&password=test+password"),
         )?)
         .await?;
     assert_eq!(response.status(), StatusCode::FOUND);
-    assert_eq!(response.headers()[header::LOCATION], "/en/mfa/challenge");
+    let challenge = format!("/{prefix}/mfa/challenge");
+    assert_eq!(response.headers()[header::LOCATION], challenge);
     let pending_cookie = session_cookie(&response)?;
     assert_ne!(pending_cookie, cookie);
     let response = app
         .clone()
         .oneshot(
-            browser_request("/en/mfa/challenge", host)
+            browser_request(&challenge, host)
                 .header(header::COOKIE, &pending_cookie)
                 .body(Body::empty())?,
         )
@@ -193,17 +201,38 @@ async fn finish_mfa(
     assert_eq!(response.status(), StatusCode::OK);
     let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
     if host == STAFF {
-        assert_staff_layout(&html, "Admin panel sign-in");
+        assert_staff_layout(&html, staff_title);
     } else {
         assert!(html.contains("<title>Account security · Oteryn</title>"));
         assert!(html.contains("id=\"portal-navigation\""));
     }
-    let csrf = csrf_token(&html)?;
-    let data = serde_urlencoded::to_string([("_csrf", csrf), ("code", recovery_code)])?;
-    let response = app
-        .clone()
-        .oneshot(post("/en/mfa/challenge", &pending_cookie, data)?)
-        .await?;
+    Ok((pending_cookie, csrf_token(&html)?.to_owned()))
+}
+
+async fn submit_code(
+    app: &Router,
+    host: &str,
+    language: Language,
+    pending_cookie: &str,
+    csrf: &str,
+    code: &str,
+) -> TestResult<Response> {
+    let data = serde_urlencoded::to_string([("_csrf", csrf), ("code", code)])?;
+    let request = mfa_post(
+        &format!("/{}/mfa/challenge", language.code()),
+        host,
+        pending_cookie,
+        data,
+    )?;
+    Ok(app.clone().oneshot(request).await?)
+}
+
+fn assert_mfa_destination(
+    response: &Response,
+    host: &str,
+    pending_cookie: &str,
+    destination: &str,
+) -> TestResult<String> {
     assert_eq!(
         response.status(),
         if host == STAFF {
@@ -213,9 +242,48 @@ async fn finish_mfa(
         }
     );
     assert_eq!(response.headers()[header::LOCATION], destination);
-    let authenticated_cookie = session_cookie(&response)?;
+    let authenticated_cookie = session_cookie(response)?;
     assert_ne!(authenticated_cookie, pending_cookie);
     Ok(authenticated_cookie)
+}
+
+async fn finish_mfa(
+    app: &Router,
+    host: &str,
+    sign_in: &str,
+    recovery_code: &str,
+    destination: &str,
+) -> TestResult<String> {
+    let (cookie, csrf) = begin_mfa(app, host, sign_in, Language::En).await?;
+    let response = submit_code(app, host, Language::En, &cookie, &csrf, recovery_code).await?;
+    assert_mfa_destination(&response, host, &cookie, destination)
+}
+
+async fn staff_app(pool: &PgPool, panel_enabled: bool) -> TestResult<Router> {
+    let identity = PortalIdentity::configured(pool.clone());
+    let app = public_routes(pool.clone())
+        .merge(oteryn_content::news::configured_router(pool.clone())?)
+        .merge(oteryn_admin::web::router(
+            pool.clone(),
+            panel(panel_enabled),
+            identity.clone(),
+            identity,
+        ))
+        .merge(crate::login_http::configured_router(pool.clone()));
+    let app = crate::mfa_http::configured(app, pool.clone()).await?;
+    let app = app.layer(middleware::from_fn_with_state(
+        Shell {
+            registry: oteryn_ui::Registry::default(),
+            sessions: SessionLayer::new(pool.clone()),
+        },
+        shell,
+    ));
+    let app = oteryn_web::register::configured(app);
+    if panel_enabled {
+        Ok(configured(app)?)
+    } else {
+        Ok(layer(app, panel(false)))
+    }
 }
 
 #[tokio::test]
@@ -263,25 +331,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         .bind(account).execute(pool).await?;
     assert_eq!(grant.rows_affected(), 1);
 
-    let identity = PortalIdentity::configured(pool.clone());
-    let app = public_routes(pool.clone())
-        .merge(oteryn_content::news::configured_router(pool.clone())?)
-        .merge(oteryn_admin::web::router(
-            pool.clone(),
-            panel(true),
-            identity.clone(),
-            identity,
-        ))
-        .merge(crate::login_http::configured_router(pool.clone()));
-    let app = crate::mfa_http::configured(app, pool.clone()).await?;
-    let app = app.layer(middleware::from_fn_with_state(
-        Shell {
-            registry: oteryn_ui::Registry::default(),
-            sessions: SessionLayer::new(pool.clone()),
-        },
-        shell,
-    ));
-    let app = configured(oteryn_web::register::configured(app))?;
+    let app = staff_app(pool, true).await?;
 
     let response = app
         .clone()
@@ -309,14 +359,77 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         .await?;
     assert_eq!(admin.status(), StatusCode::OK);
 
+    let worker = staff_app(pool, true).await?;
     let path = "/admin/roles?view=active";
-    let response = app
-        .clone()
-        .oneshot(browser_request(path, STAFF).body(Body::empty())?)
+    for language in [Language::En, Language::Pl] {
+        let response = app
+            .clone()
+            .oneshot(browser_request(path, STAFF).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let redirect = response.headers()[header::LOCATION].to_str()?;
+        assert!(redirect.starts_with("/login?"));
+        let sign_in = match language {
+            Language::En => redirect.to_owned(),
+            Language::Pl => format!("/pl{redirect}"),
+        };
+        let (pending, csrf) = begin_mfa(&app, STAFF, &sign_in, language).await?;
+
+        // The second tab follows its own sign-in redirect using the first tab's
+        // pending cookie. A fresh router must still resolve the first target.
+        let response = worker
+            .clone()
+            .oneshot(
+                browser_request("/admin", STAFF)
+                    .header(header::COOKIE, &pending)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let second_login = response.headers()[header::LOCATION].to_str()?;
+        let response = worker
+            .clone()
+            .oneshot(
+                browser_request(second_login, STAFF)
+                    .header(header::COOKIE, &pending)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let recovery_code = codes.next().ok_or("code")?;
+        let response = submit_code(&worker, STAFF, language, &pending, "", recovery_code).await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = submit_code(&worker, STAFF, language, &pending, &csrf, "invalid").await?;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            format!("/{}/mfa/challenge", language.code())
+        );
+        assert!(response.headers().get(header::SET_COOKIE).is_none());
+
+        let restarted = staff_app(pool, true).await?;
+        let response =
+            submit_code(&restarted, STAFF, language, &pending, &csrf, recovery_code).await?;
+        let authenticated = assert_mfa_destination(&response, STAFF, &pending, path)?;
+        let roles = restarted
+            .clone()
+            .oneshot(
+                browser_request(path, STAFF)
+                    .header(header::COOKIE, authenticated)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(roles.status(), StatusCode::OK);
+
+        let replay =
+            submit_code(&restarted, STAFF, language, &pending, &csrf, recovery_code).await?;
+        assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+    }
+    sqlx::query("UPDATE audit_rate_clock SET instant=instant + interval '1 minute'")
+        .execute(pool)
         .await?;
-    assert_eq!(response.status(), StatusCode::SEE_OTHER);
-    let location = response.headers()[header::LOCATION].to_str()?;
-    finish_mfa(&app, STAFF, location, codes.next().ok_or("code")?, path).await?;
+
     for rejected in ["/en/news", "https://outside.example.test/admin"] {
         let query = serde_urlencoded::to_string([("next", rejected)])?;
         finish_mfa(
@@ -336,6 +449,45 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         "/en/",
     )
     .await?;
+    // An in-flight session from before the fix has only the mutable login target.
+    let (pending, csrf) =
+        begin_mfa(&app, STAFF, "/en/login?next=%2Fadmin%2Froles", Language::En).await?;
+    let (_, token) = pending.split_once('=').ok_or("invalid session cookie")?;
+    let legacy = sqlx::query(
+        "UPDATE web_sessions
+         SET data=(data - 'identity.staff_challenge_return') || '{\"identity.staff_return\":\"/admin/roles\"}'::jsonb
+         WHERE id_hash=$1",
+    )
+    .bind(Sha256::digest(token.as_bytes()).to_vec())
+    .execute(pool)
+    .await?;
+    assert_eq!(legacy.rows_affected(), 1);
+    let response = submit_code(
+        &worker,
+        STAFF,
+        Language::En,
+        &pending,
+        &csrf,
+        codes.next().ok_or("code")?,
+    )
+    .await?;
+    assert_mfa_destination(&response, STAFF, &pending, "/admin")?;
+
+    let disabled = staff_app(pool, false).await?;
+    for path in ["/admin", "/admin/roles"] {
+        let response = disabled
+            .clone()
+            .oneshot(browser_request(path, STAFF).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    let response = disabled
+        .oneshot(browser_request("/en/login?next=%2Fadmin", STAFF).body(Body::empty())?)
+        .await?;
+    let (_, _, html) = form_page(response).await?;
+    assert!(html.contains("<title>Sign in · Oteryn</title>"));
+    assert!(!html.contains("href=\"/admin"));
+
     for (host, admin, news) in [
         (STAFF, StatusCode::SEE_OTHER, StatusCode::NOT_FOUND),
         (PUBLIC, StatusCode::NOT_FOUND, StatusCode::OK),
