@@ -460,23 +460,59 @@ async fn postgres_failed_password_completion_withholds_cookie_when_cleanup_fails
     )
     .execute(&db.pool)
     .await?;
-    let page = app
+    let stale = app
         .clone()
-        .oneshot(request("GET", "/en/login", "", ""))
+        .oneshot(request("GET", "/en/login", &guest, ""))
         .await?;
-    let guest = page.headers()[header::SET_COOKIE]
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert_eq!(stale.headers()[header::CACHE_CONTROL], "no-store");
+    assert!(!stale.headers().contains_key(header::SET_COOKIE));
+    let html = String::from_utf8(to_bytes(stale.into_body(), 100_000).await?.to_vec())?;
+    assert!(html.contains("Start a new sign-in"), "{html}");
+    let restart = html
+        .split("href=\"?")
+        .nth(1)
+        .and_then(|query| query.split('"').next())
+        .ok_or("missing restart link")?;
+    let mut retry = request("GET", &format!("/en/login?{restart}"), &guest, "");
+    retry.headers_mut().insert(
+        "sec-fetch-site",
+        axum::http::HeaderValue::from_static("same-origin"),
+    );
+    // Rebuild the router to exercise recovery from the persisted rotation.
+    let app = crate::login_http::test_login_router(db.pool.clone());
+    let page = app.clone().oneshot(retry).await?;
+    assert_eq!(page.status(), StatusCode::OK);
+    let fresh_guest = page.headers()[header::SET_COOKIE]
         .to_str()?
         .split(';')
         .next()
-        .ok_or("guest")?;
-    let csrf: String =
-        sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE account_id IS NULL")
-            .fetch_one(&db.pool)
-            .await?;
+        .ok_or("guest")?
+        .to_owned();
+    assert_ne!(fresh_guest, guest);
+    let html = String::from_utf8(to_bytes(page.into_body(), 100_000).await?.to_vec())?;
+    let csrf = html
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .and_then(|value| value.split('"').next())
+        .ok_or("missing fresh CSRF token")?;
+    let denied = app
+        .clone()
+        .oneshot(request("POST", "/en/login", &fresh_guest, &form("bad")))
+        .await?;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
     let signed_in = app
-        .oneshot(request("POST", "/en/login", guest, &form(&csrf)))
+        .oneshot(request("POST", "/en/login", &fresh_guest, &form(csrf)))
         .await?;
     assert_eq!(signed_in.status(), StatusCode::FOUND);
     assert!(signed_in.headers().contains_key(header::SET_COOKIE));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM security_events WHERE kind='login_succeeded'"
+        )
+        .fetch_one(&db.pool)
+        .await?,
+        1
+    );
     db.close().await
 }

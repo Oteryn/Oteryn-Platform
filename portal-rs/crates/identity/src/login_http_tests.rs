@@ -48,14 +48,143 @@ fn csrf(html: &str) -> Result<&str, Box<dyn std::error::Error>> {
 #[tokio::test]
 async fn disabled_has_no_routes() -> TestResult {
     let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
-    assert_eq!(
-        router(pool.clone(), false, SessionLayer::new(pool))
-            .oneshot(request("GET", "/en/login", "", "")?)
-            .await?
-            .status(),
-        StatusCode::NOT_FOUND
-    );
+    let app = router(pool.clone(), false, SessionLayer::new(pool));
+    for path in [
+        "/en/login",
+        "/en/login?restart_session=1",
+        "/pl/login?restart_session=1",
+    ] {
+        let mut restart = request("GET", path, "", "")?;
+        restart
+            .headers_mut()
+            .insert("sec-fetch-site", "same-origin".parse()?);
+        let response = app.clone().oneshot(restart).await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+    }
     Ok(())
+}
+
+#[tokio::test]
+async fn postgres_lost_rotation_response_restarts_polish_sign_in() -> TestResult {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let account: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+         VALUES('rotation@example.test',$1,'active',now(),'pl') RETURNING id",
+    )
+    .bind(oteryn_identity::password::hash("test password")?)
+    .fetch_one(&db.pool)
+    .await?;
+    let app = test_login_router(db.pool.clone());
+    let page = app
+        .clone()
+        .oneshot(request("GET", "/pl/login", "", "")?)
+        .await?;
+    let old_cookie = cookie(&page)?;
+    let html = body(page).await?;
+    let old_csrf = csrf(&html)?;
+    let form =
+        |token: &str| format!("_csrf={token}&email=rotation%40example.test&password=test+password");
+    let signed_in = app
+        .clone()
+        .oneshot(request("POST", "/pl/login", &old_cookie, &form(old_csrf))?)
+        .await?;
+    assert_eq!(signed_in.status(), StatusCode::FOUND);
+    // Keep the new cookie for the other-tab case, but retry first with the old one.
+    let new_cookie = cookie(&signed_in)?;
+    let stale = app
+        .clone()
+        .oneshot(request("GET", "/pl/login", &old_cookie, "")?)
+        .await?;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert!(!stale.headers().contains_key(header::SET_COOKIE));
+    let html = body(stale).await?;
+    assert!(html.contains("Rozpocznij logowanie od nowa"), "{html}");
+    let restart = html
+        .split("href=\"?")
+        .nth(1)
+        .and_then(|query| query.split('"').next())
+        .ok_or("missing restart link")?;
+    let path = format!("/pl/login?{restart}");
+    let restart_request = |cookie: &str, site: &str| {
+        let mut req = request("GET", &path, cookie, "")?;
+        req.headers_mut().insert("sec-fetch-site", site.parse()?);
+        Ok::<_, Box<dyn std::error::Error>>(req)
+    };
+    let ambiguous_cookie = format!("{old_cookie}; {new_cookie}");
+    for (cookie, site, expected) in [
+        (&old_cookie, "cross-site", StatusCode::CONFLICT),
+        (&ambiguous_cookie, "same-origin", StatusCode::BAD_REQUEST),
+    ] {
+        let response = app.clone().oneshot(restart_request(cookie, site)?).await?;
+        assert_eq!(response.status(), expected);
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+    }
+    let replay = app
+        .clone()
+        .oneshot(request("POST", &path, &old_cookie, &form(old_csrf))?)
+        .await?;
+    assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+    assert!(!replay.headers().contains_key(header::SET_COOKIE));
+    let page = app
+        .clone()
+        .oneshot(restart_request(&old_cookie, "same-origin")?)
+        .await?;
+    assert_eq!(page.status(), StatusCode::OK);
+    assert_eq!(page.headers()[header::CONTENT_LANGUAGE], "pl");
+    let fresh_cookie = cookie(&page)?;
+    assert_ne!(fresh_cookie, old_cookie);
+    assert_ne!(fresh_cookie, new_cookie);
+    let html = body(page).await?;
+    let fresh_csrf = csrf(&html)?;
+    assert_ne!(fresh_csrf, old_csrf);
+    let refused = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/pl/login",
+            &fresh_cookie,
+            &form(old_csrf),
+        )?)
+        .await?;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let accepted = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/pl/login",
+            &fresh_cookie,
+            &form(fresh_csrf),
+        )?)
+        .await?;
+    assert_eq!(accepted.status(), StatusCode::FOUND);
+    let recovered_cookie = cookie(&accepted)?;
+    for current in [&new_cookie, &recovered_cookie] {
+        let replay = app
+            .clone()
+            .oneshot(restart_request(current, "same-origin")?)
+            .await?;
+        assert_eq!(replay.status(), StatusCode::FOUND);
+        assert!(!replay.headers().contains_key(header::SET_COOKIE));
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, uuid::Uuid>("SELECT account_id FROM web_sessions")
+            .fetch_all(&db.pool)
+            .await?,
+        vec![account, account]
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM security_events WHERE account_id=$1 AND kind='login_succeeded'"
+        )
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await?,
+        2
+    );
+    db.close().await
 }
 #[tokio::test]
 async fn postgres_browser_login_logout_csrf_and_limits() -> TestResult {

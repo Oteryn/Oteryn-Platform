@@ -382,6 +382,26 @@ async fn browser_flow(
         )
         .await?;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let stale = app
+        .clone()
+        .oneshot(
+            axum::http::Request::get("/en/login")
+                .header(header::COOKIE, cookie)
+                .body(axum::body::Body::empty())?,
+        )
+        .await?;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert!(!stale.headers().contains_key(header::SET_COOKIE));
+    let retry = app
+        .oneshot(
+            axum::http::Request::get("/en/login?restart_session=1")
+                .header(header::COOKIE, cookie)
+                .header("sec-fetch-site", "same-origin")
+                .body(axum::body::Body::empty())?,
+        )
+        .await?;
+    assert_eq!(retry.status(), StatusCode::OK);
+    assert!(retry.headers().contains_key(header::SET_COOKIE));
     Ok(())
 }
 

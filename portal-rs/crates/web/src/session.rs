@@ -2,9 +2,9 @@
 
 use axum::{
     extract::{Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::Next,
-    response::{IntoResponse, Response},
+    response::{Html, IntoResponse, Response},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -843,21 +843,10 @@ async fn with_session(
     match run(&layer, &mut request, refresh).await {
         Ok(session) => {
             if session.retired
-                && matches!(
-                    *request.method(),
-                    axum::http::Method::GET | axum::http::Method::HEAD
-                )
+                && matches!(*request.method(), Method::GET | Method::HEAD)
+                && let Some(conflict) = retired_navigation(&request)
             {
-                return (
-                    StatusCode::CONFLICT,
-                    [(header::CACHE_CONTROL, "private, no-store")],
-                    if request.uri().path().starts_with("/en/") {
-                        "Your session changed. Reload this page to continue."
-                    } else {
-                        "Sesja się zmieniła. Odśwież stronę, aby kontynuować."
-                    },
-                )
-                    .into_response();
+                return conflict;
             }
             if stale_cookie_must_not_rotate && session.existing_csrf_token().await.is_none() {
                 return (
@@ -892,6 +881,58 @@ async fn with_session(
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
+
+const RESTART_SESSION_QUERY: &str = "restart_session=1";
+
+/// Show a conflict for a retired token without replacing the browser's cookie.
+/// An explicit same-origin login GET can continue with an empty session.
+fn retired_navigation(request: &Request) -> Option<Response> {
+    use crate::Language;
+
+    let path = request.uri().path();
+    let cache = [(header::CACHE_CONTROL, "private, no-store")];
+    if !matches!(
+        path,
+        "/login" | "/pl/login" | "/en/login" | "/mfa/login" | "/pl/mfa/login" | "/en/mfa/login"
+    ) {
+        let message = if path.starts_with("/en/") {
+            "Your session changed. Reload this page to continue."
+        } else {
+            "Sesja się zmieniła. Odśwież stronę, aby kontynuować."
+        };
+        return Some((StatusCode::CONFLICT, cache, message).into_response());
+    }
+    let mut sites = request.headers().get_all("sec-fetch-site").iter();
+    if request.method() == Method::GET
+        && request.uri().query() == Some(RESTART_SESSION_QUERY)
+        && sites.next().is_some_and(|site| site == "same-origin")
+        && sites.next().is_none()
+    {
+        return None;
+    }
+    let language = crate::surface::path_language(path)
+        .unwrap_or_else(|| crate::surface::negotiate(request.headers()));
+    let (message, link) = match language {
+        Language::En => ("Your session changed.", "Start a new sign-in"),
+        Language::Pl => ("Sesja się zmieniła.", "Rozpocznij logowanie od nowa"),
+    };
+    let lang = language.code();
+    let page = Html(format!(
+        "<!doctype html><html lang=\"{lang}\"><head><meta charset=\"utf-8\">\
+         <title>{message}</title></head><body><main><h1>{message}</h1>\
+         <p><a href=\"?{RESTART_SESSION_QUERY}\">{link}</a></p></main></body></html>"
+    ));
+    Some(
+        (
+            StatusCode::CONFLICT,
+            cache,
+            [(header::CONTENT_LANGUAGE, lang)],
+            page,
+        )
+            .into_response(),
+    )
+}
+
 async fn run(
     layer: &SessionLayer,
     request: &mut Request,

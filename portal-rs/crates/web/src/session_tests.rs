@@ -8,6 +8,61 @@ use axum::{
 use tower::ServiceExt;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+#[test]
+fn retired_navigation_requires_explicit_same_origin_login_get() -> TestResult {
+    for (method, path, site, restart) in [
+        (
+            Method::GET,
+            "/en/login?restart_session=1",
+            Some("same-origin"),
+            true,
+        ),
+        (
+            Method::GET,
+            "/pl/mfa/login?restart_session=1",
+            Some("same-origin"),
+            true,
+        ),
+        (
+            Method::HEAD,
+            "/en/login?restart_session=1",
+            Some("same-origin"),
+            false,
+        ),
+        (Method::GET, "/en/login?restart_session=1", None, false),
+        (
+            Method::GET,
+            "/en/login?restart_session=1",
+            Some("same-site"),
+            false,
+        ),
+        (
+            Method::GET,
+            "/en/login?restart_session=1&native_login=x",
+            Some("same-origin"),
+            false,
+        ),
+        (
+            Method::GET,
+            "/en/account/sessions?restart_session=1",
+            Some("same-origin"),
+            false,
+        ),
+    ] {
+        let mut builder = HttpRequest::builder().method(method).uri(path);
+        if let Some(site) = site {
+            builder = builder.header("sec-fetch-site", site);
+        }
+        let response = retired_navigation(&builder.body(Body::empty())?);
+        assert_eq!(response.is_none(), restart, "{path} ({site:?})");
+        if let Some(response) = response {
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert!(!response.headers().contains_key(header::SET_COOKIE));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) struct Database {
     pub(crate) pool: PgPool,
     admin: PgPool,
