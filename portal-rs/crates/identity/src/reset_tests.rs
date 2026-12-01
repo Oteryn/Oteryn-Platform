@@ -1,4 +1,5 @@
 use super::*;
+use crate::password_replacement_test_support as independent_credentials;
 #[path = "reset_test_db.rs"]
 mod db;
 fn input(email: &str, token: &str) -> Input {
@@ -170,6 +171,7 @@ async fn success_revokes_and_replay_denied() -> Result<(), Box<dyn std::error::E
     };
     let p = &db.pool;
     let id = account(p).await?;
+    independent_credentials::seed(p, id, false).await?;
     let handle = crate::native_recovery_test_support::handle(p, id).await?;
     request(p, " RESET@example.test ", &key()).await?;
     let t = token(p).await?;
@@ -190,16 +192,34 @@ async fn success_revokes_and_replay_denied() -> Result<(), Box<dyn std::error::E
         .await?;
     assert_eq!(n, 0);
     assert!(crate::native_recovery_test_support::revoked(p, &handle).await?);
+    independent_credentials::assert_revoked(p, id, true).await?;
     assert_eq!(
         complete(p, input("reset@example.test", &t)).await?,
         Completion::Refused
     );
+    independent_credentials::assert_revoked(p, id, true).await?;
     let n: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_log WHERE action='identity.password_reset_completed'",
     )
     .fetch_one(p)
     .await?;
     assert_eq!(n, 1);
+    // An owner signing in again sees the committed revocations in their export.
+    let session = "a".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token,sudo_until)
+         VALUES (sha256($1::bytea),$2,now()+interval '1 hour',now()+interval '1 day','test',repeat('c',64),now()+interval '5 minutes')",
+    )
+    .bind(session.as_bytes()).bind(id).execute(p).await?;
+    let export =
+        crate::export::download(p, &crate::export::ExportConfig { enabled: true }, &session)
+            .await
+            .map_err(|status| status.to_string())?;
+    assert_eq!(export["account_passkeys"], serde_json::json!([]));
+    assert_eq!(export["passkey_ceremonies"], serde_json::json!([]));
+    assert!(export["account_recovery_keys"][0]["revoked_at"].is_string());
+    assert!(export["account_recovery_keys"][0].get("key_hash").is_none());
+    assert_eq!(export["account_recovery_key_events"][0]["kind"], "revoked");
     db.close().await
 }
 #[tokio::test]
@@ -209,6 +229,7 @@ async fn refusal_matrix_and_generic_requests() -> Result<(), Box<dyn std::error:
     };
     let p = &db.pool;
     let id = account(p).await?;
+    independent_credentials::seed(p, id, true).await?;
     let handle = crate::native_recovery_test_support::handle(p, id).await?;
     for e in ["absent@example.test", "bad"] {
         request(p, e, &key()).await?;
@@ -265,6 +286,7 @@ async fn refusal_matrix_and_generic_requests() -> Result<(), Box<dyn std::error:
         .fetch_one(p)
         .await?;
     assert_eq!(h, "old");
+    independent_credentials::assert_revoked(p, id, false).await?;
     db.close().await
 }
 #[tokio::test]
@@ -399,6 +421,7 @@ async fn audit_failure_rolls_back_password_token_and_sessions()
     };
     let p = &db.pool;
     let id = account(p).await?;
+    independent_credentials::seed(p, id, true).await?;
     request(p, "reset@example.test", &key()).await?;
     let t = token(p).await?;
     sqlx::query("INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token) VALUES (decode(repeat('ab',32),'hex'),$1,now()+interval '1 hour',now()+interval '1 day','test',repeat('c',64))").bind(id).execute(p).await?;
@@ -416,6 +439,15 @@ async fn audit_failure_rolls_back_password_token_and_sessions()
         .fetch_one(p)
         .await?;
     assert_eq!(sessions, 1);
+    independent_credentials::assert_revoked(p, id, false).await?;
+    sqlx::query("DROP TRIGGER refuse_reset_audit ON audit_log")
+        .execute(p)
+        .await?;
+    assert_eq!(
+        complete(p, input("reset@example.test", &t)).await?,
+        Completion::Completed
+    );
+    independent_credentials::assert_revoked(p, id, true).await?;
     db.close().await
 }
 

@@ -1,6 +1,7 @@
 use super::*;
 use crate::breach::tests::{Mock, Reply, range};
 use crate::credentials_test_db as database;
+use crate::password_replacement_test_support as independent_credentials;
 #[derive(Debug)]
 struct Accounts(crate::accounts::Accounts);
 impl oteryn_notify::AccountState for Accounts {
@@ -250,6 +251,7 @@ async fn integrated_change(
         sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES($1,$2,$3,'test',now()+interval '1 hour',now()+interval '1 day')").bind(vec![n;32]).bind(account).bind("a".repeat(64)).execute(&pool).await?;
     }
     for account in [id, other] {
+        independent_credentials::seed(&pool, account, true).await?;
         sqlx::query("INSERT INTO oauth_token_families(id,account_id,client_id,credential_hash) VALUES(uuidv7(),$1,'test',decode(repeat('00',32),'hex'))").bind(account).execute(&pool).await?;
         sqlx::query("INSERT INTO oauth_authorization_codes(code_hash,account_id,client_id,redirect_uri,challenge,credential_hash) VALUES($1,$2,'test','https://example.test/callback','test',$1)").bind(account.as_bytes().repeat(2)).bind(account).execute(&pool).await?;
         sqlx::query("INSERT INTO device_sessions(id,account_id,client_id,enrollment_token_id,game_generation,native_generation,absolute_expires_at,idle_expires_at) VALUES(uuidv7(),$1,uuidv7(),$2,1,1,9999999999,9999999999)").bind(account).bind(account.to_string()).execute(&pool).await?;
@@ -307,6 +309,7 @@ async fn integrated_change(
                 generation
             )
         );
+        independent_credentials::assert_revoked(&pool, account, revoked).await?;
     }
     // The change ends the account's native recovery handles in its transaction.
     assert_eq!(

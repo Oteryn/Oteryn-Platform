@@ -233,12 +233,10 @@ impl RecoveryKeys {
             return Err(Error::Rejected);
         }
 
-        let result=sqlx::query("UPDATE account_recovery_keys SET revoked_at=now(),updated_at=now() WHERE account_id=$1 AND used_at IS NULL AND revoked_at IS NULL").bind(id).execute(&mut *tx).await?;
-        if result.rows_affected() != 1 {
+        if !revoke_key(&mut tx, id).await? {
             return Err(Error::Rejected);
         }
         crate::reset::clear_key_reissue(&mut tx, id).await?;
-        event(&mut tx, id, "revoked").await?;
         tx.commit().await?;
         Ok(())
     }
@@ -383,6 +381,22 @@ async fn event(conn: &mut PgConnection, id: AccountId, kind: &str) -> Result<(),
         .await?;
     Ok(())
 }
+
+async fn revoke_key(conn: &mut PgConnection, id: AccountId) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "WITH revoked AS (
+             UPDATE account_recovery_keys SET revoked_at=now(),updated_at=now()
+             WHERE account_id=$1 AND used_at IS NULL AND revoked_at IS NULL
+             RETURNING account_id
+         )
+         INSERT INTO account_recovery_key_events (account_id,kind)
+         SELECT account_id,'revoked' FROM revoked",
+    )
+    .bind(id)
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
 pub fn normalize(raw: &str) -> String {
     raw.bytes()
         .filter(u8::is_ascii_alphanumeric)
@@ -429,16 +443,37 @@ pub fn integrated_security(conn: &mut PgConnection, id: AccountId) -> ResetFutur
             "DELETE FROM account_mfa_tokens WHERE account_id=$1",
             "DELETE FROM account_recovery_codes WHERE account_id=$1",
             "DELETE FROM account_mfa_totp WHERE account_id=$1",
-            "DELETE FROM account_passkeys WHERE account_id=$1",
-            "DELETE FROM passkey_ceremonies WHERE account_id=$1",
             "UPDATE accounts SET login_mfa_required=false WHERE id=$1",
         ] {
             sqlx::query(statement).bind(id).execute(&mut *conn).await?;
         }
+        revoke_passkeys(conn, id).await?;
         revoke_authorizations(conn, id).await?;
         Ok(())
     })
 }
+
+async fn revoke_passkeys(conn: &mut PgConnection, id: AccountId) -> Result<(), sqlx::Error> {
+    for statement in [
+        "DELETE FROM account_passkeys WHERE account_id=$1",
+        "DELETE FROM passkey_ceremonies WHERE account_id=$1",
+    ] {
+        sqlx::query(statement).bind(id).execute(&mut *conn).await?;
+    }
+    Ok(())
+}
+
+/// Call under the account lock when replacing its password. These credentials
+/// may have been enrolled using the old password, even when their routes are disabled now.
+pub(crate) async fn revoke_password_replacement_credentials(
+    conn: &mut PgConnection,
+    id: AccountId,
+) -> Result<(), sqlx::Error> {
+    revoke_passkeys(conn, id).await?;
+    revoke_key(conn, id).await?;
+    Ok(())
+}
+
 /// Shared transactional revocation; callers retain MFA and advance the native generation.
 pub async fn revoke_authorizations(
     conn: &mut PgConnection,

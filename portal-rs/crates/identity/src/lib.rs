@@ -45,6 +45,9 @@ mod oauth_mfa_web_tests;
 #[cfg(test)]
 mod native_recovery_test_support;
 
+#[cfg(test)]
+mod password_replacement_test_support;
+
 pub mod mutation_actor;
 pub mod newsletter_mail;
 pub mod notification_preferences;
