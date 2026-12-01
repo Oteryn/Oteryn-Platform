@@ -186,6 +186,22 @@ class StagingDeploy(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'provenance'):
                     staging.verify_image('oteryn-staging:aaaaaaaa-arm64', SHA)
 
+    def test_browser_build_carries_verified_revision(self):
+        staging = self.staging
+        dockerfile = (HERE / 'staging.Dockerfile').read_text()
+        self.assertIn(
+            'grep -aFq -- "$OTERYN_BUILD_COMMIT" /out/oteryn-portal \\\n'
+            '    && printf \'%s\' "$OTERYN_BUILD_COMMIT" > /out/ledger-revision',
+            dockerfile,
+        )
+        browser = dockerfile.split(' AS browser\n', 1)[1]
+        self.assertIn('COPY --from=build /out/ledger-revision /app/ledger-revision\n', browser)
+        with patch.object(staging, 'run') as run, patch.object(staging, 'verify_image') as verify:
+            staging.build(self.root / 'src' / SHA, SHA, 'browser')
+        self.assertIn(f'OTERYN_BUILD_COMMIT={SHA}', run.call_args.args[0])
+        self.assertIn(f'{staging.REVISION}={SHA}', run.call_args.args[0])
+        verify.assert_called_once_with(staging.image_tag(SHA, 'browser'), SHA)
+
     def test_daemon_queues_before_parent_returns_and_preserves_pending_status(self):
         staging = self.staging
         with patch.object(staging, 'production_idle'), patch.object(staging.os, 'fork', return_value=123), \

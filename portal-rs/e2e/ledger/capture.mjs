@@ -34,11 +34,28 @@ export function inventoryDigest() {
     .digest('hex');
 }
 
+function sourceProvenance() {
+  // Staging copies this file from the verified build into the read-only image.
+  let revision;
+  try {
+    revision = readFileSync('/app/ledger-revision', 'utf8');
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    return {
+      revision: git('rev-parse', 'HEAD'),
+      clean: git('status', '--porcelain', '--untracked-files=normal') === '',
+    };
+  }
+  if (revision.length !== 40 || !/^[a-f0-9]{40}$/.test(revision)) {
+    throw new Error('Invalid staging ledger revision.');
+  }
+  return { revision, clean: true };
+}
+
 export function beginCapture() {
   return {
-    revision: git('rev-parse', 'HEAD'),
+    ...sourceProvenance(),
     runId: randomUUID(),
-    clean: git('status', '--porcelain', '--untracked-files=normal') === '',
     inventory: inventoryDigest(),
   };
 }

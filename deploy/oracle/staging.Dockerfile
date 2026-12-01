@@ -18,7 +18,8 @@ RUN --network=none \
     test "${#OTERYN_BUILD_COMMIT}" = 40 \
     && cargo build --offline --locked --release -p oteryn-portal \
     && install -D -m 0755 target/release/oteryn-portal /out/oteryn-portal \
-    && grep -aFq -- "$OTERYN_BUILD_COMMIT" /out/oteryn-portal
+    && grep -aFq -- "$OTERYN_BUILD_COMMIT" /out/oteryn-portal \
+    && printf '%s' "$OTERYN_BUILD_COMMIT" > /out/ledger-revision
 
 FROM sources AS builder
 COPY static ./static
@@ -58,6 +59,7 @@ COPY --from=e2e package.json package-lock.json ./
 RUN PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci --ignore-scripts --no-audit --no-fund
 COPY --from=e2e . .
 COPY --from=runtime /app /app
+COPY --from=build /out/ledger-revision /app/ledger-revision
 # The Playwright base can have an older libc than the Rust builder. Seed
 # fixtures execute the same portal binary with its builder's loader and libs.
 COPY --from=build /usr/lib/*-linux-gnu/ld-linux-*.so.* /usr/lib/*-linux-gnu/libc.so.6 /usr/lib/*-linux-gnu/libm.so.6 /usr/lib/*-linux-gnu/libgcc_s.so.1 /portal-lib/
