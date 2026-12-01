@@ -47,6 +47,10 @@ class BackupError(Exception):
     pass
 
 
+class BackupInterrupted(Exception):
+    pass
+
+
 class Group(NamedTuple):
     cluster: str
     kind: str
@@ -189,26 +193,32 @@ def spool(volume):
     return path
 
 
-def spools():
+def cluster_spool(cluster):
+    if cluster == 'game':
+        return spool('oteryn-oracle-game_game_backup')
     platform = 'oteryn-oracle_postgres_backup'
     if (CONFIG / 'platform-volume').exists():
         platform = config_value('platform-volume')
         if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]*', platform):
             raise BackupError('invalid Platform spool volume name')
-    return {
-        'platform': spool(platform),
-        'game': spool('oteryn-oracle-game_game_backup'),
-    }
+    return spool(platform)
 
 
-def wal_groups(cluster, root):
+def spools():
+    return {cluster: cluster_spool(cluster) for cluster in CLUSTERS}
+
+
+def wal_groups(cluster, root, *, on_missing_checksum=None):
     for path in sorted((root / 'wal').iterdir()):
         if not re.fullmatch(WAL, path.name) or not path.is_file():
             continue
         checksum = path.with_name(path.name + '.sha256')
         # The archiver publishes the checksum first. A final gzip with no checksum is damaged.
         if not checksum.is_file():
-            raise BackupError(f'missing checksum for {cluster}/wal/{path.name}')
+            identity = f'{cluster}/wal/{path.name}'
+            if on_missing_checksum is None or path.is_symlink() or os.path.lexists(checksum):
+                raise BackupError(f'missing checksum for {identity}')
+            on_missing_checksum(identity)
         stamp = dt.datetime.fromtimestamp(path.stat().st_mtime, UTC).strftime(FORMAT)
         yield Group(cluster, 'wal', path.name, stamp, path.parent, (path.name, checksum.name))
 
@@ -385,6 +395,21 @@ def retention(inventory, now):
                 yield item
 
 
+def local_groups(cluster, *, on_missing_checksum):
+    root = cluster_spool(cluster)
+    groups = {}
+    for kind, candidates in (
+        ('wal', wal_groups(cluster, root, on_missing_checksum=on_missing_checksum)),
+        ('base', backup_groups(cluster, root, 'base')),
+        ('dump', backup_groups(cluster, root, 'dump')),
+    ):
+        completed = {group.identity: group for group in candidates}
+        if not completed:
+            raise BackupError(f'no completed {cluster} {kind} backups found')
+        groups.update(completed)
+    return groups
+
+
 def sync(scratch, receipts, result):
     remote = Remote()
     recipient = config_value('age-recipient')
@@ -395,29 +420,40 @@ def sync(scratch, receipts, result):
     inventory = remote.inventory()
     now = dt.datetime.now(UTC)
     groups = {}
-    for cluster, root in spools().items():
-        for kind, candidates in (
-            ('wal', wal_groups(cluster, root)),
-            ('base', backup_groups(cluster, root, 'base')),
-            ('dump', backup_groups(cluster, root, 'dump')),
-        ):
-            completed = {group.identity: group for group in candidates}
-            if not completed:
-                raise BackupError(f'no completed {cluster} {kind} backups found')
-            groups.update(completed)
+    missing_checksums = set()
+    inventory_errors = {}
+    for cluster in CLUSTERS:
+        try:
+            groups.update(local_groups(cluster, on_missing_checksum=missing_checksums.add))
+        except BackupError as error:
+            inventory_errors[cluster] = str(error)
+        except (OSError, ValueError, OverflowError) as error:
+            inventory_errors[cluster] = f'{cluster} spool inventory failed ({type(error).__name__})'
+    if inventory_errors:
+        result['inventory_errors'] = inventory_errors
+    if missing_checksums:
+        result['missing_wal_checksums'] = sorted(missing_checksums)
+        for identity in result['missing_wal_checksums']:
+            print(f'offsite-backup: missing checksum for {identity}', file=sys.stderr)
     projected = {
         identity: RemoteObject(identity, group.stamp, '', '')
         for identity, group in groups.items()
     }
     projected.update(inventory)
     expired = {item.identity for item in retention(projected, now)}
-    uploads = result['uploaded'] = {}
-    uploads.update(dict.fromkeys(CLUSTERS, 0))
+    uploads = result['uploaded'] = dict.fromkeys(CLUSTERS, 0)
     for group in groups.values():
         if group.identity in expired:
             continue
-        plain = fingerprint(group)
         previous = receipts.get(group.identity)
+        if group.identity in missing_checksums:
+            if previous is None:
+                raise BackupError(f'missing checksum for {group.identity} and no R2 receipt')
+            # A receipt is recorded before upload, so also check the remote bytes.
+            item = receipts.verify(group.identity, previous.plain, inventory)
+            remote.verify(item, scratch)
+            continue
+        plain = fingerprint(group)
         if previous and previous.plain != plain:
             raise BackupError(f'published plaintext changed for {group.identity}')
         if group.identity in inventory:
@@ -425,6 +461,9 @@ def sync(scratch, receipts, result):
         else:
             inventory[group.identity] = publish(group, plain, receipts, remote, scratch)
             uploads[group.cluster] += 1
+    # Keep remote retention fail-closed when any local inventory is incomplete.
+    if inventory_errors:
+        raise BackupError('; '.join(inventory_errors.values()))
     deletions = list(retention(inventory, now))
     for item in deletions:
         receipts.verify(item.identity, item.plain, inventory)
@@ -435,7 +474,7 @@ def sync(scratch, receipts, result):
 
 
 def interrupted(_signal, _frame):
-    raise BackupError('backup job interrupted')
+    raise BackupInterrupted('backup job interrupted')
 
 
 def run_job(name, operation):
@@ -450,7 +489,7 @@ def run_job(name, operation):
                 with contextlib.closing(sqlite3.connect(STATE / 'receipts.sqlite3')) as db:
                     operation(Path(directory), Receipts(db), result)
         result['ok'] = True
-    except BackupError as error:
+    except (BackupError, BackupInterrupted) as error:
         result['error'] = str(error)
     except (Exception, KeyboardInterrupt) as error:
         result['error'] = f'job failed ({type(error).__name__})'

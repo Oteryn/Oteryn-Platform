@@ -111,17 +111,49 @@ pub fn configured_public_origin() -> Option<String> {
 
 impl AccountMail {
     pub fn configured() -> crate::Result<Self> {
-        let origin = public_origin(&std::env::var("OTERYN_PUBLIC_ORIGIN")?)
+        Self::from_lookup(|key| std::env::var(key)).map_err(Into::into)
+    }
+
+    pub fn from_lookup(
+        get: impl Fn(&str) -> Result<String, std::env::VarError>,
+    ) -> Result<Self, &'static str> {
+        let required = |key| {
+            get(key)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .ok_or("account mail configuration unavailable")
+        };
+        let optional = |key| match get(key) {
+            Ok(value) => Ok(Some(value)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(_) => Err("invalid SMTP configuration encoding"),
+        };
+        let origin = public_origin(&required("OTERYN_PUBLIC_ORIGIN")?)
             .filter(|origin| origin.starts_with("https://"))
             .ok_or("account mail origin must be an HTTPS origin")?;
-        let _: lettre::message::Mailbox = std::env::var("OTERYN_SMTP_FROM")?.parse()?;
+        let from: lettre::message::Mailbox = required("OTERYN_MAIL_FROM")?
+            .parse()
+            .map_err(|_| "invalid account mail sender")?;
+        if let Some(override_sender) = optional("OTERYN_SMTP_FROM")? {
+            override_sender
+                .parse::<lettre::message::Mailbox>()
+                .map_err(|_| "invalid security mail sender")?;
+        }
+        let transport = TransportConfig::parse(
+            optional("OTERYN_SMTP_TLS_MODE")?.as_deref(),
+            optional("OTERYN_SMTP_PORT")?.as_deref(),
+        )?
+        .transport(
+            &required("OTERYN_SMTP_HOST")?,
+            Credentials::new(
+                required("OTERYN_SMTP_USERNAME")?,
+                required("OTERYN_SMTP_PASSWORD")?,
+            ),
+        )
+        .map_err(|_| "invalid account mail transport")?;
         Ok(Self {
-            transport: transport(
-                &std::env::var("OTERYN_SMTP_HOST")?,
-                std::env::var("OTERYN_SMTP_USERNAME")?,
-                std::env::var("OTERYN_SMTP_PASSWORD")?,
-            )?,
-            from: std::env::var("OTERYN_MAIL_FROM")?.parse()?,
+            transport,
+            from,
             origin,
         })
     }

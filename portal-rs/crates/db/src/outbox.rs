@@ -1,7 +1,7 @@
 //! Transactional, at-least-once job delivery. Handlers must make their effects idempotent.
 
-use sqlx::{Connection, QueryBuilder};
 pub use sqlx::types::{Uuid, time::OffsetDateTime};
+use sqlx::{Connection, QueryBuilder};
 pub use sqlx::{Error, PgPool, Postgres, Transaction};
 use std::time::Duration;
 
@@ -90,18 +90,22 @@ impl CoinRefundScope {
     /// Match the durable order and capture before consuming an attempt.
     pub fn restrict_claim(&self, query: &mut QueryBuilder<Postgres>) {
         query
-            .push(" AND (kind <> 'payments.coin_refund' OR EXISTS (
+            .push(
+                " AND (kind <> 'payments.coin_refund' OR EXISTS (
                 SELECT FROM coin_purchase_orders purchase
                 WHERE purchase.id=CASE WHEN pg_input_is_valid(outbox.idempotency_key,'uuid')
                                        THEN outbox.idempotency_key::uuid END
-                  AND purchase.environment=")
+                  AND purchase.environment=",
+            )
             .push_bind(&self.environment)
             .push(" AND (")
             .push_bind(self.merchant.as_deref())
-            .push("::text IS NULL OR EXISTS (
+            .push(
+                "::text IS NULL OR EXISTS (
                 SELECT FROM stripe_capture_evidence capture
                 WHERE capture.order_id=purchase.id AND capture.environment=purchase.environment
-                    AND capture.merchant=")
+                    AND capture.merchant=",
+            )
             .push_bind(self.merchant.as_deref())
             .push("))))");
     }
@@ -119,7 +123,8 @@ pub async fn claim_with_coin_refund_scope(
         if let Some(scope) = refund_scope {
             scope.restrict_claim(query);
         }
-    }).await
+    })
+    .await
 }
 
 /// Apply a trusted domain predicate to both claim and expired-lease eligibility.

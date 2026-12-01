@@ -165,7 +165,7 @@ impl Dispatch {
         Self::configured_stripe(pool, lookup)
     }
 
-    fn claim_scope(&self) -> outbox::CoinRefundScope {
+    pub fn claim_scope(&self) -> outbox::CoinRefundScope {
         outbox::CoinRefundScope {
             environment: self.environment.clone(),
             merchant: self
@@ -439,7 +439,13 @@ impl Dispatch {
         let (send, may_post, tagged) = loop {
             let mut tx = self.pool.begin().await?;
             oteryn_db::mutation_budget(&mut tx).await?;
-            let purchase = lock_delivery_in(&mut tx, refund, &self.environment, Some(self.provider_name())).await?;
+            let purchase = lock_delivery_in(
+                &mut tx,
+                refund,
+                &self.environment,
+                Some(self.provider_name()),
+            )
+            .await?;
             let capture = match &self.stripe {
                 Some(stripe) if stripe.merchant().is_some() => {
                     Some(self.bound_capture(&mut tx, stripe, refund).await?)
@@ -637,7 +643,13 @@ impl Dispatch {
     async fn finish(&self, refund: &Refund, outcome: RefundOutcome) -> Result<(), Error> {
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
-        let purchase = lock_delivery_in(&mut tx, refund, &self.environment, Some(self.provider_name())).await?;
+        let purchase = lock_delivery_in(
+            &mut tx,
+            refund,
+            &self.environment,
+            Some(self.provider_name()),
+        )
+        .await?;
         if payout_in(&mut tx, refund.order, refund.request_id)
             .await?
             .is_none()
@@ -1128,6 +1140,16 @@ pub(crate) async fn resolve_reversal_refund_in(
     Ok(true)
 }
 
+impl outbox::Cleanup for Dispatch {
+    fn clean(&self) -> outbox::CleanupFuture<'_> {
+        Box::pin(async {
+            self.recover_dead(false)
+                .await
+                .map_err(|error| error.to_string())
+        })
+    }
+}
+
 impl outbox::Cleanup for Recovery {
     fn clean(&self) -> outbox::CleanupFuture<'_> {
         Box::pin(async {
@@ -1227,7 +1249,13 @@ impl Dispatch {
         }
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
-        let purchase = lock_delivery_in(&mut tx, &refund, &self.environment, Some(self.provider_name())).await?;
+        let purchase = lock_delivery_in(
+            &mut tx,
+            &refund,
+            &self.environment,
+            Some(self.provider_name()),
+        )
+        .await?;
         let capture = self.bound_capture(&mut tx, stripe, &refund).await?;
         let settled = payout_in(&mut tx, refund.order, refund.request_id)
             .await?
@@ -1252,21 +1280,22 @@ impl Dispatch {
             };
             if allow_initial_post && refund.coins > 0 && attempt.is_none() && !dispute_open {
                 tx.commit().await?;
-                self.deliver_refund(&refund, StripePosting::FirstAttempt).await?;
+                self.deliver_refund(&refund, StripePosting::FirstAttempt)
+                    .await?;
             } else {
-            let closed_dispute = if dispute_open {
-                None
-            } else {
-                self.closed_dispute_for_dead_refund(&mut tx, &refund, merchant, &capture)
-                    .await?
-            };
-            tx.commit().await?;
-            let (refunded, outcome) = stripe
-                .read_refund(&capture, &refund, tagged, closed_dispute)
-                .await?;
-            let outcome = outcome.ok_or(Error::Unavailable)?;
-            self.settle_stripe_readback(stripe, capture, &refund, refunded, outcome)
-                .await?;
+                let closed_dispute = if dispute_open {
+                    None
+                } else {
+                    self.closed_dispute_for_dead_refund(&mut tx, &refund, merchant, &capture)
+                        .await?
+                };
+                tx.commit().await?;
+                let (refunded, outcome) = stripe
+                    .read_refund(&capture, &refund, tagged, closed_dispute)
+                    .await?;
+                let outcome = outcome.ok_or(Error::Unavailable)?;
+                self.settle_stripe_readback(stripe, capture, &refund, refunded, outcome)
+                    .await?;
             }
         } else {
             tx.commit().await?;

@@ -182,8 +182,7 @@ async fn show(
     Extension(session): Extension<BrowserSession>,
     config: RegisterSettings,
     Query(native): Query<NativeSelection>,
-    nonce: Option<Extension<CspNonce>>,
-    verifier: Option<Extension<Verifier>>,
+    (nonce, verifier): (Option<Extension<CspNonce>>, Option<Extension<Verifier>>),
     signup: Option<Extension<SignupAvailable>>,
 ) -> Result<Response, StatusCode> {
     if signup.is_some_and(|Extension(signup)| !signup.0) {

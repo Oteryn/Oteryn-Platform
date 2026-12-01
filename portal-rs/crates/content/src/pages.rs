@@ -358,7 +358,9 @@ async fn show_page(
                         &body,
                         actions,
                         &text(lang, fallback),
-                        chrome.as_ref().is_some_and(|chrome| chrome.registration_mounted),
+                        chrome
+                            .as_ref()
+                            .is_some_and(|chrome| chrome.registration_mounted),
                     )
                 }
                 _ => render_markdown(&body),

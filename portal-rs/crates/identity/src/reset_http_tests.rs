@@ -8,7 +8,8 @@ fn test_router(
     sessions: SessionLayer,
     reissue: Enabled,
 ) -> Router {
-    router(pool, key.clone(), sessions, reissue, key.is_some()).layer(Extension(BrowserLogin(true)))
+    let requests_enabled = key.is_some();
+    router(pool, key, sessions, reissue, requests_enabled).layer(Extension(BrowserLogin(true)))
 }
 
 #[tokio::test]
@@ -21,7 +22,6 @@ async fn browser_forms_csrf_and_limits() -> Result<(), Box<dyn std::error::Error
         Some(DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?),
         SessionLayer::new(db.pool.clone()),
         Enabled(false),
-        true,
     )
     .layer(Extension(ConnectInfo(
         "127.0.0.1:1234".parse::<SocketAddr>()?,
@@ -137,7 +137,6 @@ async fn browser_reset_success_and_bad_input() -> TestResult {
         Some(key.clone()),
         SessionLayer::new(db.pool.clone()),
         Enabled(false),
-        true,
     )
     .layer(Extension(ConnectInfo(
         "127.0.0.2:2345".parse::<SocketAddr>()?,
@@ -273,7 +272,6 @@ async fn missing_source_and_cross_origin_deny() -> TestResult {
         Some(DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?),
         SessionLayer::new(db.pool.clone()),
         Enabled(false),
-        true,
     );
     let response = app
         .clone()
@@ -334,7 +332,6 @@ async fn reset_and_source_limits_and_authenticated_refusal() -> TestResult {
         Some(DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?),
         SessionLayer::new(db.pool.clone()),
         Enabled(false),
-        true,
     );
     for (source, path, limit) in [
         ("127.0.0.3:1234", "/en/reset-password", 5),
@@ -446,7 +443,6 @@ async fn r9_bare_forgot_password_redirects() -> Result<(), Box<dyn std::error::E
         Some(DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?),
         SessionLayer::new(db.pool.clone()),
         Enabled(false),
-        true,
     )
     .fallback(oteryn_web::redirects::redirect);
     let response = app
@@ -511,7 +507,6 @@ async fn browser_backup_key_reissue() -> TestResult {
             Some(key),
             SessionLayer::new(db.pool.clone()),
             Enabled(case != "disabled"),
-            true,
         )
         .layer(Extension(ConnectInfo(
             "127.0.0.2:2345".parse::<SocketAddr>()?,
@@ -722,7 +717,6 @@ impl ForgotBrowser {
             Some(key),
             SessionLayer::new(pool.clone()),
             Enabled(false),
-            true,
         )
         .layer(Extension(ConnectInfo(
             "127.0.0.2:2345".parse::<SocketAddr>()?,
@@ -996,11 +990,17 @@ async fn browser_reset_accepts_canonical_origin_and_completes_with_login_disable
     sessions.csrf.trusted_origins = oteryn_notify::smtp::public_origin("https://portal.example/")
         .into_iter()
         .collect();
-    let app = router(db.pool.clone(), Some(key.clone()), sessions, Enabled(true), true)
-        .layer(Extension(BrowserLogin(false)))
-        .layer(Extension(ConnectInfo(
-            "127.0.0.2:2345".parse::<SocketAddr>()?,
-        )));
+    let app = router(
+        db.pool.clone(),
+        Some(key.clone()),
+        sessions,
+        Enabled(true),
+        true,
+    )
+    .layer(Extension(BrowserLogin(false)))
+    .layer(Extension(ConnectInfo(
+        "127.0.0.2:2345".parse::<SocketAddr>()?,
+    )));
     let (cookie, html) = reissue_browser(&app, "/pl/forgot-password").await?;
     assert!(!html.contains("href=\"/pl/login\""));
     let csrf = reissue_field(&html, "_csrf")?;

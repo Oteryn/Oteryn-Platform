@@ -121,7 +121,8 @@ impl Puzzles {
         media: Option<Media>,
     ) -> Result<Uuid, Error> {
         definition.validate_publication()?;
-        self.visible_locked(tx, definition, Some(definition.world_version)).await?;
+        self.visible_locked(tx, definition, Some(definition.world_version))
+            .await?;
         // Keep the world pointer locked before taking the per-day publication lock.
         sqlx::query(
             "SELECT pg_advisory_xact_lock('puzzles_daily'::regclass::oid::int, $1::date - DATE '2000-01-01')",

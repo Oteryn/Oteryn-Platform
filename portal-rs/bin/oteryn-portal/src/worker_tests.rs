@@ -3031,7 +3031,7 @@ async fn missing_reset_smtp_refuses_browser_admission_but_preserves_other_jobs()
             .oneshot(Request::get("/en/forgot-password").body(Body::empty())?)
             .await?;
         if mode == "invalid_override" {
-            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
             assert!(matches!(
                 configured(db.pool.clone()).await,
                 Err(error) if error.to_string() == "SMTP configuration invalid"
@@ -3148,9 +3148,6 @@ async fn missing_reset_smtp_refuses_browser_admission_but_preserves_other_jobs()
                 .env("OTERYN_SMTP_USERNAME", "fixture")
                 .env("OTERYN_SMTP_PASSWORD", "fixture")
                 .env("OTERYN_MAIL_FROM", "fixture@example.test");
-        }
-        if mode == "configured" {
-            cmd.env("OTERYN_SMTP_FROM", "fixture@example.test");
         }
         match mode {
             "configured" => cmd.env("OTERYN_SMTP_FROM", "security@example.test"),

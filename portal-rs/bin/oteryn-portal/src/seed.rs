@@ -344,14 +344,39 @@ async fn account(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
         return Err(bad("accountId is reserved for the commerce seed actor"));
     }
     let mut tx = pool.begin().await?;
-    let existing =
+    let find_account = || {
         sqlx::query("SELECT id, password_hash, email_verified_at IS NOT NULL AS verified FROM accounts WHERE lower(email)=$1 FOR UPDATE")
             .bind(&email)
-            .fetch_optional(&mut *tx)
+    };
+    let (id, existing): (Uuid, _) = if let Some(row) =
+        find_account().fetch_optional(&mut *tx).await?
+    {
+        (row.try_get("id")?, Some(row))
+    } else {
+        let id = requested.unwrap_or_else(Uuid::now_v7);
+        let hash = oteryn_identity::password::hash(password)
+            .map_err(|_| SeedError::Unavailable("password hashing"))?;
+        let inserted = sqlx::query("INSERT INTO accounts (id, email, email_verified_at, password_hash, status, locale, native_security_generation) VALUES ($1, $2, CASE WHEN $5 THEN now() END, $3, 'active', $4, 1) ON CONFLICT DO NOTHING")
+            .bind(id)
+            .bind(&email)
+            .bind(hash)
+            .bind(locale)
+            .bind(verified)
+            .execute(&mut *tx)
             .await?;
-    let already_exists = existing.is_some();
-    let id: Uuid = if let Some(row) = existing {
-        let id: Uuid = row.try_get("id")?;
+        if inserted.rows_affected() == 1 {
+            (id, None)
+        } else {
+            // A concurrent insert can win either unique constraint. Read the
+            // committed email row before deciding whether this is a conflict.
+            let row = find_account()
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| SeedError::Conflict("accountId belongs to another email".into()))?;
+            (row.try_get("id")?, Some(row))
+        }
+    };
+    if let Some(row) = &existing {
         if id == commerce::SEED_ACTOR {
             return Err(SeedError::Conflict(
                 "email belongs to the commerce seed actor id".into(),
@@ -371,33 +396,14 @@ async fn account(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
                 "account exists with a different password".into(),
             ));
         }
-        id
-    } else {
-        let id = requested.unwrap_or_else(Uuid::now_v7);
-        let hash = oteryn_identity::password::hash(password)
-            .map_err(|_| SeedError::Unavailable("password hashing"))?;
-        let inserted = sqlx::query("INSERT INTO accounts (id, email, email_verified_at, password_hash, status, locale, native_security_generation) VALUES ($1, $2, CASE WHEN $5 THEN now() END, $3, 'active', $4, 1) ON CONFLICT (id) DO NOTHING")
-            .bind(id)
-            .bind(&email)
-            .bind(hash)
-            .bind(locale)
-            .bind(verified)
-            .execute(&mut *tx)
-            .await?;
-        if inserted.rows_affected() != 1 {
-            return Err(SeedError::Conflict(
-                "accountId belongs to another email".into(),
-            ));
-        }
-        id
-    };
+    }
     if let Some(role) = role {
         let role_id: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key=$1 AND built_in")
             .bind(role)
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| bad("role must be built in"))?;
-        if already_exists {
+        if existing.is_some() {
             let assigned: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM account_roles WHERE account_id=$1 AND role_id=$2)",
             )

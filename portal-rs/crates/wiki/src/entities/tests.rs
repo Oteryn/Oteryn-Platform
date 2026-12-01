@@ -1343,3 +1343,46 @@ async fn encoded_entity_kind_shares_page_budget() {
     }
     db.close().await;
 }
+
+#[tokio::test]
+async fn legacy_article_slug_reaches_the_site_fallback() -> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open().await.ok_or("PostgreSQL required")?;
+    let pool = db.pool.clone();
+    let guide: Uuid = sqlx::query_scalar(
+        "INSERT INTO wiki_guides(id,status,published_at,revision_version)
+         VALUES(uuidv7(),'published',now(),1) RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query("INSERT INTO wiki_revisions(id,guide_id,version,locale,title,slug,summary,markdown,editor,change_note)
+                 VALUES(uuidv7(),$1,1,'pl','Guide','getting-started-guide','','Guide text',uuidv7(),'')")
+        .bind(guide).execute(&pool).await?;
+    for enabled in [false, true] {
+        let app = mount(
+            crate::web::public_router(pool.clone()),
+            EntityState::new(pool.clone(), enabled),
+        )
+        .fallback(oteryn_web::redirects::redirect);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get("/wiki/getting-started-guide?page=2&secret=hidden")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            "/pl/wiki/articles/getting-started-guide?page=2"
+        );
+        for path in ["/wiki/bad%2Fslug", "/en/wiki/getting-started-guide"] {
+            let response = app
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+    }
+    db.close().await;
+    Ok(())
+}

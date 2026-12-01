@@ -79,7 +79,13 @@ pub(crate) async fn message(
     key: &'static str,
     status: StatusCode,
 ) -> Response {
-    render_message(language, key, status, session.account_id().await.is_some(), String::new())
+    render_message(
+        language,
+        key,
+        status,
+        session.account_id().await.is_some(),
+        String::new(),
+    )
 }
 
 fn render_message(
@@ -255,14 +261,12 @@ async fn refresh_verified_session(
     if !signups.is_empty() {
         session
             .set(SessionKey::new("native_signups"), &signups)
-            .await
-            ?;
+            .await?;
     }
     if let Some(attempts) = data.remove("native_login_attempts") {
         session
             .set(SessionKey::new("native_login_attempts"), &attempts)
-            .await
-            ?;
+            .await?;
     } else {
         // Compatibility for a signup started before selectors were issued.
         for key in [
@@ -274,10 +278,7 @@ async fn refresh_verified_session(
                 .and_then(|value| value.as_str())
                 .filter(|target| oteryn_identity::login::authorize_return(target))
             {
-                session
-                    .set(SessionKey::new(key), &value)
-                    .await
-                    ?;
+                session.set(SessionKey::new(key), &value).await?;
                 break;
             }
         }
@@ -288,13 +289,9 @@ async fn refresh_verified_session(
                 SessionKey::new(oteryn_identity::login::NATIVE_RETURN_KEY),
                 &target,
             )
-            .await
-            ?;
+            .await?;
         let selector = sqlx::types::Uuid::now_v7();
-        session
-            .store_native_login(selector, &target, None)
-            .await
-            ?;
+        session.store_native_login(selector, &target, None).await?;
         format!("?native_login={selector}")
     } else {
         String::new()
@@ -506,7 +503,7 @@ async fn correction_page(
     if failed && response.status() == StatusCode::OK {
         *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
     }
-    response
+    Ok(response)
 }
 
 async fn correction_form(
@@ -661,6 +658,7 @@ fn r2_expired_anonymous_verification_offers_resend() -> Result<(), askama::Error
             key: "verify-invalid",
             authenticated: false,
             correction_enabled: false,
+            native_query: String::new(),
         };
         let resend = format!("href=\"/{}/verify-email/resend\"", language.code());
         let html = page.render()?;

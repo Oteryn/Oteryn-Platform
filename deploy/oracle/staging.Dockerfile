@@ -24,6 +24,7 @@ FROM sources AS builder
 COPY static ./static
 COPY test-support ./test-support
 COPY docs ./docs
+COPY --from=e2e support/admin-control-results.json /src/e2e/support/admin-control-results.json
 COPY --from=contracts . /docs/contracts
 COPY --from=architecture BAZAAR_LIFECYCLE_STATE_TABLE.md /docs/architecture/BAZAAR_LIFECYCLE_STATE_TABLE.md
 COPY --from=oracle prepare-platform.sh /deploy/oracle/prepare-platform.sh

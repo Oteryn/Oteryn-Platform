@@ -996,7 +996,8 @@ async fn native_login_attempts_child() -> TestResult {
         db.pool.clone(),
         true,
         SessionLayer::new(db.pool.clone()),
-    ));
+    ))
+    .layer(Extension(oteryn_web::register::SignupAvailable(true)));
     let first_page = app
         .clone()
         .oneshot(request("GET", "/en/login", "", "")?)
@@ -1131,6 +1132,11 @@ async fn native_login_attempts_child() -> TestResult {
             .await?,
         account
     );
+    sqlx::query("UPDATE web_sessions SET data=data||jsonb_build_object('oauth_return',$1::text) WHERE account_id=$2")
+        .bind(&checkout)
+        .bind(account)
+        .execute(&db.pool)
+        .await?;
     let wallet = app
         .clone()
         .oneshot(request("GET", "/en/login", &authenticated, "")?)
@@ -1361,5 +1367,53 @@ async fn postgres_login_returns_only_to_the_localized_create_form() -> TestResul
         assert_eq!(response.headers()[header::LOCATION], target);
     }
     database.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn logout_delete_failure_keeps_deletion_cookie_through_error_renderer() -> TestResult {
+    use sha2::{Digest, Sha256};
+    let started = std::time::Instant::now();
+    let database = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = database.pool.clone();
+    let account: uuid::Uuid = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,email_verified_at,locale) VALUES('logout-failure@example.test','unused','active',now(),'en') RETURNING id").fetch_one(&pool).await?;
+    let raw = "e".repeat(64);
+    let csrf = "f".repeat(64);
+    sqlx::query("INSERT INTO web_sessions(id_hash,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at,account_id) VALUES($1,'logout regression',$2,now()+interval '1 hour',now()+interval '1 day',$3)").bind(Sha256::digest(raw.as_bytes()).to_vec()).bind(&csrf).bind(account).execute(&pool).await?;
+    sqlx::raw_sql("CREATE FUNCTION refuse_logout_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'test storage deletion failure'; END $$; CREATE TRIGGER refuse_logout_delete BEFORE DELETE ON web_sessions FOR EACH ROW EXECUTE FUNCTION refuse_logout_delete()").execute(&pool).await?;
+    let app = router(pool.clone(), true, SessionLayer::new(pool.clone()));
+    for path in ["/logout", "/pl/logout", "/en/logout"] {
+        let response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                path,
+                &format!("{}={raw}", session::COOKIE_NAME),
+                &format!("_csrf={csrf}"),
+            )?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .all(|v| v.to_str().is_ok_and(|s| !s.contains("Max-Age=0"))),
+            "{path}"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM web_sessions")
+                .fetch_one(&pool)
+                .await?,
+            1
+        );
+    }
+    database.close().await?;
+    eprintln!(
+        "logout_delete_failure_keeps_deletion_cookie_through_error_renderer duration: {:?}",
+        started.elapsed()
+    );
     Ok(())
 }

@@ -46,7 +46,7 @@ pub fn register(registry: &mut Registry, pool: PgPool) -> Result<(), Box<dyn std
         transport,
         from,
         origin,
-    } = AccountMail::configured().map_err(|_| "registration mail configuration invalid")?;
+    } = AccountMail::configured().map_err(|_| "SMTP configuration invalid")?;
     let mailer = Arc::new(Mailer {
         pool,
         smtp: transport,
@@ -252,15 +252,22 @@ mod tests {
                 register(&mut registry, pool.clone()).is_ok(),
                 ready_expected
             );
+            let mut reset_registry = Registry::default();
+            crate::reset_delivery::register(&mut reset_registry, pool)?;
             assert_eq!(
-                crate::reset_delivery::register(&mut Registry::default(), pool).is_ok(),
+                reset_registry.handles("email.password-reset"),
                 ready_expected
             );
             assert_eq!(
                 oteryn_identity::reset::DeliveryKey::configured_for_browser().is_some(),
                 ready_expected
             );
-            let app = admission(Router::new().fallback(|| async { StatusCode::OK }));
+            let delivery = ready();
+            let app = admission(
+                Router::new().fallback(|| async { StatusCode::OK }),
+                delivery,
+                delivery && oteryn_identity::login::enabled(),
+            );
             for prefix in ["", "/en", "/pl"] {
                 for route in [
                     "/register",
@@ -305,7 +312,9 @@ mod tests {
                 .env_remove("OTERYN_SMTP_TLS_MODE");
             match case {
                 "missing-sender" => {
-                    child.env_remove("OTERYN_SMTP_FROM");
+                    child
+                        .env_remove("OTERYN_SMTP_FROM")
+                        .env_remove("OTERYN_MAIL_FROM");
                 }
                 "malformed-sender" => {
                     child.env("OTERYN_SMTP_FROM", "bad");

@@ -31,6 +31,7 @@ REVISION = 'org.opencontainers.image.revision'
 PLAYWRIGHT_VERSION = '1.58.2'
 SHA_RE = re.compile(r'[0-9a-f]{40}')
 DEPLOY_ONLY = '--deploy-only'
+RESULT_CODES = {'passed': 0, 'failed': 1, 'interrupted': 1}
 SPEC_RE = re.compile(r'specs/[A-Za-z0-9_-][A-Za-z0-9._/-]{0,199}\.spec\.mjs')
 CRATE_RE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_-]{0,99}')
 CARGO_FAILURE = re.compile(r'^test (\S{1,500}) \.\.\. FAILED$')
@@ -346,12 +347,11 @@ def build(directory, sha, target):
             '--build-arg', 'CARGO_BUILD_JOBS=2', '--build-arg', f'OTERYN_BUILD_COMMIT={sha}',
             '--label', f'{REVISION}={sha}',
             '-f', str(ROOT / 'staging.Dockerfile'), '-t', image]
-    if target == 'browser':
+    if target in ('browser', 'builder'):
         args += ['--build-context', f'e2e={portal / "e2e"}',
                  '--build-context', f'contracts={directory / "docs/contracts"}']
-    elif target == 'builder':
-        args += ['--build-context', f'contracts={directory / "docs/contracts"}',
-                 '--build-context', f'architecture={directory / "docs/architecture"}',
+    if target == 'builder':
+        args += ['--build-context', f'architecture={directory / "docs/architecture"}',
                  '--build-context', f'oracle={directory / "deploy/oracle"}']
     run([*args, str(portal)], timeout=7200)
     verify_image(image, sha)
@@ -491,6 +491,7 @@ def configure(directory, sha):
         'OTERYN_ATLAS_DIRECTORY': '/app/staging-atlas',
         'PORTAL_PUBLIC_PROJECTIONS_AUTHORITY': 'staging-sample',
         'OTERYN_LCFA_SOURCE_AUTHORITY': 'staging-sample',
+        'OTERYN_ACCOUNT_CHARACTERS_AUTHORITY': 'staging-sample',
         'PORTAL_STAGING_SAMPLE_DATA': 'true',
         'PORTAL_CALCULATORS_EXPERIENCE_SOURCE': 'StagingPolicy|experience',
         'PORTAL_CALCULATORS_TRAINING_SOURCE': 'StagingPolicy|training',
@@ -1060,6 +1061,26 @@ def deploy(directory, sha, spec, crates, lock):
     return outcome == 'passed'
 
 
+def reconcile_status(directory, sha):
+    path = directory / 'status.json'
+    status = path.read_text()
+    if json.loads(status)['phase'] in RESULT_CODES:
+        return status
+    try:
+        lock = deploy_lock()
+    except Refusal:
+        return status
+    with lock:
+        # The deploy lock excludes a new launch or handoff. An existing
+        # qualification may still finish, so read the receipt after probing it.
+        qualifying = active_qualification()
+        status = path.read_text()
+        if qualifying != sha and json.loads(status)['phase'] not in RESULT_CODES:
+            progress(directory, sha, 'interrupted')
+            status = path.read_text()
+        return status
+
+
 def observe(command, sha=None):
     exact_sha = sha is not None
     sha = sha or pointer('latest')
@@ -1068,11 +1089,11 @@ def observe(command, sha=None):
         return 2
     directory = ROOT / 'run' / sha
     try:
-        status = (directory / 'status.json').read_text()
+        status = reconcile_status(directory, sha)
     except FileNotFoundError:
         print(f'No retained staging deployment for {sha}')
         return 2
-    result = {'passed': 0, 'failed': 1}.get(json.loads(status)['phase'], 2)
+    result = RESULT_CODES.get(json.loads(status)['phase'], 2)
     if command == 'status':
         active = pointer('current')
         active_ready = bool(active and ready(ROOT / 'run' / active)

@@ -54,7 +54,6 @@ pub(crate) async fn prepare_intent_account(
 
 impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
     pub fn new(pool: PgPool, provider: P, accounts: A, flags: PaymentFlags) -> Self {
-        let browser_topup_recovery = browser_topups_enabled();
         Self {
             pool,
             provider,
@@ -402,7 +401,6 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             .await?;
             if let Some(coins) = coins {
                 check_wallet_capacity(&mut tx, account_id, coins).await?;
-
             }
         }
         if delivered {
@@ -938,7 +936,10 @@ mod tests {
         .bind(intent.id)
         .fetch_one(&pool)
         .await?;
-        assert_eq!(state, ("pending".into(), Some(intent.id), TOP_UP_ATTEMPTS, 1, 1));
+        assert_eq!(
+            state,
+            ("pending".into(), Some(intent.id), TOP_UP_ATTEMPTS, 1, 1)
+        );
         pool.close().await;
         sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&admin)

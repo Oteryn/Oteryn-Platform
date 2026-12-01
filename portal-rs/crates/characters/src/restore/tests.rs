@@ -1285,7 +1285,9 @@ async fn round2_v1_restore_without_services_exchange() {
             "/internal/v1/game-auth/character-commands/read",
             &restored_read,
             Some(2),
-        ).await.0,
+        )
+        .await
+        .0,
         StatusCode::NOT_FOUND,
     );
     let read = include_str!("../commands/fixtures/read-request.json")

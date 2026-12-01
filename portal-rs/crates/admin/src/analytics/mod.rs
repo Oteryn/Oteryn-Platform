@@ -206,11 +206,7 @@ fn router_from_lookup(
 ) -> Result<Router, Box<dyn std::error::Error>> {
     let config = Config::from_lookup(lookup)?;
     let identities = ingest_identities(config.ingest, lookup)?;
-    let internal = router(
-        pool.clone(),
-        config.clone(),
-        Arc::new(identities),
-    );
+    let internal = router(pool.clone(), config.clone(), Arc::new(identities));
     let presentation = web::configured_router(pool.clone(), config)?;
     let maintenance = pool.clone();
     tokio::spawn(async move {

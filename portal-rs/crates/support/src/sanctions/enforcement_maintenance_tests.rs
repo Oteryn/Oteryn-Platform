@@ -76,7 +76,12 @@ impl Database {
 
     async fn migrate_maintenance(&self) -> TestResult {
         let mut tx = self.pool.begin().await?;
-        for version in [20261128130600, 20261204107001, 20261204109001, 20261205091300] {
+        for version in [
+            20261128130600,
+            20261204107001,
+            20261204109001,
+            20261205091300,
+        ] {
             let migration = oteryn_db::MIGRATOR
                 .iter()
                 .find(|entry| entry.version == version)

@@ -132,7 +132,9 @@ async fn report(
                 service.flags.weekly_email,
                 service.email_enabled(account).await.map_err(status)?,
             )
-        }
+            .map_err(status)?,
+        )
+        .into_response()),
         ("json", "sessions" | "drops") => Ok((
             [(
                 header::CONTENT_DISPOSITION,

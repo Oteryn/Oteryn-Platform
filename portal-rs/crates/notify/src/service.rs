@@ -6,7 +6,6 @@ use lettre::{
 };
 use oteryn_db::outbox::{self, OffsetDateTime, PgPool, Postgres, Transaction, Uuid};
 use std::{
-    env::VarError,
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex},
@@ -779,17 +778,20 @@ mod tests {
         smtp_from: Option<&str>,
         mail_from: Option<&str>,
     ) -> Result<SmtpSender> {
-        SmtpSender::configured_from_lookup(|key| {
-            match key {
-                "OTERYN_SMTP_HOST" => Some("smtp.example.invalid"),
-                "OTERYN_SMTP_USERNAME" | "OTERYN_SMTP_PASSWORD" => Some("fixture"),
-                "OTERYN_SMTP_FROM" => smtp_from,
-                "OTERYN_MAIL_FROM" => mail_from,
-                _ => None,
-            }
-            .map(str::to_owned)
-            .ok_or(VarError::NotPresent)
-        }, Some("OTERYN_MAIL_FROM"))
+        SmtpSender::configured_from_lookup(
+            |key| {
+                match key {
+                    "OTERYN_SMTP_HOST" => Some("smtp.example.invalid"),
+                    "OTERYN_SMTP_USERNAME" | "OTERYN_SMTP_PASSWORD" => Some("fixture"),
+                    "OTERYN_SMTP_FROM" => smtp_from,
+                    "OTERYN_MAIL_FROM" => mail_from,
+                    _ => None,
+                }
+                .map(str::to_owned)
+                .ok_or(std::env::VarError::NotPresent)
+            },
+            Some("OTERYN_MAIL_FROM"),
+        )
     }
 
     #[test]

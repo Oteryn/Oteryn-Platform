@@ -467,7 +467,10 @@ impl Routes {
         let store_settings = store_settings(
             values,
             environment,
-            valid && values.get(STORE_IDENTITY).is_some_and(|san| Identity::dns_san(san).is_ok()),
+            valid
+                && values
+                    .get(STORE_IDENTITY)
+                    .is_some_and(|san| Identity::dns_san(san).is_ok()),
         );
         let store_delivery = delivery::Delivery::new(pool.clone(), store_settings.clone());
         let store_reconciliation = store_delivery.enabled().then(|| {

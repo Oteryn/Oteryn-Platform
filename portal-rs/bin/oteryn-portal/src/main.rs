@@ -1150,7 +1150,10 @@ mod browser_configuration_tests {
             .split_once("\ntype ListenerCompletion")
             .ok_or("missing listener boundary")?;
         assert!(serve.contains("operator_routes::mount_configured(app, db.clone()"));
-        assert!(include_str!("operator_routes.rs").contains("mount(app, pool, puzzles, fixed_sets, lookup)"));
+        assert!(
+            include_str!("operator_routes.rs")
+                .contains("mount(app, pool, puzzles, fixed_sets, lookup)")
+        );
         for (routes, factory, permission) in [
             (
                 include_str!("operator_routes.rs"),

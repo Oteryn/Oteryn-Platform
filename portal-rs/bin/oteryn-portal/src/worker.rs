@@ -215,6 +215,11 @@ impl Default for Registry {
     }
 }
 impl Registry {
+    #[cfg(test)]
+    pub(crate) fn handles(&self, kind: &str) -> bool {
+        self.handlers.contains_key(kind)
+    }
+
     /// Duplicate registrations are refused instead of silently changing ownership.
     pub fn register(&mut self, kind: &str, handler: Arc<dyn Handler>) -> Result<(), String> {
         if kind.trim().is_empty() || kind.len() > 128 || self.handlers.contains_key(kind) {

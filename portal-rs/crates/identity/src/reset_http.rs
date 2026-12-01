@@ -40,7 +40,8 @@ pub fn configured_router(pool: PgPool) -> Router {
         .into_iter()
         .collect();
     let reissue = Enabled::for_browser(None);
-    router(pool, key, sessions, reissue, requests_enabled).layer(Extension(BrowserLogin::configured()))
+    router(pool, key, sessions, reissue, requests_enabled)
+        .layer(Extension(BrowserLogin::configured()))
 }
 fn router(
     pool: PgPool,

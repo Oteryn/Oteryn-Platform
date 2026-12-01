@@ -130,16 +130,15 @@ async fn page(
     session: &BrowserSession,
     failed: bool,
     passkeys_enabled: bool,
-    staff: bool,
-    registration_available: bool,
     turnstile: Widget,
     form_query: String,
+    (staff, signup): LoginSurface,
 ) -> Result<Response, StatusCode> {
     let page = LoginPage {
         lang: language.code(),
         language,
-        staff,
-        registration_available,
+        staff: staff.is_some(),
+        registration_available: signup.is_some_and(|Extension(signup)| signup.0),
         csrf: session
             .csrf_token()
             .await
@@ -202,7 +201,8 @@ async fn show(
     if staff.is_none() && uri.query() == Some(oteryn_characters::create_web::LOGIN_CONTINUATION) {
         let target = format!("/{}/account/characters/new", language.code());
         if create_return(&target) {
-            session.set(RETURN, &Some(target))
+            session
+                .set(RETURN, &Some(target))
                 .await
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         }
@@ -223,10 +223,9 @@ async fn show(
         &session,
         failed,
         staff.is_none() && crate::passkeys_http::sign_in_available(&uri, &headers),
-        staff.is_some(),
-        signup.is_some_and(|Extension(signup)| signup.0),
         Widget::new(verifier.as_deref(), Some(&nonce.0), false, language.code()),
         form_query(attempt, staff.as_deref()),
+        (staff, signup),
     )
     .await
 }
@@ -269,10 +268,9 @@ async fn submit(
             &session,
             false,
             staff.is_none() && crate::passkeys_http::sign_in_available(&uri, &headers),
-            staff.is_some(),
-            signup.is_some_and(|Extension(signup)| signup.0),
             Widget::new(verifier.as_deref(), Some(&nonce.0), true, language.code()),
             form_query(attempt, staff.as_deref()),
+            (staff, signup),
         )
         .await;
     }
@@ -539,7 +537,9 @@ async fn take_return(session: &BrowserSession) -> Result<Option<String>, sqlx::E
         .filter(|t| login::authorize_return(t)))
 }
 fn accepted_return(target: &str) -> bool {
-    login::authorize_return(target) || oteryn_payments::coin::is_checkout_return(target) || create_return(target)
+    login::authorize_return(target)
+        || oteryn_payments::coin::is_checkout_return(target)
+        || create_return(target)
 }
 
 fn create_return(target: &str) -> bool {
@@ -591,8 +591,7 @@ pub(crate) fn mfa_return(data: &serde_json::Value) -> (Option<String>, Option<&'
     }
     for key in [login::RETURN_KEY, login::NATIVE_RETURN_KEY] {
         if let Some(target) = data[key].as_str().filter(|target| {
-            login::authorize_return(target)
-                || (key == login::RETURN_KEY && accepted_return(target))
+            login::authorize_return(target) || (key == login::RETURN_KEY && accepted_return(target))
         }) {
             return (Some(target.to_owned()), Some(key));
         }

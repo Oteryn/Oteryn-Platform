@@ -5,7 +5,7 @@ use crate::{
 };
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor, message::SinglePart};
 use oteryn_identity::{
-    reset::{self, DeliveryConfig, DeliveryKey, audit},
+    reset::{DeliveryConfig, DeliveryKey, audit},
     verify::token_hash,
 };
 use oteryn_web::Language;

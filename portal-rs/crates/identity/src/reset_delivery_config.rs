@@ -1,9 +1,6 @@
 use super::DeliveryKey;
-use lettre::{
-    AsyncSmtpTransport, Tokio1Executor, message::Mailbox,
-    transport::smtp::authentication::Credentials,
-};
-use oteryn_notify::smtp::TransportConfig;
+use lettre::{AsyncSmtpTransport, Tokio1Executor, message::Mailbox};
+use oteryn_notify::smtp::AccountMail;
 use std::env::VarError;
 
 pub struct DeliveryConfig {
@@ -43,49 +40,16 @@ impl DeliveryConfig {
         let Some(key) = Self::key_from_lookup(&get)? else {
             return Ok(None);
         };
-        let required = |key| {
-            get(key)
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-                .ok_or("reset delivery configuration unavailable")
-        };
-        let optional = |key| match get(key) {
-            Ok(value) => Ok(Some(value)),
-            Err(VarError::NotPresent) => Ok(None),
-            Err(_) => Err("invalid SMTP configuration encoding"),
-        };
-        let origin = required("OTERYN_PUBLIC_ORIGIN")?;
-        let uri: axum::http::Uri = origin.parse().map_err(|_| "invalid reset origin")?;
-        if uri.scheme_str() != Some("https")
-            || uri
-                .authority()
-                .is_none_or(|authority| authority.as_str().contains('@'))
-            || uri.path() != "/"
-            || uri.query().is_some()
-            || origin.contains('#')
-        {
-            return Err("reset origin must be an HTTPS origin");
-        }
-        let smtp = TransportConfig::parse(
-            optional("OTERYN_SMTP_TLS_MODE")?.as_deref(),
-            optional("OTERYN_SMTP_PORT")?.as_deref(),
-        )?
-        .transport(
-            &required("OTERYN_SMTP_HOST")?,
-            Credentials::new(
-                required("OTERYN_SMTP_USERNAME")?,
-                required("OTERYN_SMTP_PASSWORD")?,
-            ),
-        )
-        .map_err(|_| "invalid reset SMTP transport")?;
-        let from = required("OTERYN_MAIL_FROM")?
-            .parse()
-            .map_err(|_| "invalid reset sender")?;
+        let AccountMail {
+            transport,
+            from,
+            origin,
+        } = AccountMail::from_lookup(get)?;
         Ok(Some(Self {
             key,
-            smtp,
+            smtp: transport,
             from,
-            origin: origin.trim_end_matches('/').to_owned(),
+            origin,
         }))
     }
 }

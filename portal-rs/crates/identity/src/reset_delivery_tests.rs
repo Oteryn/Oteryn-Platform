@@ -1,7 +1,9 @@
 use super::*;
 use crate::reset_http::tests::{
-    ForgotBrowser, RESET_PRIMARY, assert_replacement_is_single_use, assert_reset_completions, db, queued_reset_tokens, resend_account,
+    ForgotBrowser, RESET_PRIMARY, assert_replacement_is_single_use, assert_reset_completions, db,
+    queued_reset_tokens, resend_account,
 };
+use oteryn_identity::reset;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 #[tokio::test]
 async fn encrypted_delivery_renders_and_refuses_tampering_and_consumed_tokens()
@@ -99,7 +101,7 @@ async fn reset_after_delivery_exhausts_retries(
             if ambiguous_first_attempt && attempt == 1 {
                 smtp_accept_data_without_reply(&mut socket).await?;
             } else {
-                socket.write_all(b"421 Service unavailable\r\n").await?;
+                drop(socket);
             }
             Ok::<_, std::io::Error>(())
         };
