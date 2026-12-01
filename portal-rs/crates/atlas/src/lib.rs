@@ -13,3 +13,4 @@ pub mod bestiary;
 pub mod navigation;
 
 mod config;
+pub mod wiki_links;

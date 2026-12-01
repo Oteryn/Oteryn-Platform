@@ -169,7 +169,7 @@ async fn postgres_viewer_routes() -> TestResult {
         );
         let body = String::from_utf8(to_bytes(r.into_body(), 1_000_000).await?.to_vec())?;
         assert!(body.contains(&format!("lang=\"{lang}\"")));
-        assert!(body.contains("&#34;wiki_entities&#34;:false"));
+        assert!(body.contains("&#34;npc_wiki_links&#34;:{}"));
         assert!(body.contains("&#34;x&#34;:100"));
         assert!(body.contains("aria-describedby=\"help status\""));
         assert!(body.contains("id=\"status\" role=\"status\" aria-atomic=\"true\""));
@@ -178,7 +178,18 @@ async fn postgres_viewer_routes() -> TestResult {
         assert!(body.contains("public-npc"));
         assert!(!body.contains("hidden-npc"));
     }
-    let wiki_enabled = app.clone().layer(Extension(WikiEntityLinks(true)));
+    let wiki_enabled = app.clone().layer(Extension(WikiEntityLinks::new(
+        |lang, kind, version, keys| async move {
+            assert_eq!(kind, "npcs");
+            assert!(keys.contains("public-npc"));
+            assert!(!keys.contains("hidden-npc"));
+            [(
+                "public-npc".into(),
+                format!("/{lang}/wiki/npcs/public-npc?version={version}"),
+            )]
+            .into()
+        },
+    )));
     for path in ["/en/atlas", "/pl/atlas/7/100/200"] {
         let response = wiki_enabled
             .clone()
@@ -186,7 +197,10 @@ async fn postgres_viewer_routes() -> TestResult {
             .await?;
         assert_eq!(response.status(), StatusCode::OK);
         let body = String::from_utf8(to_bytes(response.into_body(), 1_000_000).await?.to_vec())?;
-        assert!(body.contains("&#34;wiki_entities&#34;:true"));
+        let lang = &path[1..3];
+        assert!(body.contains(&format!(
+            "&#34;public-npc&#34;:&#34;/{lang}/wiki/npcs/public-npc?version=01900000-0000-7000-8000-000000000001&#34;"
+        )));
     }
     let mut bodies = Vec::new();
     for path in [

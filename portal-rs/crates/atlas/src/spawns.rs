@@ -1,5 +1,6 @@
 //! Spawn overlay and owner-only annotations, disabled by default.
 use crate::web::{active_world, configured_directory, contains, manifest};
+use crate::wiki_links::WikiEntityLinks;
 use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, FromRef, Path, Query, State},
@@ -112,12 +113,15 @@ pub struct SpawnPoint {
     pub spawn: String,
     #[serde(flatten)]
     pub point: Point,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wiki_url: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Viewport {
     version: String,
     publication: Option<Uuid>,
+    lang: Option<String>,
     floor: u8,
     min_x: u16,
     min_y: u16,
@@ -135,9 +139,16 @@ impl Viewport {
 }
 async fn spawn_layer(
     State(pool): State<PgPool>,
+    wiki: Option<Extension<WikiEntityLinks>>,
     Query(view): Query<Viewport>,
 ) -> Result<Json<Vec<SpawnPoint>>, StatusCode> {
-    if view.min_x > view.max_x || view.min_y > view.max_y {
+    if view.min_x > view.max_x
+        || view.min_y > view.max_y
+        || view
+            .lang
+            .as_deref()
+            .is_some_and(|lang| !["pl", "en"].contains(&lang))
+    {
         return Err(StatusCode::BAD_REQUEST);
     }
     let world = WorldStore::new(pool, WorldOptions { enabled: true });
@@ -186,6 +197,7 @@ async fn spawn_layer(
                     output.push(SpawnPoint {
                         spawn: entity.key.clone(),
                         point,
+                        wiki_url: None,
                     });
                     if output.len() > 100_000 {
                         return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -195,6 +207,19 @@ async fn spawn_layer(
         }
         if count < 1000 {
             break;
+        }
+    }
+    if let Some(lang) = view.lang {
+        let links = WikiEntityLinks::resolve(
+            wiki,
+            &lang,
+            "creatures",
+            version,
+            output.iter().map(|row| row.point.creature.as_str()),
+        )
+        .await;
+        for row in &mut output {
+            row.wiki_url = links.get(&row.point.creature).cloned();
         }
     }
     if world.active_version_id().await.map_err(unavailable)? != Some(version) {

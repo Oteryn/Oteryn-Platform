@@ -1,5 +1,7 @@
 //! Public world wiki. Editorial bindings use `kind:key` in T13's entity_key.
 //! Only the world's public API may supply entity facts; source JSON is never rendered.
+use std::collections::{HashMap, HashSet};
+
 use askama::Template;
 use axum::{
     Router,
@@ -9,9 +11,11 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::get,
 };
+use oteryn_atlas::wiki_links::WikiEntityLinks;
 use oteryn_world::{Entity, WorldOptions, WorldStore};
 use serde::Deserialize;
 use sqlx::PgPool;
+use uuid::Uuid;
 
 use crate::{
     domain::{self, ENTITY_KINDS as KINDS, WORLD_KEY_BYTES},
@@ -64,6 +68,63 @@ impl EntityState {
     }
     pub fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    pub fn atlas_entity_links(&self) -> WikiEntityLinks {
+        if !self.enabled {
+            return WikiEntityLinks::default();
+        }
+        let state = self.clone();
+        WikiEntityLinks::new(move |lang, kind, version, keys| {
+            let state = state.clone();
+            async move { state.matching_atlas_links(&lang, kind, version, keys).await }
+        })
+    }
+
+    async fn matching_atlas_links(
+        &self,
+        lang: &str,
+        kind: &str,
+        version: Uuid,
+        mut keys: HashSet<String>,
+    ) -> HashMap<String, String> {
+        if !["en", "pl"].contains(&lang) || !["npcs", "creatures"].contains(&kind) {
+            return HashMap::new();
+        }
+        if self.active_version_id().await != Ok(Some(version)) {
+            return HashMap::new();
+        }
+        if let Some(catalog) = &self.catalog
+            && !catalog.available(world_kind(kind)).await.unwrap_or(false)
+        {
+            return HashMap::new();
+        }
+        keys.retain(|key| valid_detail_key(key) && !matches!(key.as_str(), "." | ".."));
+        if keys.is_empty() {
+            return HashMap::new();
+        }
+        let bindings: Vec<_> = keys.iter().map(|key| format!("{kind}:{key}")).collect();
+        let Ok(editorials) = entity_editorials(&self.pool, &bindings, lang, false).await else {
+            return HashMap::new();
+        };
+        // Both readers use the same publishable rows and allow-list for a
+        // matching version. The caller has already selected public entities.
+        if self.active_version_id().await != Ok(Some(version)) {
+            return HashMap::new();
+        }
+        for (binding, count, _) in editorials {
+            if count > 1
+                && let Some((_, key)) = binding.split_once(':')
+            {
+                keys.remove(key);
+            }
+        }
+        keys.into_iter()
+            .map(|key| {
+                let url = format!("/{lang}/wiki/{kind}/{}?version={version}", segment(&key));
+                (key, url)
+            })
+            .collect()
     }
 
     async fn active_version_id(&self) -> Result<Option<uuid::Uuid>, StatusCode> {
@@ -236,6 +297,39 @@ fn segment(value: &str) -> String {
         })
         .collect()
 }
+fn valid_detail_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= WORLD_KEY_BYTES && !key.chars().any(char::is_control)
+}
+
+async fn entity_editorials(
+    pool: &PgPool,
+    bindings: &[String],
+    lang: &str,
+    include_markdown: bool,
+) -> Result<Vec<(String, i64, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT binding, matches, markdown
+         FROM unnest($1::text[]) AS bindings(binding)
+         CROSS JOIN LATERAL (
+             SELECT COUNT(*) AS matches, MIN(markdown) AS markdown
+             FROM (
+                 SELECT CASE WHEN $3 THEN r.markdown END AS markdown
+                 FROM wiki_guides g
+                 JOIN wiki_revisions r ON r.guide_id=g.id AND r.version=g.revision_version
+                 WHERE COALESCE(g.entity_key_extended,g.entity_key)=binding
+                   AND g.status='published' AND g.published_at<=now() AND r.locale=$2
+                 LIMIT 2
+             ) AS published
+         ) AS editorial
+         WHERE matches>0",
+    )
+    .bind(bindings)
+    .bind(lang)
+    .bind(include_markdown)
+    .fetch_all(pool)
+    .await
+}
+
 fn body(entity: &Entity) -> &serde_json::Value {
     entity
         .data
@@ -655,6 +749,11 @@ impl Detail {
         })
     }
 }
+#[derive(Deserialize)]
+struct DetailQuery {
+    version: Option<Uuid>,
+}
+
 async fn detail(
     State(state): State<EntityState>,
     OriginalUri(uri): OriginalUri,
@@ -670,16 +769,15 @@ async fn detail(
     }
     let kind = params.get("kind").map(String::as_str).unwrap_or_default();
     let key = params.get("key").map(String::as_str).unwrap_or_default();
-    if !KINDS.contains(&kind)
-        || key.is_empty()
-        || key.len() > WORLD_KEY_BYTES
-        || key.chars().any(char::is_control)
-    {
+    if !KINDS.contains(&kind) || !valid_detail_key(key) {
         return error(StatusCode::NOT_FOUND, lang);
     }
+    let Ok(Query(query)) = Query::<DetailQuery>::try_from_uri(&uri) else {
+        return error(StatusCode::NOT_FOUND, lang);
+    };
     let entity = match state.get_entity(world_kind(kind), key).await {
-        Ok(Some(v)) => v,
-        Ok(None) => return error(StatusCode::NOT_FOUND, lang),
+        Ok(Some(v)) if query.version.is_none_or(|version| version == v.version_id) => v,
+        Ok(_) => return error(StatusCode::NOT_FOUND, lang),
         Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
     };
     let mut facts = Vec::new();
@@ -719,19 +817,10 @@ async fn detail(
         }
     }
     // Resolve only the current published revision; multiple bindings are ambiguous.
-    let markdown: Result<Vec<String>, _> = sqlx::query_scalar(
-        "SELECT r.markdown FROM wiki_guides g
-         JOIN wiki_revisions r ON r.guide_id=g.id AND r.version=g.revision_version
-         WHERE COALESCE(g.entity_key_extended,g.entity_key)=$1 AND g.status='published'
-           AND g.published_at<=now() AND r.locale=$2 LIMIT 2",
-    )
-    .bind(format!("{kind}:{key}"))
-    .bind(lang)
-    .fetch_all(&state.pool)
-    .await;
+    let markdown = entity_editorials(&state.pool, &[format!("{kind}:{key}")], lang, true).await;
     let editorial = match markdown.as_deref() {
         Ok([]) => String::new(),
-        Ok([source]) => domain::render(source),
+        Ok([(_, 1, Some(source))]) => domain::render(source),
         _ => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
     };
     let delivery_link = state.delivery_link(lang, kind, &entity).await;

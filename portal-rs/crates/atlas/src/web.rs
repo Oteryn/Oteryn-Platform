@@ -6,6 +6,7 @@ use std::{
 };
 
 use crate::tiles::{Manifest, NpcMarker};
+use crate::wiki_links::WikiEntityLinks;
 use askama::Template;
 use axum::{
     Extension, Router,
@@ -27,10 +28,6 @@ pub struct Viewer {
     pub directory: PathBuf,
     pub world: WorldStore,
 }
-
-/// Whether the application enables public Wiki entity routes. Absent means disabled.
-#[derive(Debug, Clone, Copy)]
-pub struct WikiEntityLinks(pub bool);
 
 /// Requires explicit enablement and a private T40 output directory, outside static/.
 pub fn configured_router(pool: sqlx::PgPool) -> Router {
@@ -150,7 +147,7 @@ pub(crate) async fn manifest(directory: &FsPath, version: &str, floor: u8) -> Op
 #[derive(Serialize)]
 struct MapData {
     publication: Uuid,
-    wiki_entities: bool,
+    npc_wiki_links: HashMap<String, String>,
     manifests: Vec<Manifest>,
     markers: Vec<NpcMarker>,
     x: u32,
@@ -295,7 +292,7 @@ async fn render_page(
     else {
         return unavailable(lang);
     };
-    if marker_version != id || active_world(&v.world).await.ok() != Some((id, version)) {
+    if marker_version != id {
         return unavailable(lang);
     }
     let npcs: HashMap<_, _> = entities
@@ -320,9 +317,20 @@ async fn render_page(
     markers.sort_unstable_by(cell_order);
     markers.dedup_by(|a, b| cell_order(a, b).is_eq());
     let hits = rank_markers(query, lang, &markers, &npcs);
+    let npc_wiki_links = WikiEntityLinks::resolve(
+        wiki,
+        lang,
+        "npcs",
+        id,
+        markers.iter().map(|marker| marker.entity_key.as_str()),
+    )
+    .await;
+    if active_world(&v.world).await.ok() != Some((id, version)) {
+        return unavailable(lang);
+    }
     let data = serde_json::to_string(&MapData {
         publication: id,
-        wiki_entities: wiki.is_some_and(|Extension(links)| links.0),
+        npc_wiki_links,
         manifests,
         markers,
         x,

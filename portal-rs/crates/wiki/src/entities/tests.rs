@@ -1054,20 +1054,33 @@ async fn wiki_item_creature_map_actions_follow_delivery_selectors() {
     );
 }
 
-#[tokio::test]
-async fn canonical_atlas_markers_follow_wiki_through_merged_router() {
-    let started = std::time::Instant::now();
-    let Some(db) = Database::open().await else {
-        return;
-    };
-    db.entity("creatures", "rat", json!({"name":"Rat"}), true, true)
+async fn atlas_fixture(db: &Database, creature: &str, npc: &str) -> std::path::PathBuf {
+    db.entity(
+        "creatures",
+        creature,
+        json!({"name":"Atlas Rat","health":25,"loot":{"key":"loot:rat"}}),
+        true,
+        true,
+    )
+    .await;
+    db.entity("npcs", npc, json!({"name":"Atlas Guide"}), true, true)
         .await;
-    db.entity("npcs", "guide", json!({"name":"Guide"}), true, true)
+    db.entity("items", "item:ore", json!({"name":"Ore"}), true, true)
         .await;
+    db.entity(
+        "loot",
+        "loot:rat",
+        json!({"algorithm":"IndependentBernoulliPpm","entries":[
+            {"item":{"key":"item:ore"},"probability_ppm":125000,"min_count":1,"max_count":2}
+        ]}),
+        true,
+        true,
+    )
+    .await;
     sqlx::query("INSERT INTO world_entities(version_id,kind,key,data,publishable) VALUES($1,'Spawn.Source','spawn',$2,true),($1,'npc-placements','placement',$3,true)")
         .bind(db.version)
-        .bind(json!({"declaration":{"points":[{"cell":{"x":100,"y":200,"floor":7},"creature":"rat","respawn_ms":1000}]}}))
-        .bind(json!({"declaration":{"npc":"guide","cell":{"x":100,"y":200,"floor":7}}}))
+        .bind(json!({"declaration":{"points":[{"cell":{"x":100,"y":200,"floor":7},"creature":creature,"respawn_ms":1000}]}}))
+        .bind(json!({"declaration":{"npc":npc,"cell":{"x":100,"y":200,"floor":7}}}))
         .execute(&db.pool).await.unwrap();
     db.world().allow("Spawn.Source", "spawn").await.unwrap();
     db.world()
@@ -1088,6 +1101,17 @@ async fn canonical_atlas_markers_follow_wiki_through_merged_router() {
         .unwrap(),
     )
     .unwrap();
+    directory
+}
+
+#[tokio::test]
+async fn canonical_atlas_markers_follow_wiki_through_merged_router() {
+    let started = std::time::Instant::now();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let directory = atlas_fixture(&db, "rat", "guide").await;
+    let version = "a".repeat(40);
     let app = db
         .app(true)
         .merge(oteryn_atlas::spawns::router(db.pool.clone(), true, true))
@@ -1151,6 +1175,244 @@ async fn canonical_atlas_markers_follow_wiki_through_merged_router() {
         "canonical_atlas_markers_follow_wiki_through_merged_router: {:?}",
         started.elapsed()
     );
+}
+
+#[tokio::test]
+async fn postgres_atlas_links_require_matching_public_wiki_details() {
+    use oteryn_world::catalog::{CatalogStore, Fence, Source};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let creature = "oteryn:creature.rat";
+    let npc = "oteryn:npc.guide";
+    let directory = atlas_fixture(&db, creature, npc).await;
+    let commit = "a".repeat(40);
+    let mut source = catalog_fixture::supported_source();
+    source["capability_manifest"] = json!([{"capability_id":"creature","support":"supported"},
+        {"capability_id":"item","support":"supported"},{"capability_id":"npc","support":"unsupported"}]);
+    source["completeness_manifest"] = json!([{"capability_id":"creature","state":"complete"},
+        {"capability_id":"item","state":"complete"},{"capability_id":"npc","state":"unknown"}]);
+    source["entities"].as_array_mut().unwrap().insert(0, json!({
+        "type":"creature","content_key":creature,"capability_id":"creature",
+        "data":{"name":"Native Rat","health":75,"visibility":"public","classification":"synthetic"}
+    }));
+    let fixture = catalog_fixture::emit(source);
+    let fence = Fence {
+        source_revision: fixture.text("source_revision"),
+        authority_epoch: fixture.text("authority_epoch"),
+        ruleset_id: fixture.text("ruleset_id"),
+        content_profile_id: fixture.text("content_profile_id"),
+        snapshot_id: fixture.text("snapshot_id"),
+    };
+    let candidate =
+        oteryn_world::catalog::verify(&fixture.bytes, &fixture.sidecar, &fence).unwrap();
+    candidate.persist_inactive(&db.pool).await.unwrap();
+    candidate.publish(&db.pool).await.unwrap();
+    let ready = Arc::new(AtomicBool::new(false));
+    let catalogue = CatalogStore::new(
+        db.pool.clone(),
+        Some(Source::local(
+            "test-only.json".into(),
+            fence,
+            fixture.sha256(),
+        )),
+    )
+    .with_readiness(ready.clone());
+    let atlas = oteryn_atlas::web::router(oteryn_atlas::web::Viewer {
+        enabled: true,
+        directory: directory.clone(),
+        world: db.world(),
+    })
+    .merge(oteryn_atlas::spawns::router(db.pool.clone(), true, true))
+    .merge(oteryn_atlas::delivery::router(
+        db.pool.clone(),
+        oteryn_atlas::delivery::Options { enabled: true },
+        WorldOptions { enabled: true },
+    ));
+    let app = |enabled, catalog| {
+        let mut state = EntityState::new(db.pool.clone(), enabled);
+        state.catalog = catalog;
+        let links = axum::Extension(state.atlas_entity_links());
+        mount(crate::web::public_router(db.pool.clone()), state).merge(atlas.clone().layer(links))
+    };
+    let spawn_path = format!(
+        "/atlas/spawns?version={commit}&publication={}&floor=7&min_x=100&min_y=200&max_x=101&max_y=201",
+        db.version
+    );
+    let request = async |app: &Router, uri: &str| {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(uri)
+                    .extension(ConnectInfo(
+                        "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = String::from_utf8(
+            to_bytes(response.into_body(), 1_000_000)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        (status, body)
+    };
+    let native_app = app(true, Some(catalogue.clone()));
+    let legacy_app = app(true, None);
+    let disabled_app = app(false, None);
+    for (reader, catalog_ready, linked, creature_status, npc_status) in [
+        (
+            &native_app,
+            false,
+            false,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            &disabled_app,
+            false,
+            false,
+            StatusCode::NOT_FOUND,
+            StatusCode::NOT_FOUND,
+        ),
+        (&legacy_app, false, true, StatusCode::OK, StatusCode::OK),
+        (
+            &native_app,
+            true,
+            false,
+            StatusCode::OK,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+    ] {
+        ready.store(catalog_ready, Ordering::Release);
+        for lang in ["pl", "en"] {
+            let npc_path = format!("/{lang}/wiki/npcs/{}", segment(npc));
+            let creature_path = format!("/{lang}/wiki/creatures/{}", segment(creature));
+            let npc_link = format!("{npc_path}?version={}", db.version);
+            let creature_link = format!("{creature_path}?version={}", db.version);
+            let atlas_path = format!("/{lang}/atlas");
+            for path in [atlas_path.clone(), format!("{atlas_path}/7/100/200")] {
+                let (status, body) = request(reader, &path).await;
+                assert_eq!(status, StatusCode::OK, "{path}");
+                assert!(body.contains(npc), "{path}");
+                assert_eq!(body.contains(&npc_path), linked, "{path}");
+                assert_eq!(body.contains(&npc_link), linked, "{path}: {npc_status}");
+            }
+            let (status, body) = request(reader, &format!("{spawn_path}&lang={lang}")).await;
+            assert_eq!(status, StatusCode::OK);
+            let rows: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(rows[0]["creature"], creature);
+            assert_eq!(
+                rows[0]["wiki_url"].as_str(),
+                linked.then_some(creature_link.as_str())
+            );
+            let (status, body) =
+                request(reader, &format!("{atlas_path}/delivery?item=item%3Aore")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.contains(creature));
+            assert_eq!(body.contains(&creature_path), linked);
+            assert_eq!(body.contains(&creature_link), linked);
+            assert_eq!(body.contains(&format!("<h2>{creature}</h2>")), !linked);
+            let (status, body) = request(reader, &creature_path).await;
+            assert_eq!(status, creature_status);
+            assert_eq!(request(reader, &npc_path).await.0, npc_status);
+            if linked {
+                for (link, title) in [(npc_link, "Atlas Guide"), (creature_link, "Atlas Rat")] {
+                    let (status, body) = request(reader, &link).await;
+                    assert_eq!(status, StatusCode::OK);
+                    assert!(body.contains(title));
+                    assert!(body.contains(&db.version.to_string()));
+                }
+            } else if creature_status == StatusCode::OK {
+                assert!(body.contains("Native Rat"));
+                // A saved link from the Atlas release must refuse the new Wiki release.
+                let (status, body) = request(reader, &creature_link).await;
+                assert_eq!(status, StatusCode::NOT_FOUND);
+                assert!(!body.contains("Native Rat"));
+            }
+        }
+    }
+    // Give Atlas the same UUID and an allowed NPC row. The native capability
+    // gate still refuses the NPC even though both readers see the same rows.
+    let native_version = catalogue.active_version_id().await.unwrap().unwrap();
+    assert_ne!(native_version, db.version);
+    sqlx::query(
+        "INSERT INTO world_entities(version_id,kind,key,data,publishable)
+         SELECT $1,kind,key,data,publishable FROM world_entities
+         WHERE version_id=$2 AND kind IN ('NPC','npc-placements','Spawn.Source')",
+    )
+    .bind(native_version)
+    .bind(db.version)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE world_active_version SET version_id=$1,previous_version_id=$2")
+        .bind(native_version)
+        .bind(db.version)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    for lang in ["pl", "en"] {
+        let (status, body) = request(&native_app, &format!("/{lang}/atlas")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(npc));
+        assert!(!body.contains("/wiki/npcs/"));
+        let path = spawn_path.replace(&db.version.to_string(), &native_version.to_string());
+        let (status, body) = request(&native_app, &format!("{path}&lang={lang}")).await;
+        assert_eq!(status, StatusCode::OK);
+        let rows: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let link = format!(
+            "/{lang}/wiki/creatures/{}?version={native_version}",
+            segment(creature)
+        );
+        assert_eq!(rows[0]["wiki_url"].as_str(), Some(link.as_str()));
+        let (status, body) = request(&native_app, &link).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("Native Rat"));
+    }
+    assert_eq!(db.world().rollback().await.unwrap(), db.version);
+    let (status, body) = request(&legacy_app, &spawn_path).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains(creature));
+    assert!(!body.contains("wiki_url"));
+    assert_eq!(
+        request(&legacy_app, &format!("{spawn_path}&lang=fr"))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    for version in [
+        "not-a-uuid".to_owned(),
+        format!("{}&version={}", db.version, db.version),
+    ] {
+        let path = format!("/en/wiki/creatures/{}?version={version}", segment(creature));
+        assert_eq!(request(&legacy_app, &path).await.0, StatusCode::NOT_FOUND);
+    }
+    db.world().deny("Creature", creature).await.unwrap();
+    let (status, body) = request(&legacy_app, &format!("{spawn_path}&lang=en")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "[]");
+    let (status, body) = request(&legacy_app, "/en/atlas/delivery?item=item%3Aore").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.contains(creature));
+    let path = format!(
+        "/en/wiki/creatures/{}?version={}",
+        segment(creature),
+        db.version
+    );
+    assert_eq!(request(&legacy_app, &path).await.0, StatusCode::NOT_FOUND);
+    std::fs::remove_dir_all(directory).unwrap();
+    db.close().await;
 }
 
 #[tokio::test]

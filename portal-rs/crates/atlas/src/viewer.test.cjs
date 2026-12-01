@@ -5,14 +5,18 @@ const {test} = require('node:test');
 const {resolve} = require('node:path');
 const {chromium} = require(process.env.PORTAL_ATLAS_PLAYWRIGHT_MODULE || 'playwright');
 
-test('Atlas overlay links follow Wiki entity enablement', async () => {
+test('Atlas overlay links use the Wiki URLs approved for each publication', async () => {
   const browser = await chromium.launch({headless: true, executablePath: process.env.PORTAL_ATLAS_CHROMIUM});
   try {
     const page = await browser.newPage();
-    for (const [lang, enabled] of [['en', false], ['pl', true]]) {
+    for (const lang of ['en', 'pl']) for (const [enabled, linked] of [[false, false], [true, false], [true, true]]) {
       const cell = {x: 100, y: 200, floor: 7};
+      const publication = '01900000-0000-7000-8000-000000000001';
+      const npcUrl = `/${lang}/wiki/npcs/keeper?version=${publication}`;
+      const creatureUrl = `/${lang}/wiki/creatures/stone%20golem?version=${publication}`;
       const data = {
-        ...cell, zoom: 0, publication: 'fixture', wiki_entities: enabled,
+        ...cell, zoom: 0, publication, wiki_entities: enabled,
+        npc_wiki_links: linked ? {keeper: npcUrl} : {},
         markers: [{...cell, entity_key: 'keeper'}],
         manifests: [{floor: 7, bounds: {min_x: 0, min_y: 0, max_x: 256, max_y: 256}, levels: [{z: 0}]}],
       };
@@ -30,7 +34,10 @@ test('Atlas overlay links follow Wiki entity enablement', async () => {
         } else if (path === `/atlas/spawns-text/${lang}`) {
           await route.fulfill({json: {spawns: 'Spawns', respawn: 'Respawn'}});
         } else if (path === '/atlas/spawns') {
-          await route.fulfill({json: [{cell, creature: 'stone golem', spawn: 'fixture', respawn_ms: 90000}]});
+          await route.fulfill({json: [{
+            cell, creature: 'stone golem', spawn: 'fixture', respawn_ms: 90000,
+            wiki_url: linked ? creatureUrl : undefined,
+          }]});
         } else {
           await route.fulfill({status: 404});
         }
@@ -45,9 +52,9 @@ test('Atlas overlay links follow Wiki entity enablement', async () => {
       assert.match(await creature.textContent(), /^stone golem; Respawn: 90; /);
       assert.match(await creature.getByRole('link', {name: '100, 200, 7'}).getAttribute('href'),
         new RegExp(`^/${lang}/atlas/7/100/200\\?`));
-      for (const [row, href] of [[npc, `/${lang}/wiki/npcs/keeper`], [creature, `/${lang}/wiki/creatures/stone%20golem`]]) {
+      for (const [row, href] of [[npc, npcUrl], [creature, creatureUrl]]) {
         assert.deepEqual(await row.locator('a[href*="/wiki/"]').evaluateAll(links => links.map(link => link.getAttribute('href'))),
-          enabled ? [href] : []);
+          linked ? [href] : []);
       }
       await page.unrouteAll();
     }

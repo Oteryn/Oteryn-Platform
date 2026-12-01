@@ -369,6 +369,10 @@ async fn postgres_http_delivery_renders_rare_drop_percentiles() {
     let Some((pool, schema)) = database().await else {
         return;
     };
+    let version: Uuid = sqlx::query_scalar("SELECT version_id FROM world_active_version")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     sqlx::query("UPDATE world_entities SET data = $1 WHERE kind = 'Loot' AND key = 'loot:rat'")
         .bind(
             json!({"definition":{"algorithm":"IndependentBernoulliPpm","entries":[
@@ -396,8 +400,20 @@ async fn postgres_http_delivery_renders_rare_drop_percentiles() {
         oteryn_world::WorldOptions { enabled: true },
         "static".into(),
         None,
-        true,
     )
+    .layer(axum::Extension(crate::wiki_links::WikiEntityLinks::new(
+        move |lang, kind, publication, keys| async move {
+            assert_eq!(lang, "en");
+            assert_eq!(kind, "creatures");
+            assert_eq!(publication, version);
+            assert!(keys.contains("creature:rat"));
+            [(
+                "creature:rat".into(),
+                format!("/en/wiki/creatures/creature%3Arat?version={version}"),
+            )]
+            .into()
+        },
+    )))
     .oneshot(
         Request::get("/en/atlas/delivery?item=item%3Aore&count=770")
             .body(Body::empty())
@@ -408,7 +424,9 @@ async fn postgres_http_delivery_renders_rare_drop_percentiles() {
     assert_eq!(linked.status(), 200);
     let linked = to_bytes(linked.into_body(), 1_000_000).await.unwrap();
     let linked = std::str::from_utf8(&linked).unwrap();
-    assert!(linked.contains(r#"<h2><a href="/en/wiki/creatures/creature%3Arat">creature:rat</a>"#));
+    assert!(linked.contains(&format!(
+        r#"<h2><a href="/en/wiki/creatures/creature%3Arat?version={version}">creature:rat</a>"#
+    )));
     cleanup(pool, schema).await;
 
     assert_eq!(response.status(), 200);
@@ -497,7 +515,6 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
         oteryn_world::WorldOptions { enabled: true },
         "static".into(),
         Some(directory.path().into()),
-        false,
     )
     .merge(crate::web::router(crate::web::Viewer {
         enabled: true,
@@ -691,7 +708,6 @@ async fn postgres_delivery_overlay_uses_ranked_sources_and_matching_tiles() {
         world,
         "static".into(),
         Some(directory.path().into()),
-        false,
     )
     .merge(crate::web::router(crate::web::Viewer {
         enabled: true,
