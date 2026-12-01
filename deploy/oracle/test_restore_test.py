@@ -193,6 +193,41 @@ class RestoreTest(unittest.TestCase):
         self.assertIn('R2 ciphertext checksum mismatch',
                       (backup.STATE / 'restore-test.json').read_text())
 
+    def test_drill_skips_unused_wal_with_lost_checksums_but_requires_replayed_checksum(self):
+        root = self.roots['platform']
+        group = restore.newest_base('platform', root, self.target)
+        first = restore.start_wal(group)
+        old, future = '000000010000000000000000.gz', '00000001FFFFFFFFFFFFFFFF.gz'
+        self.assertLess(old[8:24], first[8:])
+        wal = root / 'wal'
+        for name in old, future:
+            path = wal / name
+            self.assertFalse(path.exists())
+            path.write_bytes(b'unused WAL')
+            self.addCleanup(path.unlink)
+            sums(wal, name + '.sha256', (name,))
+        self.assertEqual(backup.run_job('offsite-backup', backup.sync), 0)
+        for name in old, future:
+            (wal / (name + '.sha256')).unlink()
+
+        def verify(scratch, receipts, status):
+            status.update(self.result())
+            restore.drill(scratch, receipts, status)
+
+        status_path = backup.STATE / 'restore-test.json'
+        volumes = set(docker('volume', 'ls', '-q').splitlines())
+        self.assertEqual(backup.run_job('restore-test', verify), 0, status_path.read_text())
+        status = json.loads(status_path.read_text())
+        self.assertEqual(status['clusters']['platform']['row_counts']['public.accounts'], 1)
+        self.assertGreater(status['clusters']['platform']['remote_wal_objects'], 0)
+
+        for sidecar in wal.glob('*.gz.sha256'):
+            self.addCleanup(sidecar.write_bytes, sidecar.read_bytes())
+            sidecar.unlink()
+        self.assertEqual(backup.run_job('restore-test', verify), 1)
+        self.assertIn('PITR to target failed', status_path.read_text())
+        self.assertEqual(set(docker('volume', 'ls', '-q').splitlines()), volumes)
+
     def test_missing_wal_cannot_pass_target_and_scratch_is_cleaned(self):
         volumes = set(docker('volume', 'ls', '-q').splitlines())
         group = restore.newest_base('platform', self.roots['platform'], self.target)

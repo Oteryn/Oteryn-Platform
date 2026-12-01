@@ -47,6 +47,14 @@ class BackupError(Exception):
     pass
 
 
+class ChecksumError(BackupError):
+    pass
+
+
+class MissingChecksum(ChecksumError):
+    pass
+
+
 class Group(NamedTuple):
     cluster: str
     kind: str
@@ -58,6 +66,18 @@ class Group(NamedTuple):
     @property
     def identity(self):
         return '/'.join((self.cluster, self.kind, self.name))
+
+    @property
+    def checksum(self):
+        if self.kind == 'wal':
+            return self.names[1]
+        if self.cluster == 'platform':
+            return 'SHA256SUMS'
+        return None
+
+    @property
+    def checksummed_names(self):
+        return self.names[:1] if self.kind == 'wal' else self.names[:-2]
 
 
 class RemoteObject(NamedTuple):
@@ -201,24 +221,34 @@ def spools():
     }
 
 
-def wal_groups(cluster, root, *, on_missing_checksum=None):
-    for path in sorted((root / 'wal').iterdir()):
-        if not re.fullmatch(WAL, path.name) or not path.is_file():
+def entries(parent):
+    try:
+        return sorted(parent.iterdir())
+    except FileNotFoundError:
+        return []
+
+
+def wal_groups(cluster, root, *, first=None):
+    for path in entries(root / 'wal'):
+        name = path.name
+        if not re.fullmatch(WAL, name):
             continue
-        checksum = path.with_name(path.name + '.sha256')
-        # The archiver publishes the checksum first. A final gzip with no checksum is damaged.
-        if not checksum.is_file():
-            identity = f'{cluster}/wal/{path.name}'
-            if on_missing_checksum is None or path.is_symlink() or os.path.lexists(checksum):
-                raise BackupError(f'missing checksum for {identity}')
-            on_missing_checksum(identity)
-        stamp = dt.datetime.fromtimestamp(path.stat().st_mtime, UTC).strftime(FORMAT)
-        yield Group(cluster, 'wal', path.name, stamp, path.parent, (path.name, checksum.name))
+        # Compare segment positions across timelines. History files are still needed.
+        if first and not name.endswith('.history.gz') and name[8:24] < first[8:]:
+            continue
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            raise BackupError(f'missing or invalid file in {cluster}/wal/{name}')
+        stamp = dt.datetime.fromtimestamp(info.st_mtime, UTC).strftime(FORMAT)
+        yield Group(cluster, 'wal', name, stamp, path.parent, (name, name + '.sha256'))
 
 
 def backup_groups(cluster, root, kind):
     parent = root / ('daily' if cluster == 'game' else kind)
-    for directory in sorted(parent.iterdir()):
+    for directory in entries(parent):
         name = directory.name
         if not re.fullmatch(STAMP, name) or not directory.is_dir() or directory.is_symlink():
             continue
@@ -267,36 +297,70 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def fingerprint(group):
+def payload_hashes(group):
     hashes = {}
     for name in group.names:
+        if name == group.checksum:
+            continue
         path = group.directory / name
         if path.is_symlink() or not path.is_file() or not path.stat().st_size:
             raise BackupError(f'missing or invalid file in {group.identity}')
         hashes[name] = sha256(path)
-    if group.kind == 'wal':
-        payload, manifest = group.names
-        expected = checksums(group, manifest, (payload,))
-    elif group.cluster == 'platform':
-        expected = checksums(group, 'SHA256SUMS', group.names[:-2])
-    else:
-        expected = {}
+    return hashes
+
+
+def verified_hashes(group):
+    if group.checksum is None:
+        return payload_hashes(group)
+    path = group.directory / group.checksum
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise BackupError(f'missing or invalid file in {group.identity}')
+        manifest = path.read_bytes()
+    except FileNotFoundError:
+        raise MissingChecksum(f'missing checksum for {group.identity}') from None
+    expected = checksums(group, manifest)
+    hashes = payload_hashes(group)
     if any(hashes[name] != digest for name, digest in expected.items()):
-        raise BackupError(f'plaintext checksum mismatch for {group.identity}')
+        raise ChecksumError(f'plaintext checksum mismatch for {group.identity}')
+    hashes[group.checksum] = hashlib.sha256(manifest).hexdigest()
+    return hashes
+
+
+def fingerprint_hashes(hashes):
     canonical = json.dumps(hashes, sort_keys=True).encode('ascii')
     return hashlib.sha256(canonical).hexdigest()
 
 
-def checksums(group, manifest, names):
+def fingerprint(group):
+    return fingerprint_hashes(verified_hashes(group))
+
+
+def checksums(group, manifest):
+    try:
+        lines = manifest.decode('ascii').splitlines()
+    except UnicodeError:
+        raise ChecksumError(f'invalid checksum manifest for {group.identity}') from None
     parsed = {}
-    for line in (group.directory / manifest).read_text(encoding='ascii').splitlines():
+    for line in lines:
         match = re.fullmatch(rf'({SHA}) [ *]([^/]+)', line)
         if not match or match[2] in parsed:
-            raise BackupError(f'invalid checksum manifest for {group.identity}')
+            raise ChecksumError(f'invalid checksum manifest for {group.identity}')
         parsed[match[2]] = match[1]
-    if parsed.keys() != set(names):
-        raise BackupError(f'incomplete checksum manifest for {group.identity}')
+    if parsed.keys() != set(group.checksummed_names):
+        raise ChecksumError(f'incomplete checksum manifest for {group.identity}')
     return parsed
+
+
+def fingerprint_without_checksum(group, recorded_checksum):
+    hashes = payload_hashes(group)
+    if recorded_checksum is None:
+        # Legacy receipts bind the entire file set. Reconstruct the exact checksum
+        # manifest emitted by the producers and compare the resulting fingerprint.
+        manifest = ''.join(f'{hashes[name]}  {name}\n' for name in group.checksummed_names)
+        recorded_checksum = hashlib.sha256(manifest.encode('ascii')).hexdigest()
+    hashes[group.checksum] = recorded_checksum
+    return fingerprint_hashes(hashes)
 
 
 @contextlib.contextmanager
@@ -319,7 +383,7 @@ def game_validate(group):
             f'Game backup validation for {group.identity}')
 
 
-def publish(group, plain, receipt, remote, scratch):
+def publish(group, plain, checksum_hash, receipt, remote, scratch):
     with staged(group, scratch, plain) as copy:
         if group.cluster == 'game' and group.kind != 'wal':
             game_validate(copy)
@@ -333,7 +397,7 @@ def publish(group, plain, receipt, remote, scratch):
                     f'age encryption for {group.identity}', stdout=out)
         item = RemoteObject(group.identity, group.stamp, plain, sha256(encrypted))
         # Record the binding before PUT so a crash after PUT still has a trusted receipt.
-        receipt.record(item)
+        receipt.record(item, checksum_hash)
         remote.upload(item, encrypted)
     return item
 
@@ -343,14 +407,26 @@ class Receipts:
         self.db = db
         db.execute('CREATE TABLE IF NOT EXISTS receipts (identity TEXT PRIMARY KEY,'
                    ' stamp TEXT NOT NULL, plain TEXT NOT NULL, cipher TEXT NOT NULL)')
+        db.execute('CREATE TABLE IF NOT EXISTS checksum_receipts (identity TEXT PRIMARY KEY,'
+                   ' checksum TEXT NOT NULL)')
 
     def get(self, identity):
         row = self.db.execute('SELECT * FROM receipts WHERE identity = ?', (identity,)).fetchone()
         return RemoteObject(*row) if row else None
 
-    def record(self, item):
+    def checksum_hash(self, identity):
+        row = self.db.execute('SELECT checksum FROM checksum_receipts WHERE identity = ?',
+                              (identity,)).fetchone()
+        return row[0] if row else None
+
+    def record(self, item, checksum_hash=None):
         with self.db:
             self.db.execute('INSERT OR REPLACE INTO receipts VALUES (?, ?, ?, ?)', item)
+            if checksum_hash is None:
+                self.db.execute('DELETE FROM checksum_receipts WHERE identity = ?', (item.identity,))
+            else:
+                self.db.execute('INSERT OR REPLACE INTO checksum_receipts VALUES (?, ?)',
+                                (item.identity, checksum_hash))
 
     def verify(self, identity, plain, inventory):
         item = inventory.get(identity)
@@ -388,6 +464,20 @@ def retention(inventory, now):
                 yield item
 
 
+def verify_coverage(cluster, kind, inventory, expired, receipts, remote, scratch):
+    prefix = f'{cluster}/{kind}/'
+    candidates = sorted((item for item in inventory.values() if item.identity.startswith(prefix)
+                         and item.identity not in expired
+                         and (kind != 'wal' or re.fullmatch(r'[0-9A-F]{24}\.gz',
+                                                          item.identity.removeprefix(prefix)))),
+                        key=lambda item: (item.stamp, item.identity), reverse=True)
+    for item in candidates:
+        if receipts.get(item.identity) == item:
+            remote.verify(item, scratch)
+            return
+    raise BackupError(f'no completed {cluster} {kind} backups found and no verified retained R2 coverage')
+
+
 def sync(scratch, receipts, result):
     remote = Remote()
     recipient = config_value('age-recipient')
@@ -397,48 +487,52 @@ def sync(scratch, receipts, result):
         raise BackupError('age is required to encrypt off-site backups')
     inventory = remote.inventory()
     now = dt.datetime.now(UTC)
-    groups = {}
-    missing_checksums = set()
+    by_type = {}
     for cluster, root in spools().items():
-        for kind, candidates in (
-            ('wal', wal_groups(cluster, root, on_missing_checksum=missing_checksums.add)),
-            ('base', backup_groups(cluster, root, 'base')),
-            ('dump', backup_groups(cluster, root, 'dump')),
-        ):
-            completed = {group.identity: group for group in candidates}
-            if not completed:
-                raise BackupError(f'no completed {cluster} {kind} backups found')
-            groups.update(completed)
-    if missing_checksums:
-        result['missing_wal_checksums'] = sorted(missing_checksums)
-        for identity in result['missing_wal_checksums']:
-            print(f'offsite-backup: missing checksum for {identity}', file=sys.stderr)
+        by_type[cluster, 'wal'] = list(wal_groups(cluster, root))
+        for kind in ('base', 'dump'):
+            by_type[cluster, kind] = list(backup_groups(cluster, root, kind))
     projected = {
-        identity: RemoteObject(identity, group.stamp, '', '')
-        for identity, group in groups.items()
+        group.identity: RemoteObject(group.identity, group.stamp, '', '')
+        for groups in by_type.values() for group in groups
     }
     projected.update(inventory)
     expired = {item.identity for item in retention(projected, now)}
-    uploads = result['uploaded'] = {}
-    uploads.update(dict.fromkeys(CLUSTERS, 0))
-    for group in groups.values():
-        if group.identity in expired:
-            continue
+    missing = [(cluster, kind) for (cluster, kind), groups in by_type.items()
+               if all(group.identity in expired for group in groups)]
+    if missing:
+        result['missing_local_types'] = [f'{cluster}/{kind}' for cluster, kind in missing]
+        for cluster, kind in missing:
+            print(f'offsite-backup: no retained local {cluster} {kind} copies', file=sys.stderr)
+            verify_coverage(cluster, kind, inventory, expired, receipts, remote, scratch)
+
+    uploads = result['uploaded'] = dict.fromkeys(CLUSTERS, 0)
+    for group in (group for groups in by_type.values() for group in groups if group.identity not in expired):
         previous = receipts.get(group.identity)
-        if group.identity in missing_checksums:
+        try:
+            hashes = verified_hashes(group)
+        except ChecksumError as error:
+            result.setdefault('damaged_local_artifacts', {})[group.identity] = str(error)
+            if isinstance(error, MissingChecksum) and group.kind == 'wal':
+                result.setdefault('missing_wal_checksums', []).append(group.identity)
+            print(f'offsite-backup: {error}', file=sys.stderr)
             if previous is None:
-                raise BackupError(f'missing checksum for {group.identity} and no R2 receipt')
+                raise BackupError(f'{error} and no R2 receipt') from None
+            plain = fingerprint_without_checksum(group, receipts.checksum_hash(group.identity))
+            if plain != previous.plain:
+                raise BackupError(f'published plaintext changed for {group.identity}') from None
             # A receipt is recorded before upload, so also check the remote bytes.
-            item = receipts.verify(group.identity, previous.plain, inventory)
+            item = receipts.verify(group.identity, plain, inventory)
             remote.verify(item, scratch)
             continue
-        plain = fingerprint(group)
+        plain = fingerprint_hashes(hashes)
         if previous and previous.plain != plain:
             raise BackupError(f'published plaintext changed for {group.identity}')
         if group.identity in inventory:
             receipts.verify(group.identity, plain, inventory)
         else:
-            inventory[group.identity] = publish(group, plain, receipts, remote, scratch)
+            inventory[group.identity] = publish(group, plain, hashes.get(group.checksum),
+                                                receipts, remote, scratch)
             uploads[group.cluster] += 1
     deletions = list(retention(inventory, now))
     for item in deletions:

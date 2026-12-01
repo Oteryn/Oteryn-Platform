@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -84,11 +85,17 @@ def stage_wal(cluster, root, scratch, first):
     wal = scratch / 'wal'
     wal.mkdir()
     staged = {}
-    for group in backup.wal_groups(cluster, root):
-        if not group.name.endswith('.history.gz') and group.name[8:24] < first[8:]:
-            continue
-        for name in group.names:
-            shutil.copyfile(group.directory / name, wal / name)
+    for group in backup.wal_groups(cluster, root, first=first):
+        shutil.copyfile(group.directory / group.name, wal / group.name)
+        checksum = group.directory / group.checksum
+        # PostgreSQL decides which segments and histories it needs. Keep the gzip
+        # visible so restore_command fails if PostgreSQL requests a missing checksum.
+        try:
+            if not stat.S_ISREG(checksum.lstat().st_mode):
+                raise backup.BackupError(f'invalid checksum file for {group.identity}')
+            shutil.copyfile(checksum, wal / checksum.name)
+        except FileNotFoundError:
+            pass
         staged[group.name] = group._replace(directory=wal)
     return staged
 

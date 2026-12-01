@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import tempfile
 import unittest
@@ -204,6 +205,104 @@ class OffsiteBackup(unittest.TestCase):
         status = self.run_sync(1)
         self.assertIn('R2 ciphertext checksum mismatch', status['error'])
         self.assertEqual(status['uploaded'], {'platform': 0, 'game': 0})
+
+    def test_spool_switch_cannot_reuse_receipt_for_different_wal_bytes(self):
+        self.run_sync(0)
+        replacement = self.root / 'replacement'
+        shutil.copytree(self.roots['platform'], replacement)
+        self.roots['platform'] = replacement
+        wal = replacement / 'wal' / '000000010000000000000007.gz'
+        original_stat = wal.stat()
+        wal.write_bytes(b'different WAL from a replacement PostgreSQL system')
+        os.utime(wal, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+        wal.with_name(wal.name + '.sha256').unlink()
+
+        self.assertIn('published plaintext changed', self.run_sync(1)['error'])
+        sums(wal.parent, wal.name + '.sha256', (wal.name,))
+        self.assertIn('published plaintext changed', self.run_sync(1)['error'])
+
+    def test_damaged_checksum_manifests_use_legacy_receipts_and_allow_fresh_wal(self):
+        self.run_sync(0)
+        with contextlib.closing(sqlite3.connect(self.state / 'receipts.sqlite3')) as db, db:
+            # Keep only the original four-column receipts, as on upgrade.
+            db.execute('DROP TABLE IF EXISTS checksum_receipts')
+        platform, game = self.roots.values()
+        old = '000000010000000000000007.gz'
+        new = '000000010000000000000008.gz'
+        (platform / 'wal' / (old + '.sha256')).write_bytes(b'')
+        (game / 'wal' / (old + '.sha256')).write_bytes(b'\xffmalformed')
+        (platform / 'base' / self.stamp / 'SHA256SUMS').unlink()
+        (platform / 'dump' / self.stamp / 'SHA256SUMS').write_text('malformed')
+        bucket = self.bin / 'bucket'
+        before = {path: path.read_bytes() for path in bucket.rglob('*.tar.age')}
+        for root in platform, game:
+            (root / 'wal' / new).write_bytes(b'next archived WAL')
+            sums(root / 'wal', new + '.sha256', (new,))
+
+        status = self.run_sync(0)
+        self.assertEqual(status['uploaded'], {'platform': 1, 'game': 1})
+        self.assertEqual(set(status['damaged_local_artifacts']), {
+            f'platform/wal/{old}', f'game/wal/{old}',
+            f'platform/base/{self.stamp}', f'platform/dump/{self.stamp}',
+        })
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+        (game / 'wal' / (old + '.sha256')).write_text(f'{"0" * 64}  {old}\n')
+        self.assertEqual(self.run_sync(0)['uploaded'], {'platform': 0, 'game': 0})
+        (platform / 'dump' / self.stamp / 'oteryn_platform.dump').write_bytes(b'wrong dump')
+        self.assertIn('published plaintext changed', self.run_sync(1)['error'])
+
+    def test_receipt_keeps_valid_noncanonical_checksum_format_across_restart(self):
+        wal_dir = self.roots['platform'] / 'wal'
+        name = '000000010000000000000007.gz'
+        sidecar = wal_dir / (name + '.sha256')
+        sidecar.write_text(f'{backup.sha256(wal_dir / name)} *{name}')
+        self.run_sync(0)
+        sidecar.write_text('invalid')
+        self.assertEqual(self.run_sync(0)['uploaded'], {'platform': 0, 'game': 0})
+
+    def test_missing_local_types_use_only_verified_retained_remote_coverage(self):
+        self.run_sync(0)
+        platform, game = self.roots.values()
+        (platform / 'dump' / self.stamp / 'dump.info').unlink()
+        shutil.rmtree(game / 'daily')
+        shutil.rmtree(game / 'wal')
+        new = '000000010000000000000008.gz'
+        (platform / 'wal' / new).write_bytes(b'next archived WAL')
+        sums(platform / 'wal', new + '.sha256', (new,))
+
+        status = self.run_sync(0)
+        self.assertEqual(status['uploaded'], {'platform': 1, 'game': 0})
+        self.assertEqual(set(status['missing_local_types']), {
+            'platform/dump', 'game/wal', 'game/base', 'game/dump',
+        })
+        bucket = self.bin / 'bucket'
+        self.assertEqual(len(list((bucket / 'platform' / 'wal' / new).rglob('*.tar.age'))), 1)
+        saved, = (bucket / 'platform' / 'dump').rglob('*.tar.age')
+        original = saved.read_bytes()
+        saved.write_bytes(b'corrupt ciphertext')
+        self.assertIn('R2 ciphertext checksum mismatch', self.run_sync(1)['error'])
+        saved.write_bytes(original)
+        with contextlib.closing(sqlite3.connect(self.state / 'receipts.sqlite3')) as db, db:
+            db.execute('DELETE FROM receipts WHERE identity = ?', (f'platform/dump/{self.stamp}',))
+        self.assertIn('no verified retained R2 coverage', self.run_sync(1)['error'])
+
+    def test_missing_type_without_coverage_blocks_initial_seed(self):
+        shutil.rmtree(self.roots['platform'] / 'dump')
+        self.assertIn('no completed platform dump backups found', self.run_sync(1)['error'])
+        self.assertFalse(list((self.bin / 'bucket').rglob('*.tar.age')))
+
+    def test_expired_remote_dump_does_not_count_as_coverage(self):
+        dump = self.roots['platform'] / 'dump'
+        shutil.rmtree(dump / self.stamp)
+        old = (dt.datetime.now(backup.UTC) - dt.timedelta(days=34)).strftime(backup.FORMAT)
+        fixture_group(self.roots['platform'], 'platform', 'dump', old)
+        self.run_sync(0)
+        shutil.rmtree(dump)
+        retention = backup.retention
+        with patch.object(backup, 'retention', side_effect=lambda objects, now: retention(
+                objects, now + dt.timedelta(days=2))):
+            self.assertIn('no completed platform dump backups found', self.run_sync(1)['error'])
+        self.assertEqual(len(list((self.bin / 'bucket' / 'platform' / 'dump').rglob('*.tar.age'))), 1)
 
     def test_refuses_corrupt_wal_and_incomplete_platform_manifest(self):
         root = self.roots['platform']

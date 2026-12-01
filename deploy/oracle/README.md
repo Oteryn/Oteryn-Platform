@@ -354,7 +354,10 @@ for the last run's result.
    volume at `/var/lib/oteryn-postgres-backup`. If it has a different name, put
    the name in `/etc/oteryn/offsite/platform-volume` with mode 0600. The Platform
    spool uses `wal/`, `base/<stamp>/`, and `dump/<stamp>/`. The Game spool uses
-   `wal/` and `daily/<stamp>/`.
+   `wal/` and `daily/<stamp>/`. A different PostgreSQL system can reuse WAL
+   names. When changing systems, stop both jobs, preserve the old bucket and
+   its receipt database for recovery, and seed a separate bucket with a fresh
+   receipt database.
 
    The Platform drill counts `public.accounts` and `public.account_characters`.
    The default Game probe counts `admin_read.characters`. Both default to the
@@ -395,6 +398,15 @@ include their streamed WAL and can be restored to the end of the base backup.
 The first run can seed only the history still available locally. Remote
 retention is independent of local spool pruning.
 
+After seeding, a cluster and artifact type without a retained local copy can
+use a retained R2 object whose receipt and ciphertext hash verify. The hourly
+status reports these types in `missing_local_types`. It reports damaged local
+checksum files in `damaged_local_artifacts`. For an already-uploaded object it
+can continue when the remaining local bytes reproduce the receipt's plaintext
+fingerprint and the downloaded ciphertext matches the receipt. Older receipts
+use the original producer checksum format for this comparison. New uploads
+require intact local checksum files wherever the producer supplies them.
+
 Enable Cloudflare **Bucket Locks** for the backup prefix where available. Set
 minimum lock periods that support the retention policy. R2 measures
 age-based locks from upload, so seeding older local artifacts can delay
@@ -406,7 +418,9 @@ The weekly job runs Sunday at 04:10 UTC. It restores both databases to ten
 minutes before the run started in isolated PostgreSQL 18.6 containers using
 scratch volumes. It downloads and hashes the encrypted base and every archived
 WAL object used, comparing them with root-owned upload receipts and with
-checksums of the local artifacts used for recovery. It runs `pg_verifybackup`,
+checksums of the local artifacts used for recovery. The drill skips segments
+before the selected base's start WAL and checks each WAL checksum when
+PostgreSQL requests the file during replay. It runs `pg_verifybackup`,
 requires promotion at the configured target, and records the table counts and
 latest migration versions before removing the scratch resources. Recovery
 needs an archived transaction past the target. If the databases are idle or
