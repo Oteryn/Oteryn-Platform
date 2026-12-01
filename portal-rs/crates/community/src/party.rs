@@ -442,10 +442,21 @@ fn language(lang: &str) -> Result<(), Error> {
 async fn page(
     State(board): State<Board>,
     Path(lang): Path<String>,
-    Query(filter): Query<Filter>,
+    query: Result<Query<Filter>, axum::extract::rejection::QueryRejection>,
     Extension(session): Extension<oteryn_web::session::BrowserSession>,
 ) -> Result<Response, Error> {
     language(&lang)?;
+    let filter = match query {
+        Ok(Query(filter)) if filter.valid() => filter,
+        _ => {
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                [(axum::http::header::CONTENT_LANGUAGE, lang.as_str())],
+                oteryn_ui::text(&lang, "error-400-description"),
+            )
+                .into_response());
+        }
+    };
     let discovery = board.list(&filter).await?;
     let current = filter.page.unwrap_or(1);
     let actor = account(&board, &session).await.ok();
@@ -524,8 +535,11 @@ async fn create(
         Err(error) => return Ok(form_error(&lang, error)),
     };
     let owner = account(&board, &session).await?;
-    board.create_attempt(owner, draft, Some(&session)).await?;
-    Ok(Redirect::to(&format!("/{lang}/party")).into_response())
+    mutation_response(
+        &lang,
+        &format!("/{lang}/party"),
+        board.create_attempt(owner, draft, Some(&session)).await,
+    )
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

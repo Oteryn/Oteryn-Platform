@@ -2099,10 +2099,11 @@
     {
       "source": "templates/content/media.html:14",
       "ordinal": 1,
-      "action": "/admin/media",
+      "action": "/admin/media?lang={{ lang }}",
       "actionVariants": [],
       "fields": [
         "_csrf",
+        "upload_key",
         "lang",
         "image",
         "alt_text"
@@ -2112,7 +2113,7 @@
       ]
     },
     {
-      "source": "templates/content/media.html:36",
+      "source": "templates/content/media.html:37",
       "ordinal": 1,
       "action": "/admin/media/{{ item.id }}",
       "actionVariants": [],
@@ -2127,7 +2128,7 @@
       ]
     },
     {
-      "source": "templates/content/media.html:67",
+      "source": "templates/content/media.html:68",
       "ordinal": 1,
       "action": "/admin/media/{{ item.id }}/delete",
       "actionVariants": [],
@@ -3849,7 +3850,7 @@
       ]
     },
     {
-      "source": "crates/content/src/news.rs:680",
+      "source": "crates/content/src/news.rs:681",
       "ordinal": 1,
       "action": "{action}?lang={lang}",
       "actionVariants": [
@@ -3887,7 +3888,7 @@
       ]
     },
     {
-      "source": "crates/content/src/news.rs:773",
+      "source": "crates/content/src/news.rs:774",
       "ordinal": 1,
       "action": "/admin/news/{id}/delete",
       "actionVariants": [],
@@ -3923,7 +3924,7 @@
       ]
     },
     {
-      "source": "crates/identity/src/credentials_http.rs:166",
+      "source": "crates/identity/src/credentials_http.rs:162",
       "ordinal": 1,
       "action": "",
       "actionVariants": [],
@@ -4495,7 +4496,7 @@
       "route": "/admin/media/{id}",
       "sources": [
         {
-          "source": "crates/content/src/media.rs:390",
+          "source": "crates/content/src/media.rs:397",
           "handler": "delete"
         }
       ]
@@ -4635,7 +4636,7 @@
       "route": "/account/security/native-devices",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:130",
+          "source": "crates/identity/src/credentials_http.rs:126",
           "handler": "revoke_native_device"
         }
       ]
@@ -4677,10 +4678,6 @@
         {
           "source": "crates/identity/src/credentials_http.rs:124",
           "handler": "sudo"
-        },
-        {
-          "source": "crates/identity/src/credentials_http.rs:128",
-          "handler": "sudo"
         }
       ]
     },
@@ -4719,7 +4716,7 @@
       "route": "/admin/audit-evidence",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:504",
+          "source": "crates/admin/src/web.rs:609",
           "handler": "crate::audit_evidence::export::"
         }
       ]
@@ -4999,7 +4996,7 @@
       "route": "/admin/incidents",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:508",
+          "source": "crates/admin/src/web.rs:613",
           "handler": "incidents::create::"
         }
       ]
@@ -5009,7 +5006,7 @@
       "route": "/admin/incidents/assign",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:513",
+          "source": "crates/admin/src/web.rs:618",
           "handler": "incidents::assign::"
         }
       ]
@@ -5019,7 +5016,7 @@
       "route": "/admin/mail-outbox/cancel",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:477",
+          "source": "crates/admin/src/web.rs:582",
           "handler": "crate::mail_ops::cancel::"
         }
       ]
@@ -5029,7 +5026,7 @@
       "route": "/admin/mail-outbox/retry",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:469",
+          "source": "crates/admin/src/web.rs:574",
           "handler": "crate::mail_ops::retry::"
         }
       ]
@@ -5039,7 +5036,7 @@
       "route": "/admin/mail-outbox/retry-kind",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:473",
+          "source": "crates/admin/src/web.rs:578",
           "handler": "crate::mail_ops::retry_kind::"
         }
       ]
@@ -5049,7 +5046,7 @@
       "route": "/admin/media",
       "sources": [
         {
-          "source": "crates/content/src/media.rs:381",
+          "source": "crates/content/src/media.rs:388",
           "handler": "upload"
         }
       ]
@@ -5059,7 +5056,7 @@
       "route": "/admin/media/{id}",
       "sources": [
         {
-          "source": "crates/content/src/media.rs:390",
+          "source": "crates/content/src/media.rs:397",
           "handler": "update_alt"
         }
       ]
@@ -5069,7 +5066,7 @@
       "route": "/admin/media/{id}/delete",
       "sources": [
         {
-          "source": "crates/content/src/media.rs:394",
+          "source": "crates/content/src/media.rs:401",
           "handler": "delete"
         }
       ]
@@ -5249,7 +5246,7 @@
       "route": "/admin/registration-policy",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:489",
+          "source": "crates/admin/src/web.rs:594",
           "handler": "registration_policy::save::"
         }
       ]
@@ -5259,7 +5256,7 @@
       "route": "/admin/registration-policy/confirm",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:493",
+          "source": "crates/admin/src/web.rs:598",
           "handler": "registration_policy::confirm::"
         }
       ]
@@ -5269,7 +5266,7 @@
       "route": "/admin/roles",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:464",
+          "source": "crates/admin/src/web.rs:569",
           "handler": "change::"
         }
       ]
@@ -5279,7 +5276,7 @@
       "route": "/admin/roles/invitations",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:481",
+          "source": "crates/admin/src/web.rs:586",
           "handler": "invitations::create::"
         }
       ]
@@ -5289,7 +5286,7 @@
       "route": "/admin/roles/invitations/{id}/revoke",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:485",
+          "source": "crates/admin/src/web.rs:590",
           "handler": "invitations::revoke::"
         }
       ]
@@ -6269,7 +6266,7 @@
       "route": "/{lang}/account/security/native-devices",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:130",
+          "source": "crates/identity/src/credentials_http.rs:126",
           "handler": "revoke_native_device"
         }
       ]
@@ -6320,10 +6317,6 @@
       "sources": [
         {
           "source": "crates/identity/src/credentials_http.rs:124",
-          "handler": "sudo"
-        },
-        {
-          "source": "crates/identity/src/credentials_http.rs:128",
           "handler": "sudo"
         }
       ]

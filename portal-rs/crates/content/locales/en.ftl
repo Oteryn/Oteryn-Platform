@@ -20,3 +20,7 @@ media-news-field = Image asset ID (optional)
 media-news-library = Browse the media library
 media-edit-alt = Edit alternative text
 media-save-alt = Save alternative text
+
+media-upload-timeout = Upload timed out
+media-upload-timeout-description = The file did not upload before the deadline.
+media-upload-back = Back to the media form

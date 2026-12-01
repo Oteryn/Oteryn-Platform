@@ -2,8 +2,10 @@
 //! X-CSRF-Token. Untrusted names and MIME headers never select stored paths.
 use axum::{
     Extension, Form, Router,
-    body::{Body, Bytes, to_bytes},
-    extract::{DefaultBodyLimit, Path, Query, Request, State, rejection::FormRejection},
+    body::{Body, Bytes},
+    extract::{
+        DefaultBodyLimit, FromRequest, Path, Query, Request, State, rejection::FormRejection,
+    },
     http::{HeaderMap, Method, StatusCode, header},
     middleware::Next,
     response::{Html, IntoResponse, Response},
@@ -11,20 +13,25 @@ use axum::{
 };
 use axum_extra::extract::Multipart;
 use fluent_bundle::{FluentBundle, FluentResource};
+use futures_util::StreamExt;
 use image::{GenericImageView, ImageFormat, ImageReader};
 use oteryn_admin::{
     audit::{self, AuditContext, Entry},
     rbac::{CheckContext, MutationAuthorization, MutationCheck, Permission},
+    web::{MediaUploadPreflight, UploadBodyAccess},
 };
 use oteryn_web::ratelimit::{PublicGameData, RateLimit};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 use std::{io::Cursor, time::Duration};
+use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 pub const MAX_BYTES: usize = 8 * 1024 * 1024;
 const UPLOAD_BODY_LIMIT: usize = MAX_BYTES + 16384;
-const UPLOAD_BODY_TIMEOUT: Duration = Duration::from_secs(3);
+const SHORT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(3);
+const HEADER_UPLOAD_TIMEOUT: Duration = Duration::from_secs(15);
+const STAFF_FORM_UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_DECODE_BYTES: usize = 160_000_000;
 const JPEG_MAX_COMPONENTS: u8 = 4;
 const THUMBNAIL_EDGE: u32 = 320;
@@ -393,6 +400,9 @@ pub fn admin_router(pool: PgPool) -> Router {
         )
         .route("/admin/media/{id}/delete", axum::routing::post(delete))
         .with_state(pool)
+        .layer(axum::middleware::from_fn(
+            crate::editorial::localized_validation,
+        ))
         .layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT))
 }
 pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
@@ -402,6 +412,7 @@ fn configured_router_from(
     pool: PgPool,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Router, Box<dyn std::error::Error>> {
+    let preflight = MediaUploadPreflight::configured_from(pool.clone(), lookup)?;
     oteryn_admin::web::configured_host_boundary_from(
         oteryn_admin::web::configured_guard_from(
             admin_router(pool.clone()),
@@ -409,68 +420,167 @@ fn configured_router_from(
             Permission::ManageMedia,
             lookup,
         )?
-        .layer(axum::middleware::from_fn(multipart_csrf))
+        .layer(axum::middleware::from_fn_with_state(
+            Some(preflight),
+            multipart_csrf,
+        ))
+        .layer(axum::middleware::from_fn(
+            crate::editorial::localized_validation,
+        ))
         .layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT))
         .layer(axum::middleware::from_fn(headers)),
         lookup,
     )
 }
 
-async fn read_upload_body(body: Body, read_error: StatusCode) -> Result<Bytes, StatusCode> {
-    tokio::time::timeout(UPLOAD_BODY_TIMEOUT, to_bytes(body, UPLOAD_BODY_LIMIT))
+// Multer inserts headers into a HeaderMap, losing repeated declarations. Check
+// the same multipart boundaries and raw header syntax before either parser runs.
+fn validate_part_headers(body: &[u8], boundary: &str) -> Result<(), StatusCode> {
+    use memchr::memmem::find;
+    let bad = StatusCode::UNPROCESSABLE_ENTITY;
+    let delimiter = format!("--{boundary}");
+    let next_delimiter = format!("\r\n{delimiter}");
+    let first = find(body, delimiter.as_bytes()).ok_or(bad)?;
+    let mut rest = &body[first + delimiter.len()..];
+    loop {
+        if rest.starts_with(b"--") {
+            return Ok(());
+        }
+        let padding = rest
+            .iter()
+            .take_while(|b| matches!(b, b' ' | b'\t'))
+            .count();
+        let part = rest[padding..].strip_prefix(b"\r\n").ok_or(bad)?;
+        let headers_end = find(part, b"\r\n\r\n").ok_or(bad)? + 4;
+        let mut headers = [httparse::EMPTY_HEADER; 32];
+        let httparse::Status::Complete((_, headers)) =
+            httparse::parse_headers(&part[..headers_end], &mut headers).map_err(invalid)?
+        else {
+            return Err(bad);
+        };
+        if headers
+            .iter()
+            .filter(|header| header.name.eq_ignore_ascii_case("content-type"))
+            .nth(1)
+            .is_some()
+        {
+            return Err(bad);
+        }
+        let data = &part[headers_end..];
+        let next = find(data, next_delimiter.as_bytes()).ok_or(bad)?;
+        rest = &data[next + next_delimiter.len()..];
+    }
+}
+
+async fn read_upload_body(
+    request: &mut Request,
+    mut deadline: Instant,
+) -> Result<Bytes, StatusCode> {
+    let content_type = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+    let boundary = multer::parse_boundary(content_type).map_err(invalid)?;
+    let closing = format!("\r\n--{boundary}--");
+    let mut stream = std::mem::take(request.body_mut()).into_data_stream();
+    let mut bytes = Vec::new();
+    let mut search_from = 0;
+    while let Some(chunk) = timeout_at(deadline, stream.next())
         .await
         .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
-        .map_err(|_| read_error)
+    {
+        let chunk = chunk.map_err(invalid)?;
+        if chunk.len() > UPLOAD_BODY_LIMIT.saturating_sub(bytes.len()) {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        bytes.extend_from_slice(&chunk);
+        // A complete multipart payload still requires HTTP EOF. Give the
+        // remaining HTTP framing the short deadline once the closing part arrives.
+        if memchr::memmem::find(&bytes[search_from..], closing.as_bytes()).is_some() {
+            deadline = deadline.min(Instant::now() + SHORT_UPLOAD_TIMEOUT);
+        }
+        search_from = bytes.len().saturating_sub(closing.len() - 1);
+    }
+    validate_part_headers(&bytes, &boundary)?;
+    Ok(Bytes::from(bytes))
 }
+
+#[derive(Clone)]
+struct CompleteUpload;
 
 async fn complete_upload_body(mut request: Request, next: Next) -> Result<Response, StatusCode> {
-    // The staff guard runs first. Read to HTTP EOF because Multipart can stop at
-    // the closing boundary while the rest of the request body is still pending.
-    let body = std::mem::replace(request.body_mut(), Body::empty());
-    let bytes = read_upload_body(body, StatusCode::UNPROCESSABLE_ENTITY).await?;
-    *request.body_mut() = Body::from(bytes);
-    Ok(next.run(request).await)
-}
-
-/// Adapt a native multipart form token to the shared synchronizer-token verifier.
-/// The shared guard still validates the origin, session and constant-time token.
-async fn multipart_csrf(mut request: Request, next: Next) -> Result<Response, StatusCode> {
-    use axum::extract::FromRequest;
-    if request.method() == axum::http::Method::POST
-        && request.uri().path() == "/admin/media"
-        && !request.headers().contains_key("x-csrf-token")
-    {
-        let content_type = request
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .cloned()
-            .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
-        let body = std::mem::replace(request.body_mut(), Body::empty());
-        let bytes = read_upload_body(body, StatusCode::PAYLOAD_TOO_LARGE).await?;
-        let mut copy = axum::http::Request::new(Body::from(bytes.clone()));
-        copy.extensions_mut().extend(request.extensions().clone());
-        copy.headers_mut()
-            .insert(header::CONTENT_TYPE, content_type);
-        let mut multipart = Multipart::from_request(copy, &()).await.map_err(invalid)?;
-        let mut token = None;
-        while let Some(field) = multipart.next_field().await.map_err(invalid)? {
-            if field.name() == Some("_csrf") {
-                if token.is_some() {
-                    return Err(StatusCode::FORBIDDEN);
-                }
-                token = Some(field.text().await.map_err(invalid)?);
-            }
-        }
-        if let Some(token) = token {
-            request.headers_mut().insert(
-                "x-csrf-token",
-                token.parse().map_err(|_| StatusCode::FORBIDDEN)?,
-            );
-        }
-        *request.body_mut() = Body::from(bytes);
+    if request.extensions().get::<CompleteUpload>().is_none() {
+        *request.body_mut() = Body::from(
+            read_upload_body(&mut request, Instant::now() + HEADER_UPLOAD_TIMEOUT).await?,
+        );
     }
     Ok(next.run(request).await)
 }
+
+/// Adapt native multipart form tokens to the shared synchronizer-token verifier.
+async fn multipart_csrf(
+    State(preflight): State<Option<MediaUploadPreflight>>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    if request.method() != Method::POST
+        || request.uri().path() != "/admin/media"
+        || request.headers().contains_key("x-csrf-token")
+    {
+        return Ok(next.run(request).await);
+    }
+    let started = Instant::now();
+    let short_deadline = started + SHORT_UPLOAD_TIMEOUT;
+    let access = match preflight {
+        Some(preflight) => timeout_at(short_deadline, preflight.access(request.headers()))
+            .await
+            .map_err(|_| StatusCode::REQUEST_TIMEOUT)??,
+        None => UploadBodyAccess::Short,
+    };
+    let deadline = match access {
+        UploadBodyAccess::Authorized => started + STAFF_FORM_UPLOAD_TIMEOUT,
+        _ => short_deadline,
+    };
+    let bytes = read_upload_body(&mut request, deadline)
+        .await
+        .map_err(|status| {
+            if access == UploadBodyAccess::Denied && status == StatusCode::REQUEST_TIMEOUT {
+                StatusCode::FORBIDDEN
+            } else {
+                status
+            }
+        })?;
+    let mut copy = Request::new(Body::from(bytes.clone()));
+    copy.extensions_mut().extend(request.extensions().clone());
+    let content_type = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .cloned()
+        .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+    copy.headers_mut()
+        .insert(header::CONTENT_TYPE, content_type);
+    let mut multipart = Multipart::from_request(copy, &()).await.map_err(invalid)?;
+    let mut token = None;
+    while let Some(field) = multipart.next_field().await.map_err(invalid)? {
+        if field.name() == Some("_csrf") {
+            if token.is_some() {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            token = Some(field.text().await.map_err(invalid)?);
+        }
+    }
+    if let Some(token) = token {
+        request.headers_mut().insert(
+            "x-csrf-token",
+            token.parse().map_err(|_| StatusCode::FORBIDDEN)?,
+        );
+    }
+    *request.body_mut() = Body::from(bytes);
+    request.extensions_mut().insert(CompleteUpload);
+    Ok(next.run(request).await)
+}
+
 #[derive(serde::Deserialize, Default)]
 struct Options {
     #[serde(default)]
@@ -505,6 +615,7 @@ struct MediaPage {
     query: String,
     messages: FluentBundle<FluentResource>,
     csrf: String,
+    upload_key: Uuid,
     items: Vec<Asset>,
     can_manage_news: bool,
 }
@@ -635,6 +746,7 @@ async fn index(
         query: query.to_owned(),
         messages: messages(lang)?,
         csrf,
+        upload_key: Uuid::now_v7(),
         items,
         can_manage_news,
     };
@@ -682,6 +794,7 @@ async fn upload(
     Extension(context): Extension<CheckContext>,
     Extension(auth): Extension<MutationAuthorization>,
     headers: HeaderMap,
+    Query(options): Query<Options>,
     mut multipart: Multipart,
 ) -> Result<Response, StatusCode> {
     let mut upload_key = None;
@@ -722,6 +835,7 @@ async fn upload(
             _ => return Err(StatusCode::UNPROCESSABLE_ENTITY),
         }
     }
+    let lang = lang.or(options.lang);
     let alt = validated_alt(alt.as_deref().ok_or(StatusCode::UNPROCESSABLE_ENTITY)?)?;
     let (name, bytes) = image.ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
     let fingerprint = upload_key.map(|key| {
@@ -1013,7 +1127,7 @@ async fn delete(
     Extension(context): Extension<CheckContext>,
     Extension(auth): Extension<MutationAuthorization>,
     Path(id): Path<Uuid>,
-    method: Method,
+    (method, Query(options)): (Method, Query<Options>),
     form: Result<Form<DeleteForm>, FormRejection>,
 ) -> Result<Response, StatusCode> {
     let form = match form {
@@ -1093,7 +1207,10 @@ async fn delete(
         .await
         .map_err(authorization_status)?;
     tx.commit().await.map_err(unavailable)?;
-    Ok(library_redirect(form.lang.as_deref(), None))
+    Ok(library_redirect(
+        form.lang.as_deref().or(options.lang.as_deref()),
+        None,
+    ))
 }
 
 async fn verify_asset(connection: &mut sqlx::PgConnection, id: Uuid) -> Result<(), StatusCode> {
@@ -1163,8 +1280,52 @@ async fn replace_in_news(
 #[path = "media_tests.rs"]
 mod media_tests;
 
-async fn headers(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+#[derive(askama::Template)]
+#[template(path = "content/media-upload-error.html")]
+struct UploadErrorPage {
+    lang: &'static str,
+    title: String,
+    message: String,
+    back: String,
+}
+
+async fn headers(request: Request, next: Next) -> Response {
+    let native_form = request.method() == Method::POST
+        && request.uri().path() == "/admin/media"
+        && !request.headers().contains_key("x-csrf-token")
+        && request
+            .headers()
+            .get(header::ACCEPT)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.contains("text/html"));
+    let lang = Query::<Options>::try_from_uri(request.uri())
+        .ok()
+        .and_then(|Query(options)| options.lang)
+        .map_or_else(
+            || oteryn_ui::preferred_language(request.headers()),
+            |lang| locale(Some(&lang)),
+        );
     let mut response = next.run(request).await;
+    if native_form
+        && response.status() == StatusCode::REQUEST_TIMEOUT
+        && let Ok(messages) = messages(lang)
+    {
+        let localized = oteryn_web::render(&UploadErrorPage {
+            lang,
+            title: label(&messages, "media-upload-timeout"),
+            message: label(&messages, "media-upload-timeout-description"),
+            back: label(&messages, "media-upload-back"),
+        });
+        if localized.status().is_success() {
+            response.headers_mut().remove(header::CONTENT_LENGTH);
+            response.headers_mut().extend(localized.headers().clone());
+            response.headers_mut().insert(
+                header::CONTENT_LANGUAGE,
+                axum::http::HeaderValue::from_static(lang),
+            );
+            *response.body_mut() = localized.into_body();
+        }
+    }
     for (name, value) in [
         ("cache-control", "private, no-store"),
         ("x-content-type-options", "nosniff"),

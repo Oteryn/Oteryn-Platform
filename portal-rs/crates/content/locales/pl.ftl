@@ -20,3 +20,7 @@ media-news-field = Identyfikator obrazu (opcjonalnie)
 media-news-library = Przeglądaj bibliotekę mediów
 media-edit-alt = Edytuj tekst alternatywny
 media-save-alt = Zapisz tekst alternatywny
+
+media-upload-timeout = Przekroczono czas przesyłania
+media-upload-timeout-description = Plik nie został przesłany przed upływem limitu czasu.
+media-upload-back = Wróć do formularza mediów

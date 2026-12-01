@@ -404,6 +404,7 @@ fn staff_routes<A: AccountStateReader + 'static>(pool: PgPool, accounts: A) -> R
             axum::routing::put(status::<A>).post(status::<A>),
         )
         .with_state(state)
+        .layer(middleware::from_fn(crate::editorial::localized_validation))
         .layer(middleware::from_fn(headers))
 }
 fn lang(h: &axum::http::HeaderMap) -> &'static str {

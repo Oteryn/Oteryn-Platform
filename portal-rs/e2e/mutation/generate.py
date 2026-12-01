@@ -227,7 +227,10 @@ def bindings(path, source, all_sources):
         if path == "templates/admin/events/form.html":
             action = renderer.split("action: id.map_or_else(", 1)[1].split("),\n", 2)[:2]
             targets = re.findall(r'"(/admin/[^"]+)"', "\n".join(action))
-        return {"{{ action }}": targets}
+        result = {"{{ action }}": targets}
+        if path == "templates/content/announcements.html":
+            result["{{ severity }}"] = json.loads(section(source, r"\{% for severity in (\[[^\]]+\]) %\}"))
+        return result
     if path == "templates/admin/wiki/action.html":
         edit = all_sources["templates/admin/wiki/edit.html"]
         return {"{{ action }}": re.findall(r'{% set action = "([^"]+)" %}', edit)}

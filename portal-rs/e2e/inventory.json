@@ -1159,7 +1159,7 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/web.rs:459"
+        "crates/admin/src/web.rs:564"
       ]
     },
     {
@@ -1178,7 +1178,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/web.rs:464"
+        "crates/admin/src/web.rs:569"
       ]
     },
     {
@@ -1196,7 +1196,7 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/web.rs:467"
+        "crates/admin/src/web.rs:572"
       ]
     },
     {
@@ -1214,7 +1214,7 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/web.rs:468"
+        "crates/admin/src/web.rs:573"
       ]
     },
     {
@@ -1232,7 +1232,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/web.rs:469"
+        "crates/admin/src/web.rs:574"
       ]
     },
     {
@@ -1250,7 +1250,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/web.rs:473"
+        "crates/admin/src/web.rs:578"
       ]
     },
     {
@@ -1268,7 +1268,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/web.rs:477"
+        "crates/admin/src/web.rs:582"
       ]
     },
     {
@@ -1286,7 +1286,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/web.rs:485"
+        "crates/admin/src/web.rs:590"
       ]
     },
     {
@@ -1304,7 +1304,7 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/web.rs:503"
+        "crates/admin/src/web.rs:608"
       ]
     },
     {
@@ -1323,7 +1323,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/web.rs:504"
+        "crates/admin/src/web.rs:609"
       ]
     },
     {
@@ -1342,7 +1342,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/web.rs:508"
+        "crates/admin/src/web.rs:613"
       ]
     },
     {
@@ -1360,7 +1360,7 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/web.rs:512"
+        "crates/admin/src/web.rs:617"
       ]
     },
     {
@@ -1378,7 +1378,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/web.rs:513"
+        "crates/admin/src/web.rs:618"
       ]
     },
     {
@@ -2870,7 +2870,7 @@
         "POST"
       ],
       "sources": [
-        "crates/content/src/media.rs:381"
+        "crates/content/src/media.rs:388"
       ]
     },
     {
@@ -2883,7 +2883,7 @@
         "GET"
       ],
       "sources": [
-        "crates/content/src/media.rs:388"
+        "crates/content/src/media.rs:395"
       ]
     },
     {
@@ -2896,7 +2896,7 @@
         "GET"
       ],
       "sources": [
-        "crates/content/src/media.rs:389"
+        "crates/content/src/media.rs:396"
       ]
     },
     {
@@ -2910,7 +2910,7 @@
         "POST"
       ],
       "sources": [
-        "crates/content/src/media.rs:390"
+        "crates/content/src/media.rs:397"
       ]
     },
     {
@@ -2923,7 +2923,7 @@
         "POST"
       ],
       "sources": [
-        "crates/content/src/media.rs:394"
+        "crates/content/src/media.rs:401"
       ]
     },
     {
@@ -3658,8 +3658,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/credentials_http.rs:124",
-        "crates/identity/src/credentials_http.rs:128"
+        "crates/identity/src/credentials_http.rs:124"
       ]
     },
     {
@@ -3688,7 +3687,7 @@
         "GET"
       ],
       "sources": [
-        "crates/identity/src/credentials_http.rs:129"
+        "crates/identity/src/credentials_http.rs:125"
       ]
     },
     {
@@ -3717,7 +3716,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/credentials_http.rs:130"
+        "crates/identity/src/credentials_http.rs:126"
       ]
     },
     {

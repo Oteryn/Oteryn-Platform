@@ -4198,7 +4198,8 @@
       "_csrf",
       "alt_text",
       "image",
-      "lang"
+      "lang",
+      "upload_key"
     ],
     "buttons": [
       null
@@ -4206,7 +4207,7 @@
   },
   {
     "template": "templates/content/media.html",
-    "line": 23,
+    "line": 24,
     "action": "/admin/media",
     "method": "GET",
     "route_pattern": "/admin/media",
@@ -4221,7 +4222,7 @@
   },
   {
     "template": "templates/content/media.html",
-    "line": 36,
+    "line": 37,
     "action": "/admin/media/{id}",
     "method": "POST",
     "route_pattern": "/admin/media/{id}",
@@ -4238,7 +4239,7 @@
   },
   {
     "template": "templates/content/media.html",
-    "line": 67,
+    "line": 68,
     "action": "/admin/media/{id}/delete",
     "method": "POST",
     "route_pattern": "/admin/media/{id}/delete",

@@ -118,7 +118,12 @@ pub async fn with_chrome(
         .or_else(|| crate::surface::path_language(request.uri().path()))
         .unwrap_or_else(|| crate::surface::negotiate(request.headers()))
         .code();
-    let (account, account_id) = if let Some(deadline) = request
+    let (account, account_id) = if request.method() == axum::http::Method::POST
+        && request.uri().path() == "/admin/media"
+    {
+        // The upload preflight bounds its session lookup after origin verification.
+        (oteryn_ui::Account::Anonymous, None)
+    } else if let Some(deadline) = request
         .extensions()
         .get::<crate::BoundedBrowserRead>()
         .copied()

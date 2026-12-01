@@ -6,7 +6,7 @@ use askama::Template;
 use axum::{
     Extension, Form, Router,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, Method, StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
@@ -243,6 +243,7 @@ pub fn admin_router(pool: PgPool) -> Router {
         .route("/admin/news/{id}", post(update).put(update).delete(delete))
         .route("/admin/news/{id}/delete", post(delete))
         .with_state(pool)
+        .layer(axum::middleware::from_fn(editorial::localized_validation))
         .merge(discussions)
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
         .layer(axum::middleware::from_fn(headers))
@@ -836,7 +837,7 @@ async fn update(
     Extension(auth): Extension<MutationAuthorization>,
     Path(id): Path<Uuid>,
     Query(q): Query<Options>,
-    (headers, chrome): (HeaderMap, Option<Extension<oteryn_ui::Chrome>>),
+    (headers, chrome, method): (HeaderMap, Option<Extension<oteryn_ui::Chrome>>, Method),
     Form(input): Form<Input>,
 ) -> Result<Response, StatusCode> {
     let scheduled = input.action == "schedule";
@@ -848,7 +849,12 @@ async fn update(
             "publication-news-invalid",
             &format!("/admin/news/{id}/edit?lang={lang}"),
         )),
-        Ok(response) => Ok(preserve_staff_language(response, &q, lang)),
+        Ok(mut response) => {
+            if method == Method::PUT && response.status() == StatusCode::FOUND {
+                *response.status_mut() = StatusCode::SEE_OTHER;
+            }
+            Ok(preserve_staff_language(response, &q, lang))
+        }
         Err(status) => Err(status),
     }
 }
@@ -929,7 +935,7 @@ async fn save_change(
         oteryn_admin::rbac::Error::Denied => StatusCode::FORBIDDEN,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     })?;
-    let before: serde_json::Value = if let Some(id) = id {
+    let mut before: serde_json::Value = if let Some(id) = id {
         sqlx::query_scalar("SELECT to_jsonb(news) FROM news WHERE id=$1 FOR UPDATE")
             .bind(id)
             .fetch_optional(&mut *tx)
@@ -1119,6 +1125,12 @@ async fn save_change(
     if let Some(source) = restored_from {
         after["restored_from"] = json!(source);
     }
+    for row in [&mut before, &mut after] {
+        editorial::normalize_audit_timestamps(
+            row,
+            &["published_at", "translation_published_at", "expires_at"],
+        );
+    }
     audit::append(
         &mut tx,
         Entry {
@@ -1157,6 +1169,8 @@ async fn delete(
     Extension(context): Extension<CheckContext>,
     Extension(auth): Extension<MutationAuthorization>,
     Path(id): Path<Uuid>,
+    method: Method,
+    headers: HeaderMap,
     Form(revision): Form<Revision>,
 ) -> Result<Response, StatusCode> {
     let mut tx = pool.begin().await.map_err(unavailable)?;
@@ -1197,7 +1211,18 @@ async fn delete(
                 unavailable(e)
             }
         })?;
-    verify_revision(&mut tx, id, &revision.expected_revision).await?;
+    if let Err(status) = verify_revision(&mut tx, id, &revision.expected_revision).await {
+        if status != StatusCode::CONFLICT {
+            return Err(status);
+        }
+        let lang = oteryn_ui::preferred_language(&headers);
+        return Ok((
+            status,
+            [(header::CONTENT_LANGUAGE, lang)],
+            label(lang, "news-edit-conflict"),
+        )
+            .into_response());
+    }
     sqlx::query("DELETE FROM news WHERE id=$1")
         .bind(id)
         .execute(&mut *tx)
@@ -1230,11 +1255,12 @@ async fn delete(
         _ => StatusCode::SERVICE_UNAVAILABLE,
     })?;
     tx.commit().await.map_err(unavailable)?;
-    Ok((
-        StatusCode::FOUND,
-        [(axum::http::header::LOCATION, "/admin/news")],
-    )
-        .into_response())
+    let status = if method == Method::DELETE {
+        StatusCode::SEE_OTHER
+    } else {
+        StatusCode::FOUND
+    };
+    Ok((status, [(header::LOCATION, "/admin/news")]).into_response())
 }
 #[cfg(test)]
 #[path = "news_tests.rs"]

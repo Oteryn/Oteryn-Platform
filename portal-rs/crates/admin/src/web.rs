@@ -263,6 +263,111 @@ pub fn configured_guard_from(
     configured_guard_with_permissions(routes, pool, &[permission], lookup)
 }
 
+/// Bound the preliminary session check for a native media form. The normal
+/// staff guard still validates the full CSRF token and audits rejected writes.
+#[derive(Clone)]
+pub struct MediaUploadPreflight {
+    sessions: SessionLayer,
+    pool: PgPool,
+    mfa_configured: bool,
+}
+
+impl std::fmt::Debug for MediaUploadPreflight {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MediaUploadPreflight")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadBodyAccess {
+    Short,
+    Authorized,
+    Denied,
+}
+
+impl MediaUploadPreflight {
+    pub fn configured_from(
+        pool: PgPool,
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut sessions = SessionLayer::new(pool.clone());
+        sessions.csrf.trusted_origins = vec![config_from(lookup)?.csrf_origin()];
+        let mfa_configured = PortalIdentity::configured_from(pool.clone(), lookup)
+            .mfa
+            .is_some();
+        Ok(Self {
+            sessions,
+            pool,
+            mfa_configured,
+        })
+    }
+
+    pub async fn access(
+        &self,
+        headers: &axum::http::HeaderMap,
+    ) -> Result<UploadBodyAccess, StatusCode> {
+        oteryn_web::csrf::verify_origin(headers, &self.sessions.csrf.trusted_origins)?;
+        if !headers.contains_key(header::ORIGIN) || !headers.contains_key(header::COOKIE) {
+            return Ok(UploadBodyAccess::Short);
+        }
+        let mut tx = self.pool.begin().await.map_err(upload_preflight_error)?;
+        sqlx::raw_sql("SET TRANSACTION READ ONLY; SET LOCAL lock_timeout='1s'; SET LOCAL statement_timeout='2s'")
+            .execute(&mut *tx)
+            .await
+            .map_err(upload_preflight_error)?;
+        let Some(session) =
+            oteryn_web::session::signed_in_session(&self.sessions, &mut tx, headers)
+                .await
+                .map_err(upload_preflight_error)?
+        else {
+            return Ok(UploadBodyAccess::Short);
+        };
+        let Some(account) = session.account_id().await else {
+            return Ok(UploadBodyAccess::Short);
+        };
+        let grant = session
+            .get_in(&mut tx, mfa_grant_key())
+            .await
+            .map_err(upload_preflight_error)?;
+        let proof = session_proof(&session, grant)
+            .await
+            .ok_or(StatusCode::FORBIDDEN)?;
+        if !self.mfa_configured
+            || !crate::rbac::valid_durable_session_in(&mut tx, account, proof, None)
+                .await
+                .map_err(upload_preflight_error)?
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        for permission in [Permission::Access, Permission::ManageMedia] {
+            match Authorizer::<PortalIdentity>::check_permission(&mut tx, account, permission).await
+            {
+                Ok(()) => {}
+                Err(Error::Storage(error)) => return Err(upload_preflight_error(error)),
+                Err(_) => return Ok(UploadBodyAccess::Denied),
+            }
+        }
+        tx.commit().await.map_err(upload_preflight_error)?;
+        Ok(UploadBodyAccess::Authorized)
+    }
+}
+
+fn upload_preflight_error(error: sqlx::Error) -> StatusCode {
+    match error {
+        sqlx::Error::Protocol(message) if message == "invalid session cookie" => {
+            StatusCode::BAD_REQUEST
+        }
+        sqlx::Error::Database(error)
+            if matches!(error.code().as_deref(), Some("55P03" | "57014")) =>
+        {
+            StatusCode::REQUEST_TIMEOUT
+        }
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
 fn configured_guard_with_permissions(
     routes: Router,
     pool: PgPool,

@@ -347,7 +347,7 @@ async fn postgres_media_atomic_storage_references_and_integrity() {
             Extension(context),
             Extension(auth.clone()),
             Path(id),
-            Method::POST,
+            (Method::POST, Query(Options::default())),
             Ok(Form(DeleteForm::default()))
         )
         .await
@@ -375,7 +375,7 @@ async fn postgres_media_atomic_storage_references_and_integrity() {
             Extension(context),
             Extension(auth.clone()),
             Path(id),
-            Method::POST,
+            (Method::POST, Query(Options::default())),
             Ok(Form(DeleteForm::default()))
         )
         .await
@@ -401,7 +401,7 @@ async fn postgres_media_atomic_storage_references_and_integrity() {
             Extension(context),
             Extension(auth.clone()),
             Path(id),
-            Method::POST,
+            (Method::POST, Query(Options::default())),
             Ok(Form(DeleteForm::default())),
         ),
     )
@@ -455,7 +455,7 @@ async fn news_replacement(
             Extension(context),
             Extension(auth.clone()),
             Path(original),
-            Method::POST,
+            (Method::POST, Query(Options::default())),
             Ok(Form(DeleteForm {
                 replacement_id,
                 lang: None,
@@ -658,7 +658,10 @@ fn test_app(pool: PgPool, actor: Uuid) -> Router {
         Staff(actor),
         Permission::ManageMedia,
     )
-    .layer(axum::middleware::from_fn(multipart_csrf))
+    .layer(axum::middleware::from_fn_with_state(None, multipart_csrf))
+    .layer(axum::middleware::from_fn(
+        crate::editorial::localized_validation,
+    ))
     .layer(DefaultBodyLimit::max(MAX_BYTES + 16384))
 }
 async fn browser_lifecycle(pool: &PgPool) {
@@ -710,7 +713,7 @@ async fn browser_lifecycle(pool: &PgPool) {
         body
     };
     let make_upload = |token: &str, alt: &str, use_header: bool, mime: &str| {
-        let mut request = Request::post("/admin/media")
+        let mut request = Request::post("/admin/media?lang=en")
             .header("host", "staff.test")
             .header("origin", "https://staff.test")
             .header("cookie", &cookie)
@@ -740,6 +743,7 @@ async fn browser_lifecycle(pool: &PgPool) {
     );
     for language in [oteryn_web::Language::Pl, oteryn_web::Language::En] {
         let mut upload = make(csrf, " ", "image/png");
+        *upload.uri_mut() = "/admin/media".parse().unwrap();
         upload
             .headers_mut()
             .insert(header::ACCEPT_LANGUAGE, language.code().parse().unwrap());

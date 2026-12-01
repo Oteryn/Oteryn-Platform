@@ -121,10 +121,6 @@ pub fn router(service: Credentials) -> Router {
                     .post(change)
                     .put(change),
             )
-            .route(
-                &format!("{prefix}/account/sudo"),
-                oteryn_web::html::get(show_sudo).post(sudo),
-            )
             .route(&format!("{prefix}/account/sudo"), get(show_sudo).post(sudo))
             .route(&format!("{prefix}/account/security"), get(security_landing))
             .route(
