@@ -562,7 +562,7 @@ pub async fn finish_mfa_in(
          )
          UPDATE web_sessions SET id_hash=$3, csrf_token=$4, account_id=$5,
              authorization_generation=(SELECT native_security_generation FROM accounts WHERE id=$5),
-             sudo_until=NULL, data=(previous.data-'mfa_pending'-'identity.staff_return'-'mfa_native_return')
+             sudo_until=NULL, data=(previous.data-'mfa_pending'-'identity.staff_return'-'mfa_native_return'-'mfa_return'-'mfa_return_source')
                  || jsonb_build_object('mfa_grant',$6::text),
              updated_at=clock_timestamp(), ip=$7::text::inet, user_agent_summary=$8
          FROM previous WHERE id_hash=$1 RETURNING previous.data",

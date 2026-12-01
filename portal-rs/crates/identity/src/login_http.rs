@@ -527,7 +527,35 @@ pub(crate) async fn take_return(
         .flatten()
         .filter(|t| login::authorize_return(t)))
 }
+fn accepted_return(target: &str) -> bool {
+    login::authorize_return(target) || oteryn_payments::coin::is_checkout_return(target)
+}
+
+pub(crate) async fn pending_return(
+    session: &BrowserSession,
+) -> Result<(Option<String>, Option<&'static str>), sqlx::Error> {
+    if let Some(target) = session.get(RETURN).await?.flatten().filter(|t| accepted_return(t)) {
+        return Ok((Some(target), Some(login::RETURN_KEY)));
+    }
+    let target = session.get(NATIVE_RETURN).await?.flatten().filter(|t| login::authorize_return(t));
+    let key = target.as_ref().map(|_| login::NATIVE_RETURN_KEY);
+    Ok((target, key))
+}
+
 pub(crate) fn mfa_return(data: &serde_json::Value) -> (Option<String>, Option<&'static str>) {
+    if let Some(bound) = data.get("mfa_return") {
+        let target = bound.as_str().filter(|target| accepted_return(target));
+        // A different tab may have replaced the fallback since the challenge started.
+        let key = [login::RETURN_KEY, login::NATIVE_RETURN_KEY]
+            .into_iter()
+            .find(|key| {
+                target.is_some()
+                    && data["mfa_return_source"].as_str() == Some(*key)
+                    && data[*key].as_str() == target
+            });
+        return (target.map(str::to_owned), key);
+    }
+    // Challenges started before the destination was bound use their original slots.
     if let Some(target) = data["mfa_native_return"]
         .as_str()
         .filter(|t| login::authorize_return(t))

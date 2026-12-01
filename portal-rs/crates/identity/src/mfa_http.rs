@@ -29,6 +29,7 @@ use serde::Deserialize;
 use sqlx::PgPool;
 use std::net::SocketAddr;
 pub(crate) const PENDING: SessionKey<String> = SessionKey::new("mfa_pending");
+const CHALLENGE_RETURN_KEY: &str = "mfa_return";
 const REFERRAL: SessionKey<String> = SessionKey::new("referral.code");
 const FAILED: SessionKey<bool> = SessionKey::new("mfa_failed");
 const CHALLENGE_FAILED: SessionKey<bool> = SessionKey::new("mfa_challenge_failed");
@@ -69,10 +70,11 @@ pub async fn configured(app: Router, pool: PgPool) -> Result<Router, sqlx::Error
 }
 async fn mfa_required(pool: &PgPool, login: bool, enabled: bool) -> Result<bool, sqlx::Error> {
     if login && !enabled {
-        let enrolled: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounts WHERE login_mfa_required)")
-                .fetch_one(pool)
-                .await?;
+        let enrolled: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM accounts WHERE login_mfa_required AND status <> 'closed')",
+        )
+        .fetch_one(pool)
+        .await?;
         if enrolled {
             return Err(sqlx::Error::Protocol(
                 "OTERYN_ACCOUNT_MFA must remain enabled while accounts require MFA".into(),
@@ -676,20 +678,24 @@ async fn login(
         record_password_submission(&pool, source, None).await?;
     }
     if let Some(challenge) = challenge.map_err(unavailable)? {
-        let (return_key, target) = if let Some(staff) = &staff {
-            (
-                "identity.staff_return",
-                staff.destination().map(str::to_owned),
-            )
-        } else {
-            ("mfa_native_return", native_target)
-        };
-        let referral = session.get(REFERRAL).await.map_err(unavailable)?;
         let mut data = serde_json::Map::new();
-        if let Some(target) = target {
-            data.insert(return_key.into(), target.into());
+        if let Some(staff) = &staff {
+            if let Some(target) = staff.destination() {
+                data.insert("identity.staff_return".into(), target.into());
+            }
+        } else {
+            let (target, key) = match native_target {
+                Some(target) => (Some(target), None),
+                None => crate::login_http::pending_return(&session)
+                    .await
+                    .map_err(unavailable)?,
+            };
+            data.insert(CHALLENGE_RETURN_KEY.into(), target.into());
+            if let Some(key) = key {
+                data.insert("mfa_return_source".into(), key.into());
+            }
         }
-        if let Some(code) = referral {
+        if let Some(code) = session.get(REFERRAL).await.map_err(unavailable)? {
             data.insert("referral.code".into(), code.into());
         }
         data.insert("mfa_pending".into(), challenge.token.clone().into());
