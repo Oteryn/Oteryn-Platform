@@ -25,25 +25,20 @@ struct Fixture {
 
 impl Fixture {
     async fn open() -> TestResult<Self> {
+        Self::open_at(None).await
+    }
+
+    async fn open_at(version: Option<i64>) -> TestResult<Self> {
         let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
         let root = PgPool::connect(&url).await?;
         let schema = format!("staff_invites_{}", Uuid::now_v7().simple());
         oteryn_db::test_support::create_fixture_schema(&root, &schema).await?;
-        let search_path = schema.clone();
-        let pool = PgPoolOptions::new()
-            .after_connect(move |connection, _| {
-                let search_path = search_path.clone();
-                Box::pin(async move {
-                    sqlx::query("SELECT pg_catalog.set_config('search_path',$1,false)")
-                        .bind(search_path)
-                        .execute(connection)
-                        .await?;
-                    Ok(())
-                })
-            })
-            .connect(&url)
-            .await?;
-        oteryn_db::migrate(&pool).await?;
+        let pool = invite_test_pool(&url, &schema).await?;
+        if let Some(version) = version {
+            oteryn_db::MIGRATOR.run_to(version, &pool).await?;
+        } else {
+            oteryn_db::migrate(&pool).await?;
+        }
 
         let inviter = account(&pool, "manager@example.invalid").await?;
         let recipient = account(&pool, "recipient@example.invalid").await?;
@@ -125,6 +120,23 @@ impl Fixture {
         oteryn_db::test_support::drop_fixture_schema(&self.root, &self.schema).await?;
         Ok(())
     }
+}
+
+async fn invite_test_pool(url: &str, schema: &str) -> Result<PgPool, sqlx::Error> {
+    let search_path = schema.to_owned();
+    PgPoolOptions::new()
+        .after_connect(move |connection, _| {
+            let search_path = search_path.clone();
+            Box::pin(async move {
+                sqlx::query("SELECT pg_catalog.set_config('search_path',$1,false)")
+                    .bind(search_path)
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(url)
+        .await
 }
 
 async fn account(pool: &PgPool, email: &str) -> TestResult<CheckContext> {
@@ -773,5 +785,255 @@ fn invitation_mail_localizes_the_actual_utc_expiry() -> TestResult {
     assert!(pl.starts_with("Zaproszenie wygasa "));
     assert!(pl.contains("24.11.2026 12:42:00 UTC"));
     assert!(!en.contains("48 hours") && !pl.contains("48 godzin"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn disposal_clears_only_the_approver_link_and_keeps_approval_required() -> TestResult {
+    approver_disposal(None).await
+}
+
+#[tokio::test]
+async fn migration_clears_approver_links_left_by_older_disposals() -> TestResult {
+    approver_disposal(Some(20261207100130)).await
+}
+
+async fn approver_disposal(previous_version: Option<i64>) -> TestResult {
+    use oteryn_db::outbox::Cleanup;
+    use oteryn_identity::termination::retention::Retention;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let f = Fixture::open_at(previous_version).await?;
+    let pool = &f.invites.pool;
+    let database_url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let worker = Retention(invite_test_pool(&database_url, &f.schema).await?);
+    let original = account(pool, "closing-approver@example.invalid").await?;
+    let replacement = account(pool, "replacement-approver@example.invalid").await?;
+    for manager in [original, replacement] {
+        sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+            .bind(manager.account).execute(pool).await?;
+    }
+    let platform: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='platform_admin'")
+        .fetch_one(pool)
+        .await?;
+
+    let make_invite = async |email, locale| {
+        let id = f
+            .invites
+            .create(
+                f.inviter,
+                &f.key,
+                email,
+                vec![platform],
+                locale,
+                request(Uuid::now_v7()),
+            )
+            .await?;
+        f.invites.approve(original, id, REASON).await?;
+        let payload: String = sqlx::query_scalar(
+            "SELECT payload::text FROM outbox WHERE kind=$1 AND idempotency_key=$2",
+        )
+        .bind(MAIL_KIND)
+        .bind(id.to_string())
+        .fetch_one(pool)
+        .await?;
+        let DeliveryDecision::Send {
+            token,
+            locale: delivered,
+            ..
+        } = delivery(pool, &f.key, &payload).await?
+        else {
+            return Err("approved invite should be deliverable".into());
+        };
+        assert_eq!(delivered, locale);
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((id, payload, token))
+    };
+    let (accepted, _, accepted_token) = make_invite("recipient@example.invalid", "pl").await?;
+    f.invites.accept(f.recipient, &accepted_token).await?;
+    let pending_recipient = account(pool, "pending@example.invalid").await?;
+    let (pending, pending_payload, pending_token) =
+        make_invite("pending@example.invalid", "en").await?;
+
+    let read_invites = || {
+        sqlx::query_as::<_, (Uuid, Option<Uuid>, serde_json::Value, serde_json::Value)>(
+            "SELECT i.id,i.approved_by,to_jsonb(i)-'approved_by',to_jsonb(o)
+             FROM staff_invites i JOIN outbox o ON o.idempotency_key=i.id::text
+             WHERE i.id=ANY($1) AND o.kind=$2 ORDER BY i.id",
+        )
+        .bind(vec![accepted, pending])
+        .bind(MAIL_KIND)
+        .fetch_all(pool)
+    };
+    let before = read_invites().await?;
+    assert_eq!(before.len(), 2);
+    assert!(before.iter().all(|row| row.1 == Some(original.account)));
+
+    // Move the closure clock forward independently of the pending link
+    // so the test can exercise live redemption after disposal.
+    let closure: Uuid = sqlx::query_scalar(
+        "WITH subject AS (
+            UPDATE accounts SET status='closed' WHERE id=$1 RETURNING id
+         )
+         INSERT INTO account_terminations(account_id,created_at,scheduled_for,finalized_at)
+         SELECT id,now()-interval '60 days',now()-interval '29 days',now()-interval '29 days'
+         FROM subject RETURNING id",
+    )
+    .bind(original.account)
+    .fetch_one(pool)
+    .await?;
+    let marker = || {
+        sqlx::query_as::<_, (Option<OffsetDateTime>, Option<Uuid>)>(
+            "SELECT disposed_at,disposal_audit_id FROM account_terminations WHERE id=$1",
+        )
+        .bind(closure)
+        .fetch_one(pool)
+    };
+    worker.clean().await?;
+    assert_eq!(marker().await?, (None, None));
+    assert_eq!(read_invites().await?, before);
+
+    sqlx::query(
+        "UPDATE account_terminations SET finalized_at=now()-interval '31 days' WHERE id=$1",
+    )
+    .bind(closure)
+    .execute(pool)
+    .await?;
+    if previous_version.is_none() {
+        let mut locked = pool.begin().await?;
+        sqlx::query("SELECT id FROM staff_invites WHERE id=$1 FOR UPDATE")
+            .bind(pending)
+            .execute(&mut *locked)
+            .await?;
+        assert!(matches!(
+            worker.run(100).await,
+            Err(oteryn_identity::termination::Error::Database(sqlx::Error::Database(error)))
+                if error.code().as_deref() == Some("55P03")
+        ));
+        assert_eq!(marker().await?, (None, None));
+        assert_eq!(read_invites().await?, before);
+        locked.rollback().await?;
+    }
+    worker.clean().await?;
+    worker.0.close().await;
+    let disposed = marker().await?;
+    assert!(disposed.0.is_some() && disposed.1.is_some());
+    if previous_version.is_some() {
+        assert_eq!(read_invites().await?, before);
+        oteryn_db::migrate(pool).await?;
+    }
+
+    let mut detached = before;
+    for row in &mut detached {
+        row.1 = None;
+    }
+    let actual = read_invites().await?;
+    assert!(
+        actual.iter().all(|row| row.1.is_none()),
+        "disposal left a closed approver linked to a surviving invite"
+    );
+    assert_eq!(actual, detached);
+    assert_eq!(marker().await?, disposed);
+    let listing = pending_for(pool, f.inviter.account, None).await?;
+    assert_eq!(listing.len(), 1);
+    assert_eq!(listing[0].id, pending);
+    assert!(listing[0].awaiting_approval);
+    check_approval_views(&f, pending, &pending_token, replacement.account).await?;
+    assert!(matches!(
+        delivery(pool, &f.key, &pending_payload).await?,
+        DeliveryDecision::AwaitingApproval
+    ));
+    assert!(matches!(
+        f.invites.accept(pending_recipient, &pending_token).await,
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        f.invites.approve(f.inviter, pending, REASON).await,
+        Err(Error::Denied)
+    ));
+    f.invites.approve(replacement, pending, REASON).await?;
+    let restarted = Retention(invite_test_pool(&database_url, &f.schema).await?);
+    restarted.clean().await?;
+    restarted.0.close().await;
+    assert_eq!(marker().await?, disposed);
+    let mut connection = pool.acquire().await?;
+    let approval = Pending::by_id(&mut connection, pending).await?;
+    assert_eq!(approval.approved_by, Some(replacement.account));
+    drop(connection);
+    f.invites.accept(pending_recipient, &pending_token).await?;
+    assert!(matches!(
+        f.invites.accept(pending_recipient, &pending_token).await,
+        Err(Error::Denied)
+    ));
+    f.close().await
+}
+
+async fn check_approval_views(
+    f: &Fixture,
+    invite: Uuid,
+    token: &str,
+    approver: Uuid,
+) -> TestResult {
+    use axum::{
+        body::{Body, to_bytes},
+        extract::ConnectInfo,
+        http::{Request, StatusCode},
+    };
+    use std::net::SocketAddr;
+    use tower::ServiceExt;
+
+    let pool = &f.invites.pool;
+    let (_, issuer_cookie) = crate::test_staff::proof_with_cookie(pool, f.inviter.account).await?;
+    let (_, approver_cookie) = crate::test_staff::proof_with_cookie(pool, approver).await?;
+    let app = router(pool.clone(), Some(f.key.clone())).map_err(|error| error.to_string())?;
+    let enabled = std::env::var("OTERYN_ADMIN_PANEL").as_deref() == Ok("true");
+    let staff_host =
+        std::env::var("OTERYN_ADMIN_HOST").unwrap_or_else(|_| "staff.example.invalid".to_owned());
+    for locale in ["pl", "en"] {
+        let listing = format!("/admin/staff-invites?lang={locale}");
+        let detail = format!("/admin/staff-invites?approval={invite}&lang={locale}");
+        let recipient = format!("/{locale}/staff-invite?token={token}");
+        for (path, host, cookie, message) in [
+            (
+                &listing,
+                staff_host.as_str(),
+                issuer_cookie.as_str(),
+                "staff-invite-approval-link",
+            ),
+            (
+                &detail,
+                staff_host.as_str(),
+                approver_cookie.as_str(),
+                "staff-invite-approve",
+            ),
+            (
+                &recipient,
+                "public.example.invalid",
+                "",
+                "staff-invite-sign-in",
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(path.as_str())
+                        .header("host", host)
+                        .header("cookie", cookie)
+                        .extension(ConnectInfo("127.0.0.1:12345".parse::<SocketAddr>()?))
+                        .body(Body::empty())?,
+                )
+                .await?;
+            if enabled {
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = to_bytes(response.into_body(), 128 * 1024).await?;
+                let body = std::str::from_utf8(&body)?;
+                assert!(
+                    body.contains(&crate::web::text(locale, message)),
+                    "missing {locale} copy for {message}"
+                );
+            } else {
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            }
+        }
+    }
     Ok(())
 }
