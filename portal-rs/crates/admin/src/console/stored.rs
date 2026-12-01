@@ -19,7 +19,13 @@ struct QuerySpec<'a> {
     target: control::Target,
     params: Value,
     risk: control::RiskClass,
-    retry: Option<Uuid>,
+    admission: QueryAdmission,
+}
+
+enum QueryAdmission {
+    Snapshot,
+    Retry(Uuid),
+    Explicit,
 }
 impl StoredChannel {
     pub fn configured(pool: PgPool) -> Result<Self, Box<dyn std::error::Error>> {
@@ -195,7 +201,7 @@ impl StoredChannel {
             target,
             params,
             risk,
-            retry,
+            admission,
         } = query;
         if !control::catalog::valid_read_target(operation, &target) {
             return Err(Error::Read(GameReadError::InvalidTarget));
@@ -264,7 +270,7 @@ impl StoredChannel {
         let evidence: Option<(OffsetDateTime, String)> = sqlx::query_as("SELECT t.created_at,COALESCE(s.ip::text,'') FROM account_mfa_tokens t JOIN web_sessions s ON s.account_id=t.account_id WHERE t.token_hash=$1 AND t.account_id=$2 AND t.purpose='grant' AND t.created_at<=clock_timestamp() AND t.expires_at>clock_timestamp() AND s.id_hash=$3 AND s.idle_expires_at>clock_timestamp() AND s.absolute_expires_at>clock_timestamp() FOR SHARE OF t,s")
             .bind(Sha256::digest(grant.as_bytes()).to_vec()).bind(actor.account).bind(&session_hash).fetch_optional(&mut *tx).await?;
         let (mfa_at, ip) = evidence.ok_or(Error::Denied)?;
-        if let Some(retry) = retry {
+        if let QueryAdmission::Retry(retry) = admission {
             let latest: Option<(Uuid, control::Status, OffsetDateTime)> = sqlx::query_as(
                 "SELECT r.request_id,r.status,r.expires_at FROM admin_control_requests r
                  JOIN audit_log a ON a.request_id=r.request_id AND a.actor=r.actor
@@ -285,8 +291,11 @@ impl StoredChannel {
                 return Err(Error::RetryConflict);
             }
         }
-        let pending: Option<Uuid> = sqlx::query_scalar(
-            "SELECT r.request_id FROM admin_control_requests r
+        // While this caller was waiting for the admission locks, Game may
+        // have finished the existing query. Reuse the verified snapshot on
+        // automatic reads; an explicit refresh can still request new data.
+        let existing: Option<control::Request> = sqlx::query_as(
+            "SELECT r.* FROM admin_control_requests r
              JOIN audit_log admitted ON admitted.request_id=r.request_id AND admitted.actor=r.actor
                  AND admitted.action='console.query.admitted'
              WHERE r.actor=$1 AND r.operation=$2 AND r.target=$3 AND r.params=$4
@@ -294,14 +303,15 @@ impl StoredChannel {
                  AND r.issued_at<=clock_timestamp() AND r.expires_at>clock_timestamp()
                  AND (
                      (r.status='queued' AND (NOT $7::bool OR admitted.target=$5))
-                     OR (r.status IN ('delivered','accepted','in_progress') AND r.agent_id=$5
+                     OR ((r.status IN ('delivered','accepted','in_progress')
+                          OR (r.status='succeeded' AND $8::bool)) AND r.agent_id=$5
                          AND EXISTS (SELECT 1 FROM audit_log delivery
                              WHERE delivery.request_id=r.request_id
                                  AND delivery.action='admin.control.transition'
                                  AND delivery.after->>'status'='delivered'
                                  AND delivery.after->>'owner_epoch'=$6::bigint::text))
                  )
-             ORDER BY r.request_id LIMIT 1",
+             ORDER BY (r.status='succeeded'),r.issued_at DESC,r.created_at DESC,r.request_id DESC LIMIT 1",
         )
         .bind(actor.account)
         .bind(operation)
@@ -310,11 +320,18 @@ impl StoredChannel {
         .bind(&agent.agent_id)
         .bind(agent.owner_epoch)
         .bind(control::catalog::GLOBAL_READS.contains(&operation))
+        .bind(matches!(admission, QueryAdmission::Snapshot))
         .fetch_optional(&mut *tx)
         .await?;
-        if let Some(id) = pending {
+        if let Some(request) = existing
+            && (request.status != control::Status::Succeeded
+                || self
+                    .verified_result_in(&mut tx, agent, &request)
+                    .await?
+                    .is_some())
+        {
             tx.commit().await?;
-            return Ok(id);
+            return Ok(request.request_id);
         }
         let roles = sqlx::query_scalar("SELECT r.key FROM roles r JOIN account_roles a ON a.role_id=r.id WHERE a.account_id=$1 ORDER BY r.key").bind(actor.account).fetch_all(&mut *tx).await?;
         let mut envelope = signer::RequestEnvelope {
@@ -480,13 +497,24 @@ impl StoredChannel {
         let Some(request) = request else {
             return Ok(None);
         };
+        let mut connection = self.pool.acquire().await?;
+        self.verified_result_in(&mut connection, agent, request)
+            .await
+    }
+
+    async fn verified_result_in(
+        &self,
+        connection: &mut sqlx::PgConnection,
+        agent: &control::Agent,
+        request: &control::Request,
+    ) -> Result<Option<signer::ResultEnvelope>, Error> {
         let now = OffsetDateTime::now_utc();
         if request.expires_at <= now || request.agent_id.as_deref() != Some(&agent.agent_id) {
             return Ok(None);
         }
         let rows = self
             .store
-            .results(request.request_id, 1)
+            .results_in(&mut *connection, request.request_id, 1)
             .await
             .map_err(|_| Error::Unavailable)?;
         let Some(row) = rows
@@ -533,7 +561,7 @@ impl StoredChannel {
         .bind(agent.owner_epoch)
         .bind(&request.target.world_id)
         .bind(&request.target.node_id)
-        .fetch_one(&self.pool)
+        .fetch_one(connection)
         .await?;
         if !current_delivery {
             return Ok(None);
@@ -625,7 +653,9 @@ impl StoredChannel {
                     target,
                     params,
                     risk: control::RiskClass::R1,
-                    retry: admission.retry,
+                    admission: admission
+                        .retry
+                        .map_or(QueryAdmission::Snapshot, QueryAdmission::Retry),
                 },
             )
             .await?;
@@ -766,7 +796,7 @@ impl Channel for StoredChannel {
                 target: scope,
                 params: Self::ops_params(operation),
                 risk: control::RiskClass::R0,
-                retry: None,
+                admission: QueryAdmission::Explicit,
             },
         )
         .await

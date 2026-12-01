@@ -718,8 +718,18 @@ async fn character_enforcement_requests(pool: &PgPool, actor: Uuid) {
     .execute(pool)
     .await
     .unwrap();
-    sqlx::query("UPDATE account_roles SET role_id=(SELECT id FROM roles WHERE key='support') WHERE account_id=$1")
-        .bind(actor).execute(pool).await.unwrap();
+    sqlx::query("DELETE FROM account_roles WHERE account_id=$1")
+        .bind(actor)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='support'",
+    )
+    .bind(actor)
+    .execute(pool)
+    .await
+    .unwrap();
     assert_eq!(
         post(enabled, &csrf, &form).await.unwrap().status(),
         StatusCode::FORBIDDEN

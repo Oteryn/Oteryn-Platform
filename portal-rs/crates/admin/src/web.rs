@@ -2008,7 +2008,7 @@ pub(crate) fn translated(
     bundle.map_or_else(String::new, |bundle| message(bundle, key))
 }
 
-fn translated_with_args(
+pub(crate) fn translated_with_args(
     bundle: Option<&fluent_bundle::FluentBundle<fluent_bundle::FluentResource>>,
     key: &str,
     args: Option<&fluent_bundle::FluentArgs<'_>>,

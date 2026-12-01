@@ -53,6 +53,12 @@ impl EconomyPage {
         self.text(&format!("economy-state-{state}"))
     }
 
+    fn coverage_gap(&self, key: &str) -> String {
+        let mut args = fluent_bundle::FluentArgs::new();
+        args.set("key", key);
+        crate::web::translated_with_args(self.copy.as_ref(), "economy-coverage-gap", Some(&args))
+    }
+
     fn source(&self, group: &Group) -> String {
         self.text(if group.source == "Platform" {
             "economy-source-platform"
@@ -269,9 +275,13 @@ pub(super) async fn read<I: StaffSession, A: AccountStateReader>(
         return axum::Json(json!({"state":if expired {"expired"} else if groups.iter().all(|g|g.state=="unavailable") {"unavailable"} else {"available"},"groups":groups})).into_response();
     }
     let lang = oteryn_web::Language::for_request(&request).code();
+    let mut copy = crate::web::translations(lang);
+    if let Some(bundle) = &mut copy {
+        bundle.set_use_isolating(false);
+    }
     let page = EconomyPage {
         lang,
-        copy: crate::web::translations(lang),
+        copy,
         world: selection.world.map(|v| v.to_string()).unwrap_or_default(),
         from: input_time(start),
         to: input_time(end),

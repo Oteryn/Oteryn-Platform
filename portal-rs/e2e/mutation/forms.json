@@ -782,7 +782,7 @@
       ]
     },
     {
-      "source": "templates/admin/roles.html:67",
+      "source": "templates/admin/roles.html:76",
       "ordinal": 1,
       "action": "/admin/roles",
       "actionVariants": [],
@@ -800,7 +800,7 @@
       ]
     },
     {
-      "source": "templates/admin/roles.html:79",
+      "source": "templates/admin/roles.html:88",
       "ordinal": 1,
       "action": "/admin/roles",
       "actionVariants": [],
@@ -818,7 +818,7 @@
       ]
     },
     {
-      "source": "templates/admin/roles.html:90",
+      "source": "templates/admin/roles.html:99",
       "ordinal": 1,
       "action": "/admin/roles",
       "actionVariants": [],
@@ -836,7 +836,7 @@
       ]
     },
     {
-      "source": "templates/admin/roles.html:100",
+      "source": "templates/admin/roles.html:109",
       "ordinal": 1,
       "action": "/admin/roles",
       "actionVariants": [],

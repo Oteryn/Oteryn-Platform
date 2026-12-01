@@ -709,4 +709,4 @@ economy-state-visible = visible
 economy-state-low_n = low-n (below five)
 economy-state-incomplete = incomplete
 economy-state-suppressed = suppressed
-economy-coverage-gap = source coverage not yet delivered by Game
+economy-coverage-gap = { $key } source coverage not yet delivered by Game

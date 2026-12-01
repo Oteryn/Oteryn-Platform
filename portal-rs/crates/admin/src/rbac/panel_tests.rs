@@ -64,7 +64,8 @@ impl Fixture {
     }
 }
 use crate::web::{
-    PanelConfig, PortalIdentity, StaffIdentity, StaffSession, panel_router_with_confirmation, router,
+    PanelConfig, PortalIdentity, StaffIdentity, StaffSession, panel_router_with_confirmation,
+    router,
 };
 use axum::{
     Router,
