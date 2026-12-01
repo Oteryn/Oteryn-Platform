@@ -2674,38 +2674,37 @@ async fn postgres_catalog_displays_browser_checkout_availability() {
     )
     .unwrap();
     assert!(catalog.offers()[0].available());
-    sqlx::query(
-        "INSERT INTO store_price_list_imports(catalog_revision,canonical_bytes,imported_by)
-         VALUES ($1,$2,$3)",
-    )
-    .bind(catalog.revision())
-    .bind(catalog.canonical_bytes())
-    .bind(h.actor)
-    .execute(&h.pool)
-    .await
-    .unwrap();
-    sqlx::query("UPDATE store_active_catalog SET catalog_revision=$1 WHERE id=1")
-        .bind(catalog.revision())
-        .execute(&h.pool)
+    let mut tx = h.pool.begin().await.unwrap();
+    oteryn_store::catalog::insert_revision(&mut tx, &catalog, h.actor)
         .await
         .unwrap();
+    sqlx::query("UPDATE store_active_catalog SET catalog_revision=$1 WHERE id=1")
+        .bind(catalog.revision())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
     let request = |path: &str| {
         HttpRequest::get(path)
             .header("host", "staff.test")
             .body(Body::empty())
             .unwrap()
     };
-    let app_for = |actor, disabled_setting| {
+    let app_for = |actor, override_setting: Option<(&str, Option<&str>)>| {
         let routes = panels::catalog::staging(h.pool.clone(), |key| {
-            if Some(key) == disabled_setting {
-                return None;
+            if let Some((name, value)) = override_setting
+                && key == name
+            {
+                return value.map(str::to_owned);
             }
             match key {
                 "OTERYN_SHOP_ENABLED"
                 | "OTERYN_PREMIUM_ENABLED"
+                | "OTERYN_LCFA_ENABLED"
                 | "PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED"
                 | "PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED" => Some("true".into()),
                 "OTERYN_ENV" => Some("testing".into()),
+                "OTERYN_LCFA_SOURCE_AUTHORITY" => Some("roster.game.test".into()),
                 "PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS" => {
                     Some(r#"["PREMIUM_TIME"]"#.into())
                 }
@@ -2728,36 +2727,65 @@ async fn postgres_catalog_displays_browser_checkout_availability() {
             rbac::Permission::ImportStoreCatalog,
         )
     };
-    let path = "/admin/store-catalog?lang=en";
-    for disabled_setting in [
-        Some("OTERYN_SHOP_ENABLED"),
-        Some("PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED"),
-        Some("PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED"),
-        Some("PRODUCTS_ENTITLEMENTS_STORE_MTLS_CLIENT_IDENTITY"),
-        None,
+    for (lang, raw_flag, checkout, available, unavailable) in [
+        (
+            "en",
+            "Catalog purchase flag",
+            "Browser Store checkout",
+            "Available for purchase",
+            "Unavailable for purchase",
+        ),
+        (
+            "pl",
+            "Flaga zakupu w katalogu",
+            "Zakup w sklepie przeglądarkowym",
+            "Dostępna do zakupu",
+            "Niedostępna do zakupu",
+        ),
     ] {
-        let response = app_for(h.actor, disabled_setting)
-            .oneshot(request(path))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let html = String::from_utf8(
-            to_bytes(response.into_body(), 200_000)
+        let path = format!("/admin/store-catalog?lang={lang}");
+        for override_setting in [
+            None,
+            Some(("OTERYN_SHOP_ENABLED", None)),
+            Some(("PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED", None)),
+            Some(("PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED", None)),
+            Some(("PRODUCTS_ENTITLEMENTS_STORE_MTLS_CLIENT_IDENTITY", None)),
+            Some(("OTERYN_PREMIUM_ENABLED", Some("false"))),
+            Some((
+                "PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS",
+                Some(r#"["ITEM"]"#),
+            )),
+            Some(("PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS", Some("[]"))),
+            Some((
+                "PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS",
+                Some("malformed"),
+            )),
+            Some(("OTERYN_LCFA_ENABLED", Some("false"))),
+            Some(("OTERYN_LCFA_SOURCE_AUTHORITY", None)),
+            Some(("OTERYN_LCFA_SOURCE_AUTHORITY", Some(""))),
+        ] {
+            let response = app_for(h.actor, override_setting)
+                .oneshot(request(&path))
                 .await
-                .unwrap()
-                .to_vec(),
-        )
-        .unwrap();
-        assert!(html.contains("<p>Catalog purchase flag · Available for purchase</p>"));
-        let expected = if disabled_setting.is_none() {
-            "<p>Browser Store checkout · Available for purchase</p>"
-        } else {
-            "<p>Browser Store checkout · Unavailable for purchase</p>"
-        };
-        assert!(html.contains(expected), "{disabled_setting:?}: {html}");
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), 200_000).await.unwrap();
+            let html = std::str::from_utf8(&bytes).unwrap();
+            assert!(html.contains(&format!("<p>{raw_flag} · {available}</p>")));
+            let status = if override_setting.is_none() {
+                available
+            } else {
+                unavailable
+            };
+            let expected = format!("<p>{checkout} · {status}</p>");
+            assert!(
+                html.contains(&expected),
+                "{lang} {override_setting:?}: expected {expected}"
+            );
+        }
     }
     let forbidden = app_for(h.target, None)
-        .oneshot(request(path))
+        .oneshot(request("/admin/store-catalog?lang=en"))
         .await
         .unwrap();
     assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);

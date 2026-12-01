@@ -22,8 +22,21 @@ use uuid::Uuid;
 struct BrowserCheckoutEnabled(bool);
 
 pub fn staging(pool: PgPool, get_config: impl Fn(&str) -> Option<String>) -> Router {
-    let checkout_enabled = get_config("OTERYN_SHOP_ENABLED").as_deref() == Some("true")
-        && oteryn_store::purchase::Settings::from_lookup(get_config).valid();
+    let enabled = |name| get_config(name).as_deref() == Some("true");
+    let settings = oteryn_store::purchase::Settings::from_lookup(&get_config);
+    // The configured buyer backend needs LCFA authority to check any target.
+    let roster_available = enabled("OTERYN_LCFA_ENABLED")
+        && get_config("OTERYN_LCFA_SOURCE_AUTHORITY")
+            .is_some_and(|authority| !authority.is_empty());
+    // Offer::available limits browser checkout to Premium Time.
+    let checkout_enabled = enabled("OTERYN_SHOP_ENABLED")
+        && settings.valid()
+        && roster_available
+        && enabled("OTERYN_PREMIUM_ENABLED")
+        && settings
+            .enabled_unit_kinds
+            .iter()
+            .any(|kind| kind == "PREMIUM_TIME");
     Router::new()
         .route(
             "/admin/store-catalog",
