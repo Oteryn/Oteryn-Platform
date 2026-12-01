@@ -1040,10 +1040,11 @@ async fn r10_admin_logout_uses_route_origin() -> TestResult {
     let db = Database::new().await?.ok_or("PostgreSQL required")?;
     let (cookie, token) = credentials(&app(db.pool.clone())).await?;
     let mut sessions = SessionLayer::new(db.pool.clone());
-    sessions
-        .csrf
-        .trusted_origins
-        .push("https://admin.test".into());
+    sessions.csrf.trusted_origins = vec!["https://public.test".into()];
+    let staff_csrf = crate::csrf::CsrfConfig {
+        trusted_origins: vec!["https://admin.test".into()],
+        ..Default::default()
+    };
     let routes = crate::register::configured(
         Router::new()
             .route(
@@ -1055,18 +1056,23 @@ async fn r10_admin_logout_uses_route_origin() -> TestResult {
                         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
                 }),
             )
-            .layer(axum::middleware::from_fn_with_state(sessions, middleware)),
+            .layer(axum::middleware::from_fn_with_state(sessions, middleware))
+            .layer(Extension(staff_csrf)),
     );
-    let response = routes
-        .oneshot(
-            HttpRequest::post("/en/logout")
-                .header(header::COOKIE, cookie)
-                .header(header::HOST, "admin.test")
-                .header(header::ORIGIN, "https://admin.test")
-                .header("x-csrf-token", token)
-                .body(Body::empty())?,
-        )
+    let request = |origin: &str| {
+        HttpRequest::post("/en/logout")
+            .header(header::COOKIE, &cookie)
+            .header(header::HOST, "admin.test")
+            .header(header::ORIGIN, origin)
+            .header("x-csrf-token", &token)
+            .body(Body::empty())
+    };
+    let refused = routes
+        .clone()
+        .oneshot(request("https://public.test")?)
         .await?;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let response = routes.oneshot(request("https://admin.test")?).await?;
     db.close().await?;
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     Ok(())

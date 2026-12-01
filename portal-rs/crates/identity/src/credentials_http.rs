@@ -104,14 +104,6 @@ pub fn router(service: Credentials) -> Router {
         .ok()
         .into_iter()
         .collect();
-    if let Ok(host) = std::env::var("OTERYN_ADMIN_HOST")
-        && let Some(authority) = oteryn_web::staff_host::canonical_authority(&host)
-    {
-        sessions
-            .csrf
-            .trusted_origins
-            .push(format!("https://{authority}"));
-    }
     let mut routes = Router::new();
     for prefix in ["", "/pl", "/en"] {
         routes = routes

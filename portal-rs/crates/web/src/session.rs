@@ -644,37 +644,11 @@ async fn with_session(
     next: Next,
     refresh: bool,
 ) -> Response {
-    let mut csrf = request
+    let csrf = request
         .extensions()
         .get::<crate::csrf::CsrfConfig>()
         .cloned()
         .unwrap_or_else(|| layer.csrf.clone());
-    // Logout and password confirmation are available on the staff host.
-    // Use the configured origin matching the request host for those routes.
-    if matches!(
-        request.uri().path(),
-        "/logout"
-            | "/en/logout"
-            | "/pl/logout"
-            | "/account/sudo"
-            | "/en/account/sudo"
-            | "/pl/account/sudo"
-    ) {
-        let mut hosts = request.headers().get_all(header::HOST).iter();
-        if let Some(host) = hosts.next().and_then(|value| value.to_str().ok())
-            && hosts.next().is_none()
-        {
-            let https_origin = format!("https://{host}");
-            if let Some(origin) = layer
-                .csrf
-                .trusted_origins
-                .iter()
-                .find(|origin| origin.eq_ignore_ascii_case(&https_origin))
-            {
-                csrf.trusted_origins = vec![origin.clone()];
-            }
-        }
-    }
     let layer = SessionLayer {
         config: request
             .extensions()

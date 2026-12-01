@@ -855,7 +855,7 @@ async fn separate_admin_origin_can_submit_login() -> TestResult {
     let db = database::Database::open()
         .await?
         .ok_or("PostgreSQL required")?;
-    let app = configured_router(db.pool.clone());
+    let app = staff_host::with_test_boundary(configured_router(db.pool.clone()), &db.pool)?;
     let mut public = request("GET", "/en/login", "", "")?;
     public
         .headers_mut()

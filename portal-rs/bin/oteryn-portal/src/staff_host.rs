@@ -146,6 +146,7 @@ pub(crate) async fn shell(
         return oteryn_content::discovery::shell(State(shell), request, next).await;
     };
     let origin = staff.origin.clone();
+    // All shared auth routes use this origin after the boundary selects the staff host.
     // This runs inside the shared browser configuration and before session CSRF checks.
     request
         .extensions_mut()
@@ -208,3 +209,6 @@ pub(crate) fn title(language: Language) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::with_test_boundary;

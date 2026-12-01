@@ -135,10 +135,6 @@ fn compose_with_snapshot(
             routes = routes.route(&format!("{prefix}/mfa/native-devices"), post(revoke_native));
         }
     }
-    let admin_host = std::env::var("OTERYN_ADMIN_HOST")
-        .ok()
-        .filter(|_| std::env::var("OTERYN_ADMIN_PANEL").as_deref() == Ok("true"))
-        .and_then(|host| oteryn_web::staff_host::canonical_authority(&host));
     let routes = routes
         .route_layer(axum::middleware::from_fn_with_state(
             context.mfa.pool(),
@@ -149,8 +145,8 @@ fn compose_with_snapshot(
             audit_account_refusal,
         ))
         .route_layer(axum::middleware::from_fn_with_state(
-            (sessions, admin_host),
-            mfa_session,
+            sessions,
+            session::middleware,
         ))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(16 * 1024))
         .with_state(context);
@@ -170,21 +166,6 @@ fn compose_with_snapshot(
     Router::new()
         .fallback_service(oteryn_web::observability::carry_matched_path(app))
         .layer(axum::middleware::from_fn(rewrite_login))
-}
-async fn mfa_session(
-    State((layer, admin_host)): State<(SessionLayer, Option<String>)>,
-    mut request: Request,
-    next: Next,
-) -> Response {
-    if let Some(host) = admin_host
-        && oteryn_web::staff_host::matches(request.headers(), &host)
-    {
-        // The outer router can supply its public CSRF policy via an extension.
-        // Keep its other settings while selecting the dedicated host's origin.
-        let csrf = request.extensions_mut().get_or_insert(layer.csrf.clone());
-        csrf.trusted_origins = vec![format!("https://{host}")];
-    }
-    session::middleware(State(layer), request, next).await
 }
 async fn audit_account_refusal(
     State(mfa): State<Mfa>,
