@@ -306,6 +306,7 @@ async fn statistics(
 async fn rate_rows(pool: &PgPool) -> Result<Rows, StatusCode> {
     const REGISTRATION_ATTEMPT: &str = "identity-registration-attempt";
     const REGISTRATION_CHALLENGE: &str = "identity-registration-challenge";
+    const LEGACY_REGISTRATION_MAX_LIMIT: i64 = 5;
     let registration = bounded(pool, |connection| {
         Box::pin(async {
             Ok(oteryn_identity::abuse::policy::read(connection)
@@ -334,13 +335,13 @@ async fn rate_rows(pool: &PgPool) -> Result<Rows, StatusCode> {
         .collect();
     policies.sort_unstable_by_key(|policy| policy.0);
     let names: Vec<_> = policies.iter().map(|policy| policy.0).collect();
-    // Legacy registration counters have no recorded threshold and the policy can
-    // change. Only fixed limits can classify those counters by their count.
+    // The historical registration policy allowed limits up to five. A legacy
+    // count above that maximum proves a denial regardless of later policy edits.
     let legacy_thresholds: Vec<_> = policies
         .iter()
         .map(|(name, limit, _)| match *name {
-            REGISTRATION_ATTEMPT | REGISTRATION_CHALLENGE => None,
-            _ => Some(*limit),
+            REGISTRATION_ATTEMPT | REGISTRATION_CHALLENGE => LEGACY_REGISTRATION_MAX_LIMIT,
+            _ => *limit,
         })
         .collect();
     // The counter saturates at limit + 1. Each saturated window proves at least

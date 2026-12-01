@@ -386,6 +386,134 @@ async fn reads_success_and_bad_input() -> TestResult {
 }
 
 #[tokio::test]
+async fn legacy_registration_denials_survive_upgrade_in_both_reports() -> TestResult {
+    let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+        eprintln!("Set PORTAL_TEST_DATABASE_URL to run operations database tests");
+        return Ok(());
+    };
+    let root = PgPool::connect(&url).await?;
+    let name = format!("legacy_rate_limits_{}", uuid::Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&root)
+        .await?;
+    let options: sqlx::postgres::PgConnectOptions = url.parse()?;
+    let options = options.database(&name);
+    let pool = PgPool::connect_with(options.clone()).await?;
+    oteryn_db::MIGRATOR.run_to(20261202102900, &pool).await?;
+    sqlx::query("UPDATE registration_abuse_policy SET enabled=true WHERE singleton")
+        .execute(&pool)
+        .await?;
+    // Each historical limiter had a denied sixth charge, an ambiguous fifth
+    // charge on another key, and a sixth charge outside the report's time range.
+    sqlx::query(
+        "INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count)
+         SELECT limiter, decode(repeat(key_byte,32),'hex'), now()-age, charges
+         FROM (VALUES ('identity-registration-attempt'), ('identity-registration-challenge')) AS p(limiter)
+         CROSS JOIN (VALUES ('01',interval '1 minute',6), ('02',interval '1 minute',5),
+                            ('01',interval '61 minutes',6)) AS w(key_byte,age,charges)",
+    )
+    .execute(&pool)
+    .await?;
+    oteryn_db::migrate(&pool).await?;
+    pool.close().await;
+    let pool = PgPool::connect_with(options).await?;
+    let actor = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES ('rate-report@example.test','fixture','active','en',now()) RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id)
+         SELECT $1,id FROM roles WHERE key='platform_admin' AND built_in",
+    )
+    .bind(actor)
+    .execute(&pool)
+    .await?;
+    let (_, cookie) = crate::test_staff::proof_with_cookie(&pool, actor).await?;
+    let router = |enabled: bool| {
+        let lookup = |key: &str| match key {
+            "OTERYN_ADMIN_PANEL" => Some(enabled.to_string()),
+            "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+            "OTERYN_MFA_KEY" => Some("12".repeat(32)),
+            _ => None,
+        };
+        let identity = web::PortalIdentity::configured_from(pool.clone(), &lookup);
+        let panel = web::router(
+            pool.clone(),
+            web::config_from(&lookup)?,
+            identity.clone(),
+            identity,
+        );
+        Ok::<_, Box<dyn std::error::Error>>(panel.merge(operations_router(
+            pool.clone(),
+            IngestAvailability(false),
+            &lookup,
+        )?))
+    };
+    let send_as_staff = |app: &Router, path: &str, lang: &str| {
+        let request = Request::get(path)
+            .header(header::HOST, "staff.test")
+            .header(header::ACCEPT_LANGUAGE, lang)
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())?;
+        Ok::<_, axum::http::Error>(app.clone().oneshot(request))
+    };
+    let off = router(false)?;
+    let on = router(true)?;
+    let (page, export) = (ROUTES[1].0, ROUTES[2].0);
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    for (lang, title) in [("en", "Rate limits"), ("pl", "Limity żądań")] {
+        for path in ["/admin", page, export] {
+            let response = send_as_staff(&off, path, lang)?.await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert!(to_bytes(response.into_body(), 256 * 1024).await?.is_empty());
+        }
+        let panel = send_as_staff(&on, "/admin", lang)?.await?;
+        assert_eq!(panel.status(), StatusCode::OK);
+        let panel = to_bytes(panel.into_body(), 256 * 1024).await?;
+        assert!(String::from_utf8_lossy(&panel).contains(&format!("href=\"{page}\"")));
+        for path in [page, export] {
+            assert_eq!(
+                send_as_staff(&on, &format!("{path}?account=another"), lang)?
+                    .await?
+                    .status(),
+                StatusCode::BAD_REQUEST,
+            );
+            let response = send_as_staff(&on, path, lang)?.await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 256 * 1024).await?;
+            let body = std::str::from_utf8(&body)?;
+            if path == page {
+                assert!(body.contains(&format!("<h1>{title}</h1>")));
+                assert!(body.contains(&format!("href=\"{export}\"")));
+            }
+            // Read both reports before comparing so a regression exposes both results.
+            for kind in ["attempt", "challenge"] {
+                let policy = format!("identity-registration-{kind}");
+                let count = if path == page {
+                    body.split_once(&format!("{policy}</th><td>5</td><td>60</td><td>"))
+                        .and_then(|(_, tail)| tail.split_once("</td>"))
+                        .map(|(count, _)| count)
+                } else {
+                    body.lines()
+                        .find_map(|line| line.strip_prefix(&format!("{policy},5,60,")))
+                };
+                observed.push((lang, path, kind, count.unwrap_or("missing").to_owned()));
+                expected.push((lang, path, kind, "1".to_owned()));
+            }
+        }
+    }
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
+        .execute(&root)
+        .await?;
+    assert_eq!(observed, expected);
+    Ok(())
+}
+
+#[tokio::test]
 async fn every_read_refuses_anonymous_sessions() -> TestResult {
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy("postgres://unused@127.0.0.1:1/unused")?;
