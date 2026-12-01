@@ -112,6 +112,18 @@ impl PaymentActions for ConfiguredPayments {
         connection: &mut PgConnection,
         request: &Request,
     ) -> Result<Value, Error> {
+        if matches!(request.command, Command::Reconcile) {
+            let (account, amount, currency, state): (Uuid, i64, String, String) = sqlx::query_as(
+                "SELECT account_id,amount,currency,state FROM payment_intents WHERE id=$1 FOR SHARE",
+            )
+            .bind(request.target)
+            .fetch_optional(connection)
+            .await?
+            .ok_or(Error::Invalid)?;
+            return Ok(
+                json!({"account":account,"amount":amount,"currency":currency,"state":state}),
+            );
+        }
         let route = refund_route_in(connection, request).await?;
         if let RefundRoute::ExactLot(coins) = route {
             let policy = self.coin_refunds.as_ref().ok_or(Error::Disabled)?;
@@ -137,6 +149,17 @@ impl PaymentActions for ConfiguredPayments {
         tx: &mut Transaction<'_, Postgres>,
         request: &Request,
     ) -> Result<Value, Error> {
+        if matches!(request.command, Command::Reconcile) {
+            let state: String = sqlx::query_scalar("SELECT state FROM payment_intents WHERE id=$1")
+                .bind(request.target)
+                .fetch_optional(&mut **tx)
+                .await?
+                .ok_or(Error::Invalid)?;
+            return Ok(json!({
+                "resolution_code":"reviewed_no_payment_state_change",
+                "state":state,"intent":request.target
+            }));
+        }
         let route = refund_route_in(tx, request).await?;
         if matches!(request.command, Command::Refund) {
             let review: Value = sqlx::query_scalar(

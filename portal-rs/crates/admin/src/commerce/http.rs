@@ -61,6 +61,10 @@ fn routes<A: rbac::AccountStateReader + 'static, E: Effects + 'static>(
                 "/admin/commerce/reconciliation/{id}/resolve",
                 post(payment_reconciliation::resolve::<A, E>),
             );
+        router = router.route(
+            "/admin/commerce/operation-status",
+            get(super::operation_status::page::<A, E>),
+        );
     }
     if topup_recovery::enabled(service.flags) {
         router = router.route(
@@ -72,10 +76,6 @@ fn routes<A: rbac::AccountStateReader + 'static, E: Effects + 'static>(
         .route("/admin/commerce", get(page::<A, E>))
         .route("/admin/commerce/{action}", post(submit::<A, E>))
         .route("/admin/commerce/wallet", get(wallet_console::page::<A, E>))
-        .route(
-            "/admin/commerce/operation-status",
-            get(super::operation_status::page::<A, E>),
-        )
         .route("/admin/commerce/approvals/{id}", post(approve::<A, E>))
         .route("/admin/commerce/cancellations/{id}", post(cancel::<A, E>))
         .with_state(service.clone())
@@ -320,17 +320,22 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
     let locale = Locale::from_headers(&headers);
     let intent = filter.intent.as_deref().filter(|id| !id.is_empty());
     let event = filter.event.as_deref().filter(|id| !id.is_empty());
-    let qualification = match s
-        .auth
-        .check(context, rbac::Permission::ReconcilePayments)
-        .await
-    {
-        Ok(()) => match qualification::Qualification::load(&s.pool, locale, intent, event).await {
-            Ok(value) => Some(value),
+    let qualification = if !s.flags.payments {
+        if intent.is_some() || event.is_some() {
+            return failure(locale, Error::Disabled);
+        }
+        None
+    } else {
+        match s.authorize(context, &Command::Reconcile).await {
+            Ok(()) => {
+                match qualification::Qualification::load(&s.pool, locale, intent, event).await {
+                    Ok(value) => Some(value),
+                    Err(error) => return failure(locale, error),
+                }
+            }
+            Err(Error::Denied) if intent.is_none() && event.is_none() => None,
             Err(error) => return failure(locale, error),
-        },
-        Err(rbac::Error::Denied) if intent.is_none() && event.is_none() => None,
-        Err(error) => return failure(locale, error.into()),
+        }
     };
     let mut actions = vec![];
     for (key, command) in [
@@ -385,11 +390,6 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
         }
     } else {
         None
-    };
-    let operation_status = match s.authorize(context, &Command::Reconcile).await {
-        Ok(()) => Some(locale.text("status-title")),
-        Err(Error::Denied) => None,
-        Err(error) => return failure(locale, error),
     };
     // Apply permission predicates in SQL before exposing any queue entries.
     let rows = sqlx::query("SELECT id,target_id,actor_id,command,review FROM commerce_operations WHERE result IS NULL AND ($3::uuid IS NULL OR (created_at,id)>(SELECT created_at,id FROM commerce_operations WHERE id=$3)) AND ((command->>'kind'='adjust' AND $1) OR (command->>'kind' IN ('refund','refund_coins') AND $2) OR (command->>'kind'='grant' AND $4)) ORDER BY created_at,id LIMIT 101")
@@ -450,7 +450,8 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
     };
     oteryn_web::render(&Page {
         locale,
-        reconciliation: s.flags.payments && qualification.is_some(),
+        reconciliation: qualification.is_some(),
+        operation_status: qualification.as_ref().map(|_| locale.text("status-title")),
         qualification,
         lang: locale.0,
         title: locale.text("title"),
@@ -470,7 +471,6 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
         next_label: locale.text("next"),
         next,
         csrf,
-        operation_status,
         actions,
         pending,
         wallet_lookup,

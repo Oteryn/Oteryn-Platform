@@ -37,7 +37,7 @@
 {% for action in actions %}
 <section class="op-stack"><h2>{{action.title}}</h2><form class="op-stack" method="post" action="/admin/commerce/{{action.key}}">
 <input type="hidden" name="_csrf" value="{{csrf}}">
-<p class="op-field"><label>{% if action.key == "reverse-transfer" %}{{ locale.text("transfer-operation") }}{% else %}{{account}}{% endif %} <input class="op-input" name="target" required maxlength="36" size="24"></label></p>
+<p class="op-field"><label>{% if action.key == "reverse-transfer" %}{{ locale.text("transfer-operation") }}{% else if action.key == "reconcile" %}{{ locale.text("qualification-intent-id") }}{% else %}{{account}}{% endif %} <input class="op-input" name="target" required maxlength="36" size="24"></label></p>
 <p class="op-field"><label>{{request}} <input class="op-input" name="request_id" required value="{{action.request}}" maxlength="36" size="24"></label></p>
 {% if action.days %}<p class="op-field"><label>{{days}} <input class="op-input" name="days" type="number" min="1" max="366" required></label></p>{% endif %}
 {% if action.key == "refund-coins" %}<p class="op-field"><label>{{ locale.text("refund-coin-quantity") }} <input class="op-input" name="amount" type="number" min="1" max="999999999999" required></label></p>{% endif %}
@@ -63,7 +63,6 @@
 <section class="op-stack" aria-labelledby="payment-qualification">
   <h2 id="payment-qualification">{{locale.text("qualification-title")}}</h2>
   <dl class="op-card">
-    <dt>{{locale.text("qualification-live")}}</dt><dd>{{locale.text("qualification-live-unavailable")}}</dd>
     <dt>{{locale.text("qualification-checkout")}}</dt><dd>{{view.checkout}}</dd>
     <dt>{{locale.text("qualification-webhook")}}</dt><dd>{{view.webhook}}</dd>
   </dl>
@@ -89,11 +88,11 @@
   {% endif %}
   {% if view.event_id.is_some() %}
   <article class="op-card op-stack" aria-label="{{locale.text("qualification-webhook")}}">
-    {% if let Some(facts) = view.event %}
+    {% for facts in view.events %}
     <dl>
       {% for fact in facts %}<dt>{{fact.label}}</dt><dd>{{fact.value}}</dd>{% endfor %}
     </dl>
-    {% else %}<p>{{locale.text("qualification-no-event")}}</p>{% endif %}
+    {% else %}<p>{{locale.text("qualification-no-event")}}</p>{% endfor %}
   </article>
   {% endif %}
 </section>
