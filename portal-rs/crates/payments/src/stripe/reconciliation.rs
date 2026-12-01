@@ -86,8 +86,8 @@ impl Reconciliation {
 
     async fn run(&self) -> Result<(), Error> {
         let merchant = self.0.merchant().ok_or(Error::Disabled)?;
-        // Keep the rolling three-day observation. If page reads from an
-        // earlier invocation are still pending, finish that exact window first.
+        // Finish a checkpointed window first. During steady operation keep
+        // the rolling overlap. After an outage start at the last covered end.
         let start: OffsetDateTime = sqlx::query_scalar(
             "SELECT COALESCE(
                  (SELECT min(window_start) FROM stripe_reconciliation_pages p
@@ -96,7 +96,11 @@ impl Reconciliation {
                       WHERE r.environment=p.environment AND r.merchant=p.merchant
                         AND r.window_start=p.window_start
                   )),
-                 date_trunc('hour', clock_timestamp(), 'UTC') - interval '73 hours'
+                 LEAST(
+                     date_trunc('hour', clock_timestamp(), 'UTC') - interval '73 hours',
+                     (SELECT max(window_end) FROM payment_reconciliation_runs
+                      WHERE environment=$1 AND merchant=$2)
+                 )
              )",
         )
         .bind(&self.0.environment)

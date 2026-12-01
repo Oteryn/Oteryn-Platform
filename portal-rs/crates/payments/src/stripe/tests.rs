@@ -270,6 +270,60 @@ async fn stripe_configuration_is_off_until_every_input_is_valid() -> TestResult 
         StripeProvider::configured_checkout(pool.clone(), |name| vars.get(name).cloned()).is_some()
     );
     assert!(Reconciliation::configured(pool.clone(), |name| vars.get(name).cloned()).is_some());
+    let (live_checkout, _) =
+        StripeProvider::configured_coin_purchases(pool.clone(), |name| vars.get(name).cloned())
+            .ok_or("live Stripe status surface")?;
+    assert!(live_checkout.packages.is_empty());
+    vars.insert("OTERYN_ENV", "testing".into());
+    std::fs::write(&key, "sk_test_checkout_transport_fixture")?;
+    let (test_checkout, _) =
+        StripeProvider::configured_coin_purchases(pool.clone(), |name| vars.get(name).cloned())
+            .ok_or("test Stripe offers")?;
+    assert_eq!(test_checkout.packages.len(), 1);
+    vars.insert("OTERYN_ENV", "production".into());
+    std::fs::write(&key, KEY)?;
+    for (enabled, catalogue) in [
+        ("false", Some(PACKAGE)),
+        ("true", None),
+        ("true", Some("[]")),
+        ("true", Some("malformed")),
+    ] {
+        vars.insert("OTERYN_PAYMENTS_ENABLED", enabled.into());
+        vars.remove("PORTAL_COIN_PACKAGES");
+        if let Some(catalogue) = catalogue {
+            vars.insert("PORTAL_COIN_PACKAGES", catalogue.into());
+        }
+        let lookup = |name: &str| vars.get(name).cloned();
+        assert!(StripeProvider::configured_checkout(pool.clone(), lookup).is_none());
+        let (settlement, stripe) = StripeProvider::configured_settlement(pool.clone(), lookup)
+            .ok_or("Stripe settlement survives checkout pause")?;
+        assert!(settlement.packages.is_empty());
+        let coins = Arc::new(CoinPurchases::with_stripe(
+            pool.clone(),
+            settlement,
+            stripe.clone(),
+            Arc::new(TestCoinHost(pool.clone())),
+        ));
+        let app = stripe_router(coins, stripe);
+        let body = br#"{}"#;
+        let signature = signature(SECRET, webhook::now()?, body)?;
+        for (signature, expected) in [
+            ("bad", StatusCode::UNAUTHORIZED),
+            (&signature, StatusCode::BAD_REQUEST),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post(PATH)
+                        .header("stripe-signature", signature)
+                        .body(Body::from(body.as_slice()))?,
+                )
+                .await?;
+            assert_eq!(response.status(), expected);
+        }
+    }
+    vars.insert("OTERYN_PAYMENTS_ENABLED", "true".into());
+    vars.insert("PORTAL_COIN_PACKAGES", PACKAGE.into());
     vars.insert("OTERYN_STRIPE_ENABLED", "false".into());
     assert!(Reconciliation::configured(pool.clone(), |name| vars.get(name).cloned()).is_none());
     vars.insert("OTERYN_STRIPE_ENABLED", "true".into());
@@ -1153,6 +1207,12 @@ impl Transport for QualifiedRemote {
             serde_json::to_vec(&reply).map_err(|_| Error::Unavailable)
         })
     }
+}
+
+pub(crate) fn provider_for_offer_fixture(pool: PgPool) -> StripeProvider {
+    let mut provider = provider(pool, Arc::new(Mock::default()), true);
+    provider.merchant = Some(MERCHANT.into());
+    provider
 }
 
 fn settings(provider: &StripeProvider) -> TestResult<CoinSettings> {
@@ -3146,5 +3206,244 @@ async fn postgres_staff_dispatch_refunds_verified_stripe_capture_without_credit(
             .len(),
         1
     );
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_round_two_final_voluntary_refund_settles_cumulative_principal() -> TestResult {
+    use crate::refund_policy::{Dispatch, Refusal};
+
+    let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, true).await?;
+    let timestamp = webhook::now()?;
+    h.deliver(
+        &charge_capture(&order, "final_capture", timestamp, authenticated_card()),
+        StatusCode::OK,
+    )
+    .await?;
+    h.deliver(
+        &partial_reversal(&order, "final_external", false, timestamp, true),
+        StatusCode::OK,
+    )
+    .await?;
+    h.assert_state(&order, OrderState::Paid, 75).await?;
+    assert!(matches!(
+        h.coins
+            .refund_order(h.payer, order.order_id, Uuid::now_v7(), 76)
+            .await,
+        Err(Refusal::ExceedsUnspent { available: 75 })
+    ));
+    assert!(matches!(
+        h.coins
+            .refund_order(Uuid::now_v7(), order.order_id, Uuid::now_v7(), 75)
+            .await,
+        Err(Refusal::UnavailablePurchase)
+    ));
+    let refund = h
+        .coins
+        .refund_order(h.payer, order.order_id, Uuid::now_v7(), 75)
+        .await?;
+    assert_eq!(refund.amount.minor_units, 374);
+    let jobs = oteryn_db::outbox::claim(&h.pool, 5, 60).await?;
+    assert_eq!(jobs.len(), 1);
+    let dispatch =
+        Dispatch::for_checkout(h.pool.clone(), provider.environment.clone(), Some(provider));
+    dispatch.deliver(&jobs[0]).await?;
+    dispatch.deliver(&jobs[0]).await?;
+    h.assert_state(&order, OrderState::Refunded, 0).await?;
+    let state: String = sqlx::query_scalar("SELECT state FROM payment_intents WHERE id=$1")
+        .bind(refund.intent)
+        .fetch_one(&h.pool)
+        .await?;
+    assert_eq!(state, "refunded");
+
+    let mut full = partial_reversal(&order, "final_total", false, timestamp, true);
+    full["data"]["object"]["amount_refunded"] = json!(499);
+    assert_eq!(
+        h.deliver(&full, StatusCode::OK).await?["outcome"],
+        "ignored"
+    );
+    assert_eq!(h.deliver(&full, StatusCode::OK).await?["replay"], true);
+    h.assert_state(&order, OrderState::Refunded, 0).await?;
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_round_two_refund_job_waits_for_its_provider_environment() -> TestResult {
+    use oteryn_db::outbox::claim_with_coin_refund_environment;
+
+    let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote {
+        sandbox: true,
+        ..Default::default()
+    }))
+    .await?;
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, false).await?;
+    let mut capture = charge_capture(
+        &order,
+        "scope_capture",
+        webhook::now()?,
+        authenticated_card(),
+    );
+    capture["livemode"] = json!(false);
+    h.deliver(&capture, StatusCode::OK).await?;
+    let refund = h
+        .coins
+        .refund_order(h.payer, order.order_id, Uuid::now_v7(), 100)
+        .await?;
+    let budget = std::time::Duration::from_secs(5);
+    assert!(
+        claim_with_coin_refund_environment(&h.pool, 5, 60, budget, &[], Some("testing"))
+            .await?
+            .is_empty()
+    );
+    let attempts: i32 =
+        sqlx::query_scalar("SELECT attempts FROM outbox WHERE kind=$1 AND idempotency_key=$2")
+            .bind(crate::refund_policy::JOB_KIND)
+            .bind(order.order_id.to_string())
+            .fetch_one(&h.pool)
+            .await?;
+    assert_eq!(attempts, 0);
+    let jobs = claim_with_coin_refund_environment(
+        &h.pool,
+        5,
+        60,
+        budget,
+        &[],
+        Some(&provider.environment),
+    )
+    .await?;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].attempts, 1);
+    assert_eq!(
+        serde_json::from_str::<crate::refund_policy::Refund>(&jobs[0].payload)?,
+        refund
+    );
+    crate::refund_policy::Dispatch::for_checkout(
+        h.pool.clone(),
+        provider.environment.clone(),
+        Some(provider),
+    )
+    .deliver(&jobs[0])
+    .await?;
+    h.assert_state(&order, OrderState::Refunded, 0).await?;
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_round_two_incremental_debt_is_projected_and_archived_on_release() -> TestResult {
+    use crate::coin_store::{outstanding_debt, purchase_hold, release_purchase_hold_in};
+
+    let (h, _) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, true).await?;
+    let timestamp = webhook::now()?;
+    h.deliver(
+        &charge_capture(&order, "hold_capture", timestamp, authenticated_card()),
+        StatusCode::OK,
+    )
+    .await?;
+    h.deliver(
+        &partial_reversal(&order, "hold_first", false, timestamp, true),
+        StatusCode::OK,
+    )
+    .await?;
+    h.assert_state(&order, OrderState::Paid, 75).await?;
+    let mut tx = h.pool.begin().await?;
+    assert!(purchase_hold(&mut tx, h.payer).await?.is_none());
+    TestCoinHost(h.pool.clone())
+        .ledger()
+        .adjust_in(
+            &mut tx,
+            Uuid::now_v7(),
+            h.payer,
+            -70,
+            h.payer,
+            "fixture coin use",
+        )
+        .await?;
+    tx.commit().await?;
+
+    let mut increment = partial_reversal(&order, "hold_increment", false, timestamp, true);
+    increment["data"]["object"]["amount_refunded"] = json!(250);
+    h.deliver(&increment, StatusCode::OK).await?;
+    let mut tx = h.pool.begin().await?;
+    let debt = outstanding_debt(&mut tx, h.payer).await?;
+    assert!(debt > 0);
+    let hold = purchase_hold(&mut tx, h.payer)
+        .await?
+        .ok_or("incremental hold missing")?;
+    assert_eq!(hold.order_id, order.order_id);
+    assert_eq!(hold.debt_coins, debt);
+    assert!(
+        release_purchase_hold_in(&mut tx, h.payer, h.payer, Uuid::now_v7(), "stale hold")
+            .await?
+            .is_none()
+    );
+    let released = release_purchase_hold_in(&mut tx, h.payer, h.payer, hold.hold_id, "reviewed")
+        .await?
+        .ok_or("hold release missing")?;
+    assert_eq!(released.debt_coins, debt);
+    assert_eq!(outstanding_debt(&mut tx, h.payer).await?, debt);
+    tx.commit().await?;
+    let archived: i64 =
+        sqlx::query_scalar("SELECT debt_coins FROM coin_purchase_hold_releases WHERE hold_id=$1")
+            .bind(hold.hold_id)
+            .fetch_one(&h.pool)
+            .await?;
+    assert_eq!(archived, debt);
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_round_two_stripe_settles_existing_order_without_sale_catalogue() -> TestResult {
+    let (mut h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, true).await?;
+
+    let mut settlement = settings(&provider)?;
+    settlement.packages.clear();
+    let coins = Arc::new(
+        CoinPurchases::with_stripe(
+            h.pool.clone(),
+            settlement,
+            provider.clone(),
+            Arc::new(settlement::Host(h.pool.clone())),
+        )
+        .with_test_maturity(),
+    );
+    assert!(matches!(
+        coins.catalogue(h.payer, None).await,
+        Err(CoinError::Unavailable)
+    ));
+    h.app = stripe_router(coins, provider);
+    let capture = charge_capture(
+        &order,
+        "paused_checkout_capture",
+        webhook::now()?,
+        authenticated_card(),
+    );
+    let response = h
+        .app
+        .clone()
+        .oneshot(
+            Request::post(PATH)
+                .header("stripe-signature", "bad")
+                .body(Body::from(serde_json::to_vec(&capture)?))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    h.assert_state(&order, OrderState::AwaitingPayment, 0)
+        .await?;
+    assert_eq!(
+        h.deliver(&capture, StatusCode::OK).await?["outcome"],
+        "applied"
+    );
+    h.assert_state(&order, OrderState::Paid, 100).await?;
     h.close().await
 }

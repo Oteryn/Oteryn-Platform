@@ -90,6 +90,24 @@ impl StripeProvider {
         pool: PgPool,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Option<(CoinSettings, Self)> {
+        let packages = parse_packages(&lookup("PORTAL_COIN_PACKAGES")?)?;
+        if packages.is_empty()
+            || packages
+                .iter()
+                .any(|p| p.price.currency != "PLN" || p.price.exponent != 2)
+        {
+            return None;
+        }
+        let (mut settings, provider) = Self::configured_settlement(pool, lookup)?;
+        settings.packages = packages;
+        Some((settings, provider))
+    }
+
+    /// Authenticate ongoing Stripe obligations independently of the sale catalogue.
+    pub fn configured_settlement(
+        pool: PgPool,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Option<(CoinSettings, Self)> {
         if lookup("OTERYN_STRIPE_ENABLED").as_deref() != Some("true") {
             return None;
         }
@@ -116,19 +134,11 @@ impl StripeProvider {
         }
         let origin = lookup("OTERYN_PUBLIC_ORIGIN")
             .filter(|origin| origin.starts_with("https://") && valid_origin(origin))?;
-        let packages = parse_packages(&lookup("PORTAL_COIN_PACKAGES")?)?;
-        if packages.is_empty()
-            || packages
-                .iter()
-                .any(|p| p.price.currency != "PLN" || p.price.exponent != 2)
-        {
-            return None;
-        }
         let environment = format!("stripe:{environment}");
         Some((
             CoinSettings {
                 enabled: true,
-                packages,
+                packages: Vec::new(),
                 origin: origin.clone(),
                 environment: environment.clone(),
             },
@@ -143,6 +153,19 @@ impl StripeProvider {
                 transport: Arc::new(HttpTransport::new().ok()?),
             },
         ))
+    }
+
+    /// The live offer remains closed until the method-bound maturity quote
+    /// is available before payment authorization.
+    pub fn configured_coin_purchases(
+        pool: PgPool,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Option<(CoinSettings, Self)> {
+        let (mut settings, provider) = Self::configured_checkout(pool, lookup)?;
+        if provider.live {
+            settings.packages.clear();
+        }
+        Some((settings, provider))
     }
 
     pub(crate) fn merchant(&self) -> Option<&str> {
@@ -491,7 +514,7 @@ impl StripeProvider {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[derive(Deserialize)]
 struct Refund {

@@ -45,7 +45,7 @@ pub fn configured_router(pool: PgPool) -> Router {
             (coins, provider)
         })
     } else if let Some((settings, provider)) =
-        StripeProvider::configured_checkout(pool.clone(), |key| std::env::var(key).ok())
+        StripeProvider::configured_coin_purchases(pool.clone(), |key| std::env::var(key).ok())
     {
         let coins = Arc::new(CoinPurchases::with_stripe(
             pool.clone(),
@@ -55,6 +55,17 @@ pub fn configured_router(pool: PgPool) -> Router {
         ));
         let webhook = provider_webhook::stripe_router(coins.clone(), provider);
         return coin_http::router(pool, Some(coins)).merge(webhook);
+    } else if let Some((settings, provider)) =
+        StripeProvider::configured_settlement(pool.clone(), |key| std::env::var(key).ok())
+    {
+        let coins = Arc::new(CoinPurchases::with_stripe(
+            pool.clone(),
+            settings,
+            provider.clone(),
+            Arc::new(host),
+        ));
+        return coin_http::router(pool, None)
+            .merge(provider_webhook::stripe_router(coins, provider));
     } else {
         None
     };

@@ -77,6 +77,19 @@ pub async fn claim_excluding_with_deadline(
     budget: Duration,
     disabled: &[String],
 ) -> Result<Vec<Job>, Error> {
+    claim_with_coin_refund_environment(pool, batch, lease_seconds, budget, disabled, None).await
+}
+
+/// Restrict native refund claims to the active checkout environment. Old jobs
+/// carry only the order key, so resolve the scope from the durable order.
+pub async fn claim_with_coin_refund_environment(
+    pool: &PgPool,
+    batch: i64,
+    lease_seconds: i32,
+    budget: Duration,
+    disabled: &[String],
+    refund_environment: Option<&str>,
+) -> Result<Vec<Job>, Error> {
     if !(1..=1000).contains(&batch) || !(1..=86400).contains(&lease_seconds) {
         return Err(Error::Protocol(
             "invalid outbox batch or lease duration".into(),
@@ -112,6 +125,12 @@ pub async fn claim_excluding_with_deadline(
            SELECT id FROM outbox WHERE state IN ('pending','running') AND NOT (kind = ANY($3)) AND (
              (state = 'pending' AND run_after <= now()) OR
              (state = 'running' AND leased_until <= now() AND attempts < max_attempts))
+           AND ($4::text IS NULL OR kind <> 'payments.coin_refund' OR EXISTS (
+             SELECT FROM coin_purchase_orders purchase
+             WHERE purchase.id = CASE WHEN pg_input_is_valid(outbox.idempotency_key, 'uuid')
+                                      THEN outbox.idempotency_key::uuid END
+               AND purchase.environment = $4
+           ))
            ORDER BY run_after, id FOR UPDATE SKIP LOCKED LIMIT $1
          )
          UPDATE outbox o SET state = 'running', attempts = attempts + 1,
@@ -121,6 +140,7 @@ pub async fn claim_excluding_with_deadline(
         .bind(batch)
         .bind(f64::from(lease_seconds))
         .bind(disabled)
+        .bind(refund_environment)
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;

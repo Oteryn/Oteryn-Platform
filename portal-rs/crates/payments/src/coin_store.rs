@@ -543,6 +543,16 @@ impl CoinPurchases {
         }
     }
 
+    fn issuance_enabled(&self) -> Result<(), CoinError> {
+        self.enabled()?;
+        if self.provider.merchant().is_some()
+            && (!self.coin_maturity || self.settings.packages.is_empty())
+        {
+            return Err(CoinError::Unavailable);
+        }
+        Ok(())
+    }
+
     /// The payer always comes from the token, never from the request.
     pub async fn payer(&self, bearer: &str) -> Result<Uuid, CoinError> {
         self.enabled()?;
@@ -635,12 +645,12 @@ impl CoinPurchases {
         existing: OrderRow,
         request: &CoinOrderRequest,
     ) -> Result<CoinOrder, CoinError> {
-        let order = existing.order;
+        let order = &existing.order;
         if order.package_id == request.package_id
             && order.quote_id == request.quote_id
             && order.character_id == request.character_id
         {
-            return Ok(order);
+            return Ok(self.public_order(existing));
         }
         let mut connection = self.pool.acquire().await?;
         audit(
@@ -705,7 +715,7 @@ impl CoinPurchases {
         character: Option<Uuid>,
         browser_package: Option<Uuid>,
     ) -> Result<CoinCatalogue, CoinError> {
-        self.enabled()?;
+        self.issuance_enabled()?;
         if let Some(character) = character {
             self.owned(payer, character).await?;
         }
@@ -834,7 +844,7 @@ impl CoinPurchases {
         .fetch_all(connection)
         .await?;
         rows.iter()
-            .map(|row| order_row(row).map(|row| row.order))
+            .map(|row| order_row(row).map(|row| self.public_order(row)))
             .collect()
     }
 
@@ -933,12 +943,21 @@ impl CoinPurchases {
         order_row(&row)
     }
 
+    fn public_order(&self, mut row: OrderRow) -> CoinOrder {
+        if stripe_environment(&row.environment)
+            && (row.environment != self.settings.environment || self.issuance_enabled().is_err())
+        {
+            row.order.checkout_url = None;
+        }
+        row.order
+    }
+
     /// Status authorizes against the payer only, not current character ownership.
     pub async fn order(&self, payer: Uuid, request: Uuid) -> Result<CoinOrder, CoinError> {
         self.enabled()?;
         self.find(payer, request)
             .await?
-            .map(|row| row.order)
+            .map(|row| self.public_order(row))
             .ok_or(CoinError::NotFound)
     }
 
@@ -1109,6 +1128,7 @@ impl CoinPurchases {
         if let Some(prior) = prior {
             return Ok(Created::Existing(order_row(&prior)?));
         }
+        self.issuance_enabled()?;
         let quote = sqlx::query("SELECT payer_account_id,character_id,package_id,coins,minor_units,currency,exponent,environment,maturity_policy IS NOT NULL AS has_policy,
                 maturity_policy->>'stripe_merchant' AS stripe_merchant,consumed_at IS NOT NULL AS consumed FROM coin_purchase_quotes WHERE id=$1 FOR UPDATE")
             .bind(request.quote_id).fetch_optional(&mut *tx).await?.ok_or(CoinError::Conflict)?;
@@ -1219,6 +1239,9 @@ impl CoinPurchases {
             if stripe_environment(&row.environment) == self.provider.sandbox()
                 || (!self.provider.sandbox() && row.environment != self.settings.environment)
             {
+                return Err(CoinError::Unavailable);
+            }
+            if !self.provider.sandbox() && self.settings.packages.is_empty() {
                 return Err(CoinError::Unavailable);
             }
             self.payable(payer, order, "checkout").await?;
@@ -2008,7 +2031,9 @@ pub async fn purchase_hold(
     account: Uuid,
 ) -> Result<Option<PurchaseHold>, sqlx::Error> {
     let row: Option<(Uuid, Uuid, String, i64)> = sqlx::query_as(
-        "SELECT h.hold_id,h.order_id,h.reason,COALESCE((SELECT GREATEST(d.owed,0) FROM coin_outstanding_debts d WHERE d.order_id=h.order_id),0) \
+        "SELECT h.hold_id,h.order_id,h.reason,(SELECT COALESCE(sum(d.owed),0)::bigint FROM coin_outstanding_debts d
+             LEFT JOIN coin_capture_reversals r ON r.id=d.reversal_id AND r.payer=d.account_id
+             WHERE d.account_id=h.account_id AND d.owed>0 AND COALESCE(d.order_id,r.order_id)=h.order_id) \
          FROM coin_purchase_holds h WHERE h.account_id=$1",
     )
     .bind(account)
@@ -2041,7 +2066,9 @@ pub async fn release_purchase_hold_in(
         "WITH released AS (DELETE FROM coin_purchase_holds WHERE account_id=$1 AND hold_id=$5 RETURNING account_id,order_id,reason,created_at,hold_id) \
          INSERT INTO coin_purchase_hold_releases (id,account_id,order_id,reason,held_at,released_by,release_reason,debt_coins,hold_id) \
          SELECT $2,h.account_id,h.order_id,h.reason,h.created_at,$3,$4, \
-         COALESCE((SELECT GREATEST(d.owed,0) FROM coin_outstanding_debts d WHERE d.order_id=h.order_id),0) \
+         (SELECT COALESCE(sum(d.owed),0)::bigint FROM coin_outstanding_debts d
+             LEFT JOIN coin_capture_reversals r ON r.id=d.reversal_id AND r.payer=d.account_id
+             WHERE d.account_id=h.account_id AND d.owed>0 AND COALESCE(d.order_id,r.order_id)=h.order_id) \
           ,h.hold_id FROM released h RETURNING hold_id,order_id,reason,debt_coins",
     )
     .bind(account)
@@ -2815,5 +2842,85 @@ pub(super) mod cutover_tests {
         assert_eq!(ledger.balance_in(&mut tx, db.payer).await?.available, 0);
         tx.commit().await?;
         db.close().await
+    }
+    #[tokio::test]
+    async fn postgres_round_two_stripe_requires_maturity_before_issuing_offers() -> TestResult {
+        let fixture = Fixture::open().await?;
+        let provider = crate::stripe::tests::provider_for_offer_fixture(fixture.pool.clone());
+        let mut settings = fixture.service.settings.clone();
+        settings.environment = "stripe:testing".into();
+        settings.packages[0].price.currency = "PLN".into();
+        let payer = fixture.payer;
+        let mut stripe = CoinPurchases::with_provider(
+            fixture.pool.clone(),
+            settings,
+            CoinProvider::Stripe(provider),
+            fixture.service.host.clone(),
+        );
+        stripe.coin_maturity = true;
+        let catalogue = stripe.catalogue(payer, None).await?;
+        let package = catalogue.packages.first().ok_or("missing Stripe package")?;
+        let request = CoinOrderRequest {
+            request_id: Uuid::now_v7(),
+            package_id: package.id,
+            quote_id: package.quote_id,
+            character_id: None,
+        };
+        let existing = stripe.create_order(payer, &request).await?;
+        let next = stripe.catalogue(payer, None).await?;
+        let quote = next
+            .packages
+            .first()
+            .ok_or("missing next Stripe quote")?
+            .quote_id;
+        let fresh = CoinOrderRequest {
+            request_id: Uuid::now_v7(),
+            quote_id: quote,
+            ..request
+        };
+        stripe.coin_maturity = false;
+        assert!(matches!(
+            stripe.catalogue(payer, None).await,
+            Err(CoinError::Unavailable)
+        ));
+        assert!(matches!(
+            stripe.create_order(payer, &fresh).await,
+            Err(CoinError::Unavailable)
+        ));
+        assert!(matches!(
+            stripe.order(Uuid::now_v7(), request.request_id).await,
+            Err(CoinError::NotFound)
+        ));
+        assert_eq!(
+            stripe.order(payer, request.request_id).await?.order_id,
+            existing.order_id
+        );
+        assert_eq!(
+            stripe.create_order(payer, &request).await?.order_id,
+            existing.order_id
+        );
+        assert!(
+            stripe
+                .order(payer, request.request_id)
+                .await?
+                .checkout_url
+                .is_none()
+        );
+        assert!(
+            stripe
+                .create_order(payer, &request)
+                .await?
+                .checkout_url
+                .is_none()
+        );
+        let unconsumed: bool =
+            sqlx::query_scalar("SELECT consumed_at IS NULL FROM coin_purchase_quotes WHERE id=$1")
+                .bind(quote)
+                .fetch_one(&fixture.pool)
+                .await?;
+        assert!(unconsumed);
+        stripe.coin_maturity = true;
+        stripe.create_order(payer, &fresh).await?;
+        fixture.close().await
     }
 }

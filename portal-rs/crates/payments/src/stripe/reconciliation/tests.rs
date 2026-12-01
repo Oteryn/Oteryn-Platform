@@ -20,6 +20,7 @@ struct StripeMock {
     fail_charge_continuation: AtomicBool,
     refuse_charge_restart: AtomicBool,
     charge_count: usize,
+    gap_capture_at: Option<i64>,
     repeat_page: bool,
 }
 
@@ -55,7 +56,19 @@ impl Transport for StripeMock {
                     {
                         return Err(Error::Unavailable);
                     }
-                    if self.charge_count > 0 {
+                    if let Some(captured_at) = self.gap_capture_at {
+                        let first: i64 = query["created[gte]"]
+                            .parse()
+                            .map_err(|_| Error::InvalidInput)?;
+                        let end: i64 = query["created[lt]"]
+                            .parse()
+                            .map_err(|_| Error::InvalidInput)?;
+                        list(if (first..end).contains(&captured_at) {
+                            vec![charge("outage_capture", 499, 0)]
+                        } else {
+                            vec![]
+                        })
+                    } else if self.charge_count > 0 {
                         let offset = if let Some(cursor) = query.get("starting_after") {
                             cursor
                                 .strip_prefix("ch_bulk_")
@@ -196,6 +209,22 @@ async fn fixture(pool: &PgPool, window: Window) -> TestResult {
                  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'fixture',499,'PLN')",
             ).bind(ENVIRONMENT).bind(MERCHANT).bind(&event).bind(dispute).bind(order).bind(payer)
              .bind(format!("ch_{name}")).bind(date).bind(status).execute(pool).await?;
+            if name == "mismatch" {
+                // The older state arrived in the same provider second and
+                // has an event ID that sorts after the terminal revision.
+                sqlx::query(
+                    "INSERT INTO stripe_verified_events(environment,merchant,event_id,kind,body_sha256)
+                     VALUES ($1,$2,'evt_z_open','charge.dispute.updated',decode(repeat('00',32),'hex'))",
+                )
+                .bind(ENVIRONMENT).bind(MERCHANT).execute(pool).await?;
+                sqlx::query(
+                    "INSERT INTO stripe_dispute_revisions (environment,merchant,event_id,dispute_id,
+                        order_id,payer,capture_id,provider_time,status,reason,minor_units,currency)
+                     VALUES ($1,$2,'evt_z_open',$3,$4,$5,'ch_mismatch',$6,'open','fixture',499,'PLN')",
+                )
+                .bind(ENVIRONMENT).bind(MERCHANT).bind(dispute).bind(order).bind(payer).bind(date)
+                .execute(pool).await?;
+            }
         }
         if name == "older" {
             sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES ($1)")
@@ -221,11 +250,8 @@ async fn fixture(pool: &PgPool, window: Window) -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-async fn pg_matches_and_reports_missing_mismatched_and_unverifiable_records_on_replay() -> TestResult
-{
+async fn reconciliation_database() -> TestResult<(PgPool, PgPool, String)> {
     let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
-    let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let root = PgPool::connect(&url).await?;
     let schema = format!("stripe_reconciliation_{}", Uuid::now_v7().simple());
     sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
@@ -245,6 +271,14 @@ async fn pg_matches_and_reports_missing_mismatched_and_unverifiable_records_on_r
         .connect(&url)
         .await?;
     oteryn_db::migrate(&pool).await?;
+    Ok((root, pool, schema))
+}
+
+#[tokio::test]
+async fn pg_matches_and_reports_missing_mismatched_and_unverifiable_records_on_replay() -> TestResult
+{
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = reconciliation_database().await?;
     let end: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(&pool)
         .await?;
@@ -456,5 +490,68 @@ async fn reconciliation_reads_past_twenty_pages_and_refuses_a_repeated_cursor() 
         provider.list_facts(window, None).await,
         Err(Error::Unavailable)
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_round_two_reconciliation_bridges_outage_from_completed_window() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = reconciliation_database().await?;
+    let end: OffsetDateTime =
+        sqlx::query_scalar("SELECT date_trunc('hour',clock_timestamp(),'UTC') - interval '5 days'")
+            .fetch_one(&pool)
+            .await?;
+    sqlx::query(
+        "INSERT INTO payment_reconciliation_runs(environment,merchant,window_start,window_end)
+         VALUES ($1,$2,$3,$4),
+                ($1,'acct_other',$3 + interval '4 days',$4 + interval '4 days')",
+    )
+    .bind(ENVIRONMENT)
+    .bind(MERCHANT)
+    .bind(end - Duration::days(3))
+    .bind(end)
+    .execute(&pool)
+    .await?;
+    let job = Reconciliation(StripeProvider {
+        pool: pool.clone(),
+        environment: ENVIRONMENT.into(),
+        merchant: Some(MERCHANT.into()),
+        live: false,
+        origin: "https://example.test".into(),
+        key: "sk_test_fixture".into(),
+        webhook_secret: "whsec_fixture".into(),
+        transport: Arc::new(StripeMock {
+            gap_capture_at: Some((end + Duration::days(1)).unix_timestamp()),
+            ..StripeMock::default()
+        }),
+    });
+
+    job.run().await?;
+    let bridged: (OffsetDateTime, OffsetDateTime, String) = sqlx::query_as(
+        "SELECT run.window_start,run.window_end,d.reason
+         FROM payment_reconciliation_discrepancies d JOIN payment_reconciliation_runs run
+             ON run.id=d.first_run_id WHERE d.reference='ch_outage_capture' AND d.merchant=$1",
+    )
+    .bind(MERCHANT)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        bridged,
+        (end, end + Duration::days(3), "missing_local".into())
+    );
+    job.run().await?;
+    let following: (OffsetDateTime, OffsetDateTime) = sqlx::query_as(
+        "SELECT window_start,window_end FROM payment_reconciliation_runs
+         WHERE environment=$1 AND merchant=$2 ORDER BY window_end DESC LIMIT 1",
+    )
+    .bind(ENVIRONMENT)
+    .bind(MERCHANT)
+    .fetch_one(&pool)
+    .await?;
+    assert!(following.0 <= bridged.1 && following.1 > bridged.1);
+    pool.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
     Ok(())
 }

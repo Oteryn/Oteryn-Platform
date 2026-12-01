@@ -131,6 +131,10 @@ impl Dispatch {
         Self::configured_stripe(pool, lookup)
     }
 
+    pub fn environment(&self) -> &str {
+        &self.environment
+    }
+
     /// Stripe readback for existing obligations remains available when new
     /// voluntary refunds are disabled.
     pub fn configured_recovery(
@@ -700,13 +704,17 @@ async fn settle_in(
     )
     .await
     .map_err(|_| Error::Unavailable)?;
-    let full = paid && purchase.coins == refund.coins;
-    if full {
+    let full = paid
+        && prior_capture_refunded_minor.checked_add(refund.amount.minor_units)
+            == Some(purchase.minor_units);
+    if full && prior_capture_refunded_minor == 0 {
         sqlx::query(
             "INSERT INTO coin_purchase_reversals(id,order_id,payer_account_id,kind,provider,provider_event_id,coins,debited,outcome)
              SELECT $2,$3,$4,'refund',provider,$5,$6,$6,'debited' FROM payment_intents WHERE id=$1",
         ).bind(refund.intent).bind(refund.request_id).bind(refund.order).bind(purchase.payer_account_id)
             .bind(format!("refund-policy:{}", refund.request_id)).bind(refund.coins).execute(&mut **tx).await?;
+    }
+    if full {
         sqlx::query("UPDATE payment_intents SET state='refunded',updated_at=now() WHERE id=$1")
             .bind(refund.intent)
             .execute(&mut **tx)
