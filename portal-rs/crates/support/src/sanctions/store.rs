@@ -1,6 +1,6 @@
 use super::{Decision, Error, Features, Receipt, enforcement, valid_id};
 use crate::appeals::{self, Status};
-use crate::tickets::staff::notify;
+use crate::tickets::staff::{notify, notify_appeal};
 use oteryn_admin::support::{Command, Error as StaffError};
 use oteryn_admin::{
     audit::{self, AuditContext, Entry},
@@ -75,6 +75,14 @@ impl Service {
     pub(crate) fn with_staff_enforcement(mut self, settings: enforcement::Settings) -> Self {
         self.staff_enforcement = settings;
         self
+    }
+
+    pub(crate) async fn staff_enforcement_state(
+        &self,
+        id: Uuid,
+        version: i64,
+    ) -> Result<Option<oteryn_admin::support::CharacterEnforcement>, StaffError> {
+        enforcement::staff_appeal_state(&self.pool, id, version, self.enforcement_profiles).await
     }
 
     fn staff_input(&self, context: CheckContext, request: Uuid) -> Result<(), Error> {
@@ -834,15 +842,11 @@ impl Service {
             _ => return Err(StaffError::Invalid),
         };
         if notify_player {
-            notify(tx, notifications, target, |locale| {
-                if let Command::Appeal { appeal_status, .. } = command {
-                    let locale = crate::reports::web::Locale::from(locale);
-                    format!("{}: {}", locale.text(appeal_status), body)
-                } else {
-                    body
-                }
-            })
-            .await?;
+            if let Command::Appeal { appeal_status, .. } = command {
+                notify_appeal(tx, notifications, target, appeal_status, &body).await?;
+            } else {
+                notify(tx, notifications, target, |_| body).await?;
+            }
         }
         let (category, effective_at_ms, expires_at_ms) = if let Some(row) = &current {
             (
@@ -913,7 +917,7 @@ impl Service {
         if row.display_version(workflow.1)? != version {
             return Err(StaffError::Conflict);
         }
-        let (appeal_status, appeal_version, revoke, label, body) = match command {
+        let (appeal_status, appeal_version, revoke, body) = match command {
             Command::Appeal {
                 appeal_status,
                 appeal_outcome,
@@ -923,7 +927,6 @@ impl Service {
                     appeal_status.as_str(),
                     history.version,
                     history.status == Status::Accepted,
-                    appeal_status.as_str(),
                     appeal_outcome.trim(),
                 )
             }
@@ -965,7 +968,6 @@ impl Service {
                     workflow.0.as_str(),
                     workflow.1,
                     true,
-                    "revoked",
                     row.reason_text.as_str(),
                 )
             }
@@ -979,11 +981,15 @@ impl Service {
             self.issue_staff_revocation(tx, context, (id, target), &next)
                 .await?;
         }
-        notify(tx, notifications, target, |locale| {
-            let locale = crate::reports::web::Locale::from(locale);
-            format!("{}: {}", locale.text(label), body)
-        })
-        .await?;
+        if let Command::Appeal { .. } = command {
+            notify_appeal(tx, notifications, target, appeal_status, body).await?;
+        } else {
+            notify(tx, notifications, target, |locale| {
+                let locale = crate::reports::web::Locale::from(locale);
+                format!("{}: {body}", locale.text("revoked"))
+            })
+            .await?;
+        }
         Ok((
             row.audit(&workflow.0, workflow.1)?,
             next.audit(appeal_status, appeal_version)?,

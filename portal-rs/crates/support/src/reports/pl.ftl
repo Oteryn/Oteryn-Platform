@@ -71,3 +71,7 @@ revoked = Cofnięta
 none = Brak odwołania
 requested = Oczekuje na rozpatrzenie
 accepted = Przyjęte
+
+appeal-reviewing = Odwołanie w trakcie rozpatrywania
+appeal-accepted = Odwołanie uwzględnione
+appeal-rejected = Odwołanie odrzucone

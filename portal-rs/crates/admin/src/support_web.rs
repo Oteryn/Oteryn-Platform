@@ -32,7 +32,7 @@ impl<A, B: Backend> Panel<A, B> {
 pub(crate) const REPORTS_PATH: &str = "/admin/moderation/reports";
 const MAX_PAGE: u32 = 10000;
 const APPEALS_PATH: &str = "/admin/moderation/enforcement/appeals";
-const CHARACTER_ENFORCEMENT_FLAG: &str = "PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED";
+pub const CHARACTER_ENFORCEMENT_FLAG: &str = "PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED";
 
 #[derive(Clone, Copy)]
 struct AreaConfig {
@@ -813,9 +813,9 @@ async fn render_record(
             }
             if character_enabled
                 && (create
-                    || character
-                        .as_ref()
-                        .is_some_and(|state| !state.managed_by_console))
+                    || character.as_ref().is_some_and(|state| {
+                        state.staff_edit_reason.is_some() && record.status == "active"
+                    }))
             {
                 actions.push(("character_sanction", CHARACTER_SANCTION_FIELDS));
             }
@@ -869,6 +869,7 @@ async fn render_record(
                 ],
                 ("status", Area::Reports) => report_status_choices(&record.status),
                 ("status", Area::Enforcement) if create => &["active"],
+                ("status", Area::Enforcement) if character_form => &["active", "revoked"],
                 ("status", Area::Enforcement) => match record.status.as_str() {
                     "expired" => &["expired"],
                     "revoked" => &["revoked"],
@@ -893,6 +894,10 @@ async fn render_record(
                 ("expires_at", Some(details)) => details
                     .expires_at
                     .map(|time| time.to_string())
+                    .unwrap_or_default(),
+                ("public_reason", _) if character_form => character
+                    .as_ref()
+                    .and_then(|state| state.staff_edit_reason.clone())
                     .unwrap_or_default(),
                 ("public_reason", Some(_)) => record.title.clone(),
                 ("moderator_notes", Some(_)) => record

@@ -549,7 +549,8 @@ supportTest.describe('support email and ticket errors', () => {
     expect(neutralHtml).not.toContain(openForm);
     expect(neutralHtml).not.toContain(stateCopy);
     expect(await reportSnapshot()).toEqual(actioned);
-    const reportCopy = `actioned: ${outcome}`;
+    const reportLabel = lang === 'pl' ? 'Podjęto działanie' : 'Action taken';
+    const reportCopy = `${reportLabel}\n${outcome}`;
     const reportNotice = await mail(page, account.email, subject, reportCopy, outcome);
     expect(reportNotice.text === `${subject}\n\n${reportCopy}`, 'only the public report outcome is mailed').toBe(true);
     const messages = [reportNotice];
@@ -587,16 +588,9 @@ supportTest.describe('support email and ticket errors', () => {
     expect(await appealState()).toEqual([{ status: 'requested', message }]);
 
     await staffPage.reload();
-    // The staff form offers final decisions while the endpoint still accepts the legacy review transition.
-    const reviewForm = staffPage.locator('form:has(input[value=appeal])');
-    const reviewFields = await reviewForm.evaluate(form => Object.fromEntries(new FormData(form)));
-    const staffPath = new URL(staffPage.url()).pathname;
-    const reviewResponse = await staffPage.request.post(staffPath, {
-      headers: { origin: new URL(staffPage.url()).origin, connection: 'close' },
-      form: { ...reviewFields, appeal_status: 'reviewing', appeal_outcome: '' },
-      maxRedirects: 0,
+    await action(staffPage, 'form:has(input[value=appeal])', {
+      appeal_status: 'reviewing', appeal_outcome: '',
     });
-    expect(reviewResponse.status()).toBe(303);
     expect(await appealState()).toEqual([{ status: 'reviewing', message }]);
     await staffPage.reload();
     const reviewCopy = lang === 'pl' ? 'Odwołanie w trakcie rozpatrywania:' : 'Appeal under review:';

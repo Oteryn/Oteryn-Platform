@@ -480,7 +480,7 @@ pub struct CharacterEnforcement {
     pub profile: EnforcementProfile,
     pub outcome: EnforcementOutcome,
     pub confirmed: crate::console::enforcement::StateLabel,
-    pub managed_by_console: bool,
+    pub staff_edit_reason: Option<String>,
 }
 
 #[derive(Debug, Clone)]

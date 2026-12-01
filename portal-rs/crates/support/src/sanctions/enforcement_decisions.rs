@@ -4,11 +4,12 @@ use super::super::{
     enforcement::{self, Command, Intent, Profile, Profiles},
     valid_id,
 };
-use super::{Accounts, Service};
+use super::{Accounts, Service, require_appeal_step_up};
 use crate::appeals::{Action, Appeals, Status};
 use oteryn_admin::{
     audit::{self, AuditContext, Entry},
     rbac::{self, Authorizer, CheckContext, Permission},
+    support::{Command as StaffCommand, EnforcementProfile, Error as StaffError},
 };
 use serde_json::{Value, json};
 use sqlx::{Postgres, Transaction};
@@ -72,11 +73,15 @@ struct Decision {
 
 impl Decision {
     async fn lock(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<Self, Error> {
-        sqlx::query_as("SELECT * FROM support_enforcement_decisions WHERE id=$1 FOR UPDATE")
-            .bind(id)
-            .fetch_optional(&mut **tx)
-            .await?
-            .ok_or(Error::NotFound)
+        sqlx::query_as(
+            "SELECT id,account_id,character_id,profile,revision,command_revision,local_only,revoked,
+                    effective_at_ms,expires_at_ms,policy_revision,reason_code,public_reason
+             FROM support_enforcement_decisions WHERE id=$1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(Error::NotFound)
     }
 
     fn audit(&self) -> Value {
@@ -174,15 +179,33 @@ impl Service {
         self.staff_preflight(context, request).await?;
         let mut tx = self.pool.begin().await?;
         rbac::mutation_budget(&mut tx).await?;
+        let (_, state) = self
+            .apply_enforcement(&mut tx, context, request, Uuid::now_v7(), action)
+            .await?;
+        tx.commit().await?;
+        Ok(EnforcementVersion {
+            sanction_stream_id: state.id,
+            revision: state.revision,
+        })
+    }
+
+    async fn apply_enforcement(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        context: CheckContext,
+        request: Uuid,
+        new_stream: Uuid,
+        action: EnforcementAction<'_>,
+    ) -> Result<(Value, Decision), Error> {
         let (id, owner, intent, terms) = match action {
             EnforcementAction::Apply { target, terms } => {
                 valid_id(target.account)?;
                 valid_id(target.character)?;
-                (Uuid::now_v7(), target.account, Intent::Apply, Some(terms))
+                (new_stream, target.account, Intent::Apply, Some(terms))
             }
             EnforcementAction::Replace { current, terms } => (
                 current.sanction_stream_id,
-                enforcement_owner(&mut tx, current.sanction_stream_id)
+                enforcement_owner(tx, current.sanction_stream_id)
                     .await?
                     .ok_or(Error::NotFound)?,
                 Intent::Replace,
@@ -190,15 +213,29 @@ impl Service {
             ),
             EnforcementAction::Revoke { current } => (
                 current.sanction_stream_id,
-                enforcement_owner(&mut tx, current.sanction_stream_id)
+                enforcement_owner(tx, current.sanction_stream_id)
                     .await?
                     .ok_or(Error::NotFound)?,
                 Intent::Revoke,
                 None,
             ),
         };
-        self.authorize_enforcement(&mut tx, context, request, owner)
+        self.authorize_enforcement(tx, context, request, owner)
             .await?;
+        if intent == Intent::Apply
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM sanctions WHERE id=$1)
+                     OR EXISTS(SELECT 1 FROM support_enforcement_decisions WHERE id=$1)
+                     OR EXISTS(SELECT 1 FROM support_appeal_workflows WHERE sanction_id=$1)
+                     OR EXISTS(SELECT 1 FROM support_sanction_export_revisions WHERE sanction_stream_id=$1)
+                     OR EXISTS(SELECT 1 FROM support_enforcement_commands WHERE sanction_stream_id=$1)",
+            )
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await?
+        {
+            return Err(Error::Conflict);
+        }
         let (mut state, before) = match action {
             EnforcementAction::Apply { target, terms } => (
                 Decision {
@@ -219,7 +256,7 @@ impl Service {
                 Value::Null,
             ),
             EnforcementAction::Replace { current, .. } | EnforcementAction::Revoke { current } => {
-                let state = Decision::lock(&mut tx, id).await?;
+                let state = Decision::lock(tx, id).await?;
                 if state.revision != current.revision || state.revoked {
                     return Err(Error::Conflict);
                 }
@@ -227,7 +264,7 @@ impl Service {
                 (state, before)
             }
         };
-        let decided_at_ms = decision_time(&mut tx).await?;
+        let decided_at_ms = decision_time(tx).await?;
         if let Some(terms) = terms {
             let reason = terms.public_reason.trim();
             if reason.is_empty()
@@ -242,7 +279,7 @@ impl Service {
             {
                 return Err(Error::InvalidInput);
             }
-            require_character(&mut tx, owner, state.character_id).await?;
+            require_character(tx, owner, state.character_id).await?;
             state.effective_at_ms = terms.effective_at_ms;
             state.expires_at_ms = terms.expires_at_ms;
             state.policy_revision = terms.policy_revision;
@@ -251,27 +288,146 @@ impl Service {
         }
         state.revoked = intent == Intent::Revoke;
         self.record_enforcement(
-            &mut tx,
+            tx,
             &mut state,
             AuditContext {
                 actor: Some(context.account),
                 request_id: request,
             },
-            before,
+            before.clone(),
             Some(intent),
             decided_at_ms,
         )
         .await?;
         if intent == Intent::Apply {
             sqlx::query("INSERT INTO support_appeal_workflows (sanction_id,owner_id,typed_enforcement) VALUES ($1,$2,true)")
-                .bind(id).bind(owner).execute(&mut *tx).await?;
+                .bind(id).bind(owner).execute(&mut **tx).await?;
         }
-        self.staff(&mut tx, context, request).await?;
-        tx.commit().await?;
-        Ok(EnforcementVersion {
-            sanction_stream_id: id,
-            revision: state.revision,
-        })
+        self.staff(tx, context, request).await?;
+        Ok((before, state))
+    }
+
+    pub(crate) async fn staff_character_decision(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        context: CheckContext,
+        (id, version): (Uuid, i64),
+        command: &StaffCommand,
+    ) -> Result<(Value, Value), Error> {
+        let StaffCommand::CharacterSanction {
+            create,
+            status,
+            target,
+            character_id,
+            profile,
+            public_reason,
+            moderator_notes,
+            effective_at,
+            expires_at,
+        } = command
+        else {
+            return Err(Error::InvalidInput);
+        };
+
+        let profile = match profile {
+            EnforcementProfile::Mute => Profile::Mute,
+            EnforcementProfile::Jail => Profile::Jail,
+        };
+        let terms = |reason_code, policy_revision| {
+            Ok::<_, Error>(EnforcementTerms {
+                effective_at_ms: effective_at.checked_mul(1000).ok_or(Error::InvalidInput)?,
+                expires_at_ms: expires_at.checked_mul(1000).ok_or(Error::InvalidInput)?,
+                reason_code,
+                public_reason,
+                policy_revision,
+            })
+        };
+        let profile_enabled = self.enforcement_profiles.enabled(profile);
+        let (request, action, workflow_version, dispatches) = if *create {
+            if version != 1 {
+                return Err(Error::InvalidInput);
+            }
+            let action = EnforcementAction::Apply {
+                target: EnforcementTarget {
+                    account: *target,
+                    character: *character_id,
+                    profile,
+                },
+                terms: terms(
+                    oteryn_admin::console::enforcement::Reason::RuleViolation.code(),
+                    1,
+                )?,
+            };
+            (id, action, 1, profile_enabled)
+        } else {
+            let state = Decision::lock(tx, id).await?;
+            if state.account_id != *target
+                || state.character_id != *character_id
+                || state.profile != profile.as_str()
+            {
+                return Err(Error::InvalidInput);
+            }
+            let workflow_version = lock_workflow_version(tx, &state).await?;
+            if state.revoked
+                || state.expires_at_ms <= decision_time(tx).await?
+                || staff_version(state.revision, workflow_version)? != version
+            {
+                return Err(Error::Conflict);
+            }
+            let current = EnforcementVersion {
+                sanction_stream_id: id,
+                revision: state.revision,
+            };
+            let action = match status.as_str() {
+                "active" => EnforcementAction::Replace {
+                    current,
+                    terms: terms(
+                        u16::try_from(state.reason_code).map_err(|_| Error::Unavailable)?,
+                        state.policy_revision,
+                    )?,
+                },
+                "revoked" => EnforcementAction::Revoke { current },
+                _ => return Err(Error::InvalidInput),
+            };
+            let dispatched = state.command_revision.is_some();
+            if dispatched && !profile_enabled {
+                return Err(Error::Disabled);
+            }
+            (Uuid::now_v7(), action, workflow_version, dispatched)
+        };
+        if dispatches {
+            enforcement::authorize_staff_game_sanction(&self.pool, tx, context)
+                .await
+                .map_err(staff_game_error)?;
+            enforcement::prove_ownership(tx, *target, *character_id)
+                .await
+                .map_err(|_| Error::Unavailable)?;
+            if *create {
+                enforcement::require_fresh_character_stream(tx, *target, *character_id, profile)
+                    .await
+                    .map_err(staff_game_error)?;
+            }
+        }
+        let (before, state) = self
+            .apply_enforcement(tx, context, request, id, action)
+            .await?;
+        if dispatches {
+            enforcement::authorize_staff_game_sanction(&self.pool, tx, context)
+                .await
+                .map_err(staff_game_error)?;
+        }
+        if !matches!(action, EnforcementAction::Revoke { .. }) {
+            sqlx::query("UPDATE support_enforcement_decisions SET moderator_notes=$2 WHERE id=$1")
+                .bind(id)
+                .bind(moderator_notes.trim())
+                .execute(&mut **tx)
+                .await?;
+        }
+        let after = json!({
+            "decision": state.audit(),
+            "lock_version": staff_version(state.revision, workflow_version)?,
+        });
+        Ok((before, after))
     }
 
     async fn authorize_enforcement(
@@ -426,9 +582,25 @@ impl Service {
         self.authorize_enforcement(tx, context, request_id, owner)
             .await?;
         let mut state = Decision::lock(tx, id).await?;
+        let revoke = status == Status::Accepted && !state.revoked;
+        let revoke_in_game = revoke && state.command_revision.is_some();
+        if revoke_in_game {
+            let profile = Profile::parse(&state.profile).ok_or(Error::Unavailable)?;
+            if !self.enforcement_profiles.enabled(profile) {
+                return Err(Error::Unavailable);
+            }
+            enforcement::authorize_staff_game_permissions(&self.pool, tx, context)
+                .await
+                .map_err(staff_game_error)?;
+            require_appeal_step_up(tx, context)
+                .await
+                .map_err(staff_game_error)?;
+            enforcement::lock_ownership(tx)
+                .await
+                .map_err(|_| Error::Unavailable)?;
+        }
         let appeal = change_appeal(tx, &state, version, Action::Decide { status, outcome }).await?;
         let before = state.audit();
-        let revoke = status == Status::Accepted && !state.revoked;
         if revoke {
             state.revoked = true;
         }
@@ -445,11 +617,24 @@ impl Service {
             decided_at_ms,
         )
         .await?;
+        if revoke_in_game {
+            require_appeal_step_up(tx, context)
+                .await
+                .map_err(staff_game_error)?;
+        }
         let version = staff_version(state.revision, appeal.version)?;
         let after = json!({
             "decision": state.audit(), "appeal_status": appeal_status, "lock_version": version
         });
         Ok(Some((owner, before, after)))
+    }
+}
+
+fn staff_game_error(error: StaffError) -> Error {
+    match error {
+        StaffError::Denied => Error::Denied,
+        StaffError::Conflict => Error::Conflict,
+        _ => Error::Unavailable,
     }
 }
 
@@ -529,20 +714,27 @@ fn staff_version(revision: i64, workflow: i64) -> Result<i64, Error> {
         .ok_or(Error::RevisionExhausted)
 }
 
-async fn change_appeal(
+async fn lock_workflow_version(
     tx: &mut Transaction<'_, Postgres>,
     state: &Decision,
-    version: i64,
-    action: Action<'_>,
-) -> Result<crate::appeals::History, Error> {
-    let workflow: i64 = sqlx::query_scalar(
+) -> Result<i64, Error> {
+    Ok(sqlx::query_scalar(
         "SELECT version FROM support_appeal_workflows
          WHERE sanction_id=$1 AND owner_id=$2 AND typed_enforcement FOR UPDATE",
     )
     .bind(state.id)
     .bind(state.account_id)
     .fetch_one(&mut **tx)
-    .await?;
+    .await?)
+}
+
+async fn change_appeal(
+    tx: &mut Transaction<'_, Postgres>,
+    state: &Decision,
+    version: i64,
+    action: Action<'_>,
+) -> Result<crate::appeals::History, Error> {
+    let workflow = lock_workflow_version(tx, state).await?;
     if version != staff_version(state.revision, workflow)? {
         return Err(Error::Conflict);
     }

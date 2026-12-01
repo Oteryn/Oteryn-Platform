@@ -71,3 +71,7 @@ revoked = Revoked
 none = No appeal
 requested = Awaiting review
 accepted = Accepted
+
+appeal-reviewing = Appeal under review
+appeal-accepted = Appeal accepted
+appeal-rejected = Appeal rejected

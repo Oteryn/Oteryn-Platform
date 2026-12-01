@@ -15,6 +15,7 @@ pub struct StaffSupport {
     notifications: Option<Arc<Notifications>>,
     reports_enabled: bool,
     sanctions_enabled: bool,
+    character_enabled: bool,
     issuer: Option<crate::sanctions::enforcement::StaffIssuer>,
 }
 impl StaffSupport {
@@ -88,6 +89,9 @@ impl StaffSupport {
             notifications,
             reports_enabled,
             sanctions_enabled,
+            character_enabled: lookup(oteryn_admin::support::web::CHARACTER_ENFORCEMENT_FLAG)
+                .as_deref()
+                == Some("true"),
             issuer: None,
         })
     }
@@ -178,6 +182,9 @@ impl Backend for StaffSupport {
     ) -> std::result::Result<(), StaffError> {
         let actor = context.account;
         self.available(command.area())?;
+        if !self.character_enabled && matches!(command, Command::CharacterSanction { .. }) {
+            return Err(StaffError::NotFound);
+        }
         let mut atlas_report = false;
         let owner: Uuid = match command {
             Command::Reply { .. } | Command::TicketStatus { .. } | Command::AssignTicket { .. } => {
@@ -204,6 +211,11 @@ impl Backend for StaffSupport {
                 owner
             }
             Command::Sanction {
+                create: true,
+                target,
+                ..
+            }
+            | Command::CharacterSanction {
                 create: true,
                 target,
                 ..
@@ -240,7 +252,10 @@ impl Backend for StaffSupport {
             _ => "SELECT id FROM sanctions WHERE id=$1 FOR UPDATE",
         };
         let enforcement = matches!(command.area(), Area::Enforcement);
-        let game_issuance = matches!(command, Command::IssueGameSanction(_));
+        let character_mutation = matches!(
+            command,
+            Command::IssueGameSanction(_) | Command::CharacterSanction { .. }
+        );
         let mut accounts = vec![actor, owner];
         if let Command::AssignTicket {
             assignee: Some(assignee),
@@ -268,7 +283,7 @@ impl Backend for StaffSupport {
             &accounts,
             move |connection| {
                 Box::pin(async move {
-                    if game_issuance {
+                    if character_mutation {
                         crate::sanctions::enforcement::lock_ownership(connection).await
                             .map_err(|_| sqlx::Error::Protocol("Game enforcement ownership unavailable".into()))?;
                     }
@@ -432,9 +447,11 @@ impl Backend for StaffSupport {
                 "SELECT q.id,q.lock_version,q.target_reference AS title,q.status,q.evidence_summary AS public_message,q.public_outcome,q.moderator_notes AS private_message,NULL::text AS appeal_status,p.forum_post_id FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas' WHERE q.id=$1 AND ($2 OR p.forum_post_id IS NOT NULL)"
             }
             _ => {
-                "SELECT id,lock_version,public_reason AS title,status,message AS public_message,outcome AS public_outcome,
-                    moderator_notes AS private_message,account_id,category,effective_at,expires_at,appeal_status,character_id,profile
-                 FROM support_staff_sanction_queue WHERE id=$1"
+                "SELECT q.id,q.lock_version,q.public_reason AS title,q.status,q.message AS public_message,q.outcome AS public_outcome,
+                    coalesce(d.moderator_notes,q.moderator_notes) AS private_message,q.account_id,q.category,q.effective_at,q.expires_at,q.appeal_status,q.character_id,q.profile
+                 FROM support_staff_sanction_queue q
+                 LEFT JOIN support_enforcement_decisions d ON d.id=q.id AND d.account_id=q.account_id
+                 WHERE q.id=$1"
             }
         };
         let row_query = sqlx::query(sqlx::AssertSqlSafe(query)).bind(id);
@@ -507,9 +524,10 @@ impl Backend for StaffSupport {
         after: Option<Uuid>,
     ) -> std::result::Result<(Record, Option<CharacterEnforcement>), StaffError> {
         let record = self.load(Area::Enforcement, id, after).await?;
-        let state =
-            crate::sanctions::enforcement::staff_appeal_state(&self.pool, id, record.version)
-                .await?;
+        let state = self
+            .sanctions
+            .staff_enforcement_state(id, record.version)
+            .await?;
         Ok((record, state))
     }
 
@@ -588,6 +606,12 @@ impl Backend for StaffSupport {
                     .staff_apply(tx, actor, (id, version), command, notifications)
                     .await
             }
+            Command::CharacterSanction { .. } if self.character_enabled => self
+                .sanctions
+                .staff_character_decision(tx, context, (id, version), command)
+                .await
+                .map_err(enforcement_error),
+            Command::CharacterSanction { .. } => Err(StaffError::NotFound),
             _ => {
                 if let Command::Appeal {
                     appeal_status,
@@ -605,11 +629,7 @@ impl Backend for StaffSupport {
                         .await
                         .map_err(enforcement_error)?
                 {
-                    notify(tx, notifications, owner, |locale| {
-                        let locale = crate::reports::web::Locale::from(locale);
-                        format!("{}: {}", locale.text(appeal_status), appeal_outcome.trim())
-                    })
-                    .await?;
+                    notify_appeal(tx, notifications, owner, appeal_status, appeal_outcome).await?;
                     return Ok((before, after));
                 }
                 self.sanctions
@@ -642,6 +662,25 @@ fn ticket_error(error: Error) -> StaffError {
         Error::StateConflict => StaffError::TicketStateConflict,
         _ => StaffError::Unavailable,
     }
+}
+
+pub(crate) async fn notify_appeal(
+    tx: &mut Transaction<'_, Postgres>,
+    notifications: &Notifications,
+    owner: Uuid,
+    status: &str,
+    outcome: &str,
+) -> std::result::Result<(), StaffError> {
+    notify(tx, notifications, owner, |locale| {
+        let label = crate::reports::web::Locale::from(locale).text(&format!("appeal-{status}"));
+        let outcome = outcome.trim();
+        if outcome.is_empty() {
+            format!("{label}:")
+        } else {
+            format!("{label}: {outcome}")
+        }
+    })
+    .await
 }
 
 /// Support can decide reports from unverified accounts and sanctions on suspended

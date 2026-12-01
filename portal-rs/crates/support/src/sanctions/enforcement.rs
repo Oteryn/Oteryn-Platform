@@ -89,7 +89,7 @@ pub enum Profile {
     Jail,
 }
 impl Profile {
-    fn parse(value: &str) -> Option<Self> {
+    pub(super) fn parse(value: &str) -> Option<Self> {
         match value {
             "MUTE" => Some(Self::Mute),
             "JAIL" => Some(Self::Jail),
@@ -1150,6 +1150,71 @@ async fn staff_password_confirmation(
     }
 }
 
+pub(super) async fn authorize_staff_game_sanction(
+    pool: &PgPool,
+    tx: &mut Transaction<'_, Postgres>,
+    actor: oteryn_admin::rbac::CheckContext,
+) -> Result<(), StaffError> {
+    authorize_staff_game_permissions(pool, tx, actor).await?;
+    staff_password_confirmation(tx, actor).await
+}
+
+pub(super) async fn authorize_staff_game_permissions(
+    pool: &PgPool,
+    tx: &mut Transaction<'_, Postgres>,
+    actor: oteryn_admin::rbac::CheckContext,
+) -> Result<(), StaffError> {
+    use oteryn_admin::{
+        rbac::{Authorizer, Error as RbacError, GamePermissionFlags, Permission},
+        web::PortalIdentity,
+    };
+    let auth = Authorizer::new(pool.clone(), PortalIdentity::configured(pool.clone()))
+        .with_game_flags(GamePermissionFlags {
+            enabled: true,
+            deploy: false,
+        });
+    for permission in [
+        Permission::GameSanctionRead,
+        Permission::GameSanctionEnforce,
+    ] {
+        auth.check_in(tx, actor, permission)
+            .await
+            .map_err(|error| match error {
+                RbacError::Storage(_) => StaffError::Unavailable,
+                _ => StaffError::Denied,
+            })?;
+    }
+    Ok(())
+}
+
+pub(super) async fn require_fresh_character_stream(
+    tx: &mut Transaction<'_, Postgres>,
+    account: Uuid,
+    character: Uuid,
+    profile: Profile,
+) -> Result<(), StaffError> {
+    // Same order as the existing Game issuance form.
+    sqlx::query("SELECT position FROM support_sanction_export_counter WHERE singleton FOR UPDATE")
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|_| StaffError::Unavailable)?;
+    lock_publication(tx)
+        .await
+        .map_err(|_| StaffError::Unavailable)?;
+    let profile = match profile {
+        Profile::Mute => BrowserProfile::Mute,
+        Profile::Jail => BrowserProfile::Jail,
+    };
+    if latest(tx, account, character, profile)
+        .await
+        .map_err(|_| StaffError::Unavailable)?
+        .is_some_and(|row| !row.actions().contains(&Action::Apply))
+    {
+        return Err(StaffError::Conflict);
+    }
+    Ok(())
+}
+
 impl oteryn_admin::support::GameSanctionIssuer for StaffIssuer {
     fn profiles(&self) -> &[oteryn_admin::support::GameSanctionProfile] {
         use oteryn_admin::support::GameSanctionProfile::{Jail, Mute};
@@ -1175,9 +1240,7 @@ impl oteryn_admin::support::GameSanctionIssuer for StaffIssuer {
         Box::pin(async move {
             use oteryn_admin::{
                 audit::{self, AuditContext, Entry},
-                rbac::{Authorizer, Error as RbacError, GamePermissionFlags, Permission},
                 support::GameSanctionProfile,
-                web::PortalIdentity,
             };
             use serde_json::json;
 
@@ -1188,26 +1251,7 @@ impl oteryn_admin::support::GameSanctionIssuer for StaffIssuer {
             if !self.profiles.enabled(profile.into()) {
                 return Err(StaffError::NotFound);
             }
-            let auth = Authorizer::new(
-                self.pool.clone(),
-                PortalIdentity::configured(self.pool.clone()),
-            )
-            .with_game_flags(GamePermissionFlags {
-                enabled: true,
-                deploy: false,
-            });
-            for permission in [
-                Permission::GameSanctionRead,
-                Permission::GameSanctionEnforce,
-            ] {
-                auth.check_in(tx, actor, permission)
-                    .await
-                    .map_err(|error| match error {
-                        RbacError::Storage(_) => StaffError::Unavailable,
-                        _ => StaffError::Denied,
-                    })?;
-            }
-            staff_password_confirmation(tx, actor).await?;
+            authorize_staff_game_sanction(&self.pool, tx, actor).await?;
             prove_ownership(tx, sanction.target, sanction.character)
                 .await
                 .map_err(|_| StaffError::Unavailable)?;
@@ -1422,24 +1466,32 @@ pub(crate) async fn staff_appeal_state(
     pool: &PgPool,
     id: Uuid,
     version: i64,
+    editable_profiles: Profiles,
 ) -> Result<Option<CharacterEnforcement>, StaffError> {
     let mut tx = pool.begin().await.map_err(|_| StaffError::Unavailable)?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
         .await
         .map_err(|_| StaffError::Unavailable)?;
-    let (current, character, profile, managed_by_console): (
+    let (current, character, profile, staff_edit_reason): (
         i64,
         Option<Uuid>,
         Option<String>,
-        bool,
+        Option<String>,
     ) = sqlx::query_as(
         "SELECT q.lock_version,coalesce(s.enforcement_character_id,q.character_id),
-                coalesce(s.enforcement_profile,q.profile),s.enforcement_profile IS NOT NULL
-         FROM support_staff_sanction_queue q LEFT JOIN sanctions s ON s.id=q.id
+                coalesce(s.enforcement_profile,q.profile),
+                CASE WHEN d.command_revision IS NULL
+                    OR CASE d.profile WHEN 'MUTE' THEN $2 WHEN 'JAIL' THEN $3 END
+                    THEN d.public_reason END
+         FROM support_staff_sanction_queue q
+         LEFT JOIN sanctions s ON s.id=q.id
+         LEFT JOIN support_enforcement_decisions d ON d.id=q.id AND d.account_id=q.account_id
          WHERE q.id=$1",
     )
     .bind(id)
+    .bind(editable_profiles.enabled(Profile::Mute))
+    .bind(editable_profiles.enabled(Profile::Jail))
     .fetch_optional(&mut *tx)
     .await
     .map_err(|_| StaffError::Unavailable)?
@@ -1479,7 +1531,7 @@ pub(crate) async fn staff_appeal_state(
         profile,
         outcome,
         confirmed,
-        managed_by_console,
+        staff_edit_reason,
     }))
 }
 
