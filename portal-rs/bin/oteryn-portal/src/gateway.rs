@@ -11,6 +11,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         },
         config.trusted_proxies,
     );
+    let shutdown = crate::shutdown_signal()?;
     let listener = tokio::net::TcpListener::bind(&config.listen).await?;
     tracing::info!(
         bind = config.listen,
@@ -18,9 +19,6 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         native_protocol3_enabled = config.protocol3,
         "gateway serving"
     );
-    oteryn_gateway::serve_until(listener, app, async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
-    .await?;
+    oteryn_gateway::serve_until(listener, app, shutdown).await?;
     Ok(())
 }
