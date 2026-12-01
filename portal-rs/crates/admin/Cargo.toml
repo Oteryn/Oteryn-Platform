@@ -94,3 +94,12 @@ version = "5.7.2"
 
 [dev-dependencies.oteryn-gameauth]
 workspace = true
+
+[dev-dependencies.oteryn-minigames]
+workspace = true
+
+[dev-dependencies.oteryn-playerdata]
+workspace = true
+
+[dev-dependencies.oteryn-world]
+workspace = true

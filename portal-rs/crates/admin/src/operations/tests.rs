@@ -5,6 +5,8 @@ use axum::{
 };
 use tower::ServiceExt;
 
+mod browser_quotas;
+
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const ROUTES: &[(&str, &str, &str)] = &[
@@ -374,8 +376,9 @@ async fn staff_quota_denials_appear_in_both_inventory_routes() -> TestResult {
         .execute(&root)
         .await?;
     let options: sqlx::postgres::PgConnectOptions = url.parse()?;
+    let options = options.database(&name);
     let pool = sqlx::postgres::PgPoolOptions::new()
-        .connect_with(options.database(&name))
+        .connect_with(options.clone())
         .await?;
     oteryn_db::migrate(&pool).await?;
     let actor: uuid::Uuid = sqlx::query_scalar(
@@ -392,7 +395,7 @@ async fn staff_quota_denials_appear_in_both_inventory_routes() -> TestResult {
     .execute(&pool)
     .await?;
     let (_, cookie) = crate::test_staff::proof_with_cookie(&pool, actor).await?;
-    let compose = |enabled: bool| -> TestResult<Router> {
+    let compose = |pool: &PgPool, enabled: bool| -> TestResult<Router> {
         let lookup = |key: &str| match key {
             "OTERYN_ADMIN_PANEL" => Some(enabled.to_string()),
             "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
@@ -423,7 +426,7 @@ async fn staff_quota_denials_appear_in_both_inventory_routes() -> TestResult {
     let csv_path = ROUTES[2].0;
     for path in ["/admin", "/admin/incidents", html_path, csv_path] {
         assert_eq!(
-            compose(false)?
+            compose(&pool, false)?
                 .oneshot(request(path, "en")?)
                 .await?
                 .status(),
@@ -432,7 +435,7 @@ async fn staff_quota_denials_appear_in_both_inventory_routes() -> TestResult {
         );
     }
 
-    let panel = compose(true)?;
+    let panel = compose(&pool, true)?;
     let incidents = "/admin/incidents";
     assert_eq!(
         panel
@@ -500,8 +503,19 @@ async fn staff_quota_denials_appear_in_both_inventory_routes() -> TestResult {
         .await?;
     }
 
-    // Build a new router after the charge to read the persisted state.
-    let app = compose(true)?;
+    let browser_policies = browser_quotas::charge(&pool, actor, &cookie).await?;
+    let expected_rows = [("incident-read", 60)]
+        .into_iter()
+        .chain(sibling_policies)
+        .map(|(policy, limit)| (policy, limit, 1))
+        .chain(browser_policies)
+        .collect::<Vec<_>>();
+    // Reconnect after the writers close, as a restarted portal would.
+    pool.close().await;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_with(options.clone())
+        .await?;
+    let app = compose(&pool, true)?;
     for (lang, title) in [("en", "Rate limits"), ("pl", "Limity żądań")] {
         let home = app.clone().oneshot(request("/admin", lang)?).await?;
         assert_eq!(home.status(), StatusCode::OK);
@@ -519,14 +533,35 @@ async fn staff_quota_denials_appear_in_both_inventory_routes() -> TestResult {
         let csv = String::from_utf8_lossy(&csv);
         assert!(html.contains(&format!("<h1>{title}</h1>")));
         assert!(html.contains(&format!("href=\"{csv_path}\"")));
-        for (policy, limit) in [("incident-read", 60)].into_iter().chain(sibling_policies) {
-            let row =
-                format!("<th scope=\"row\">{policy}</th><td>{limit}</td><td>60</td><td>1</td>");
+        for &(policy, limit, saturated) in &expected_rows {
+            let row = format!(
+                "<th scope=\"row\">{policy}</th><td>{limit}</td><td>60</td><td>{saturated}</td>"
+            );
             assert!(html.contains(&row), "{lang}: missing {row}");
-            let row = format!("{policy},{limit},60,1");
+            let row = format!("{policy},{limit},60,{saturated}");
             assert_eq!(csv.lines().filter(|line| *line == row).count(), 1, "{row}");
         }
     }
+    let worker_pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_with(options)
+        .await?;
+    let worker = oteryn_web::ratelimit::RateLimitCleanup { pool: worker_pool };
+    assert_eq!(
+        worker.clean().await?,
+        u64::try_from(expected_rows.len() - 1)?
+    );
+    let export = app.clone().oneshot(request(csv_path, "en")?).await?;
+    assert_eq!(export.status(), StatusCode::OK);
+    let export = to_bytes(export.into_body(), 16 * 1024).await?;
+    for (policy, limit, saturated) in expected_rows {
+        let row = format!("{policy},{limit},60,{saturated}");
+        assert!(
+            std::str::from_utf8(&export)?
+                .lines()
+                .any(|line| line == row)
+        );
+    }
+    worker.pool.close().await;
     for path in [html_path, csv_path] {
         let invalid = format!("{path}?account=another");
         assert_eq!(
@@ -544,6 +579,10 @@ async fn staff_quota_denials_appear_in_both_inventory_routes() -> TestResult {
     )
     .execute(&pool)
     .await?;
+    let home = app.clone().oneshot(request("/admin", "pl")?).await?;
+    assert_eq!(home.status(), StatusCode::OK);
+    let home = to_bytes(home.into_body(), 256 * 1024).await?;
+    assert!(!std::str::from_utf8(&home)?.contains(&format!("href=\"{html_path}\"")));
     for path in [html_path, csv_path] {
         assert_eq!(
             app.clone().oneshot(request(path, "pl")?).await?.status(),

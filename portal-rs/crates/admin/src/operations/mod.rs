@@ -343,11 +343,20 @@ async fn rate_rows(pool: &PgPool) -> Result<Rows, StatusCode> {
         ("world-incident-change", 30),
     ]
     .map(|(name, limit)| (name, limit, 60));
+    // Fixed one-minute policies enforced by collection PvP, weekly notes and hunting places.
+    let player = [
+        ("collection-pvp-action", 60, 60),
+        ("journal-weekly-note-save", 30, 60),
+        ("journal-weekly-note-export", 10, 60),
+        ("atlas-hunting-places-read", 30, 60),
+        ("atlas-hunting-places-participation", 10, 60),
+    ];
     let mut policies: Vec<_> = NamedPolicy::ALL
         .iter()
         .map(|policy| (policy.name(), policy.limit(), policy.window_seconds()))
         .chain(identity)
         .chain(staff)
+        .chain(player)
         .collect();
     policies.sort_unstable_by_key(|policy| policy.0);
     let names: Vec<_> = policies.iter().map(|policy| policy.0).collect();
