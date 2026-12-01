@@ -281,15 +281,19 @@ def build_context(directory, pg=False, browser=True):
     e2e = portal / 'e2e'
     lock = e2e / 'package-lock.json'
     cargo_lock = portal / 'Cargo.lock'
+    architecture = directory / 'docs/architecture'
+    bazaar_lifecycle = architecture / 'BAZAAR_LIFECYCLE_STATE_TABLE.md'
     paths = [portal, cargo_lock]
     if browser:
         paths += [e2e, lock, e2e / 'package.json', directory / 'docs/contracts/fixtures']
     if browser or pg:
         paths += [directory / 'docs', directory / 'docs/contracts']
     if pg:
-        paths += [directory / 'deploy', directory / 'deploy/oracle']
+        paths += [architecture, bazaar_lifecycle, directory / 'deploy', directory / 'deploy/oracle']
     if any(path.is_symlink() for path in paths):
         raise Refusal('staging build inputs must be within the checkout')
+    if pg and not bazaar_lifecycle.is_file():
+        raise Refusal('staging Bazaar lifecycle table is missing')
     if browser:
         packages = json.loads(lock.read_text())['packages']
         if packages['node_modules/@playwright/test']['version'] != PLAYWRIGHT_VERSION:
@@ -334,6 +338,7 @@ def build(directory, sha, target):
                  '--build-context', f'contracts={directory / "docs/contracts"}']
     elif target == 'builder':
         args += ['--build-context', f'contracts={directory / "docs/contracts"}',
+                 '--build-context', f'architecture={directory / "docs/architecture"}',
                  '--build-context', f'oracle={directory / "deploy/oracle"}']
     run([*args, str(portal)], timeout=7200)
     verify_image(image, sha)

@@ -25,6 +25,7 @@ COPY static ./static
 COPY test-support ./test-support
 COPY docs ./docs
 COPY --from=contracts . /docs/contracts
+COPY --from=architecture BAZAAR_LIFECYCLE_STATE_TABLE.md /docs/architecture/BAZAAR_LIFECYCLE_STATE_TABLE.md
 COPY --from=oracle prepare-platform.sh /deploy/oracle/prepare-platform.sh
 COPY --from=oracle Caddyfile /deploy/oracle/Caddyfile
 COPY --from=oracle public-platform.compose.yml /deploy/oracle/public-platform.compose.yml
