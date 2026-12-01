@@ -210,6 +210,37 @@ class StagingDeploy(unittest.TestCase):
                 self.assertTrue((HERE / name).is_file())
                 self.assertIn(f'COPY --from=oracle {name} /deploy/oracle/{name}', builder)
 
+    def test_builder_image_supplies_bazaar_lifecycle_table(self):
+        staging = self.staging
+        checkout = HERE.parents[1]
+        spec = 'BAZAAR_LIFECYCLE_STATE_TABLE.md'
+        architecture = checkout / 'docs/architecture'
+        staging.build_context(checkout, pg=True, browser=False)
+        with patch.object(staging, 'verify_image'), patch.object(staging, 'run') as run:
+            staging.build(checkout, SHA, 'builder')
+        self.assertIn(f'architecture={architecture}', run.call_args.args[0])
+        dockerfile = (HERE / 'staging.Dockerfile').read_text()
+        builder = dockerfile.split(' AS builder\n')[1].split('\nFROM ')[0]
+        self.assertIn(f'COPY --from=architecture {spec} /docs/architecture/{spec}', builder)
+
+    def test_pg_context_refuses_missing_or_symlinked_bazaar_lifecycle_table(self):
+        staging = self.staging
+        checkout = self.root / 'src' / SHA
+        portal = checkout / 'portal-rs'
+        portal.mkdir(parents=True)
+        (portal / 'Cargo.lock').write_text('package = []\n')
+        architecture = checkout / 'docs/architecture'
+        architecture.mkdir(parents=True)
+        spec = architecture / 'BAZAAR_LIFECYCLE_STATE_TABLE.md'
+        staging.build_context(checkout, browser=False)
+        with self.assertRaisesRegex(staging.Refusal, 'Bazaar lifecycle table is missing'):
+            staging.build_context(checkout, pg=True, browser=False)
+        outside = self.root / spec.name
+        outside.touch()
+        spec.symlink_to(outside)
+        with self.assertRaisesRegex(staging.Refusal, 'must be within the checkout'):
+            staging.build_context(checkout, pg=True, browser=False)
+
     def test_daemon_queues_before_parent_returns_and_preserves_pending_status(self):
         staging = self.staging
         with patch.object(staging, 'production_idle'), patch.object(staging.os, 'fork', return_value=123), \
