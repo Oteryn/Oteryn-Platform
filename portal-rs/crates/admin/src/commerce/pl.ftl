@@ -182,6 +182,7 @@ reconciliation-missing_provider = Brak rekordu Stripe
 reconciliation-amount_mismatch = Niezgodność kwoty lub waluty
 reconciliation-binding_mismatch = Niezgodność identyfikatora Stripe
 reconciliation-status_mismatch = Niezgodność stanu sporu
+reconciliation-coverage-incomplete = Skanowanie danych Stripe jest niepełne. Niektóre rozbieżności mogą jeszcze nie być widoczne.
 reconciliation-payout_unverifiable = Niedostępne lub nieprawidłowe zestawienie wypłaty
 reconciliation-missing_local_reversal = Brak lokalnego odwrócenia płatności po sporze
 reconciliation-reversal = Zarejestrowane odwrócenie płatności

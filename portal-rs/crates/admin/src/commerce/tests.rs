@@ -4219,3 +4219,115 @@ async fn postgres_configured_commerce_refunds_verified_uncredited_sandbox_orders
     assert_eq!(h.count("coin_purchase_reversals").await, 0);
     h.close().await;
 }
+
+#[tokio::test]
+async fn pg_reconciliation_coverage_panel_is_localized_and_guarded()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let h = Harness::new().await.ok_or("PORTAL_TEST_DATABASE_URL")?;
+    sqlx::query("DELETE FROM account_roles WHERE account_id=$1")
+        .bind(h.second)
+        .execute(&h.pool)
+        .await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='moderator'")
+        .bind(h.second)
+        .execute(&h.pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO payment_reconciliation_coverage (environment,merchant,window_start,window_end,progress)
+         VALUES ('stripe:testing','acct_fixture',now() - interval '2 days',now(),'{}')",
+    ).execute(&h.pool).await?;
+
+    let app = |actor, flags| {
+        router(
+            h.pool.clone(),
+            crate::web::PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            Session(actor, h.pool.clone()),
+            Authority(h.pool.clone()),
+            h.effects(),
+            flags,
+        )
+    };
+    let get = |path, language| {
+        HttpRequest::get(path)
+            .header("host", "staff.test")
+            .header("accept-language", language)
+            .body(Body::empty())
+    };
+    let html = |response: axum::response::Response| async move {
+        Ok::<_, Box<dyn std::error::Error>>(String::from_utf8(
+            to_bytes(response.into_body(), 100_000).await?.to_vec(),
+        )?)
+    };
+    let url = "/admin/commerce/reconciliation";
+    let staff = app(h.actor, flags());
+    let moderator = app(h.second, flags());
+    let disabled = app(
+        h.actor,
+        Flags {
+            payments: false,
+            ..flags()
+        },
+    );
+    assert_eq!(
+        moderator.clone().oneshot(get(url, "pl")?).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        disabled.clone().oneshot(get(url, "en")?).await?.status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    assert_eq!(
+        staff
+            .clone()
+            .oneshot(get("/admin/commerce/reconciliation?bad=1", "en")?)
+            .await?
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    );
+    for (router, linked) in [(staff.clone(), true), (moderator, false), (disabled, false)] {
+        let page = router.oneshot(get("/admin/commerce", "en")?).await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        assert_eq!(
+            html(page)
+                .await?
+                .contains("href=\"/admin/commerce/reconciliation\""),
+            linked
+        );
+    }
+
+    for (locale, message) in [
+        ("en", "Stripe scan coverage is incomplete."),
+        ("pl", "Skanowanie danych Stripe jest niepełne."),
+    ] {
+        let page = staff.clone().oneshot(get(url, locale)?).await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        assert!(html(page).await?.contains(message));
+    }
+    sqlx::query(
+        "UPDATE payment_reconciliation_coverage SET progress=NULL, covered_through=window_end",
+    )
+    .execute(&h.pool)
+    .await?;
+    assert!(
+        !html(staff.clone().oneshot(get(url, "en")?).await?)
+            .await?
+            .contains("stripe-coverage")
+    );
+    sqlx::query(
+        "UPDATE payment_reconciliation_coverage SET window_end=now() - interval '1 day',
+                 covered_through=now() - interval '1 day'",
+    )
+    .execute(&h.pool)
+    .await?;
+    assert!(
+        html(staff.oneshot(get(url, "en")?).await?)
+            .await?
+            .contains("stripe-coverage")
+    );
+    h.close().await;
+    Ok(())
+}

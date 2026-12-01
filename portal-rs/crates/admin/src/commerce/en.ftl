@@ -182,6 +182,7 @@ reconciliation-missing_provider = Missing Stripe record
 reconciliation-amount_mismatch = Amount or currency mismatch
 reconciliation-binding_mismatch = Stripe reference mismatch
 reconciliation-status_mismatch = Dispute status mismatch
+reconciliation-coverage-incomplete = Stripe scan coverage is incomplete. Some discrepancies may still be missing.
 reconciliation-payout_unverifiable = Payout statement unavailable or invalid
 reconciliation-missing_local_reversal = Missing local dispute reversal
 reconciliation-reversal = Recorded reversal

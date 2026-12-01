@@ -66,6 +66,7 @@ struct Statement {
 struct Page {
     locale: Locale,
     csrf: String,
+    coverage_incomplete: bool,
     rows: Vec<Discrepancy>,
     next: Option<Uuid>,
     topups: Option<Vec<topup_recovery::Candidate>>,
@@ -92,6 +93,19 @@ pub(super) async fn page<A: rbac::AccountStateReader, E: Effects>(
     }
     let Ok(Query(filter)) = filter else {
         return failure(locale, Error::Invalid);
+    };
+    let coverage_incomplete = sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT FROM payment_reconciliation_coverage)
+             OR EXISTS (SELECT FROM payment_reconciliation_coverage
+                        WHERE progress IS NOT NULL OR
+                              covered_through < date_trunc('hour', clock_timestamp(), 'UTC')
+                                                - interval '2 hours')",
+    )
+    .fetch_one(&service.pool)
+    .await;
+    let coverage_incomplete = match coverage_incomplete {
+        Ok(value) => value,
+        Err(error) => return failure(locale, error.into()),
     };
     let rows = sqlx::query_as(
         "SELECT id, environment, merchant, kind, reference, reason, local_evidence, provider_evidence
@@ -125,6 +139,7 @@ pub(super) async fn page<A: rbac::AccountStateReader, E: Effects>(
     oteryn_web::render(&Page {
         locale,
         csrf,
+        coverage_incomplete,
         rows,
         next,
         topups,

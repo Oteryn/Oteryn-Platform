@@ -571,7 +571,7 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
     if let Some(scan) = oteryn_payments::stripe::Reconciliation::configured(pool.clone(), lookup) {
         registry.cleanup(
             oteryn_payments::stripe::Reconciliation::JOB,
-            3600,
+            oteryn_payments::stripe::Reconciliation::POLL_SECONDS,
             Arc::new(scan),
         )?;
     }

@@ -11,6 +11,9 @@
 <main class="op-panel op-stack">
   <a href="/admin/commerce">{{ locale.text("back") }}</a>
   <h1>{{ locale.text("reconciliation-title") }}</h1>
+  {% if coverage_incomplete %}
+  <p role="status" id="stripe-coverage">{{ locale.text("reconciliation-coverage-incomplete") }}</p>
+  {% endif %}
   {% if let Some(topups) = topups %}
   <section class="op-stack" id="exhausted-top-ups">
     <h2>{{ locale.text("reconciliation-topups") }}</h2>
