@@ -14,7 +14,11 @@ pub struct Delivery {
     pub payments_enabled: bool,
     pub wallet_enabled: bool,
 }
-pub fn register(registry: &mut Registry, pool: PgPool) -> Result<(), String> {
+pub async fn register(
+    registry: &mut Registry,
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    restore_interrupted_deliveries(&pool).await?;
     registry.register(
         "wallet.top_up",
         Arc::new(Delivery {
@@ -22,8 +26,48 @@ pub fn register(registry: &mut Registry, pool: PgPool) -> Result<(), String> {
             payments_enabled: std::env::var("OTERYN_PAYMENTS_ENABLED").as_deref() == Ok("true"),
             wallet_enabled: std::env::var("OTERYN_WALLET_ENABLED").as_deref() == Ok("true"),
         }),
-    )
+    )?;
+    Ok(())
 }
+
+/// Give legacy jobs that exhausted their original settlement budget on a
+/// missing final link one fresh budget. Preserve attempts so stale leases
+/// cannot acknowledge a recovered job. Retain any current lease until it
+/// finishes or expires. The normal worker rechecks every
+/// fence before crediting.
+async fn restore_interrupted_deliveries(pool: &PgPool) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    oteryn_db::mutation_budget(&mut tx).await?;
+    sqlx::query(
+        "UPDATE outbox j
+         SET state=CASE WHEN j.leased_until>now() THEN 'running' ELSE 'pending' END,
+             leased_until=CASE WHEN j.leased_until>now() THEN j.leased_until END,
+             run_after=CASE WHEN j.leased_until>now() THEN j.run_after ELSE now() END,
+             max_attempts=20, updated_at=now()
+         FROM payment_intents p
+         JOIN store_web_topups t
+           ON COALESCE(t.payment_intent_id,t.intended_payment_intent_id)=p.id
+          AND (t.intended_payment_intent_id IS NULL OR t.intended_payment_intent_id=p.id)
+          AND (t.account_id,t.minor_units,t.currency)=(p.account_id,p.amount,p.currency)
+         JOIN invoices i
+           ON i.intent_id=p.id
+          AND (i.account_id,i.amount,i.currency)=(p.account_id,p.amount,p.currency)
+         WHERE j.kind='wallet.top_up' AND j.attempts=10 AND j.max_attempts=10
+           AND j.state IN ('running','dead')
+           AND (j.last_error='top-up checkout missing'
+                OR (j.last_error='lease expired on final attempt' AND t.payment_intent_id IS NULL))
+           AND p.id=CASE WHEN pg_input_is_valid(j.idempotency_key,'uuid') THEN j.idempotency_key::uuid END
+           AND j.idempotency_key=p.id::text AND p.provider='test' AND p.state='succeeded'
+           AND j.payload=jsonb_build_object('intent_id',p.id,'account_id',p.account_id,
+                                           'amount',p.amount,'currency',p.currency)
+           AND NOT EXISTS (SELECT 1 FROM coin_purchase_orders c WHERE c.payment_intent_id=p.id)
+           AND NOT EXISTS (SELECT 1 FROM wallet_operations w WHERE w.id=p.id)",
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
+
 impl Handler for Delivery {
     fn run<'a>(&'a self, job: &'a Job) -> HandlerFuture<'a> {
         Box::pin(async move {
@@ -129,24 +173,17 @@ impl Delivery {
         if refund_approved {
             return Err("top-up refund approved");
         }
-        let topup = sqlx::query("SELECT account_id,coins,minor_units,currency FROM store_web_topups WHERE payment_intent_id=$1 FOR SHARE")
-            .bind(payload.intent_id).fetch_optional(&mut *tx).await.map_err(|_| "top-up checkout unavailable")?.ok_or("top-up checkout missing")?;
         let matches = intent.try_get::<Uuid, _>("account_id").ok() == Some(payload.account_id)
-            && topup.try_get::<Uuid, _>("account_id").ok() == Some(payload.account_id)
             && intent.try_get::<i64, _>("amount").ok() == Some(payload.amount)
-            && topup.try_get::<i64, _>("minor_units").ok() == Some(payload.amount)
             && intent.try_get::<String, _>("currency").ok().as_deref()
-                == Some(payload.currency.as_str())
-            && topup.try_get::<String, _>("currency").ok().as_deref()
                 == Some(payload.currency.as_str())
             && intent.try_get::<String, _>("state").ok().as_deref() == Some("succeeded");
         if !matches {
-            return Err("top-up checkout/intent/job mismatch");
+            return Err("top-up intent/job mismatch");
         }
-        let coins: i64 = topup.try_get("coins").map_err(|_| "invalid top-up coins")?;
-        if coins <= 0 {
-            return Err("invalid top-up coins");
-        }
+        let coins = oteryn_payments::finalize_browser_topup_in(&mut tx, &payload)
+            .await
+            .map_err(|_| "top-up checkout unavailable or mismatched")?;
         let ledger = Ledger::new(
             self.pool.clone(),
             WalletFlags {

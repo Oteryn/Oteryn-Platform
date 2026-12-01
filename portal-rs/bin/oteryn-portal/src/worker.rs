@@ -659,7 +659,7 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
     if std::env::var("OTERYN_PAYMENTS_ENABLED").as_deref() == Ok("true")
         && std::env::var("OTERYN_WALLET_ENABLED").as_deref() == Ok("true")
     {
-        crate::wallet_topup::register(&mut registry, pool.clone())?;
+        crate::wallet_topup::register(&mut registry, pool.clone()).await?;
     }
     if let Some(runtime) = oteryn_bazaar::game::runtime::Runtime::configured(pool.clone()).await? {
         registry.cleanup(

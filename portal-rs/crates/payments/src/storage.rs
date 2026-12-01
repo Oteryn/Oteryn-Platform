@@ -23,6 +23,7 @@ pub struct Payments<P, A> {
     flags: PaymentFlags,
     wallet_delivery_enabled: bool,
     browser_refunds: bool,
+    browser_debit_enabled: bool,
     native_refunds: bool,
 }
 
@@ -59,13 +60,15 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             flags,
             wallet_delivery_enabled: true,
             browser_refunds: browser_refunds_enabled(),
+            browser_debit_enabled: std::env::var("OTERYN_WALLET_ENABLED").as_deref() == Ok("true"),
             native_refunds: native_test_refunds_enabled(),
         }
     }
 
-    /// Bind success settlement to the caller's wallet delivery configuration.
+    /// Bind settlement and reversal debits to the caller's wallet configuration.
     pub fn with_wallet_delivery_enabled(mut self, enabled: bool) -> Self {
         self.wallet_delivery_enabled = enabled;
+        self.browser_debit_enabled = enabled;
         self
     }
 
@@ -258,6 +261,7 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
         }
         if self.provider.name() == "test" {
             if self.browser_refunds
+                && self.browser_debit_enabled
                 && browser_credit(db, intent.id, intent.account_id, &intent.amount)
                     .await?
                     .is_some()
@@ -359,24 +363,32 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             Ok(_) => return Err(Error::AccountDenied),
             Err(_) => return Err(Error::Unavailable),
         }
-        if event.state == IntentState::Succeeded {
+        let top_up = if event.state == IntentState::Succeeded {
+            let job = TopUpJob {
+                intent_id: event.intent_id,
+                account_id,
+                amount,
+                currency: currency.clone(),
+            };
+            let coins = finalize_browser_topup_in(&mut tx, &job).await?;
             if !self.wallet_delivery_enabled {
-                // Roll back the fresh event with settlement so the sender can retry it.
+                // The event and checkout link roll back together for redelivery.
                 return Err(Error::Unavailable);
             }
-            let coins: Option<i64> = sqlx::query_scalar(
-                "SELECT coins FROM store_web_topups WHERE COALESCE(payment_intent_id,intended_payment_intent_id)=$1 AND account_id=$2 FOR SHARE",
-            )
-            .bind(event.intent_id)
-            .bind(account_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-            if let Some(coins) = coins {
-                check_wallet_capacity(&mut tx, account_id, coins).await?;
-            }
-        }
+            check_wallet_capacity(&mut tx, account_id, coins).await?;
+            Some(job)
+        } else {
+            None
+        };
         if delivered {
-            reverse_browser_credit(&mut tx, &event, event_key, account_id).await?;
+            reverse_browser_credit(
+                &mut tx,
+                &event,
+                event_key,
+                account_id,
+                self.browser_debit_enabled,
+            )
+            .await?;
             sqlx::query("UPDATE payment_events SET browser_reversal_digest=$2 WHERE id=$1")
                 .bind(event_key)
                 .bind(&digest[..])
@@ -388,16 +400,10 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             .bind(event.state.as_str())
             .execute(&mut *tx)
             .await?;
-        if event.state == IntentState::Succeeded {
+        if let Some(job) = top_up {
             sqlx::query("INSERT INTO invoices (id,intent_id,account_id,amount,currency) VALUES ($1,$2,$3,$4,$5)")
                 .bind(oteryn_core::new_id()).bind(event.intent_id).bind(account_id).bind(amount).bind(&currency).execute(&mut *tx).await?;
-            let payload = serde_json::to_string(&TopUpJob {
-                intent_id: event.intent_id,
-                account_id,
-                amount,
-                currency,
-            })
-            .map_err(|_| Error::InvalidInput)?;
+            let payload = serde_json::to_string(&job).map_err(|_| Error::InvalidInput)?;
             outbox::enqueue(
                 &mut tx,
                 "wallet.top_up",
@@ -417,7 +423,6 @@ fn browser_refunds_enabled() -> bool {
     oteryn_wallet::coin_maturity_enabled()
         && std::env::var("OTERYN_ENV").as_deref() == Ok("testing")
         && std::env::var("OTERYN_SHOP_TEST_PAYMENTS_ENABLED").as_deref() == Ok("true")
-        && std::env::var("OTERYN_WALLET_ENABLED").as_deref() == Ok("true")
 }
 
 pub(crate) fn native_test_refunds_enabled() -> bool {
@@ -445,6 +450,47 @@ pub async fn approved_refund_in(
     .bind(intent)
     .fetch_one(db)
     .await
+}
+
+/// Resolve the durable checkout under the caller's intent lock. Promote a
+/// reserved link in the same transaction as settlement or delivery so readers
+/// of the final link can see it as soon as either effect commits.
+pub async fn finalize_browser_topup_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    job: &TopUpJob,
+) -> Result<i64, Error> {
+    let rows = sqlx::query(
+        "SELECT operation_id,account_id,coins,minor_units,currency,payment_intent_id,intended_payment_intent_id
+         FROM store_web_topups
+         WHERE payment_intent_id=$1 OR intended_payment_intent_id=$1
+         LIMIT 2 FOR NO KEY UPDATE",
+    )
+    .bind(job.intent_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    let [row] = rows.as_slice() else {
+        return Err(Error::InvalidInput);
+    };
+    let linked: Option<Uuid> = row.try_get("payment_intent_id")?;
+    let reserved: Option<Uuid> = row.try_get("intended_payment_intent_id")?;
+    let coins: i64 = row.try_get("coins")?;
+    if linked.is_some_and(|id| id != job.intent_id)
+        || reserved.is_some_and(|id| id != job.intent_id)
+        || row.try_get::<Uuid, _>("account_id")? != job.account_id
+        || row.try_get::<i64, _>("minor_units")? != job.amount
+        || row.try_get::<String, _>("currency")? != job.currency
+        || !(1..=oteryn_wallet::MAX_BALANCE).contains(&coins)
+    {
+        return Err(Error::InvalidInput);
+    }
+    if linked.is_none() {
+        sqlx::query("UPDATE store_web_topups SET payment_intent_id=$2, updated_at=now() WHERE operation_id=$1")
+            .bind(row.try_get::<Uuid, _>("operation_id")?)
+            .bind(job.intent_id)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(coins)
 }
 
 async fn browser_credit(
@@ -479,14 +525,11 @@ async fn reverse_browser_credit(
     event: &crate::PaymentEvent,
     key: Uuid,
     payer: Uuid,
+    debit_enabled: bool,
 ) -> Result<(), Error> {
     let (receipt, coins) = browser_credit(tx, event.intent_id, payer, &event.amount)
         .await?
         .ok_or(Error::InvalidInput)?;
-    sqlx::query("SELECT account_id FROM wallet_accounts WHERE account_id=$1 FOR UPDATE")
-        .bind(payer)
-        .fetch_one(&mut **tx)
-        .await?;
     let reversed: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM browser_topup_reversals WHERE intent_id=$1 AND receipt_id=$2)",
     )
@@ -498,6 +541,13 @@ async fn reverse_browser_credit(
         // A verified refund can advance to chargeback with the same receipt.
         return Ok(());
     }
+    if !debit_enabled {
+        return Err(Error::Unavailable);
+    }
+    sqlx::query("SELECT account_id FROM wallet_accounts WHERE account_id=$1 FOR UPDATE")
+        .bind(payer)
+        .fetch_one(&mut **tx)
+        .await?;
     let debited =
         oteryn_wallet::bazaar_funding::reverse_purchase_in(tx, key, payer, event.intent_id, coins)
             .await
@@ -536,9 +586,6 @@ async fn check_wallet_capacity(
     account: Uuid,
     coins: i64,
 ) -> Result<(), Error> {
-    if !(1..=oteryn_wallet::MAX_BALANCE).contains(&coins) {
-        return Err(Error::InvalidInput);
-    }
     sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES ($1) ON CONFLICT DO NOTHING")
         .bind(account)
         .execute(&mut *tx)
@@ -669,6 +716,7 @@ mod tests {
             Err(Error::IllegalTransition)
         ));
         payments.browser_refunds = true;
+        payments.browser_debit_enabled = true;
         assert!(matches!(
             payments.webhook(&refund, &[0; 32]).await,
             Err(Error::BadSignature)

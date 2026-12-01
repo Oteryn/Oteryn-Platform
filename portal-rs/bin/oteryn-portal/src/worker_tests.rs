@@ -421,7 +421,7 @@ async fn paid_topup_and_refund_scenario() -> TestResult {
             },
         )
         .await?;
-    query("INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency,payment_intent_id) VALUES($1,$2,'fixed',1234,250,'PLN',$3)").bind(Uuid::now_v7()).bind(account).bind(intent.id).execute(&db.pool).await?;
+    query("INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency,intended_payment_intent_id) VALUES($1,$2,'fixed',1234,250,'PLN',$3)").bind(Uuid::now_v7()).bind(account).bind(intent.id).execute(&db.pool).await?;
     let body = serde_json::to_vec(&PaymentEvent {
         event_id: "paid".into(),
         intent_id: intent.id,
@@ -901,6 +901,40 @@ fn topup_registry(db: &Database) -> Result<Registry, String> {
         }),
     )?;
     Ok(registry)
+}
+
+#[tokio::test]
+async fn postgres_worker_restores_reserved_only_settled_checkout() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let (intent, lock) = locked_topup(&db).await?;
+    lock.rollback().await?;
+    // Before settlement finalized the link, older rows could already be
+    // succeeded with a durable reservation and a queued delivery.
+    query("UPDATE store_web_topups SET payment_intent_id=NULL,intended_payment_intent_id=$1 WHERE payment_intent_id=$1")
+        .bind(intent)
+        .execute(&db.pool)
+        .await?;
+    let old = outbox::claim(&db.pool, 1, 60).await?.remove(0);
+    query("UPDATE outbox SET leased_until=now()-interval '1 second' WHERE id=$1")
+        .bind(old.id)
+        .execute(&db.pool)
+        .await?;
+    let registry = topup_registry(&db)?;
+    assert_eq!(registry.batch(&db.pool).await?, 1);
+    assert_eq!(outbox::counts(&db.pool).await?.done, 1);
+    assert!(!outbox::finish(&db.pool, &old, None, false).await?);
+    let restored: (Option<Uuid>, i64, i64) = sqlx::query_as(
+        "SELECT t.payment_intent_id,
+         (SELECT COALESCE(sum(available_delta),0)::bigint FROM wallet_entries WHERE operation_id=$1),
+         (SELECT count(*) FROM audit_log WHERE action='wallet.top_up.credited' AND target=$1::uuid::text)
+         FROM store_web_topups t WHERE t.intended_payment_intent_id=$1",
+    )
+    .bind(intent)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(restored, (Some(intent), 1234, 1));
+    assert_eq!(registry.batch(&db.pool).await?, 0);
+    db.close().await
 }
 
 #[tokio::test]

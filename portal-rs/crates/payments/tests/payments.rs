@@ -118,6 +118,17 @@ impl Harness {
             .create_intent(Uuid::now_v7(), amount())
             .await
     }
+    async fn create_browser_checkout(&self) -> Result<Intent, Error> {
+        let intent = self.create().await?;
+        sqlx::query("INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency,intended_payment_intent_id) VALUES($1,$2,'test-package',25,$3,$4,$1)")
+            .bind(intent.id)
+            .bind(intent.account_id)
+            .bind(intent.amount.minor_units)
+            .bind(&intent.amount.currency)
+            .execute(&self.pool)
+            .await?;
+        Ok(intent)
+    }
     fn event(&self, intent: &Intent, state: IntentState) -> PaymentEvent {
         PaymentEvent {
             event_id: Uuid::now_v7().to_string(),
@@ -223,7 +234,7 @@ async fn concurrent_success_enqueues_exactly_once() -> TestResult {
     let Some(h) = Harness::new().await? else {
         return Ok(());
     };
-    let intent = h.create().await?;
+    let intent = h.create_browser_checkout().await?;
     let (body, signature) = h.signed(&h.event(&intent, IntentState::Succeeded))?;
     let service = h.service(true);
     let barrier = tokio::sync::Barrier::new(2);
@@ -361,7 +372,7 @@ async fn refund_transition_has_no_second_credit() -> TestResult {
     let Some(h) = Harness::new().await? else {
         return Ok(());
     };
-    let intent = h.create().await?;
+    let intent = h.create_browser_checkout().await?;
     let service = h.service(true);
     let (body, signature) = h.signed(&h.event(&intent, IntentState::Succeeded))?;
     service.webhook(&body, &signature).await?;
@@ -369,6 +380,12 @@ async fn refund_transition_has_no_second_credit() -> TestResult {
         h.provider.refund(intent.id, &intent.amount).await?,
         h.provider.refund(intent.id, &intent.amount).await?
     );
+    // Model old, orphaned success when verifying the existing non-browser
+    // refund refusal. The successful event and outbox row remain durable.
+    sqlx::query("DELETE FROM store_web_topups WHERE operation_id=$1")
+        .bind(intent.id)
+        .execute(&h.pool)
+        .await?;
     let (body, signature) = h.signed(&h.event(&intent, IntentState::Refunded))?;
     assert!(matches!(
         service.webhook(&body, &signature).await,
@@ -437,7 +454,7 @@ async fn distinct_concurrent_success_events_cannot_double_credit() -> TestResult
     let Some(h) = Harness::new().await? else {
         return Ok(());
     };
-    let intent = h.create().await?;
+    let intent = h.create_browser_checkout().await?;
     let (body_a, sig_a) = h.signed(&h.event(&intent, IntentState::Succeeded))?;
     let (body_b, sig_b) = h.signed(&h.event(&intent, IntentState::Succeeded))?;
     let service = h.service(true);
@@ -461,7 +478,7 @@ async fn outbox_failure_rolls_back_and_delivery_can_retry() -> TestResult {
     let Some(h) = Harness::new().await? else {
         return Ok(());
     };
-    let intent = h.create().await?;
+    let intent = h.create_browser_checkout().await?;
     let service = h.service(true);
     let (body, signature) = h.signed(&h.event(&intent, IntentState::Succeeded))?;
     sqlx::query("ALTER TABLE outbox ADD CONSTRAINT refuse_top_up CHECK (kind <> 'wallet.top_up')")
@@ -475,6 +492,13 @@ async fn outbox_failure_rolls_back_and_delivery_can_retry() -> TestResult {
     assert_eq!(h.count("payment_events").await?, 0);
     assert_eq!(h.count("invoices").await?, 0);
     assert_eq!(h.count("outbox").await?, 0);
+    let linked: Option<Uuid> = sqlx::query_scalar(
+        "SELECT payment_intent_id FROM store_web_topups WHERE intended_payment_intent_id=$1",
+    )
+    .bind(intent.id)
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(linked, None);
     sqlx::query("ALTER TABLE outbox DROP CONSTRAINT refuse_top_up")
         .execute(&h.pool)
         .await?;
@@ -502,7 +526,7 @@ fn hmac_matches_rfc4231_case_six() -> TestResult {
 async fn audit_09_02_changed_replay_binding_is_refused() -> TestResult {
     let started = std::time::Instant::now();
     let h = Harness::new().await?.ok_or("PostgreSQL is required")?;
-    let intent = h.create().await?;
+    let intent = h.create_browser_checkout().await?;
     let event = h.event(&intent, IntentState::Succeeded);
     let service = h.service(true);
     let (body, signature) = h.signed(&event)?;
