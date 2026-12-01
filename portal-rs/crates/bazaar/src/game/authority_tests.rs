@@ -6319,6 +6319,22 @@ async fn postgres_cached_character_gold_payout_expiry_retries_after_delivery() {
     .await;
     assert_completed_gold_payout_reads(&db).await;
     assert_completed_gold_payout_exports(&db).await;
+    assert_completed_gold_payout_panels(&db, false).await;
+
+    let unlock = newest_intent(&db, uid("30"), Command::Unlock).await;
+    let mut tx = db.pool.begin().await.unwrap();
+    let now = runtime::now(&mut tx).await.unwrap();
+    let revision = number(&unlock.value, "expected_lock_revision").unwrap() + 1;
+    let data = format!(
+        r#"{{"character_id":"{}","lock_id":"{}","lock_revision":"{revision}","current_account_id":"{}"}}"#,
+        text(&unlock.value, "character_id").unwrap(),
+        text(&unlock.value, "lock_id").unwrap(),
+        uid("13")
+    );
+    committed_fact(authority, &mut tx, &unlock, &data, now).await;
+    tx.commit().await.unwrap();
+    worker.tick().await.unwrap();
+    assert_completed_gold_payout_panels(&db, true).await;
     db.end().await;
 }
 
@@ -6415,20 +6431,28 @@ async fn assert_completed_gold_payout_reads(db: &BrowserFixture) {
             }
         }
     }
+}
+
+async fn assert_completed_gold_payout_panels(db: &BrowserFixture, unlocked: bool) {
+    let app = db.runtime.browser_router();
+    let listing = uid("30");
     let seller = character_sale_session(db, uid("11")).await;
     let buyer = character_sale_session(db, uid("13")).await;
-    for lang in ["en", "pl"] {
+    let state = if unlocked { "completed" } else { "finalizing" };
+    for (lang, label) in [("en", "Net proceeds"), ("pl", "Wpływy netto")] {
         let detail = format!("/{lang}/bazaar/{listing}");
-        for (path, cookie) in [
-            (format!("/{lang}/bazaar"), seller.as_str()),
-            (format!("/{lang}/account/bazaar"), seller.as_str()),
-            (detail.clone(), seller.as_str()),
-            (detail.clone(), buyer.as_str()),
+        let proceeds = format!("<p>{label}: 97 ");
+        for (path, cookie, is_seller) in [
+            (format!("/{lang}/bazaar"), seller.as_str(), true),
+            (format!("/{lang}/account/bazaar"), seller.as_str(), true),
+            (detail.clone(), seller.as_str(), true),
+            (detail.clone(), buyer.as_str(), false),
         ] {
             let (status, html) = character_sale_get(&app, path, cookie).await;
             assert_eq!(status, axum::http::StatusCode::OK);
-            assert!(html.contains(r#"data-state="finalizing""#));
+            assert!(html.contains(&format!(r#"data-state="{state}""#)));
             assert!(html.contains(&format!(r#"href="{detail}""#)));
+            assert_eq!(html.contains(&proceeds), unlocked && is_seller);
         }
     }
 }
