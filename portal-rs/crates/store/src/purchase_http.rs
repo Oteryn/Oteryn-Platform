@@ -149,7 +149,7 @@ where
         (BALANCE_PATH, 512, enabled),
         (HISTORY_PATH, 512, enabled),
         (PURCHASE_PATH, 1024, enabled),
-        (PURCHASE_V2_PATH, PURCHASE_V2_LIMIT, enabled && wire_enabled),
+        (PURCHASE_V2_PATH, PURCHASE_V2_LIMIT, enabled),
     ] {
         let route = guard::protect(
             Router::new().route(path, post(handle::<A, B, H, C>)),
@@ -186,7 +186,7 @@ where
 {
     let issuer = request.uri().path() == INTENT_V2_PATH;
     let v2 = issuer || request.uri().path() == PURCHASE_V2_PATH;
-    if v2 && !state.native_wire {
+    if issuer && !state.native_wire {
         return guard::failure(StatusCode::SERVICE_UNAVAILABLE);
     }
     let mut probe = Request::new(Body::from("{}"));

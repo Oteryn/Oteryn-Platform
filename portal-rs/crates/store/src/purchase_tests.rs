@@ -243,6 +243,7 @@ fn wire_requests_are_closed_canonical_and_bounded() {
 fn configuration_is_default_off_and_fails_closed() {
     assert!(!Settings::default().valid());
     assert!(!Settings::from_lookup(|_| None).valid());
+    assert!(!Settings::default().premium_snapshot_available);
     assert!(settings().valid());
     let mut cases = Vec::new();
     let mut s = settings();
@@ -1487,9 +1488,10 @@ async fn db_offer_bounds_and_unit_flags_follow_first_refusal_order() {
             PRICE_LIST.replace("ITEM", "COSMETIC"),
             "250",
             1,
-            "ACCEPTED",
+            "PURCHASE_DISABLED",
             vec!["COSMETIC"],
         ),
+        (PRICE_LIST.to_owned(), "250", 1, "ACCEPTED", vec!["ITEM"]),
     ] {
         let revision = catalog
             .import(document.as_bytes(), actor, &TestAccounts)
@@ -2471,6 +2473,8 @@ async fn premium_time_checkout_grants_extends_replays_and_enforces_limits() {
         "PURCHASE_DISABLED"
     );
     sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES($1,'premium@example.invalid','test','active','en')").bind(actor).execute(&db.pool).await.unwrap();
+    let paused = db.service(enabled.clone());
+    enabled.premium_snapshot_available = true;
     let disabled = Purchases::new(
         db.pool.clone(),
         enabled.clone(),
@@ -2513,6 +2517,9 @@ async fn premium_time_checkout_grants_extends_replays_and_enforces_limits() {
     let first = service.purchase(&raw).await.unwrap();
     assert_eq!(string(&value(&first), "result"), "ACCEPTED");
     assert_eq!(service.purchase(&raw).await.unwrap(), first);
+    assert_eq!(paused.purchase(&raw).await.unwrap(), first);
+    let refused = paused.purchase(&unique(&raw)).await.unwrap();
+    assert_eq!(string(&value(&refused), "result"), "PURCHASE_DISABLED");
     assert_eq!(db.wallet().balance(actor).await.unwrap().available, 49750);
     assert_eq!(db.count("store_operations").await, 1);
     assert_eq!(db.count("premium_ledger").await, 1);
@@ -2718,10 +2725,12 @@ async fn postgres_maturity_store_purchase_classifies_grant_revisions_and_bundles
     let cosmetic = serde_json::json!({"product_id":"oteryn.store.outfit_unlock","product_version":"1","unit_kind":"COSMETIC","grant_key":"oteryn:outfit.test","grant_revision":"1","quantity":1});
     let mut settings = settings();
     settings.enabled_unit_kinds = vec!["ITEM".into(), "COSMETIC".into(), "PREMIUM_TIME".into()];
+    settings.premium_snapshot_available = true;
     let cases = [
         (vec![premium.clone()], "ACCEPTED"),
         (vec![item.clone()], "INSUFFICIENT_BALANCE"),
-        (vec![cosmetic], "INSUFFICIENT_BALANCE"),
+        (vec![cosmetic.clone()], "PURCHASE_DISABLED"),
+        (vec![item.clone(), cosmetic], "PURCHASE_DISABLED"),
         (vec![unknown], "INSUFFICIENT_BALANCE"),
         (vec![premium, item], "INSUFFICIENT_BALANCE"),
     ];

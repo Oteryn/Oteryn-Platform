@@ -526,21 +526,23 @@ async fn configured_purchase(case: CheckoutCase) -> TestResult {
 
     let configurations: &[_] = if case == CheckoutCase::Flags {
         &[
-            (false, true, true, true, true),
-            (true, false, true, true, true),
-            (true, true, false, true, true),
-            (true, true, true, false, true),
-            (true, true, true, true, false),
-            (true, true, true, true, true),
+            (false, true, true, true, true, true),
+            (true, false, true, true, true, true),
+            (true, true, false, true, true, true),
+            (true, true, true, false, true, true),
+            (true, true, true, true, false, true),
+            (true, true, true, true, true, false),
+            (true, true, true, true, true, true),
         ]
     } else {
-        &[(true, true, true, true, true)]
+        &[(true, true, true, true, true, true)]
     };
     let publisher = case != CheckoutCase::PublisherMissing;
-    for &(purchase, delivery, kinds, premium, roster) in configurations {
+    for &(purchase, delivery, kinds, premium, snapshot, roster) in configurations {
         let settings = crate::purchase::Settings {
             purchase_enabled: purchase,
             delivery_enabled: delivery,
+            premium_snapshot_available: snapshot,
             environment: "testing".into(),
             source_authority: "shop-test".into(),
             peer_identity: "shop-test-peer".into(),
@@ -561,7 +563,7 @@ async fn configured_purchase(case: CheckoutCase) -> TestResult {
                 "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.test".into()),
                 _ => None,
             });
-        let offered = purchase && delivery && kinds && premium && roster && publisher;
+        let offered = purchase && delivery && kinds && premium && snapshot && roster && publisher;
         for lang in ["en", "pl"] {
             let response = app
                 .clone()
