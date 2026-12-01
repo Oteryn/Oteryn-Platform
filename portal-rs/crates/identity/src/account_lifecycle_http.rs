@@ -2,7 +2,9 @@
 use askama::Template;
 use axum::{
     Extension, Form, Router,
-    extract::{ConnectInfo, FromRequest, Multipart, Query, Request, State},
+    extract::{
+        ConnectInfo, FromRequest, Multipart, Query, Request, State, rejection::FormRejection,
+    },
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
     routing::get,
@@ -30,7 +32,54 @@ struct Services {
     pool: PgPool,
     notifications: Option<Arc<oteryn_notify::Notifications>>,
     termination: termination::Terminations,
+    closure_actions: ClosureActions,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ClosureActions {
+    intake_enabled: bool,
     game_enabled: bool,
+}
+
+impl ClosureActions {
+    pub(super) fn new(intake_enabled: bool, game_enabled: bool) -> Self {
+        Self {
+            intake_enabled: intake_enabled && game_enabled,
+            game_enabled,
+        }
+    }
+
+    fn intake_available(self, status: Option<&ClosureStatus>) -> bool {
+        self.intake_enabled
+            && status.is_none_or(|state| {
+                state.platform == PlatformState::Cancelled
+                    && state.game_message() != Some("restoration-pending")
+            })
+    }
+
+    fn cancellation_available(self, status: Option<&ClosureStatus>) -> bool {
+        status.is_some_and(|state| pending(state) && (self.game_enabled || !state.close_issued))
+    }
+
+    pub(super) async fn authorize_sudo<'a>(
+        self,
+        db: impl sqlx::PgExecutor<'a>,
+        owner: Uuid,
+    ) -> Result<(), StatusCode> {
+        let status = ClosureStatus::for_owner(db, owner).await.map_err(failure)?;
+        if self.intake_available(status.as_ref()) || self.cancellation_available(status.as_ref()) {
+            Ok(())
+        } else {
+            Err(StatusCode::NOT_FOUND)
+        }
+    }
+}
+
+fn pending(state: &ClosureStatus) -> bool {
+    matches!(
+        state.platform,
+        PlatformState::Scheduled | PlatformState::Pending
+    )
 }
 #[derive(Debug)]
 pub(crate) struct TerminationBoundary;
@@ -172,7 +221,8 @@ pub(super) fn router(
             "/{lang}/account/privacy/delete/cancel",
             axum::routing::post(cancel),
         );
-    if termination.accepts_requests() && game_enabled {
+    let closure_actions = ClosureActions::new(termination.accepts_requests(), game_enabled);
+    if closure_actions.intake_enabled {
         routes = routes.route(
             "/{lang}/account/privacy/delete",
             axum::routing::post(delete),
@@ -202,7 +252,7 @@ pub(super) fn router(
             pool,
             notifications,
             termination,
-            game_enabled,
+            closure_actions,
         })
         .layer(tower_http::limit::RequestBodyLimitLayer::new(16 * 1024));
     oteryn_web::ratelimit::finish_routes(routes)
@@ -671,25 +721,12 @@ async fn deletion(
 ) -> Result<Response, StatusCode> {
     let id = s.account_id().await.ok_or(StatusCode::FORBIDDEN)?;
     let closure = st.termination.latest_status(id).await.map_err(failure)?;
-    let intake_enabled = st.termination.accepts_requests() && st.game_enabled;
-    if closure.is_none() && !intake_enabled {
+    if closure.is_none() && !st.closure_actions.intake_enabled {
         return Err(StatusCode::NOT_FOUND);
     }
-    let pending = closure.as_ref().is_some_and(|state| {
-        matches!(
-            state.platform,
-            PlatformState::Scheduled | PlatformState::Pending
-        )
-    });
-    let request_enabled = intake_enabled
-        && closure
-            .as_ref()
-            .is_none_or(|state| state.platform == PlatformState::Cancelled);
-    let action = if pending
-        && closure
-            .as_ref()
-            .is_some_and(|state| st.game_enabled || !state.close_issued)
-    {
+    let pending = closure.as_ref().is_some_and(pending);
+    let request_enabled = st.closure_actions.intake_available(closure.as_ref());
+    let action = if st.closure_actions.cancellation_available(closure.as_ref()) {
         format!("/{}/account/privacy/delete/cancel", l.code())
     } else if request_enabled {
         format!("/{}/account/privacy/delete", l.code())
@@ -834,13 +871,18 @@ async fn cancel(
     Extension(s): Extension<BrowserSession>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
-    Form(input): Form<DeleteInput>,
+    input: Result<Form<DeleteInput>, FormRejection>,
 ) -> Result<Response, StatusCode> {
     let limiter = supplied.map(|v| v.0).unwrap_or_else(|| st.limiter.clone());
     let id = s.account_id().await.ok_or(StatusCode::FORBIDDEN)?;
-    if !st.termination.has_pending(id).await.map_err(failure)? {
+    let closure = st.termination.latest_status(id).await.map_err(failure)?;
+    if !st.closure_actions.cancellation_available(closure.as_ref()) {
         return Err(StatusCode::NOT_FOUND);
     }
+    let Form(input) = match input {
+        Ok(form) => form,
+        Err(rejection) => return Ok(rejection.into_response()),
+    };
     if let Err(r) = rate(
         &limiter,
         &headers,

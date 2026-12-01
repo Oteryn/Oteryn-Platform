@@ -42,6 +42,13 @@ pub struct ClosureStatus {
 }
 
 impl ClosureStatus {
+    pub async fn for_owner<'a>(
+        db: impl sqlx::PgExecutor<'a>,
+        owner: AccountId,
+    ) -> Result<Option<Self>> {
+        read(db, Some(owner), None).await
+    }
+
     pub fn game_message(&self) -> Option<&'static str> {
         match (self.platform, self.game) {
             (_, GameState::NotRequired) => None,
@@ -119,7 +126,7 @@ impl From<Evidence> for ClosureStatus {
 impl Terminations {
     /// Call with the account ID from the authenticated player's session.
     pub async fn latest_status(&self, owner: AccountId) -> Result<Option<ClosureStatus>> {
-        read(&self.pool, Some(owner), None).await
+        ClosureStatus::for_owner(&self.pool, owner).await
     }
 }
 
@@ -132,8 +139,8 @@ pub async fn operator_status(pool: &PgPool, reference: &str) -> Result<Option<Cl
     read(pool, None, Some(id)).await
 }
 
-async fn read(
-    pool: &PgPool,
+async fn read<'a>(
+    db: impl sqlx::PgExecutor<'a>,
     owner: Option<AccountId>,
     reference: Option<Uuid>,
 ) -> Result<Option<ClosureStatus>> {
@@ -177,7 +184,7 @@ async fn read(
     )
     .bind(owner)
     .bind(reference)
-    .fetch_optional(pool)
+    .fetch_optional(db)
     .await?;
     Ok(evidence.map(Into::into))
 }
