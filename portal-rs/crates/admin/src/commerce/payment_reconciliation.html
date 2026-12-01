@@ -11,6 +11,36 @@
 <main class="op-panel op-stack">
   <a href="/admin/commerce">{{ locale.text("back") }}</a>
   <h1>{{ locale.text("reconciliation-title") }}</h1>
+  {% if let Some(topups) = topups %}
+  <section class="op-stack" id="exhausted-top-ups">
+    <h2>{{ locale.text("reconciliation-topups") }}</h2>
+    {% for row in topups %}
+    <article class="op-card op-stack">
+      <dl>
+        <dt>{{ locale.text("qualification-intent-id") }}</dt>
+        <dd><a href="/admin/commerce?intent={{ row.intent }}#payment-qualification"><code>{{ row.intent }}</code></a></dd>
+        <dt>{{ locale.text("reconciliation-topup-checkout") }}</dt><dd><code>{{ row.checkout }}</code></dd>
+        <dt>{{ locale.text("reconciliation-topup-attempts") }}</dt><dd>{{ row.attempts }}</dd>
+      </dl>
+      <form method="post" action="/admin/commerce/reconciliation/{{ row.intent }}/retry-top-up" class="op-stack">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <input type="hidden" name="checkout" value="{{ row.checkout }}">
+        <input type="hidden" name="job" value="{{ row.job }}">
+        <input type="hidden" name="attempts" value="{{ row.attempts }}">
+        <label class="op-field">{{ locale.text("reconciliation-topup-note") }}
+          <textarea class="op-input" name="note" required minlength="10" maxlength="500"></textarea>
+        </label>
+        <button class="op-button" type="submit">{{ locale.text("reconciliation-topup-retry") }}</button>
+      </form>
+    </article>
+    {% else %}
+    <p role="status">{{ locale.text("reconciliation-topups-empty") }}</p>
+    {% endfor %}
+    {% if let Some(cursor) = topups_next %}
+    <a href="?topups_after={{ cursor }}#exhausted-top-ups">{{ locale.text("next") }}</a>
+    {% endif %}
+  </section>
+  {% endif %}
   {% for row in rows %}
   <article class="op-card op-stack">
     <h2>{{ locale.text(&format!("reconciliation-kind-{}", row.kind)) }} <code>{{ row.reference }}</code></h2>

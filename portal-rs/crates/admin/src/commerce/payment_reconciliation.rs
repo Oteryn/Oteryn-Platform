@@ -1,7 +1,7 @@
 use super::{
     Command, Commerce, Effects, Error, audit,
     http::{Locale, failure},
-    rbac, valid_id,
+    rbac, topup_recovery, valid_id,
 };
 use askama::Template;
 use axum::{
@@ -21,7 +21,7 @@ use sqlx::types::Json;
 use std::sync::Arc;
 use uuid::Uuid;
 
-const URL: &str = "/admin/commerce/reconciliation";
+pub(super) const URL: &str = "/admin/commerce/reconciliation";
 
 #[derive(sqlx::FromRow)]
 struct Discrepancy {
@@ -68,12 +68,15 @@ struct Page {
     csrf: String,
     rows: Vec<Discrepancy>,
     next: Option<Uuid>,
+    topups: Option<Vec<topup_recovery::Candidate>>,
+    topups_next: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Filter {
     after: Option<Uuid>,
+    topups_after: Option<Uuid>,
 }
 
 pub(super) async fn page<A: rbac::AccountStateReader, E: Effects>(
@@ -108,6 +111,14 @@ pub(super) async fn page<A: rbac::AccountStateReader, E: Effects>(
     } else {
         None
     };
+    let (topups, topups_next) = if topup_recovery::enabled(service.flags) {
+        match topup_recovery::list(&service.pool, context.account, filter.topups_after).await {
+            Ok((rows, next)) => (Some(rows), next),
+            Err(error) => return failure(locale, error),
+        }
+    } else {
+        (None, None)
+    };
     let Ok(csrf) = session.csrf_token().await else {
         return failure(locale, Error::Unavailable);
     };
@@ -116,6 +127,8 @@ pub(super) async fn page<A: rbac::AccountStateReader, E: Effects>(
         csrf,
         rows,
         next,
+        topups,
+        topups_next,
     })
 }
 

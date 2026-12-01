@@ -11,6 +11,7 @@ mod operation_status;
 mod payment_reconciliation;
 mod qualification;
 mod reconcile;
+mod topup_recovery;
 mod wallet_console;
 pub use configured::*;
 pub use effects::*;
