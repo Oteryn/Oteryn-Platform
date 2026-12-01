@@ -234,40 +234,37 @@ impl StripeProvider {
         let mut refund_charges = BTreeSet::new();
         let mut pending_refunds = BTreeMap::new();
         let mut terminal_refunds = Vec::new();
-        let outstanding: Vec<(String, String)> = if checkpoint.is_some() {
-            sqlx::query_as(
-                "SELECT refund_id,capture_id FROM stripe_reconciliation_pending_refunds
-             WHERE environment=$1 AND merchant=$2 ORDER BY refund_id",
-            )
-            .bind(&self.environment)
-            .bind(self.merchant().ok_or(Error::Disabled)?)
-            .fetch_all(&self.pool)
-            .await?
-        } else {
-            Vec::new()
-        };
         let mut observed: BTreeMap<_, _> = refunds
             .into_iter()
             .map(|refund| (refund.id.clone(), refund))
             .collect();
         let mut refreshed_charges = BTreeSet::new();
-        for (id, capture) in outstanding {
-            if !stripe_id(&id, "re_") {
-                return Err(Error::Unavailable);
+        if let Some(start) = checkpoint {
+            let outstanding: Vec<(String, String)> = sqlx::query_as(
+                "SELECT refund_id,capture_id FROM stripe_reconciliation_pending_refunds
+                 WHERE environment=$1 AND merchant=$2 ORDER BY refund_id",
+            )
+            .bind(&self.environment)
+            .bind(self.merchant().ok_or(Error::Disabled)?)
+            .fetch_all(&self.pool)
+            .await?;
+            let mut outstanding = outstanding.into_iter().peekable();
+            while outstanding.peek().is_some() {
+                let mut readbacks = tokio::task::JoinSet::new();
+                for (id, capture) in outstanding.by_ref().take(LOOKUP_BATCH) {
+                    let provider = self.clone();
+                    readbacks.spawn(async move {
+                        provider.pending_refund_readback(start, &id, &capture).await
+                    });
+                }
+                while let Some(result) = readbacks.join_next().await {
+                    let refund = result.map_err(|_| Error::Unavailable)??;
+                    if refund.status == "succeeded" {
+                        refreshed_charges.insert(refund.charge.clone().ok_or(Error::Unavailable)?);
+                    }
+                    observed.insert(refund.id.clone(), refund);
+                }
             }
-            // Fetch the current object even when a checkpointed list contains
-            // its earlier pending status.
-            let refund = self
-                .lookup::<Refund>("refunds", &id)
-                .await?
-                .ok_or(Error::Unavailable)?;
-            if refund.id != id || refund.charge.as_deref() != Some(&capture) {
-                return Err(Error::Unavailable);
-            }
-            if refund.status == "succeeded" {
-                refreshed_charges.insert(capture);
-            }
-            observed.insert(id, refund);
         }
         for (id, refund) in observed {
             match refund.status.as_str() {
@@ -306,12 +303,15 @@ impl StripeProvider {
         // in the window selects its charge even when the capture is older.
         for charge in refund_charges {
             let key = ("refund", charge);
-            let fact = if refreshed_charges.contains(&key.1) {
-                self.lookup_fact(&key).await?
+            let fact = if let Some(start) = checkpoint
+                && refreshed_charges.contains(&key.1)
+            {
+                self.refreshed_refund_fact(&key, start).await?
             } else {
-                self.lookup_fact_in_window(&key, checkpoint).await?
-            }
-            .ok_or(Error::Unavailable)?;
+                self.lookup_fact_in_window(&key, checkpoint)
+                    .await?
+                    .ok_or(Error::Unavailable)?
+            };
             facts.insert(key, fact);
         }
         for dispute in disputes {
@@ -326,6 +326,61 @@ impl StripeProvider {
             pending_refunds,
             terminal_refunds,
         })
+    }
+
+    async fn pending_refund_readback(
+        &self,
+        start: OffsetDateTime,
+        id: &str,
+        capture: &str,
+    ) -> Result<Refund, Error> {
+        if !stripe_id(id, "re_") || !stripe_id(capture, "ch_") {
+            return Err(Error::Unavailable);
+        }
+        // A list checkpoint can still contain an earlier pending state. Cache
+        // authenticated, bound readbacks separately, before the worker can time out.
+        let resource = format!("lookup:pending-refund:{id}");
+        let cached = self.reconciliation_observation(&resource, start).await?;
+        let (refund, fresh): (Refund, _) = match cached {
+            Some(refund) => (refund, false),
+            None => (
+                self.lookup("refunds", id)
+                    .await?
+                    .ok_or(Error::Unavailable)?,
+                true,
+            ),
+        };
+        if refund.id != id
+            || refund.charge.as_deref() != Some(capture)
+            || !matches!(
+                refund.status.as_str(),
+                "succeeded" | "pending" | "requires_action" | "failed" | "canceled"
+            )
+        {
+            return Err(Error::Unavailable);
+        }
+        if fresh {
+            self.record_reconciliation_observation(&resource, start, &refund)
+                .await?;
+        }
+        Ok(refund)
+    }
+
+    async fn refreshed_refund_fact(
+        &self,
+        key: &Key,
+        start: OffsetDateTime,
+    ) -> Result<Remote, Error> {
+        // A lookup made before a pending refund was observed to succeed is
+        // insufficient for its cumulative refunded amount.
+        let resource = format!("lookup:pending-refund-charge:{}", key.1);
+        if let Some(fact) = self.reconciliation_observation(&resource, start).await? {
+            return Ok(fact);
+        }
+        let fact = self.lookup_fact(key).await?.ok_or(Error::Unavailable)?;
+        self.record_reconciliation_observation(&resource, start, &fact)
+            .await?;
+        Ok(fact)
     }
 
     async fn lookup<T: DeserializeOwned>(

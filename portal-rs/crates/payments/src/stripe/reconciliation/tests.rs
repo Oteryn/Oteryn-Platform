@@ -850,6 +850,174 @@ async fn postgres_round_three_reconciliation_revisits_old_open_disputes_and_pend
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadbackAttempt {
+    RefundDeadline,
+    WrongBinding,
+    ChargeDeadline,
+    Complete,
+    Replay,
+}
+
+impl Transport for ReadbackAttempt {
+    fn send(&self, request: Request<String>) -> Reply<'_> {
+        Box::pin(async move {
+            assert_eq!(request.method(), "GET");
+            assert!(*self != Self::Replay, "completed window contacted Stripe");
+            let reply = match request.uri().path() {
+                "/v1/account" => json!({"id": MERCHANT}),
+                "/v1/charges" | "/v1/refunds" | "/v1/disputes" | "/v1/payouts" => {
+                    assert!(
+                        *self == Self::RefundDeadline,
+                        "restarted a checkpointed list"
+                    );
+                    json!({"data": [], "has_more": false})
+                }
+                "/v1/refunds/re_08" => {
+                    assert!(
+                        *self != Self::Complete,
+                        "repeated a completed refund readback"
+                    );
+                    if *self == Self::RefundDeadline {
+                        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    }
+                    let capture = if *self == Self::WrongBinding {
+                        "ch_wrong"
+                    } else {
+                        "ch_last"
+                    };
+                    json!({"id": "re_08", "charge": capture, "status": "succeeded"})
+                }
+                path if let Some(id) = path.strip_prefix("/v1/refunds/") => {
+                    assert!(
+                        *self == Self::RefundDeadline,
+                        "repeated a completed refund readback"
+                    );
+                    json!({"id": id, "charge": "ch_first", "status": "succeeded"})
+                }
+                "/v1/charges/ch_first" => {
+                    assert!(
+                        *self == Self::ChargeDeadline,
+                        "repeated a completed charge readback"
+                    );
+                    charge("first", 499, 200)
+                }
+                "/v1/charges/ch_last" => {
+                    if *self == Self::ChargeDeadline {
+                        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    }
+                    charge("last", 499, 250)
+                }
+                _ => return Err(Error::InvalidInput),
+            };
+            serde_json::to_vec(&reply).map_err(|_| Error::Unavailable)
+        })
+    }
+}
+
+#[tokio::test]
+async fn postgres_pending_refund_readbacks_resume_after_worker_deadline() -> TestResult {
+    use oteryn_db::outbox::Cleanup;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = reconciliation_database().await?;
+    // These rows were discovered by a prior window and no longer appear in the list.
+    sqlx::query(
+        "INSERT INTO stripe_reconciliation_pending_refunds(environment, merchant, refund_id, capture_id)
+         SELECT $1,$2,'re_0'||id,CASE WHEN id=8 THEN 'ch_last' ELSE 'ch_first' END
+         FROM generate_series(0,8) AS id",
+    )
+    .bind(ENVIRONMENT)
+    .bind(MERCHANT)
+    .execute(&pool)
+    .await?;
+    let budget = std::time::Duration::from_secs(1);
+    let first = Reconciliation(mock_provider(
+        pool.clone(),
+        Arc::new(ReadbackAttempt::RefundDeadline),
+    ));
+    assert!(tokio::time::timeout(budget, first.clean()).await.is_err());
+    drop(first);
+
+    // Restore the committed reconciliation state into a fresh migrated schema
+    // and run each retry with a fresh cleanup handler.
+    let (_, restored, restored_schema) = reconciliation_database().await?;
+    for table in [
+        "stripe_reconciliation_pending_refunds",
+        "stripe_reconciliation_pages",
+    ] {
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {table} SELECT * FROM {schema}.{table}"
+        )))
+        .execute(&restored)
+        .await?;
+    }
+    pool.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
+    let (pool, schema) = (restored, restored_schema);
+    let worker_job = |attempt| Reconciliation(mock_provider(pool.clone(), Arc::new(attempt)));
+
+    let refused = worker_job(ReadbackAttempt::WrongBinding).clean().await;
+    assert_eq!(refused, Err(Error::Unavailable.to_string()));
+    let pending = || {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM stripe_reconciliation_pending_refunds")
+            .fetch_one(&pool)
+    };
+    let runs = || {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM payment_reconciliation_runs")
+            .fetch_one(&pool)
+    };
+    assert_eq!(pending().await?, 9);
+    assert_eq!(runs().await?, 0);
+
+    assert!(
+        tokio::time::timeout(budget, worker_job(ReadbackAttempt::ChargeDeadline).clean())
+            .await
+            .is_err()
+    );
+    assert_eq!(pending().await?, 9);
+    assert_eq!(runs().await?, 0);
+
+    tokio::time::timeout(budget, worker_job(ReadbackAttempt::Complete).clean()).await??;
+    let (start, end) =
+        sqlx::query_as("SELECT window_start,window_end FROM payment_reconciliation_runs")
+            .fetch_one(&pool)
+            .await?;
+    worker_job(ReadbackAttempt::Replay)
+        .scan(Window { start, end })
+        .await?;
+    assert_eq!(pending().await?, 0);
+    assert_eq!(runs().await?, 1);
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action='stripe.payment_reconciliation.completed'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(audits, 1);
+    let findings: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT reference, (provider_evidence->'fact'->>'amount')::bigint
+         FROM payment_reconciliation_discrepancies
+         WHERE kind='refund' AND reason='missing_local' ORDER BY reference",
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        findings,
+        [("ch_first".into(), 200), ("ch_last".into(), 250)]
+    );
+    let checkpoints: i64 = sqlx::query_scalar("SELECT count(*) FROM stripe_reconciliation_pages")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(checkpoints, 0);
+    pool.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn postgres_reconciliation_revisits_old_open_dispute_by_id() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
@@ -905,7 +1073,7 @@ async fn postgres_reconciliation_revisits_old_open_dispute_by_id() -> TestResult
     Ok(())
 }
 
-fn mock_provider(pool: PgPool, transport: Arc<StripeMock>) -> StripeProvider {
+fn mock_provider(pool: PgPool, transport: Arc<dyn Transport>) -> StripeProvider {
     StripeProvider {
         pool,
         environment: ENVIRONMENT.into(),
