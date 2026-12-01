@@ -18,6 +18,7 @@ final-approval = Approve this new legal edition as final
 support = Player support
 report-a-bug = Report a bug
 help-tickets = Submit a support ticket
+help-tickets-sign-in-unavailable = Support tickets require a signed-in account. The sign-in page is currently unavailable.
 help-password = Recover access to your account
 
 publication-queue = Publication schedule
@@ -37,6 +38,7 @@ publication-invalid = Enter a valid publication time with a time zone offset and
 publication-state = Save both current editions and reopen the editor to schedule publication.
 publication-back = Back to the editor
 publication-news-invalid = Complete both editions, provide a publication time with a time zone offset and optionally set a later expiry.
+news-restore-media-unavailable = This revision’s image is no longer available. The article was left unchanged.
 publication-page-list = Page list
 faq-title = Frequently asked questions
 faq-empty = No questions have been published yet.

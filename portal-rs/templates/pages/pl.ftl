@@ -18,6 +18,7 @@ final-approval = Zatwierdź tę nową wersję dokumentu jako ostateczną
 support = Pomoc dla graczy
 report-a-bug = Zgłoś błąd
 help-tickets = Wyślij zgłoszenie do pomocy
+help-tickets-sign-in-unavailable = Zgłoszenia do pomocy wymagają zalogowania na konto. Strona logowania jest obecnie niedostępna.
 help-password = Odzyskaj dostęp do konta
 
 publication-queue = Harmonogram publikacji
@@ -37,6 +38,7 @@ publication-invalid = Podaj poprawny czas publikacji z przesunięciem strefy cza
 publication-state = Zapisz obie aktualne wersje i otwórz ponownie edytor, aby zaplanować publikację.
 publication-back = Wróć do edytora
 publication-news-invalid = Uzupełnij obie wersje językowe, podaj czas publikacji z przesunięciem strefy czasowej i opcjonalny późniejszy czas wygaśnięcia.
+news-restore-media-unavailable = Obraz z tej wersji nie jest już dostępny. Artykuł pozostał bez zmian.
 publication-page-list = Lista stron
 faq-title = Najczęstsze pytania
 faq-empty = Nie opublikowano jeszcze żadnych pytań.
