@@ -405,6 +405,14 @@ macro_rules! active_sanction {
     };
 }
 
+macro_rules! active_typed_decision {
+    () => {
+        "NOT d.revoked
+            AND d.effective_at_ms <= extract(epoch FROM clock_timestamp()) * 1000
+            AND d.expires_at_ms > extract(epoch FROM clock_timestamp()) * 1000"
+    };
+}
+
 async fn player_entries(
     pool: &sqlx::PgPool,
     actor: Uuid,
@@ -413,17 +421,29 @@ async fn player_entries(
 ) -> Result<Vec<Entry>, Error> {
     // A completed or pending appeal stays visible when the sanction ends.
     let query = concat!(
-        "SELECT s.id, s.public_reason, coalesce(a.status, 'none') AS status,
-                a.message, a.outcome, coalesce(a.version, 1) AS version,
-                (",
+        "WITH decisions AS (
+            SELECT s.id, s.account_id, s.public_reason, s.created_at,
+                   1::bigint AS revision, false AS typed_enforcement, (",
         active_sanction!(),
-        " AND coalesce(a.status, 'none') = ANY($4)) AS can_submit
-         FROM sanctions s
-         LEFT JOIN support_appeal_workflows a ON a.sanction_id = s.id AND a.owner_id = s.account_id
-         WHERE s.account_id = $1 AND ($2::uuid IS NULL OR s.id = $2)
-           AND ((",
-        active_sanction!(),
-        ") OR a.status <> 'none')
+        ") AS active
+            FROM sanctions s
+            WHERE s.account_id = $1 AND ($2::uuid IS NULL OR s.id = $2)
+              AND NOT EXISTS (SELECT 1 FROM support_enforcement_decisions d WHERE d.id = s.id)
+            UNION ALL
+            SELECT d.id, d.account_id, d.public_reason, d.created_at, d.revision, true, (",
+        active_typed_decision!(),
+        ")
+            FROM support_enforcement_decisions d
+            WHERE d.account_id = $1 AND ($2::uuid IS NULL OR d.id = $2)
+         )
+         SELECT s.id, s.public_reason, coalesce(a.status, 'none') AS status,
+                a.message, a.outcome, s.revision + (coalesce(a.version, 1) - 1) AS version,
+                (s.active AND coalesce(a.status, 'none') = ANY($4)) AS can_submit
+         FROM decisions s
+         LEFT JOIN support_appeal_workflows a ON a.sanction_id = s.id
+            AND a.owner_id = s.account_id AND a.typed_enforcement = s.typed_enforcement
+         WHERE (NOT s.typed_enforcement OR a.sanction_id IS NOT NULL)
+           AND (s.active OR a.status <> 'none')
          ORDER BY s.created_at DESC, s.id DESC LIMIT 21 OFFSET $3"
     );
     Ok(sqlx::query_as(query)
@@ -492,16 +512,26 @@ async fn submit_player(
         return Err(Error::SessionRevoked);
     }
     oteryn_db::mutation_budget(&mut tx).await?;
+    // Evaluate activity with the live clock after locking the authoritative decision.
     let query = concat!(
-        "WITH locked AS MATERIALIZED (
-            SELECT status, effective_at, expires_at FROM sanctions
-            WHERE id = $1 AND account_id = $2 FOR UPDATE
+        "WITH legacy AS MATERIALIZED (
+            SELECT s.status, s.effective_at, s.expires_at FROM sanctions s
+            WHERE s.id = $1 AND s.account_id = $2
+              AND NOT EXISTS (SELECT 1 FROM support_enforcement_decisions d WHERE d.id = s.id)
+            FOR UPDATE OF s
+         ), typed AS MATERIALIZED (
+            SELECT revoked, effective_at_ms, expires_at_ms, revision
+            FROM support_enforcement_decisions WHERE id = $1 AND account_id = $2 FOR UPDATE
          )
          SELECT (",
         active_sanction!(),
-        ") FROM locked s"
+        "), 1::bigint, false FROM legacy s
+         UNION ALL
+         SELECT (",
+        active_typed_decision!(),
+        "), d.revision, true FROM typed d"
     );
-    let active: bool = sqlx::query_scalar(query)
+    let (active, revision, typed): (bool, i64, bool) = sqlx::query_as(query)
         .bind(id)
         .bind(actor)
         .fetch_optional(&mut *tx)
@@ -512,10 +542,12 @@ async fn submit_player(
     }
     oteryn_db::mutation_budget(&mut tx).await?;
     let state: Option<String> = sqlx::query_scalar(
-        "SELECT status FROM support_appeal_workflows WHERE sanction_id = $1 AND owner_id = $2 FOR UPDATE",
+        "SELECT status FROM support_appeal_workflows
+         WHERE sanction_id = $1 AND owner_id = $2 AND typed_enforcement = $3 FOR UPDATE",
     )
     .bind(id)
     .bind(actor)
+    .bind(typed)
     .fetch_optional(&mut *tx)
     .await?;
     oteryn_db::mutation_budget(&mut tx).await?;
@@ -526,11 +558,25 @@ async fn submit_player(
         .transpose()?
         .unwrap_or(Status::None);
     if state.is_none() {
+        if typed {
+            return Err(Error::NotFound);
+        }
         appeals.register(&mut tx, id, actor).await?;
     }
+    // The displayed version includes changes to the typed decision itself.
+    let workflow_version = version
+        .checked_sub(revision - 1)
+        .filter(|version| *version > 0)
+        .ok_or(Error::Conflict)?;
     oteryn_db::mutation_budget(&mut tx).await?;
     let history = appeals
-        .change(&mut tx, actor, id, version, Action::Submit(message))
+        .change(
+            &mut tx,
+            actor,
+            id,
+            workflow_version,
+            Action::Submit(message),
+        )
         .await?;
     oteryn_db::mutation_budget(&mut tx).await?;
     audit::append(
@@ -542,7 +588,7 @@ async fn submit_player(
             },
             action: "support.enforcement_appeal_submitted",
             target: &id.to_string(),
-            before: json!({"status": prior.wire(), "version": version}),
+            before: json!({"status": prior.wire(), "version": workflow_version}),
             after: json!({"status": history.status.wire(), "version": history.version}),
         },
     )
