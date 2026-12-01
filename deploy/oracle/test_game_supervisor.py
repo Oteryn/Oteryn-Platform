@@ -5,6 +5,8 @@ import json
 import os
 import runpy
 import shutil
+import signal
+from contextlib import contextmanager
 from pathlib import Path
 import subprocess
 import tempfile
@@ -170,12 +172,213 @@ class CustodyTests(unittest.TestCase):
     def retained_ready(self):
         state = self.state('ready')
         state.update(node_id='01a13fcf-b7f0-793a-af1c-8b8061a587d5', revision='17')
-        baseline = dict(previous=state['previous'], world_id=state['previous'], channel_id=state['node_id'])
+        baseline = dict(previous=state['previous'], world_id=state['previous'], channel_id=state['node_id'],
+                        node_identity='oracle-test')
         (self.root / 'migration-baseline.json').write_text(json.dumps(baseline))
         with self.node.open('a') as node:
             node.write(f'\n[scope]\nworld_id = "{baseline["world_id"]}"\nchannel_id = "{baseline["channel_id"]}"\n')
         SUP.save(state)
         return state
+
+    @contextmanager
+    def controller(self, docker):
+        handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+        previous_umask = os.umask(0o077)
+        try:
+            with patch.object(SUP.os, 'geteuid', return_value=0), \
+                 patch.object(SUP.sys, 'argv', ['game-supervisor.py']), \
+                 patch.object(SUP.subprocess, 'run', side_effect=docker), \
+                 patch.object(SUP, 'copy_certificate') as copy_certificate, \
+                 patch.object(SUP.time, 'sleep'), patch.dict(SUP.os.environ):
+                yield copy_certificate
+        finally:
+            for sig, handler in handlers.items():
+                signal.signal(sig, handler)
+            os.umask(previous_umask)
+
+    def test_sigterm_after_stopped_inspection_retains_ready_cycle(self):
+        state = self.retained_ready()
+        receipt = self.root / 'current.json'
+        retained = receipt.read_bytes()
+        node = self.node.read_bytes()
+        stopped = {'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
+                   'State': {'Running': False}}
+        effects = []
+
+        def docker(args, **_):
+            if args[:2] == ['docker', 'inspect']:
+                return self.result('[{"State":{"Health":{"Status":"healthy"}}}]')
+            if args[:3] == ['docker', 'container', 'inspect']:
+                signal.raise_signal(signal.SIGTERM)
+                return self.result(json.dumps([stopped]))
+            if args[:2] == ['docker', 'compose']:
+                effects.append(args)
+            return self.result()
+
+        with self.controller(docker):
+            self.assertEqual(SUP.exit_status(), 0)
+        self.assertEqual(receipt.read_bytes(), retained)
+        self.assertEqual(self.node.read_bytes(), node)
+        self.assertEqual(effects, [])
+        self.assertFalse((self.root / 'reconciliation-required').exists())
+
+    def test_sigterm_during_database_probe_skips_remaining_startup(self):
+        state = self.retained_ready()
+        receipt = (self.root / 'current.json').read_bytes()
+        running = {'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
+                   'State': {'Running': True}}
+        inspections = []
+
+        def docker(args, **_):
+            if 'inspect' in args:
+                inspections.append(args)
+                signal.raise_signal(signal.SIGTERM)
+                if args[1] == 'inspect':
+                    return self.result('[{"State":{"Health":{"Status":"healthy"}}}]')
+                return self.result(json.dumps([running]))
+            return self.result()
+
+        with self.controller(docker) as copy_certificate:
+            # Avoid terminating the test runner if a regression leaves SIGTERM unhandled at startup.
+            signal.signal(signal.SIGTERM, lambda *_: None)
+            self.assertEqual(SUP.exit_status(), 0)
+        copy_certificate.assert_not_called()
+        self.assertEqual(len(inspections), 1)
+        self.assertEqual((self.root / 'current.json').read_bytes(), receipt)
+
+    def test_sigterm_during_retained_launch_inspection_defers_compose(self):
+        state = self.retained_ready()
+        state.update(cycle='b' * 32, phase='starting')
+        SUP.save(state)
+        launch = self.base / 'state' / state['launch']
+        launch.write_bytes(b'retained authorization')
+        receipt = self.root / 'current.json'
+        retained = receipt.read_bytes()
+        inspections = 0
+        effects = []
+
+        def docker(args, **_):
+            nonlocal inspections
+            if args[:2] == ['docker', 'inspect']:
+                return self.result('[{"State":{"Health":{"Status":"healthy"}}}]')
+            if args[:3] == ['docker', 'container', 'inspect']:
+                inspections += 1
+                if inspections == 2:
+                    signal.raise_signal(signal.SIGTERM)
+                return self.result(code=1)
+            if args[:2] == ['docker', 'compose']:
+                effects.append(args)
+            return self.result()
+
+        with self.controller(docker):
+            self.assertEqual(SUP.exit_status(), 0)
+        self.assertEqual(inspections, 2)
+        self.assertEqual(effects, [])
+        self.assertEqual(receipt.read_bytes(), retained)
+        self.assertEqual(launch.read_bytes(), b'retained authorization')
+        self.assertFalse((self.root / 'reconciliation-required').exists())
+
+    def test_sigterm_defers_durable_operation_reconcile_to_next_start(self):
+        ready = self.retained_ready()
+        receipt = self.root / 'current.json'
+        for operation, phase, action in [('authorization', 'authorizing', 'issue'),
+                                         ('assignment', 'assigning', 'replace')]:
+            with self.subTest(operation=operation):
+                SUP.STOP = False
+                state = dict(ready, phase=phase)
+                SUP.save(state)
+                retained = receipt.read_bytes()
+                commands = []
+                restarting = False
+                flag = '--file' if operation == 'authorization' else '--request'
+                running = {'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
+                           'State': {'Running': True}}
+
+                def docker(args, **_):
+                    if args[:2] == ['docker', 'inspect']:
+                        return self.result('[{"State":{"Health":{"Status":"healthy"}}}]')
+                    if args[:3] == ['docker', 'container', 'inspect']:
+                        if restarting and (phase == 'assigning' or ['up'] in commands):
+                            return self.result(json.dumps([running]))
+                        return self.result(code=1)
+                    if args[:2] == ['docker', 'logs']:
+                        return self.result(f'event=registered node_id={state["node_id"]} '
+                                           f'registration_revision={state["revision"]}\nreadiness ready=true\n')
+                    if args[:2] == ['docker', 'compose']:
+                        if 'up' in args:
+                            commands.append(['up'])
+                            return self.result()
+                        index = args.index('ops')
+                        command = args[index + 1:index + 3]
+                        commands.append(command)
+                        if command == [operation, action]:
+                            request = self.base / 'state' / args[args.index(flag) + 1]
+                            request.write_bytes(b'retained exact request')
+                            signal.raise_signal(signal.SIGTERM)
+                            return self.result(code=1)
+                        if command == [operation, 'reconcile']:
+                            request = self.base / 'state' / args[args.index(flag) + 1]
+                            self.assertEqual(request.read_bytes(), b'retained exact request')
+                    return self.result()
+
+                with self.controller(docker):
+                    status = SUP.exit_status()
+                self.assertEqual(commands, [[operation, action]])
+                self.assertEqual(status, 0)
+                self.assertEqual(receipt.read_bytes(), retained)
+                self.assertFalse((self.root / 'reconciliation-required').exists())
+
+                restarting = True
+                with patch.multiple(SUP, STOP=False), self.controller(docker), \
+                     patch.object(SUP.time, 'sleep', side_effect=SUP.request_stop):
+                    self.assertEqual(SUP.exit_status(), 0)
+                expected = [[operation, action], [operation, 'reconcile']]
+                if operation == 'authorization':
+                    expected.extend([['up'], ['assignment', 'replace']])
+                self.assertEqual(commands, expected)
+                resumed = json.loads(receipt.read_bytes())
+                self.assertEqual(resumed['cycle'], state['cycle'])
+                self.assertEqual(resumed['phase'], 'ready')
+                self.assertFalse((self.root / 'reconciliation-required').exists())
+
+    def test_sigterm_retries_stop_and_verification_under_the_lock(self):
+        state = self.retained_ready()
+        receipt = (self.root / 'current.json').read_bytes()
+        running = {'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
+                   'State': {'Running': True}}
+        stop_attempts = []
+        verifications = []
+
+        def docker(args, **kwargs):
+            if args[:2] == ['docker', 'inspect']:
+                return self.result('[{"State":{"Health":{"Status":"healthy"}}}]')
+            if args[:3] == ['docker', 'container', 'inspect']:
+                signal.raise_signal(signal.SIGTERM)
+                return self.result(json.dumps([running]))
+            with (self.root / 'lock').open('r') as contender, self.assertRaises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if args[:2] == ['docker', 'stop']:
+                stop_attempts.append(args)
+                if len(stop_attempts) == 1:
+                    return self.result(code=1)
+                running['State']['Running'] = False
+                return self.result()
+            self.assertEqual(args[:3], ['docker', 'container', 'ls'])
+            self.assertTrue(kwargs['check'])
+            verifications.append(args)
+            if len(verifications) == 1:
+                raise subprocess.CalledProcessError(1, args)
+            return self.result('game-id' if running['State']['Running'] else '')
+
+        with self.controller(docker):
+            status = SUP.exit_status()
+        self.assertEqual(len(stop_attempts), 2)
+        self.assertEqual(len(verifications), 2)
+        self.assertEqual(status, 0)
+        self.assertFalse(running['State']['Running'])
+        with (self.root / 'lock').open('r') as contender:
+            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.assertEqual((self.root / 'current.json').read_bytes(), receipt)
 
     def test_ready_cycle_survives_unconfirmed_inspection_and_recovers(self):
         state = self.retained_ready()
@@ -288,19 +491,30 @@ class CustodyTests(unittest.TestCase):
         (self.root / 'reconciliation-required').touch()
         for running in (self.result('game-id'), self.result(code=1)):
             with self.subTest(running=running):
-                def docker(args, **_):
+                now = 0
+                attempts = []
+
+                def sleep(seconds):
+                    nonlocal now
+                    now += seconds
+
+                def docker(args, *, timeout, **_):
                     with lock.open('r') as contender, self.assertRaises(BlockingIOError):
                         fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.assertLessEqual(now + timeout, SUP.SHUTDOWN_BUDGET)
+                    sleep(timeout)
+                    attempts.append(args)
                     if args[1] == 'stop':
                         return self.result(code=1)
                     if running.returncode:
                         raise subprocess.CalledProcessError(running.returncode, args)
                     return running
 
-                with patch.object(SUP.os, 'geteuid', return_value=0), \
-                     patch.object(SUP.sys, 'argv', ['game-supervisor.py']), \
-                     patch.object(SUP.subprocess, 'run', side_effect=docker):
+                with self.controller(docker), patch.object(SUP.time, 'monotonic', side_effect=lambda: now), \
+                     patch.object(SUP.time, 'sleep', side_effect=sleep):
                     self.assertEqual(SUP.exit_status(), 1)
+                self.assertGreater(len(attempts), 2)
+                self.assertEqual(now, SUP.SHUTDOWN_BUDGET)
 
         with patch.object(SUP.os, 'geteuid', return_value=0), \
              patch.object(SUP.sys, 'argv', ['game-supervisor.py']), \

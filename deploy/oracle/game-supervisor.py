@@ -25,6 +25,9 @@ CONTAINER = 'oteryn-oracle-runtime-game-1'
 INSIDE = '/srv/oteryn/game'
 REPORT = '/srv/oteryn/game-ops/report.toml'
 STOP = False
+STOP_DEADLINE = None
+# Leave time to exit before oteryn-game.service's TimeoutStopSec=90.
+SHUTDOWN_BUDGET = 85
 UUID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 STEP_WAIT_ENV = 'OTERYN_STEP_WAIT_RECEIPTS'
 
@@ -82,6 +85,7 @@ def save(state):
 
 
 def ops(state, *args):
+    check_shutdown()
     result = invoke(COMPOSE + ['run', '--rm', '-T', '--no-deps', 'ops', *args], check=False)
     # Ops prints fixed diagnostics/receipts, never credential or launch bytes.
     fd = os.open(ROOT / (state['cycle'] + '.log'),
@@ -143,8 +147,19 @@ def step_wait_receipts():
 
 
 def request_stop(*_):
-    global STOP
-    STOP = True
+    global STOP, STOP_DEADLINE
+    if not STOP:
+        STOP = True
+        STOP_DEADLINE = time.monotonic() + SHUTDOWN_BUDGET
+
+
+class ShutdownRequested(Exception):
+    pass
+
+
+def check_shutdown():
+    if STOP:
+        raise ShutdownRequested
 
 
 class RetryableStopError(RuntimeError):
@@ -152,21 +167,34 @@ class RetryableStopError(RuntimeError):
 
 
 def stop_game():
-    try:
-        subprocess.run(['docker', 'stop', '-t', '60', CONTAINER],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=75)
-    except (OSError, subprocess.SubprocessError):
-        # The stop can time out after Docker has already stopped the container.
-        pass
-    try:
-        running = subprocess.run(
-            ['docker', 'container', 'ls', '--quiet', '--filter', f'name=^/{CONTAINER}$'],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10, check=True,
-        )
-    except (OSError, subprocess.SubprocessError):
-        raise RetryableStopError('could not verify the Game container stopped') from None
-    if running.stdout.strip():
-        raise RetryableStopError('Game container is still running after stop')
+    deadline = STOP_DEADLINE if STOP else time.monotonic() + SHUTDOWN_BUDGET
+    reason = 'could not verify the Game container stopped'
+    while (remaining := deadline - time.monotonic()) > 0:
+        # Keep Docker's graceful stop period and reserve time to verify or retry.
+        if remaining > 5:
+            try:
+                subprocess.run(['docker', 'stop', '-t', '60', CONTAINER],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=min(70, remaining - 5))
+            except (OSError, subprocess.SubprocessError):
+                # The stop can time out after Docker has already stopped the container.
+                pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            running = subprocess.run(
+                ['docker', 'container', 'ls', '--quiet', '--filter', f'name=^/{CONTAINER}$'],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=min(5, remaining), check=True,
+            )
+        except (OSError, subprocess.SubprocessError):
+            reason = 'could not verify the Game container stopped'
+        else:
+            if not running.stdout.strip():
+                return
+            reason = 'Game container is still running after stop'
+        time.sleep(min(1, max(0, deadline - time.monotonic())))
+    raise RetryableStopError(reason)
 
 
 def wait_registration(state):
@@ -189,6 +217,7 @@ def wait_registration(state):
 
 
 def start(state, baseline):
+    check_shutdown()
     os.environ['OTERYN_GAME_CYCLE'] = state['cycle']
     if state['phase'] == 'authorizing':
         launch = BASE / 'state' / state['launch']
@@ -212,11 +241,14 @@ def start(state, baseline):
         state['phase'] = 'starting'
         save(state)
     if state['phase'] == 'starting':
+        check_shutdown()
         current = inspect()
         if current is None or current['Config']['Labels'].get('io.oteryn.launch-cycle') != state['cycle']:
+            check_shutdown()
             # Game reads the switch once per process, so the marker applies per incarnation.
             os.environ[STEP_WAIT_ENV] = step_wait_receipts()
             print('oracle_game_step_wait_receipts=' + os.environ[STEP_WAIT_ENV], flush=True)
+            check_shutdown()
             invoke(COMPOSE + ['up', '-d', '--no-deps', '--force-recreate', 'game'])
         if not wait_registration(state):
             return
@@ -260,15 +292,15 @@ def supervise():
     if node['scope']['world_id'] != baseline['world_id'] or node['scope']['channel_id'] != baseline['channel_id']:
         raise RuntimeError('node differs from root-owned migration scope')
     for _ in range(120):
+        check_shutdown()
         db = invoke(['docker', 'inspect', 'oteryn-oracle-game-postgres-1'], check=False)
         if db.returncode == 0 and json.loads(db.stdout)[0]['State'].get('Health', {}).get('Status') == 'healthy':
             break
         time.sleep(1)
     else:
         raise RuntimeError('Game database startup deadline exceeded')
+    check_shutdown()
     copy_certificate()
-    signal.signal(signal.SIGTERM, request_stop)
-    signal.signal(signal.SIGINT, request_stop)
     state = json.loads((ROOT / 'current.json').read_text()) if (ROOT / 'current.json').exists() else None
     while not STOP:
         try:
@@ -284,10 +316,12 @@ def supervise():
             previous = state['node_id'] if state else baseline['previous']
             cycle = uuid.uuid4().hex
             state = dict(cycle=cycle, previous=previous, launch='launch-oracle-' + cycle + '.json', phase='authorizing')
+            check_shutdown()
             save(state)
         if state['phase'] != 'ready':
             start(state, baseline)
-        time.sleep(3)
+        if not STOP:
+            time.sleep(3)
 
 
 def main():
@@ -302,8 +336,12 @@ def main():
     fd = os.open(ROOT / 'lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'r+') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        signal.signal(signal.SIGTERM, request_stop)
+        signal.signal(signal.SIGINT, request_stop)
         try:
             supervise()
+        except ShutdownRequested:
+            pass
         finally:
             # Confirm shutdown before releasing controller ownership.
             stop_game()
