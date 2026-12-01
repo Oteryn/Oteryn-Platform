@@ -802,16 +802,20 @@ impl Service {
             return Ok((Some(Outcome::Ignored), false));
         }
         let reversal = matches!(state, EventState::Refunded | EventState::Chargeback);
-        // Full reversals must also account for any previous incremental effects.
+        // Keep a first full dispute loss bound to its dispute even before credit.
+        // Existing whole-order fences retain their original settlement rules.
         let incremental = reversal
             && (effect.amount.minor_units != binding.minor_units
                 || binding.delivered
                 || sqlx::query_scalar::<_, bool>(
                     "SELECT o.receipt_id IS NOT NULL OR EXISTS (
                          SELECT FROM coin_capture_reversals WHERE order_id=o.id
-                     ) FROM coin_purchase_orders o WHERE o.id=$1",
+                     ) OR ($2 AND NOT EXISTS (
+                         SELECT FROM coin_purchase_reversals WHERE order_id=o.id
+                     )) FROM coin_purchase_orders o WHERE o.id=$1",
                 )
                 .bind(binding.order_id)
+                .bind(matches!(&effect.action, Action::Dispute(d) if d.status == "lost"))
                 .fetch_one(&mut **tx)
                 .await?);
         let coin_event = CoinEvent {

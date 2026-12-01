@@ -1037,7 +1037,12 @@ impl CoinPurchases {
             "SELECT EXISTS (
                 SELECT FROM payment_events WHERE intent_id=$1 AND provider=$2 AND state='succeeded'
              ) AND NOT EXISTS (
-                SELECT FROM coin_purchase_reversals WHERE order_id=$3
+                SELECT FROM coin_purchase_reversals f WHERE f.order_id=$3 AND NOT EXISTS (
+                    SELECT FROM coin_capture_reversals r
+                    JOIN stripe_dispute_reinstatements w USING (order_id,dispute_id)
+                    WHERE r.id=f.id AND r.order_id=f.order_id AND r.event_id=f.provider_event_id
+                      AND r.phase='lost' AND f.outcome='fenced' AND f.kind='chargeback'
+                )
              ) AND NOT EXISTS (
                 SELECT FROM stripe_pre_credit_refunds WHERE order_id=$3 AND outcome IS DISTINCT FROM 'refused'
              )",

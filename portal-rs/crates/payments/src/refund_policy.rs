@@ -835,11 +835,36 @@ async fn verified_pre_credit(
                AND NOT EXISTS (SELECT FROM invoices WHERE intent_id=i.id)
                AND NOT EXISTS (SELECT FROM wallet_operations WHERE id=i.id)
                AND NOT EXISTS (SELECT FROM wallet_purchase_lots WHERE purchase_id=o.id)
-               AND NOT EXISTS (SELECT FROM coin_purchase_reversals WHERE order_id=o.id)
-               AND NOT EXISTS (SELECT FROM coin_capture_reversals
-                               WHERE order_id=o.id AND phase IN ('refund','open','lost'))
-               AND NOT EXISTS (SELECT FROM stripe_dispute_revisions
-                               WHERE order_id=o.id AND status IN ('open','inquiry','lost'))
+               AND NOT EXISTS (
+                   SELECT FROM coin_purchase_reversals f WHERE f.order_id=o.id AND NOT EXISTS (
+                       SELECT FROM coin_capture_reversals r
+                       JOIN stripe_dispute_reinstatements w USING (order_id,dispute_id)
+                       WHERE r.id=f.id AND r.order_id=f.order_id AND r.event_id=f.provider_event_id
+                         AND r.phase='lost' AND f.outcome='fenced' AND f.kind='chargeback'
+                   )
+               )
+               AND NOT EXISTS (
+                   SELECT FROM coin_capture_reversals r WHERE r.order_id=o.id
+                     AND r.phase IN ('refund','open','lost') AND NOT EXISTS (
+                         SELECT FROM stripe_dispute_reinstatements w
+                         WHERE w.order_id=r.order_id AND w.dispute_id=r.dispute_id
+                     )
+               )
+               AND NOT EXISTS (
+                   SELECT FROM stripe_dispute_revisions d
+                   WHERE d.order_id=o.id AND d.status IN ('open','inquiry','lost') AND NOT EXISTS (
+                       SELECT FROM stripe_dispute_revisions win
+                       JOIN stripe_dispute_reinstatements w USING (order_id,dispute_id)
+                       JOIN stripe_events verified ON verified.event_id=w.event_id
+                       JOIN stripe_verified_events e ON e.environment=win.environment
+                         AND e.merchant=win.merchant AND e.event_id=win.event_id
+                         AND e.body_sha256=verified.body_sha256
+                       WHERE win.order_id=d.order_id AND win.dispute_id=d.dispute_id
+                         AND win.environment=d.environment AND win.merchant=d.merchant
+                         AND win.capture_id=d.capture_id AND win.status='won'
+                         AND win.provider_time>=d.provider_time
+                   )
+               )
          )",
     )
     .bind(order)
