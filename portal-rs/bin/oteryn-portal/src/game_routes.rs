@@ -185,6 +185,12 @@ impl Configuration {
     ) -> purchase::Settings {
         let mut settings = store_settings(&self.values, environment, true);
         settings.browser_delivery_available = self.registry.is_ok() && listener_configured;
+        settings.premium_snapshot_available = listener_configured
+            && premium_snapshot_settings(
+                &self.values,
+                self.registry.as_deref().unwrap_or_default(),
+            )
+            .enabled;
         settings
     }
 
@@ -233,6 +239,15 @@ fn store_settings(
     }
     .into();
     settings.delivery_enabled &= exchange_available;
+    settings
+}
+
+fn premium_snapshot_settings(values: &Values, bindings: &[Binding]) -> premium::http::Settings {
+    let mut settings = premium::http::Settings::from_lookup(|key| values.get(key).cloned());
+    settings.enabled = settings.valid()
+        && bindings
+            .iter()
+            .any(|binding| binding.group == premium::http::GROUP);
     settings
 }
 
@@ -464,8 +479,8 @@ impl Routes {
         );
 
         let accounts = Arc::new(loyalty::stream::http::DatabaseAccounts);
-        let mut premium_settings = premium::http::Settings::from_lookup(get);
-        premium_settings.enabled &= valid;
+        let premium_settings = premium_snapshot_settings(values, &bindings);
+        let premium_snapshot_available = premium_settings.enabled;
         let premium = premium::http::router(
             premium::repository::Ledger::new(
                 pool.clone(),
@@ -500,6 +515,7 @@ impl Routes {
         );
 
         let mut purchase_settings = store_settings.clone();
+        purchase_settings.premium_snapshot_available = premium_snapshot_available;
         purchase_settings.purchase_enabled &= qualified
             && matches!(
                 values.get("APP_ENV").map(String::as_str),

@@ -57,6 +57,8 @@ pub struct Settings {
     /// Deployment composition clears this when Game cannot receive new browser orders.
     /// It does not affect readback of a committed browser decision.
     pub browser_delivery_available: bool,
+    /// Deployment composition confirms that Game can read Premium snapshots.
+    pub premium_snapshot_available: bool,
     pub environment: String,
     pub source_authority: String,
     pub peer_identity: String,
@@ -73,6 +75,7 @@ impl Default for Settings {
             purchase_enabled: false,
             delivery_enabled: false,
             browser_delivery_available: true,
+            premium_snapshot_available: false,
             environment: String::new(),
             source_authority: String::new(),
             peer_identity: String::new(),

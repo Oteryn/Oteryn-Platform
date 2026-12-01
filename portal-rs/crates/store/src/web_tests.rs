@@ -476,17 +476,19 @@ async fn postgres_configured_purchase_flag_controls_offer_form() -> TestResult {
     .execute(&db.pool)
     .await?;
 
-    for (purchase, delivery, kinds, premium, roster) in [
-        (false, true, true, true, true),
-        (true, false, true, true, true),
-        (true, true, false, true, true),
-        (true, true, true, false, true),
-        (true, true, true, true, false),
-        (true, true, true, true, true),
+    for (purchase, delivery, kinds, premium, snapshot, roster) in [
+        (false, true, true, true, true, true),
+        (true, false, true, true, true, true),
+        (true, true, false, true, true, true),
+        (true, true, true, false, true, true),
+        (true, true, true, true, false, true),
+        (true, true, true, true, true, false),
+        (true, true, true, true, true, true),
     ] {
         let settings = crate::purchase::Settings {
             purchase_enabled: purchase,
             delivery_enabled: delivery,
+            premium_snapshot_available: snapshot,
             environment: "testing".into(),
             source_authority: "shop-test".into(),
             peer_identity: "shop-test-peer".into(),
@@ -502,7 +504,7 @@ async fn postgres_configured_purchase_flag_controls_offer_form() -> TestResult {
                 "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.test".into()),
                 _ => None,
             });
-        let offered = purchase && delivery && kinds && premium && roster;
+        let offered = purchase && delivery && kinds && premium && snapshot && roster;
         for lang in ["en", "pl"] {
             let response = app
                 .clone()

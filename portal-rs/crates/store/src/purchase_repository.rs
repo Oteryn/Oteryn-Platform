@@ -114,7 +114,14 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
     pub(crate) fn unit_kinds_enabled(&self, offer: &crate::catalog::Offer) -> bool {
         offer.units.iter().all(|unit| {
             self.settings.enabled_unit_kinds.contains(&unit.unit_kind)
-                && (unit.unit_kind != "PREMIUM_TIME" || self.premium.enabled())
+                && match unit.unit_kind.as_str() {
+                    "ITEM" => true,
+                    "PREMIUM_TIME" => {
+                        self.settings.premium_snapshot_available && self.premium.enabled()
+                    }
+                    // Cosmetic grants have no Game-facing entitlement reader yet.
+                    _ => false,
+                }
         })
     }
 
@@ -370,9 +377,12 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         {
             return Err(Error::Unavailable.into());
         }
-        // A retired catalog can replay an exact decision. Only the selected
-        // capability may authorize a first decision.
+        // The wire switch and active capability control first effects. A
+        // committed decision above still requires its exact authenticated proof.
         if native.is_some() {
+            if !self.native_wire {
+                return Err(Error::Unavailable.into());
+            }
             self.settings
                 .selected_v2()
                 .ok_or(Error::Unavailable)?
@@ -457,7 +467,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         if !offer.purchasable || offer.units.is_empty() {
             return finish(tx, request, raw, "OFFER_UNAVAILABLE", vec![]).await;
         }
-        // Only explicit unit-kind flags authorize a purchase; an import alone does not.
+        // Require the deployment flag and usable fulfilment for every unit in the offer.
         if !self.unit_kinds_enabled(&offer) {
             return finish(tx, request, raw, "PURCHASE_DISABLED", vec![]).await;
         }

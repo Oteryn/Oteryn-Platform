@@ -2561,6 +2561,7 @@ async fn postgres_signed_pending_loss_blocks_premium_time_and_own_use_reservatio
         purchase::Settings {
             purchase_enabled: true,
             delivery_enabled: true,
+            premium_snapshot_available: true,
             environment: "testing".into(),
             source_authority: "stripe-test".into(),
             peer_identity: "stripe-test-peer".into(),
