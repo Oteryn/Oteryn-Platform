@@ -133,12 +133,16 @@ fn localized_pages_escape_notes() -> TestResult {
             std::fs::write(format!("{directory}/note-{}.html", locale.code()), &html)?;
         }
         let report = build(id(1), Week::new(START, NOW)?, snapshot(id(1)))?;
-        assert!(!render::weekly(locale, &report, "token", false)?.contains("604800"));
+        let enabled = render::weekly(locale, &report, "token", true, false)?;
+        assert!(!enabled.contains("604800"));
+        assert!(enabled.contains(&render::message(locale, "optin")?));
+        let subscribed = render::weekly(locale, &report, "token", false, true)?;
+        assert!(subscribed.contains(&render::message(locale, "optout")?));
+        assert!(!subscribed.contains(&render::message(locale, "optin")?));
+        let unsubscribed = render::weekly(locale, &report, "token", false, false)?;
+        assert!(!unsubscribed.contains("reports/email"));
         if let Ok(directory) = std::env::var("PORTAL_REPORTS_RENDER_DIR") {
-            std::fs::write(
-                format!("{directory}/week-{}.html", locale.code()),
-                render::weekly(locale, &report, "token", false)?,
-            )?;
+            std::fs::write(format!("{directory}/week-{}.html", locale.code()), enabled)?;
         }
     }
     Ok(())
@@ -805,6 +809,69 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
             assert!(body.contains(expected));
         }
     }
+    sqlx::query(
+        "INSERT INTO account_notification_prefs(account_id,category,email_enabled)
+         VALUES($1,'news',true)",
+    )
+    .bind(id(1))
+    .execute(&db.pool)
+    .await?;
+    let email_app = http::configured_router_from(db.pool.clone(), |key| match key {
+        "OTERYN_JOURNAL_REPORTS_ENABLED" => Some("true".into()),
+        "PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY" => Some("game.test".into()),
+        weekly::DELIVERY_MODE_ENV => Some("smtp".into()),
+        _ => None,
+    });
+    let (preferences, _) = db.service();
+    let csrf = format!("_csrf={}", "c".repeat(64));
+    let opt_in = format!("{csrf}&enabled=true");
+    for lang in ["pl", "en"] {
+        let page = report.replacen("/en/", &format!("/{lang}/"), 1);
+        let path = format!("/{lang}/account/journal/reports/email");
+        let (status, body) = journal_request(&app, &page, "a", None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains("reports/email"));
+        assert_eq!(
+            journal_request(&app, &path, "a", Some(&opt_in)).await?.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(!preferences.email_enabled(id(1)).await?);
+
+        let (status, body) = journal_request(&email_app, &page, "a", None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("name=\"enabled\""));
+        for (input, expected) in [
+            ("_csrf=wrong&enabled=true", StatusCode::FORBIDDEN),
+            (
+                &format!("{csrf}&enabled=invalid"),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (opt_in.as_str(), StatusCode::NO_CONTENT),
+        ] {
+            assert_eq!(
+                journal_request(&email_app, &path, "a", Some(input))
+                    .await?
+                    .0,
+                expected
+            );
+            assert_eq!(
+                preferences.email_enabled(id(1)).await?,
+                expected == StatusCode::NO_CONTENT
+            );
+        }
+
+        let (status, body) = journal_request(&app, &page, "a", None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("reports/email"));
+        assert!(!body.contains("name=\"enabled\""));
+        assert!(preferences.email_enabled(id(1)).await?);
+        assert_eq!(
+            journal_request(&app, &path, "a", Some(&csrf)).await?.0,
+            StatusCode::NO_CONTENT
+        );
+        assert!(!preferences.email_enabled(id(1)).await?);
+    }
+
     let (status, foreign) =
         journal_request(&app, &format!("{report}&format=json"), "b", None).await?;
     assert_ne!(status, StatusCode::OK);
