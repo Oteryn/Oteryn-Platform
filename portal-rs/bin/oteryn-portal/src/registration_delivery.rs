@@ -10,6 +10,8 @@ use oteryn_identity::{reset::DeliveryKey, verify::token_hash};
 use sqlx::PgPool;
 use std::sync::Arc;
 
+pub(crate) const STAFF_INVITE_ROLLBACK_JOB: &str = "cleanup.staff-invite-rollback";
+
 struct Mailer {
     pool: PgPool,
     smtp: AsyncSmtpTransport<Tokio1Executor>,
@@ -189,7 +191,7 @@ pub fn register(registry: &mut Registry, pool: PgPool) -> Result<(), Box<dyn std
             key,
         });
         registry.register(staff_invites::MAIL_KIND, invite_mailer.clone())?;
-        registry.cleanup("cleanup.staff-invite-rollback", 60, invite_mailer)?;
+        registry.cleanup(STAFF_INVITE_ROLLBACK_JOB, 60, invite_mailer)?;
     }
     registry.register("email.verify", mailer.clone())?;
     if InvitationKey::configured().is_some() {

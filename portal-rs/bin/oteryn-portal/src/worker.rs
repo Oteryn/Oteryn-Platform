@@ -272,9 +272,12 @@ pub struct Registry {
 impl Default for Registry {
     fn default() -> Self {
         Self {
-            // Keep this producer's mail on rollback builds without an invite
-            // consumer. Registering the consumer re-enables claims for the kind.
-            disabled: vec!["email.staff-invite".into()],
+            // Keep invite jobs pending on workers without their handlers.
+            // Registering a handler re-enables claims for its kind.
+            disabled: vec![
+                oteryn_admin::staff_invites::MAIL_KIND.into(),
+                crate::registration_delivery::STAFF_INVITE_ROLLBACK_JOB.into(),
+            ],
             handlers: BTreeMap::new(),
             schedules: BTreeMap::new(),
             execution_budget: Duration::from_secs(30),
