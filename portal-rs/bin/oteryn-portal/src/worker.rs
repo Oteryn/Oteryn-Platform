@@ -887,7 +887,6 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         "email.verify",
         "email.account_exists",
         oteryn_admin::rbac::staff::MAIL_JOB,
-        oteryn_admin::staff_invites::MAIL_KIND,
         oteryn_notify::EMAIL_JOB,
         "operations.refresh-statistics",
         money_events::SCAN_JOB,

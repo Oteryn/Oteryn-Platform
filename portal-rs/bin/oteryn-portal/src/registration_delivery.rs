@@ -1,6 +1,6 @@
 //! Delivery of registration verification jobs through the existing outbox worker.
 //! Delivery is at least once: a crash after SMTP acceptance and before outbox acknowledgement can resend the message.
-use crate::worker::{DeliveryFuture, DeliveryOutcome, Handler, HandlerFuture, Registry};
+use crate::worker::{Cleanup, DeliveryFuture, DeliveryOutcome, Handler, HandlerFuture, Registry};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor, message::SinglePart};
 use oteryn_admin::{
     rbac::staff::{self, InvitationKey},
@@ -161,6 +161,17 @@ impl Handler for StaffInviteMailer {
     }
 }
 
+impl Cleanup for StaffInviteMailer {
+    fn clean(&self) -> HandlerFuture<'_> {
+        Box::pin(async move {
+            staff_invites::recover_rollback_mail(&self.mailer.pool, &self.key)
+                .await
+                .map(|_| ())
+                .map_err(|_| "staff invite rollback recovery failed".into())
+        })
+    }
+}
+
 pub fn register(registry: &mut Registry, pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
     let Some(MailTransport { smtp, from, origin }) = mail_transport()? else {
         return Ok(());
@@ -173,13 +184,12 @@ pub fn register(registry: &mut Registry, pool: PgPool) -> Result<(), Box<dyn std
     });
     let panel_enabled = std::env::var("OTERYN_ADMIN_PANEL").as_deref() == Ok("true");
     if let Some(key) = staff_invite_key_from(panel_enabled, true, invite_key_env) {
-        registry.register(
-            staff_invites::MAIL_KIND,
-            Arc::new(StaffInviteMailer {
-                mailer: mailer.clone(),
-                key,
-            }),
-        )?;
+        let invite_mailer = Arc::new(StaffInviteMailer {
+            mailer: mailer.clone(),
+            key,
+        });
+        registry.register(staff_invites::MAIL_KIND, invite_mailer.clone())?;
+        registry.cleanup("cleanup.staff-invite-rollback", 60, invite_mailer)?;
     }
     registry.register("email.verify", mailer.clone())?;
     if InvitationKey::configured().is_some() {

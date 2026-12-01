@@ -403,6 +403,137 @@ async fn expired_revoked_and_wrong_account_are_refused() -> TestResult {
 }
 
 #[tokio::test]
+async fn rollback_mail_recovers_only_live_matching_invites() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let f = Fixture::open().await?;
+    let pool = &f.invites.pool;
+    let (live, original_token) = f.create().await?;
+    let (revoked, _) = f.create().await?;
+    let (expired, _) = f.create().await?;
+    let (wrong_token, _) = f.create().await?;
+    let (different_error, _) = f.create().await?;
+    let platform: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='platform_admin'")
+        .fetch_one(pool)
+        .await?;
+    let privileged = f
+        .invites
+        .create(
+            f.inviter,
+            &f.key,
+            "recipient@example.invalid",
+            vec![platform],
+            "en",
+            request(Uuid::now_v7()),
+        )
+        .await?;
+
+    let mut tx = pool.begin().await?;
+    let unrelated = oteryn_db::outbox::enqueue(
+        &mut tx,
+        "email.unrelated",
+        "{}",
+        &live.to_string(),
+        OffsetDateTime::now_utc(),
+        5,
+    )
+    .await?;
+    tx.commit().await?;
+    sqlx::query("UPDATE outbox SET run_after=clock_timestamp()")
+        .execute(pool)
+        .await?;
+    let rollback_claims = oteryn_db::outbox::claim(pool, 16, 60).await?;
+    assert_eq!(rollback_claims.len(), 7);
+    for job in &rollback_claims {
+        let error = if job.kind == MAIL_KIND
+            && serde_json::from_str::<Delivery>(&job.payload)?.invite == different_error
+        {
+            "staff invite delivery failed"
+        } else {
+            "unknown job kind: email.staff-invite"
+        };
+        assert!(oteryn_db::outbox::finish(pool, job, Some(error), true).await?);
+    }
+    assert!(oteryn_db::outbox::claim(pool, 16, 60).await?.is_empty());
+
+    f.invites.revoke(f.inviter, revoked, REASON).await?;
+    sqlx::query("UPDATE staff_invites SET created_at=now()-interval '49 hours',expires_at=now()-interval '1 hour' WHERE id=$1")
+        .bind(expired)
+        .execute(pool)
+        .await?;
+    // A valid ciphertext for a different token must not revive the job.
+    sqlx::query("UPDATE outbox SET payload=$2::text::jsonb WHERE kind=$1 AND idempotency_key=$3")
+        .bind(MAIL_KIND)
+        .bind(json!({"invite":wrong_token,"ciphertext":f.key.seal(&original_token)?}).to_string())
+        .bind(wrong_token.to_string())
+        .execute(pool)
+        .await?;
+
+    let (left, right) = tokio::join!(
+        recover_rollback_mail(pool, &f.key),
+        recover_rollback_mail(pool, &f.key)
+    );
+    assert_eq!(left? + right?, 2);
+    assert_eq!(recover_rollback_mail(pool, &f.key).await?, 0);
+    for invite in [revoked, expired, wrong_token, different_error] {
+        let state: String =
+            sqlx::query_scalar("SELECT state FROM outbox WHERE kind=$1 AND idempotency_key=$2")
+                .bind(MAIL_KIND)
+                .bind(invite.to_string())
+                .fetch_one(pool)
+                .await?;
+        assert_eq!(state, "dead", "{invite}");
+    }
+    let unrelated_state: String = sqlx::query_scalar("SELECT state FROM outbox WHERE id=$1")
+        .bind(unrelated)
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(unrelated_state, "dead");
+
+    let claimed = oteryn_db::outbox::claim(pool, 16, 60).await?;
+    assert_eq!(claimed.len(), 2);
+    for job in &claimed {
+        let invite = serde_json::from_str::<Delivery>(&job.payload)?.invite;
+        let (idempotency_key, last_error): (String, Option<String>) =
+            sqlx::query_as("SELECT idempotency_key,last_error FROM outbox WHERE id=$1")
+                .bind(job.id)
+                .fetch_one(pool)
+                .await?;
+        assert_eq!(idempotency_key, invite.to_string());
+        assert_eq!(last_error, None);
+        let old = rollback_claims
+            .iter()
+            .find(|old| old.id == job.id)
+            .ok_or("job ID changed")?;
+        assert_eq!(old.payload, job.payload);
+        assert_eq!(job.attempts, old.attempts + 1);
+        assert!(!oteryn_db::outbox::finish(pool, old, None, false).await?);
+        match delivery(pool, &f.key, &job.payload).await? {
+            DeliveryDecision::Send { token, .. } => {
+                assert_eq!(invite, live);
+                assert_eq!(token, original_token);
+            }
+            DeliveryDecision::AwaitingApproval => assert_eq!(invite, privileged),
+            decision => return Err(format!("unexpected delivery decision: {decision:?}").into()),
+        }
+    }
+    sqlx::query("DELETE FROM account_roles WHERE account_id=$1 AND role_id=$2")
+        .bind(f.inviter.account)
+        .bind(f.role)
+        .execute(pool)
+        .await?;
+    let live_payload = &claimed
+        .iter()
+        .find(|job| job.payload.contains(&live.to_string()))
+        .ok_or("expected recovered live mail")?
+        .payload;
+    assert!(matches!(
+        delivery(pool, &f.key, live_payload).await?,
+        DeliveryDecision::AwaitingIssuerAuthority
+    ));
+    f.close().await
+}
+
+#[tokio::test]
 async fn privileged_invite_requires_independent_current_authority() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let f = Fixture::open().await?;
