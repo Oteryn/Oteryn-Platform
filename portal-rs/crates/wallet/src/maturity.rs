@@ -232,6 +232,8 @@ pub async fn purchase_trust_in(
                          SELECT 1 FROM wallet_lot_allocations allocation
                          JOIN wallet_operations refund ON refund.id=allocation.operation_id
                          JOIN audit_log payout ON payout.request_id=refund.id
+                            AND payout.target=l.purchase_id::text
+                            AND NOT (payout.after @> '{\"pre_credit\":true}'::jsonb)
                             AND payout.action='coin_purchase.refund_dispatched'
                          WHERE allocation.purchase_id=l.purchase_id
                            AND refund.reference_id=l.purchase_id

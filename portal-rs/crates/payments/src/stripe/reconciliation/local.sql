@@ -26,6 +26,7 @@ WITH captures AS NOT MATERIALIZED (
                      + COALESCE((a.after->>'prior_capture_refunded_minor')::bigint, 0))
          FROM audit_log a JOIN wallet_operations w ON w.id = a.request_id
          WHERE w.reference_id = c.order_id AND w.reason = 'coin-purchase-refund'
+           AND a.target = c.order_id::text AND NOT (a.after @> '{"pre_credit":true}'::jsonb)
            AND a.action = 'coin_purchase.refund_dispatched')
     ) AS amount
     FROM refund_orders r JOIN captures c USING (order_id)
