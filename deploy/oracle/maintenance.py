@@ -6,6 +6,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
+import sys
 import tempfile
 import time
 from zoneinfo import ZoneInfo
@@ -22,6 +23,22 @@ BACKUP_TIMEOUT = 300
 RESTORE_TIMEOUT = 600
 START_TIMEOUT = 60
 ARCHIVE_TIMEOUT = 120
+
+
+def check_worker_rollback_environment(compose, service):
+    # Inspect the resolved service environment, including env_file and overrides.
+    # Image rollback uses these same host settings with the predecessor binary.
+    try:
+        config = subprocess.check_output(compose + ['config', '--format', 'json', service],
+                                         stderr=subprocess.PIPE, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        raise ValueError('Could not resolve the retained worker environment') from None
+    environment = json.loads(config)['services'][service].get('environment', {})
+    if (environment.get('OTERYN_ACCOUNT_EMAIL_CHANGE') == 'true'
+            and not (environment.get('OTERYN_SMTP_FROM') or '').strip()):
+        raise ValueError('Set OTERYN_SMTP_FROM in the retained worker environment '
+                         'before deploying with OTERYN_ACCOUNT_EMAIL_CHANGE=true')
+
 
 # Work on the same filesystem as PGDATA. The verified plain backup includes
 # the WAL needed to recover to the cut without depending on an archive server.
@@ -257,3 +274,10 @@ class PostgresRestorePoint:
                 return
             time.sleep(1)
         raise ValueError('restored Portal PostgreSQL history and WAL did not archive')
+
+
+if __name__ == '__main__':
+    try:
+        check_worker_rollback_environment(sys.argv[2:], sys.argv[1])
+    except ValueError as error:
+        sys.exit(str(error))

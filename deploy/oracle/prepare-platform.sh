@@ -18,6 +18,7 @@ bash "$SOURCE/deploy/oracle/prepare-platform-witness.sh"
 docker network inspect oteryn-oracle_private >/dev/null
 compose=(docker compose --env-file "$ROOT/platform.env" -f "$SOURCE/deploy/oracle/public-platform.compose.yml")
 "${compose[@]}" config --quiet
+python3 "$SOURCE/deploy/oracle/maintenance.py" worker "${compose[@]}"
 # The worker uses the application environment and a dynamic IP.
 installed=$("${compose[@]}" ps --all --quiet platform)
 preflight=check-signup-legal-upgrade

@@ -3,6 +3,7 @@ import json
 import os
 import re
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -11,6 +12,73 @@ WORKFLOW = Path(__file__).resolve().parents[2] / '.github/workflows/oracle-opera
 
 
 class RunnerBoundary(unittest.TestCase):
+    def test_manual_platform_retains_worker_sender_for_image_rollback(self):
+        checkout = Path(__file__).resolve().parents[2]
+        oracle = checkout / 'deploy/oracle'
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / 'source'
+            (source / 'portal-rs').mkdir(parents=True)
+            (source / 'portal-rs/Dockerfile').touch()
+            fixture = source / 'deploy/oracle'
+            fixture.mkdir(parents=True)
+            shutil.copyfile(oracle / 'maintenance.py', fixture / 'maintenance.py')
+            (fixture / 'prepare-platform-witness.sh').touch()
+            composition = (oracle / 'public-platform.compose.yml').read_text()
+            (fixture / 'public-platform.compose.yml').write_text(composition.replace('/opt/oteryn-oracle', str(root)))
+            script = (oracle / 'prepare-platform.sh').read_text()
+            # Substitute only the host paths and root identity for this disposable fixture.
+            script = script.replace('ROOT=/opt/oteryn-oracle', f'ROOT={root}')
+            script = script.replace('$EUID == 0', '$EUID == ' + str(os.geteuid()))
+            script = script.replace("== '0 600'", f"== '{os.geteuid()} 600'")
+            private = root / 'platform-secrets'
+            private.mkdir()
+            for name in ('gateway-token', 'gateway-token.sha256'):
+                (private / name).touch()
+            (root / 'platform-migrate.env').touch(mode=0o600)
+            app_env = root / 'platform.env'
+            app_env.touch(mode=0o600)
+            commands = root / 'compose-commands'
+            real_docker = shutil.which('docker')
+            docker = root / 'docker'
+            docker.write_text('''#!/bin/bash
+printf '%s\n' "$*" >> "$COMPOSE_COMMANDS"
+if [[ $1 == compose && " $* " == *" config "* ]]; then
+    exec "$REAL_DOCKER" "$@"
+fi
+''')
+            docker.chmod(0o700)
+            environment = dict(os.environ, PATH=f'{root}:{os.environ["PATH"]}',
+                               COMPOSE_COMMANDS=str(commands), REAL_DOCKER=real_docker,
+                               PLATFORM_IMAGE='platform:fixture', GATEWAY_IMAGE='gateway:fixture')
+            for enabled, sender, succeeds in [('true', '', False), ('true', ' ', False),
+                                              ('true', 'security@example.invalid', True), ('false', '', True)]:
+                with self.subTest(enabled=enabled, sender=sender):
+                    settings = f'OTERYN_ACCOUNT_EMAIL_CHANGE={enabled}\nOTERYN_MAIL_FROM=portal@example.invalid\n'
+                    if sender:
+                        settings += f'OTERYN_SMTP_FROM="{sender}"\n'
+                    app_env.write_text(settings)
+                    commands.write_text('')
+                    result = subprocess.run(['bash', '-c', script, 'prepare-platform.sh', str(source)],
+                                            capture_output=True, text=True, env=environment)
+                    self.assertEqual(result.returncode == 0, succeeds, result.stderr)
+                    calls = commands.read_text()
+                    self.assertEqual('stop platform worker' in calls, succeeds)
+                    self.assertEqual('up -d --no-deps platform worker gateway' in calls, succeeds)
+                    self.assertEqual(app_env.read_text(), settings)
+                    if not succeeds:
+                        self.assertIn('OTERYN_SMTP_FROM', result.stderr)
+                        self.assertNotIn('portal@example.invalid', result.stderr)
+                        continue
+                    restored = subprocess.check_output(
+                        [real_docker, 'compose', '--env-file', str(app_env),
+                         '-f', str(fixture / 'public-platform.compose.yml'),
+                         'config', '--format', 'json', 'worker'],
+                        env=dict(environment, PLATFORM_IMAGE='platform:predecessor'), text=True)
+                    worker = json.loads(restored)['services']['worker']
+                    self.assertEqual(worker['image'], 'platform:predecessor')
+                    self.assertEqual(worker['environment'].get('OTERYN_SMTP_FROM', ''), sender)
+
     def test_manual_platform_preflight_precedes_writer_stop(self):
         script = Path(__file__).with_name('prepare-platform.sh').read_text().splitlines()
         config = script.index('"${compose[@]}" config --quiet')

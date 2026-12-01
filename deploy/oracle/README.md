@@ -658,6 +658,15 @@ restore on representative data. Verify these host prerequisites.
   consume. The restore point rewinds PostgreSQL. Any effects already accepted
   by SMTP, payment providers or Game require their own reconciliation.
 
+Before deploying with `OTERYN_ACCOUNT_EMAIL_CHANGE=true`, set a valid
+`OTERYN_SMTP_FROM` in the retained worker environment. Use the same address as
+`OTERYN_MAIL_FROM` to keep the portal sender, or retain a dedicated security
+mail sender. The runner checks the effective Compose worker environment before
+stopping services. Coordinate changes to the retained worker environment under
+`state/actions/deployment.lock` and keep the setting in place for as long as
+the predecessor may be restored. During manual recovery, verify the setting
+before recreating an enabled predecessor worker.
+
 The runner writes a private pending journal and saves the live Compose and
 gateway files before setting the edge marker. It stops and verifies serve,
 worker and gateway before taking a physical base backup with streamed WAL.
@@ -866,7 +875,10 @@ all it starts and keeps verification jobs queued as a disabled consumer. In both
 cases serve refuses registration POSTs with 503 until restarted with valid delivery
 configuration. Existing queued verification jobs remain untouched during that
 configuration failure. Configure enabled reset/email-change/referral/Bazaar
-consumers' additional settings before starting the worker.
+consumers' additional settings before starting the worker. When email change
+is enabled, `prepare-platform.sh` also requires `OTERYN_SMTP_FROM` in
+`platform.env` so an image rollback can restart predecessors that require it.
+Keep it in `platform.env` while those images remain eligible for rollback.
 
 The gateway also trusts only Caddy at `172.18.0.10`, and receives the same single
 resolved client address header. Native login/recovery and browser account/source

@@ -234,10 +234,18 @@ class LivePortalDeployment(unittest.TestCase):
         return portal, state
 
     def deploy(self, portal, state, *, fail=None, reauthorize=None, ready=None, probe=None,
-               fail_backup=False, fail_restore=False, fail_activation=False, leftover='', through_main=False):
+               fail_backup=False, fail_restore=False, fail_activation=False, leftover='', through_main=False,
+               worker_environment=False):
         calls = []
         running = True
         compose = ['docker', 'compose', '-p', 'oteryn-portal', '-f', str(portal / 'compose.yml')]
+        config_args = compose + ['config', '--format', 'json', 'portal-worker']
+        check_output = subprocess.check_output
+
+        def compose_config(args, **kwargs):
+            calls.append((args, kwargs))
+            self.assertEqual(args, config_args)
+            return check_output(args, **kwargs) if worker_environment else '{"services":{"portal-worker":{}}}'
 
         def command(args, **kwargs):
             nonlocal running
@@ -246,6 +254,12 @@ class LivePortalDeployment(unittest.TestCase):
                 if 'stop' in args:
                     running = False
                 if 'up' in args:
+                    if worker_environment and args[-len(deploy.PORTAL_APPS):] == list(deploy.PORTAL_APPS):
+                        worker = json.loads(check_output(config_args, text=True))['services']['portal-worker']
+                        self.assertEqual(worker['image'], 'oteryn-portal:0123abcd-arm64')
+                        settings = worker['environment']
+                        if settings['OTERYN_ACCOUNT_EMAIL_CHANGE'] == 'true':
+                            self.assertEqual(settings['OTERYN_SMTP_FROM'], 'security@example.invalid')
                     running = True
             if fail and args[-len(fail):] == fail:
                 raise subprocess.CalledProcessError(1, args)
@@ -280,6 +294,7 @@ class LivePortalDeployment(unittest.TestCase):
         database.restore.side_effect = restore
         with patch.object(deploy, 'PORTAL', portal), patch.object(deploy, 'STATE', state), \
              patch.object(deploy, 'run', side_effect=command), \
+             patch.object(deploy.maintenance.subprocess, 'check_output', side_effect=compose_config), \
              patch.object(deploy, 'inspect', side_effect=container), \
              patch.object(deploy, 'inspect_platform', side_effect=lambda kind, name, deadline: container(name)), \
              patch.object(deploy, 'inspect_image', side_effect=lambda tag: image if tag == deploy.portal_image(self.sha)
@@ -319,6 +334,39 @@ class LivePortalDeployment(unittest.TestCase):
 
     def up(self, compose, *roles):
         return compose + ['up', '-d', '--no-deps', '--no-build', '--pull', 'never', *roles]
+
+    def test_release_refuses_fallback_only_worker_before_predecessor_is_stopped(self):
+        for override in ('', 'OTERYN_SMTP_FROM=" "\n'):
+            with self.subTest(override=override), tempfile.TemporaryDirectory() as temporary:
+                portal, state = self.host(temporary)
+                (portal / 'portal.env').write_text('OTERYN_ACCOUNT_EMAIL_CHANGE=true\n'
+                                                   'OTERYN_MAIL_FROM=portal@example.invalid\n' + override)
+                with self.assertRaisesRegex(ValueError, 'OTERYN_SMTP_FROM') as raised:
+                    self.deploy(portal, state, through_main=True, worker_environment=True)
+                self.assertFalse(any(args == ['edge', True] or 'stop' in args or 'up' in args
+                                     for args, _ in raised.exception.calls))
+                self.assertEqual((portal / 'compose.yml').read_text(), LIVE_COMPOSE)
+                self.assertFalse((state / 'platform-pending.json').exists())
+
+    def test_image_rollback_recreates_worker_with_retained_sender_when_enabled(self):
+        for enabled in ('true', 'false'):
+            with self.subTest(enabled=enabled), tempfile.TemporaryDirectory() as temporary:
+                portal, state = self.host(temporary)
+                settings = f'OTERYN_ACCOUNT_EMAIL_CHANGE={enabled}\nOTERYN_MAIL_FROM=portal@example.invalid\n'
+                if enabled == 'true':
+                    settings += 'OTERYN_SMTP_FROM=security@example.invalid\n'
+                env_file = portal / 'portal.env'
+                env_file.write_text(settings)
+                with self.assertRaises(subprocess.CalledProcessError) as raised:
+                    self.deploy(portal, state, fail=['never', 'portal-worker'], worker_environment=True)
+                calls = [args for args, _ in raised.exception.calls]
+                self.assertIn(['config', '--format', 'json', 'portal-worker'],
+                              [args[-4:] for args in calls[:calls.index(['edge', True])]])
+                self.assertIn(['restore', self.sha + '-platform.base.tar'], calls)
+                self.assertEqual(calls[-2:], [['ready', 'old-id'], ['edge', False]])
+                self.assertEqual(env_file.read_text(), settings)
+                self.assertEqual(json.loads((state / 'platform-pending.json').read_text())['phase'],
+                                 'rolled_back')
 
     def test_release_rewrites_both_image_lines_then_migrates_and_starts_the_roles(self):
         with tempfile.TemporaryDirectory() as temporary:

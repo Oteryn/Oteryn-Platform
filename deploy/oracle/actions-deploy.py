@@ -499,6 +499,7 @@ def platform_deploy(directory, sha, run_id, attempt):
         run(current + ['-f', str(override)] + signup_check, timeout=120)
 
     maintenance.await_window()
+    maintenance.check_worker_rollback_environment(current, 'portal-worker')
     maintenance.edge_preflight(run)
     database = maintenance.PostgresRestorePoint(inspect(PORTAL_CONTAINERS['portal-pg']))
     database.preflight(run, require_archive=True)
