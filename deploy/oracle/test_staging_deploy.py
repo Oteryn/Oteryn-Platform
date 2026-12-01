@@ -11,6 +11,7 @@ from contextlib import nullcontext
 import stat
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest.mock import DEFAULT, Mock, call, patch
 
@@ -34,6 +35,38 @@ class StagingDeploy(unittest.TestCase):
         staging_root = patch.object(self.staging, 'ROOT', self.root)
         staging_root.start()
         self.addCleanup(staging_root.stop)
+
+    def cli(self, argv, capture=False, *, ssh=False):
+        with patch.object(self.staging.os, 'geteuid', return_value=0), \
+                patch.dict(os.environ, {'OTERYN_STAGING_SSH': '1' if ssh else '0'}), \
+                patch('sys.stdout', new=io.StringIO()) as output:
+            code = self.staging.main(argv)
+        return subprocess.CompletedProcess(argv, code, stdout=output.getvalue())
+
+    def worker_boundaries(self):
+        return patch.multiple(
+            self.staging, qualify=DEFAULT, production_idle=DEFAULT, source=DEFAULT,
+            build_context=DEFAULT, require_capacity=DEFAULT, build=DEFAULT, git=DEFAULT,
+            replace_stack=DEFAULT, test_accounts=DEFAULT,
+        )
+
+    def run_worker(self, *options, sha=SHA, ssh=False):
+        # Queue through main, including a real fork, detach and inherited flock.
+        child = []
+        fork = os.fork
+
+        def track_child():
+            pid = fork()
+            if pid:
+                child.append(pid)
+            return pid
+
+        with patch.object(self.staging.os, 'fork', side_effect=track_child):
+            result = self.cli(['deploy', sha, *options], ssh=ssh)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(len(child), 1)
+        _, status = os.waitpid(child[0], 0)
+        return result, os.waitstatus_to_exitcode(status)
 
     def test_cli_rejects_bad_inputs_before_host_access(self):
         staging = self.staging
@@ -110,15 +143,19 @@ class StagingDeploy(unittest.TestCase):
             staging.write(directory.parent / name, SHA + '\n')
 
         def cli(argv, capture=False):
+            if argv[0] == 'deploy':
+                queued, exit_code = self.run_worker(*argv[2:], sha=argv[1], ssh=True)
+                self.assertEqual(exit_code, 0)
+                return queued
             with patch('sys.stdout', new=io.StringIO()) as output:
                 return subprocess.CompletedProcess(argv, staging.main(argv), stdout=output.getvalue())
 
         command = {'SSH_ORIGINAL_COMMAND': f'deploy {other} --deploy-only'}
         with patch.object(adapter, 'cli', side_effect=cli), \
-                patch.object(staging.os, 'geteuid', return_value=0), \
-                patch.object(staging.os, 'fork', return_value=123) as fork, \
-                patch.object(staging, 'production_idle') as idle:
-            with staging.qualification_lock(), patch('sys.stderr', new=io.StringIO()):
+                patch.object(staging.os, 'geteuid', return_value=0):
+            with staging.qualification_lock(), patch('sys.stderr', new=io.StringIO()), \
+                    patch.object(staging.os, 'fork') as fork, \
+                    patch.object(staging, 'production_idle') as idle:
                 self.assertEqual(cli(['status']).returncode, 2)
                 self.assertEqual(adapter.main(command), 75)
                 fork.assert_not_called()
@@ -127,13 +164,13 @@ class StagingDeploy(unittest.TestCase):
             status = cli(['status'])
             self.assertEqual(status.returncode, 1)
             self.assertEqual(json.loads(status.stdout.splitlines()[1]),
-                             {'sha': SHA, 'phase': 'interrupted'})
+                             {'sha': SHA, 'phase': 'failed', 'reason': 'interrupted'})
             logs = cli(['logs', SHA])
             self.assertEqual(logs.returncode, 1)
             self.assertEqual(logs.stdout, 'running Playwright\ninterrupted\n')
-            self.assertEqual(adapter.main(command), 0)
+            with self.worker_boundaries(), patch('sys.stdout', new=io.StringIO()):
+                self.assertEqual(adapter.main(command), 0)
             self.assertEqual(staging.pointer('latest'), other)
-            fork.assert_called_once_with()
 
     def test_logs_reconcile_abandoned_run_during_other_qualification(self):
         staging = self.staging
@@ -149,6 +186,270 @@ class StagingDeploy(unittest.TestCase):
             self.assertEqual(staging.observe('logs', SHA), 1)
             self.assertEqual(output.getvalue(), 'queued\ninterrupted\n')
             self.assertEqual(staging.observe('status', other), 2)
+
+    def test_status_and_logs_do_not_refuse_a_concurrent_owner_launch(self):
+        staging = self.staging
+        other = 'b' * 40
+        directory = self.root / 'run' / SHA
+        directory.mkdir(parents=True)
+        staging.progress(directory, SHA, 'running Playwright')
+        staging.write(directory.parent / 'qualifying', SHA + '\n')
+        qualifier = staging.active_qualification
+        for command in ('status', 'logs'):
+            with self.subTest(command=command):
+                polling, launching, finished, resume = (threading.Event() for _ in range(4))
+                codes = {}
+
+                def probe():
+                    if threading.current_thread() is observer:
+                        polling.set()
+                        self.assertTrue(resume.wait(5))
+                    return qualifier()
+
+                def launch():
+                    codes['deploy'] = staging.main(['deploy', other, '--deploy-only'])
+                    finished.set()
+
+                observer = threading.Thread(target=lambda: codes.update(poll=staging.main([command, SHA])))
+                launcher = threading.Thread(target=launch)
+                with staging.qualification_lock(), patch.object(staging, 'active_qualification', probe), \
+                        patch.object(staging.os, 'geteuid', return_value=0), \
+                        patch.object(staging.os, 'fork', return_value=123), \
+                        patch.object(staging, 'production_idle', side_effect=launching.set), \
+                        patch('sys.stdout', new=io.StringIO()), patch('sys.stderr', new=io.StringIO()):
+                    observer.start()
+                    try:
+                        self.assertTrue(polling.wait(5))
+                        launcher.start()
+                        self.assertTrue(launching.wait(5))
+                        finished.wait(0.1)
+                    finally:
+                        resume.set()
+                        observer.join(5)
+                        if launcher.ident is not None:
+                            launcher.join(5)
+                self.assertEqual(codes, {'poll': 2, 'deploy': 0})
+                self.assertEqual(staging.pointer('latest'), other)
+
+    def test_incomplete_launch_is_collected_by_both_worker_modes(self):
+        staging = self.staging
+        orphan = 'b' * 40
+        for options in (('--deploy-only',), ('--full-suite',)):
+            with self.subTest(options=options):
+                incomplete = self.root / 'run' / orphan
+                incomplete.mkdir(parents=True, exist_ok=True)
+                # A killed launcher can leave an unpublished temporary file.
+                (incomplete / 'tmp_unpublished').write_text('queued')
+
+                def docker(argv, **kwargs):
+                    if kwargs.get('output'):
+                        return ''
+                    return subprocess.CompletedProcess(argv, 1)
+
+                with self.worker_boundaries(), patch.object(staging, 'run', side_effect=docker), \
+                        patch.object(staging, 'playwright', return_value=(True, ['Browser passed'])), \
+                        patch.object(staging, 'qualification_database', side_effect=lambda _: nullcontext()):
+                    _, exit_code = self.run_worker(*options)
+                self.assertFalse(incomplete.exists())
+                self.assertEqual(exit_code, 0)
+                status = self.cli(['status', SHA])
+                self.assertEqual(status.returncode, 0, status.stdout)
+                expected = 'Deployed without test runs' if options == ('--deploy-only',) else 'Browser passed'
+                self.assertIn(expected, status.stdout)
+
+    def test_worker_restart_removes_only_abandoned_browser_and_pg_jobs(self):
+        staging = self.staging
+        jobs = self.root / 'jobs'
+        jobs.mkdir()
+        for service in ('browser', 'pg-tests'):
+            with self.subTest(service=service):
+                dead_job = jobs / f'oteryn-staging-qualification_{service}_job'
+                unrelated = jobs / f'production_{service}_job'
+                unrelated.touch()
+                job_id = 'a' * 64
+                interrupt = True
+
+                def docker(argv, **kwargs):
+                    if argv[:2] == ['docker', 'ps']:
+                        if dead_job.exists() and f'name=^/{dead_job.name}$' in argv:
+                            self.assertIn('label=com.docker.compose.project=oteryn-staging-qualification', argv)
+                            self.assertIn(f'label=com.docker.compose.service={service}', argv)
+                            return job_id + '\n'
+                        return ''
+                    if argv[:3] == ['docker', 'container', 'rm']:
+                        self.assertEqual(argv, ['docker', 'container', 'rm', '--force', job_id])
+                        dead_job.unlink()
+                        # The browser can also finish and auto-remove before Docker receives rm.
+                        return subprocess.CompletedProcess(argv, int(service == 'browser'))
+                    if '--name' in argv:
+                        name = argv[argv.index('--name') + 1]
+                        if name == dead_job.name:
+                            if dead_job.exists():
+                                return subprocess.CompletedProcess(argv, 1, stdout=b'')
+                            if interrupt:
+                                dead_job.touch()
+                                os._exit(86)
+                        report = {'stats': {'expected': 1, 'unexpected': 0, 'flaky': 0, 'skipped': 0},
+                                  'suites': [], 'errors': []}
+                        output = json.dumps(report).encode() if name.endswith('_browser_job') else b''
+                        return subprocess.CompletedProcess(argv, 0, stdout=output)
+                    return subprocess.CompletedProcess(argv, 0, stdout=b'')
+
+                with self.worker_boundaries(), patch.object(staging, 'run', side_effect=docker):
+                    _, exit_code = self.run_worker('--full-suite', '--pg-tests', 'oteryn-db')
+                self.assertEqual(exit_code, 86)
+                self.assertTrue(dead_job.exists())
+                self.assertEqual(self.cli(['status']).returncode, 1)
+
+                interrupt = False
+                with self.worker_boundaries(), patch.object(staging, 'run', side_effect=docker):
+                    _, exit_code = self.run_worker('--full-suite', '--pg-tests', 'oteryn-db')
+                self.assertEqual(exit_code, 0)
+                self.assertFalse(dead_job.exists())
+                self.assertTrue(unrelated.exists())
+                self.assertEqual(self.cli(['status']).returncode, 0)
+
+    def test_qualification_refuses_to_reuse_a_job_docker_cannot_remove(self):
+        staging = self.staging
+        job_id = 'a' * 64
+
+        def docker(argv, **kwargs):
+            if argv[:2] == ['docker', 'ps']:
+                return job_id + '\n'
+            self.assertEqual(argv, ['docker', 'container', 'rm', '--force', job_id])
+            return subprocess.CompletedProcess(argv, 1)
+
+        with self.worker_boundaries(), patch.object(staging, 'run', side_effect=docker):
+            _, exit_code = self.run_worker('--full-suite')
+        self.assertEqual(exit_code, 1)
+        logs = self.cli(['logs', SHA])
+        self.assertEqual(logs.returncode, 1)
+        self.assertIn('could not remove abandoned staging browser job', logs.stdout)
+        self.assertNotIn('running Playwright', logs.stdout)
+
+    def test_workflow_cannot_pass_an_interrupted_qualification_using_a_same_sha_retry(self):
+        staging = self.staging
+        adapter = load_helper('staging-ssh')
+        retried = False
+
+        def host_cli(argv, capture=False):
+            nonlocal retried
+            if argv[0] == 'deploy':
+                queued, exit_code = self.run_worker(*argv[2:], ssh=True)
+                self.assertEqual(exit_code, 86)
+                return queued
+            if len(argv) == 2 and not retried:
+                retried = True
+                _, exit_code = self.run_worker('--deploy-only')
+                self.assertEqual(exit_code, 0)
+            return self.cli(argv, ssh=True)
+
+        with self.worker_boundaries(), patch.object(staging, 'run', return_value=''), \
+                patch.object(staging, 'qualification_database', side_effect=lambda _: nullcontext()), \
+                patch.object(staging, 'playwright', side_effect=lambda *_: os._exit(86)), \
+                patch.object(adapter, 'cli', side_effect=host_cli), patch('sys.stdout', new=io.StringIO()) as out:
+            # This is the workflow's set -e launch and SHA-only follow-up protocol.
+            code = adapter.main({'SSH_ORIGINAL_COMMAND': f'deploy {SHA} --full-suite'})
+            if code == 0:
+                code = adapter.main({'SSH_ORIGINAL_COMMAND': f'status {SHA}'})
+            self.assertEqual(code, 1)
+            self.assertIn('interrupted', out.getvalue())
+            self.assertNotIn('Deployed without test runs', out.getvalue())
+            for command in ('status', 'logs'):
+                self.assertEqual(adapter.main({'SSH_ORIGINAL_COMMAND': f'{command} {SHA}'}), 1)
+        latest = self.cli(['status', SHA])
+        self.assertEqual(latest.returncode, 0)
+        self.assertIn('Deployed without test runs', latest.stdout)
+
+    def test_workflow_followup_keeps_the_successful_ssh_attempt_after_owner_retry(self):
+        staging = self.staging
+        adapter = load_helper('staging-ssh')
+
+        def host_cli(argv, capture=False):
+            if argv[0] == 'deploy':
+                queued, exit_code = self.run_worker(*argv[2:], ssh=True)
+                self.assertEqual(exit_code, 0)
+                _, exit_code = self.run_worker('--deploy-only')
+                self.assertEqual(exit_code, 0)
+                return queued
+            result = self.cli(argv, ssh=True)
+            if not capture:
+                print(result.stdout, end='')
+            return result
+
+        with self.worker_boundaries(), patch.object(staging, 'run', return_value=''), \
+                patch.object(staging, 'qualification_database', side_effect=lambda _: nullcontext()), \
+                patch.object(staging, 'playwright', return_value=(True, ['Playwright result'])), \
+                patch.object(adapter, 'cli', side_effect=host_cli):
+            for command in (f'deploy {SHA} --full-suite', f'status {SHA}', f'logs {SHA}'):
+                with patch('sys.stdout', new=io.StringIO()) as out:
+                    self.assertEqual(adapter.main({'SSH_ORIGINAL_COMMAND': command}), 0)
+                    self.assertIn('Playwright result', out.getvalue())
+                    self.assertNotIn('Deployed without test runs', out.getvalue())
+        self.assertIn('Deployed without test runs', self.cli(['logs', SHA]).stdout)
+
+    def test_interruption_uses_predecessor_terminal_phase_after_restart(self):
+        staging = self.staging
+        parent = self.root / 'run'
+        for index, legacy_phase in enumerate(('running Playwright', 'interrupted')):
+            sha = 'ab'[index] * 40
+            with self.subTest(initial_phase=legacy_phase):
+                directory = parent / sha
+                directory.mkdir(parents=True)
+                staging.progress(directory, sha, legacy_phase)
+                staging.write(parent / 'latest', sha + '\n')
+                staging.write(parent / 'qualifying', sha + '\n')
+                self.assertEqual(self.cli(['status']).returncode, 1)
+                self.assertEqual(self.cli(['logs', sha]).returncode, 1)
+                self.assertEqual((directory / 'progress.log').read_text().splitlines().count('interrupted'), 1)
+                record = json.loads((directory / 'status.json').read_text())
+                # d7fb7ab4 observe() uses this exit-code mapping.
+                self.assertEqual({'passed': 0, 'failed': 1}.get(record['phase'], 2), 1)
+                self.assertEqual(record['reason'], 'interrupted')
+
+    def test_terminal_receipt_repairs_the_legacy_projection_after_worker_exit(self):
+        staging = self.staging
+        directory = self.root / 'run' / SHA
+        write = staging.write
+
+        def interrupted_write(path, content):
+            if path == directory / 'status.json' and json.loads(content)['phase'] == 'passed':
+                os._exit(86)
+            write(path, content)
+
+        with self.worker_boundaries(), patch.object(staging, 'write', side_effect=interrupted_write):
+            queued, exit_code = self.run_worker('--deploy-only')
+        self.assertEqual(exit_code, 86)
+        selector = queued.stdout.split()[-1]
+        legacy = directory / 'status.json'
+        self.assertNotEqual(json.loads(legacy.read_text())['phase'], 'passed')
+        for command in ('logs', 'status', 'logs'):
+            receipt = self.cli([command, selector])
+            self.assertEqual(receipt.returncode, 0, receipt.stdout)
+            self.assertIn('Deployed without test runs', receipt.stdout)
+        self.assertEqual(json.loads(legacy.read_text())['phase'], 'passed')
+        self.assertEqual((directory / 'progress.log').read_text().splitlines().count('passed'), 1)
+
+    def test_receipt_selectors_refuse_bad_input_and_missing_attempts(self):
+        staging = self.staging
+        for command in ('status', 'logs'):
+            with self.subTest(command=command), patch('sys.stderr', new=io.StringIO()), \
+                    patch.object(staging, 'observe') as observe:
+                with self.assertRaises(SystemExit):
+                    self.cli([command, SHA + '/../current'])
+                with patch.object(staging.os, 'geteuid', return_value=1001):
+                    try:
+                        code = staging.main([command, f'{SHA}.{"1" * 32}'])
+                    except SystemExit as error:
+                        code = error.code
+                    self.assertEqual(code, 1)
+                observe.assert_not_called()
+            with self.subTest(command=command, receipt='missing'), patch('sys.stderr', new=io.StringIO()):
+                try:
+                    code = self.cli([command, f'{SHA}.{"1" * 32}']).returncode
+                except SystemExit as error:
+                    code = error.code
+                self.assertEqual(code, 3)
 
     def test_source_must_be_current_allowed_codex_or_staging_head(self):
         staging = self.staging
@@ -286,9 +587,12 @@ class StagingDeploy(unittest.TestCase):
         detach.assert_called_once()
         move.assert_called_once_with(self.root)
         self.assertEqual([item.args[1] for item in redirect.call_args_list], [0, 1, 2])
-        deploy.assert_called_once_with(self.root / 'run' / SHA, SHA, 'spec', ['oteryn-db'],
-                                       deploy.call_args.args[-1])
-        self.assertEqual(Path(deploy.call_args.args[-1].name), self.root / 'deployment.lock')
+        directory = self.root / 'run' / SHA
+        lock = deploy.call_args.args[4]
+        queued = json.loads((directory / 'status.json').read_text())
+        deploy.assert_called_once_with(directory, SHA, 'spec', ['oteryn-db'], lock,
+                                       {'attempt': queued['attempt'], 'mode': 'qualification'})
+        self.assertEqual(Path(lock.name), self.root / 'deployment.lock')
         self.assertEqual(exit_process.call_args_list[0], call(0))
 
     def test_another_branch_can_deploy_during_qualification(self):
@@ -836,6 +1140,7 @@ class StagingDeploy(unittest.TestCase):
             methods['playwright'].side_effect = run_browser
             methods['pg_tests'].return_value = (True, ['PG oteryn-db PASS'])
             with staging.qualification_lock(), staging.deploy_lock() as lock, \
+                    patch.object(staging, 'run', return_value=''), \
                     patch.object(staging, 'qualification_database', side_effect=lambda _: nullcontext()) as db:
                 self.assertFalse(staging.deploy(directory, SHA, 'spec', ['oteryn-db'], lock))
                 self.assertIsNone(staging.active_qualification())

@@ -924,6 +924,8 @@ python3 /opt/oteryn-staging/staging-deploy.py status
 python3 /opt/oteryn-staging/staging-deploy.py logs
 python3 /opt/oteryn-staging/staging-deploy.py status <full-sha>
 python3 /opt/oteryn-staging/staging-deploy.py logs <full-sha>
+python3 /opt/oteryn-staging/staging-deploy.py status <full-sha>.<attempt>
+python3 /opt/oteryn-staging/staging-deploy.py logs <full-sha>.<attempt>
 ```
 
 A bare `deploy <full-sha>` or `--full-suite` runs the full `pl-1440` Playwright
@@ -1030,7 +1032,18 @@ World registry status remains unknown without a Game server.
 Deploy-only runs build the serving image and finish once staging is ready.
 Qualification releases the deployment lock after readiness and uses its own
 lock and Compose project so another branch can reach staging while tests run.
-The qualification summary stays in the run directory for its SHA.
+Each launch prints a receipt containing the SHA and a 32-character hexadecimal
+attempt ID. Pass the receipt to `status` or `logs` to read that attempt's
+result after a same-SHA retry. Direct host commands with just a SHA show the
+latest attempt for that SHA. The summary stays with the receipt until the SHA
+ages out of retention. A missing exact receipt returns exit code 3.
+
+After a worker exits unexpectedly, `status` and `logs` record a terminal
+failure with reason `interrupted`. The failure is readable by the predecessor
+helper. Before rolling back the helper after an interruption, run `status` with
+the installed helper to reconcile the latest attempt. The next qualification
+removes abandoned browser and PostgreSQL job containers in the qualification
+project before starting its tests.
 
 Browser qualification runs the deployed revision's portal binary in a disposable
 CI fixture stack via `portal-rs/e2e/local.mjs` and `run.mjs`. The browser and its
@@ -1058,7 +1071,7 @@ runner group `staging-runners` with labels `oteryn-staging` and
 `/home/runner/.ssh/oracle-staging`, and no production key; branch code never
 runs on the production runners. Root's `authorized_keys` binds the key with
 `restrict,command="/usr/bin/python3 /opt/oteryn-staging/staging-ssh.py"`.
-The adapter accepts `status [sha]`, `logs [sha]` and
+The adapter accepts `status [sha[.attempt]]`, `logs [sha[.attempt]]` and
 `deploy <sha> [--deploy-only | --full-suite | specs/<file>.spec.mjs] [--pg-tests a,b]`. It passes an argument
 list to the installed staging CLI, and refuses a deploy while another SHA is
 still pending. Install it next to the CLI:
@@ -1068,8 +1081,12 @@ install -m 0755 deploy/oracle/staging-ssh.py /opt/oteryn-staging/
 ```
 
 The workflow polls unqualified `status` while waiting for an earlier deployment.
-It then queues its own SHA, polls `status <sha>` until the run leaves the pending
-state, prints `logs <sha>` and exits with the run's result.
+With the current helper and adapter installed, SSH `deploy` waits up to four
+hours for the exact attempt and returns its result and logs. The workflow's
+subsequent SHA-only SSH status and logs refer to the latest SSH submission
+for that SHA. A direct host retry leaves that selection intact. The workflow
+serializes submissions from its runner, and the runner SSH key is dedicated to
+that workflow.
 
 Optional PostgreSQL tests run one crate at a time in the staging builder image,
 each with a fresh database and a role that cannot connect to the portal database.

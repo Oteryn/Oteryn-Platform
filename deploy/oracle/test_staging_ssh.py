@@ -1,5 +1,6 @@
 """Exercise the staging runner's forced SSH command without touching Oracle."""
 import importlib.util
+import json
 from pathlib import Path
 import subprocess
 import unittest
@@ -68,7 +69,8 @@ class StagingSsh(unittest.TestCase):
         self.assertEqual(run.call_args.args[0][-1], 'status')
 
     def test_deploy_runs_cli_with_an_argument_list(self):
-        results = [completed(0, f'{{"sha": "{OTHER}", "phase": "passed"}}\n'), completed(0)]
+        results = [completed(0, f'{{"sha": "{OTHER}", "phase": "passed"}}\n'),
+                   completed(0, f'Staging deployment queued for {SHA}\n')]
         with patch.object(self.ssh.subprocess, 'run', side_effect=results) as run:
             self.assertEqual(self.ssh.main({'SSH_ORIGINAL_COMMAND': f'deploy {SHA} specs/a.spec.mjs'}), 0)
         argv = run.call_args.args[0]
@@ -83,6 +85,52 @@ class StagingSsh(unittest.TestCase):
     def test_status_return_code_is_forwarded(self):
         with patch.object(self.ssh.subprocess, 'run', return_value=completed(2)):
             self.assertEqual(self.ssh.main({'SSH_ORIGINAL_COMMAND': 'status'}), 2)
+
+    def test_ssh_reports_only_the_queued_receipt_and_mode(self):
+        attempt = '1' * 32
+        selector = f'{SHA}.{attempt}'
+        queued = completed(0, f'Staging deployment queued for {selector}\n')
+        for option, mode in (('--full-suite', 'qualification'), ('--deploy-only', 'deploy-only')):
+            for actual in ('qualification', 'deploy-only'):
+                with self.subTest(option=option, reported_mode=actual):
+                    def logs(phase, code):
+                        status = {'sha': SHA, 'attempt': attempt, 'mode': actual, 'phase': phase}
+                        return completed(code, json.dumps(status) + '\n')
+
+                    with patch.object(self.ssh, 'cli',
+                                      side_effect=[completed(0), queued, logs('queued', 2),
+                                                   logs('passed', 0)]) as cli, \
+                            patch('time.sleep') as sleep:
+                        code = self.ssh.main({'SSH_ORIGINAL_COMMAND': f'deploy {SHA} {option}'})
+                    self.assertEqual(code, int(mode != actual))
+                    self.assertEqual(cli.call_args.args, (['logs', selector],))
+                    self.assertEqual(sleep.call_count, int(mode == actual))
+
+    def test_ssh_attempt_selectors_are_bounded(self):
+        for command in ('status', 'logs'):
+            with self.subTest(command=command), \
+                    patch.object(self.ssh.subprocess, 'run', return_value=completed(1)) as run:
+                selector = f'{SHA}.{"1" * 32}'
+                self.assertEqual(self.ssh.main({'SSH_ORIGINAL_COMMAND': f'{command} {selector}'}), 1)
+                self.assertEqual(run.call_args.args[0][-2:], [command, selector])
+                run.reset_mock()
+                self.assertEqual(self.ssh.main({'SSH_ORIGINAL_COMMAND': f'{command} {SHA}../current'}), 64)
+                run.assert_not_called()
+
+    def test_ssh_refuses_expired_or_unavailable_receipts(self):
+        attempt = '1' * 32
+        selector = f'{SHA}.{attempt}'
+        queued = completed(0, f'Staging deployment queued for {selector}\n')
+        pending = completed(2, json.dumps({'sha': SHA, 'attempt': attempt, 'mode': 'qualification',
+                                          'phase': 'queued'}) + '\n')
+        for result in (pending, completed(3, 'No retained staging deployment'), completed(2, '')):
+            with self.subTest(result=result), \
+                    patch.object(self.ssh, 'cli', side_effect=[completed(0), queued, result]) as cli, \
+                    patch('time.monotonic', side_effect=[0, 4 * 3600]), \
+                    patch('time.sleep') as sleep:
+                self.assertEqual(self.ssh.main({'SSH_ORIGINAL_COMMAND': f'deploy {SHA}'}), 1)
+                self.assertEqual(cli.call_args.args, (['logs', selector],))
+                sleep.assert_not_called()
 
 
 if __name__ == '__main__':

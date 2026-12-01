@@ -2,7 +2,7 @@
 """Root-operated Oracle staging, with checkout code confined to staging containers."""
 import argparse
 import base64
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
 import http.client
@@ -31,7 +31,10 @@ REVISION = 'org.opencontainers.image.revision'
 PLAYWRIGHT_VERSION = '1.58.2'
 SHA_RE = re.compile(r'[0-9a-f]{40}')
 DEPLOY_ONLY = '--deploy-only'
-RESULT_CODES = {'passed': 0, 'failed': 1, 'interrupted': 1}
+RESULT_CODES = {'passed': 0, 'failed': 1}
+RUN_RE = re.compile(r'[0-9a-f]{40}(?:\.[0-9a-f]{32})?')
+ATTEMPT_RE = re.compile(r'[0-9a-f]{32}')
+SSH_ENV = 'OTERYN_STAGING_SSH'
 SPEC_RE = re.compile(r'specs/[A-Za-z0-9_-][A-Za-z0-9._/-]{0,199}\.spec\.mjs')
 CRATE_RE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_-]{0,99}')
 CARGO_FAILURE = re.compile(r'^test (\S{1,500}) \.\.\. FAILED$')
@@ -144,8 +147,10 @@ def parse(argv):
         commands.add_parser(command).add_argument('sha', nargs='?')
     args = parser.parse_args(argv)
     sha = args.sha.lower() if args.sha is not None else None
-    if sha is not None and not SHA_RE.fullmatch(sha):
-        parser.error(f'{args.command} requires a full hexadecimal SHA')
+    if args.command == 'deploy' and not SHA_RE.fullmatch(sha):
+        parser.error('deploy requires a full hexadecimal SHA')
+    if args.command != 'deploy' and sha is not None and not RUN_RE.fullmatch(sha):
+        parser.error(f'{args.command} requires a full hexadecimal SHA or attempt receipt')
     if args.command != 'deploy':
         return args.command, sha, '', []
     if args.spec and (args.deploy_only or args.full_suite or '..' in args.spec.split('/')
@@ -217,6 +222,24 @@ def deploy_lock():
 
 def qualification_lock():
     return host_lock('qualification.lock', 'another staging qualification holds the lock')
+
+
+@contextmanager
+def receipt_lock():
+    # Polls and launch admission share this short lock. A poll can probe the
+    # worker locks without making a new launch fail with artificial contention.
+    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (ROOT / 'receipts.lock').open('ab') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def active_deployment():
+    try:
+        with deploy_lock():
+            return None
+    except Refusal:
+        return pointer('latest')
 
 
 def active_qualification():
@@ -850,8 +873,26 @@ def playwright(directory, spec, sensitive):
     return playwright_summary(result, sensitive)
 
 
+def qualification_job(service):
+    return f'{PROJECT}-qualification_{service}_job'
+
+
+def remove_abandoned_jobs():
+    for service in ('browser', 'pg-tests'):
+        matching_jobs = ['docker', 'ps', '--all', '--quiet', '--no-trunc',
+                         '--filter', f'name=^/{qualification_job(service)}$',
+                         '--filter', f'label=com.docker.compose.project={PROJECT}-qualification',
+                         '--filter', f'label=com.docker.compose.service={service}']
+        ids = run(matching_jobs, output=True).splitlines()
+        if ids:
+            result = run(['docker', 'container', 'rm', '--force', *ids], check=False)
+            # Compose --rm can win the race if the old job finishes here.
+            if result.returncode and run(matching_jobs, output=True).strip():
+                raise Refusal(f'could not remove abandoned staging {service} job')
+
+
 def test_container(directory, service, *arguments, timeout=3600):
-    name = f'{PROJECT}-qualification_{service}_job'
+    name = qualification_job(service)
     try:
         return compose(directory, 'run', '--rm', '--no-deps', '-T', '--name', name,
                        service, *arguments, output=True, check=False, timeout=timeout,
@@ -906,10 +947,19 @@ def pointer(name):
 
 def retain(sha):
     parent = ROOT / 'run'
-    runs = sorted((path for path in parent.iterdir() if SHA_RE.fullmatch(path.name)),
-                  key=lambda path: (path / 'status.json').stat().st_mtime, reverse=True)
-    keep = {path.name for path in runs[:3]} | {sha, pointer('current'), active_qualification()}
-    for directory in runs:
+    runs, incomplete = [], []
+    for path in parent.iterdir():
+        if not SHA_RE.fullmatch(path.name):
+            continue
+        try:
+            runs.append(((path / 'status.json').stat().st_mtime_ns, path))
+        except FileNotFoundError:
+            incomplete.append(path)
+    runs.sort(reverse=True)
+    keep = {path.name for _, path in runs[:3]} | {
+        sha, pointer('latest'), pointer('current'), active_qualification(),
+    }
+    for directory in [path for _, path in runs] + incomplete:
         old = directory.name
         if old in keep:
             continue
@@ -921,51 +971,71 @@ def retain(sha):
         checkout = ROOT / 'src' / old
         if checkout.exists():
             shutil.rmtree(checkout)
-        shutil.rmtree(directory)
+        with receipt_lock():
+            shutil.rmtree(directory)
 
 
-def progress(directory, sha, phase):
-    write(directory / 'status.json', json.dumps({'sha': sha, 'phase': phase}) + '\n')
-    with (directory / 'progress.log').open('a') as stream:
-        stream.write(phase + '\n')
+def attempt_directory(directory, attempt):
+    if not ATTEMPT_RE.fullmatch(attempt):
+        raise Refusal('invalid staging attempt pointer')
+    return directory / 'attempts' / attempt
 
 
-def run_qualification(directory, checkout, sha, spec, crates, password, sensitive, summary):
+def publish_progress(directory, status):
+    phase = status.get('reason', status['phase'])
+    log = directory / 'progress.log'
+    # A crash between the log and status writes can replay a terminal phase.
+    if status['phase'] not in RESULT_CODES or optional_text(log).splitlines()[-1:] != [phase]:
+        with log.open('a') as stream:
+            stream.write(phase + '\n')
+    write(directory / 'status.json', json.dumps(status) + '\n')
+
+
+def progress(directory, sha, phase, attempt=None):
+    status = {'sha': sha, 'phase': phase}
+    if attempt:
+        status.update(attempt)
+        publish_progress(attempt_directory(directory, attempt['attempt']), status)
+    publish_progress(directory, status)
+
+
+def run_qualification(directory, checkout, sha, spec, crates, password, sensitive, summary, attempt):
+    remove_abandoned_jobs()
     build_context(checkout, pg=bool(crates))
-    progress(directory, sha, 'building browser')
+    progress(directory, sha, 'building browser', attempt)
     build(checkout, sha, 'browser')
-    progress(directory, sha, 'running Playwright')
+    progress(directory, sha, 'running Playwright', attempt)
     with qualification_database(directory):
         browser_ok, lines = playwright(directory, spec, sensitive)
     summary.extend(lines)
     if not crates:
         return browser_ok
 
-    progress(directory, sha, 'building builder')
+    progress(directory, sha, 'building builder', attempt)
     build(checkout, sha, 'builder')
-    progress(directory, sha, 'running PostgreSQL tests')
+    progress(directory, sha, 'running PostgreSQL tests', attempt)
     with qualification_database(directory):
         pg_ok, lines = pg_tests(directory, crates, password, sensitive)
     summary.extend(lines)
     return browser_ok and pg_ok
 
 
-def deploy(directory, sha, spec, crates, lock):
+def deploy(directory, sha, spec, crates, lock, attempt=None):
     summary = []
     outcome = 'failed'
     qualifying = ROOT / 'run' / 'qualifying'
     released = False
     sensitive = []
     try:
-        progress(directory, sha, 'qualifying source')
+        progress(directory, sha, 'qualifying source', attempt)
         qualify(sha)
         checkout = source(sha)
         build_context(checkout, browser=False)
         require_capacity()
         production_idle()
-        progress(directory, sha, 'building runtime')
+        progress(directory, sha, 'building runtime', attempt)
         build(checkout, sha, 'runtime')
-        progress(directory, sha, 'starting fresh staging stack')
+        progress(directory, sha, 'starting fresh staging stack', attempt)
         qualify(sha)
         production_idle()
         # Read the verified Git blob, avoiding host filesystem traversal through checkout links.
@@ -981,7 +1051,7 @@ def deploy(directory, sha, spec, crates, lock):
             fcntl.flock(lock, fcntl.LOCK_UN)
             released = True
             if not run_qualification(directory, checkout, sha, spec, crates, test_password,
-                                     sensitive, summary):
+                                     sensitive, summary, attempt):
                 outcome = 'failed'
     except Refusal as error:
         summary.append(str(error))
@@ -997,80 +1067,112 @@ def deploy(directory, sha, spec, crates, lock):
             summary.append(f'Staging retention failed ({type(error).__name__})')
             outcome = 'failed'
     try:
-        write(directory / 'summary.txt', '\n'.join(safe_line(line, sensitive) for line in summary) + '\n')
-        progress(directory, sha, outcome)
+        report = '\n'.join(safe_line(line, sensitive) for line in summary) + '\n'
+        with receipt_lock():
+            if attempt:
+                write(attempt_directory(directory, attempt['attempt']) / 'summary.txt', report)
+            write(directory / 'summary.txt', report)
+            progress(directory, sha, outcome, attempt)
     finally:
         if released:
             qualifying.unlink(missing_ok=True)
     return outcome == 'passed'
 
 
-def reconcile_status(directory, sha):
-    path = directory / 'status.json'
-    status = path.read_text()
-    if json.loads(status)['phase'] in RESULT_CODES:
-        return status
+def optional_text(path):
     try:
-        lock = deploy_lock()
-    except Refusal:
-        return status
-    with lock:
-        # The deploy lock excludes a new launch or handoff. An existing
-        # qualification may still finish, so read the receipt after probing it.
-        qualifying = active_qualification()
-        status = path.read_text()
-        if qualifying != sha and json.loads(status)['phase'] not in RESULT_CODES:
-            progress(directory, sha, 'interrupted')
-            status = path.read_text()
-        return status
-
-
-def observe(command, sha=None):
-    sha = sha or pointer('latest')
-    if sha is None:
-        print('No staging deployment')
-        return 2
-    directory = ROOT / 'run' / sha
-    try:
-        status = reconcile_status(directory, sha)
+        return path.read_text()
     except FileNotFoundError:
-        print(f'No retained staging deployment for {sha}')
-        return 2
+        return ''
+
+
+def reconcile_status(directory, live, attempt=None):
+    legacy_path = directory / 'status.json'
+    legacy = json.loads(optional_text(legacy_path) or '{}')
+    selected = attempt or legacy.get('attempt')
+    receipt = attempt_directory(directory, selected) if selected else directory
+    status = json.loads((receipt / 'status.json').read_text()) if selected else legacy
+    if not status:
+        raise FileNotFoundError(legacy_path)
+    mirrors_legacy = selected == legacy.get('attempt') and bool(legacy)
+    if status['phase'] == 'interrupted' or (
+            status['phase'] not in RESULT_CODES and not (live and mirrors_legacy)):
+        status.update(phase='failed', reason='interrupted')
+        publish_progress(receipt, status)
+    if selected and mirrors_legacy and status['phase'] in RESULT_CODES and status != legacy:
+        # Heal a worker interruption between publishing the result and its
+        # rollback-compatible SHA projection.
+        publish_progress(directory, status)
+    return receipt, status
+
+
+def observe(command, selector=None):
+    explicit_attempt = bool(selector and '.' in selector)
+    sha, _, attempt = (selector or '').partition('.')
+    with receipt_lock():
+        latest = pointer('latest')
+        sha = sha or latest
+        if sha is None:
+            print('No staging deployment')
+            return 2
+        directory = ROOT / 'run' / sha
+        if selector and not explicit_attempt and os.environ.get(SSH_ENV) == '1':
+            attempt = optional_text(directory / 'ssh-attempt').strip()
+        try:
+            live = sha == active_deployment() or sha == active_qualification()
+            receipt, status = reconcile_status(directory, live, attempt or None)
+        except FileNotFoundError:
+            print(f'No retained staging deployment for {selector or sha}')
+            return 3 if attempt else 2
+        current = pointer('current') if command == 'status' else None
+        log = optional_text(receipt / 'progress.log') if command == 'logs' else ''
+        summary = optional_text(receipt / 'summary.txt')
+
     if command == 'status':
-        active = pointer('current')
-        print(json.dumps({'current_sha': active,
-                          'ready': bool(active and ready(ROOT / 'run' / active))}))
-        print(status, end='')
-    else:
-        print((directory / 'progress.log').read_text(), end='')
-    try:
-        print((directory / 'summary.txt').read_text(), end='')
-    except FileNotFoundError:
-        pass
-    return RESULT_CODES.get(json.loads(status)['phase'], 2)
+        print(json.dumps({'current_sha': current,
+                          'ready': bool(current and ready(ROOT / 'run' / current))}))
+    if command == 'status' or explicit_attempt:
+        print(json.dumps(status))
+    print(log, end='')
+    print(summary, end='')
+    return RESULT_CODES.get(status['phase'], 2)
 
 
 def launch(sha, spec, crates):
     production_idle()
-    qualification = qualification_lock() if spec != DEPLOY_ONLY else nullcontext()
-    with qualification, deploy_lock() as lock:
-        parent = ROOT / 'run'
-        parent.mkdir(exist_ok=True)
-        if spec == DEPLOY_ONLY and active_qualification() == sha:
-            raise Refusal('this revision is already being qualified on staging')
-        if spec != DEPLOY_ONLY:
-            (parent / 'qualifying').unlink(missing_ok=True)
-        if any(path.name != sha and SHA_RE.fullmatch(path.name) for path in parent.glob(sha[:8] + '*')):
-            raise Refusal('staging image tag collides with a retained SHA')
-        directory = parent / sha
-        directory.mkdir(exist_ok=True)
-        for filename in ('summary.txt', 'progress.log'):
-            (directory / filename).unlink(missing_ok=True)
-        progress(directory, sha, 'queued')
-        write(parent / 'latest', sha + '\n')
+    with ExitStack() as locks:
+        with receipt_lock():
+            if spec != DEPLOY_ONLY:
+                locks.enter_context(qualification_lock())
+            lock = locks.enter_context(deploy_lock())
+            parent = ROOT / 'run'
+            parent.mkdir(exist_ok=True)
+            qualifying = active_qualification() if spec == DEPLOY_ONLY else None
+            if qualifying == sha:
+                raise Refusal('this revision is already being qualified on staging')
+            if any(path.name != sha and SHA_RE.fullmatch(path.name) for path in parent.glob(sha[:8] + '*')):
+                raise Refusal('staging image tag collides with a retained SHA')
+            for previous in dict.fromkeys((pointer('latest'), sha)):
+                if previous and previous != qualifying:
+                    try:
+                        reconcile_status(parent / previous, live=False)
+                    except FileNotFoundError:
+                        pass
+            if spec != DEPLOY_ONLY:
+                (parent / 'qualifying').unlink(missing_ok=True)
+            directory = parent / sha
+            attempt = {'attempt': secrets.token_hex(16),
+                       'mode': 'deploy-only' if spec == DEPLOY_ONLY else 'qualification'}
+            attempt_directory(directory, attempt['attempt']).mkdir(parents=True)
+            for filename in ('summary.txt', 'progress.log'):
+                (directory / filename).unlink(missing_ok=True)
+            progress(directory, sha, 'queued', attempt)
+            if os.environ.get(SSH_ENV) == '1':
+                write(directory / 'ssh-attempt', attempt['attempt'] + '\n')
+            write(parent / 'latest', sha + '\n')
         if os.fork() != 0:
             # Closing the parent's descriptor leaves the child's flock held.
-            print(f'Staging deployment queued for {sha}', flush=True)
+            print(f"Staging deployment queued for {sha}.{attempt['attempt']}", flush=True)
             return 0
         try:
             os.setsid()
@@ -1078,7 +1180,7 @@ def launch(sha, spec, crates):
             with open(os.devnull, 'r+b') as null:
                 for descriptor in (0, 1, 2):
                     os.dup2(null.fileno(), descriptor)
-            os._exit(0 if deploy(directory, sha, spec, crates, lock) else 1)
+            os._exit(0 if deploy(directory, sha, spec, crates, lock, attempt) else 1)
         finally:
             os._exit(1)
 
