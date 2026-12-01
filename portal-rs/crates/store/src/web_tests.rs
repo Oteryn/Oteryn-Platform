@@ -679,6 +679,43 @@ async fn postgres_purchase_uses_quote_ownership_and_domain_idempotency() -> Test
     .bind(operation)
     .fetch_one(&db.pool)
     .await?;
+    sqlx::query(
+        "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale) VALUES
+         ($1,'order-owner@example.invalid',now(),'unused-test-hash','active','en'),
+         ($2,'order-other@example.invalid',now(),'unused-test-hash','active','en')",
+    )
+    .bind(buyer)
+    .bind(malformed_buyer)
+    .execute(&db.pool)
+    .await?;
+    let order_id: Uuid = sqlx::query_scalar("SELECT order_id FROM store_orders")
+        .fetch_one(&db.pool)
+        .await?;
+    let detail_path = format!("/en/account/store-orders/{order_id}");
+    let order_app = crate::web_orders::routes(db.pool.clone()).layer(Extension(
+        oteryn_ui::Registry::default().chrome("en", &detail_path, oteryn_ui::Account::Anonymous),
+    ));
+    let detail = |path: &str, cookie: &str| {
+        order_app.clone().oneshot(
+            HttpRequest::get(path)
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let pending = detail(&detail_path, &cookie).await?;
+    assert_eq!(pending.status(), StatusCode::OK);
+    assert!(body(pending).await?.contains("<p>Awaiting delivery</p>"));
+    assert_eq!(
+        detail(&detail_path, &malformed_cookie).await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        detail("/en/account/store-orders/invalid", &cookie)
+            .await?
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
     use oteryn_internal_api::canonical::{self, Value};
     let mut receipt: Value = serde_json::from_str(include_str!(
         "../../../../docs/contracts/fixtures/store-wire-v1/receipt.deliver-item.committed.json"
@@ -723,6 +760,9 @@ async fn postgres_purchase_uses_quote_ownership_and_domain_idempotency() -> Test
             .await?
             .contains("Awaiting Game claim")
     );
+    let claim_pending = detail(&detail_path, &cookie).await?;
+    assert_eq!(claim_pending.status(), StatusCode::OK);
+    let claim_pending = body(claim_pending).await?;
     let mut restore = db.pool.begin().await?;
     assert_eq!(
         delivery
@@ -739,6 +779,19 @@ async fn postgres_purchase_uses_quote_ownership_and_domain_idempotency() -> Test
     assert!(reopened.contains("Awaiting Game reconciliation after restore"));
     assert!(reopened.contains(&operation.to_string()));
     assert!(!reopened.contains("Awaiting Game claim"));
+    let reopened_detail = detail(&detail_path, &cookie).await?;
+    assert_eq!(reopened_detail.status(), StatusCode::OK);
+    let reopened_detail = body(reopened_detail).await?;
+    assert_eq!(
+        (
+            claim_pending.contains("<p>Claim pending</p>"),
+            reopened_detail.contains("<p>Awaiting Game reconciliation after restore</p>"),
+        ),
+        (true, true),
+        "pending claim and reopened operation must take precedence on order detail"
+    );
+    assert!(!claim_pending.contains("<p>Delivered</p>"));
+    assert!(!reopened_detail.contains("<p>Awaiting delivery</p>"));
     let invalid = form.replace("quantity=1", "quantity=0");
     assert_eq!(
         app.oneshot(post_request("/en/shop", &cookie, invalid)?)

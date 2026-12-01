@@ -1,4 +1,4 @@
-use crate::web::private;
+use crate::web::{Locale, private};
 use askama::Template;
 use axum::{
     Extension, Router,
@@ -88,11 +88,22 @@ const DETAIL: &str = "SELECT o.order_id,l.offer_key,l.quantity,o.total_price,
     FROM store_orders o JOIN store_order_lines l USING(order_id)
     WHERE o.account_id=$1 AND o.order_id=$2";
 
-const UNITS: &str = "SELECT u.product_id,u.quantity,u.state,
-    to_char(GREATEST(u.updated_at, r.updated_at) AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS') AS updated_at,
+// Match shop history: a reopened operation can predate a pending claim.
+const UNITS: &str = "SELECT u.product_id,u.quantity,COALESCE(op.display_state,u.state) AS state,
+    to_char(GREATEST(u.updated_at, r.updated_at, op.updated_at)
+        AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS') AS updated_at,
     r.outcome AS receipt
     FROM store_orders o JOIN store_order_lines l USING(order_id)
     JOIN store_fulfilment_units u USING(line_id)
+    LEFT JOIN LATERAL (
+        SELECT CASE
+            WHEN s.state='REOPENED' THEN 'REOPENED'
+            WHEN s.state='PENDING' AND s.operation_kind='CLAIM' AND u.state='DELIVERED' THEN 'CLAIM_PENDING'
+        END AS display_state, s.updated_at
+        FROM store_operations s
+        WHERE s.entitlement_id=u.entitlement_id
+        ORDER BY (s.state='REOPENED') DESC, s.source_revision DESC LIMIT 1
+    ) op ON op.display_state IS NOT NULL
     LEFT JOIN LATERAL (
         SELECT r.outcome,r.updated_at FROM store_operations s JOIN store_receipts r USING(operation_id)
         WHERE s.entitlement_id=u.entitlement_id AND r.superseded_by_restore_event_id IS NULL
@@ -127,7 +138,7 @@ struct Paging {
 <p>{{ chrome.text("commerce-delivery-unavailable") }}</p>
 {% for unit in units %}
 <article class="op-card"><h3>{{ unit.product_id }} × {{ unit.quantity }}</h3>
-<p>{{ chrome.text(unit.state_key()) }}</p>
+<p>{{ unit.state_label(chrome) }}</p>
 {% if let Some(receipt) = unit.receipt_key() %}<p>{{ chrome.text(receipt) }}</p>{% endif %}
 <p>{{ chrome.text("commerce-updated") }} {{ unit.updated_at }} UTC</p></article>
 {% else %}<p>{{ chrome.text("commerce-no-deliveries") }}</p>{% endfor %}
@@ -147,6 +158,15 @@ struct Page {
 }
 
 impl Unit {
+    fn state_label(&self, chrome: &Chrome) -> String {
+        if self.state == "REOPENED"
+            && let Ok(locale) = Locale::parse(&chrome.lang)
+        {
+            return locale.text("delivery-reopened");
+        }
+        chrome.text(self.state_key())
+    }
+
     fn state_key(&self) -> &'static str {
         match self.state.as_str() {
             "DELIVERY_PENDING" => "commerce-state-delivery-pending",
