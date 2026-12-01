@@ -9,7 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
+use sqlx::{Acquire, PgPool};
 use std::{
     marker::PhantomData,
     net::{IpAddr, SocketAddr},
@@ -310,7 +310,8 @@ impl RateLimiter {
         account_hashes.sort_unstable();
         source_hashes.sort_unstable();
         let failure = |_| self.unavailable(account);
-        let mut tx = self.pool.begin().await.map_err(failure)?;
+        let mut connection = self.pool.acquire().await.map_err(failure)?;
+        let mut tx = connection.begin().await.map_err(failure)?;
         // Both budgets use the same database instant, including at rollover.
         let epoch: f64 = sqlx::query_scalar(
             "SELECT extract(epoch FROM statement_timestamp())::double precision",
@@ -326,8 +327,8 @@ impl RateLimiter {
                         .map_err(|_| self.unavailable(policy))?;
                 if count > policy.limit() {
                     tx.rollback().await.map_err(failure)?;
-                    // Refused pairs leave counters unchanged. Record the refusal
-                    // on the existing key window after rolling back the charges.
+                    // Keep the checkout across rollback so queued requests cannot
+                    // take it before we record the denial on the exhausted window.
                     sqlx::query(
                         "UPDATE web_rate_limits SET denied = true
                          WHERE limiter_name = $1 AND key_hash = $2
@@ -336,7 +337,7 @@ impl RateLimiter {
                     .bind(policy.name())
                     .bind(hash)
                     .bind(window_start_epoch)
-                    .execute(&self.pool)
+                    .execute(&mut *connection)
                     .await
                     .map_err(|_| self.unavailable(policy))?;
                     return Err(Denial::Limited { retry_after });

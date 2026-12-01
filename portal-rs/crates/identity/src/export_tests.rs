@@ -79,6 +79,45 @@ async fn configured_export_requires_mounted_password_confirmation() -> TestResul
     Ok(())
 }
 
+#[test]
+fn export_link_respects_feature_flag() -> TestResult {
+    const CHILD_FLAG: &str = "OTERYN_TEST_EXPORT_LINK_EXPECTED";
+    if let Ok(expected) = std::env::var(CHILD_FLAG) {
+        for locale in ["pl", "en"] {
+            let actions = crate::navigation::overview_actions(locale, false, false);
+            let export = format!("/{locale}/account/privacy/export?start=true");
+            assert_eq!(
+                actions.iter().any(|link| link.url == export),
+                expected == "true"
+            );
+            assert!(
+                actions
+                    .iter()
+                    .any(|link| link.section == "account-security")
+            );
+        }
+        return Ok(());
+    }
+    for enabled in ["false", "true"] {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "export::tests::export_link_respects_feature_flag",
+            ])
+            .env(CHILD_FLAG, enabled)
+            .env("OTERYN_ACCOUNT_EXPORT_ENABLED", enabled)
+            .env("OTERYN_ACCOUNT_CREDENTIALS", "true")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{stderr}"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn postgres_owner_export_and_refusals() -> TestResult {
     let started = std::time::Instant::now();
@@ -338,6 +377,156 @@ async fn postgres_owner_export_and_refusals() -> TestResult {
 }
 
 use crate::privacy::test_support as deadline_database;
+
+#[tokio::test]
+async fn postgres_export_denial_keeps_its_connection_under_contention() -> TestResult {
+    use oteryn_web::ratelimit::{NamedPolicy, RateLimiter};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::sync::Notify;
+    use tower::ServiceExt;
+
+    #[derive(Default)]
+    struct CheckoutGate {
+        armed: AtomicBool,
+        checked_out: Notify,
+        waiter_queued: Notify,
+    }
+
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let (pool, admin, schema) = deadline_database::database(&url).await?;
+    crate::rate_clock::install(&pool).await?;
+    let now: i64 = sqlx::query_scalar(
+        "SELECT floor(extract(epoch FROM instant))::bigint FROM audit_rate_clock",
+    )
+    .fetch_one(&pool)
+    .await?;
+    let (owner, token) = journal_owner(&pool, "throttled", 'a').await?;
+    let request = |locale, csrf| -> TestResult<_> {
+        let mut request = journal_post(&token, None, csrf)?;
+        *request.uri_mut() = format!("/{locale}/account/privacy/export").parse()?;
+        Ok(request)
+    };
+
+    let path = schema.clone();
+    let gate = Arc::new(CheckoutGate::default());
+    let limiter_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(1))
+        .after_connect(move |conn, _| {
+            let path = path.clone();
+            Box::pin(async move {
+                sqlx::query("SELECT set_config('search_path',$1 || ',pg_catalog',false)")
+                    .bind(path)
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .before_acquire({
+            let gate = gate.clone();
+            move |_, _| {
+                let gate = gate.clone();
+                Box::pin(async move {
+                    if gate.armed.swap(false, Ordering::AcqRel) {
+                        gate.checked_out.notify_one();
+                        gate.waiter_queued.notified().await;
+                    }
+                    Ok(true)
+                })
+            }
+        })
+        .connect(&url)
+        .await?;
+    let app = configured_router(pool.clone(), ExportConfig { enabled: true }, true)
+        .layer(axum::Extension(RateLimiter::new(limiter_pool.clone())));
+    let disabled = configured_router(pool.clone(), ExportConfig::default(), true);
+    let budgets = || {
+        sqlx::query_as::<_, (String, i64, bool, Option<i64>, i64)>(
+            "SELECT limiter_name, count, denied, limit_threshold, extract(epoch FROM window_start)::bigint
+             FROM web_rate_limits ORDER BY limiter_name, window_start",
+        )
+        .fetch_all(&pool)
+    };
+    for (locale, exhausted) in [
+        ("pl", NamedPolicy::IdentityDataExport),
+        ("en", NamedPolicy::IdentityDataExportSource),
+    ] {
+        sqlx::query("DELETE FROM web_rate_limits")
+            .execute(&pool)
+            .await?;
+        let response = disabled.clone().oneshot(request(locale, true)?).await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let response = app.clone().oneshot(request(locale, false)?).await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(budgets().await?.is_empty());
+
+        let response = app.clone().oneshot(request(locale, true)?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let document: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 1024 * 1024).await?,
+        )?;
+        assert_eq!(document["account"]["id"], owner.to_string());
+        let window: i64 = sqlx::query_scalar(
+            "UPDATE web_rate_limits SET count = $2 WHERE limiter_name = $1
+             RETURNING extract(epoch FROM window_start)::bigint",
+        )
+        .bind(exhausted.name())
+        .bind(exhausted.limit())
+        .fetch_one(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO web_rate_limits (limiter_name, key_hash, window_start, count)
+             SELECT limiter_name, key_hash, window_start - make_interval(secs => $2), count
+             FROM web_rate_limits WHERE limiter_name = $1",
+        )
+        .bind(exhausted.name())
+        .bind(exhausted.window_seconds() as f64)
+        .execute(&pool)
+        .await?;
+        let mut expected = budgets().await?;
+        for row in &mut expected {
+            if row.0 == exhausted.name() && row.4 == window {
+                row.2 = true;
+            }
+        }
+
+        gate.armed.store(true, Ordering::Release);
+        let waiter = async {
+            gate.checked_out.notified().await;
+            let mut checkout = std::pin::pin!(limiter_pool.acquire());
+            // Queue another checkout before the limiter runs, and hold its
+            // connection until the POST completes. Pool FIFO makes a second
+            // checkout by the POST time out.
+            assert!(futures_util::poll!(&mut checkout).is_pending());
+            gate.waiter_queued.notify_one();
+            checkout.await
+        };
+        let post = app.clone().oneshot(request(locale, true)?);
+        let (response, waiting_connection) =
+            tokio::time::timeout(Duration::from_secs(4), async { tokio::join!(post, waiter) })
+                .await?;
+        let waiting_connection = waiting_connection?;
+        let response = response?;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS, "{locale}");
+        assert_eq!(response.headers()[header::CONTENT_LANGUAGE], locale);
+        let retry_after: i64 = response.headers()[header::RETRY_AFTER].to_str()?.parse()?;
+        assert_eq!(retry_after, window + exhausted.window_seconds() - now);
+        assert_eq!(budgets().await?, expected);
+        drop(waiting_connection);
+
+        let replay = configured_router(pool.clone(), ExportConfig { enabled: true }, true)
+            .layer(axum::Extension(RateLimiter::new(limiter_pool.clone())))
+            .oneshot(request(locale, true)?)
+            .await?;
+        assert_eq!(replay.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(budgets().await?, expected);
+    }
+    drop(app);
+    limiter_pool.close().await;
+    deadline_database::close(pool, admin, schema).await?;
+    Ok(())
+}
 
 #[tokio::test]
 async fn audit3_unread_export_delivers_terminal_error() -> TestResult {
