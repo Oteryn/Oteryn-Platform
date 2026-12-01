@@ -358,8 +358,9 @@ impl Runtime {
             };
             let completed = row.state == State::Completed;
             let payment_buyer = actor.is_some() && actor == candidate.payment_buyer;
+            let has_payment_window = candidate.payment_deadline.is_some();
             let awaiting_payment = row.state == State::Active
-                && candidate.payment_deadline.is_some()
+                && has_payment_window
                 && !candidate.annulled
                 && !candidate.payment_failed
                 && !cancelling;
@@ -369,12 +370,15 @@ impl Runtime {
                 && !cancelling
                 && consent
                 && !refused
-                && (candidate.payment_deadline.is_none() || payment_buyer)
-                && self
-                    .authority()
-                    .escrow_ready(&mut tx, &row)
-                    .await
-                    .map_err(core_error)?;
+                && (!has_payment_window || payment_buyer)
+                && if has_payment_window {
+                    self.authority()
+                        .settlement_escrow_ready(&mut tx, &row)
+                        .await
+                } else {
+                    self.authority().escrow_ready(&mut tx, &row).await
+                }
+                .map_err(core_error)?;
             let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
                 .fetch_one(&mut *tx)
                 .await?;
@@ -414,7 +418,7 @@ impl Runtime {
             } else {
                 false
             };
-            let visible = eligible && candidate.payment_deadline.is_none();
+            let visible = eligible && !has_payment_window;
             let can_bid = visible
                 && actor.is_some()
                 && !owner

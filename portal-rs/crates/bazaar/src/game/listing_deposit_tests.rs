@@ -641,13 +641,64 @@ async fn tibia_manual_payment_requires_step_up_and_uses_persisted_deadline() {
     db.end().await;
 }
 
+async fn post_payment(
+    db: &BrowserFixture,
+    listing: Uuid,
+    request_id: Uuid,
+    lang: &str,
+    csrf: &str,
+) -> axum::http::StatusCode {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let mut request = Request::post(format!("/{lang}/account/bazaar/{listing}/control"))
+        .header(
+            "cookie",
+            format!("{}={BUYER_SESSION_TOKEN}", oteryn_web::session::COOKIE_NAME),
+        )
+        .header("origin", "https://portal.test")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(format!(
+            "_csrf={csrf}&request_id={request_id}&action=pay"
+        )))
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            12345,
+        ))));
+    db.runtime
+        .browser_router()
+        .oneshot(request)
+        .await
+        .unwrap()
+        .status()
+}
+
+async fn replay_watermark(db: &BrowserFixture, watermark: &[u8]) {
+    let mut tx = db.pool.begin().await.unwrap();
+    let now = runtime::now(&mut tx).await.unwrap();
+    Outbox {
+        settings: Settings {
+            preparation_enabled: true,
+            game_enabled: false,
+        },
+    }
+    .ingest(
+        &mut tx,
+        &db.runtime.authority().config.projection_authority,
+        watermark,
+        now,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
 #[tokio::test]
 async fn r3_manual_payment_can_retry_after_escrow_proof_recovers() {
-    use axum::{
-        body::Body,
-        http::{Request, StatusCode},
-    };
-    use tower::ServiceExt;
+    use axum::http::StatusCode;
 
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let (db, listing, _) = tibia_fixture(true, true).await;
@@ -667,32 +718,12 @@ async fn r3_manual_payment_can_retry_after_escrow_proof_recovers() {
     .await
     .unwrap();
     let request = Uuid::now_v7();
-    let app = db.runtime.browser_router();
-    let post = |csrf: String| {
-        let mut post = Request::post(format!("/en/account/bazaar/{listing}/control"))
-            .header(
-                "cookie",
-                format!("{}={BUYER_SESSION_TOKEN}", oteryn_web::session::COOKIE_NAME),
-            )
-            .header("origin", "https://portal.test")
-            .header("content-type", "application/x-www-form-urlencoded")
-            .body(Body::from(format!(
-                "_csrf={csrf}&request_id={request}&action=pay"
-            )))
-            .unwrap();
-        post.extensions_mut()
-            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
-                [127, 0, 0, 1],
-                12345,
-            ))));
-        app.clone().oneshot(post)
-    };
     assert_eq!(
-        post("invalid".into()).await.unwrap().status(),
+        post_payment(&db, listing, request, "en", "invalid").await,
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        post("c".repeat(64)).await.unwrap().status(),
+        post_payment(&db, listing, request, "en", &"c".repeat(64)).await,
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert!(awaiting_payment(&db, listing).await);
@@ -708,27 +739,11 @@ async fn r3_manual_payment_can_retry_after_escrow_proof_recovers() {
         .unwrap()
     );
 
-    let mut tx = db.pool.begin().await.unwrap();
-    let now = runtime::now(&mut tx).await.unwrap();
-    Outbox {
-        settings: Settings {
-            preparation_enabled: true,
-            game_enabled: false,
-        },
-    }
-    .ingest(
-        &mut tx,
-        &db.runtime.authority().config.projection_authority,
-        watermark.as_bytes(),
-        now,
-    )
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
+    replay_watermark(&db, watermark.as_bytes()).await;
 
     for _ in 0..2 {
         assert_eq!(
-            post("c".repeat(64)).await.unwrap().status(),
+            post_payment(&db, listing, request, "en", &"c".repeat(64)).await,
             StatusCode::SEE_OTHER
         );
     }
@@ -769,6 +784,252 @@ async fn r3_legacy_coin_auction_closes_after_projection_rebuild() {
             .unwrap();
     assert_eq!(settlement, (buyer, 100));
     assert_eq!(portfolio(&db, buyer).await, (29, 121));
+    assert!(!awaiting_payment(&db, listing).await);
+    authorize_buyer(&db).await;
+    for lang in ["pl", "en"] {
+        let (status, html) = buyer_get(&db, &format!("/{lang}/bazaar/{listing}")).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert!(!html.contains(r#"name="action" value="pay""#));
+        assert_eq!(
+            post_payment(&db, listing, Uuid::now_v7(), lang, &"c".repeat(64)).await,
+            axum::http::StatusCode::FORBIDDEN
+        );
+    }
+    db.end().await;
+}
+
+#[tokio::test]
+async fn rebuilt_tibia_custody_worker_opens_winner_window() {
+    use axum::http::StatusCode;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (mut db, listing, _) = tibia_fixture(true, false).await;
+    let buyer = uid("13");
+    fund(&db, buyer, 13).await;
+    coin_bid(&db, listing, buyer, 121).await.unwrap();
+    let old_worker = db.runtime.clone();
+    recovery_tests::recover_character(&mut db, listing).await;
+
+    for lang in ["pl", "en"] {
+        for path in ["bazaar", "bazaar/items", "bazaar/discovery"] {
+            let (status, html) = db.get(&format!("/{lang}/{path}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(!html.contains(&listing.to_string()), "{lang}/{path}");
+        }
+        assert_eq!(
+            db.get(&format!("/{lang}/bazaar/{listing}")).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert!(matches!(
+        coin_bid(&db, listing, buyer, 130).await,
+        Err(Error::Unavailable)
+    ));
+
+    let end: time::OffsetDateTime = sqlx::query_scalar(
+        "UPDATE bazaar_listings SET ends_at=clock_timestamp()-interval '1 second'
+         WHERE id=$1 RETURNING ends_at",
+    )
+    .bind(listing)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(matches!(old_worker.tick().await, Err(Error::Unavailable)));
+    assert!(!awaiting_payment(&db, listing).await);
+    for _ in 0..2 {
+        db.runtime.tick().await.unwrap();
+    }
+    let window: Option<(Uuid, i64, i64, time::OffsetDateTime)> = sqlx::query_as(
+        "SELECT buyer,price,original_reserve,deadline FROM bazaar_auction_payment_windows
+         WHERE listing_id=$1",
+    )
+    .bind(listing)
+    .fetch_optional(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        window,
+        Some((buyer, 100, 13, end + time::Duration::hours(72))),
+        "the worker must persist a window after rebuilding custody"
+    );
+    assert_eq!(portfolio(&db, buyer).await, (0, 13));
+    db.end().await;
+}
+
+#[tokio::test]
+async fn rebuilt_tibia_custody_legacy_browser_payment() {
+    rebuilt_tibia_browser_payment(false).await;
+}
+
+#[tokio::test]
+async fn rebuilt_tibia_custody_scoped_browser_payment() -> Result<(), Box<dyn std::error::Error>> {
+    if !run_with_scoped_authorization("rebuilt_tibia_custody_scoped_browser_payment")? {
+        rebuilt_tibia_browser_payment(true).await;
+    }
+    Ok(())
+}
+
+async fn rebuilt_tibia_browser_payment(scoped: bool) {
+    use axum::http::StatusCode;
+    use oteryn_wallet::op_auth::{Binding, Effect};
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (mut db, listing, _) = tibia_fixture(true, false).await;
+    let buyer = uid("13");
+    fund(&db, buyer, 13).await;
+    // The winner and reserve can predate scoped authorization.
+    accept_legacy_core_bid(&db, listing, buyer, Uuid::now_v7())
+        .await
+        .unwrap();
+    close(&db, listing, 1).await;
+    assert!(awaiting_payment(&db, listing).await);
+    authorize_buyer(&db).await;
+    fund(&db, buyer, 87).await;
+    recovery_tests::recover_character(&mut db, listing).await;
+    // Disable admission of new Tibia-funded listings after this window opened.
+    let config = std::sync::Arc::make_mut(&mut db.runtime.config);
+    config.tibia_funding = false;
+    config.coin_maturity = true;
+
+    let payment = Uuid::now_v7();
+    let csrf = "c".repeat(64);
+    assert_eq!(
+        post_payment(&db, listing, payment, "en", "invalid").await,
+        StatusCode::FORBIDDEN
+    );
+    if scoped {
+        assert_eq!(
+            post_payment(&db, listing, payment, "pl", &csrf).await,
+            StatusCode::FORBIDDEN
+        );
+        sqlx::query("DELETE FROM account_mfa_totp WHERE account_id=$1")
+            .bind(buyer)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let reservation: Uuid = sqlx::query_scalar(
+            "SELECT reservation FROM bazaar_auction_payment_windows WHERE listing_id=$1",
+        )
+        .bind(listing)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        confirm(
+            &db.pool,
+            &Binding {
+                operation: payment,
+                effect: Effect::BazaarPayment,
+                sender: buyer,
+                recipient: uid("11"),
+                amount: 87,
+                context: &format!("{listing}:{reservation}:100"),
+            },
+            &buyer_session_hash(),
+        )
+        .await
+        .unwrap();
+    }
+
+    // Without a current watermark, custody is unproven even after rebuilding.
+    let watermark: String = sqlx::query_scalar(
+        "DELETE FROM bazaar_game_projections WHERE kind='WATERMARK' RETURNING canonical_body",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let (status, html) = buyer_get(&db, &format!("/pl/bazaar/{listing}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!html.contains(r#"name="action" value="pay""#));
+    assert_eq!(
+        post_payment(&db, listing, payment, "pl", &csrf).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(awaiting_payment(&db, listing).await);
+    assert_eq!(portfolio(&db, buyer).await, (87, 13));
+
+    replay_watermark(&db, watermark.as_bytes()).await;
+
+    for (lang, label, reserve_label) in [
+        ("en", "Pay from Wallet", "Bid reserve"),
+        ("pl", "Zapłać z portfela", "Rezerwacja oferty"),
+    ] {
+        let detail = format!("/{lang}/bazaar/{listing}");
+        let (status, html) = buyer_get(&db, &detail).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(r#"name="action" value="pay""#), "{lang}");
+        assert!(html.contains(label));
+        let action = if scoped {
+            format!("/{lang}/shop/authorize-auction/{listing}")
+        } else {
+            format!("/{lang}/account/bazaar/{listing}/control")
+        };
+        assert!(html.contains(&format!(r#"action="{action}""#)));
+        assert!(html.contains("<dd>87 Coins</dd>"));
+        assert!(html.contains(&format!("<dt>{reserve_label}</dt><dd>13 Coins</dd>")));
+        let (status, alias) = buyer_get(&db, &format!("/{lang}/bazaar/items/{listing}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(alias.contains(label));
+        for path in ["account/bazaar", "bazaar", "bazaar/items"] {
+            let (status, index) = buyer_get(&db, &format!("/{lang}/{path}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                index.contains(&format!(r#"href="{detail}""#)),
+                "{lang}/{path}"
+            );
+            assert!(index.contains("<dd>87 Coins</dd>"), "{lang}/{path}");
+            assert!(!index.contains(r#"name="action" value="pay""#));
+        }
+        assert_eq!(db.get(&detail).await.0, StatusCode::NOT_FOUND);
+    }
+
+    for lang in ["pl", "en"] {
+        assert_eq!(
+            post_payment(&db, listing, payment, lang, &csrf).await,
+            StatusCode::SEE_OTHER
+        );
+    }
+    assert_eq!(
+        listing_state(&db, listing).await,
+        crate::State::AwaitingDelivery
+    );
+    let settled: (Uuid, i64) =
+        sqlx::query_as("SELECT buyer,amount FROM bazaar_settlements WHERE listing_id=$1")
+            .bind(listing)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(settled, (buyer, 100));
+    assert_eq!(portfolio(&db, buyer).await, (0, 100));
+    db.end().await;
+}
+
+#[tokio::test]
+async fn rebuilt_tibia_custody_worker_expires_window_as_nonpayment() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (mut db, listing, _) = tibia_fixture(true, false).await;
+    let buyer = uid("13");
+    fund(&db, buyer, 13).await;
+    coin_bid(&db, listing, buyer, 121).await.unwrap();
+    let end = close(&db, listing, 72 * 3600 - 5).await;
+    assert!(awaiting_payment(&db, listing).await);
+    recovery_tests::recover_character(&mut db, listing).await;
+    wait_for_deadline(&db, end).await;
+    db.runtime.tick().await.unwrap();
+    let disposition: Option<(i64, bool)> = sqlx::query_as(
+        "SELECT forfeited, EXISTS(SELECT FROM bazaar_auction_funding_failures WHERE listing_id=$1)
+         FROM bazaar_auction_annulments WHERE listing_id=$1",
+    )
+    .bind(listing)
+    .fetch_optional(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        disposition,
+        Some((13, false)),
+        "current rebuilt custody must permit the normal nonpayment disposition"
+    );
+    assert_eq!(portfolio(&db, buyer).await, (0, 0));
+    assert_eq!(portfolio(&db, Uuid::nil()).await, (13, 0));
     db.end().await;
 }
 
@@ -787,14 +1048,20 @@ async fn assert_buyer_payment_page(
 }
 
 async fn buyer_listing_html(db: &BrowserFixture, listing: Uuid) -> String {
+    let (status, body) = buyer_get(db, &format!("/en/bazaar/{listing}")).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    body
+}
+
+async fn buyer_get(db: &BrowserFixture, path: &str) -> (axum::http::StatusCode, String) {
     use axum::{
         body::{Body, to_bytes},
-        http::{Request, StatusCode, header},
+        http::{Request, header},
     };
     use tower::ServiceExt;
 
     let request = Request::builder()
-        .uri(format!("/en/bazaar/{listing}"))
+        .uri(path)
         .header(
             header::COOKIE,
             format!("{}={BUYER_SESSION_TOKEN}", oteryn_web::session::COOKIE_NAME),
@@ -802,9 +1069,9 @@ async fn buyer_listing_html(db: &BrowserFixture, listing: Uuid) -> String {
         .body(Body::empty())
         .unwrap();
     let response = db.runtime.browser_router().oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    let status = response.status();
     let body = to_bytes(response.into_body(), 128 * 1024).await.unwrap();
-    String::from_utf8(body.to_vec()).unwrap()
+    (status, String::from_utf8(body.to_vec()).unwrap())
 }
 
 #[tokio::test]
