@@ -28,6 +28,7 @@ def report(
     *,
     open_prs: list[int] | None = None,
     claims: list[str] | None = None,
+    issue_head: str | None = None,
     protected: bool = False,
     settings_findings: list[dict] | None = None,
 ) -> dict:
@@ -38,6 +39,7 @@ def report(
         ],
         open_prs={branch: list(open_prs or [])},
         active_claims={branch: list(claims or [])},
+        issue_claims={branch: issue_head} if issue_head is not None else {},
         settings=good_settings(),
         settings_findings=list(settings_findings or []),
     )
@@ -76,6 +78,45 @@ def test_unexplained_remote_branch_fails():
     assert "UNEXPLAINED_REMOTE_BRANCH" in codes(value)
     assert value["new_unexplained_branches"] == ["feat/issue-9999-orphan"]
     assert value["new_unexplained_branch_count"] == 1
+
+
+def test_historical_issue_accounts_for_only_the_claimed_head():
+    branch = "ops/historical"
+    exact = report(branch, issue_head=BRANCH_SHA)
+    assert exact["finding_count"] == 0
+    assert exact["accounted"][-1]["active_claims"] == ["Issue #1173"]
+
+    drifted = report(branch, issue_head="c" * 40)
+    assert "HISTORICAL_ISSUE_HEAD_DRIFT" in codes(drifted)
+    assert "UNEXPLAINED_REMOTE_BRANCH" in codes(drifted)
+    assert drifted["accounted"][-1]["active_claims"] == []
+
+
+def test_historical_claims_come_from_the_live_open_issue():
+    class Client:
+        repo = "Oteryn/Oteryn-Platform"
+        issue = {
+            "number": 1173,
+            "state": "open",
+            "body": f"branch: ops/historical\r\n- head at reconciliation: `{BRANCH_SHA}`\r\n",
+        }
+
+        def request(self, method, path):
+            assert method == "GET"
+            assert path == "/repos/Oteryn/Oteryn-Platform/issues/1173"
+            return self.issue, {}
+
+    client = Client()
+    assert m.historical_issue_claims(client) == {"ops/historical": BRANCH_SHA}
+    client.issue["body"] *= 2
+    try:
+        m.historical_issue_claims(client)
+    except ValidationError:
+        pass
+    else:
+        raise AssertionError("duplicate Issue claims must fail closed")
+    client.issue["state"] = "closed"
+    assert m.historical_issue_claims(client) == {}
 
 
 def test_forbidden_active_namespace_fails():

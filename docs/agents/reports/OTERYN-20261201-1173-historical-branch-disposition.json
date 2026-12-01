@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "repository": "Oteryn/Oteryn-Platform",
+  "governing_issue": 1173,
+  "observed_on": "2026-12-01",
+  "main_sha": "462b799ae8259ad4636983494502c42656bf1d14",
+  "managed_recovery_report": "OTERYN-20260822-runner-closeout-managed-recovery.json",
+  "scope": "Disposition of the four ordinary branches named in Issue #1173. The Issue governs lifecycle. This report preserves the evidence for each disposition.",
+  "ref_evidence": "The four exact refs/heads names were absent from the remote. Both recovery refs matched the original managed recovery report. Both PR refs matched the closed, unmerged PR records and their source branch names.",
+  "historical_sha_evidence": "GitHub could not serve any of the four Issue-recorded commit objects by SHA. The dispositions below bind the verified PR or recovery heads separately from the Issue snapshot. Ancestry or exact-object retention for the Issue-recorded SHAs could not be established.",
+  "recovery_retention": "The existing managed refs retain the investigation and analysis histories under the owner, restore procedure and workflow evidence in the August report. The refs continue to serve that purpose pending a verified canonical replacement and a separate retention decision.",
+  "revalidation": "If any ordinary branch reappears or an evidence ref moves or disappears, reopen the evidence review and verify the exact live head, ownership and replacement before any terminal action. Any recovery deletion requires a separate decision under ADR 0039.",
+  "entries": [
+    {
+      "source_branch": "docs/oteryn-20260818-dyn-atlas-001-preflight-blocker",
+      "issue_head_sha": "5f15f9def29b1fc9c8fdbd941c347fabd9049f04",
+      "ordinary_ref": "absent",
+      "disposition": "DOCUMENT_ARCHIVE",
+      "represented_by": "refs/pull/1141/head",
+      "representation_head_sha": "ed2f6f34992d63b43bc8ff5cb05e55d0463202ca",
+      "evidence": "Closed-unmerged PR #1141 archives the blocker and explicitly supersedes it with the authorized Atlas repository and its DYN-ATLAS-001 lifecycle."
+    },
+    {
+      "source_branch": "ops/atlas-synology-runtime-bridge-20260816",
+      "issue_head_sha": "7efb1f699bd8d7c732025a8b6e6e251639b841a4",
+      "ordinary_ref": "absent",
+      "disposition": "MANAGED_RECOVERY",
+      "represented_by": "refs/oteryn-recovery/20260822/atlas-synology-runtime-bridge",
+      "representation_head_sha": "8e2f072fcbdb1994e969827347dc553d6b8935be",
+      "evidence": "The original recovery report maps this source branch to the exact currently fetchable investigation head and records the owner, purpose and restore procedure."
+    },
+    {
+      "source_branch": "ops/synology-docker-cleanup",
+      "issue_head_sha": "e188f6e5778b059ee1f3f0cfd6f29621a0b6625b",
+      "ordinary_ref": "absent",
+      "disposition": "DOCUMENT_ARCHIVE",
+      "represented_by": "refs/pull/1125/head",
+      "representation_head_sha": "374db9e124724ce7ff7457b671d16c5c8b78fe99",
+      "evidence": "Closed-unmerged PR #1125 records the one-off cleanup as complete and verifies the targeted removal. Its PR record and head preserve operational provenance."
+    },
+    {
+      "source_branch": "support/p0-sanitized-disasm-20260816",
+      "issue_head_sha": "1d833090f0b14095fff917bf43127742843ba4c3",
+      "ordinary_ref": "absent",
+      "disposition": "MANAGED_RECOVERY",
+      "represented_by": "refs/oteryn-recovery/20260822/p0-sanitized-disasm",
+      "representation_head_sha": "0a54b22645ef76964f17f1c41ac769398172761f",
+      "evidence": "The original recovery report maps this source branch to the exact currently fetchable analysis head and records the owner, purpose and restore procedure."
+    }
+  ],
+  "ref_mutations": []
+}
