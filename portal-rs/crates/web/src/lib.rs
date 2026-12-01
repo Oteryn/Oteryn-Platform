@@ -156,24 +156,6 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                     .filter(|v| v.trim().split(['-', ';']).next() == Some("en"))
                     .map_or("pl", |_| "en")
                     .to_owned();
-                let pending = session::SessionKey::<Option<String>>::new("oauth_return");
-                if request.method() == axum::http::Method::GET
-                    && request.uri().to_string().len() <= 8192
-                {
-                    // Origin-relative path and query only: the login accepts
-                    // nothing else as a return target.
-                    let target = if session.account_id().await.is_none() {
-                        request
-                            .uri()
-                            .path_and_query()
-                            .map(|p| p.as_str().to_owned())
-                    } else {
-                        None
-                    };
-                    if session.set(pending, &target).await.is_err() {
-                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                    }
-                }
                 let csrf = match session.csrf_token().await {
                     Ok(v) => v,
                     Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -207,7 +189,20 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                         csrf,
                         language,
                     });
-                next.run(request).await
+                let target = (request.method() == axum::http::Method::GET)
+                    .then(|| request.uri().path_and_query().cloned())
+                    .flatten();
+                let mut response = next.run(request).await;
+                if response
+                    .extensions_mut()
+                    .remove::<oteryn_gameauth::oauth::SignInRequired>()
+                    .is_some()
+                    && let Some(target) = target
+                {
+                    return session::oauth_sign_in::redirect(&session, target.as_str(), response)
+                        .await;
+                }
+                response
             }
         },
     ))

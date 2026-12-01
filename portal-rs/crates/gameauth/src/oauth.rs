@@ -643,7 +643,7 @@ async fn verify_scoped(
     tx.commit().await?;
     Ok((account, row.get("id")))
 }
-pub use oauth_http::secure_response;
+pub use oauth_http::{SignInRequired, secure_response};
 
 macro_rules! redacted_debug {
     ($($kind:ty),+ $(,)?) => { $(impl std::fmt::Debug for $kind {

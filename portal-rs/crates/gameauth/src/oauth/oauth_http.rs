@@ -195,6 +195,16 @@ fn sign_in(language: &str) -> Response {
     };
     no_store(Redirect::to(path).into_response())
 }
+/// A validated, anonymous GET can resume after signing in. The browser
+/// adapter binds the continuation to its own session.
+#[derive(Clone, Debug)]
+pub struct SignInRequired;
+
+fn sign_in_with_return(language: &str) -> Response {
+    let mut response = sign_in(language);
+    response.extensions_mut().insert(SignInRequired);
+    response
+}
 /// True only for a server-supplied proof bound to the same account.
 fn mfa_proven(mfa: Option<Extension<MfaSession>>, account: Uuid) -> bool {
     mfa.is_some_and(|Extension(m)| m.account == account)
@@ -215,7 +225,7 @@ async fn show(
         return refused(&state, browser.account, Error::InvalidRequest).await;
     }
     let Some(account) = browser.account else {
-        return sign_in(&browser.language);
+        return sign_in_with_return(&browser.language);
     };
     let mfa = mfa_proven(mfa, account);
     let language = browser.language.clone();
@@ -555,7 +565,7 @@ async fn show_challenge(
         return refused(&state, browser.account, Error::InvalidRequest).await;
     };
     let Some(account) = browser.account else {
-        return sign_in(&browser.language);
+        return sign_in_with_return(&browser.language);
     };
     let Some(Extension(proof)) = proof else {
         return refused(&state, Some(account), Error::InvalidRequest).await;

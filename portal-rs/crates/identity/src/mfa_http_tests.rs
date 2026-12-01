@@ -11,6 +11,7 @@ fn challenge_links_localized_retry_guidance_to_the_code_field() -> Result<(), as
             lang: language.code(),
             language,
             staff: false,
+            attempt_suffix: String::new(),
             csrf: String::new(),
             mode: "challenge",
             failed: true,
@@ -1349,5 +1350,162 @@ async fn mfa_login_displays_recovery_confirmation_once() -> Result<(), Box<dyn s
         assert_eq!(html.contains("Konto zostało odzyskane."), expected);
         assert!(html.contains("name=\"password\""));
     }
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_mfa_oauth_tab_keeps_selection_through_challenge_retry()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::login_http::tests::{
+        body, cookie, csrf, oauth_subprocess, oauth_tab, oauth_web, request,
+    };
+
+    if oauth_subprocess(
+        "mfa_http::tests::postgres_mfa_oauth_tab_keeps_selection_through_challenge_retry",
+        true,
+    )? {
+        return Ok(());
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let (account, codes) = enroll_browser_account(&db, &mfa).await?;
+    let web = oauth_web(&db.pool);
+    let app = compose(
+        Router::new(),
+        db.pool.clone(),
+        mfa.clone(),
+        SessionLayer::new(db.pool.clone()),
+    );
+    let (first, login_a, start) = oauth_tab(&web, "mfa-first", "", "pl").await?;
+    let guest = cookie(&start)?;
+    let (second, login_b, _) = oauth_tab(&web, "mfa-second", &guest, "en").await?;
+    let login_page = body(
+        app.clone()
+            .oneshot(request("GET", &login_a, &guest, "")?)
+            .await?,
+    )
+    .await?;
+    assert!(login_page.contains(&format!("action=\"{login_a}\"")));
+    let token = csrf(&login_page)?;
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &login_a,
+            &guest,
+            &format!("_csrf={token}&email=browser%40example.test&password=test+password"),
+        )?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    let challenge_a = login_a.replace("/login?", "/mfa/challenge?");
+    let challenge_b = login_b.replace("/login?", "/mfa/challenge?");
+    assert_eq!(response.headers()[header::LOCATION], challenge_a);
+    let rotated = cookie(&response)?;
+    let page = body(
+        app.clone()
+            .oneshot(request("GET", &challenge_a, &rotated, "")?)
+            .await?,
+    )
+    .await?;
+    assert!(page.contains(&format!("action=\"{challenge_a}\"")));
+    assert!(page.contains(&format!(
+        "action=\"{}\"",
+        challenge_a.replace("/challenge?", "/email?")
+    )));
+    let answer = format!("_csrf={}&code={}&remember=yes", csrf(&page)?, codes[0]);
+    for path in [&challenge_b, &challenge_b.replace("/challenge?", "/email?")] {
+        let refused = app
+            .clone()
+            .oneshot(request("POST", path, &rotated, &answer)?)
+            .await?;
+        assert_eq!(refused.headers()[header::LOCATION], login_b);
+    }
+    let bad = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &challenge_a,
+            &rotated,
+            &format!("_csrf={}&code=invalid", csrf(&page)?),
+        )?)
+        .await?;
+    assert_eq!(bad.headers()[header::LOCATION], challenge_a);
+    let accepted = app
+        .clone()
+        .oneshot(request("POST", &challenge_a, &rotated, &answer)?)
+        .await?;
+    assert_eq!(accepted.headers()[header::LOCATION], first);
+    let authenticated = cookie(&accepted)?;
+    let device = accepted
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|v| v.split(';').next())
+        .find(|v| v.starts_with(TRUSTED))
+        .ok_or("trusted device cookie")?;
+    let grant: String =
+        sqlx::query_scalar("SELECT data->>'mfa_grant' FROM web_sessions WHERE account_id=$1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await?;
+    assert!(mfa.satisfied(account, &grant).await?);
+    let next = app
+        .clone()
+        .oneshot(request("GET", &login_b, &authenticated, "")?)
+        .await?;
+    assert_eq!(next.headers()[header::LOCATION], second);
+    let replay = app
+        .clone()
+        .oneshot(request("POST", &challenge_a, &rotated, &answer)?)
+        .await?;
+    assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+
+    let (trusted_target, trusted_login, start) = oauth_tab(&web, "trusted-first", "", "en").await?;
+    let guest = cookie(&start)?;
+    let (_, _, _) = oauth_tab(&web, "trusted-second", &guest, "pl").await?;
+    let browser = format!("{guest}; {device}");
+    let page = body(
+        app.clone()
+            .oneshot(request("GET", &trusted_login, &browser, "")?)
+            .await?,
+    )
+    .await?;
+    let form = format!(
+        "_csrf={}&email=browser%40example.test&password=",
+        csrf(&page)?
+    );
+    let refused = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &trusted_login,
+            &browser,
+            &format!("{form}wrong"),
+        )?)
+        .await?;
+    assert_eq!(refused.headers()[header::LOCATION], trusted_login);
+    let trusted = app
+        .oneshot(request(
+            "POST",
+            &trusted_login,
+            &browser,
+            &format!("{form}test+password"),
+        )?)
+        .await?;
+    assert_eq!(trusted.headers()[header::LOCATION], trusted_target);
+    let authenticated = cookie(&trusted)?;
+    let hash =
+        oteryn_identity::verify::token_hash(authenticated.split_once('=').ok_or("cookie")?.1);
+    let grant: String = sqlx::query_scalar(
+        "SELECT data->>'mfa_grant' FROM web_sessions WHERE id_hash=$1 AND account_id=$2",
+    )
+    .bind(hash)
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(mfa.satisfied(account, &grant).await?);
     db.close().await
 }

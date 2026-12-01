@@ -476,20 +476,35 @@ async fn challenge_flow(db: &Database) -> Result {
         )
         .await?;
     assert_eq!(r.status(), StatusCode::SEE_OTHER);
-    assert_eq!(
-        r.headers().get(header::LOCATION).ok_or("login")?,
-        "/en/login"
-    );
-    // The anonymous session keeps exactly this path and query for the login
-    // to return to (`login_http_tests`: the login side of the same target).
+    let login = r.headers().get(header::LOCATION).ok_or("login")?.to_str()?;
+    assert!(login.starts_with("/en/login?oauth_attempt="));
+    let attempt = query_value(login, "oauth_attempt")?;
+    // The continuation stores the original path and query under its own reference.
     let guest = set_cookie(&r)?;
     let stored: Option<String> = sqlx::query_scalar(
-        "SELECT data->>'oauth_return' FROM web_sessions WHERE account_id IS NULL",
+        "SELECT data->'oauth_sign_in'->($1::text)->>'target' FROM web_sessions WHERE account_id IS NULL",
     )
+    .bind(&attempt)
     .fetch_one(&db.pool)
     .await?;
     assert_eq!(stored.as_deref(), Some(target.as_str()));
     assert!(guest.starts_with("__Host-oteryn_session="));
+    let invalid = app
+        .clone()
+        .oneshot(
+            Request::get("/oauth/challenge?challenge_id=invalid")
+                .header(header::COOKIE, &guest)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    let after: serde_json::Value = sqlx::query_scalar(
+        "SELECT data->'oauth_sign_in' FROM web_sessions WHERE account_id IS NULL",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(after.as_object().ok_or("attempts")?.len(), 1);
+    assert_eq!(after[&attempt]["target"], target);
     let signed_in = cookie;
     let r = app
         .clone()

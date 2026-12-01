@@ -7,7 +7,7 @@ use axum::{
 };
 use tower::ServiceExt;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
-fn request(
+pub(crate) fn request(
     method: &str,
     path: &str,
     cookie: &str,
@@ -23,23 +23,23 @@ fn request(
         .insert(ConnectInfo("192.0.2.44:1234".parse::<SocketAddr>()?));
     Ok(req)
 }
-fn cookie(response: &Response) -> Result<String, Box<dyn std::error::Error>> {
+pub(crate) fn cookie(response: &Response) -> Result<String, Box<dyn std::error::Error>> {
     Ok(response
         .headers()
-        .get(header::SET_COOKIE)
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .filter_map(|value| value.split(';').next())
+        .find(|value| value.starts_with(&format!("{}=", session::COOKIE_NAME)))
         .ok_or("missing cookie")?
-        .to_str()?
-        .split(';')
-        .next()
-        .ok_or("empty cookie")?
         .to_owned())
 }
-async fn body(response: Response) -> Result<String, Box<dyn std::error::Error>> {
+pub(crate) async fn body(response: Response) -> Result<String, Box<dyn std::error::Error>> {
     Ok(String::from_utf8(
         to_bytes(response.into_body(), 100_000).await?.to_vec(),
     )?)
 }
-fn csrf(html: &str) -> Result<&str, Box<dyn std::error::Error>> {
+pub(crate) fn csrf(html: &str) -> Result<&str, Box<dyn std::error::Error>> {
     html.split("name=\"_csrf\" value=\"")
         .nth(1)
         .and_then(|v| v.split('"').next())
@@ -530,7 +530,14 @@ async fn audit02_paused_password_completion_refuses_reset_even_after_anonymous_g
                 let pool = pool.clone();
                 async move {
                     let proof = proof.lock().await.take().ok_or(StatusCode::UNAUTHORIZED)?;
-                    establish(&pool, Language::En, &session, proof, false).await
+                    establish(
+                        &pool,
+                        Language::En,
+                        &session,
+                        proof,
+                        (false, &Attempt::default()),
+                    )
+                    .await
                 }
             }),
         )
@@ -918,6 +925,302 @@ async fn login_displays_recovery_confirmation_once() -> TestResult {
         let html = body(page).await?;
         assert_eq!(html.contains("Your account has been recovered."), expected);
         assert!(html.contains("name=\"password\""));
+    }
+    db.close().await
+}
+
+const OAUTH_RETURN_CHILD: &str = "PORTAL_TEST_OAUTH_RETURN_CHILD";
+const CALLBACK: &str = "http://127.0.0.1:43210/callback";
+
+pub(crate) fn oauth_subprocess(
+    name: &str,
+    enabled: bool,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    if std::env::var(OAUTH_RETURN_CHILD).as_deref() == Ok(name) {
+        return Ok(false);
+    }
+    let config = serde_json::json!({
+        "enabled": enabled,
+        "clients": [{"client_id": "native-test", "redirect_uris": [CALLBACK]}]
+    });
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", name, "--nocapture"])
+        .env(OAUTH_RETURN_CHILD, name)
+        .env("PORTAL_OAUTH_CONFIG", config.to_string())
+        .env_remove("PORTAL_NATIVE_LOGIN_CHALLENGE")
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{stderr}"
+    );
+    Ok(true)
+}
+
+pub(crate) fn oauth_form(state: &str) -> Result<String, serde_urlencoded::ser::Error> {
+    let state = format!("oauth-test-state-{state}");
+    serde_urlencoded::to_string([
+        ("response_type", "code"),
+        ("client_id", "native-test"),
+        ("redirect_uri", CALLBACK),
+        ("scope", "game:ticket"),
+        ("state", state.as_str()),
+        (
+            "code_challenge",
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+        ),
+        ("code_challenge_method", "S256"),
+    ])
+}
+
+pub(crate) fn oauth_web(pool: &PgPool) -> Router {
+    oteryn_web::router(oteryn_web::AppState { db: pool.clone() }, "static")
+}
+
+pub(crate) async fn oauth_tab(
+    app: &Router,
+    state: &str,
+    guest: &str,
+    language: &str,
+) -> Result<(String, String, Response), Box<dyn std::error::Error>> {
+    let target = format!("/oauth/authorize?{}", oauth_form(state)?);
+    let mut req = request("GET", &target, guest, "")?;
+    req.headers_mut()
+        .insert(header::ACCEPT_LANGUAGE, language.parse()?);
+    let response = app.clone().oneshot(req).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let location = response.headers()[header::LOCATION].to_str()?.to_owned();
+    assert!(
+        location.starts_with(&format!("/{language}/login?oauth_attempt=")),
+        "{location}"
+    );
+    Ok((target, location, response))
+}
+
+#[tokio::test]
+async fn postgres_password_oauth_tabs_resume_exact_callbacks() -> TestResult {
+    if oauth_subprocess(
+        "login_http::tests::postgres_password_oauth_tabs_resume_exact_callbacks",
+        true,
+    )? {
+        return Ok(());
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let hash = oteryn_identity::password::hash("test password")?;
+    let account: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('tabs@example.test',$1,'active','en',now()) RETURNING id",
+    )
+    .bind(hash)
+    .fetch_one(&db.pool)
+    .await?;
+    let web = oauth_web(&db.pool);
+    let login = router(db.pool.clone(), true, SessionLayer::new(db.pool.clone()));
+    let response = login
+        .clone()
+        .oneshot(request("GET", "/en/login", "", "")?)
+        .await?;
+    let guest = cookie(&response)?;
+    let (a, b) = tokio::try_join!(
+        oauth_tab(&web, "first-client", &guest, "en"),
+        oauth_tab(&web, "second-client", &guest, "pl"),
+    )?;
+    let (first, login_a, _) = a;
+    let (second, login_b, _) = b;
+    let (_, expired, _) = oauth_tab(&web, "expired-client", &guest, "en").await?;
+    let invalid = web
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/oauth/authorize?client_id=bad",
+            &guest,
+            "",
+        )?)
+        .await?;
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    let live_attempts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM web_sessions, LATERAL jsonb_object_keys(data->'oauth_sign_in')",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(live_attempts, 3);
+    let expired_id = expired.split_once("oauth_attempt=").ok_or("attempt")?.1;
+    sqlx::query(
+        "UPDATE web_sessions SET data=jsonb_set(data,ARRAY['oauth_sign_in',$1,'expires'],'0')",
+    )
+    .bind(expired_id)
+    .execute(&db.pool)
+    .await?;
+    let verified_account: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,locale) VALUES('verify-tab@example.test','unused','en') RETURNING id",
+    ).fetch_one(&db.pool).await?;
+    let verify_token = "c".repeat(64);
+    sqlx::query(
+        "INSERT INTO account_email_tokens(account_id,token_hash,purpose,expires_at)
+                 VALUES($1,$2,'verify_email',now()+interval '1 hour')",
+    )
+    .bind(verified_account)
+    .bind(oteryn_identity::verify::token_hash(&verify_token))
+    .execute(&db.pool)
+    .await?;
+    let page = body(
+        login
+            .clone()
+            .oneshot(request("GET", &login_a, &guest, "")?)
+            .await?,
+    )
+    .await?;
+    let verification = web
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/en/verify-email?token={verify_token}"),
+            &guest,
+            &format!("_csrf={}", csrf(&page)?),
+        )?)
+        .await?;
+    assert_eq!(verification.status(), StatusCode::OK);
+    let fresh = cookie(&verification)?;
+    assert_ne!(guest, fresh);
+    // Resolve the replacement cookie and attempts from a separate pool/router.
+    let worker = db
+        .pool
+        .options()
+        .clone()
+        .connect_with((*db.pool.connect_options()).clone())
+        .await?;
+    let sign_in = router(worker.clone(), true, SessionLayer::new(worker.clone()));
+    let page = body(
+        sign_in
+            .clone()
+            .oneshot(request("GET", &login_a, &fresh, "")?)
+            .await?,
+    )
+    .await?;
+    assert!(page.contains(&format!("action=\"{login_a}\"")));
+    let token = csrf(&page)?;
+    let form = format!("_csrf={token}&email=tabs%40example.test&password=");
+    let refused = sign_in
+        .clone()
+        .oneshot(request("POST", &login_a, &fresh, &format!("{form}wrong"))?)
+        .await?;
+    assert_eq!(refused.headers()[header::LOCATION], login_a);
+    let no_csrf = sign_in
+        .clone()
+        .oneshot(request(
+            "POST",
+            &login_a,
+            &fresh,
+            "email=tabs%40example.test&password=test+password",
+        )?)
+        .await?;
+    assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+    let success = sign_in
+        .clone()
+        .oneshot(request(
+            "POST",
+            &login_a,
+            &fresh,
+            &format!("{form}test+password"),
+        )?)
+        .await?;
+    assert_eq!(success.headers()[header::LOCATION], first);
+    let signed_in = cookie(&success)?;
+    assert_ne!(fresh, signed_in);
+
+    // A different live session for the same account cannot resume this tab.
+    let foreign = "f".repeat(64);
+    sqlx::query("INSERT INTO web_sessions (id_hash,account_id,authorization_generation,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+                 SELECT sha256($1::bytea),id,native_security_generation,$2,'test',now()+interval '1 hour',now()+interval '1 hour' FROM accounts WHERE id=$3")
+        .bind(foreign.as_bytes()).bind("e".repeat(64)).bind(account).execute(&db.pool).await?;
+    let other = sign_in
+        .clone()
+        .oneshot(request(
+            "GET",
+            &login_b,
+            &format!("{}={foreign}", session::COOKIE_NAME),
+            "",
+        )?)
+        .await?;
+    assert_eq!(other.headers()[header::LOCATION], "/pl/");
+    let next = sign_in
+        .clone()
+        .oneshot(request("GET", &login_b, &signed_in, "")?)
+        .await?;
+    assert_eq!(next.headers()[header::LOCATION], second);
+    for (location, home) in [(&login_a, "/en/"), (&login_b, "/pl/"), (&expired, "/en/")] {
+        let response = sign_in
+            .clone()
+            .oneshot(request("GET", location, &signed_in, "")?)
+            .await?;
+        assert_eq!(response.headers()[header::LOCATION], home);
+    }
+
+    for (target, state) in [(first, "first-client"), (second, "second-client")] {
+        let consent = web
+            .clone()
+            .oneshot(request("GET", &target, &signed_in, "")?)
+            .await?;
+        assert_eq!(consent.status(), StatusCode::OK);
+        let html = body(consent).await?;
+        let form = format!(
+            "{}&_csrf={}&decision=approve",
+            oauth_form(state)?,
+            csrf(&html)?
+        );
+        let callback = web
+            .clone()
+            .oneshot(request("POST", "/oauth/authorize", &signed_in, &form)?)
+            .await?;
+        assert_eq!(callback.status(), StatusCode::FOUND);
+        let location = callback.headers()[header::LOCATION].to_str()?;
+        assert!(
+            location.starts_with(&format!("{CALLBACK}?code="))
+                && location.ends_with(&format!("&state=oauth-test-state-{state}"))
+        );
+    }
+    let codes: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM oauth_authorization_codes WHERE account_id=$1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(codes, 2);
+    worker.close().await;
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_oauth_off_has_no_sign_in_continuation() -> TestResult {
+    if oauth_subprocess(
+        "login_http::tests::postgres_oauth_off_has_no_sign_in_continuation",
+        false,
+    )? {
+        return Ok(());
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let web = oauth_web(&db.pool);
+    for path in [
+        format!("/oauth/authorize?{}", oauth_form("disabled")?),
+        "/oauth/challenge?state=disabled".to_owned(),
+    ] {
+        let response = web.clone().oneshot(request("GET", &path, "", "")?).await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(!response.headers().contains_key(header::LOCATION));
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+    }
+    let login = router(db.pool.clone(), true, SessionLayer::new(db.pool.clone()));
+    for language in ["en", "pl"] {
+        let response = login
+            .clone()
+            .oneshot(request("GET", &format!("/{language}/login"), "", "")?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!body(response).await?.contains("oauth_attempt"));
     }
     db.close().await
 }

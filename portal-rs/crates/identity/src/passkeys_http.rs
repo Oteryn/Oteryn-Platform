@@ -10,9 +10,10 @@ use oteryn_identity::passkeys::{Completion, Error, Passkeys};
 use oteryn_web::{
     Language,
     ratelimit::{Denial, Keys, NamedPolicy, RateLimiter},
-    session::{self, BrowserSession, PrivilegeChange, SessionLayer},
+    session::{self, BrowserSession, PrivilegeChange, SessionLayer, oauth_sign_in::Attempt},
 };
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::net::SocketAddr;
 use uuid::Uuid;
@@ -106,6 +107,7 @@ fn language(lang: &str) -> Result<Language, StatusCode> {
 struct Page {
     lang: &'static str,
     csrf: String,
+    attempt_suffix: String,
     account: bool,
     ids: Vec<Uuid>,
 }
@@ -151,9 +153,14 @@ async fn page(
     State(service): State<Passkeys>,
     Path(lang): Path<String>,
     Extension(session): Extension<BrowserSession>,
+    uri: Uri,
 ) -> Result<Response, StatusCode> {
     let lang = language(&lang)?;
     let account = session.account_id().await;
+    let attempt = Attempt::from_uri(&uri)?;
+    if account.is_some() && attempt.is_present() {
+        return crate::login_http::resume(lang, &session, &attempt).await;
+    }
     let ids = if let Some(id) = account {
         service.list(id).await.map_err(|error| match error {
             Error::Refused => StatusCode::FORBIDDEN,
@@ -164,6 +171,7 @@ async fn page(
     };
     let page = Page {
         lang: lang.code(),
+        attempt_suffix: attempt.suffix(),
         csrf: session
             .csrf_token()
             .await
@@ -262,14 +270,14 @@ async fn confirm(
 }
 // Each endpoint charges the shared limiter before credential verification.
 macro_rules! endpoint {
-    ($name:ident, $body:ident, $payload:ty) => {
+    ($name:ident, $body:ident, $payload:ty, $auth:literal) => {
         async fn $name(
             State(service): State<Passkeys>,
             Path(path): Path<std::collections::HashMap<String, String>>,
             Extension(session): Extension<BrowserSession>,
             Extension(limiter): Extension<RateLimiter>,
             peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-            headers: HeaderMap,
+            (headers, uri): (HeaderMap, Uri),
             payload: Result<Json<$payload>, axum::extract::rejection::JsonRejection>,
         ) -> Response {
             let Ok(lang) = language(path.get("lang").map_or("", String::as_str)) else {
@@ -281,8 +289,13 @@ macro_rules! endpoint {
             }
             let result = async {
                 let Json(input) = payload.map_err(|_| Error::Refused)?;
-                let binding = session.csrf_token().await?;
-                $body(&service, &session, &binding, input, &path).await
+                let csrf = session.csrf_token().await?;
+                let attempt = if $auth {
+                    Attempt::from_uri(&uri).map_err(|_| Error::Refused)?
+                } else {
+                    Attempt::default()
+                };
+                $body(&service, &session, &csrf, input, &path, attempt).await
             }
             .await;
             refused(&service, &session, result).await
@@ -295,6 +308,7 @@ async fn begin_register(
     binding: &str,
     input: Password,
     _: &std::collections::HashMap<String, String>,
+    _: Attempt,
 ) -> Result<serde_json::Value, Error> {
     let account = confirm(service, session, input).await?;
     serde_json::to_value(
@@ -310,6 +324,7 @@ async fn end_register(
     binding: &str,
     input: Completion,
     path: &std::collections::HashMap<String, String>,
+    _: Attempt,
 ) -> Result<serde_json::Value, Error> {
     let account = session.account_id().await.ok_or(Error::Refused)?;
     service.finish_registration(binding, account, input).await?;
@@ -317,17 +332,30 @@ async fn end_register(
     let lang = path.get("lang").ok_or(Error::Refused)?;
     Ok(serde_json::json!({"ok":true, "location":format!("/{lang}/login")}))
 }
+fn authentication_binding(csrf: &str, attempt: &Attempt) -> String {
+    if attempt.is_present() {
+        format!("{:x}", Sha256::digest([csrf, &attempt.suffix()].concat()))
+    } else {
+        csrf.to_owned()
+    }
+}
 async fn begin_authenticate(
     service: &Passkeys,
     session: &BrowserSession,
     binding: &str,
     _: Empty,
     _: &std::collections::HashMap<String, String>,
+    attempt: Attempt,
 ) -> Result<serde_json::Value, Error> {
-    if session.account_id().await.is_some() {
+    if session.account_id().await.is_some() || !attempt.available(session).await? {
         return Err(Error::Refused);
     }
-    serde_json::to_value(service.begin_authentication(binding).await?).map_err(|_| Error::Refused)
+    serde_json::to_value(
+        service
+            .begin_authentication(&authentication_binding(binding, &attempt))
+            .await?,
+    )
+    .map_err(|_| Error::Refused)
 }
 async fn end_authenticate(
     service: &Passkeys,
@@ -335,11 +363,15 @@ async fn end_authenticate(
     binding: &str,
     input: Completion,
     _: &std::collections::HashMap<String, String>,
+    attempt: Attempt,
 ) -> Result<serde_json::Value, Error> {
     if session.account_id().await.is_some() {
         return Err(Error::Refused);
     }
-    let proof = match service.finish_authorized(binding, input).await {
+    let proof = match service
+        .finish_authorized(&authentication_binding(binding, &attempt), input)
+        .await
+    {
         Err(Error::Refused) => {
             crate::login_http::record_failure(&service.pool).await;
             return Err(Error::Refused);
@@ -366,7 +398,7 @@ async fn end_authenticate(
         .await
         .map_err(|_| Error::Refused)?;
     let mut result = serde_json::json!({"ok":true});
-    if let Some(target) = crate::login_http::take_return(session).await? {
+    if let Some(target) = crate::login_http::selected_return(session, &attempt).await? {
         result["location"] = target.into();
     }
     Ok(result)
@@ -425,10 +457,10 @@ async fn remove(
     }
     refused(&service, &session, result).await
 }
-endpoint!(register_start, begin_register, Password);
-endpoint!(register_finish, end_register, Completion);
-endpoint!(authenticate_start, begin_authenticate, Empty);
-endpoint!(authenticate_finish, end_authenticate, Completion);
+endpoint!(register_start, begin_register, Password, false);
+endpoint!(register_finish, end_register, Completion, false);
+endpoint!(authenticate_start, begin_authenticate, Empty, true);
+endpoint!(authenticate_finish, end_authenticate, Completion, true);
 
 async fn headers(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let mut response = next.run(request).await;

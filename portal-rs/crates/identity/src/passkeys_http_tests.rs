@@ -314,7 +314,7 @@ async fn postgres_passkey_navigation_matches_route_eligibility() {
     db.close().await.unwrap();
 }
 
-async fn finish_browser_login(db: &database::Database) -> (Uuid, serde_json::Value) {
+async fn finish_browser_login(db: &database::Database, scoped: bool) -> (Uuid, serde_json::Value) {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as b64};
     use serde_json::json;
     use sha2::{Digest, Sha256};
@@ -349,14 +349,65 @@ async fn finish_browser_login(db: &database::Database) -> (Uuid, serde_json::Val
     let app = app(db, None).await;
     sqlx::query("UPDATE web_sessions SET data=jsonb_build_object('oauth_return',$1::text,'mfa_pending','previous challenge','mfa_grant','previous grant')")
         .bind(RETURN_TARGET).execute(&db.pool).await.unwrap();
+    let mut attempt = String::new();
+    let mut second = String::new();
+    let mut expected = String::new();
+    if scoped {
+        use crate::login_http::tests::{oauth_tab, oauth_web};
+        let web = oauth_web(&db.pool);
+        let guest = format!("{}={COOKIE}", session::COOKIE_NAME);
+        let (target, login, _) = oauth_tab(&web, "passkey-first", &guest, "en")
+            .await
+            .unwrap();
+        let (_, other, _) = oauth_tab(&web, "passkey-second", &guest, "pl")
+            .await
+            .unwrap();
+        attempt = format!("?{}", login.split_once('?').unwrap().1);
+        second = format!("?{}", other.split_once('?').unwrap().1);
+        expected = target;
+        let page = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/en/account/passkeys{attempt}"))
+                    .header("cookie", guest)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let html = to_bytes(page.into_body(), 65536).await.unwrap();
+        assert!(
+            std::str::from_utf8(&html)
+                .unwrap()
+                .contains(&format!("data-attempt=\"{attempt}\""))
+        );
+    }
     let start = app
         .clone()
-        .oneshot(request("authenticate/start", "{}", CSRF, true))
+        .oneshot(request(
+            &format!("authenticate/start{attempt}"),
+            "{}",
+            CSRF,
+            true,
+        ))
         .await
         .unwrap();
     assert_eq!(start.status(), StatusCode::OK);
     let start: serde_json::Value =
         serde_json::from_slice(&to_bytes(start.into_body(), 65536).await.unwrap()).unwrap();
+    if scoped {
+        let second_start = app
+            .clone()
+            .oneshot(request(
+                &format!("authenticate/start{second}"),
+                "{}",
+                CSRF,
+                true,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(second_start.status(), StatusCode::OK);
+    }
     let client = json!({"type":"webauthn.get","origin":"https://example.test",
         "challenge":start["options"]["publicKey"]["challenge"]})
     .to_string();
@@ -369,9 +420,23 @@ async fn finish_browser_login(db: &database::Database) -> (Uuid, serde_json::Val
         "response":{"userHandle":b64.encode(id),"authenticatorData":b64.encode(data),
         "clientDataJSON":b64.encode(client),"signature":b64.encode(signing.sign(&signed).unwrap())}
     }});
+    if scoped {
+        let refused = app
+            .clone()
+            .oneshot(request(
+                &format!("authenticate/finish{second}"),
+                &finish.to_string(),
+                CSRF,
+                true,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    }
     let response = app
+        .clone()
         .oneshot(request(
-            "authenticate/finish",
+            &format!("authenticate/finish{attempt}"),
             &finish.to_string(),
             CSRF,
             true,
@@ -379,10 +444,25 @@ async fn finish_browser_login(db: &database::Database) -> (Uuid, serde_json::Val
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    (
-        account,
-        serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap(),
-    )
+    let result: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+    if scoped {
+        assert_eq!(result["location"], expected);
+        let replay = app
+            .oneshot(request(
+                &format!("authenticate/finish{attempt}"),
+                &finish.to_string(),
+                CSRF,
+                true,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+        let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM web_sessions, LATERAL jsonb_object_keys(data->'oauth_sign_in') WHERE account_id=$1")
+            .bind(account).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(remaining, 1);
+    }
+    (account, result)
 }
 
 const RETURN_TARGET: &str = "/oauth/authorize?response_type=code&client_id=c&state=s";
@@ -393,7 +473,7 @@ async fn passkey_login_discards_pending_mfa_and_grant() {
         .await
         .unwrap()
         .expect("PostgreSQL required");
-    let (account, _) = finish_browser_login(&db).await;
+    let (account, _) = finish_browser_login(&db, false).await;
     let data: serde_json::Value =
         sqlx::query_scalar("SELECT data FROM web_sessions WHERE account_id=$1")
             .bind(account)
@@ -415,7 +495,7 @@ async fn passkey_login_consumes_oauth_return() {
         .await
         .unwrap()
         .expect("PostgreSQL required");
-    let (account, result) = finish_browser_login(&db).await;
+    let (account, result) = finish_browser_login(&db, false).await;
     assert_eq!(result["location"], RETURN_TARGET);
     let stored: Option<String> =
         sqlx::query_scalar("SELECT data->>'oauth_return' FROM web_sessions WHERE account_id=$1")
@@ -467,5 +547,21 @@ async fn passkey_management_distinguishes_storage_failure_from_refusal()
         app.oneshot(page()?).await?.status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_passkey_oauth_ceremony_rejects_other_tab_and_resumes_its_own()
+-> Result<(), Box<dyn std::error::Error>> {
+    if crate::login_http::tests::oauth_subprocess(
+        "passkeys_http::tests::postgres_passkey_oauth_ceremony_rejects_other_tab_and_resumes_its_own",
+        true,
+    )? {
+        return Ok(());
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    finish_browser_login(&db, true).await;
     db.close().await
 }

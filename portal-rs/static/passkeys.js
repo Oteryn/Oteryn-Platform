@@ -26,7 +26,8 @@
                 await post("/" + button.dataset.remove + "/remove", {password: password.value});
             } else {
                 const kind = button.dataset.passkey;
-                const start = await post("/" + kind + "/start", kind === "register" ? {password: password.value} : {});
+                const attempt = kind === "authenticate" ? root.dataset.attempt : "";
+                const start = await post("/" + kind + "/start" + attempt, kind === "register" ? {password: password.value} : {});
                 const options = start.options;
                 options.publicKey.challenge = decode(options.publicKey.challenge);
                 if (options.publicKey.user) options.publicKey.user.id = decode(options.publicKey.user.id);
@@ -40,7 +41,7 @@
                     if (credential.response[key]) response[key] = encode(credential.response[key]);
                 }
                 if (credential.response.getTransports) response.transports = credential.response.getTransports();
-                const finish = await post("/" + kind + "/finish", {token: start.token, credential: {
+                const finish = await post("/" + kind + "/finish" + attempt, {token: start.token, credential: {
                     id: credential.id, rawId: encode(credential.rawId), type: credential.type,
                     response, extensions: credential.getClientExtensionResults()
                 }});

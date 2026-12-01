@@ -18,6 +18,8 @@ use std::{
 };
 use tokio::sync::Mutex;
 
+pub mod oauth_sign_in;
+
 pub const COOKIE_NAME: &str = "__Host-oteryn_session";
 
 fn referral_activity_enabled() -> bool {
@@ -369,13 +371,41 @@ pub(crate) async fn logout_for_verification(
     if record.account_id.is_some_and(|id| id != verified_account) {
         return Ok(false);
     }
-    let deleted = sqlx::query(
-        "DELETE FROM web_sessions WHERE id_hash=$1 AND (account_id IS NULL OR account_id=$2)",
-    )
-    .bind(hash(&record.id))
-    .bind(verified_account)
-    .execute(&session.pool)
-    .await?;
+    if record.account_id.is_none() {
+        // Keep anonymous OAuth continuations on their original row while
+        // replacing the browser token and clearing other pre-verification state.
+        let id = random_token()?;
+        let csrf = random_token()?;
+        let changed = sqlx::query(
+            "UPDATE web_sessions SET id_hash=$2, csrf_token=$3, updated_at=clock_timestamp(),
+                 data=CASE WHEN data ? 'oauth_sign_in' THEN jsonb_build_object('oauth_sign_in',data->'oauth_sign_in') ELSE '{}'::jsonb END,
+                 sudo_until=NULL, authorization_generation=NULL
+             WHERE id_hash=$1 AND account_id IS NULL
+               AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()",
+        )
+        .bind(hash(&record.id))
+        .bind(hash(&id))
+        .bind(&csrf)
+        .execute(&session.pool)
+        .await?;
+        if changed.rows_affected() == 1 {
+            let session_id = record.session_id;
+            inner.cookie = Some(cookie(&id));
+            inner.record = Some(Record {
+                session_id,
+                id,
+                csrf,
+                account_id: None,
+            });
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    let deleted = sqlx::query("DELETE FROM web_sessions WHERE id_hash=$1 AND account_id=$2")
+        .bind(hash(&record.id))
+        .bind(verified_account)
+        .execute(&session.pool)
+        .await?;
     // Verification can already have revoked the session when it activated the
     // account. An existing row with the stable ID means the session survived.
     if deleted.rows_affected() == 0
@@ -470,7 +500,8 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
             .bind(hash(&previous_id)).bind(hash(&id)).bind(&csrf).bind(account).bind(sudo).bind(generation).execute(&mut *tx).await?
     } else if matches!(change, PrivilegeChange::ResetAnonymous) {
         sqlx::query(
-            "UPDATE web_sessions SET id_hash=$2, csrf_token=$3, data='{}'::jsonb,
+            "UPDATE web_sessions SET id_hash=$2, csrf_token=$3,
+                 data=CASE WHEN data ? 'oauth_sign_in' THEN jsonb_build_object('oauth_sign_in',data->'oauth_sign_in') ELSE '{}'::jsonb END,
                  sudo_until=NULL, authorization_generation=NULL, updated_at=clock_timestamp()
              WHERE id_hash=$1 AND account_id IS NULL
                AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()",

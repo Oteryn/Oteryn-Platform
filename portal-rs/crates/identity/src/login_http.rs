@@ -18,7 +18,9 @@ use oteryn_web::{
     CspNonce, Language,
     chrome::TurnstileCsp,
     ratelimit::{Denial, Keys, NamedPolicy, RateLimiter},
-    session::{self, BrowserSession, PrivilegeChange, SessionKey, SessionLayer},
+    session::{
+        self, BrowserSession, PrivilegeChange, SessionKey, SessionLayer, oauth_sign_in::Attempt,
+    },
 };
 use sqlx::PgPool;
 use std::net::{IpAddr, SocketAddr};
@@ -77,6 +79,7 @@ struct LoginPage {
     lang: &'static str,
     language: Language,
     staff: bool,
+    attempt_suffix: String,
     csrf: String,
     failed: bool,
     passkeys_enabled: bool,
@@ -125,13 +128,14 @@ async fn page(
     session: &BrowserSession,
     failed: bool,
     passkeys_enabled: bool,
-    staff: bool,
+    (staff, attempt): (bool, &Attempt),
     turnstile: Widget,
 ) -> Result<Response, StatusCode> {
     let page = LoginPage {
         lang: language.code(),
         language,
         staff,
+        attempt_suffix: attempt.suffix(),
         csrf: session
             .csrf_token()
             .await
@@ -182,6 +186,7 @@ async fn show(
     verifier: Option<Extension<Verifier>>,
     staff: Option<Extension<StaffHost>>,
 ) -> Result<Response, StatusCode> {
+    let attempt = login_attempt(&uri, staff.is_some())?;
     if let Some(staff) = &staff {
         staff.remember_return(&session).await?;
     }
@@ -189,7 +194,7 @@ async fn show(
         if staff.is_some() {
             return staff_host::return_after_login(&session).await;
         }
-        return Ok(redirect(&format!("/{}/", language.code())));
+        return resume(language, &session, &attempt).await;
     }
     let failed = session
         .get(LOGIN_FAILED)
@@ -207,7 +212,7 @@ async fn show(
         &session,
         failed,
         staff.is_none() && crate::passkeys_http::sign_in_available(&uri, &headers),
-        staff.is_some(),
+        (staff.is_some(), &attempt),
         Widget::new(verifier.as_deref(), Some(&nonce.0), false, language.code()),
     )
     .await
@@ -238,13 +243,14 @@ async fn submit(
     staff: Option<Extension<StaffHost>>,
     form: Result<Form<Credentials>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
+    let attempt = login_attempt(&uri, staff.is_some())?;
     if rejection.is_some() {
         return page(
             language,
             &session,
             false,
             staff.is_none() && crate::passkeys_http::sign_in_available(&uri, &headers),
-            staff.is_some(),
+            (staff.is_some(), &attempt),
             Widget::new(verifier.as_deref(), Some(&nonce.0), true, language.code()),
         )
         .await;
@@ -264,7 +270,7 @@ async fn submit(
     }
     let Some(Form(input)) = form.ok().filter(|Form(input)| input.valid()) else {
         record_password_submission(&pool, source, None).await?;
-        return refuse(language, &session).await;
+        return refuse(language, &session, &attempt).await;
     };
     keys.email = Some(oteryn_identity::accounts::normalize_email(&input.email));
     if let Err(e) = limiter.check(NamedPolicy::IdentityLogin, &[keys]).await {
@@ -276,7 +282,7 @@ async fn submit(
         if staff.is_some() {
             return staff_host::return_after_login(&session).await;
         }
-        return Ok(redirect(&format!("/{}/", language.code())));
+        return resume(language, &session, &attempt).await;
     }
     let email = input.email.clone();
     let account = login::authenticate_authorized(&pool, input).await;
@@ -288,10 +294,17 @@ async fn submit(
     .await?;
     let account = account.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if let Some(proof) = account {
-        establish(&pool, language, &session, proof, staff.is_some()).await
+        establish(
+            &pool,
+            language,
+            &session,
+            proof,
+            (staff.is_some(), &attempt),
+        )
+        .await
     } else {
         record_failure(&pool).await;
-        refuse(language, &session).await
+        refuse(language, &session, &attempt).await
     }
 }
 
@@ -413,7 +426,7 @@ async fn establish(
     language: Language,
     session: &BrowserSession,
     proof: login::Authorization,
-    staff: bool,
+    (staff, attempt): (bool, &Attempt),
 ) -> Result<Response, StatusCode> {
     let id = proof.account;
     session
@@ -434,13 +447,13 @@ async fn establish(
         if valid.is_err() {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
-        return refuse(language, session).await;
+        return refuse(language, session, attempt).await;
     }
     crate::sessions_http::complete_login(pool, session, id).await?;
     if staff {
         return staff_host::return_after_login(session).await;
     }
-    let target = take_return(session)
+    let target = selected_return(session, attempt)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(redirect(
@@ -466,7 +479,7 @@ async fn logout(
 
 #[cfg(test)]
 #[path = "login_http_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 const LOGIN_FAILED: SessionKey<bool> = SessionKey::new("login_failed");
 const RETURN: SessionKey<Option<String>> = SessionKey::new(login::RETURN_KEY);
@@ -506,10 +519,53 @@ fn redirect(path: &str) -> Response {
     *response.status_mut() = StatusCode::FOUND;
     response
 }
-async fn refuse(language: Language, session: &BrowserSession) -> Result<Response, StatusCode> {
+async fn refuse(
+    language: Language,
+    session: &BrowserSession,
+    attempt: &Attempt,
+) -> Result<Response, StatusCode> {
     session
         .set(LOGIN_FAILED, &true)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(redirect(&format!("/{}/login", language.code())))
+    Ok(redirect(&format!(
+        "/{}/login{}",
+        language.code(),
+        attempt.suffix()
+    )))
+}
+
+pub(crate) fn login_attempt(uri: &Uri, staff: bool) -> Result<Attempt, StatusCode> {
+    if staff {
+        Ok(Attempt::default())
+    } else {
+        Attempt::from_uri(uri)
+    }
+}
+
+pub(crate) async fn selected_return(
+    session: &BrowserSession,
+    attempt: &Attempt,
+) -> Result<Option<String>, sqlx::Error> {
+    if attempt.is_present() {
+        attempt.take(session).await
+    } else {
+        take_return(session).await
+    }
+}
+
+/// An already-signed-in tab can resume its own OAuth request, including after
+/// another tab rotates the shared cookie. Plain navigation leaves legacy state alone.
+pub(crate) async fn resume(
+    language: Language,
+    session: &BrowserSession,
+    attempt: &Attempt,
+) -> Result<Response, StatusCode> {
+    let target = attempt
+        .take(session)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(redirect(
+        &target.unwrap_or_else(|| format!("/{}/", language.code())),
+    ))
 }
