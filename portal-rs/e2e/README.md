@@ -518,6 +518,8 @@ python3 e2e/inventory.py
 ```
 
 Review its provisional inventory and update the explicit route expectations.
+Commit the source, inventory and expectations, and start Playwright from a
+clean checkout so its JSON report records the tested revision and inventory.
 Run the complete existing `node run.mjs ... test` command in all four projects.
 Do not select one project for acceptance. After that run, from `portal-rs/e2e/`:
 
@@ -525,12 +527,15 @@ Do not select one project for acceptance. After that run, from `portal-rs/e2e/`:
 node summarize.mjs
 ```
 
-The summarizer writes sanitized qualification.json and COVERAGE.md and fails if
-any route or registry section lacks a passing case in any project, any case was
-skipped/interrupted, any test failed, or any retry occurred. REPORT.md records
-Rust acceptance and the concrete source fixes. The qualification source digest
-excludes only REPORT.md, qualification.json and COVERAGE.md so that a subsequent
-evidence-only commit can refer to the immutable tested source candidate.
+Run the summarizer on the same revision with the same inventory and a clean
+`portal-rs` source tree. It verifies the report's capture metadata before
+writing `qualification.json` and `COVERAGE.md`. If the metadata is missing or
+invalid, rerun Playwright. The summary fails if any route or registry section
+lacks a passing case in any project, any case was skipped or interrupted, any
+test failed, or any retry occurred. `REPORT.md` records Rust acceptance and the
+concrete source fixes. The source check and digest exclude `REPORT.md`,
+`qualification.json` and `COVERAGE.md` so that a subsequent evidence-only
+commit can refer to the immutable tested source candidate.
 
 ### Console alerts and staff RBAC
 
