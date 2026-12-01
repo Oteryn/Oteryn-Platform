@@ -16,9 +16,31 @@ OTERYN_DATABASE_URL=postgres://... cargo run -p oteryn-portal -- serve
 OTERYN_DATABASE_URL=postgres://... cargo run -p oteryn-portal -- bootstrap-intent issue --actor <staff-uuidv7> --input request.json  # operator issuer, audited, see the producer contract
 ```
 
-After migrating, use an existing active account with a verified email,
-confirmed TOTP MFA, and no pending closure. Run first-administrator bootstrap
-from the operator console with the portal's database configuration.
+On a fresh production database, leave public registration closed. From the
+operator console with the portal's application configuration, run the account creation command.
+
+```sh
+oteryn-portal first-admin create-account --email '<operator email>' --locale en < /path/to/private/password-file
+```
+
+Use an operator-only file containing a single password. The command requires
+`OTERYN_ADMIN_PANEL=true`, `OTERYN_ACCOUNT_LOGIN=true`, `OTERYN_ACCOUNT_MFA=true`,
+an `OTERYN_ADMIN_HOST`, a valid `OTERYN_MFA_KEY` and working verification and
+security mail configuration. It checks the
+password against the breach corpus and creates one pending account, a
+verification mail job and a system audit event in a single transaction. It
+refuses after account creation or staff bootstrap and while registration is
+enabled. Run the worker to deliver the verification link. Use the public
+portal to verify the address, sign in and enroll and confirm TOTP at `/en/mfa`
+or `/pl/mfa`. If delivery fails or the link expires, use the public
+`/en/verify-email/resend` or `/pl/verify-email/resend` page. If the address
+was mistyped, the existing pending-signup correction page at
+`/{locale}/verify-email/correct` is available with
+`OTERYN_PENDING_SIGNUP_EMAIL_CORRECTION_ENABLED=true`.
+
+For the role grant, use an active account with verified email, confirmed
+TOTP and no pending closure. The same grant command works with an existing
+eligible account.
 
 ```sh
 OTERYN_ADMIN_PANEL=true cargo run -p oteryn-portal -- first-admin --email '<account email>'

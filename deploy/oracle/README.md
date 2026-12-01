@@ -61,6 +61,56 @@ migration executable over verify-full TLS as the schema owner. It starts no node
 `check-game-db.py` proves the runtime role cannot perform DDL and rejects
 plaintext and an unknown CA, without printing credentials.
 
+### First legal publisher on an empty Platform database
+
+In `platform.env`, set `OTERYN_ACCOUNT_LOGIN=true`, `OTERYN_ACCOUNT_MFA=true`
+and `OTERYN_ADMIN_PANEL=true`. Supply the MFA key and the verification SMTP
+settings below. Set `OTERYN_ADMIN_HOST` to the
+hostname routed to the portal by the edge (`oteryn.com` in the supplied
+configuration). With SMTP enabled, the shared mail consumers also need
+`OTERYN_SMTP_FROM`, `OTERYN_NOTIFY_UNSUBSCRIBE_KEY` (at least 32 random bytes) and
+`OTERYN_NOTIFY_UNSUBSCRIBE_URL` (the portal's HTTPS unsubscribe URL).
+Choose the final `OTERYN_TERMS_VERSION` and `OTERYN_PRIVACY_VERSION` before
+preparing the install. `prepare-platform.sh` migrates and starts the portal and worker while
+public signup remains closed. If the initial start is interrupted after
+migration, complete the Compose `up -d --no-deps platform worker gateway`
+step with the same reviewed image and configuration. Deployment checks for
+an existing installation still require approved editions.
+
+From the host console, with the same image variables used by preparation,
+run the following. The password file stays on the host and is readable only
+by the operator.
+
+```sh
+source_checkout='/opt/oteryn-build/<reviewed-platform-checkout>'
+compose=(docker compose --env-file /opt/oteryn-oracle/platform.env \
+  -f "$source_checkout/deploy/oracle/public-platform.compose.yml")
+email='<operator email>'
+"${compose[@]}" run --rm -T --no-deps worker \
+  first-admin create-account --email "$email" --locale en < /root/first-admin-password
+```
+
+Save the printed account UUID for publication. The
+`rbac.first_admin.account_created` audit event also records it as the target.
+Open the verification email on the public host, sign in there and confirm
+TOTP in `/en/mfa` or `/pl/mfa`. The standard verification resend page works
+while registration is closed. Then grant the first role.
+
+```sh
+"${compose[@]}" run --rm -T --no-deps worker first-admin --email "$email"
+```
+
+Use the account UUID with `publish-legal-edition` and the four reviewed
+documents from the signup staging procedure below. For the first install,
+run those commands as
+`"${compose[@]}" run --rm -T --no-deps worker publish-legal-edition ...`
+with English before Polish for each document. With the same application
+environment, require
+`"${compose[@]}" run --rm -T --no-deps worker check-signup-legal`
+to succeed. Then sign in on the admin host and open `/admin/registration-policy`.
+Confirm your password there and enable registration. Verify the consent links
+on both `/en/register` and `/pl/register`.
+
 ### Game PostgreSQL TLS maintenance
 
 Fresh configuration issues a 10-year CA. Install the reviewed
