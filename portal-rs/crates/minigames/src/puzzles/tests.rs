@@ -1240,34 +1240,20 @@ async fn postgres_controlled_midnight_changes_available_puzzles() -> TestResult 
     db.close().await
 }
 
-#[tokio::test]
-async fn postgres_landing_reads_locked_day_across_utc_midnight() -> TestResult {
-    let db = Database::new().await?.ok_or("PostgreSQL required")?;
-    let old = db.publish(Kind::Quiz).await?;
-    let tomorrow = db.today.next_day().ok_or("date overflow")?;
-    let next = db.seed(tomorrow, Kind::Quiz).await?;
-    let (cookie, _) = db.login().await?;
-    let app = db.router();
-    let request = || {
-        Request::get("/en/puzzles")
-            .header(header::COOKIE, &cookie)
-            .body(Body::empty())
-    };
-
-    let mut publisher = db.pool.begin().await?;
-    db.service
-        .lock_publication_day(&mut publisher, db.today)
-        .await?;
-    let rollover = async {
-        // A waiting reader has already sampled the date. Cross midnight before
-        // releasing the publisher's lock so the card query runs on the next day.
+async fn during_utc_rollover<T>(
+    db: &Database,
+    read: impl std::future::Future<Output = T>,
+) -> Result<T, Box<dyn std::error::Error>> {
+    async fn wait_for_reader(pool: &PgPool, day: Date) -> TestResult {
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
             loop {
                 let waiting: bool = sqlx::query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory'
-                     AND classid='puzzles_daily'::regclass::oid AND mode='ShareLock' AND NOT granted)",
+                     AND classid='puzzles_daily'::regclass::oid AND mode='ShareLock'
+                     AND objid=($1::date - DATE '2000-01-01')::oid AND NOT granted)",
                 )
-                .fetch_one(&db.pool)
+                .bind(day)
+                .fetch_one(pool)
                 .await?;
                 if waiting {
                     return Ok::<(), sqlx::Error>(());
@@ -1276,24 +1262,158 @@ async fn postgres_landing_reads_locked_day_across_utc_midnight() -> TestResult {
             }
         })
         .await??;
-        test_clock::set(&db.pool, tomorrow.midnight().assume_utc()).await?;
-        publisher.commit().await?;
-        Ok::<(), Box<dyn std::error::Error>>(())
-    };
-    let (response, rolled_over) = tokio::join!(app.clone().oneshot(request()?), rollover);
-    rolled_over?;
-    let after_midnight = app.oneshot(request()?).await?;
-    db.close().await?;
-    for (response, expected, other) in [(response?, old, next), (after_midnight, next, old)] {
-        assert_eq!(response.status(), StatusCode::OK);
-        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
-        assert!(
-            html.contains(&format!("/en/puzzles/{expected}/answer")),
-            "landing omitted puzzle {expected}"
-        );
-        assert!(!html.contains(&format!("/en/puzzles/{other}/answer")));
+        Ok(())
     }
-    Ok(())
+
+    let next = db.today.next_day().ok_or("date overflow")?;
+    let midnight = next.midnight().assume_utc();
+    test_clock::set(&db.pool, midnight - time::Duration::seconds(1)).await?;
+    let mut publisher = db.pool.begin().await?;
+    db.service
+        .lock_publication_day(&mut publisher, db.today)
+        .await?;
+    let mut next_publisher = db.pool.begin().await?;
+    db.service
+        .lock_publication_day(&mut next_publisher, next)
+        .await?;
+
+    let rollover = async {
+        // Both locks use the operator's production lock order on separate connections.
+        wait_for_reader(&db.pool, db.today).await?;
+        test_clock::set(&db.pool, midnight).await?;
+        publisher.commit().await?;
+        wait_for_reader(&db.pool, next).await
+    };
+    tokio::pin!(read);
+    tokio::select! {
+        biased;
+        result = rollover => result?,
+        _ = &mut read => return Err("reader finished before taking the new UTC day's lock".into()),
+    }
+    next_publisher.rollback().await?;
+    Ok(read.await)
+}
+
+#[tokio::test]
+async fn postgres_landing_reads_locked_day_across_utc_midnight() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let old = db.publish(Kind::Monster).await?;
+    let tomorrow = db.today.next_day().ok_or("date overflow")?;
+    let next = db
+        .service
+        .publish(
+            tomorrow,
+            definition(db.version, Kind::Monster),
+            media(Kind::Monster),
+        )
+        .await?;
+    let (cookie, _) = db.login().await?;
+    let app = crate::with_browser_deadlines(db.router());
+    for (lang, title) in [("en", "Daily puzzles"), ("pl", "Codzienne zagadki")] {
+        let request = || {
+            Request::get(format!("/{lang}/puzzles"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+        };
+        let waiting = during_utc_rollover(&db, app.clone().oneshot(request()?)).await??;
+        let after_midnight = app.clone().oneshot(request()?).await?;
+        for response in [waiting, after_midnight] {
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+            assert!(html.contains(title));
+            for suffix in ["image", "answer"] {
+                assert!(
+                    html.contains(&format!("/{lang}/puzzles/{next}/{suffix}")),
+                    "landing omitted puzzle {next}"
+                );
+                assert!(!html.contains(&format!("/{lang}/puzzles/{old}/{suffix}")));
+            }
+        }
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_today_relocks_after_utc_rollover() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    db.publish(Kind::Quiz).await?;
+    let tomorrow = db.today.next_day().ok_or("date overflow")?;
+    let next = db.seed(tomorrow, Kind::Quiz).await?;
+    let daily = during_utc_rollover(&db, db.service.today(db.account)).await??;
+    assert_eq!(daily.iter().map(|card| card.id).collect::<Vec<_>>(), [next]);
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_image_relocks_after_utc_rollover() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let old = db.publish(Kind::Monster).await?;
+    let tomorrow = db.today.next_day().ok_or("date overflow")?;
+    let next = db.seed(tomorrow, Kind::Monster).await?;
+    let (cookie, _) = db.login().await?;
+    let app = db.router();
+    let request = |id| {
+        Request::get(format!("/pl/puzzles/{id}/image"))
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+    };
+    let response = during_utc_rollover(&db, app.clone().oneshot(request(next)?)).await??;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/webp");
+    assert_eq!(
+        to_bytes(response.into_body(), 1_048_576).await?.as_ref(),
+        webp()
+    );
+    assert_eq!(
+        app.oneshot(request(old)?).await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_answer_relocks_after_utc_rollover() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let old = db.publish(Kind::Quiz).await?;
+    let tomorrow = db.today.next_day().ok_or("date overflow")?;
+    let next = db.seed(tomorrow, Kind::Quiz).await?;
+    let (cookie, csrf) = db.login().await?;
+    let app = db.router();
+    let request = |id, body| {
+        Request::post(format!("/en/puzzles/{id}/answer"))
+            .header(header::COOKIE, &cookie)
+            .header(header::ORIGIN, "https://portal.example.invalid")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+    };
+    let valid = || format!("choice=1&_csrf={csrf}");
+    let response = during_utc_rollover(&db, app.clone().oneshot(request(next, valid())?)).await??;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[header::LOCATION], "/en/puzzles");
+    for (id, body, status) in [
+        (old, valid(), StatusCode::NOT_FOUND),
+        (next, "choice=1".into(), StatusCode::FORBIDDEN),
+        (
+            next,
+            format!("choice=8&_csrf={csrf}"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (next, valid(), StatusCode::SEE_OTHER),
+        (next, format!("choice=0&_csrf={csrf}"), StatusCode::CONFLICT),
+    ] {
+        assert_eq!(
+            app.clone().oneshot(request(id, body)?).await?.status(),
+            status
+        );
+    }
+    let answers: Vec<(Uuid, i16, bool)> = sqlx::query_as(
+        "SELECT puzzle_id, choice, correct FROM puzzles_answers WHERE account_id=$1",
+    )
+    .bind(db.account)
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(answers, [(next, 1, true)]);
+    db.close().await
 }
 
 #[tokio::test]

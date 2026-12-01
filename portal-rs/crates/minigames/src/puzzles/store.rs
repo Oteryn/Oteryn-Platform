@@ -137,22 +137,41 @@ impl Puzzles {
     // At midnight, wait for any in-flight replacement before reading this day.
     // Release the date lock before taking world or account locks.
     async fn read_day(&self) -> Result<(sqlx::Transaction<'_, sqlx::Postgres>, Date), Error> {
+        let deadline = crate::browser::landing_deadline();
         let mut tx = crate::browser::begin(&self.pool).await?;
-        let day = Self::lock_read_day(&mut tx).await?;
+        let day = Self::lock_read_day(&mut tx, deadline).await?;
         Ok((tx, day))
     }
 
-    async fn lock_read_day(connection: &mut PgConnection) -> Result<Date, Error> {
-        let day = sqlx::query_scalar("SELECT (clock_timestamp() AT TIME ZONE 'UTC')::date")
-            .fetch_one(&mut *connection)
-            .await?;
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock_shared('puzzles_daily'::regclass::oid::int, $1::date - DATE '2000-01-01')",
+    async fn utc_day(connection: &mut PgConnection) -> Result<Date, Error> {
+        Ok(
+            sqlx::query_scalar("SELECT (clock_timestamp() AT TIME ZONE 'UTC')::date")
+                .fetch_one(connection)
+                .await?,
         )
-        .bind(day)
-        .execute(connection)
-        .await?;
-        Ok(day)
+    }
+
+    async fn lock_read_day(
+        tx: &mut Transaction<'_, Postgres>,
+        deadline: Instant,
+    ) -> Result<Date, Error> {
+        let mut day = Self::utc_day(tx).await?;
+        loop {
+            oteryn_db::check_deadline(deadline)?;
+            sqlx::query(
+                "SELECT pg_advisory_xact_lock_shared('puzzles_daily'::regclass::oid::int, $1::date - DATE '2000-01-01')",
+            )
+            .bind(day)
+            .execute(&mut **tx)
+            .await?;
+            // The publication lock can wait across midnight. Read under the
+            // new day's lock too, since that day may have its own publisher.
+            let current_day = Self::utc_day(tx).await?;
+            if current_day == day {
+                return Ok(day);
+            }
+            day = current_day;
+        }
     }
 
     pub(super) async fn insert_publication(
@@ -232,7 +251,7 @@ impl Puzzles {
                 )
                 .execute(&mut **tx)
                 .await?;
-                let day = Self::lock_read_day(tx).await?;
+                let day = Self::lock_read_day(tx, deadline).await?;
                 let rows = Self::today_rows(&mut **tx, account, day).await?;
                 let daily = self.daily_cards(rows, Some(tx)).await?;
                 oteryn_db::check_deadline(deadline)?;
@@ -247,7 +266,7 @@ impl Puzzles {
         account: Uuid,
         day: Date,
     ) -> Result<Vec<PgRow>, Error> {
-        // Query the date protected by the caller's lock across UTC midnight.
+        // Query the UTC date the caller confirmed under its publication lock.
         Ok(sqlx::query("SELECT p.id,p.day,p.definition,p.image IS NOT NULL AS has_image,a.choice,a.correct FROM puzzles_daily p LEFT JOIN puzzles_answers a ON a.puzzle_id=p.id AND a.account_id=$1 WHERE p.day=$2 ORDER BY p.kind")
             .bind(account).bind(day).fetch_all(executor).await?)
     }
