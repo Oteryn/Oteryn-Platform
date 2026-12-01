@@ -12,9 +12,12 @@ process.env.PORTAL_E2E_AUTH_DIRECTORY ||= fs.mkdtempSync(path.join(os.tmpdir(),'
 // The existing workflow lists and runs this config with the same shard filter.
 const gameDataInCi = process.env.GITHUB_ACTIONS === 'true';
 const browserHome = process.env.PORTAL_E2E_CHROMIUM_HOME;
+// The staging image ships sources without a checkout. An explicit ledger run still requires Git.
+const captureLedger = process.env.TEST_WORKER_INDEX === undefined &&
+  (process.env.PORTAL_E2E_LEDGER_HITS !== undefined || fs.existsSync(new URL('../../.git', import.meta.url)));
 export default defineConfig({
   // Playwright serializes global metadata to both its workers and JSON reporter.
-  metadata: process.env.TEST_WORKER_INDEX === undefined ? { ledger: beginCapture() } : {},
+  metadata: captureLedger ? { ledger: beginCapture() } : {},
   testIgnore: gameDataInCi ? [] : ['**/game-data.spec.mjs'],
   globalSetup: gameDataInCi ? fileURLToPath(new URL('./game-data.setup.mjs', import.meta.url)) : undefined,
   testDir: '.',

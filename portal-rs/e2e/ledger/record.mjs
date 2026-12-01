@@ -214,11 +214,13 @@ export async function flushRecorder(info) {
   for (const hit of attempt.hits) {
     if (hit.row.status !== null && hit.missingHeaders) attempt.errors.add('request header capture');
   }
-  const lines = attempt.hits.map(hit => hit.row);
-  if (attempt.errors.size) lines.push({ recorder_errors: [...attempt.errors].sort() });
-  mkdirSync(directory, { recursive: true });
   const capture = info.config.metadata.ledger;
-  appendFileSync(attempt.file, lines.map(row => JSON.stringify({capture, ...row}) + '\n').join(''));
+  if (capture) {
+    const lines = attempt.hits.map(hit => hit.row);
+    if (attempt.errors.size) lines.push({ recorder_errors: [...attempt.errors].sort() });
+    mkdirSync(directory, { recursive: true });
+    appendFileSync(attempt.file, lines.map(row => JSON.stringify({capture, ...row}) + '\n').join(''));
+  }
   attempts.delete(info);
   if (attempt.errors.size) throw new Error(`Ledger recorder failed: ${[...attempt.errors].sort().join(', ')}`);
 }
