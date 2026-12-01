@@ -114,10 +114,10 @@ async fn postgres_last_wait_grant_expiry_rolls_back_content() -> TestResult {
             oteryn_admin::web::PortalIdentity::configured(pool.clone()),
         );
         crate::announcements::Announcements::new(pool)
-            .save(
+            .create(
                 &auth,
                 context,
-                None,
+                Uuid::now_v7(),
                 crate::announcements::Input {
                     publication_state: "draft".into(),
                     severity: "info".into(),

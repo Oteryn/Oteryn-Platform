@@ -69,6 +69,7 @@ struct Page {
     action: String,
     links: Vec<(String, String, String)>,
     discovery_id: Option<Uuid>,
+    submission_id: Option<Uuid>,
     version: i64,
     fields: Vec<(String, String, String)>,
     rows: Vec<(Uuid, String, String)>,
@@ -86,6 +87,7 @@ async fn index(
         csrf: String::new(),
         action: String::new(),
         discovery_id: None,
+        submission_id: None,
         version: 0,
         fields: vec![],
         links: vec![],
@@ -152,6 +154,7 @@ async fn new(Extension(session): Extension<BrowserSession>) -> Result<Response, 
         csrf: session.csrf_token().await.map_err(unavailable)?,
         action: "/admin/announcements".into(),
         discovery_id: None,
+        submission_id: Some(Uuid::now_v7()),
         version: 0,
         fields,
         links: vec![],
@@ -209,6 +212,7 @@ async fn edit(
         version,
         links,
         discovery_id: Some(id),
+        submission_id: None,
         fields,
         rows: vec![],
         history: Target::Announcement(id).history_path(),
@@ -242,7 +246,14 @@ async fn restore<A: AccountStateReader + Clone + 'static>(
 ) -> Result<Redirect, StatusCode> {
     let auth = Authorizer::new(pool.clone(), accounts);
     Announcements::new(pool)
-        .save_change(&auth, context, Some(id), Edit::Restore { source, form })
+        .save_change(
+            &auth,
+            context,
+            Change::Existing {
+                id,
+                edit: Edit::Restore { source, form },
+            },
+        )
         .await
         .map_err(status)?;
     Ok(editor_redirect(id))
@@ -291,6 +302,7 @@ fn preview_complete(title: &str, body: &str, url: Option<&str>, label: Option<&s
 #[derive(Deserialize)]
 struct Submission {
     lock_version: i64,
+    submission_id: Option<Uuid>,
     #[serde(flatten)]
     fields: std::collections::HashMap<String, String>,
 }
@@ -328,7 +340,17 @@ async fn create<A: AccountStateReader + Clone + 'static>(
     Extension(context): Extension<CheckContext>,
     Form(form): Form<Submission>,
 ) -> Result<Response, StatusCode> {
-    persist(pool, accounts, context, None, form).await
+    let submission_id = form
+        .submission_id
+        .filter(|_| form.lock_version == 0)
+        .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+    let input = form.input()?;
+    let auth = Authorizer::new(pool.clone(), accounts);
+    let id = Announcements::new(pool)
+        .create(&auth, context, submission_id, input)
+        .await
+        .map_err(status)?;
+    Ok(editor_redirect(id).into_response())
 }
 async fn update<A: AccountStateReader + Clone + 'static>(
     State(pool): State<PgPool>,
@@ -337,19 +359,10 @@ async fn update<A: AccountStateReader + Clone + 'static>(
     Path(id): Path<Uuid>,
     Form(form): Form<Submission>,
 ) -> Result<Response, StatusCode> {
-    persist(pool, accounts, context, Some(id), form).await
-}
-async fn persist<A: AccountStateReader>(
-    pool: PgPool,
-    accounts: A,
-    context: CheckContext,
-    id: Option<Uuid>,
-    form: Submission,
-) -> Result<Response, StatusCode> {
     let input = form.input()?;
     let auth = Authorizer::new(pool.clone(), accounts);
-    let id = Announcements::new(pool)
-        .save(&auth, context, id.map(|id| (id, form.lock_version)), input)
+    Announcements::new(pool)
+        .save(&auth, context, (id, form.lock_version), input)
         .await
         .map_err(status)?;
     Ok(editor_redirect(id).into_response())

@@ -4,8 +4,9 @@ use oteryn_admin::{
     audit::{self, AuditContext, Entry},
     rbac::{AccountStateReader, Authorizer, CheckContext, Permission},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -14,7 +15,7 @@ use uuid::Uuid;
 pub enum Error {
     #[error("invalid announcement")]
     Invalid,
-    #[error("announcement version conflict")]
+    #[error("announcement conflict")]
     Conflict,
     #[error(transparent)]
     Revision(#[from] revisions::Error),
@@ -23,7 +24,7 @@ pub enum Error {
     #[error(transparent)]
     Storage(#[from] sqlx::Error),
 }
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Input {
     pub publication_state: String,
@@ -118,6 +119,17 @@ pub struct Announcement {
     pub action_label: Option<String>,
     pub action_url: Option<String>,
 }
+enum Change {
+    Create {
+        submission_id: Uuid,
+        input: Input,
+    },
+    Existing {
+        id: Uuid,
+        edit: Edit<(Input, i64), i64>,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct Announcements {
     pool: PgPool,
@@ -137,19 +149,43 @@ impl Announcements {
         }
         Ok(sqlx::query_as("SELECT id,CASE WHEN $1='pl' THEN title_pl ELSE title END AS title,CASE WHEN $1='pl' THEN body_pl ELSE body END AS body,severity,CASE WHEN $1='pl' THEN action_label_pl ELSE action_label END AS action_label,action_url FROM announcements WHERE publication_state='published' AND severity IN ('info','maintenance','warning') AND starts_at <= $2 AND (ends_at IS NULL OR ends_at > $2) AND ($1='en' OR (translation_published_at <= $2 AND translation_source_updated_at >= updated_at AND length(trim(title_pl))>0 AND length(trim(body_pl))>0 AND (action_url IS NULL OR length(trim(action_label_pl))>0))) ORDER BY severity DESC,starts_at DESC,id DESC LIMIT $3").bind(lang).bind(at).bind(limit).fetch_all(&self.pool).await?)
     }
+    /// Each create form has its own submission ID, scoped to the authorized actor.
+    pub async fn create<A: AccountStateReader>(
+        &self,
+        auth: &Authorizer<A>,
+        context: CheckContext,
+        submission_id: Uuid,
+        input: Input,
+    ) -> Result<Uuid, Error> {
+        if submission_id.is_nil() {
+            return Err(Error::Invalid);
+        }
+        self.save_change(
+            auth,
+            context,
+            Change::Create {
+                submission_id,
+                input,
+            },
+        )
+        .await
+    }
+
     /// An edit uses an optimistic version and records the staff action atomically.
     pub async fn save<A: AccountStateReader>(
         &self,
         auth: &Authorizer<A>,
         context: CheckContext,
-        existing: Option<(Uuid, i64)>,
+        (id, version): (Uuid, i64),
         input: Input,
     ) -> Result<Uuid, Error> {
         self.save_change(
             auth,
             context,
-            existing.map(|(id, _)| id),
-            Edit::Save((input, existing.map_or(0, |(_, version)| version))),
+            Change::Existing {
+                id,
+                edit: Edit::Save((input, version)),
+            },
         )
         .await
     }
@@ -158,9 +194,13 @@ impl Announcements {
         &self,
         auth: &Authorizer<A>,
         context: CheckContext,
-        existing: Option<Uuid>,
-        change: Edit<(Input, i64), i64>,
+        change: Change,
     ) -> Result<Uuid, Error> {
+        let existing = match &change {
+            Change::Create { .. } => None,
+            Change::Existing { id, .. } => Some(*id),
+        };
+        let permissions = [Permission::Access, Permission::ManagePortalAnnouncements];
         let mut tx = self.pool.begin().await?;
         oteryn_admin::rbac::authorize_mutation_with_resources(
             &mut tx,
@@ -178,29 +218,68 @@ impl Announcements {
             },
             auth,
             context,
-            &[Permission::Access, Permission::ManagePortalAnnouncements],
+            &permissions,
         )
         .await?;
         auth.check_in(&mut tx, context, Permission::Access).await?;
         auth.check_in(&mut tx, context, Permission::ManagePortalAnnouncements)
             .await?;
-        let id = existing.unwrap_or_else(Uuid::now_v7);
-        let target = Target::Announcement(id);
-        let (input, version, restored_from) = match change {
-            Edit::Save((input, version)) => (input, version, None),
-            Edit::Restore { source, form } => {
+        let (id, input, version, restored_from, submission) = match change {
+            Change::Create {
+                submission_id,
+                input,
+            } => {
+                input.validate()?;
+                // Persist the original payload's digest so edits and restores cannot change
+                // which payload may be replayed. Keep the serialized fields stable across releases.
+                let payload = serde_json::to_vec(&input).map_err(|_| Error::Invalid)?;
+                let digest = Sha256::digest(payload).to_vec();
+                // The authorization lock protocol serializes this lookup and the insert.
+                let receipt: Option<(Uuid, Vec<u8>)> = sqlx::query_as(
+                    "SELECT announcement_id, input_digest FROM announcement_submissions
+                     WHERE actor_id=$1 AND submission_id=$2",
+                )
+                .bind(context.account)
+                .bind(submission_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some((id, stored_digest)) = receipt {
+                    if stored_digest != digest {
+                        return Err(Error::Conflict);
+                    }
+                    crate::revalidate(auth, &mut tx, context, &permissions).await?;
+                    tx.commit().await?;
+                    return Ok(id);
+                }
+                (
+                    Uuid::now_v7(),
+                    input,
+                    0,
+                    None,
+                    Some((submission_id, digest)),
+                )
+            }
+            Change::Existing {
+                id,
+                edit: Edit::Save((input, version)),
+            } => {
+                input.validate()?;
+                (id, input, version, None, None)
+            }
+            Change::Existing {
+                id,
+                edit: Edit::Restore { source, form },
+            } => {
                 if form.expected_revision < 1 {
                     return Err(revisions::Error::Invalid.into());
                 }
-                let snapshot = target.snapshot(&mut tx, source).await?;
-                (
-                    Input::draft_from(&snapshot)?,
-                    form.expected_revision,
-                    Some(source),
-                )
+                let snapshot = Target::Announcement(id).snapshot(&mut tx, source).await?;
+                let input = Input::draft_from(&snapshot)?;
+                input.validate()?;
+                (id, input, form.expected_revision, Some(source), None)
             }
         };
-        input.validate()?;
+        let target = Target::Announcement(id);
         let (before, same_publication, previous_source) = if existing.is_some() {
             type StoredVersion = (i64, String, bool, Option<OffsetDateTime>);
             let current: Option<StoredVersion> = sqlx::query_as(
@@ -234,6 +313,18 @@ impl Announcements {
         });
         sqlx::query("INSERT INTO announcements (id,publication_state,severity,starts_at,ends_at,title,body,action_label,action_url,title_pl,body_pl,action_label_pl,translation_published_at,translation_source_updated_at,created_by,updated_by,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$16,$15,$15,$14) ON CONFLICT (id) DO UPDATE SET publication_state=$2,severity=$3,starts_at=$4,ends_at=$5,title=$6,body=$7,action_label=$8,action_url=$9,title_pl=$10,body_pl=$11,action_label_pl=$12,translation_published_at=$13,translation_source_updated_at=$16,updated_by=$15,updated_at=CASE WHEN (announcements.title,announcements.body,announcements.action_label,announcements.action_url) IS DISTINCT FROM ($6,$7,$8,$9) THEN $14 ELSE announcements.updated_at END,lock_version=announcements.lock_version+1")
             .bind(id).bind(&input.publication_state).bind(&input.severity).bind(input.starts_at).bind(input.ends_at).bind(&input.title).bind(&input.body).bind(&input.action_label).bind(&input.action_url).bind(&input.title_pl).bind(&input.body_pl).bind(&input.action_label_pl).bind(input.translation_published_at).bind(now).bind(context.account).bind(source).execute(&mut *tx).await?;
+        if let Some((submission_id, digest)) = submission {
+            sqlx::query(
+                "INSERT INTO announcement_submissions (actor_id, submission_id, announcement_id, input_digest)
+                 VALUES ($1,$2,$3,$4)",
+            )
+            .bind(context.account)
+            .bind(submission_id)
+            .bind(id)
+            .bind(digest)
+            .execute(&mut *tx)
+            .await?;
+        }
         target
             .append(&mut tx, context.account, restored_from)
             .await?;
@@ -259,13 +350,7 @@ impl Announcements {
             },
         )
         .await?;
-        crate::revalidate(
-            auth,
-            &mut tx,
-            context,
-            &[Permission::Access, Permission::ManagePortalAnnouncements],
-        )
-        .await?;
+        crate::revalidate(auth, &mut tx, context, &permissions).await?;
         tx.commit().await?;
         Ok(id)
     }

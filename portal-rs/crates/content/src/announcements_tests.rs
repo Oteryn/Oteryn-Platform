@@ -112,14 +112,18 @@ async fn postgres_announcements_and_today() {
         oteryn_admin::web::PortalIdentity::configured(pool.clone()),
     );
     assert!(matches!(
-        service.save(&auth, context, None, input()).await,
+        service
+            .create(&auth, context, Uuid::now_v7(), input())
+            .await,
         Err(Error::Authorization(_))
     ));
     sqlx::query("INSERT INTO account_roles (account_id,role_id) SELECT $1,id FROM roles WHERE key='content_editor'").bind(actor).execute(&pool).await.unwrap();
     let op_service = Announcements::new(pool.clone());
     let op_auth = auth.clone();
     let result = crate::test_staff::race_session_revocation(&pool, actor, async move {
-        op_service.save(&op_auth, context, None, input()).await
+        op_service
+            .create(&op_auth, context, Uuid::now_v7(), input())
+            .await
     })
     .await
     .unwrap();
@@ -128,20 +132,23 @@ async fn postgres_announcements_and_today() {
         Err(Error::Authorization(oteryn_admin::rbac::Error::Denied))
     ));
     context.session_proof = Some(crate::test_staff::proof(&pool, actor).await.unwrap());
-    let id = service.save(&auth, context, None, input()).await.unwrap();
+    let id = service
+        .create(&auth, context, Uuid::now_v7(), input())
+        .await
+        .unwrap();
     let at = OffsetDateTime::now_utc();
     assert_eq!(service.active("en", at, 5).await.unwrap().len(), 1);
     assert_eq!(service.active("pl", at, 5).await.unwrap().len(), 1);
     assert!(service.active("de", at, 5).await.is_err());
     assert!(service.active("en", at, 0).await.is_err());
     assert!(matches!(
-        service.save(&auth, context, Some((id, 99)), input()).await,
+        service.save(&auth, context, (id, 99), input()).await,
         Err(Error::Conflict)
     ));
     let mut bad = input();
     bad.action_url = Some("//outside.test".into());
     assert!(matches!(
-        service.save(&auth, context, None, bad).await,
+        service.create(&auth, context, Uuid::now_v7(), bad).await,
         Err(Error::Invalid)
     ));
     sqlx::query("UPDATE announcements SET starts_at=$2,ends_at=$2+interval '1 hour' WHERE id=$1")
@@ -287,7 +294,7 @@ async fn postgres_announcements_and_today() {
             .unwrap();
     edit.title = "Updated source".into();
     service
-        .save(&auth, context, Some((id, 1)), edit.clone())
+        .save(&auth, context, (id, 1), edit.clone())
         .await
         .unwrap();
     assert!(
@@ -298,10 +305,7 @@ async fn postgres_announcements_and_today() {
             .is_empty()
     );
     edit.translation_published_at = Some(OffsetDateTime::now_utc());
-    service
-        .save(&auth, context, Some((id, 2)), edit)
-        .await
-        .unwrap();
+    service.save(&auth, context, (id, 2), edit).await.unwrap();
     assert_eq!(
         service
             .active("pl", OffsetDateTime::now_utc(), 5)
@@ -463,8 +467,20 @@ async fn postgres_staff_announcement_dispatch() {
         .split('"')
         .next()
         .unwrap();
+    let submission_id = hidden_value(&html, "submission_id");
     let send = |path: String, token: &str, version, state: &str, title: &str, translation: &str| {
-        Request::post(path).header("host","staff.test").header("origin","https://staff.test").header("cookie",&cookie).header("content-type","application/x-www-form-urlencoded").body(Body::from(format!("_csrf={token}&lock_version={version}&publication_state={state}&severity=info&starts_at=2026-01-01T00:00:00Z&title={title}&body=Body&title_pl=Tytul&body_pl=Tresc&translation_published_at={translation}"))).unwrap()
+        let key = if path == "/admin/announcements" {
+            format!("&submission_id={submission_id}")
+        } else {
+            String::new()
+        };
+        staff_post(
+            &path,
+            &cookie,
+            format!(
+                "_csrf={token}&lock_version={version}{key}&publication_state={state}&severity=info&starts_at=2026-01-01T00:00:00Z&title={title}&body=Body&title_pl=Tytul&body_pl=Tresc&translation_published_at={translation}"
+            ),
+        )
     };
     let service = Announcements::new(pool.clone());
     assert_eq!(
@@ -495,6 +511,20 @@ async fn postgres_staff_announcement_dispatch() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::SEE_OTHER);
     let path = r.headers()["location"].to_str().unwrap().to_owned();
+    let replay = app(true, "staff.test", true)
+        .oneshot(send(
+            "/admin/announcements".into(),
+            token,
+            0,
+            "draft",
+            "Original",
+            "",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::SEE_OTHER);
+    assert_eq!(replay.headers()["location"], path);
+    assert_eq!(announcement_effects(&pool).await, (1, 1, 1));
     assert!(
         service
             .active("en", OffsetDateTime::now_utc(), 10)
@@ -629,5 +659,464 @@ async fn postgres_staff_announcement_dispatch() {
     eprintln!(
         "postgres_staff_announcement_dispatch duration: {:?}",
         started.elapsed()
+    );
+}
+
+fn hidden_value<'a>(html: &'a str, name: &str) -> &'a str {
+    html.split_once(&format!("name=\"{name}\" value=\""))
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap()
+}
+
+async fn dispatch(
+    app: &axum::Router,
+    request: Request<Body>,
+    expected: StatusCode,
+) -> axum::response::Response {
+    let path = request.uri().clone();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), expected, "{path}");
+    response
+}
+
+async fn response_text(response: axum::response::Response) -> String {
+    String::from_utf8(
+        to_bytes(response.into_body(), 2_000_000)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap()
+}
+
+async fn open_creation(app: &axum::Router) -> (String, String) {
+    let response = dispatch(
+        app,
+        staff_get("/admin/announcements/create"),
+        StatusCode::OK,
+    )
+    .await;
+    let cookie = response.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    (cookie, response_text(response).await)
+}
+
+async fn announcement_pool(url: &str, schema: &str) -> PgPool {
+    let schema = schema.to_owned();
+    sqlx::postgres::PgPoolOptions::new()
+        .after_connect(move |connection, _| {
+            let schema = schema.clone();
+            Box::pin(async move {
+                sqlx::query("SELECT set_config('search_path',$1,false)")
+                    .bind(schema)
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(url)
+        .await
+        .unwrap()
+}
+
+async fn grant_role(pool: &PgPool, actor: Uuid, role: &str) {
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key=$2",
+    )
+    .bind(actor)
+    .bind(role)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn announcement_effects(pool: &PgPool) -> (i64, i64, i64) {
+    sqlx::query_as(
+        "SELECT (SELECT count(*) FROM announcements),
+                (SELECT count(*) FROM editorial_revisions WHERE kind='announcement'),
+                (SELECT count(*) FROM audit_log WHERE action IN
+                 ('portal.announcement_saved','portal.announcement_restored'))",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+fn staff_get(path: &str) -> Request<Body> {
+    Request::get(path)
+        .header("host", "staff.test")
+        .body(Body::empty())
+        .unwrap()
+}
+
+fn staff_post(path: &str, cookie: &str, body: String) -> Request<Body> {
+    Request::post(path)
+        .header("host", "staff.test")
+        .header("origin", "https://staff.test")
+        .header("cookie", cookie)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+fn panel_config(enabled: bool) -> oteryn_admin::web::PanelConfig {
+    oteryn_admin::web::PanelConfig {
+        admin_panel: enabled,
+        host: "staff.test".into(),
+    }
+}
+
+#[tokio::test]
+async fn postgres_staff_announcement_create_replays_once() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL").unwrap();
+    let root = PgPool::connect(&url).await.unwrap();
+    let schema = format!("announce_retry_{}", Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&root)
+        .await
+        .unwrap();
+    let pool = announcement_pool(&url, &schema).await;
+    oteryn_db::MIGRATOR
+        .run_to(20261215001059, &pool)
+        .await
+        .unwrap();
+
+    let actor = Uuid::now_v7();
+    grant_role(&pool, actor, "content_editor").await;
+    sqlx::query(
+        "INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at)
+                 VALUES ($1,'editor@example.invalid','test-password','active','en',now())",
+    )
+    .bind(actor)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let older: Uuid = sqlx::query_scalar(
+        "INSERT INTO announcements (severity,starts_at,title,body,created_by,updated_by)
+         VALUES ('info',now(),'Older draft','Earlier content',$1,$1) RETURNING id",
+    )
+    .bind(actor)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    oteryn_db::migrate(&pool).await.unwrap();
+
+    let app = |pool: &PgPool, enabled, actor, mfa| {
+        staff_router(
+            pool.clone(),
+            panel_config(enabled),
+            Staff(actor, mfa),
+            Accounts,
+        )
+    };
+    let staff = app(&pool, true, actor, true);
+    let (cookie, html) = open_creation(&staff).await;
+    let token = hidden_value(&html, "_csrf");
+    let key: Uuid = hidden_value(&html, "submission_id").parse().unwrap();
+    let fields = "publication_state=published&severity=warning&starts_at=2026-01-01T00:00:00Z&title=Retry+announcement&body=Details&title_pl=Ponowienie+ogloszenia&body_pl=Komunikat&action_label=Read&action_label_pl=Czytaj&action_url=/worlds&translation_published_at=2026-01-01T00:00:00Z";
+    let payload = |token: &str, key: Uuid, fields: &str| {
+        format!("_csrf={token}&lock_version=0&submission_id={key}&{fields}")
+    };
+    let body = payload(token, key, fields);
+    let post = |body| staff_post("/admin/announcements", &cookie, body);
+
+    let disabled = app(&pool, false, actor, true);
+    dispatch(
+        &disabled,
+        staff_get("/admin/announcements/create"),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    dispatch(&disabled, post(body.clone()), StatusCode::NOT_FOUND).await;
+    let panel = |enabled| {
+        oteryn_admin::web::router(
+            pool.clone(),
+            panel_config(enabled),
+            Staff(actor, true),
+            Accounts,
+        )
+    };
+    let disabled_panel = dispatch(&panel(false), staff_get("/admin"), StatusCode::NOT_FOUND).await;
+    assert!(
+        !response_text(disabled_panel)
+            .await
+            .contains("/admin/announcements")
+    );
+    let enabled_panel = dispatch(&panel(true), staff_get("/admin"), StatusCode::OK).await;
+    assert!(
+        response_text(enabled_panel)
+            .await
+            .contains("href=\"/admin/announcements\"")
+    );
+
+    for (request, expected) in [
+        (
+            post(payload("bad-token", key, fields)),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            post(body.replace(&format!("&submission_id={key}"), "")),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            post(body.replace(&key.to_string(), "bad-id")),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            post(payload(token, Uuid::nil(), fields)),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            post(body.replace("/worlds", "//outside.test")),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        dispatch(&staff, request, expected).await;
+    }
+    assert_eq!(announcement_effects(&pool).await, (1, 0, 0));
+
+    // A failure after the publication and submission writes must roll back both.
+    sqlx::query("ALTER TABLE audit_log ADD CONSTRAINT reject_test_save CHECK (action <> 'portal.announcement_saved')")
+        .execute(&pool).await.unwrap();
+    dispatch(&staff, post(body.clone()), StatusCode::SERVICE_UNAVAILABLE).await;
+    assert_eq!(announcement_effects(&pool).await, (1, 0, 0));
+    let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM announcement_submissions")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(receipts, 0);
+    sqlx::query("ALTER TABLE audit_log DROP CONSTRAINT reject_test_save")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Independent app instances use separate database connections for the double-submit.
+    let other_pool = announcement_pool(&url, &schema).await;
+    let worker = app(&other_pool, true, actor, true);
+    let (first, duplicate) = tokio::join!(
+        staff.clone().oneshot(post(body.clone())),
+        worker.oneshot(post(body.clone()))
+    );
+    let first = first.unwrap();
+    let duplicate = duplicate.unwrap();
+    assert_eq!(first.status(), StatusCode::SEE_OTHER);
+    assert_eq!(duplicate.status(), StatusCode::SEE_OTHER);
+    let edit = first.headers()["location"].to_str().unwrap().to_owned();
+    assert_eq!(duplicate.headers()["location"], edit);
+    let base = edit.strip_suffix("/edit").unwrap();
+    let id: Uuid = base.rsplit('/').next().unwrap().parse().unwrap();
+    assert_eq!(announcement_effects(&pool).await, (2, 1, 1));
+    other_pool.close().await;
+    let restarted_pool = announcement_pool(&url, &schema).await;
+    let restarted = app(&restarted_pool, true, actor, true);
+    let replay = dispatch(&restarted, post(body.clone()), StatusCode::SEE_OTHER).await;
+    assert_eq!(replay.headers()["location"], edit);
+    dispatch(
+        &restarted,
+        post(body.replace("body_pl=Komunikat", "body_pl=Zmieniono")),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    dispatch(
+        &app(&pool, true, actor, false),
+        post(body.clone()),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(announcement_effects(&pool).await, (2, 1, 1));
+
+    let index = dispatch(
+        &restarted,
+        staff_get("/admin/announcements"),
+        StatusCode::OK,
+    )
+    .await;
+    let index = response_text(index).await;
+    assert_eq!(index.matches(&edit).count(), 1);
+    let older_edit = format!("/admin/announcements/{older}/edit");
+    assert!(index.contains(&older_edit));
+    let older_html = dispatch(&restarted, staff_get(&older_edit), StatusCode::OK).await;
+    assert!(response_text(older_html).await.contains("Earlier content"));
+    let edit_html =
+        response_text(dispatch(&restarted, staff_get(&edit), StatusCode::OK).await).await;
+    assert!(edit_html.contains(&format!("/admin/discovery/announcements/{id}")));
+    assert!(!edit_html.contains("name=\"submission_id\""));
+    assert_eq!(hidden_value(&edit_html, "lock_version"), "1");
+    let history = format!("{base}/revisions");
+    assert!(edit_html.contains(&history));
+    let history_html = dispatch(&restarted, staff_get(&history), StatusCode::OK).await;
+    assert!(
+        response_text(history_html)
+            .await
+            .contains(&format!("{base}/revisions/"))
+    );
+
+    let public = crate::today::router(pool.clone())
+        .merge(crate::discovery::public_router(pool.clone()))
+        .merge(oteryn_web::seo::router(
+            oteryn_web::seo::Seo::new("https://portal.test", true).unwrap(),
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            oteryn_web::chrome::Shell {
+                registry: oteryn_ui::Registry::default(),
+                sessions: oteryn_web::session::SessionLayer::new(pool.clone()),
+            },
+            crate::discovery::shell,
+        ));
+    let banner_page = axum::Router::new()
+        .route(
+            "/{lang}/example",
+            axum::routing::get(|| async { axum::response::Html("<main>Portal</main>") }),
+        )
+        .layer(axum::middleware::from_fn_with_state(pool.clone(), banner));
+    let public_get = |path: &str| Request::get(path).body(Body::empty()).unwrap();
+    let sitemap =
+        response_text(dispatch(&public, public_get("/sitemap.xml"), StatusCode::OK).await).await;
+    for (locale, title, label) in [
+        ("en", "Retry announcement", "Read"),
+        ("pl", "Ponowienie ogloszenia", "Czytaj"),
+    ] {
+        let detail = format!("/{locale}/announcements/{id}");
+        assert!(sitemap.contains(&detail));
+        for path in [
+            &detail,
+            &format!("/{locale}/today"),
+            &format!("/{locale}/announcements/ticker"),
+        ] {
+            let html =
+                response_text(dispatch(&public, public_get(path), StatusCode::OK).await).await;
+            assert!(html.contains(title));
+            if path != &detail {
+                assert_eq!(html.matches(title).count(), 1);
+            }
+            assert!(html.contains(label));
+            assert!(html.contains("href=\"/worlds\""));
+        }
+        let decorated = dispatch(
+            &banner_page,
+            public_get(&format!("/{locale}/example")),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(response_text(decorated).await.matches(title).count(), 1);
+        let preview = format!("{base}/preview/{locale}/1");
+        assert!(edit_html.contains(&preview));
+        let preview = dispatch(&restarted, staff_get(&preview), StatusCode::OK).await;
+        assert!(response_text(preview).await.contains(title));
+    }
+
+    assert_owner_export(&pool, actor, id, key).await;
+
+    let original: i64 = sqlx::query_scalar(
+        "SELECT id FROM editorial_revisions WHERE kind='announcement' AND object_key=$1",
+    )
+    .bind(id.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let restore = format!("{history}/{original}/restore");
+    let restore_post = || {
+        staff_post(
+            &restore,
+            &cookie,
+            format!("_csrf={token}&expected_revision=1"),
+        )
+    };
+    dispatch(&restarted, restore_post(), StatusCode::SEE_OTHER).await;
+    dispatch(&restarted, restore_post(), StatusCode::CONFLICT).await;
+    let response = dispatch(&restarted, post(body.clone()), StatusCode::SEE_OTHER).await;
+    assert_eq!(response.headers()["location"], edit);
+    let current: (String, i64) =
+        sqlx::query_as("SELECT publication_state,lock_version FROM announcements WHERE id=$1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(current, ("draft".into(), 2));
+    assert_eq!(announcement_effects(&pool).await, (2, 2, 2));
+
+    let admin = Uuid::now_v7();
+    grant_role(&pool, admin, "platform_admin").await;
+    let new_actor = app(&pool, true, admin, true);
+    let (admin_cookie, admin_form) = open_creation(&new_actor).await;
+    assert_ne!(hidden_value(&admin_form, "submission_id"), key.to_string());
+    let admin_post = || {
+        staff_post(
+            "/admin/announcements",
+            &admin_cookie,
+            payload(hidden_value(&admin_form, "_csrf"), key, fields),
+        )
+    };
+    let response = dispatch(&new_actor, admin_post(), StatusCode::SEE_OTHER).await;
+    assert_ne!(response.headers()["location"], edit);
+    let admin_replay = dispatch(&new_actor, admin_post(), StatusCode::SEE_OTHER).await;
+    assert_eq!(
+        admin_replay.headers()["location"],
+        response.headers()["location"]
+    );
+    let other_submission = payload(token, Uuid::now_v7(), fields);
+    let deliberate_copy = dispatch(&restarted, post(other_submission), StatusCode::SEE_OTHER).await;
+    assert_ne!(deliberate_copy.headers()["location"], edit);
+    sqlx::query("DELETE FROM account_roles WHERE account_id=$1")
+        .bind(actor)
+        .execute(&pool)
+        .await
+        .unwrap();
+    dispatch(&restarted, post(body), StatusCode::FORBIDDEN).await;
+    assert_eq!(announcement_effects(&pool).await, (4, 4, 4));
+    restarted_pool.close().await;
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await
+        .unwrap();
+}
+
+async fn assert_owner_export(pool: &PgPool, actor: Uuid, id: Uuid, key: Uuid) {
+    // The owner-only export must contain exactly one row for the retry and no receipt data.
+    use oteryn_identity::export::{ExportConfig, stream_download};
+    use sha2::{Digest, Sha256};
+    let session = "a".repeat(64);
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until)
+                 VALUES ($1,$2,$3,'test browser',now()+interval '1 hour',now()+interval '1 day',now()+interval '5 minutes')")
+        .bind(Sha256::digest(session.as_bytes()).to_vec()).bind(actor).bind("c".repeat(64))
+        .execute(pool).await.unwrap();
+    assert_eq!(
+        stream_download(pool, &ExportConfig::default(), &session)
+            .await
+            .err(),
+        Some(StatusCode::NOT_FOUND)
+    );
+    let config = ExportConfig { enabled: true };
+    let export = stream_download(pool, &config, &session).await.unwrap();
+    let export: serde_json::Value =
+        serde_json::from_slice(&to_bytes(export, 2_000_000).await.unwrap()).unwrap();
+    let exported = export["announcements"].as_array().unwrap();
+    assert_eq!(exported.len(), 2);
+    assert_eq!(
+        exported
+            .iter()
+            .filter(|row| row["id"] == id.to_string())
+            .count(),
+        1
+    );
+    assert!(!export.to_string().contains(&key.to_string()));
+    sqlx::query("UPDATE web_sessions SET sudo_until=now() WHERE id_hash=$1")
+        .bind(Sha256::digest(session.as_bytes()).to_vec())
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        stream_download(pool, &config, &session).await.err(),
+        Some(StatusCode::FORBIDDEN)
     );
 }
