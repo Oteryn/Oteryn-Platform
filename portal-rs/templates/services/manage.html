@@ -80,7 +80,7 @@
 {% if operations.is_empty() %}<p>{{ self.t("no-requests") }}</p>{% else %}
 <ul class="op-stack">
 {% for operation in operations %}
-<li>
+<li aria-label="{{ operation.id }}: {{ self.t(operation.outcome) }}">
 <strong>{{ self.t(operation.action) }}</strong>
 <p><span>{{ self.t(operation.outcome) }}</span>{% if let Some(detail) = operation.detail %} · {{ detail }}{% endif %}</p>
 {% if let Some(financial) = operation.financial %}

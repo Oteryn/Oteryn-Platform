@@ -481,7 +481,7 @@ impl StoredChannel {
                      WHERE other.agent_id<>g.agent_id AND other.owner_epoch>=g.owner_epoch
                          AND (r.target->>'world_id'=ANY(other.served_worlds)
                              OR r.target->>'node_id'=ANY(other.served_nodes)))
-                 AND (r.status NOT IN ('succeeded','failed','rejected') OR
+                 AND ($5::uuid IS NOT NULL OR r.status NOT IN ('succeeded','failed','rejected') OR
                      (r.agent_id=g.agent_id AND COALESCE(
                      (SELECT t.after->>'owner_epoch' FROM audit_log t
                       WHERE t.request_id=r.request_id AND t.action='admin.control.transition'
