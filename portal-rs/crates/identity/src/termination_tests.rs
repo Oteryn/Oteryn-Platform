@@ -1638,3 +1638,211 @@ async fn postgres_older_and_ambiguous_staff_invites_need_independent_attribution
     assert_staff_invites(&db, &[ambiguous], true).await?;
     db.close().await
 }
+
+#[tokio::test]
+async fn postgres_retention_redacts_expired_staff_invite_for_later_verified_recipient() -> TestResult
+{
+    use crate::{
+        accounts::{Accounts, valid_bare_email},
+        export::{self, ExportConfig},
+        verify,
+    };
+    use oteryn_db::outbox::{self, Cleanup};
+    use sha2::{Digest, Sha256};
+
+    for locale in ["en", "pl"] {
+        let db = Database::open().await?.ok_or("PostgreSQL required")?;
+        let before_redaction = sqlx::migrate::Migrator {
+            migrations: std::borrow::Cow::Owned(
+                oteryn_db::MIGRATOR
+                    .iter()
+                    .filter(|migration| migration.version < 20261209100170)
+                    .cloned()
+                    .collect(),
+            ),
+            ..sqlx::migrate::Migrator::DEFAULT
+        };
+        before_redaction.run(&db.pool).await?;
+        let issuer = db.account().await?;
+        let address = "pending@example.test";
+        let mut signup = db.pool.begin().await?;
+        let subject = Accounts::create(
+            &mut signup,
+            address,
+            &password::hash("termination test password")?,
+            locale,
+        )
+        .await?
+        .ok_or("expected a pending account")?
+        .id;
+        verify::issue(&mut signup, subject, locale).await?;
+        signup.commit().await?;
+        let token: String = sqlx::query_scalar(
+            "SELECT payload->>'token' FROM outbox WHERE kind='email.verify'
+             AND payload->>'account_id'=$1",
+        )
+        .bind(subject.to_string())
+        .fetch_one(&db.pool)
+        .await?;
+        let invite = staff_invite_fixture(&db, address, issuer, None, 0, locale).await?;
+        let request_key = Uuid::now_v7();
+        sqlx::query("UPDATE staff_invites SET request_key=$2 WHERE id=$1")
+            .bind(invite)
+            .bind(request_key)
+            .execute(&db.pool)
+            .await?;
+        let legacy =
+            staff_invite_fixture(&db, "legacy@example.test", issuer, None, 0, locale).await?;
+        let live = staff_invite_fixture(&db, "live@example.test", issuer, None, 0, locale).await?;
+        let other = db.account().await?;
+        let other_address: String = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1")
+            .bind(other)
+            .fetch_one(&db.pool)
+            .await?;
+        let attributed =
+            staff_invite_fixture(&db, &other_address, issuer, None, 39, locale).await?;
+        let accepted = staff_invite_fixture(
+            &db,
+            "previous@example.test",
+            issuer,
+            Some(other),
+            39,
+            locale,
+        )
+        .await?;
+        oteryn_db::migrate(&db.pool).await?;
+
+        assert_eq!(verify::consume(&db.pool, "bad").await?, None);
+        assert_eq!(verify::consume(&db.pool, &"0".repeat(64)).await?, None);
+        assert_eq!(verify::consume(&db.pool, &token).await?, Some(subject));
+        assert_eq!(verify::consume(&db.pool, &token).await?, None);
+        let state = |id| {
+            sqlx::query_as::<_, (String, Option<Uuid>, Option<Uuid>, bool)>(
+                "SELECT i.email,i.recipient_at_issuance,i.request_key,
+                        EXISTS(SELECT FROM outbox o WHERE o.kind='email.staff-invite'
+                               AND o.idempotency_key=i.id::text)
+                 FROM staff_invites i WHERE i.id=$1",
+            )
+            .bind(id)
+            .fetch_one(&db.pool)
+        };
+        assert_eq!(
+            state(invite).await?,
+            (address.into(), None, Some(request_key), true)
+        );
+        let terminations = service(&db, Arc::new(BoundaryFixture::default()))?;
+        let closure = request(&terminations, subject).await?;
+        db.due(closure.id).await?;
+        assert_eq!(terminations.run_worker(10).await?.finalized, 1);
+        make_disposal_due(&db, closure.id).await?;
+
+        // This invite expired within the retention window. The closure can
+        // finish independently, even when the invitation cannot be attributed.
+        sqlx::query(
+            "UPDATE staff_invites SET created_at=now()-interval '33 days',
+                                       expires_at=now()-interval '31 days' WHERE id=$1",
+        )
+        .bind(invite)
+        .execute(&db.pool)
+        .await?;
+        retention::Retention(db.pool.clone()).run(1).await?;
+        assert!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT disposed_at IS NOT NULL AND disposal_audit_id IS NOT NULL
+             FROM account_terminations WHERE id=$1",
+            )
+            .bind(closure.id)
+            .fetch_one(&db.pool)
+            .await?
+        );
+        assert_eq!(
+            state(invite).await?,
+            (address.into(), None, Some(request_key), true)
+        );
+        let job: Uuid = sqlx::query_scalar(
+            "UPDATE outbox SET run_after='-infinity' WHERE kind='email.staff-invite'
+             AND idempotency_key=$1 RETURNING id",
+        )
+        .bind(invite.to_string())
+        .fetch_one(&db.pool)
+        .await?;
+        let claims = outbox::claim(&db.pool, 1, 600).await?;
+        assert_eq!(claims.first().map(|claim| claim.id), Some(job));
+        sqlx::query(
+            "UPDATE staff_invites i
+             SET created_at=now()-make_interval(days=>age.days),
+                 expires_at=now()-make_interval(days=>age.days-2)
+             FROM (VALUES ($1::uuid,38),($2::uuid,37)) AS age(id,days)
+             WHERE i.id=age.id",
+        )
+        .bind(invite)
+        .bind(legacy)
+        .execute(&db.pool)
+        .await?;
+
+        let options = (*db.pool.connect_options())
+            .clone()
+            .options([("search_path", db.schema.as_str())]);
+        let worker_pool = PgPool::connect_with(options.clone()).await?;
+        retention::Retention(worker_pool.clone()).clean().await?;
+        worker_pool.close().await;
+        assert_eq!(
+            state(invite).await?,
+            (address.into(), None, Some(request_key), true)
+        );
+        let legacy_state = state(legacy).await?;
+        assert!(outbox::finish(&db.pool, &claims[0], None, false).await?);
+
+        // A restarted worker can retry from durable state after delivery is done.
+        let worker_pool = PgPool::connect_with(options).await?;
+        let retention = retention::Retention(worker_pool.clone());
+        retention.clean().await?;
+        let redacted = state(invite).await?;
+        assert_eq!(
+            redacted.0, "[redacted]",
+            "expired invite still holds a deliverable recipient address"
+        );
+        assert!(!valid_bare_email(&redacted.0));
+        assert_eq!(
+            (redacted.1, redacted.2, redacted.3),
+            (None, Some(request_key), false)
+        );
+        assert_eq!(legacy_state, ("[redacted]".into(), None, None, false));
+        retention.clean().await?;
+        assert_eq!(state(invite).await?, redacted);
+        assert_staff_invites(&db, &[live, attributed, accepted], true).await?;
+        worker_pool.close().await;
+
+        let session = "a".repeat(64);
+        sqlx::query(
+            "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,
+                                      idle_expires_at,absolute_expires_at,sudo_until)
+             VALUES($1,$2,$3,'invite export test',now()+interval '1 hour',
+                    now()+interval '1 day',now()+interval '5 minutes')",
+        )
+        .bind(Sha256::digest(session.as_bytes()).to_vec())
+        .bind(issuer)
+        .bind("b".repeat(64))
+        .execute(&db.pool)
+        .await?;
+        assert_eq!(
+            export::download(&db.pool, &ExportConfig { enabled: false }, &session).await,
+            Err(axum::http::StatusCode::NOT_FOUND)
+        );
+        let exported = export::download(&db.pool, &ExportConfig { enabled: true }, &session)
+            .await
+            .map_err(|status| format!("issuer export failed with {status}"))?;
+        let records = exported["staff_invites"]
+            .as_array()
+            .ok_or("issuer export missing staff invites")?;
+        assert_eq!(records.len(), 5);
+        let record = records
+            .iter()
+            .find(|record| record["id"] == invite.to_string())
+            .ok_or("issuer export missing invite history")?;
+        assert_eq!(record["locale"], locale);
+        assert!(record.get("email").is_none());
+        db.close().await?;
+    }
+    Ok(())
+}
