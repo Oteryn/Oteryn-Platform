@@ -14,6 +14,7 @@ import { localPostgresUrl } from '../postgres-url.mjs';
 test('canonical PostgreSQL URLs fence the disposable database and endpoint', () => {
   const base = 'postgresql://fixture@127.0.0.1/oteryn_test';
   assert.equal(localPostgresUrl(base).href, 'postgresql://fixture@127.0.0.1:5432/oteryn_test');
+  assert.equal(localPostgresUrl('postgres://fixture@localhost:5543/postgres').hostname, '127.0.0.1');
   assert.equal(localPostgresUrl('postgres://fixture@[::1]:5543/postgres').port, '5543');
   for (const suffix of [
     '?dbname=existing', '?%64bname=existing', '?database=existing',
@@ -196,7 +197,7 @@ async function withPostgresProxy(onClientData, withhold, check) {
       backend.write(chunk);
     });
     backend.on('data', chunk => {
-      if (!withhold(index, chunk)) client.write(chunk);
+      if (!withhold(index, chunk, client)) client.write(chunk);
     });
   });
   try {
@@ -240,6 +241,71 @@ test('SIGTERM finishes when PostgreSQL handshake bytes never reach the harness',
     },
   );
 });
+
+for (const fixture of ['local launcher', 'signed-release fixture']) {
+  test(`the ${fixture} reconciles a committed CREATE after a connection loss`, async () => {
+    let database;
+    let lostAcknowledgment = false;
+    let frontendTail = '';
+    let backendTail = '';
+    await withPostgresProxy(
+      (index, chunk) => {
+        if (index !== 1 || database) return;
+        const data = frontendTail + chunk.toString('latin1');
+        database = data.match(/CREATE DATABASE "(portal_e2e_(?:gap54_)?[a-f0-9]{12})"/)?.[1];
+        frontendTail = data.slice(-80);
+      },
+      (index, chunk, client) => {
+        if (index !== 1 || !database) return false;
+        const data = backendTail + chunk.toString('latin1');
+        if (data.includes('CREATE DATABASE\0')) {
+          lostAcknowledgment = true;
+          client.destroy();
+        }
+        backendTail = data.slice(-32);
+        return true;
+      },
+      async (endpoint, adminURL, connectionCount) => {
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'portal-local-create-loss-'));
+        const admin = new pg.Client({ connectionString: adminURL.href });
+        try {
+          await admin.connect();
+          const args = fixture === 'local launcher'
+            ? [fileURLToPath(new URL('../local.mjs', import.meta.url))]
+            : ['--input-type=module', '-e', `
+                import { withReleasePortal } from ${JSON.stringify(new URL('../support/signed-release-portal.mjs', import.meta.url).href)};
+                await withReleasePortal(() => {});
+              `];
+          const result = await new Promise((resolve, reject) => {
+            const child = spawn(process.execPath, args, {
+              env: {
+                ...process.env,
+                PORTAL_E2E_ADMIN_DATABASE_URL: endpoint.href,
+                PORTAL_E2E_SCRATCH: directory,
+                PGSSLMODE: 'disable',
+              },
+              stdio: 'ignore',
+              signal: AbortSignal.timeout(15_000),
+            });
+            child.once('error', reject);
+            child.once('close', code => resolve(code));
+          });
+          assert.equal(result, 1);
+          assert.ok(database, 'PostgreSQL received the CREATE');
+          assert.ok(lostAcknowledgment, 'PostgreSQL acknowledged CREATE to the proxy');
+          const { rows } = await admin.query('SELECT datname FROM pg_database WHERE datname=$1', [database]);
+          assert.deepEqual(rows, [], 'The committed database was removed');
+          assert.equal(connectionCount(), 2, 'Reconciliation used a fresh connection');
+        } finally {
+          // Keep the local instance clean even if this assertion regresses.
+          if (database) await admin.query(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`);
+          await admin.end();
+          fs.rmSync(directory, { recursive: true, force: true });
+        }
+      },
+    );
+  });
+}
 
 test('SIGTERM reconciles a committed CREATE whose response was lost', async () => {
   let database;

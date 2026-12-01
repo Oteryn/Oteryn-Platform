@@ -15,7 +15,8 @@ import { startLocalOutbox } from './support/local-outbox.mjs';
 import { leagueProducer } from './league-producer.mjs';
 import {prepareBazaar,startBazaarProducer} from './support/bazaar-game.mjs';
 import {createGameClosureProducer,characterSourceAuthority} from './game-closure-producer.mjs';
-import {localPostgresUrl} from './postgres-url.mjs';
+import {localPostgresUrl,withoutPostgresDestinationOverrides} from './postgres-url.mjs';
+import {allocateDisposableDatabase} from './disposable-postgres.mjs';
 dns.setDefaultResultOrder('ipv4first');
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const scratch=process.env.PORTAL_E2E_SCRATCH || fs.mkdtempSync(path.join(os.tmpdir(),'portal-e2e-'));
@@ -51,17 +52,16 @@ process.on('SIGINT',requestClose);
 process.on('SIGTERM',requestClose);
 
 async function start() {
- const admin=new pg.Client({connectionString:adminURL.href});
- await admin.connect();
- cleanup.push(()=>admin.end());
+ const databases=[];
  for(const name of [dbName,testName]) {
   signal.throwIfAborted();
-  await admin.query(`CREATE DATABASE "${name}"`);
-  cleanup.push(()=>admin.query(`DROP DATABASE "${name}" WITH (FORCE)`));
+  const {url,release}=await allocateDisposableDatabase(adminURL,name);
+  cleanup.push(release);
+  databases.push(url.href);
  }
  signal.throwIfAborted();
- const databaseURL=name=>new URL(`/${name}`,adminURL).href;
- const env={...process.env};
+ const [databaseURL,testDatabaseURL]=databases;
+ const env=withoutPostgresDestinationOverrides();
  function walk(directory){return fs.readdirSync(directory,{withFileTypes:true}).flatMap(e=>e.isDirectory()?walk(path.join(directory,e.name)):[path.join(directory,e.name)]);}
  for(const file of [...walk(path.join(root,'crates')),...walk(path.join(root,'bin'))].filter(p=>p.endsWith('.rs'))){
   for(const [,key] of fs.readFileSync(file,'utf8').matchAll(/"([A-Z][A-Z0-9_]+_ENABLED)"/g)) env[key]='true';
@@ -82,7 +82,7 @@ async function start() {
   OTERYN_ADMIN_ANALYTICS_INGEST:'true',OTERYN_ADMIN_ANALYTICS_PRESENT:'true',OTERYN_ADMIN_ANALYTICS_AUTHORITY:'e2e-local',OTERYN_ADMIN_ANALYTICS_PRIVACY:'e2e-local',
   PORTAL_OAUTH_CONFIG:process.env.PORTAL_OAUTH_CONFIG||JSON.stringify({enabled:true,clients:[{client_id:'e2e-local',redirect_uris:['https://localhost:18443/__oauth/callback']}]}),
   OTERYN_ENV:'testing',APP_ENV:'testing',PANEL_PREMIUM_PAYMENTS:'true',OTERYN_BIND:'127.0.0.1:18080',OTERYN_PUBLIC_ORIGIN:'https://localhost:18443',OTERYN_ADMIN_HOST:'localhost:18443',
-  OTERYN_STATIC_DIR:path.join(root,'static'),OTERYN_DATABASE_URL:databaseURL(dbName),PORTAL_E2E_DATABASE_URL:databaseURL(dbName),PORTAL_TEST_DATABASE_URL:databaseURL(testName),
+  OTERYN_STATIC_DIR:path.join(root,'static'),OTERYN_DATABASE_URL:databaseURL,PORTAL_E2E_DATABASE_URL:databaseURL,PORTAL_TEST_DATABASE_URL:testDatabaseURL,
   OTERYN_SMTP_HOST:'localhost',OTERYN_SMTP_USERNAME:'local',OTERYN_SMTP_PASSWORD:crypto.randomBytes(24).toString('hex'),OTERYN_MAIL_FROM:'portal@local.test',OTERYN_SMTP_FROM:'portal@local.test',
   OTERYN_WEBAUTHN_RP_ID:'localhost',OTERYN_MFA_KEY:crypto.randomBytes(32).toString('hex'),OTERYN_RESET_DELIVERY_KEY:crypto.randomBytes(32).toString('hex'),
   OTERYN_NOTIFY_UNSUBSCRIBE_KEY:crypto.randomBytes(32).toString('hex'),OTERYN_NOTIFY_UNSUBSCRIBE_URL:'https://localhost:18443/en/unsubscribe',
@@ -180,7 +180,7 @@ async function start() {
  await startupCommand(binary,['install-legal-pages']);
  // Platform-owned registry/allocation fixtures. The production runtime never mints
  // an escrow account or Game asset and never reads this test producer's journal.
- const bazaarSeed=new pg.Client({connectionString:databaseURL(dbName)});await bazaarSeed.connect();
+ const bazaarSeed=new pg.Client({connectionString:databaseURL});await bazaarSeed.connect();
  try {
   await bazaarSeed.query("INSERT INTO world_status(id,name) VALUES($1,'Local Bazaar World') ON CONFLICT(id) DO NOTHING",[bazaarConfig.world]);
   await bazaarSeed.query("INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale) VALUES($1,'bazaar-escrow@local.test',now(),'non-loginable-fixture','active','en') ON CONFLICT(id) DO NOTHING",[bazaarConfig.escrow]);

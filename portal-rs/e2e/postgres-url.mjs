@@ -9,11 +9,25 @@ export function localPostgresUrl(raw) {
         url.search || url.hash || !/^\/[^/\0]+$/.test(decodeURIComponent(url.pathname))) {
       throw new Error();
     }
-    url.port ||= '5432';
+    pinLoopback(url);
     url.search = '';
     url.hash = '';
     return url;
   } catch {
     throw new Error('Expected a local PostgreSQL URL with an explicit database path and no query parameters or fragment');
   }
+}
+
+export function pinLoopback(url) {
+  // Use the same endpoint in Node and SQLx even on dual-stack hosts.
+  if (url.hostname === 'localhost') url.hostname = '127.0.0.1';
+  url.port ||= '5432';
+}
+
+export function withoutPostgresDestinationOverrides(env = process.env) {
+  const clean = { ...env };
+  for (const key of ['PGHOST', 'PGHOSTADDR', 'PGPORT', 'PGDATABASE', 'PGSERVICE', 'PGSERVICEFILE']) {
+    delete clean[key];
+  }
+  return clean;
 }

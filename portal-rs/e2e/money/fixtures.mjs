@@ -3,24 +3,20 @@ import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect } from '../fixtures.mjs';
-import { password, waitForLoginBudget } from '../helpers.mjs';
+import { fixtureDatabaseEnv, password, waitForLoginBudget } from '../helpers.mjs';
 import { query } from '../staff-rbac-helpers.mjs';
 
 export const portal = fileURLToPath(new URL('../../', import.meta.url));
 export const parallel = 24;
 
 export function portalCommand(args) {
-  const database = new URL(process.env.PORTAL_E2E_DATABASE_URL);
-  if (!['localhost', '127.0.0.1', '[::1]'].includes(database.hostname) ||
-      !database.pathname.startsWith('/portal_e2e_')) {
-    throw new Error('Fixture CLI requires a disposable local E2E database');
-  }
+  const env = fixtureDatabaseEnv();
   const binary = process.env.PORTAL_E2E_BINARY ||
     path.resolve(portal, process.env.CARGO_TARGET_DIR || 'target', 'debug/oteryn-portal');
   try {
     return execFileSync(binary, args, {
       cwd: portal,
-      env: { ...process.env, OTERYN_ENV: 'testing', OTERYN_DATABASE_URL: database.href },
+      env: { ...env, OTERYN_ENV: 'testing' },
       stdio: ['ignore', 'pipe', 'pipe'],
       encoding: 'utf8',
     }).trim();

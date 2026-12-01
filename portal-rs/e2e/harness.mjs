@@ -15,11 +15,11 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import https from 'node:https';
 import http from 'node:http';
-import { Socket } from 'node:net';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { localPostgresUrl } from './postgres-url.mjs';
+import { lockDatabaseName, withAdminConnection } from './disposable-postgres.mjs';
 import { probeStatus } from './support/probe-status.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -181,33 +181,6 @@ if (new Set(Object.values(clients).map(c => c.san)).size !== identities.length) 
 
 // ---- database ----------------------------------------------------------------
 const dbName = `portal_e2e_${crypto.randomBytes(6).toString('hex')}`;
-async function withAdminConnection(operation) {
-  const socket = new Socket();
-  const admin = new pg.Client({
-    connectionString: adminURL.href,
-    stream: socket,
-    connectionTimeoutMillis: 3_000,
-    statement_timeout: 5_000,
-    query_timeout: 6_500,
-  });
-  // A disconnect can arrive between queries. An active operation rejects
-  // through its own promise, and the socket is always closed before returning.
-  admin.on('error', () => {});
-  try {
-    await admin.connect();
-    return await operation(admin);
-  } finally {
-    const ended = admin.end();
-    socket.destroy();
-    await ended;
-  }
-}
-
-// Hold the same session lock for CREATE and reconciliation. A disconnected
-// creator can still be finishing its statement when the cleanup client connects.
-function lockDatabaseName(admin) {
-  return admin.query('SELECT pg_advisory_lock(hashtextextended($1, 0))', [dbName]);
-}
 const children = new Set();
 const useProcessGroups = process.platform !== 'win32';
 const shutdownGraceMs = 2_000;
@@ -262,8 +235,8 @@ async function close(code = 0) {
   closeOutboxBrowser?.();
   if (createRequested && process.env.PORTAL_E2E_KEEP_DATABASE !== '1') {
     try {
-      await withAdminConnection(async admin => {
-        await lockDatabaseName(admin);
+      await withAdminConnection(adminURL, async admin => {
+        await lockDatabaseName(admin, dbName);
         await admin.query('DROP DATABASE IF EXISTS "' + dbName + '" WITH (FORCE)');
       });
     } catch {
@@ -277,9 +250,9 @@ process.on('SIGINT', () => close(0));
 process.on('SIGTERM', () => close(0));
 
 async function createDatabase() {
-  await withAdminConnection(async admin => {
+  await withAdminConnection(adminURL, async admin => {
     if (closing) return;
-    await lockDatabaseName(admin);
+    await lockDatabaseName(admin, dbName);
     if (closing) return;
     const existing = await admin.query('SELECT 1 FROM pg_database WHERE datname=$1', [dbName]);
     if (closing) return;

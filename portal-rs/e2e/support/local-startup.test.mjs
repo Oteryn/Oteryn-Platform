@@ -15,11 +15,13 @@ const bootstrap = `
     import { setTimeout } from 'node:timers/promises';
     let creates = 0;
     export default { Client: class {
+      on() {}
       async connect() {}
       async query(sql) {
+        if (sql.startsWith('SELECT')) return { rowCount: 0 };
         if (sql.startsWith('CREATE DATABASE')) {
           if (++creates === 2 && process.env.FIXTURE_SCENARIO === 'failure') {
-            throw new Error('second CREATE refused');
+            throw Object.assign(new Error('second CREATE refused'), { severity: 'ERROR' });
           }
           if (creates === 1 && process.env.FIXTURE_SCENARIO === 'interrupt') {
             process.kill(process.pid, 'SIGTERM');
@@ -75,7 +77,7 @@ for (const [scenario, expectedCreates, expectedExit, query = ''] of [
     }
     const queries = fs.readFileSync(sql, 'utf8');
     const created = [...queries.matchAll(/^CREATE DATABASE ("portal_e2e_\w+")$/gm)].map(match => match[1]);
-    const dropped = [...queries.matchAll(/^DROP DATABASE ("portal_e2e_\w+") WITH \(FORCE\)$/gm)].map(match => match[1]);
+    const dropped = [...queries.matchAll(/^DROP DATABASE (?:IF EXISTS )?("portal_e2e_\w+") WITH \(FORCE\)$/gm)].map(match => match[1]);
     assert.equal(created.length, expectedCreates);
     assert.deepEqual(dropped.sort(), created.sort());
   });

@@ -2,6 +2,7 @@ import { expect } from '@playwright/test';
 import pg from 'pg';
 import crypto from 'node:crypto';
 import dns from 'node:dns';
+import { pinLoopback, withoutPostgresDestinationOverrides } from './postgres-url.mjs';
 dns.setDefaultResultOrder('ipv4first');
 export const password = () => `Local!${crypto.randomBytes(18).toString('hex')}`;
 function validateDisposableDatabaseUrl(value) {
@@ -23,11 +24,14 @@ function validateDisposableDatabaseUrl(value) {
      || (sslmode.length && !['disable', 'prefer', 'require', 'verify-ca', 'verify-full'].includes(sslmode[0]))) {
    throw new Error('Fixture PostgreSQL URLs may only specify one SSL mode and no destination overrides');
  }
- url.port ||= '5432';
+ pinLoopback(url);
  return url.href;
 }
 export function disposableDatabaseUrl(env = process.env) {
  return validateDisposableDatabaseUrl(env.PORTAL_E2E_DATABASE_URL || env.OTERYN_DATABASE_URL);
+}
+export function fixtureDatabaseEnv(env = process.env) {
+ return { ...withoutPostgresDestinationOverrides(env), OTERYN_DATABASE_URL: disposableDatabaseUrl(env) };
 }
 export const pool = (connectionString) => new pg.Pool({
  connectionString: connectionString === undefined
