@@ -10,23 +10,58 @@ WITH owned_listings AS (
           (a.after_row->'state', a.after_row->'price', a.after_row->'ends_at', a.after_row->'accept_offers')
     GROUP BY a.row_id
 ), settlements AS (
-    SELECT id, listing_id, currency::text AS currency, amount, completed_at, updated_at
+    SELECT id, listing_id, buyer, currency::text AS currency, amount, completed_at, updated_at
     FROM bazaar_settlements
     WHERE (buyer = $1 OR seller = $1) AND ($2 IS NULL OR listing_id = $2)
     UNION ALL
-    SELECT id, listing_id, 'gold', gross_amount, completed_at, NULL
+    SELECT id, listing_id, buyer, 'gold', gross_amount, completed_at, NULL
     FROM bazaar_authority_gold_sales
     WHERE (buyer = $1 OR seller = $1) AND ($2 IS NULL OR listing_id = $2)
+), auction_funding AS (
+    SELECT l.id AS listing_id, coalesce(p.buyer, f.buyer, purchase.payer_account_id) AS buyer,
+           CASE WHEN n.listing_id IS NOT NULL THEN 'payment-annulled'
+                WHEN v.listing_id IS NOT NULL THEN 'funding-reversal'
+                WHEN f.listing_id IS NOT NULL THEN 'funding-failed'
+                WHEN l.state = 'active' AND p.listing_id IS NOT NULL
+                     AND NOT coalesce(a.cancel_requested, false)
+                    THEN CASE WHEN p.deadline <= statement_timestamp() THEN 'payment-expired'
+                              ELSE 'payment-awaiting' END
+           END AS state,
+           CASE WHEN n.listing_id IS NOT NULL THEN n.created_at
+                -- A reversal awaiting reconciliation may have only a durable wait.
+                WHEN v.listing_id IS NOT NULL THEN coalesce(reversal.created_at, (
+                    SELECT max(w.created_at) FROM bazaar_reversal_waits w WHERE w.order_id = v.order_id
+                ), l.updated_at)
+                WHEN f.listing_id IS NOT NULL THEN f.created_at
+                WHEN p.deadline <= statement_timestamp() THEN p.deadline
+                -- The window's forfeit key is minted as UUIDv7 when the window opens.
+                ELSE coalesce(uuid_extract_timestamp(p.forfeit_key), l.ends_at)
+           END AS updated_at
+    FROM bazaar_listings l
+    LEFT JOIN bazaar_authority_assets a ON a.listing_id = l.id
+    LEFT JOIN bazaar_auction_payment_windows p ON p.listing_id = l.id
+    LEFT JOIN bazaar_auction_funding_failures f ON f.listing_id = l.id
+    LEFT JOIN bazaar_auction_annulments n ON n.listing_id = l.id
+    LEFT JOIN bazaar_funding_reversals v ON v.listing_id = l.id
+    LEFT JOIN coin_purchase_orders purchase ON purchase.id = v.order_id
+    LEFT JOIN coin_purchase_reversals reversal ON reversal.order_id = v.order_id
+    WHERE ($2 IS NULL OR l.id = $2)
+      AND (p.listing_id IS NOT NULL OR f.listing_id IS NOT NULL OR v.listing_id IS NOT NULL)
+      AND (l.owner = $1 OR $1 IN (p.buyer, f.buyer, purchase.payer_account_id))
 ), activity AS (
     SELECT 0 AS section, l.id, l.id AS listing, l.kind::text AS kind,
            l.currency::text AS currency, l.price AS amount,
            CASE WHEN a.refusal_code IS NOT NULL THEN 'refused'
+                WHEN funding.state IN ('payment-annulled', 'funding-failed', 'funding-reversal')
+                     AND l.state <> 'completed' THEN funding.state
                 WHEN a.cancel_requested AND l.state NOT IN ('completed', 'cancelled', 'expired')
                     THEN 'cancel_requested'
                 WHEN h.listing_id IS NOT NULL AND l.state IN ('draft', 'active')
                     THEN 'suspended'
+                WHEN l.state = 'active' THEN coalesce(funding.state, l.state::text)
                 ELSE l.state::text END AS state,
            greatest(l.created_at, change.updated_at, h.updated_at,
+               CASE WHEN funding.state IS NOT NULL AND l.state <> 'completed' THEN funding.updated_at END,
                CASE WHEN a.cancel_requested AND l.state NOT IN ('completed', 'cancelled', 'expired')
                     THEN (
                         SELECT max(r.created_at)
@@ -38,6 +73,7 @@ WITH owned_listings AS (
     LEFT JOIN listing_changes change ON change.row_id = l.id
     LEFT JOIN bazaar_authority_assets a ON a.listing_id = l.id
     LEFT JOIN bazaar_moderation_holds h ON h.listing_id = l.id
+    LEFT JOIN auction_funding funding ON funding.listing_id = l.id
     UNION ALL
     SELECT 1, b.id, l.id, l.kind::text, l.currency::text, b.maximum,
            'recorded', b.created_at
@@ -68,15 +104,20 @@ WITH owned_listings AS (
     UNION ALL
     SELECT 2, s.id, l.id, l.kind::text, s.currency, s.amount,
            CASE WHEN s.completed_at IS NOT NULL THEN 'settlement_completed'
+                WHEN funding.state = 'funding-reversal' THEN funding.state
                 WHEN l.state = 'cancelled' THEN 'settlement_cancelled'
                 WHEN refusal.command = 'PayoutBazaarGold' THEN 'settlement_payout_refused'
                 WHEN l.state = 'awaiting_delivery'
                      AND (refusal.command IS NOT NULL OR a.refusal_code IS NOT NULL)
                     THEN 'settlement_refused'
                 ELSE 'settlement_pending' END,
-           greatest(s.updated_at, s.completed_at, l.updated_at, refusal.updated_at)
+           greatest(s.updated_at, s.completed_at, l.updated_at, refusal.updated_at,
+                    CASE WHEN s.completed_at IS NULL AND funding.state = 'funding-reversal'
+                         THEN funding.updated_at END)
     FROM settlements s JOIN bazaar_listings l ON l.id = s.listing_id
     LEFT JOIN bazaar_authority_assets a ON a.listing_id = s.listing_id
+    LEFT JOIN auction_funding funding ON funding.listing_id = s.listing_id
+        AND funding.buyer = s.buyer AND s.currency = 'coins'
     LEFT JOIN LATERAL (
         -- Use the latest operation for each phase of this sale, in the current recovery generation.
         SELECT command.command, greatest(r.created_at, decision.created_at) AS updated_at
@@ -101,6 +142,13 @@ WITH owned_listings AS (
         ORDER BY (command.command = 'PayoutBazaarGold') DESC
         LIMIT 1
     ) refusal ON l.state = 'awaiting_delivery' AND s.completed_at IS NULL
+    UNION ALL
+    -- The winner can have a funding disposition before a settlement exists.
+    SELECT 2, l.id, l.id, l.kind::text, l.currency::text, l.price,
+           funding.state, funding.updated_at
+    FROM auction_funding funding JOIN bazaar_listings l ON l.id = funding.listing_id
+    WHERE funding.buyer = $1 AND funding.state IS NOT NULL AND l.state <> 'completed'
+      AND NOT EXISTS (SELECT 1 FROM bazaar_settlements s WHERE s.listing_id = l.id)
     UNION ALL
     SELECT 2, s.id, l.id, l.kind::text, l.currency::text, s.gross_amount, 'matched', s.updated_at
     FROM bazaar_item_sales s JOIN bazaar_listings l ON l.id = s.listing_id

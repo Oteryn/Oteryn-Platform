@@ -103,7 +103,7 @@ struct Page<'a> {
     cards: Vec<Card>,
     next: String,
 }
-fn translated(lang: &str, key: &str) -> String {
+pub(crate) fn translated(lang: &str, key: &str) -> String {
     translated_args(lang, key, None)
 }
 fn translated_args(lang: &str, key: &str, args: Option<&fluent_bundle::FluentArgs<'_>>) -> String {
