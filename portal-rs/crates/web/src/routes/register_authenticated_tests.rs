@@ -29,9 +29,15 @@ async fn authenticated_registration_redirects_without_creating_account()
         .layer(Extension(axum::extract::ConnectInfo(
             "192.0.2.82:1234".parse::<std::net::SocketAddr>()?,
         )));
-    for method in [axum::http::Method::GET, axum::http::Method::POST] {
+    for (method, enabled) in [
+        (axum::http::Method::GET, true),
+        (axum::http::Method::POST, true),
+        (axum::http::Method::GET, false),
+        (axum::http::Method::POST, false),
+    ] {
         let response = app
             .clone()
+            .layer(Extension(AccountOverview(enabled)))
             .oneshot(
                 Request::builder()
                     .method(method)
@@ -43,7 +49,10 @@ async fn authenticated_registration_redirects_without_creating_account()
             )
             .await?;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
-        assert_eq!(response.headers()["location"], "/account");
+        assert_eq!(
+            response.headers()["location"],
+            if enabled { "/account" } else { "/en" }
+        );
     }
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM accounts")

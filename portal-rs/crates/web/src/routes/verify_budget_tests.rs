@@ -74,7 +74,7 @@ async fn verification_preserves_unrelated_session_and_logs_out_own_account()
 }
 
 #[tokio::test]
-async fn verification_preserves_rotated_unrelated_session() -> Result<(), Box<dyn std::error::Error>>
+async fn verification_preserves_concurrent_sign_in_cookie() -> Result<(), Box<dyn std::error::Error>>
 {
     verify_session_ownership(true).await
 }
@@ -87,7 +87,7 @@ async fn verify_session_ownership(rotated: bool) -> Result<(), Box<dyn std::erro
     let b: oteryn_identity::AccountId = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,locale) VALUES('verify-b@example.test','unused','en') RETURNING id").fetch_one(&db.pool).await?;
     let raw = "c".repeat(64);
     let hash = Sha256::digest(raw.as_bytes()).to_vec();
-    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at) VALUES($1,$2,'regression',repeat('d',64),now()+interval '1 hour',now()+interval '1 day')").bind(&hash).bind(a).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at) VALUES($1,$2,'regression',repeat('d',64),now()+interval '1 hour',now()+interval '1 day')").bind(&hash).bind((!rotated).then_some(a)).execute(&db.pool).await?;
     let app = crate::router(
         AppState {
             db: db.pool.clone(),
@@ -99,7 +99,17 @@ async fn verify_session_ownership(rotated: bool) -> Result<(), Box<dyn std::erro
     )));
     if rotated {
         // Model the committed state of a concurrent rotation at the verification boundary.
-        sqlx::query("CREATE FUNCTION rotate_fixture() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE web_sessions SET id_hash=decode(repeat('12',32),'hex'),sudo_until=now()+interval '1 minute'; RETURN NEW; END $$").execute(&db.pool).await?;
+        sqlx::query(
+            "CREATE FUNCTION rotate_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                UPDATE web_sessions SET id_hash=decode(repeat('12',32),'hex'),
+                    account_id=(SELECT id FROM accounts WHERE id<>NEW.id),
+                    sudo_until=now()+interval '1 minute';
+                RETURN NEW;
+            END $$",
+        )
+        .execute(&db.pool)
+        .await?;
         sqlx::query("CREATE TRIGGER rotate_fixture AFTER UPDATE OF email_verified_at ON accounts FOR EACH ROW EXECUTE FUNCTION rotate_fixture()").execute(&db.pool).await?;
     }
     for (id, token) in [(b, "e".repeat(64)), (a, "f".repeat(64))] {
@@ -125,6 +135,7 @@ async fn verify_session_ownership(rotated: bool) -> Result<(), Box<dyn std::erro
                 alive,
                 "verification must preserve the rotated unrelated session"
             );
+            assert!(!response.headers().contains_key("set-cookie"));
             break;
         }
         let verified: bool = sqlx::query_scalar(
@@ -502,6 +513,77 @@ async fn pending_signup_email_correction_shares_rate_limits_across_locales()
         } else {
             assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
         }
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn verification_carries_only_valid_anonymous_native_return()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let app = crate::router(
+        AppState {
+            db: db.pool.clone(),
+        },
+        "static",
+    )
+    .layer(Extension(ConnectInfo(
+        "192.0.2.82:1234".parse::<std::net::SocketAddr>()?,
+    )));
+    let target = "/oauth/authorize?response_type=code&state=signup";
+    for (index, saved, authenticated, expected) in [
+        (1, target, false, Some(target)),
+        (
+            2,
+            "//other.example.test/oauth/authorize?state=signup",
+            false,
+            None,
+        ),
+        (3, target, true, None),
+    ] {
+        let account: oteryn_identity::AccountId = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,locale) VALUES($1,'unused','en') RETURNING id",
+        )
+        .bind(format!("oauth-signup-{index}@example.test"))
+        .fetch_one(&db.pool).await?;
+        let token = format!("{index:064x}");
+        let raw = format!("{index:064x}").chars().rev().collect::<String>();
+        let csrf = "f".repeat(64);
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at,data)
+          VALUES($1,$2,'oauth verification',$3,now()+interval '1 hour',now()+interval '1 day',jsonb_build_object('oauth_return',$4::text,'discard',true))")
+            .bind(Sha256::digest(raw.as_bytes()).to_vec()).bind(authenticated.then_some(account))
+            .bind(&csrf).bind(saved).execute(&db.pool).await?;
+        sqlx::query("INSERT INTO account_email_tokens(account_id,token_hash,purpose,expires_at) VALUES($1,$2,'verify_email',now()+interval '1 hour')")
+            .bind(account).bind(verify::token_hash(&token)).execute(&db.pool).await?;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/en/verify-email?token={token}"))
+                    .header("x-csrf-token", &csrf)
+                    .header("cookie", format!("{}={raw}", crate::session::COOKIE_NAME))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response
+            .headers()
+            .get("set-cookie")
+            .ok_or("verification must reissue a cookie")?
+            .to_str()?;
+        let next = cookie
+            .split(';')
+            .next()
+            .and_then(|s| s.split_once('='))
+            .ok_or("missing cookie value")?
+            .1;
+        let (target, discard, owner): (Option<String>, bool, Option<oteryn_identity::AccountId>) = sqlx::query_as(
+            "SELECT data->>'oauth_return', data ? 'discard', account_id FROM web_sessions WHERE id_hash=$1",
+        ).bind(Sha256::digest(next.as_bytes()).to_vec()).fetch_one(&db.pool).await?;
+        assert_eq!(target.as_deref(), expected);
+        assert!(!discard);
+        assert!(owner.is_none());
     }
     db.close().await
 }
