@@ -128,9 +128,9 @@ async fn request_with_policy(
     let mut actor = None;
     if let Some(id) = candidate {
         let token = new_token()?;
-        // Use one post-lock snapshot for both eligibility and the delivery witness.
-        // A live link can be replaced early on terminal delivery failure or once
-        // by switching from the primary to the currently verified backup.
+        // Lock the delivery witness against a worker claim. A live link can
+        // be replaced if the job has never run or delivery has failed terminally.
+        // Missing evidence leaves the link valid until its original expiry.
         let issued: Option<bool> = sqlx::query_scalar(
             "WITH owners AS (
                 SELECT a.id,a.status,b.verified_at FROM accounts a
@@ -140,6 +140,17 @@ async fn request_with_policy(
             ), eligible AS (
                 SELECT id,verified_at FROM owners WHERE id=$1 AND status IN ('active','pending_verification')
                     AND NOT EXISTS(SELECT FROM owners WHERE id<>$1)
+            ), replaceable_delivery AS MATERIALIZED (
+                SELECT o.state FROM outbox o
+                JOIN account_password_resets r ON r.account_id=$1
+                WHERE $4 AND EXISTS(SELECT FROM eligible)
+                  AND o.kind='email.password-reset' AND o.payload->>'account_id'=$1::uuid::text
+                  AND o.mail_reset_issued_at=r.created_at
+                  AND r.used_at IS NULL AND r.expires_at>clock_timestamp()
+                  AND ((o.state='pending' AND o.attempts=0) OR
+                       (o.state='dead' AND o.mail_cancelled_at IS NULL
+                        AND o.last_error='reset delivery failed'))
+                FOR UPDATE OF o SKIP LOCKED
             ), issued AS (
                 INSERT INTO account_password_resets(account_id,token_hash,expires_at,recovery_email,backup_verified_at)
                 SELECT id,$2,clock_timestamp()+interval '60 minutes',$3,verified_at FROM eligible
@@ -147,19 +158,13 @@ async fn request_with_policy(
                     SELECT FROM account_password_resets r
                     WHERE r.account_id=$1 AND (
                         (r.created_at>clock_timestamp()-interval '60 seconds' AND NOT (
-                            $4 AND r.used_at IS NULL AND r.expires_at>clock_timestamp() AND (
-                                (eligible.verified_at IS NOT NULL AND r.backup_verified_at IS NULL
-                                    AND r.recovery_email IS DISTINCT FROM $3)
-                                OR EXISTS(
-                                    SELECT FROM outbox o
-                                    WHERE o.kind='email.password-reset' AND o.state='dead'
-                                      AND o.mail_cancelled_at IS NULL
-                                      AND o.mail_reset_issued_at=r.created_at
-                                      AND o.payload->>'account_id'=$1::uuid::text
-                                )
-                            )
+                            EXISTS(SELECT FROM replaceable_delivery WHERE state='dead')
+                            OR (eligible.verified_at IS NOT NULL AND r.backup_verified_at IS NULL
+                                AND r.recovery_email IS DISTINCT FROM $3
+                                AND EXISTS(SELECT FROM replaceable_delivery))
                         ))
-                        OR (NOT $4 AND r.used_at IS NULL AND r.expires_at>clock_timestamp() AND (
+                        OR (r.used_at IS NULL AND r.expires_at>clock_timestamp()
+                            AND NOT EXISTS(SELECT FROM replaceable_delivery) AND (
                             r.recovery_email IS NULL
                             OR (r.backup_verified_at IS NULL AND EXISTS(
                                 SELECT FROM accounts a WHERE a.id=$1 AND lower(a.email)=r.recovery_email

@@ -317,8 +317,28 @@ impl Service {
         let confirmation = random_token()?;
         let revert = random_token()?;
         let id = Uuid::now_v7();
-        sqlx::query("INSERT INTO account_email_changes(id,account_id,kind,old_email,new_email,confirmation_hash,revert_hash,immediate,apply_after,expires_at,revert_until) VALUES($1,$2,$3,$4,$5,$6,$7,$8,now()+CASE WHEN $8 THEN interval '0' ELSE interval '7 days' END,now()+interval '8 days',now()+interval '30 days')")
-            .bind(id).bind(account).bind(kind).bind(&old).bind(&new).bind(token_hash(&confirmation)).bind(token_hash(&revert)).bind(input.recovery || input.backup).execute(&mut *tx).await?;
+        // Use the timestamp after taking the account lock, so rollback compares
+        // primary requests and backup confirmations in their serialized order.
+        sqlx::query(
+            "INSERT INTO account_email_changes
+                (id,account_id,kind,old_email,new_email,confirmation_hash,revert_hash,immediate,
+                 apply_after,expires_at,revert_until,created_at,updated_at)
+             SELECT $1,$2,$3,$4,$5,$6,$7,$8,
+                    requested_at+CASE WHEN $8 THEN interval '0' ELSE interval '7 days' END,
+                    requested_at+interval '8 days',requested_at+interval '30 days',
+                    requested_at,requested_at
+             FROM (SELECT clock_timestamp() AS requested_at) stamp",
+        )
+        .bind(id)
+        .bind(account)
+        .bind(kind)
+        .bind(&old)
+        .bind(&new)
+        .bind(token_hash(&confirmation))
+        .bind(token_hash(&revert))
+        .bind(input.recovery || input.backup)
+        .execute(&mut *tx)
+        .await?;
         mail::enqueue(
             &mut tx,
             id,

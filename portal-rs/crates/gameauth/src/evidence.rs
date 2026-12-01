@@ -8,6 +8,7 @@
 //! Account reads reconcile committed forward generations under the source row lock.
 //! Signing-trust mutations advance their retained floor before publication.
 //! Missing source schema or SQL state below retained authority fails closed.
+use crate::keys::{Cause, CauseKind};
 use crate::runtime::{
     self, Failure, Throttle, bad, bounded_text, decimal, json, now, object, string, text,
     unavailable, uuid,
@@ -240,10 +241,29 @@ pub(crate) enum WitnessFault {
     Integrity,
     Entropy,
 }
-impl From<WitnessFault> for Failure {
-    fn from(_: WitnessFault) -> Self {
-        unavailable()
+impl WitnessFault {
+    pub(crate) fn cause_kind(self) -> CauseKind {
+        match self {
+            Self::LockBusy => CauseKind::LockBusy,
+            Self::Io(kind) => CauseKind::Io(kind),
+            Self::Blocking => CauseKind::Blocking,
+            Self::Integrity => CauseKind::Integrity,
+            Self::Entropy => CauseKind::Entropy,
+        }
     }
+}
+#[track_caller]
+fn witness_unavailable(fault: WitnessFault) -> Failure {
+    evidence_unavailable(fault.cause_kind())
+}
+#[track_caller]
+fn evidence_unavailable(kind: CauseKind) -> Failure {
+    tracing::error!(cause = ?Cause::new(kind), "native evidence unavailable");
+    unavailable()
+}
+#[track_caller]
+fn evidence_sql_unavailable(error: &sqlx::Error) -> Failure {
+    evidence_unavailable(CauseKind::from_sqlx(error))
 }
 fn io_fault(error: &std::io::Error) -> WitnessFault {
     WitnessFault::Io(error.kind())
@@ -256,7 +276,7 @@ fn lock_fault(error: &fs::TryLockError) -> WitnessFault {
 }
 impl Witness {
     pub fn lock(directory: &Path, namespace: &str) -> Result<Self, Failure> {
-        Self::lock_detailed(directory, namespace).map_err(|_| unavailable())
+        Self::lock_detailed(directory, namespace).map_err(|fault| witness_unavailable(fault))
     }
     pub(crate) fn lock_detailed(directory: &Path, namespace: &str) -> Result<Self, WitnessFault> {
         if namespace.len() != 64
@@ -290,7 +310,8 @@ impl Witness {
         self.directory.join(format!("{namespace}.floor"))
     }
     pub fn floor(&self, namespace: &str) -> Result<Option<i64>, Failure> {
-        self.floor_detailed(namespace).map_err(|_| unavailable())
+        self.floor_detailed(namespace)
+            .map_err(|fault| witness_unavailable(fault))
     }
     pub(crate) fn floor_detailed(&self, namespace: &str) -> Result<Option<i64>, WitnessFault> {
         Ok(self.read_floor(namespace)?.map(|floor| floor.revision))
@@ -318,7 +339,7 @@ impl Witness {
     /// Domain writers call while holding this namespace lock, before committing state.
     pub fn advance(&self, namespace: &str, revision: i64) -> Result<(), Failure> {
         self.advance_detailed(namespace, revision)
-            .map_err(|_| unavailable())
+            .map_err(|fault| witness_unavailable(fault))
     }
     pub(crate) fn advance_detailed(
         &self,
@@ -362,22 +383,23 @@ impl Witness {
                 .read(true)
                 .write(true)
                 .open(lock_path)
-                .map_err(|_| unavailable())?;
-            lock.try_lock().map_err(|_| unavailable())?;
+                .map_err(|error| io_fault(&error))?;
+            lock.try_lock().map_err(|error| lock_fault(&error))?;
             let marker = read_small(&read_path)?.map(|s| s.trim().to_owned());
             if marker.as_ref().is_some_and(|s| valid_namespace(s).is_err()) {
-                return Err(unavailable());
+                return Err(WitnessFault::Integrity);
             }
             Ok((Arc::new(lock), marker))
         })
         .await
-        .map_err(|_| unavailable())??;
+        .map_err(|()| witness_unavailable(WitnessFault::Blocking))?
+        .map_err(|fault| witness_unavailable(fault))?;
         // Keep the provenance lock across SQL, without occupying a blocking worker.
         let db: Option<String> =
             sqlx::query_scalar("SELECT store_id FROM native_evidence_witness_stores WHERE id=1")
                 .fetch_optional(pool)
                 .await
-                .map_err(|_| unavailable())?;
+                .map_err(|error| evidence_sql_unavailable(&error))?;
         match (marker, db) {
             (Some(marker), Some(db)) if marker == db => Ok(()),
             (_, Some(_)) => Err(unavailable()),
@@ -389,12 +411,13 @@ impl Witness {
                             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM native_evidence)")
                                 .fetch_one(pool)
                                 .await
-                                .map_err(|_| unavailable())?;
+                                .map_err(|error| evidence_sql_unavailable(&error))?;
                         if history {
                             return Err(unavailable());
                         }
                         let mut bytes = [0; 32];
-                        getrandom::fill(&mut bytes).map_err(|_| unavailable())?;
+                        getrandom::fill(&mut bytes)
+                            .map_err(|_| witness_unavailable(WitnessFault::Entropy))?;
                         bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
                     }
                 };
@@ -406,14 +429,15 @@ impl Witness {
                     durable_write(&store_path, bytes.as_bytes())
                 })
                 .await
-                .map_err(|_| unavailable())??;
+                .map_err(|()| witness_unavailable(WitnessFault::Blocking))?
+                .map_err(|fault| witness_unavailable(fault))?;
                 sqlx::query(
                     "INSERT INTO native_evidence_witness_stores (id,store_id) VALUES (1,$1)",
                 )
                 .bind(id)
                 .execute(pool)
                 .await
-                .map_err(|_| unavailable())?;
+                .map_err(|error| evidence_sql_unavailable(&error))?;
                 Ok(())
             }
         }
@@ -509,7 +533,7 @@ impl AsyncWitness {
     pub(crate) async fn lock(directory: &Path, namespace: &str) -> Result<Self, Failure> {
         Self::lock_detailed(directory, namespace)
             .await
-            .map_err(|_| unavailable())
+            .map_err(|fault| witness_unavailable(fault))
     }
     pub(crate) async fn lock_detailed(
         directory: &Path,
@@ -526,12 +550,12 @@ impl AsyncWitness {
     pub(crate) async fn floor(&self, namespace: &str) -> Result<Option<i64>, Failure> {
         self.floor_detailed(namespace)
             .await
-            .map_err(|_| unavailable())
+            .map_err(|fault| witness_unavailable(fault))
     }
     pub(crate) async fn advance(&self, namespace: &str, revision: i64) -> Result<(), Failure> {
         self.advance_detailed(namespace, revision)
             .await
-            .map_err(|_| unavailable())
+            .map_err(|fault| witness_unavailable(fault))
     }
     pub(crate) async fn floor_detailed(
         &self,
@@ -559,16 +583,16 @@ impl AsyncWitness {
         let namespace = namespace.to_owned();
         crate::blocking::run(move || witness.read_floor(&namespace))
             .await
-            .map_err(|_| unavailable())?
-            .map_err(|_| unavailable())
+            .map_err(|()| witness_unavailable(WitnessFault::Blocking))?
+            .map_err(|fault| witness_unavailable(fault))
     }
     async fn prepare(&self, namespace: &str, revision: i64) -> Result<(), Failure> {
         let witness = self.0.clone();
         let namespace = namespace.to_owned();
         crate::blocking::run(move || witness.write_floor(&namespace, revision, true))
             .await
-            .map_err(|_| unavailable())?
-            .map_err(|_| unavailable())
+            .map_err(|()| witness_unavailable(WitnessFault::Blocking))?
+            .map_err(|fault| witness_unavailable(fault))
     }
     async fn provenance(&self, pool: &PgPool) -> Result<(), Failure> {
         self.0.provenance(pool).await
@@ -589,7 +613,7 @@ async fn source(
         .bind(uuid(text(value, "account_id")?, true)?)
         .fetch_optional(&mut **tx)
         .await
-        .map_err(|_| unavailable())?;
+        .map_err(|error| evidence_sql_unavailable(&error))?;
         let Some(row) = row else {
             if history > 0 || witness.floor(&request.state_namespace).await?.is_some() {
                 return Err(unavailable());
@@ -598,7 +622,7 @@ async fn source(
         };
         let generation: i64 = row
             .try_get("native_security_generation")
-            .map_err(|_| unavailable())?;
+            .map_err(|error| evidence_sql_unavailable(&error))?;
         if generation <= 0 {
             return Err(unavailable());
         }
@@ -620,7 +644,9 @@ async fn source(
             }
             _ => return Err(unavailable()),
         }
-        let status: String = row.try_get("status").map_err(|_| unavailable())?;
+        let status: String = row
+            .try_get("status")
+            .map_err(|error| evidence_sql_unavailable(&error))?;
         let allowed = match status.as_str() {
             "active" => true,
             "suspended" | "closed" | "pending_verification" => false,
@@ -634,7 +660,7 @@ async fn source(
             ("minimum_valid_generation", string(generation)),
         ]))
     } else {
-        let profile = sqlx::query("SELECT id, issuer_revision, revoked_at IS NOT NULL AS revoked FROM native_game_signing_trust_profiles WHERE issuer=$1 AND profile=$2 AND key_purpose=$3 ORDER BY profile_version DESC LIMIT 1 FOR UPDATE").bind(text(value,"issuer")?).bind(text(value,"profile")?).bind(text(value,"key_purpose")?).fetch_optional(&mut **tx).await.map_err(|_| unavailable())?;
+        let profile = sqlx::query("SELECT id, issuer_revision, revoked_at IS NOT NULL AS revoked FROM native_game_signing_trust_profiles WHERE issuer=$1 AND profile=$2 AND key_purpose=$3 ORDER BY profile_version DESC LIMIT 1 FOR UPDATE").bind(text(value,"issuer")?).bind(text(value,"profile")?).bind(text(value,"key_purpose")?).fetch_optional(&mut **tx).await.map_err(|error| evidence_sql_unavailable(&error))?;
         let Some(profile) = profile else {
             if history > 0 || witness.floor(&request.state_namespace).await?.is_some() {
                 return Err(unavailable());
@@ -643,24 +669,36 @@ async fn source(
         };
         let revision: i64 = profile
             .try_get("issuer_revision")
-            .map_err(|_| unavailable())?;
+            .map_err(|error| evidence_sql_unavailable(&error))?;
         if revision <= 0 || witness.floor(&request.state_namespace).await? != Some(revision) {
             return Err(unavailable());
         }
-        let id: sqlx::types::Uuid = profile.try_get("id").map_err(|_| unavailable())?;
-        let row = sqlx::query("SELECT public_key, trusted, key_revision FROM native_game_signing_trust_key_versions WHERE profile_id=$1 AND key_id=$2 ORDER BY key_revision DESC LIMIT 1 FOR UPDATE").bind(id).bind(text(value,"key_id")?).fetch_optional(&mut **tx).await.map_err(|_| unavailable())?;
+        let id: sqlx::types::Uuid = profile
+            .try_get("id")
+            .map_err(|error| evidence_sql_unavailable(&error))?;
+        let row = sqlx::query("SELECT public_key, trusted, key_revision FROM native_game_signing_trust_key_versions WHERE profile_id=$1 AND key_id=$2 ORDER BY key_revision DESC LIMIT 1 FOR UPDATE").bind(id).bind(text(value,"key_id")?).fetch_optional(&mut **tx).await.map_err(|error| evidence_sql_unavailable(&error))?;
         let Some(row) = row else { return Ok(None) };
-        let key: String = row.try_get("public_key").map_err(|_| unavailable())?;
-        let decoded = URL_SAFE_NO_PAD.decode(&key).map_err(|_| unavailable())?;
+        let key: String = row
+            .try_get("public_key")
+            .map_err(|error| evidence_sql_unavailable(&error))?;
+        let decoded = URL_SAFE_NO_PAD
+            .decode(&key)
+            .map_err(|_| evidence_unavailable(CauseKind::Decode))?;
         if decoded.len() != 32 || URL_SAFE_NO_PAD.encode(&decoded) != key {
             return Err(unavailable());
         }
-        let key_revision: i64 = row.try_get("key_revision").map_err(|_| unavailable())?;
+        let key_revision: i64 = row
+            .try_get("key_revision")
+            .map_err(|error| evidence_sql_unavailable(&error))?;
         if key_revision <= 0 {
             return Err(unavailable());
         }
-        let revoked: bool = profile.try_get("revoked").map_err(|_| unavailable())?;
-        let trusted: bool = row.try_get("trusted").map_err(|_| unavailable())?;
+        let revoked: bool = profile
+            .try_get("revoked")
+            .map_err(|error| evidence_sql_unavailable(&error))?;
+        let trusted: bool = row
+            .try_get("trusted")
+            .map_err(|error| evidence_sql_unavailable(&error))?;
         Ok(Some(vec![
             ("issuer", string(text(value, "issuer")?)),
             ("profile", string(text(value, "profile")?)),
@@ -699,8 +737,11 @@ async fn observe_inner(
     let witness = AsyncWitness::lock(&settings.witness_directory, &request.namespace).await?;
     witness.provenance(pool).await?;
     let state = AsyncWitness::lock(&settings.witness_directory, &request.state_namespace).await?;
-    let mut tx = pool.begin().await.map_err(|_| unavailable())?;
-    let high: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(source_revision),0)::bigint FROM native_evidence WHERE namespace_hash=$1").bind(&request.namespace).fetch_one(&mut *tx).await.map_err(|_| unavailable())?;
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|error| evidence_sql_unavailable(&error))?;
+    let high: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(source_revision),0)::bigint FROM native_evidence WHERE namespace_hash=$1").bind(&request.namespace).fetch_one(&mut *tx).await.map_err(|error| evidence_sql_unavailable(&error))?;
     let next = high.checked_add(1).ok_or_else(unavailable)?;
     match witness.read_floor(&request.namespace).await? {
         None if high == 0 => {}
@@ -731,14 +772,17 @@ async fn observe_inner(
     ];
     fields.extend(facts);
     let response = object(fields);
-    let bytes = canonical::encode(&response).map_err(|_| unavailable())?;
+    let bytes =
+        canonical::encode(&response).map_err(|_| evidence_unavailable(CauseKind::Encode))?;
     if bytes.len() > 8192 {
         return Err(unavailable());
     }
-    let wire = String::from_utf8(bytes).map_err(|_| unavailable())?;
-    sqlx::query("INSERT INTO native_evidence(namespace_hash,source_revision,response_json) VALUES ($1,$2,$3)").bind(&request.namespace).bind(next).bind(wire).execute(&mut *tx).await.map_err(|_| unavailable())?;
+    let wire = String::from_utf8(bytes).map_err(|_| evidence_unavailable(CauseKind::Encode))?;
+    sqlx::query("INSERT INTO native_evidence(namespace_hash,source_revision,response_json) VALUES ($1,$2,$3)").bind(&request.namespace).bind(next).bind(wire).execute(&mut *tx).await.map_err(|error| evidence_sql_unavailable(&error))?;
     witness.prepare(&request.namespace, next).await?;
-    tx.commit().await.map_err(|_| unavailable())?;
+    tx.commit()
+        .await
+        .map_err(|error| evidence_sql_unavailable(&error))?;
     witness.advance(&request.namespace, next).await?;
     Ok(response)
 }

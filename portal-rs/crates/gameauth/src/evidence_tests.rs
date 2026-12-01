@@ -178,6 +178,54 @@ fn witness_locks_bounds_monotonicity_and_durability() -> TestResult {
     assert!(witness.floor(&namespace).is_err());
     Ok(())
 }
+#[test]
+fn witness_unavailable_logs_lock_cause_without_namespace() -> TestResult {
+    use std::sync::Mutex;
+    use tracing::{
+        Event, Level,
+        field::{Field, Visit},
+    };
+    use tracing_subscriber::{
+        Layer, Registry,
+        layer::{Context, SubscriberExt},
+    };
+
+    struct CauseField<'a>(&'a mut String);
+    impl Visit for CauseField<'_> {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "cause" {
+                *self.0 = format!("{value:?}");
+            }
+        }
+    }
+    struct Errors(Arc<Mutex<String>>);
+    impl Layer<Registry> for Errors {
+        fn on_event(&self, event: &Event<'_>, _: Context<'_, Registry>) {
+            if *event.metadata().level() == Level::ERROR
+                && let Ok(mut output) = self.0.lock()
+            {
+                event.record(&mut CauseField(&mut output));
+            }
+        }
+    }
+
+    let directory = Directory::new()?;
+    let namespace = hash("account");
+    let _held = Witness::lock(&directory.0, &namespace)?;
+    let log = Arc::new(Mutex::new(String::new()));
+    let subscriber = tracing_subscriber::registry().with(Errors(log.clone()));
+    tracing::subscriber::with_default(subscriber, || {
+        assert_eq!(
+            Witness::lock(&directory.0, &namespace).err(),
+            Some(StatusCode::SERVICE_UNAVAILABLE)
+        );
+    });
+    let message = log.lock().map_err(|_| "trace buffer")?.clone();
+    assert!(message.contains("LockBusy") && message.contains("evidence.rs:"));
+    assert!(!message.contains(&namespace));
+    Ok(())
+}
+
 #[tokio::test]
 async fn evidence_guard_size_identity_and_throttle() -> TestResult {
     let directory = Directory::new()?;
