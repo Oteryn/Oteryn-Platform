@@ -27,6 +27,13 @@ enum QueryAdmission {
     Retry(Uuid),
     Explicit,
 }
+
+enum RequestLookup {
+    Latest,
+    LatestForRetry,
+    Exact(Uuid),
+}
+
 impl StoredChannel {
     pub fn configured(pool: PgPool) -> Result<Self, Box<dyn std::error::Error>> {
         let config = control::Config::from_env();
@@ -283,19 +290,16 @@ impl StoredChannel {
             .bind(Sha256::digest(grant.as_bytes()).to_vec()).bind(actor.account).bind(&session_hash).fetch_optional(&mut *tx).await?;
         let (mfa_at, ip) = evidence.ok_or(Error::Denied)?;
         if let QueryAdmission::Retry(retry) = admission {
-            let latest: Option<control::Request> = sqlx::query_as(
-                "SELECT r.* FROM admin_control_requests r
-                 JOIN audit_log a ON a.request_id=r.request_id AND a.actor=r.actor
-                     AND a.action='console.query.admitted'
-                 WHERE r.actor=$1 AND r.operation=$2 AND r.target=$3 AND r.params=$4
-                   AND r.kind='query' AND r.operation_version=1 AND NOT r.dry_run
-                 ORDER BY r.issued_at DESC,r.created_at DESC,r.request_id DESC LIMIT 1 FOR UPDATE OF r",
+            // Recheck the request offered by the dossier under the admission locks.
+            let latest = Self::select_admitted_request(
+                &mut *tx,
+                actor.account,
+                agent,
+                operation,
+                &target,
+                &params,
+                RequestLookup::LatestForRetry,
             )
-            .bind(actor.account)
-            .bind(operation)
-            .bind(sqlx::types::Json(&target))
-            .bind(&params)
-            .fetch_optional(&mut *tx)
             .await?;
             let latest = latest
                 .filter(|request| request.request_id == retry)
@@ -468,9 +472,36 @@ impl StoredChannel {
         if !owns {
             return Err(Error::Unavailable);
         }
+        Self::select_admitted_request(
+            &self.pool,
+            actor,
+            agent,
+            operation,
+            target,
+            params,
+            request_id.map_or(RequestLookup::Latest, RequestLookup::Exact),
+        )
+        .await
+    }
+
+    async fn select_admitted_request<'e>(
+        executor: impl sqlx::PgExecutor<'e>,
+        actor: Uuid,
+        agent: &control::Agent,
+        operation: &str,
+        target: &control::Target,
+        params: &Value,
+        lookup: RequestLookup,
+    ) -> Result<Option<control::Request>, Error> {
+        let (request_id, row_lock) = match lookup {
+            RequestLookup::Latest => (None, ""),
+            RequestLookup::LatestForRetry => (None, " FOR UPDATE OF r"),
+            RequestLookup::Exact(id) => (Some(id), ""),
+        };
         // Admission follows the intent across owners. A receipt also proves its own delivery below.
         // Signed issuance timestamps have whole-second precision.
-        let request = sqlx::query_as(
+        // The only SQL interpolation is the static row-lock clause for retry admission.
+        let request = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT r.* FROM admin_control_requests r
              JOIN audit_log a ON a.request_id=r.request_id AND a.actor=r.actor
                  AND a.action='console.query.admitted'
@@ -480,6 +511,7 @@ impl StoredChannel {
                  AND (r.target->>'world_id' IS NULL OR r.target->>'world_id'=ANY(g.served_worlds))
                  AND (r.target->>'node_id' IS NULL OR r.target->>'node_id'=ANY(g.served_nodes))
              WHERE r.actor=$1 AND r.operation=$2 AND r.target=$3 AND r.params=$4
+                 AND r.kind='query' AND r.operation_version=1 AND NOT r.dry_run
                  AND ($5::uuid IS NULL OR r.request_id=$5) AND r.issued_at<=clock_timestamp()
                  AND NOT EXISTS (SELECT 1 FROM admin_control_agents other
                      WHERE other.agent_id<>g.agent_id AND other.owner_epoch>=g.owner_epoch
@@ -492,8 +524,8 @@ impl StoredChannel {
                           AND t.after->>'status'=r.status LIMIT 1),
                      CASE WHEN a.target=g.agent_id THEN a.after->>'owner_epoch'
                           ELSE g.owner_epoch::text END) = g.owner_epoch::text))
-             ORDER BY r.issued_at DESC, r.created_at DESC, r.request_id DESC LIMIT 1",
-        )
+             ORDER BY r.issued_at DESC, r.created_at DESC, r.request_id DESC LIMIT 1{row_lock}",
+        )))
         .bind(actor)
         .bind(operation)
         .bind(sqlx::types::Json(target))
@@ -501,7 +533,7 @@ impl StoredChannel {
         .bind(request_id)
         .bind(&agent.agent_id)
         .bind(agent.owner_epoch)
-        .fetch_optional(&self.pool)
+        .fetch_optional(executor)
         .await?;
         Ok(request)
     }

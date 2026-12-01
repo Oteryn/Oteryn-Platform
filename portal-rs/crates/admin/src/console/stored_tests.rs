@@ -541,17 +541,18 @@ async fn admission_reuses_reconciled_dossier(
     Ok(())
 }
 
-fn reads_router(pool: &PgPool, actor: Uuid, channel: &StoredChannel) -> Router {
+fn reads_router(pool: &PgPool, actor: Uuid, channel: &StoredChannel, console: bool) -> Router {
+    let flags = access::Flags { console };
     let backend = super::super::access::StoredMetadata::new(
         pool.clone(),
-        super::super::access::Flags { console: true },
+        flags,
         web::PortalIdentity::configured(pool.clone()),
         control::Config { enabled: true },
     )
     .with_channel(channel.clone());
     super::super::access::router(
         pool.clone(),
-        super::super::access::Flags { console: true },
+        flags,
         web::PanelConfig {
             admin_panel: true,
             host: "staff.test".into(),
@@ -571,7 +572,7 @@ async fn exercise_reads(
     agent_key: &SigningKey,
     check_correlation: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let reads = reads_router(&pool, actor, &channel);
+    let reads = reads_router(&pool, actor, &channel, true);
     for path in ["/admin/console/audit", "/admin/console/access"] {
         reads
             .clone()
@@ -1344,7 +1345,7 @@ async fn dossier_retry_replaces_superseded_delivery() -> Result<(), Box<dyn std:
         advertised,
         ..
     } = stored_console_fixture().await?;
-    let reads = reads_router(&pool, actor, &channel);
+    let reads = reads_router(&pool, actor, &channel, true);
     let path = "/admin/console/players?lang=en&character=epoch-target";
     browser_get(&reads, &cookie, path).await?;
     let mut requests = poll(&internal).await?;
@@ -1352,17 +1353,17 @@ async fn dossier_retry_replaces_superseded_delivery() -> Result<(), Box<dyn std:
     let old = requests.pop().ok_or_else(missing)?;
     assert_eq!(old.operation, "player.character.get");
 
-    let post_retry = |fields: &str| {
+    let retry_form = |request: Uuid, lang: &str, csrf: &str, fields: &str| {
         Request::post("/admin/console/players/retry")
             .header("host", "staff.test")
             .header("origin", "https://staff.test")
             .header("cookie", &cookie)
             .header("content-type", "application/x-www-form-urlencoded")
             .body(Body::from(format!(
-                "_csrf={csrf}&lang=en&operation=player.character.get&character=epoch-target&request={}{fields}",
-                old.request_id,
+                "_csrf={csrf}&lang={lang}&operation=player.character.get&character=epoch-target&request={request}{fields}",
             )))
     };
+    let post_retry = |fields: &str| retry_form(old.request_id, "en", &csrf, fields);
     for status in [signer::Status::Accepted, signer::Status::InProgress] {
         answer_with_status(&internal, &agent_key, old.clone(), Value::Null, status).await?;
         let html = browser_get(&reads, &cookie, path).await?;
@@ -1374,11 +1375,17 @@ async fn dossier_retry_replaces_superseded_delivery() -> Result<(), Box<dyn std:
         assert!(poll(&internal).await?.is_empty());
     }
 
-    let response = internal.clone().oneshot(agent_request("hello", json!({
-        "agent_id":"agent-a","build_revision":"test-build","catalog_digest":URL_SAFE_NO_PAD.encode([1;32]),
-        "operations":advertised,"worlds":["world-a"],"nodes":[],"owner_epoch":2,
-        "clock":OffsetDateTime::now_utc().format(&Rfc3339)?
-    }))?).await?;
+    let hello = |epoch| {
+        agent_request(
+            "hello",
+            json!({
+                "agent_id":"agent-a","build_revision":"test-build","catalog_digest":URL_SAFE_NO_PAD.encode([1;32]),
+                "operations":advertised,"worlds":["world-a"],"nodes":[],"owner_epoch":epoch,
+                "clock":OffsetDateTime::now_utc().format(&Rfc3339)?
+            }),
+        )
+    };
+    let response = internal.clone().oneshot(hello(2)?).await?;
     assert_eq!(response.status(), StatusCode::OK);
     let dossier = json!({
         "character_id":"epoch-target","world_id":"world-a","name":"Fresh Epoch Knight",
@@ -1427,12 +1434,95 @@ async fn dossier_retry_replaces_superseded_delivery() -> Result<(), Box<dyn std:
     assert_ne!(fresh.request_id, old.request_id);
     assert_eq!(fresh.target.world_id.as_deref(), Some("world-a"));
     assert_eq!(fresh.target.character_id.as_deref(), Some("epoch-target"));
-    answer(&internal, &agent_key, fresh, dossier).await?;
+    let epoch_two = fresh.request_id;
+    answer(&internal, &agent_key, fresh, dossier.clone()).await?;
     assert!(
         browser_get(&reads, &cookie, redirect)
             .await?
             .contains("Fresh Epoch Knight")
     );
+    // Finish the other dossier sections before restarting the worker again.
+    for request in poll_epoch(&internal, 2).await? {
+        let result = match request.operation.as_str() {
+            "player.inventory.get" => json!({"items":[],"stash_balances":[],"next_cursor":null}),
+            "sanction.list" => json!({"sanctions":[],"next_cursor":null}),
+            _ => return Err(missing().into()),
+        };
+        answer(&internal, &agent_key, request, result).await?;
+    }
+
+    // Use fresh routers over the same persisted requests and results.
+    let worker =
+        crate::control_http::router(pool.clone(), true, vec![channel.bindings[0].clone()])?;
+    assert_eq!(
+        worker.clone().oneshot(hello(3)?).await?.status(),
+        StatusCode::OK
+    );
+    let reads = reads_router(&pool, actor, &channel, true);
+    let polish_path = "/admin/console/players?lang=pl&character=epoch-target&world=world-a";
+    for (path, label) in [
+        (path, "Query delivery was superseded"),
+        (
+            polish_path,
+            "Zapytanie dostarczono w poprzedniej sesji agenta",
+        ),
+    ] {
+        let html = browser_get(&reads, &cookie, path).await?;
+        assert!(!html.contains("Fresh Epoch Knight"));
+        assert!(html.contains(label));
+        assert!(html.contains("action=\"/admin/console/players/retry\""));
+        assert!(html.contains(&format!("name=\"request\" value=\"{}\"", old.request_id)));
+    }
+
+    let disabled = reads_router(&pool, actor, &channel, false);
+    let response = browser_response(&disabled, &cookie, polish_path).await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = to_bytes(response.into_body(), 200000).await?;
+    assert!(!String::from_utf8(body.to_vec())?.contains("/admin/console/players/retry"));
+    let world = "&world=world-a";
+    let retry_epoch_three = || retry_form(old.request_id, "pl", &csrf, world);
+    assert_eq!(
+        disabled.oneshot(retry_epoch_three()?).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    for (request, token, status) in [
+        (old.request_id, "invalid", StatusCode::FORBIDDEN),
+        (epoch_two, csrf.as_str(), StatusCode::CONFLICT),
+    ] {
+        let response = reads
+            .clone()
+            .oneshot(retry_form(request, "pl", token, world)?)
+            .await?;
+        assert_eq!(response.status(), status);
+    }
+    assert!(poll_epoch(&worker, 3).await?.is_empty());
+
+    let response = reads.clone().oneshot(retry_epoch_three()?).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "epoch-3 retry");
+    let redirect = response.headers()["location"].to_str()?;
+    assert!(redirect.contains("lang=pl"));
+    assert!(redirect.contains("world=world-a"));
+    assert!(redirect.contains("character=epoch-target"));
+    assert_eq!(
+        reads.clone().oneshot(retry_epoch_three()?).await?.status(),
+        StatusCode::CONFLICT
+    );
+    let mut requests = poll_epoch(&worker, 3).await?;
+    assert_eq!(requests.len(), 1);
+    let fresh = requests.pop().ok_or_else(missing)?;
+    let epoch_three = fresh.request_id;
+    assert_ne!(epoch_three, old.request_id);
+    assert_ne!(epoch_three, epoch_two);
+    assert_eq!(fresh.operation, "player.character.get");
+    assert_eq!(fresh.target.world_id.as_deref(), Some("world-a"));
+    assert_eq!(fresh.target.character_id.as_deref(), Some("epoch-target"));
+    let mut dossier = dossier;
+    dossier["name"] = json!("Epoch Three Knight");
+    answer(&worker, &agent_key, fresh, dossier).await?;
+    let html = browser_get(&reads, &cookie, redirect).await?;
+    assert!(html.contains("Epoch Three Knight"));
+    assert!(!html.contains("Fresh Epoch Knight"));
+    assert!(!html.contains("/admin/console/players/retry"));
 
     let admissions: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM admin_control_requests
@@ -1441,7 +1531,15 @@ async fn dossier_retry_replaces_superseded_delivery() -> Result<(), Box<dyn std:
     .bind(actor)
     .fetch_one(&pool)
     .await?;
-    assert_eq!(admissions, 2);
+    assert_eq!(admissions, 3);
+    let outcomes: Vec<String> = sqlx::query_scalar(
+        "SELECT status::text FROM admin_control_requests
+         WHERE request_id=ANY($1) ORDER BY created_at, request_id",
+    )
+    .bind([old.request_id, epoch_two, epoch_three].as_slice())
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(outcomes, ["in_progress", "succeeded", "succeeded"]);
     pool.close().await;
     sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&root)
