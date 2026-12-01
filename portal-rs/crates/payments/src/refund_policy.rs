@@ -82,8 +82,8 @@ pub struct Dispatch {
     stripe: Option<StripeProvider>,
 }
 
-enum StripePosting {
-    Retry,
+enum StripePosting<'a> {
+    Retry(&'a Job),
     FirstAttempt,
 }
 
@@ -431,10 +431,15 @@ impl Dispatch {
             return Err(Error::InvalidInput);
         }
         let refund = Refund::from_payload(&job.payload)?;
-        self.deliver_refund(&refund, StripePosting::Retry).await
+        self.deliver_refund(&refund, StripePosting::Retry(job))
+            .await
     }
 
-    async fn deliver_refund(&self, refund: &Refund, posting: StripePosting) -> Result<(), Error> {
+    async fn deliver_refund(
+        &self,
+        refund: &Refund,
+        posting: StripePosting<'_>,
+    ) -> Result<(), Error> {
         let mut history_checked = false;
         let (send, may_post, tagged) = loop {
             let mut tx = self.pool.begin().await?;
@@ -484,29 +489,51 @@ impl Dispatch {
             let mut tagged = true;
             let mut may_post = send;
             if let Some(stripe) = &self.stripe {
+                // Fence stale deliveries before committing an attempt. A dead
+                // job can be reconciled only once its last sender is fenced.
+                if may_post && let StripePosting::Retry(job) = posting {
+                    may_post = sqlx::query_scalar(
+                        "SELECT EXISTS (
+                             SELECT FROM outbox WHERE id=$1 AND attempts=$2 AND kind=$3
+                               AND state='running' AND leased_until>clock_timestamp()
+                               AND idempotency_key=$4 AND payload->>'request_id'=$5
+                             FOR SHARE
+                         )",
+                    )
+                    .bind(job.id)
+                    .bind(job.attempts)
+                    .bind(JOB_KIND)
+                    .bind(refund.order.to_string())
+                    .bind(refund.request_id.to_string())
+                    .fetch_one(&mut *tx)
+                    .await?;
+                }
                 // Preserve the exact POST for attempts created before tagging was
                 // introduced. An expired key authorizes only provider reads.
                 let attempted: Option<(bool, bool)> = sqlx::query_as(
                     "SELECT created_at > clock_timestamp() - interval '23 hours',
                             COALESCE((after->>'tagged')::bool,false)
-                     FROM audit_log WHERE request_id=$1 AND action='coin_purchase.refund_attempted'",
+                     FROM audit_log WHERE request_id=$1 AND target=$2
+                       AND action='coin_purchase.refund_attempted'",
                 )
                 .bind(refund.request_id)
+                .bind(refund.order.to_string())
                 .fetch_optional(&mut *tx)
                 .await?;
                 match attempted {
                     Some((within_window, recorded_tag)) => {
-                        may_post &= within_window && matches!(posting, StripePosting::Retry);
+                        may_post &= within_window && matches!(posting, StripePosting::Retry(_));
                         tagged = recorded_tag;
                     }
                     None if may_post => {
                         // The booking can outlive a restored database's attempt marker.
                         // Read all provider refunds before starting a fresh POST clock.
                         if let Some(capture) = capture.filter(|_| !history_checked) {
-                            let booking_tagged = booking_uses_tag(&mut tx, refund).await?;
+                            let (booking_tagged, before_booking) =
+                                booking_evidence(&mut tx, refund).await?;
                             tx.commit().await?;
                             let (refunded, outcome) = stripe
-                                .read_refund(&capture, refund, booking_tagged, None)
+                                .read_refund(&capture, refund, booking_tagged, Some(before_booking))
                                 .await?;
                             if let Some(outcome) = outcome {
                                 return self
@@ -529,7 +556,7 @@ impl Dispatch {
                         )
                         .await?;
                     }
-                    None => tagged = booking_uses_tag(&mut tx, refund).await?,
+                    None => tagged = booking_evidence(&mut tx, refund).await?.0,
                 }
             }
             tx.commit().await?;
@@ -710,9 +737,15 @@ async fn booked_amount_in(
     .await
 }
 
-async fn booking_uses_tag(tx: &mut PgConnection, refund: &Refund) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT COALESCE((after->>'stripe_refund_tagged')::bool,false) FROM audit_log
+async fn booking_evidence(
+    tx: &mut PgConnection,
+    refund: &Refund,
+) -> Result<(bool, i64), sqlx::Error> {
+    // Leave room for clock skew and Stripe's second-resolution timestamps.
+    sqlx::query_as(
+        "SELECT COALESCE((after->>'stripe_refund_tagged')::bool,false),
+                floor(extract(epoch FROM created_at - interval '5 minutes'))::bigint
+         FROM audit_log
          WHERE request_id=$1 AND target=$2 AND action='coin_purchase.refund_queued'",
     )
     .bind(refund.request_id)
@@ -1177,14 +1210,14 @@ impl Dispatch {
                  ORDER BY dispute_id,provider_time DESC,
                           (status IN ('won','lost','withdrawn','prevented')) DESC,event_id
              )
-             SELECT dispute_id FROM latest l WHERE l.status='won'
-               AND NOT EXISTS (SELECT FROM latest WHERE status IN ('open','inquiry','lost'))
-               AND EXISTS (
+             SELECT dispute_id FROM latest l
+             WHERE (l.status IN ('withdrawn','prevented') OR (l.status='won' AND EXISTS (
                    SELECT FROM stripe_dispute_revisions d WHERE d.order_id=$1
                      AND d.environment=$2 AND d.merchant=$3 AND d.capture_id=$4
                      AND d.dispute_id=l.dispute_id AND d.status='open'
                      AND d.provider_time<=l.provider_time
-               )
+               )))
+               AND NOT EXISTS (SELECT FROM latest WHERE status IN ('open','inquiry','lost'))
                AND EXISTS (
                    SELECT FROM outbox j WHERE j.kind=$5 AND j.state='dead'
                      AND j.idempotency_key=$1::uuid::text AND j.payload->>'request_id'=$6::uuid::text
@@ -1267,17 +1300,16 @@ impl Dispatch {
                 .execute(&mut *tx)
                 .await?;
             let dispute_open = capture_dispute_open(&mut tx, refund.order, merchant).await?;
-            let attempt: Option<bool> = sqlx::query_scalar(
-                "SELECT COALESCE((after->>'tagged')::bool,false)
-                 FROM audit_log WHERE request_id=$1 AND action='coin_purchase.refund_attempted'",
+            let attempt: Option<(bool, bool)> = sqlx::query_as(
+                "SELECT COALESCE((after->>'tagged')::bool,false),
+                        created_at <= clock_timestamp() - interval '24 hours'
+                 FROM audit_log WHERE request_id=$1 AND target=$2
+                   AND action='coin_purchase.refund_attempted'",
             )
             .bind(refund.request_id)
+            .bind(refund.order.to_string())
             .fetch_optional(&mut *tx)
             .await?;
-            let tagged = match attempt {
-                Some(tagged) => tagged,
-                None => booking_uses_tag(&mut tx, &refund).await?,
-            };
             if allow_initial_post && refund.coins > 0 && attempt.is_none() && !dispute_open {
                 tx.commit().await?;
                 self.deliver_refund(&refund, StripePosting::FirstAttempt)
@@ -1289,11 +1321,31 @@ impl Dispatch {
                     self.closed_dispute_for_dead_refund(&mut tx, &refund, merchant, &capture)
                         .await?
                 };
+                let (tagged, before_booking) = match attempt {
+                    Some((true, _)) => (true, None),
+                    Some((false, _)) => (false, Some(booking_evidence(&mut tx, &refund).await?.1)),
+                    None => {
+                        let (tagged, cutoff) = booking_evidence(&mut tx, &refund).await?;
+                        (tagged, Some(cutoff))
+                    }
+                };
                 tx.commit().await?;
                 let (refunded, outcome) = stripe
-                    .read_refund(&capture, &refund, tagged, closed_dispute)
+                    .read_refund(&capture, &refund, tagged, before_booking)
                     .await?;
-                let outcome = outcome.ok_or(Error::Unavailable)?;
+                // POSTs stop at 23 hours. After the additional hour, a
+                // complete, unambiguous read can prove no payout was created.
+                let outcome = outcome
+                    .or_else(|| closed_dispute.map(RefundOutcome::Refused))
+                    .or_else(|| {
+                        (!dispute_open && attempt.is_some_and(|(_, expired)| expired)).then(|| {
+                            RefundOutcome::Refused(format!(
+                                "stripe-refund-absent:{}",
+                                capture.capture_id
+                            ))
+                        })
+                    })
+                    .ok_or(Error::Unavailable)?;
                 self.settle_stripe_readback(stripe, capture, &refund, refunded, outcome)
                     .await?;
             }

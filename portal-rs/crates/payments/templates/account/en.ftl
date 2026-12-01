@@ -72,4 +72,4 @@ coin-refund-already-requested = A refund has already been requested for this pur
 coin-refund-unavailable = This purchase is unavailable for refund.
 coin-refund-invalid = Enter a positive coin amount worth at least one currency minor unit.
 coin-refund-details = Refund details
-coin-refund-refused = Refund refused by the payment provider. Coins returned.
+coin-refund-refused = Refund did not go through. Any coins reserved for the refund were returned.

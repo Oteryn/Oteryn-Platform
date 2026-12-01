@@ -553,14 +553,14 @@ struct Refund {
 
 impl StripeProvider {
     /// Read the authenticated refund list for the captured charge. An
-    /// untagged historical request is attributable only by its original
-    /// idempotent POST, so a matching amount leaves that booking unresolved.
+    /// untagged historical request cannot be identified by amount. A matching row
+    /// can be excluded by a different booking tag or a pre-booking timestamp.
     pub(crate) async fn read_refund(
         &self,
         capture: &RefundReadback,
         refund: &crate::refund_policy::Refund,
         tagged: bool,
-        closed_dispute: Option<String>,
+        before_booking: Option<i64>,
     ) -> Result<(i64, Option<RefundOutcome>), Error> {
         let merchant = self.merchant().ok_or(Error::Disabled)?;
         self.verify_merchant(merchant).await?;
@@ -570,6 +570,7 @@ impl StripeProvider {
             refund: Refund,
             charge: String,
             metadata: std::collections::BTreeMap<String, String>,
+            created: Option<i64>,
         }
         #[derive(Deserialize)]
         struct Page {
@@ -604,10 +605,15 @@ impl StripeProvider {
                     || row.payment_intent != capture.payment_intent
                     || !row.currency.eq_ignore_ascii_case(&refund.amount.currency)
                     || !(1..=capture.principal).contains(&row.amount)
+                    || !matches!(
+                        row.status.as_str(),
+                        "succeeded" | "failed" | "canceled" | "pending" | "requires_action"
+                    )
                 {
                     return Err(Error::Unavailable);
                 }
-                if entry.metadata.get("oteryn_refund") == Some(&request) {
+                let booking_tag = entry.metadata.get("oteryn_refund");
+                if booking_tag == Some(&request) {
                     if row.amount != refund.amount.minor_units || own.is_some() {
                         return Err(Error::Unavailable);
                     }
@@ -616,9 +622,16 @@ impl StripeProvider {
                         "failed" | "canceled" => RefundOutcome::Refused(row.id.clone()),
                         _ => return Err(Error::Unavailable),
                     });
-                } else if ((!tagged || closed_dispute.is_some())
-                    && row.amount == refund.amount.minor_units)
+                } else if !tagged
+                    && row.amount == refund.amount.minor_units
                     && !matches!(row.status.as_str(), "failed" | "canceled")
+                    && !booking_tag
+                        .and_then(|tag| Uuid::parse_str(tag).ok())
+                        .is_some_and(|id| id != refund.request_id && id.get_version_num() == 7)
+                    && !entry
+                        .created
+                        .zip(before_booking)
+                        .is_some_and(|(created, cutoff)| created > 0 && created < cutoff)
                 {
                     ambiguous = true;
                 }
@@ -648,7 +661,6 @@ impl StripeProvider {
                     {
                         Some(RefundOutcome::Refused(reference))
                     }
-                    (None, false, None) => closed_dispute.map(RefundOutcome::Refused),
                     _ => None,
                 };
                 return Ok((succeeded, outcome));
