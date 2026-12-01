@@ -20,11 +20,11 @@ test('verified Game receipt finalizes deletion after grace; finalized accounts c
   await requestDeletion(page,lang,account,'Żółty Lis');
   let state=await db.query('SELECT finalized_at,scheduled_for>now() AS grace FROM account_terminations WHERE account_id=$1',[id]);expect(state.rows[0].finalized_at).toBeNull();expect(state.rows[0].grace).toBe(true);
   expect(Number((await db.query('SELECT count(*) AS n FROM plat3_closure_commands c JOIN plat3_closure_work w USING(termination_id) WHERE w.account_id=$1',[id])).rows[0].n)).toBe(0);
-  expect((await db.query('SELECT profile_display_name FROM accounts WHERE id=$1',[id])).rows[0].profile_display_name).toBe('Żółty Lis');
+  expect((await db.query('SELECT display_name FROM accounts WHERE id=$1',[id])).rows[0].display_name).toBe('Żółty Lis');
   await advanceGrace(db,id);
   await expect.poll(async()=>(await db.query('SELECT status FROM accounts WHERE id=$1',[id])).rows[0].status,{timeout:90_000}).toBe('closed');
   expect((await db.query('SELECT finalized_at FROM account_terminations WHERE account_id=$1',[id])).rows[0].finalized_at).not.toBeNull();
-  expect((await db.query('SELECT profile_display_name FROM accounts WHERE id=$1',[id])).rows[0].profile_display_name).toBe('');
+  expect((await db.query('SELECT display_name FROM accounts WHERE id=$1',[id])).rows[0].display_name).toBe('');
   expect((await db.query('SELECT resolution FROM plat3_closure_work WHERE account_id=$1',[id])).rows[0].resolution).toBe('FINALIZE');
   const evidence=await db.query("SELECT r.receipt_sha256,c.intent_sha256 FROM plat3_closure_receipts r JOIN plat3_closure_commands c USING(operation_id) JOIN plat3_closure_work w USING(termination_id) WHERE w.account_id=$1 AND c.command='CloseAccount'",[id]);expect(evidence.rows).toHaveLength(1);expect(evidence.rows[0].receipt_sha256.length).toBe(32);
   await login(page,lang,account);await expect(page).toHaveURL(/login/);await expect(page.locator('[role=alert]')).toBeVisible();
