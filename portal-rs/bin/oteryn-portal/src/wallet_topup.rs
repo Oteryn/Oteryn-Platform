@@ -266,9 +266,12 @@ mod tests {
                 .env("OTERYN_ENV", "testing")
                 .env("OTERYN_COIN_MATURITY_ENABLED", "true")
                 .env("OTERYN_SHOP_TEST_PAYMENTS_ENABLED", "true")
+                .env("OTERYN_SHOP_TEST_PAYMENT_KEY", "b".repeat(32))
                 .env("OTERYN_WALLET_ENABLED", "true")
                 .env("PORTAL_COIN_PURCHASES_ENABLED", "true")
                 .env("PORTAL_PAYMENTS_PROVIDER_WEBHOOK_ENABLED", "true")
+                .env("PORTAL_PAYMENTS_PROVIDER_WEBHOOK_SECRET", "s".repeat(32))
+                .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example")
                 .status()?;
             assert!(status.success());
             return Ok(());

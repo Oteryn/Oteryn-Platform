@@ -1,11 +1,13 @@
 use super::{
     Language,
     checkout_reviews::{self, Checkout},
-    enabled, localized, payment_actions_enabled, render,
+    enabled, localized, render,
 };
 use crate::commerce::{
-    Command,
-    configured::{RefundRoute, configured_coin_refunds, refund_route_in},
+    Command, TestPaymentAdapter,
+    configured::{
+        RefundRoute, configured_coin_refunds, configured_payment_adapter, refund_route_in,
+    },
     http::Locale,
 };
 use crate::{
@@ -30,6 +32,7 @@ use oteryn_web::session::BrowserSession;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+use std::sync::Arc;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -37,14 +40,21 @@ pub fn routes(pool: PgPool) -> Router {
     let router = Router::new()
         .route("/admin/payment-review", get(review).post(record_review))
         .with_state(pool.clone());
-    if enabled("OTERYN_PANEL_PAYMENTS_ENABLED")
-        && enabled("OTERYN_ADMIN_COMMERCE")
-        && enabled("OTERYN_PAYMENTS_ENABLED")
-        && let Some(policy) = configured_coin_refunds(pool)
+    if !enabled("OTERYN_PANEL_PAYMENTS_ENABLED")
+        || !enabled("OTERYN_ADMIN_COMMERCE")
+        || !enabled("OTERYN_PAYMENTS_ENABLED")
+        || !enabled("OTERYN_REFUNDS_ENABLED")
     {
-        return router.layer(Extension(policy));
+        return router;
     }
-    router
+    let router = match configured_coin_refunds(pool.clone()) {
+        Some(policy) => router.layer(Extension(policy)),
+        None => router,
+    };
+    match configured_payment_adapter(pool) {
+        Ok(Some(adapter)) => router.layer(Extension(Arc::new(adapter))),
+        _ => router,
+    }
 }
 
 #[derive(Deserialize)]
@@ -155,7 +165,7 @@ impl Payment {
     async fn refund_key(
         &self,
         pool: &PgPool,
-        legacy: bool,
+        legacy: Option<&TestPaymentAdapter>,
         native: Option<&Dispatch>,
     ) -> Result<&'static str, Error> {
         const ELIGIBLE: &str = "commerce-refund-eligible";
@@ -164,16 +174,7 @@ impl Payment {
         if let Some(status) = self.refund_status() {
             return Ok(status);
         }
-        let Some(coins) = self.order_coins else {
-            return Ok(if self.credited {
-                "commerce-refund-ineligible-credited"
-            } else if legacy && self.provider == "test" {
-                ELIGIBLE
-            } else {
-                DISABLED
-            });
-        };
-        if !legacy && native.is_none() {
+        if legacy.is_none() && native.is_none() {
             return Ok(DISABLED);
         }
         let mut tx = pool.begin().await?;
@@ -186,9 +187,24 @@ impl Payment {
             .await
             .map_err(|_| Error::Unavailable)?;
         let key = match route {
-            RefundRoute::SandboxPreCredit if legacy => ELIGIBLE,
-            RefundRoute::ExactLot(_) => match native {
-                Some(policy) => {
+            RefundRoute::SandboxPreCredit | RefundRoute::Legacy => match legacy {
+                Some(adapter) => match adapter.preview_refund_in(&mut tx, self.id).await {
+                    Ok(()) => ELIGIBLE,
+                    Err(crate::commerce::Error::Disabled) => DISABLED,
+                    Err(crate::commerce::Error::Conflict) if self.credited => {
+                        "commerce-refund-ineligible-credited"
+                    }
+                    Err(
+                        crate::commerce::Error::Conflict
+                        | crate::commerce::Error::Invalid
+                        | crate::commerce::Error::Denied,
+                    ) => INELIGIBLE,
+                    Err(_) => return Err(Error::Unavailable),
+                },
+                None => DISABLED,
+            },
+            RefundRoute::ExactLot(_) => match (native, self.order_coins) {
+                (Some(policy), Some(coins)) => {
                     // Start at the smallest lot debit worth one currency minor unit.
                     let minimum = (coins - 1) / self.amount + 1;
                     if policy
@@ -201,10 +217,8 @@ impl Payment {
                         INELIGIBLE
                     }
                 }
-                None => DISABLED,
+                _ => DISABLED,
             },
-            RefundRoute::SandboxPreCredit => DISABLED,
-            RefundRoute::Legacy => INELIGIBLE,
         };
         // Preview acquires the domain ledger locks and can provision an empty
         // Wallet row. A GET never persists any write made by the preview.
@@ -597,7 +611,10 @@ pub(in crate::commerce) async fn review(
     chrome: Option<Extension<Chrome>>,
     headers: HeaderMap,
     Extension(session): Extension<BrowserSession>,
-    native: Option<Extension<Dispatch>>,
+    (native, legacy): (
+        Option<Extension<Dispatch>>,
+        Option<Extension<Arc<TestPaymentAdapter>>>,
+    ),
     filter: Result<Query<Filter>, QueryRejection>,
 ) -> Response {
     let chrome = review_chrome(chrome, &headers);
@@ -632,7 +649,7 @@ pub(in crate::commerce) async fn review(
     } else {
         String::new()
     };
-    let legacy = payment_actions_enabled() && enabled("OTERYN_REFUNDS_ENABLED");
+    let legacy = legacy.as_ref().map(|adapter| adapter.0.as_ref());
     let native = native.as_ref().map(|policy| &policy.0);
     let locale = Locale(if chrome.lang == "en" { "en" } else { "pl" });
     let mut refund_key = "";
@@ -658,8 +675,14 @@ pub(in crate::commerce) async fn review(
         csrf,
         request_id: Uuid::now_v7(),
         refunds: !matches!(subject, Some(Subject::Checkout(_)))
-            && (legacy || native.is_some())
-            && refund_key != "commerce-refund-disabled",
+            && if detail {
+                refund_key == "commerce-refund-eligible"
+            } else {
+                native.is_some()
+                    || legacy.is_some_and(|adapter| {
+                        adapter.settlement.browser || adapter.settlement.sandbox
+                    })
+            },
         refund_label,
         refund_key,
     })
@@ -728,6 +751,22 @@ pub(in crate::commerce) async fn record_review(
         Action { permission: Permission::ReconcilePayments, reason: &reason, reason_codes: &[REVIEWED], step_up: StepUp::SessionMfa },
         || Ok((vec![payer], (hash, version))),
         |conn, (hash, version)| Box::pin(async move {
+            // The guard holds the payer lock. An exact retry can acknowledge its
+            // committed receipt even after the original evidence is no longer visible.
+            let resolution = match subject {
+                Subject::Payment(_) => "reviewed_no_payment_state_change",
+                Subject::Checkout(_) => "checkout_evidence_reviewed",
+            };
+            let replay: Option<bool> = sqlx::query_scalar(
+                "SELECT (actor_id=$2 AND target_id=$3 AND reason_sha256=$4
+                     AND command->>'kind'='reconcile' AND result->>'resolution_code'=$5
+                     AND result->>'review_version'=$6) IS TRUE
+                 FROM commerce_operations WHERE id=$1",
+            ).bind(request_id).bind(actor.account).bind(id).bind(&hash).bind(resolution).bind(&version)
+                .fetch_optional(&mut *conn).await?;
+            if let Some(replay) = replay {
+                return if replay { Ok(None) } else { Err(Error::Conflict) };
+            }
             if let Subject::Checkout(order) = subject {
                 return checkout_reviews::record(conn, order, payer, actor.account, request_id, version, hash).await;
             }
@@ -748,26 +787,27 @@ pub(in crate::commerce) async fn record_review(
             ).bind(request_id).bind(actor.account).bind(id).bind(&hash).bind(observed.state).bind(&version)
                 .execute(&mut *conn).await?.rows_affected();
             if inserted == 0 {
-                let replay: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM commerce_operations
-                     WHERE id=$1 AND actor_id=$2 AND target_id=$3 AND reason_sha256=$4
-                       AND command->>'kind'='reconcile' AND result->>'resolution_code'='reviewed_no_payment_state_change'
-                       AND result->>'review_version'=$5)"
-                ).bind(request_id).bind(actor.account).bind(id).bind(hash).bind(version).fetch_one(&mut *conn).await?;
-                return if replay { Ok(None) } else { Err(Error::Conflict) };
+                return Err(Error::Conflict);
             }
             Ok(Some(CommerceAudit::PaymentReview { id: request_id, intent: id, state }.into()))
         }),
     ).await;
-    match result {
-        Ok(()) => Redirect::to(&format!(
-            "{path}?lang={}&{}={id}",
-            chrome.lang,
-            subject.parameter()
-        ))
-        .into_response(),
-        Err(error) => error.response(&chrome),
+    if let Err(error) = result {
+        return error.response(&chrome);
     }
+    let redirect = match subject {
+        Subject::Checkout(order) => checkout_reviews::bound_payment(&pool, order, payer)
+            .await
+            .map_or(subject, Subject::Payment),
+        Subject::Payment(_) => subject,
+    };
+    Redirect::to(&format!(
+        "{path}?lang={}&{}={}",
+        chrome.lang,
+        redirect.parameter(),
+        redirect.id()
+    ))
+    .into_response()
 }
 
 fn review_chrome(chrome: Option<Extension<Chrome>>, headers: &HeaderMap) -> Chrome {

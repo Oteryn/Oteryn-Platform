@@ -60,7 +60,7 @@ impl premium::Accounts for DomainAuthority {
 }
 #[derive(Debug)]
 pub struct ConfiguredPayments {
-    legacy: Option<TestPaymentAdapter>,
+    pub(super) legacy: Option<Arc<TestPaymentAdapter>>,
     pub(super) coin_refunds: Option<oteryn_payments::refund_policy::Dispatch>,
 }
 
@@ -237,7 +237,7 @@ pub fn domain_effects(
             flags.premium,
         ),
         payments: ConfiguredPayments {
-            legacy: payments,
+            legacy: payments.map(Arc::new),
             coin_refunds: configured_coin_refunds(pool),
         },
     }

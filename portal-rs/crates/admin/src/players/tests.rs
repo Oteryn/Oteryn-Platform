@@ -1164,6 +1164,201 @@ async fn coin_hold_fixture(db: &Db) -> Uuid {
         .bind(db.target).bind(order).execute(&db.pool).await.unwrap();
     order
 }
+#[test]
+fn retained_coin_hold_actions_follow_sandbox_or_stripe_opt_in() {
+    for (environment, sandbox, stripe, enabled) in [
+        ("production", true, false, false),
+        ("production", false, true, true),
+        ("preprod", true, true, true),
+        ("testing", true, false, true),
+        ("testing", false, false, false),
+        ("invalid", true, true, false),
+    ] {
+        assert_eq!(
+            http::coin_hold_actions_enabled(&|key| match key {
+                "OTERYN_ENV" => Some(environment.into()),
+                "OTERYN_PUBLIC_ORIGIN" => Some("https://example.test".into()),
+                "PORTAL_COIN_PURCHASES_ENABLED" if sandbox => Some("true".into()),
+                "OTERYN_STRIPE_ENABLED" if stripe => Some("true".into()),
+                _ => None,
+            }),
+            enabled
+        );
+    }
+}
+
+#[tokio::test]
+async fn postgres_configured_staff_releases_retained_stripe_hold_and_preserves_debt() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open().await.expect("PostgreSQL required");
+    for id in [db.target, db.support, db.approver] {
+        sqlx::query(
+            "INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at)
+                     VALUES($1,$2,'synthetic-hash','active','en',now())",
+        )
+        .bind(id)
+        .bind(format!("{id}@example.invalid"))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+    let order = Uuid::now_v7();
+    let capture = Uuid::now_v7();
+    let event = "evt_retained_stripe_capture";
+    let mut tx = db.pool.begin().await.unwrap();
+    sqlx::query(
+        "WITH quote AS (
+             INSERT INTO coin_purchase_quotes
+                 (id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at)
+             VALUES (uuidv7(),$1,uuidv7(),500,499,'PLN',2,'stripe:production',now())
+             RETURNING id,package_id
+         )
+         INSERT INTO coin_purchase_orders
+             (id,payer_account_id,request_id,quote_id,package_id,coins,minor_units,currency,
+              exponent,environment,payment_intent_id,state,code,review_required)
+         SELECT $2,$1,uuidv7(),id,package_id,500,499,'PLN',2,'stripe:production',
+                uuidv7(),'processing','COIN_ORDER_REVERSAL_REVIEW_REQUIRED',true FROM quote",
+    ).bind(db.target).bind(order).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES($1)")
+        .bind(db.target)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO stripe_events(event_id,body_sha256,outcome) VALUES($1,decode(repeat('aa',32),'hex'),'applied')")
+        .bind(event).execute(&mut *tx).await.unwrap();
+    sqlx::query(
+        "INSERT INTO coin_purchase_reversals(id,order_id,payer_account_id,kind,provider,provider_event_id,coins,debited,outcome)
+         VALUES($1,$2,$3,'refund','stripe',$4,500,0,'held')",
+    ).bind(capture).bind(order).bind(db.target).bind(event).execute(&mut *tx).await.unwrap();
+    sqlx::query(
+        "INSERT INTO coin_capture_reversals(id,order_id,event_id,payer,phase,dispute_debit_proven,minor_units,coins,allocated,debited)
+         VALUES($1,$2,$3,$4,'refund',false,499,500,0,0)",
+    ).bind(capture).bind(order).bind(event).bind(db.target).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO coin_purchase_holds(account_id,order_id,reason) VALUES($1,$2,'reversal_insufficient_balance')")
+        .bind(db.target).bind(order).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let configured = |stripe: bool, players: bool| {
+        http::configured_router_from(
+            db.pool.clone(),
+            &|key| match key {
+                "OTERYN_ENV" => Some("production".into()),
+                "OTERYN_ADMIN_PANEL" => Some("true".into()),
+                "OTERYN_ADMIN_PLAYERS" if players => Some("true".into()),
+                "OTERYN_STRIPE_ENABLED" if stripe => Some("true".into()),
+                "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+                "OTERYN_MFA_KEY" => Some("ab".repeat(32)),
+                _ => None,
+            },
+            |_| None,
+        )
+        .unwrap()
+    };
+    let hold = hold_identity(&db).await;
+    let path = format!("/admin/players/{}", db.target);
+    let cookie = staff_security_cookie(&db.pool, db.approver, 'c').await;
+    let support_cookie = staff_security_cookie(&db.pool, db.support, 'b').await;
+    let get = async |app: axum::Router, cookie: &str, lang| {
+        let response = app
+            .oneshot(
+                Request::get(&path)
+                    .header("host", "staff.test")
+                    .header("cookie", cookie)
+                    .header("accept-language", lang)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let html = String::from_utf8(
+            to_bytes(response.into_body(), 100000)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        (status, html)
+    };
+    let (status, off) = get(configured(false, true), &cookie, "en").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!off.contains("release-coin-hold"));
+    let token = |html: &str| {
+        html.split_once("name=\"_csrf\" value=\"")
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    let form = |csrf: &str| {
+        format!("_csrf={csrf}&action=release-coin-hold&hold={hold}&reason=Debt+reviewed")
+    };
+    assert_eq!(
+        coin_hold_post(configured(false, true), &path, &cookie, form(&token(&off)))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get(configured(true, false), &cookie, "en").await.0,
+        StatusCode::NOT_FOUND
+    );
+    let (_, support) = get(configured(true, true), &support_cookie, "en").await;
+    assert!(!support.contains("release-coin-hold"));
+    assert_eq!(
+        coin_hold_post(
+            configured(true, true),
+            &path,
+            &support_cookie,
+            form(&token(&support))
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        coin_hold_post(configured(true, true), &path, &cookie, form("wrong"))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+
+    let mut csrf = String::new();
+    for (lang, debt) in [
+        ("pl", "Zaległy dług w monetach"),
+        ("en", "Outstanding coin debt"),
+    ] {
+        let (status, page) = get(configured(true, true), &cookie, lang).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("release-coin-hold"));
+        assert!(page.contains(&order.to_string()));
+        assert!(page.contains(debt) && page.contains(": 500"));
+        csrf = token(&page);
+    }
+    assert_eq!(coin_hold_state(&db).await, (1, 0, 0));
+    for _ in 0..2 {
+        assert_eq!(
+            coin_hold_post(configured(true, true), &path, &cookie, form(&csrf)).await,
+            (StatusCode::SEE_OTHER, format!("{path}?coin_hold=released"))
+        );
+    }
+    assert_eq!(coin_hold_state(&db).await, (0, 1, 1));
+    let (_, released) = get(configured(true, true), &cookie, "en").await;
+    assert!(!released.contains("release-coin-hold"));
+    assert!(released.contains("Outstanding coin debt (paid first from every credit): 500"));
+    let export = crate::test_owner_export(&db.pool, db.target).await.unwrap();
+    assert_eq!(export["coin_purchase_holds"], json!([]));
+    assert_eq!(
+        export["coin_purchase_hold_releases"][0]["order_id"],
+        order.to_string()
+    );
+    assert_eq!(export["coin_purchase_hold_releases"][0]["debt_coins"], 500);
+    assert_eq!(export["coin_outstanding_debts"][0]["owed"], 500);
+    db.close().await;
+}
+
 async fn hold_identity(db: &Db) -> Uuid {
     sqlx::query_scalar("SELECT hold_id FROM coin_purchase_holds WHERE account_id=$1 UNION ALL SELECT hold_id FROM coin_purchase_hold_releases WHERE account_id=$1 LIMIT 1")
         .bind(db.target).fetch_one(&db.pool).await.unwrap()

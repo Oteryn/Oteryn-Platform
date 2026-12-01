@@ -80,3 +80,23 @@ async fn test_staff_authenticate(
 #[cfg(test)]
 mod operational_mail_tests;
 pub mod operations;
+
+/// Produce the same sudo-authorized account snapshot as the export route.
+#[cfg(test)]
+async fn test_owner_export(
+    pool: &sqlx::PgPool,
+    owner: uuid::Uuid,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let (_, cookie) = test_staff::proof_with_cookie(pool, owner).await?;
+    test_staff::recent_password(pool, &cookie).await?;
+    let (_, bearer) = cookie.split_once('=').ok_or(sqlx::Error::RowNotFound)?;
+    let body = oteryn_identity::export::stream_download(
+        pool,
+        &oteryn_identity::export::ExportConfig { enabled: true },
+        bearer,
+    )
+    .await
+    .map_err(|status| std::io::Error::other(status.to_string()))?;
+    let bytes = axum::body::to_bytes(body, 1024 * 1024).await?;
+    Ok(serde_json::from_slice(&bytes)?)
+}

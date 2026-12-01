@@ -33,10 +33,12 @@ amounts or actor identifiers.
 T31's `TestProvider`. Reconciliation records
 `reviewed_no_payment_state_change`, matching Laravel's resolution contract;
 it does not manufacture payment settlement. Only full refunds are supported.
-Approved refunds atomically persist an intent-scoped unique refund and enqueue
-`commerce.refund`. `RefundDelivery` validates the outbox payload and rechecks the
-intent's account, currency, amount and eligible state before calling the
-provider with its stable per-intent refund identity. A short transaction claims
+Approval requires a bound browser top-up or sandbox purchase with a usable
+signed settlement receiver. Approved refunds atomically persist an intent-scoped
+unique refund and enqueue `commerce.refund`. `RefundDelivery` validates the
+outbox payload and rechecks the binding, receiver, account, currency, amount
+and eligible state before calling the provider with its stable per-intent
+refund identity. A short transaction claims
 the row (`pending` to `refunding`, fresh attempt id); the provider call runs
 outside any transaction, and a second short transaction records the reference
 only while that attempt still owns the claim. A live claim makes other workers
@@ -46,9 +48,8 @@ request. A failure on the job's last attempt (`REFUND_MAX_ATTEMPTS`) logs at
 error level with the row's state and attempt id; reconciling such rows is issue
 #1922. The binary registers
 `Registry::commerce_refunds` when commerce and refunds are enabled and a provider
-is configured. No provider is installed by default. The dispatch receipt is separate
-from settlement: only T31's verified webhook may mark a payment refunded. This
-module never converts money to coins or fabricates a wallet reversal policy.
+is configured. A verified event on the bound receiver settles the payment.
+The commerce worker records provider dispatch only.
 
 Database tests use `PORTAL_TEST_DATABASE_URL`, create isolated schemas and print
 a skip notice when the variable is absent. They cover real ledger effects,
@@ -57,5 +58,7 @@ unknown targets, refunds without fabricated settlement, localized SSR and CSRF.
 
 Outside production, `OTERYN_PAYMENTS_ENABLED=true` and
 `OTERYN_COMMERCE_TEST_PROVIDER_KEY_FILE` (a custodied test-provider HMAC key file)
-configure the same adapter for HTTP and worker processes. Production continues
-to refuse the test provider; a live payment provider is not implemented here.
+configure the same adapter for HTTP and worker processes. Give both processes
+the receiver configuration. Browser settlement uses the testing shop payment
+flags and signing key. Sandbox settlement uses enabled native coin purchases and
+a configured signed provider webhook.

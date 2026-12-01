@@ -37,7 +37,7 @@ pub(crate) fn configured_router_from(
         players: lookup("OTERYN_ADMIN_PLAYERS").is_some_and(|v| v == "true"),
         characters: lookup("OTERYN_ADMIN_PLAYER_CHARACTERS").is_some_and(|v| v == "true"),
         game_revocation_export: Settings::from_lookup(lookup).enabled,
-        coin_holds: oteryn_payments::coin::CoinSettings::from_lookup(lookup).enabled,
+        coin_holds: coin_hold_actions_enabled(lookup),
     };
     if !flags.players {
         return Ok(Router::new());
@@ -65,6 +65,17 @@ pub(crate) fn configured_router_from(
             .layer(Extension(oteryn_web::csrf::LocalizedRefusal)),
     )
 }
+// Hold release is account-wide and also serves retained Stripe holds when
+// another provider is selected for new checkouts or Stripe custody is offline.
+pub(super) fn coin_hold_actions_enabled(lookup: &dyn Fn(&str) -> Option<String>) -> bool {
+    oteryn_payments::coin::CoinSettings::from_lookup(lookup).enabled
+        || (lookup("OTERYN_STRIPE_ENABLED").as_deref() == Some("true")
+            && matches!(
+                lookup("OTERYN_ENV").as_deref(),
+                Some("testing" | "preprod" | "production")
+            ))
+}
+
 pub fn router<A, I, S>(
     pool: PgPool,
     flags: Flags,

@@ -170,6 +170,7 @@ pub(super) fn configured_routes(
 ) -> Router {
     let effects = domain_effects(pool.clone(), flags, payments);
     let native_refunds = effects.payments.coin_refunds.clone();
+    let legacy_refunds = effects.payments.legacy.clone();
     let service = Arc::new(Commerce::new(
         pool.clone(),
         web::PortalIdentity::configured(pool),
@@ -177,8 +178,15 @@ pub(super) fn configured_routes(
         flags,
     ));
     let router = routes(service);
-    match native_refunds.filter(|_| flags.enabled && flags.payments && flags.refunds) {
+    if !(flags.enabled && flags.payments && flags.refunds) {
+        return router;
+    }
+    let router = match native_refunds {
         Some(policy) => router.layer(Extension(policy)),
+        None => router,
+    };
+    match legacy_refunds {
+        Some(adapter) => router.layer(Extension(adapter)),
         None => router,
     }
 }

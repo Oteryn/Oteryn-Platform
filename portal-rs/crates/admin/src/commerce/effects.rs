@@ -230,6 +230,23 @@ pub(super) fn reason_digest(hex: &str) -> Result<[u8; 32], Error> {
 /// Outbox attempts for one refund job; after the last one the job is dead.
 pub const REFUND_MAX_ATTEMPTS: i32 = 10;
 pub const REFUND_CLAIM_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
+#[derive(Debug, Default)]
+pub(super) struct SettlementRoutes {
+    pub(super) browser: bool,
+    pub(super) sandbox: bool,
+}
+
+impl SettlementRoutes {
+    pub(super) fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let browser = lookup("OTERYN_ENV").as_deref() == Some("testing")
+            && lookup("OTERYN_SHOP_TEST_PAYMENTS_ENABLED").as_deref() == Some("true")
+            && lookup("OTERYN_SHOP_TEST_PAYMENT_KEY").is_some_and(|key| key.len() >= 32);
+        let sandbox = oteryn_payments::coin::CoinSettings::from_lookup(&lookup).enabled
+            && oteryn_payments::provider_webhook::WebhookSettings::from_lookup(&lookup).is_some();
+        Self { browser, sandbox }
+    }
+}
+
 /// T31 has no reconciliation writer or transactional refund API. This narrow
 /// adapter uses its public intent reader and provider interface. Review only
 /// records staff evidence; refund dispatch never manufactures webhook truth.
@@ -238,22 +255,107 @@ pub struct TestPaymentAdapter {
     payments: Payments<TestProvider, PaymentAccounts>,
     provider: TestProvider,
     enabled: bool,
+    pub(super) settlement: SettlementRoutes,
 }
 impl TestPaymentAdapter {
     pub fn new(pool: PgPool, provider: TestProvider, flags: PaymentFlags) -> Self {
+        Self::from_lookup(pool, provider, flags, |key| std::env::var(key).ok())
+    }
+
+    /// Construct the adapter against the same deployment settings as its receivers.
+    pub fn from_lookup(
+        pool: PgPool,
+        provider: TestProvider,
+        flags: PaymentFlags,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Self {
         let flags = PaymentFlags {
-            enabled: flags.enabled && std::env::var("OTERYN_ENV").as_deref() != Ok("production"),
+            enabled: flags.enabled && lookup("OTERYN_ENV").as_deref() != Some("production"),
         };
         let accounts = PaymentAccounts(oteryn_identity::accounts::Accounts { pool: pool.clone() });
         Self {
             payments: Payments::new(pool, provider.clone(), accounts, flags),
             provider,
             enabled: flags.enabled,
+            settlement: SettlementRoutes::from_lookup(lookup),
         }
     }
+
+    pub(super) async fn refundable_in(
+        &self,
+        db: &mut sqlx::PgConnection,
+        intent: &oteryn_payments::Intent,
+    ) -> Result<(), Error> {
+        if intent.state != IntentState::Succeeded {
+            return Err(Error::Conflict);
+        }
+        // Native purchases settle on the signed provider receiver. Use the
+        // held order's terms, and reject fences that would discard a reversal.
+        let native: Option<bool> = sqlx::query_scalar(
+            "SELECT o.payer_account_id=$2 AND o.minor_units=$3 AND o.currency=$4
+                    AND o.environment IN ('testing','preprod') AND o.sandbox_expired_at IS NULL
+                    AND o.code<>'COIN_ORDER_CANCELLED'
+                    AND NOT EXISTS(SELECT 1 FROM coin_purchase_reversals r WHERE r.order_id=o.id)
+                    AND NOT EXISTS(SELECT 1 FROM store_web_topups t
+                                   WHERE COALESCE(t.payment_intent_id,t.intended_payment_intent_id)=$1)
+                    AND (CASE WHEN EXISTS(SELECT 1 FROM wallet_operations w WHERE w.id=$1 AND w.kind='top_up')
+                           THEN o.state='paid' AND o.receipt_id IS NOT NULL
+                           ELSE o.state='processing' AND o.review_required AND o.receipt_id IS NULL
+                                AND EXISTS(SELECT 1 FROM payment_events e WHERE e.intent_id=$1
+                                           AND e.provider='test' AND e.state='succeeded')
+                         END)
+             FROM coin_purchase_orders o WHERE o.payment_intent_id=$1 FOR SHARE OF o",
+        )
+        .bind(intent.id).bind(intent.account_id).bind(intent.amount.minor_units)
+        .bind(&intent.amount.currency).fetch_optional(&mut *db).await?;
+        if let Some(bound) = native {
+            if !self.settlement.sandbox {
+                return Err(Error::Disabled);
+            }
+            if !bound {
+                return Err(Error::Conflict);
+            }
+        } else {
+            let browser: Option<Uuid> = sqlx::query_scalar(
+                "SELECT operation_id FROM store_web_topups
+                 WHERE COALESCE(payment_intent_id,intended_payment_intent_id)=$1
+                   AND account_id=$2 AND minor_units=$3 AND currency=$4 FOR SHARE",
+            )
+            .bind(intent.id)
+            .bind(intent.account_id)
+            .bind(intent.amount.minor_units)
+            .bind(&intent.amount.currency)
+            .fetch_optional(&mut *db)
+            .await?;
+            if browser.is_none() {
+                return Err(Error::Conflict);
+            }
+            if !self.settlement.browser {
+                return Err(Error::Disabled);
+            }
+        }
+        self.payments
+            .ensure_refundable_credit_in(db, intent)
+            .await
+            .map_err(payment_error)
+    }
+
+    pub(super) async fn preview_refund_in(
+        &self,
+        db: &mut sqlx::PgConnection,
+        id: Uuid,
+    ) -> Result<(), Error> {
+        let intent = self
+            .payments
+            .intent_in(db, id)
+            .await
+            .map_err(payment_error)?;
+        self.refundable_in(db, &intent).await
+    }
+
     /// Worker integration point. The provider contract requires a stable refund
     /// idempotency key per intent, so a crash after the call can safely retry.
-    /// A signed T31 webhook remains the only authority for payment state.
+    /// The bound signed receiver remains the authority for payment state.
     pub async fn deliver_refund(&self, pool: &PgPool, operation: Uuid) -> Result<(), Error> {
         self.deliver_refund_with(&self.provider, pool, operation)
             .await
@@ -364,11 +466,7 @@ impl TestPaymentAdapter {
             return Err(Error::Conflict);
         }
         match intent.state {
-            IntentState::Succeeded => self
-                .payments
-                .ensure_refundable_credit_in(&mut tx, &intent)
-                .await
-                .map_err(payment_error)?,
+            IntentState::Succeeded => self.refundable_in(&mut tx, &intent).await?,
             IntentState::Refunded => {
                 record_dispatch(
                     &mut tx,
@@ -472,13 +570,7 @@ impl PaymentActions for TestPaymentAdapter {
             .await
             .map_err(payment_error)?;
         if matches!(request.command, Command::Refund) {
-            if intent.state != IntentState::Succeeded {
-                return Err(Error::Conflict);
-            }
-            self.payments
-                .ensure_refundable_credit_in(connection, &intent)
-                .await
-                .map_err(payment_error)?;
+            self.refundable_in(connection, &intent).await?;
         }
         Ok(
             json!({"account":intent.account_id,"amount":intent.amount.minor_units,"currency":intent.amount.currency,"state":intent.state}),
@@ -502,13 +594,7 @@ impl PaymentActions for TestPaymentAdapter {
                 json!({"resolution_code":"reviewed_no_payment_state_change","state":intent.state,"intent":intent.id}),
             ),
             Command::Refund => {
-                if intent.state != IntentState::Succeeded {
-                    return Err(Error::Conflict);
-                }
-                self.payments
-                    .ensure_refundable_credit_in(tx, &intent)
-                    .await
-                    .map_err(payment_error)?;
+                self.refundable_in(tx, &intent).await?;
                 let inserted = sqlx::query("INSERT INTO commerce_refunds(operation_id,intent_id,account_id,amount,currency,provider) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING")
                     .bind(request.request_id).bind(intent.id).bind(intent.account_id).bind(intent.amount.minor_units).bind(&intent.amount.currency).bind(self.provider.name()).execute(&mut **tx).await?.rows_affected();
                 if inserted != 1 {

@@ -3,7 +3,7 @@ use crate::{
     staff_actions::{AuditChange, Error},
 };
 use serde_json::json;
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgPool};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -96,6 +96,22 @@ pub(super) async fn load(
         .await
 }
 
+/// Once the checkout binds, its payment detail takes over the review URL.
+pub(super) async fn bound_payment(pool: &PgPool, order: Uuid, payer: Uuid) -> Option<Uuid> {
+    sqlx::query_scalar(
+        "SELECT i.id FROM coin_purchase_orders o
+         JOIN payment_intents i ON i.id=o.payment_intent_id AND i.account_id=o.payer_account_id
+         LEFT JOIN stripe_checkout_requests c ON c.order_id=o.id
+         WHERE o.id=$1 AND o.payer_account_id=$2 AND c.status IS DISTINCT FROM 'review'",
+    )
+    .bind(order)
+    .bind(payer)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+}
+
 pub(super) async fn record(
     conn: &mut PgConnection,
     order: Uuid,
@@ -141,23 +157,7 @@ pub(super) async fn record(
     .await?
     .rows_affected();
     if inserted == 0 {
-        let replay: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM commerce_operations
-             WHERE id=$1 AND actor_id=$2 AND target_id=$3 AND reason_sha256=$4
-               AND command->>'kind'='reconcile' AND result=$5)",
-        )
-        .bind(request_id)
-        .bind(actor)
-        .bind(order)
-        .bind(hash)
-        .bind(result)
-        .fetch_one(&mut *conn)
-        .await?;
-        return if replay {
-            Ok(None)
-        } else {
-            Err(Error::Conflict)
-        };
+        return Err(Error::Conflict);
     }
     Ok(Some(
         CommerceAudit::CheckoutReview {

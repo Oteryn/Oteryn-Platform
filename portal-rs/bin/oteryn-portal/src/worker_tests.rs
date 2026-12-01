@@ -1822,10 +1822,16 @@ async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestRe
     query("INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency,payment_intent_id) VALUES(uuidv7(),$1,'fixed',100,100,'PLN',$2)")
         .bind(buyer).bind(intent).execute(&db.pool).await?;
     let adapter = || -> Result<TestPaymentAdapter, Box<dyn std::error::Error>> {
-        Ok(TestPaymentAdapter::new(
+        Ok(TestPaymentAdapter::from_lookup(
             db.pool.clone(),
             oteryn_payments::TestProvider::new(&[7; 32])?,
             oteryn_payments::PaymentFlags { enabled: true },
+            |key| match key {
+                "OTERYN_ENV" => Some("testing".into()),
+                "OTERYN_SHOP_TEST_PAYMENTS_ENABLED" => Some("true".into()),
+                "OTERYN_SHOP_TEST_PAYMENT_KEY" => Some("b".repeat(32)),
+                _ => None,
+            },
         ))
     };
     let flags = Flags {
@@ -1945,6 +1951,8 @@ async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestRe
         .env("OTERYN_PAYMENTS_ENABLED", "true")
         .env("OTERYN_ENV", "testing")
         .env("OTERYN_COMMERCE_TEST_PROVIDER_KEY_FILE", key_file.path())
+        .env("OTERYN_SHOP_TEST_PAYMENTS_ENABLED", "true")
+        .env("OTERYN_SHOP_TEST_PAYMENT_KEY", "b".repeat(32))
         .output()?;
     assert!(
         output.status.success(),

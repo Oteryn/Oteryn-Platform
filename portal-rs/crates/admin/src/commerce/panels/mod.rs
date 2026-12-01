@@ -33,13 +33,6 @@ pub fn configured(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
     Ok(routes)
 }
 
-fn payment_actions_enabled() -> bool {
-    enabled("OTERYN_ADMIN_COMMERCE")
-        && enabled("OTERYN_PAYMENTS_ENABLED")
-        && std::env::var("OTERYN_ENV").as_deref() != Ok("production")
-        && std::env::var_os("OTERYN_COMMERCE_TEST_PROVIDER_KEY_FILE").is_some()
-}
-
 fn enabled(flag: &str) -> bool {
     std::env::var(flag).as_deref() == Ok("true")
 }
