@@ -107,7 +107,11 @@ Every request on routes 1–6 and 8 begins with the same head:
 
 ### 4.1 One dedicated Store identity
 
-- Routes 1–6 and 8 accept exactly one client certificate subject: `products-entitlements.store.mtls_client_identity`. It is a printable ASCII string of 1–128 bytes. This is the semantic contract's "dedicated mTLS identity for the Store consumer" (§10).
+- Routes 1–6 and 8 share one configured DNS SAN. Provision the Store consumer's leaf certificate with exactly one DNS SAN, using labels of 1–63 ASCII bytes and at most 253 bytes total. For example, provision `DNS:store-reader.oteryn.internal` and configure:
+
+  ```sh
+  export PRODUCTS_ENTITLEMENTS_STORE_MTLS_CLIENT_IDENTITY=store-reader.oteryn.internal
+  ```
 - The identity is **dedicated**. If it equals any identity configured for another internal purpose, the Store surface is misconfigured and answers `503` on every Store route. The other purposes are:
   - `game-auth.native_evidence`;
   - `game-auth.character_bootstrap_intent`;
@@ -128,13 +132,7 @@ Splitting the Store identity in two (purchase reads and writes versus delivery f
 In this order, for every Store route:
 
 1. **`503`** if the route's surface is disabled or misconfigured (§11). This includes a missing or overlapping identity, a missing source authority, a bound out of range, and an environment outside the allowed list.
-2. **`401`** unless all of these hold:
-   - `SSL_CLIENT_VERIFY` is `SUCCESS`;
-   - `SSL_PROTOCOL` is `TLSv1.3`;
-   - `SSL_CLIENT_S_DN` is a string of at most 128 bytes;
-   - `hash_equals(configured identity, SSL_CLIENT_S_DN)` is true.
-
-   These values come from the trusted TLS terminator, as for the premium snapshot read.
+2. **`401`** unless the private listener has verified the client certificate chain over TLS 1.3, extracted exactly one DNS SAN from the leaf, and matched it byte for byte against the configured identity in constant time.
 3. **`429`** with `Retry-After` (seconds, at least 1) when the per-peer limiter refuses. The limiter key is `products-entitlements-store:` + SHA-256 of the identity, with a 60-second window, and its limit is `store.requests_per_minute`.
 4. Transport and canonical checks (§2.1), then the head. A wrong `source_authority` answers `401`.
 5. The route handler.
@@ -481,7 +479,7 @@ There is no Store-specific notice. The existing `PublishGameRestoreNoticeV1` (ro
 - **Serialization.** A Store receipt publication takes the `character_restore_locks` row shared before it locks the intent. The notice takes it exclusively, as for command receipts.
 - **Lost to restore.** A Store receipt below the latest notice's `new_recovery_generation` answers `409` with `products_entitlements.store_receipt_lost_to_restore`. Only an exact republication of a still-current receipt answers as before.
 - **Exchange availability.** A notice that would reopen Store operations while the Store delivery exchange cannot serve them answers `503` and commits nothing. The alarm is `character_authority.restore_notice_store_exchange_unavailable`. The Store delivery routes (4, 5, 6, 8) open while the restore surface is enabled, within the Store environment limit and identity checks, even with purchases off.
-- **Contract amendment.** The restore contract must be amended to say this before Store delivery is enabled; that is a precondition, not an owner decision. Until then, a stack with Store intents must not enable the restore surface. With no Store intents, every notice still acknowledges at once.
+- **Restore contract.** The restore contract's A4 section includes Store delivery. A notice with no affected operations can proceed with Store delivery off.
 - **Platform restore.** The restore contract's open item PLATFORM-PITR-FENCE-1 applies to Store too (open question Q6). With purchases enabled, a Platform point-in-time restore is not covered by this contract version.
 
 ## 8. Paging summary
@@ -514,12 +512,12 @@ Owner decision D1 (2026-11-02): the Store wire currency is `COINS` only, the exi
 
 ## 11. Configuration and rollout flags
 
-Proposed `legacy/config/products-entitlements.php` section `store`. Every flag defaults to off or empty:
+Configure the following variables on the Rust portal process.
 
 | Key | Env | Default | Effect |
 |---|---|---|---|
 | `purchase_enabled` | `PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED` | `false` | routes 1–3; off is `503` |
-| `delivery_enabled` | `PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED` | `false` | routes 4–6 and 8; off is `503`, unless the restore surface opens them (§7) |
+| `delivery_enabled` | `PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED` | `false` | routes 4–6 and 8; off is `503`. Enable for affected Store work during restore (§7) |
 | `enabled_unit_kinds` | `PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS` | `[]` | JSON list over `unit_kind`; a kind not listed is `PURCHASE_DISABLED` |
 | `mtls_client_identity` | `PRODUCTS_ENTITLEMENTS_STORE_MTLS_CLIENT_IDENTITY` | none | §4.1 |
 | `source_authority` | `PRODUCTS_ENTITLEMENTS_STORE_SOURCE_AUTHORITY` | none | §3 |
@@ -585,7 +583,7 @@ Fixture files are pretty-printed for review. Canonical bytes are their compact r
 Beyond semantic contract §11:
 
 1. a non-canonical body (whitespace, reordered members, an escaped character) answers `400` on every route;
-2. a peer with TLS 1.2, a failed verification, a 129-byte subject or another identity answers `401`; an overlapping identity disables the surface (`503`);
+2. TLS 1.2 and an untrusted certificate fail the handshake. A verified leaf with a missing, ambiguous or unbound DNS SAN receives `401`. Overlapping identities disable the surface (`503`);
 3. a purchase retried after `503` with identical bytes debits once, and a retry with any changed byte is `409`;
 4. two concurrent first deliveries of the same purchase bytes commit one order and return byte-identical answers;
 5. a receipt whose `binding_digest` is not the stored intent's is `409` and writes nothing;

@@ -213,17 +213,7 @@ def start(state, baseline):
         fail('assigned node readiness deadline exceeded')
 
 
-def main():
-    if os.geteuid() != 0:
-        raise RuntimeError('root required')
-    os.umask(0o077)
-    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if len(sys.argv) == 2 and sys.argv[1] == '--refresh-certificate':
-        if copy_certificate():
-            invoke(['systemctl', 'try-restart', 'oteryn-game.service'])
-        return
-    lock = os.open(ROOT / 'lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+def supervise():
     if (ROOT / 'reconciliation-required').exists():
         raise RuntimeError('retained operation requires explicit reconciliation')
     baseline = json.loads((ROOT / 'migration-baseline.json').read_text())
@@ -258,13 +248,29 @@ def main():
         time.sleep(3)
 
 
+def main():
+    if os.geteuid() != 0:
+        raise RuntimeError('root required')
+    os.umask(0o077)
+    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if len(sys.argv) == 2 and sys.argv[1] == '--refresh-certificate':
+        if copy_certificate():
+            invoke(['systemctl', 'try-restart', 'oteryn-game.service'])
+        return
+    fd = os.open(ROOT / 'lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'r+') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            supervise()
+        except Exception:
+            # Stop an unqualified process before releasing controller ownership.
+            stop_game()
+            raise
+
+
 if __name__ == '__main__':
     try:
         main()
     except Exception as error:
         print('oracle_game_supervisor_stopped: ' + str(error), file=sys.stderr, flush=True)
-        # A stopped controller must never leave an unqualified serving process.
-        if '--refresh-certificate' not in sys.argv:
-            subprocess.run(['docker', 'stop', '-t', '60', CONTAINER],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=75)
         sys.exit(78)
