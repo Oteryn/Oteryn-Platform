@@ -372,6 +372,12 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         channel: &PurchaseChannel<'_>,
     ) -> Result<Vec<u8>, oteryn_db::retry::TransactionError<Error>> {
         let mut tx = self.begin().await?;
+        if matches!(channel, PurchaseChannel::Browser(_)) {
+            // A checkout that waits for a writer must read its committed cut.
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                .execute(&mut *tx)
+                .await?;
+        }
         native_intent::lock_operation_in(&mut tx, key).await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,29))")
             .bind(format!("store-purchase:{key}"))
@@ -412,24 +418,15 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             tx.commit().await?;
             return Ok(answer);
         }
-        // A committed decision needs no live roster. Only a fresh browser
-        // decision reaches the ownership check under the request lock.
-        if let PurchaseChannel::Browser(access) = channel {
+        if matches!(channel, PurchaseChannel::Browser(_)) {
             if !self.settings.browser_delivery_available {
                 return Err(Error::Unavailable.into());
             }
-            let target = access
-                .target(
-                    &mut tx,
-                    account,
-                    uuid(&request.character_id)?,
-                    uuid(&request.world_id)?,
-                )
-                .await
-                .map_err(|_| Error::Unavailable)?;
-            if !target {
-                return Err(Error::Unauthorized.into());
-            }
+            // Preserve the Character Authority lock order: restore, account,
+            // command issuance, then the roster feed. Exact replays exit above.
+            sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR SHARE")
+                .fetch_one(&mut *tx)
+                .await?;
         }
         // The wire switch and active capability control first effects. A
         // committed decision above still requires its exact authenticated proof.
@@ -461,6 +458,29 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                 .bind(account).execute(&mut *tx).await?;
         }
         let restricted = self.accounts.state(&mut tx, account).await? != AccountState::Active;
+        if let PurchaseChannel::Browser(access) = channel {
+            // Both transfer dispatch and receipt publication take the command
+            // fence exclusively. LCFA writers take the feed row exclusively.
+            // Acquire both before reading the cut in a fresh statement.
+            sqlx::query("SELECT pg_advisory_xact_lock_shared(22005160000)")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("SELECT id FROM account_character_feed WHERE id=1 FOR SHARE")
+                .fetch_one(&mut *tx)
+                .await?;
+            if !access
+                .target(
+                    &mut tx,
+                    account,
+                    uuid(&request.character_id)?,
+                    uuid(&request.world_id)?,
+                )
+                .await
+                .map_err(|_| Error::Unavailable)?
+            {
+                return Err(Error::Unauthorized.into());
+            }
+        }
         if let Some(proof) = native
             && !proof.check(&mut tx, false).await.map_err(Error::from)?
         {

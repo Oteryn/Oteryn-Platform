@@ -14,6 +14,7 @@ use crate::{
 /// Implementations must resolve current account restrictions and ownership. Unknown denies.
 pub trait Access: Send + Sync {
     fn active(&self, account: Uuid) -> FutureResult<'_, bool>;
+    /// Check the submitted binding. Checkout holds the ownership fences in its transaction.
     fn target<'a>(
         &'a self,
         conn: &'a mut PgConnection,
@@ -416,6 +417,8 @@ impl ReadAccounts {
         let Some(authority) = self.roster_authority.as_deref() else {
             return Ok(false);
         };
+        // A transfer may be in flight or have committed before LCFA catches
+        // up. Use the same committed cut ordering as LCFA's owned roster.
         sqlx::query_scalar(
             "SELECT EXISTS (
                 SELECT FROM account_characters c
@@ -423,12 +426,35 @@ impl ReadAccounts {
                 JOIN account_character_feed f ON f.id=1
                     AND s.projection_epoch=f.highest_epoch AND f.highest_epoch=f.watermark_epoch
                     AND s.source_authority=f.source_authority
+                LEFT JOIN LATERAL (
+                    SELECT t.id,t.target_account_id,
+                        (t.receipt_json::jsonb->>'projection_epoch')::numeric AS epoch,
+                        (t.receipt_json::jsonb->>'to_projection_revision')::numeric AS revision
+                    FROM character_commands t
+                    WHERE t.command='TransferCharacterOwnership' AND t.state='TERMINAL'
+                        AND t.binding_json::jsonb->>'character_id'=c.character_id::text
+                        AND t.receipt_json::jsonb->>'character_id'=c.character_id::text
+                        AND t.receipt_json::jsonb->>'outcome'='COMMITTED'
+                    ORDER BY epoch DESC,(t.receipt_json::jsonb->>'character_revision')::numeric DESC,
+                        t.source_revision DESC
+                    LIMIT 1
+                ) transfer ON true
                 WHERE c.account_id=$1 AND ($2::uuid IS NULL OR c.character_id=$2)
                     AND ($3::uuid IS NULL OR c.world_id=$3)
                     AND c.availability='AVAILABLE' AND NOT s.invalid AND f.source_authority=$4
                     AND f.complete_through BETWEEN extract(epoch FROM statement_timestamp())-29
                                                AND extract(epoch FROM statement_timestamp())+1
                     AND f.complete_through>=s.source_observed_at
+                    AND (transfer.id IS NULL OR (
+                        transfer.target_account_id=c.account_id
+                        AND (s.projection_epoch::numeric,s.projection_revision::numeric)
+                            >= (transfer.epoch,transfer.revision)
+                    ))
+                    AND NOT EXISTS (
+                        SELECT FROM character_commands pending
+                        WHERE pending.command='TransferCharacterOwnership' AND pending.state='PENDING'
+                            AND pending.binding_json::jsonb->>'character_id'=c.character_id::text
+                    )
                     AND NOT EXISTS (
                         SELECT FROM account_characters other
                         JOIN account_character_snapshots os USING (account_id)

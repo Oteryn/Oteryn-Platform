@@ -15,6 +15,12 @@ struct Database {
 }
 impl Database {
     async fn new() -> Result<Option<Self>, Box<dyn std::error::Error>> {
+        Self::with_default_isolation(None).await
+    }
+
+    async fn with_default_isolation(
+        isolation: Option<&'static str>,
+    ) -> Result<Option<Self>, Box<dyn std::error::Error>> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("SKIPPED shop PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return Ok(None);
@@ -32,8 +38,14 @@ impl Database {
                 Box::pin(async move {
                     sqlx::query("SELECT set_config('search_path',$1,false)")
                         .bind(path)
-                        .execute(c)
+                        .execute(&mut *c)
                         .await?;
+                    if let Some(isolation) = isolation {
+                        sqlx::query("SELECT set_config('default_transaction_isolation',$1,false)")
+                            .bind(isolation)
+                            .execute(c)
+                            .await?;
+                    }
                     Ok(())
                 })
             })
@@ -467,6 +479,11 @@ async fn postgres_configured_purchase_replays_after_roster_expires() -> TestResu
 }
 
 #[tokio::test]
+async fn postgres_configured_purchase_respects_character_transfer_cut() -> TestResult {
+    configured_purchase(CheckoutCase::Transfer).await
+}
+
+#[tokio::test]
 async fn postgres_configured_purchase_hides_buy_without_roster_publisher() -> TestResult {
     configured_purchase(CheckoutCase::PublisherMissing).await
 }
@@ -477,11 +494,15 @@ enum CheckoutCase {
     Item,
     Replay,
     PublisherMissing,
+    Transfer,
 }
 
 async fn configured_purchase(case: CheckoutCase) -> TestResult {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
-    let db = Database::new()
+    // The purchase needs a fresh snapshot after waiting for the writer,
+    // even if its connection defaults to repeatable read.
+    let isolation = (case == CheckoutCase::Transfer).then_some("repeatable read");
+    let db = Database::with_default_isolation(isolation)
         .await?
         .ok_or("PORTAL_TEST_DATABASE_URL required")?;
     let buyer = Uuid::now_v7();
@@ -556,16 +577,20 @@ async fn configured_purchase(case: CheckoutCase) -> TestResult {
             },
             ..Default::default()
         };
-        let app =
-            configured_router_with_topups_from(db.pool.clone(), None, settings, |key| match key {
-                "OTERYN_SHOP_ENABLED" => Some("true".into()),
-                "OTERYN_PREMIUM_ENABLED" => Some(premium.to_string()),
-                "OTERYN_LCFA_ENABLED" => Some(roster.to_string()),
-                "PORTAL_LCFA_INTERNAL_IDENTITY" => publisher.then(|| "roster-peer".into()),
-                "OTERYN_LCFA_SOURCE_AUTHORITY" => Some(roster_source.into()),
-                "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.test".into()),
-                _ => None,
-            });
+        let configure = || {
+            configured_router_with_topups_from(db.pool.clone(), None, settings.clone(), |key| {
+                match key {
+                    "OTERYN_SHOP_ENABLED" => Some("true".into()),
+                    "OTERYN_PREMIUM_ENABLED" => Some(premium.to_string()),
+                    "OTERYN_LCFA_ENABLED" => Some(roster.to_string()),
+                    "PORTAL_LCFA_INTERNAL_IDENTITY" => publisher.then(|| "roster-peer".into()),
+                    "OTERYN_LCFA_SOURCE_AUTHORITY" => Some(roster_source.into()),
+                    "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.test".into()),
+                    _ => None,
+                }
+            })
+        };
+        let app = configure();
         let offered = purchase && delivery && kinds && premium && snapshot && roster && publisher;
         for lang in ["en", "pl"] {
             let response = app
@@ -606,6 +631,195 @@ async fn configured_purchase(case: CheckoutCase) -> TestResult {
             domain.wallet.balance(buyer).await?.available,
             if offered { 25 } else { 50 }
         );
+        if case == CheckoutCase::Transfer {
+            let transfer = Uuid::now_v7();
+            let pending = Uuid::now_v7();
+            let pending_form = form.replace(&operation.to_string(), &pending.to_string());
+            let wrong_world = pending_form.replace(&world.to_string(), &Uuid::now_v7().to_string());
+            assert_eq!(
+                app.clone()
+                    .oneshot(post_request("/pl/shop", &cookie, wrong_world)?)
+                    .await?
+                    .status(),
+                StatusCode::FORBIDDEN,
+            );
+            let mut authority = db.pool.begin().await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(22005160000)")
+                .execute(&mut *authority)
+                .await?;
+            sqlx::query(
+                "INSERT INTO character_commands(id,issuer_decision_id,request_key,command,
+                     account_id,target_account_id,binding_json,intent_json)
+                 VALUES($1,$1,$1::text,'TransferCharacterOwnership',$2,$3,$4,'')",
+            )
+            .bind(transfer)
+            .bind(buyer)
+            .bind(other)
+            .bind(serde_json::json!({"character_id": character}).to_string())
+            .execute(&mut *authority)
+            .await?;
+
+            let request = post_request("/pl/shop", &cookie, pending_form.clone())?;
+            let checkout = app.clone().oneshot(request);
+            tokio::pin!(checkout);
+            tokio::select! {
+                response = &mut checkout => {
+                    panic!("checkout returned {} before the ownership writer committed", response?.status());
+                }
+                waited = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    loop {
+                        let waiting: bool = sqlx::query_scalar(
+                            "SELECT EXISTS(SELECT 1 FROM pg_locks
+                             WHERE locktype='advisory' AND NOT granted AND mode='ShareLock'
+                               AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
+                        )
+                        .fetch_one(&mut *authority)
+                        .await?;
+                        if waiting {
+                            return Ok::<_, sqlx::Error>(());
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                }) => waited??,
+            }
+            authority.commit().await?;
+            assert_eq!(checkout.await?.status(), StatusCode::FORBIDDEN);
+
+            // Character Authority can publish the receipt while LCFA still has
+            // the old owner's fresh snapshot. Retry the same refused operation.
+            let mut authority = db.pool.begin().await?;
+            sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR SHARE")
+                .fetch_one(&mut *authority)
+                .await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(22005160000)")
+                .execute(&mut *authority)
+                .await?;
+            sqlx::query(
+                "UPDATE character_commands SET receipt_json=$2,state='TERMINAL' WHERE id=$1",
+            )
+            .bind(transfer)
+            .bind(
+                serde_json::json!({
+                    "contract_version": 1, "operation": "PublishCharacterCommandReceiptV1",
+                    "source_authority": "oteryn:character-authority:primary",
+                    "command": "TransferCharacterOwnership", "operation_id": transfer,
+                    "outcome": "COMMITTED", "result_code": "CHAR_CMD_OK",
+                    "character_id": character, "from_account_id": buyer, "to_account_id": other,
+                    "character_revision": "2", "projection_epoch": "1",
+                    "from_projection_revision": "2", "to_projection_revision": "2",
+                    "recovery_generation": "1",
+                    "decided_at": time::OffsetDateTime::now_utc().unix_timestamp().to_string(),
+                })
+                .to_string(),
+            )
+            .execute(&mut *authority)
+            .await?;
+            authority.commit().await?;
+
+            let app = configure();
+            for lang in ["en", "pl"] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        HttpRequest::get(format!("/{lang}/shop"))
+                            .header(header::COOKIE, &cookie)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(response.status(), StatusCode::OK);
+                assert!(
+                    !body(response)
+                        .await?
+                        .contains("name=\"offer\" value=\"premium-time\"")
+                );
+                let path = format!("/{lang}/shop");
+                for (post, expected) in [
+                    (&pending_form, StatusCode::FORBIDDEN),
+                    (&form, StatusCode::SEE_OTHER),
+                ] {
+                    let response = app
+                        .clone()
+                        .oneshot(post_request(&path, &cookie, post.clone())?)
+                        .await?;
+                    assert_eq!(response.status(), expected);
+                    if expected == StatusCode::SEE_OTHER {
+                        assert_eq!(
+                            response.headers()[header::LOCATION],
+                            format!("/{lang}/shop/history")
+                        );
+                        let history = app
+                            .clone()
+                            .oneshot(
+                                HttpRequest::get(format!("/{lang}/shop/history"))
+                                    .header(header::COOKIE, &cookie)
+                                    .body(Body::empty())?,
+                            )
+                            .await?;
+                        assert_eq!(history.status(), StatusCode::OK);
+                        assert!(
+                            body(history)
+                                .await?
+                                .contains(&Locale(lang).text("history-store-purchase"))
+                        );
+                    }
+                }
+            }
+            // A restore may reopen the committed transfer while the seller's
+            // earlier LCFA row still exists.
+            let mut restore = db.pool.begin().await?;
+            sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR UPDATE")
+                .fetch_one(&mut *restore)
+                .await?;
+            sqlx::query(
+                "UPDATE character_commands SET receipt_json=NULL,state='PENDING' WHERE id=$1",
+            )
+            .bind(transfer)
+            .execute(&mut *restore)
+            .await?;
+            restore.commit().await?;
+            assert_eq!(
+                app.clone()
+                    .oneshot(post_request("/pl/shop", &cookie, pending_form)?)
+                    .await?
+                    .status(),
+                StatusCode::FORBIDDEN,
+            );
+            assert_eq!(domain.wallet.balance(buyer).await?.available, 25);
+            assert_eq!(
+                sqlx::query_as::<_, (Uuid, Uuid, Uuid, Uuid)>(
+                    "SELECT purchase_request_id,account_id,character_id,world_id FROM store_orders",
+                )
+                .fetch_all(&db.pool)
+                .await?,
+                vec![(operation, buyer, character, world)],
+            );
+            let order: Uuid = sqlx::query_scalar(
+                "SELECT order_id FROM store_orders WHERE purchase_request_id=$1",
+            )
+            .bind(operation)
+            .fetch_one(&db.pool)
+            .await?;
+            use crate::account::{PremiumHistoryQuery, premium, premium_history};
+            assert!(premium(&db.pool, buyer).await?.is_some());
+            let history = premium_history(&db.pool, buyer, PremiumHistoryQuery::Page(1)).await?;
+            assert_eq!(history.events.len(), 1);
+            let receipt =
+                premium_history(&db.pool, buyer, PremiumHistoryQuery::Receipt(order)).await?;
+            let purchase = receipt.events[0]
+                .purchase
+                .as_ref()
+                .expect("purchase receipt");
+            assert_eq!((purchase.order, purchase.coins), (order, 25));
+            assert!(
+                !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM store_purchase_requests WHERE purchase_request_id=$1)
+                         OR EXISTS(SELECT 1 FROM wallet_entries WHERE operation_id=$1)"
+                )
+                .bind(pending)
+                .fetch_one(&db.pool)
+                .await?
+            );
+        }
         if case == CheckoutCase::Item {
             let item_revision = catalog(&domain).await?;
             let item_operation = Uuid::now_v7();
