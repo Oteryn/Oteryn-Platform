@@ -368,7 +368,7 @@ struct OrderRow {
 pub(crate) struct CheckoutStatus {
     pub(crate) order: CoinOrder,
     pub(crate) bound: bool,
-    pub(crate) sandbox_actions: bool,
+    pub(crate) payment_actions: bool,
 }
 
 fn stripe_environment(environment: &str) -> bool {
@@ -553,8 +553,8 @@ impl CoinPurchases {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_test_maturity(mut self) -> Self {
-        self.coin_maturity = true;
+    pub(crate) fn with_test_maturity(mut self, enabled: bool) -> Self {
+        self.coin_maturity = enabled;
         self
     }
 
@@ -567,6 +567,28 @@ impl CoinPurchases {
             Ok(())
         } else {
             Err(CoinError::Unavailable)
+        }
+    }
+
+    /// A Stripe quote must carry maturity evidence to be payable. Keep the
+    /// provider configured for reads and settlement of existing orders.
+    fn issuance_enabled(&self) -> Result<(), CoinError> {
+        self.enabled()?;
+        if !self.provider.sandbox() && !self.coin_maturity {
+            return Err(CoinError::Unavailable);
+        }
+        Ok(())
+    }
+
+    fn quote_requires_replacement(&self, policy: Option<&str>) -> bool {
+        if !self.coin_maturity {
+            return !self.provider.sandbox();
+        }
+        match self.provider.merchant() {
+            Some(merchant) => {
+                !policy.is_some_and(|policy| MaturityQuote::matches_stripe(policy, merchant))
+            }
+            None => policy.is_none(),
         }
     }
 
@@ -636,15 +658,7 @@ impl CoinPurchases {
         .fetch_one(&mut *connection)
         .await?;
         let has_policy = policy.is_some();
-        let requote = match self.provider.merchant() {
-            Some(merchant) => {
-                !self.coin_maturity
-                    || !policy
-                        .as_deref()
-                        .is_some_and(|policy| MaturityQuote::matches_stripe(policy, merchant))
-            }
-            None => self.coin_maturity && !has_policy,
-        };
+        let requote = self.quote_requires_replacement(policy.as_deref());
         let restriction =
             restriction.or_else(|| requote.then(|| "purchase_requote_required".to_owned()));
         Ok((restriction, has_policy))
@@ -748,7 +762,7 @@ impl CoinPurchases {
         character: Option<Uuid>,
         browser_package: Option<Uuid>,
     ) -> Result<CoinCatalogue, CoinError> {
-        self.enabled()?;
+        self.issuance_enabled()?;
         if let Some(character) = character {
             self.owned(payer, character).await?;
         }
@@ -1092,8 +1106,8 @@ impl CoinPurchases {
         Ok(reconciled)
     }
 
-    /// Replays first (even after quote expiry), then ownership, then one
-    /// transaction that rechecks eligibility and the quote and consumes it.
+    /// Replays first (even after quote expiry), with a serialized recheck
+    /// before applying eligibility and consuming a quote for a new order.
     /// Provider I/O happens after commit under the reserved intent ID.
     pub async fn create_order(
         &self,
@@ -1103,9 +1117,6 @@ impl CoinPurchases {
         self.enabled()?;
         if let Some(existing) = self.find(payer, request.request_id).await? {
             return self.replay(payer, existing, request).await;
-        }
-        if let Some(character) = request.character_id {
-            self.owned(payer, character).await?;
         }
         let row = match self.insert_order(payer, request).await? {
             Created::Inserted(row) => row,
@@ -1123,6 +1134,10 @@ impl CoinPurchases {
         payer: Uuid,
         request: &CoinOrderRequest,
     ) -> Result<Created, CoinError> {
+        let ownership = match request.character_id {
+            Some(character) => self.owned(payer, character).await,
+            None => Ok(()),
+        };
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         if request.character_id.is_some() {
             // Match Character Authority's lock order before taking the account,
@@ -1130,12 +1145,13 @@ impl CoinPurchases {
             lock_character_issuance(&mut tx).await?;
             lock_character_purchase_account(&mut tx, payer).await?;
         }
-        if let Some(reason) = self.restriction(&mut tx, payer).await? {
-            tx.rollback().await?;
-            self.refused(payer, request.request_id, "order", &reason)
-                .await?;
-            return Err(CoinError::Conflict);
-        }
+        // Keep the host's account lock ahead of the payer lock. An eligibility
+        // refusal applies only after checking for an order committed during the wait.
+        let restriction = if ownership.is_ok() {
+            self.restriction(&mut tx, payer).await
+        } else {
+            Ok(None)
+        };
         // Share the payer lock with issuance; replays bypass allocation budgets.
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 90105))")
             .bind(payer)
@@ -1151,8 +1167,17 @@ impl CoinPurchases {
         .fetch_optional(&mut *tx)
         .await?;
         if let Some(prior) = prior {
+            tx.rollback().await?;
             return Ok(Created::Existing(order_row(&prior)?));
         }
+        ownership?;
+        if let Some(reason) = restriction? {
+            tx.rollback().await?;
+            self.refused(payer, request.request_id, "order", &reason)
+                .await?;
+            return Err(CoinError::Conflict);
+        }
+        self.issuance_enabled()?;
         // A reversal records its hold under the wallet row lock: share it, then
         // recheck, so a hold committed while this create waited is not missed.
         sqlx::query("SELECT account_id FROM wallet_accounts WHERE account_id=$1 FOR SHARE")
@@ -1171,7 +1196,7 @@ impl CoinPurchases {
                 .await?;
             return Err(CoinError::Conflict);
         }
-        let quote = sqlx::query("SELECT payer_account_id,character_id,package_id,coins,minor_units,currency,exponent,environment,maturity_policy IS NOT NULL AS has_policy,
+        let quote = sqlx::query("SELECT payer_account_id,character_id,package_id,coins,minor_units,currency,exponent,environment,maturity_policy::text AS maturity_policy,
                 maturity_policy->>'stripe_merchant' AS stripe_merchant,consumed_at IS NOT NULL AS consumed FROM coin_purchase_quotes WHERE id=$1 FOR UPDATE")
             .bind(request.quote_id).fetch_optional(&mut *tx).await?.ok_or(CoinError::Conflict)?;
         if quote.try_get::<bool, _>("consumed")? {
@@ -1182,16 +1207,17 @@ impl CoinPurchases {
                 None => Err(CoinError::Conflict),
             };
         }
+        let policy: Option<String> = quote.try_get("maturity_policy")?;
         if quote.try_get::<Uuid, _>("payer_account_id")? != payer
             || quote.try_get::<Option<Uuid>, _>("character_id")? != request.character_id
             || quote.try_get::<Uuid, _>("package_id")? != request.package_id
             || quote.try_get::<String, _>("environment")? != self.settings.environment
-            || (self.coin_maturity && !quote.try_get::<bool, _>("has_policy")?)
+            || self.quote_requires_replacement(policy.as_deref())
             || (self.coin_maturity
+                && self.provider.merchant().is_none()
                 && quote
                     .try_get::<Option<String>, _>("stripe_merchant")?
-                    .as_deref()
-                    != self.provider.merchant())
+                    .is_some())
         {
             return Err(CoinError::Conflict);
         }
@@ -1259,7 +1285,7 @@ impl CoinPurchases {
             .await
     }
 
-    /// Read the local checkout and use eligibility to decide whether to offer sandbox actions.
+    /// Read the local checkout and use eligibility to decide whether to offer payment actions.
     pub(crate) async fn checkout_status(
         &self,
         payer: Uuid,
@@ -1268,14 +1294,13 @@ impl CoinPurchases {
         self.enabled()?;
         let row = self.find_order(payer, order).await?;
         let bound = self.checkout_binding(&row).await?;
-        let sandbox_actions = bound
-            && self.sandbox_enabled()
+        let payment_actions = bound
             && row.order.state == OrderState::AwaitingPayment
             && matches!(self.payment_eligibility(payer, order).await?, (None, _));
         Ok(CheckoutStatus {
             order: row.order,
             bound,
-            sandbox_actions,
+            payment_actions,
         })
     }
 
@@ -2183,6 +2208,10 @@ pub(crate) async fn sandbox_receipt_in(
 }
 
 #[cfg(test)]
+#[path = "coin_store/replay_tests.rs"]
+mod replay_tests;
+
+#[cfg(test)]
 pub(super) mod cutover_tests {
     use super::*;
     use crate::{PaymentEvent, coin::parse_packages};
@@ -2229,8 +2258,13 @@ pub(super) mod cutover_tests {
     }
 
     impl CoinHost for Host {
-        fn payer<'a>(&'a self, _: &'a str) -> HostFuture<'a, Result<Uuid, CoinError>> {
-            Box::pin(async { Err(CoinError::Unauthorized) })
+        fn payer<'a>(&'a self, bearer: &'a str) -> HostFuture<'a, Result<Uuid, CoinError>> {
+            Box::pin(async move {
+                bearer
+                    .strip_prefix("fixture-")
+                    .and_then(crate::coin::canonical_id)
+                    .ok_or(CoinError::Unauthorized)
+            })
         }
 
         fn ownership(&self, _: Uuid, _: Uuid) -> HostFuture<'_, Ownership> {
@@ -2311,16 +2345,16 @@ pub(super) mod cutover_tests {
         }
     }
 
-    struct Fixture {
+    pub(super) struct Fixture {
         admin: PgPool,
-        pool: PgPool,
+        pub(super) pool: PgPool,
         schema: String,
-        payer: Uuid,
-        service: CoinPurchases,
+        pub(super) payer: Uuid,
+        pub(super) service: CoinPurchases,
     }
 
     impl Fixture {
-        async fn open() -> TestResult<Self> {
+        pub(super) async fn open() -> TestResult<Self> {
             let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
             let admin = PgPool::connect(&url).await?;
             let schema = format!("coin_cutover_{}", Uuid::now_v7().simple());
@@ -2371,7 +2405,7 @@ pub(super) mod cutover_tests {
             })
         }
 
-        async fn close(self) -> TestResult {
+        pub(super) async fn close(self) -> TestResult {
             self.pool.close().await;
             sqlx::query(AssertSqlSafe(format!(
                 "DROP SCHEMA {} CASCADE",

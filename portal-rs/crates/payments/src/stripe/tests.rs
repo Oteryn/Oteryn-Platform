@@ -2434,22 +2434,169 @@ async fn postgres_prevented_stripe_dispute_is_journaled_without_debit() -> TestR
 }
 
 #[tokio::test]
+async fn postgres_stripe_maturity_gates_native_issuance() -> TestResult {
+    const API: &str = "/api/v1/native-account/coin-purchases";
+    let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    let app = |maturity| -> TestResult<Router> {
+        let service = CoinPurchases::with_stripe(
+            h.pool.clone(),
+            settings(&provider)?,
+            provider.clone(),
+            Arc::new(TestCoinHost(h.pool.clone())),
+        )
+        .with_test_maturity_flag(maturity);
+        Ok(crate::coin_http::router(
+            h.pool.clone(),
+            Some(Arc::new(service)),
+        ))
+    };
+    let send = |app: Router, method, path: String, payer, body| async move {
+        Ok::<_, Box<dyn std::error::Error>>(
+            app.oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("authorization", format!("Bearer fixture-{payer}"))
+                    .body(body)?,
+            )
+            .await?,
+        )
+    };
+    let get_catalogue = |app| {
+        send(
+            app,
+            "GET",
+            format!("{API}/catalogue"),
+            h.payer,
+            Body::empty(),
+        )
+    };
+    let off = app(false)?;
+    let on = app(true)?;
+    assert_eq!(
+        get_catalogue(off.clone()).await?.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let catalogue = get_catalogue(on.clone()).await?;
+    assert_eq!(catalogue.status(), StatusCode::OK);
+    let catalogue: Value = serde_json::from_slice(&to_bytes(catalogue.into_body(), 65536).await?)?;
+    let package = &catalogue["packages"][0];
+    let quote: Uuid = serde_json::from_value(package["quote_id"].clone())?;
+    let request = Uuid::now_v7();
+    let request_body = json!({
+        "version": 1,
+        "request_id": request,
+        "quote_id": quote,
+        "package_id": package["id"],
+        "character_id": null,
+    });
+    let post = |app, payer| {
+        send(
+            app,
+            "POST",
+            format!("{API}/orders"),
+            payer,
+            Body::from(request_body.to_string()),
+        )
+    };
+    assert_eq!(
+        post(off.clone(), h.payer).await?.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        post(on.clone(), Uuid::now_v7()).await?.status(),
+        StatusCode::CONFLICT
+    );
+
+    let policy: String =
+        sqlx::query_scalar("SELECT maturity_policy::text FROM coin_purchase_quotes WHERE id=$1")
+            .bind(quote)
+            .fetch_one(&h.pool)
+            .await?;
+    sqlx::query(
+        "UPDATE coin_purchase_quotes SET maturity_policy=maturity_policy || '{\"trust_purchases\":0}'::jsonb
+         WHERE id=$1",
+    )
+    .bind(quote)
+    .execute(&h.pool)
+    .await?;
+    assert_eq!(
+        post(on.clone(), h.payer).await?.status(),
+        StatusCode::CONFLICT
+    );
+    let state: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM coin_purchase_quotes),
+                (SELECT count(*) FROM coin_purchase_quotes WHERE consumed_at IS NOT NULL),
+                (SELECT count(*) FROM coin_purchase_orders)",
+    )
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(state, (1, 0, 0));
+    sqlx::query("UPDATE coin_purchase_quotes SET maturity_policy=$2::text::jsonb WHERE id=$1")
+        .bind(quote)
+        .bind(policy)
+        .execute(&h.pool)
+        .await?;
+
+    let placed = post(on, h.payer).await?;
+    assert_eq!(placed.status(), StatusCode::OK);
+    let placed = to_bytes(placed.into_body(), 65536).await?;
+    let replay = post(off.clone(), h.payer).await?;
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(to_bytes(replay.into_body(), 65536).await?, placed);
+    for suffix in ["orders".to_owned(), format!("requests/{request}")] {
+        let response = send(
+            off.clone(),
+            "GET",
+            format!("{API}/{suffix}"),
+            h.payer,
+            Body::empty(),
+        )
+        .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 65536).await?;
+        assert!(std::str::from_utf8(&body)?.contains(&request.to_string()));
+    }
+    let durable: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM coin_purchase_orders WHERE request_id=$1 AND quote_id=$2),
+                (SELECT count(*) FROM coin_purchase_quotes WHERE id=$2 AND consumed_at IS NOT NULL),
+                (SELECT count(*) FROM stripe_checkouts)",
+    )
+    .bind(request)
+    .bind(quote)
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(durable, (1, 1, 0));
+    h.close().await
+}
+
+#[tokio::test]
 async fn postgres_checkout_requires_a_policy_for_the_configured_merchant() -> TestResult {
     let remote = Arc::new(QualifiedRemote::default());
-    let (mut h, provider) = Harness::qualified(remote.clone()).await?;
-    let disabled = Arc::new(CoinPurchases::with_stripe(
-        h.pool.clone(),
-        settings(&provider)?,
-        provider.clone(),
-        Arc::new(settlement::Host(h.pool.clone())),
-    ));
-    let enabled = std::mem::replace(&mut h.coins, disabled);
+    let (h, provider) = Harness::qualified(remote.clone()).await?;
     let no_policy = h.new_order().await?;
+    // Represent an order issued before the maturity prerequisite.
+    sqlx::query("UPDATE coin_purchase_quotes SET maturity_policy=NULL WHERE id=$1")
+        .bind(no_policy.quote_id)
+        .execute(&h.pool)
+        .await?;
+    let disabled = Arc::new(
+        CoinPurchases::with_stripe(
+            h.pool.clone(),
+            settings(&provider)?,
+            provider.clone(),
+            Arc::new(settlement::Host(h.pool.clone())),
+        )
+        .with_test_maturity_flag(false),
+    );
+    assert!(matches!(
+        disabled.checkout(h.payer, no_policy.order_id).await,
+        Err(CoinError::Conflict)
+    ));
     assert!(matches!(
         h.coins.checkout(h.payer, no_policy.order_id).await,
         Err(CoinError::Conflict)
     ));
-    h.coins = enabled;
     let other_merchant = h.new_order().await?;
     let mut alternate = provider;
     alternate.merchant = Some("acct_alternate".into());
@@ -2473,6 +2620,73 @@ async fn postgres_checkout_requires_a_policy_for_the_configured_merchant() -> Te
                 .requests
                 .is_empty()
         );
+    }
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_stripe_hosted_checkout_respects_maturity_in_both_locales() -> TestResult {
+    let remote = Arc::new(QualifiedRemote::default());
+    let (h, provider) = Harness::qualified(remote.clone()).await?;
+    let mut orders = Vec::new();
+    for lang in ["pl", "en"] {
+        orders.push((lang, h.new_order().await?));
+    }
+    for enabled in [false, true] {
+        let coins = Arc::new(
+            CoinPurchases::with_stripe(
+                h.pool.clone(),
+                settings(&provider)?,
+                provider.clone(),
+                Arc::new(settlement::Host(h.pool.clone())),
+            )
+            .with_test_maturity_flag(enabled),
+        );
+        let (app, cookie) = checkout_browser(&h.pool, coins, h.payer).await?;
+        let (_, session) = cookie.split_once('=').ok_or("session cookie")?;
+        let csrf: String = sqlx::query_scalar(
+            "SELECT csrf_token FROM web_sessions WHERE account_id=$1 AND id_hash=sha256(convert_to($2,'UTF8'))",
+        ).bind(h.payer).bind(session).fetch_one(&h.pool).await?;
+        for (lang, order) in &orders {
+            let path = format!("{}?lang={lang}", checkout_path(order.order_id));
+            let get = Request::get(&path)
+                .header("cookie", &cookie)
+                .body(Body::empty())?;
+            let response = app.clone().oneshot(get).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+            assert!(html.contains(&format!("<html lang=\"{lang}\">")));
+            assert_eq!(
+                html.contains("name=\"action\" value=\"stripe\""),
+                enabled,
+                "{lang}"
+            );
+            assert!(!html.contains(&format!("/{lang}/panel/payments/coin-checkout")));
+            let post = |csrf| {
+                Request::post(&path)
+                    .header("origin", ORIGIN)
+                    .header("cookie", &cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("_csrf={csrf}&action=stripe")))
+            };
+            let forged = app.clone().oneshot(post("bad")?).await?;
+            assert_eq!(forged.status(), StatusCode::FORBIDDEN);
+            let response = app.clone().oneshot(post(csrf.as_str())?).await?;
+            if enabled {
+                assert_eq!(response.status(), StatusCode::SEE_OTHER);
+                assert!(
+                    response.headers()["location"]
+                        .to_str()?
+                        .starts_with("https://checkout.stripe.com/")
+                );
+            } else {
+                assert_eq!(response.status(), StatusCode::CONFLICT);
+            }
+            let bound: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM stripe_checkouts WHERE order_id=$1 AND session_id IS NOT NULL)",
+            ).bind(order.order_id).fetch_one(&h.pool).await?;
+            assert_eq!(bound, enabled, "{lang}");
+        }
     }
     h.close().await
 }

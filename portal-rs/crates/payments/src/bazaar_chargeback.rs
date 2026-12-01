@@ -162,8 +162,13 @@ impl CoinPurchases {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_test_maturity(mut self) -> Self {
-        self.native = self.native.with_test_maturity();
+    pub(crate) fn with_test_maturity(self) -> Self {
+        self.with_test_maturity_flag(true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_maturity_flag(mut self, enabled: bool) -> Self {
+        self.native = self.native.with_test_maturity(enabled);
         self
     }
 

@@ -321,7 +321,7 @@ async fn page(
     let CheckoutStatus {
         order,
         bound,
-        sandbox_actions,
+        payment_actions,
     } = match service.checkout_status(account, order).await {
         Ok(status) => status,
         Err(error) => return refusal(error),
@@ -330,7 +330,6 @@ async fn page(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let sandbox = bound && service.sandbox_enabled();
-    let awaiting = order.state == OrderState::AwaitingPayment;
     let returned = matches!(query.stripe_return.as_deref(), Some("success" | "cancel"));
     oteryn_web::render(&CheckoutPage {
         locale,
@@ -341,8 +340,8 @@ async fn page(
         coins: order.coins,
         price: order.price.display(),
         state: locale.text(order.display_state()),
-        sandbox_actions,
-        start_stripe: bound && !sandbox && awaiting && !returned,
+        sandbox_actions: sandbox && payment_actions,
+        start_stripe: !sandbox && payment_actions && !returned,
         refundable: service.refunds_enabled()
             && order.state == OrderState::Paid
             && order.code == OrderState::Paid.code()
