@@ -230,14 +230,25 @@ impl<A: Authority> League<A> {
         .map_err(|_| Error::Unavailable)?
     }
     async fn read_inner(&self, clock: impl FnOnce() -> Result<u64>) -> Result<Vec<Snapshot>> {
-        if !self.flags.ready() || !self.flags.public {
-            return Err(Error::Unavailable);
-        }
+        self.check_public_policy()?;
         let mut tx = begin(&self.pool).await?;
         let (fence, watermarks, now) = self.serving_fence_with_clock(&mut tx, clock).await?;
         let snapshots = self.read_decisions(&mut tx, fence, watermarks, now).await?;
         tx.commit().await?;
         Ok(snapshots)
+    }
+
+    pub(super) fn check_public_policy(&self) -> Result<()> {
+        if self.flags.invalid_policy {
+            return Err(Error::InvalidPolicy);
+        }
+        if !self.flags.enabled || !self.flags.public {
+            return Err(Error::Unavailable);
+        }
+        if !self.flags.ready() {
+            return Err(Error::MissingGameData);
+        }
+        Ok(())
     }
 
     pub(super) async fn serving_fence(
@@ -264,10 +275,6 @@ impl<A: Authority> League<A> {
         tx: &mut Transaction<'_, Postgres>,
         clock: impl FnOnce() -> Result<u64>,
     ) -> Result<(Fence, [u64; 2], u64)> {
-        if !self.flags.ready() || !self.flags.public {
-            return Err(Error::Unavailable);
-        }
-
         #[cfg(test)]
         if let Some(timeout) = self.read_lock_timeout {
             sqlx::query("SELECT set_config('lock_timeout', $1, true)")

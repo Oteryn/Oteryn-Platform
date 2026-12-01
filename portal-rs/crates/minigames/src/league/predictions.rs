@@ -60,6 +60,7 @@ async fn eligible(tx: &mut Transaction<'_, Postgres>, account: Uuid, lock: bool)
 
 impl<A: Authority> League<A> {
     pub(super) async fn overview(&self, account: Option<Uuid>) -> Result<Overview> {
+        self.check_public_policy()?;
         tokio::time::timeout(Duration::from_secs(3), async {
             let mut tx = store::begin(&self.pool).await?;
             let (fence, watermarks, now) = self.serving_fence(&mut tx).await?;
@@ -121,6 +122,7 @@ impl<A: Authority> League<A> {
         schema::number(&form.generation, false)?;
         schema::number(&form.revision, false)?;
         schema::ensure(schema::key(&form.choice))?;
+        self.check_public_policy()?;
         tokio::time::timeout(Duration::from_secs(3), async {
             let mut tx = store::begin(&self.pool).await?;
             let (fence, [events, _], now) = self.serving_fence(&mut tx).await?;
