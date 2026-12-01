@@ -121,8 +121,14 @@ for secret in mock-hsts-token-secret; do
 done
 
 python3 - "$WORKFLOW" "$MARKER" <<'PY'
+import json
+import os
 from pathlib import Path
+import re
+import subprocess
 import sys
+import tempfile
+from textwrap import dedent
 workflow=Path(sys.argv[1]).read_text(encoding="utf-8")
 marker=Path(sys.argv[2]).read_text(encoding="utf-8")
 required=[
@@ -151,6 +157,51 @@ if marker not in allowed:
 for forbidden in ('cat "$raw_output"', 'body="$raw_output"', 'cat cloudflare-hsts-stage1/evidence.json', 'cat public-edge-validation/evidence.json'):
     if forbidden in workflow:
         raise SystemExit(f"raw output could reach comments: {forbidden}")
+
+
+def test_rollback_requires_valid_zero_max_age():
+    step = workflow.split("      - name: Validate transitioned public state\n", 1)[1]
+    script = dedent(step.split("        run: |\n", 1)[1].split("\n      - name:", 1)[0])
+    with tempfile.TemporaryDirectory() as tmp:
+        evidence = Path(tmp) / "public-edge-validation/evidence.json"
+        evidence.parent.mkdir()
+        for header, accepted in (
+            ("max-age=0; includeSubDomains; preload", True),
+            ("max-age=0", True),
+            (None, False),
+            ("max-age=invalid", False),
+            ("max-age=0garbage", False),
+            ("max-age=0; max-age=0", False),
+            ("max-age=0; preload; preload", False),
+            ("max-age=2592000", False),
+        ):
+            headers = {} if header is None else {"strict-transport-security": header}
+            evidence.write_text(json.dumps({
+                "verdict": "PASS",
+                "acceptance": {"positive_hsts_www": header == "max-age=2592000"},
+                "requests": {"www_browser_root": {"headers": headers}},
+            }))
+            result = subprocess.run(
+                ["bash", "-c", script], cwd=tmp,
+                env={**os.environ, "MODE": "rollback", "PUBLIC_OUTCOME": "success"},
+                capture_output=True, text=True,
+            )
+            assert (result.returncode == 0) == accepted, (header, result.stderr)
+
+
+def test_hsts_upload_allows_only_sanitized_evidence():
+    paths = re.search(r"(?m)^          path: \|\n((?: {12}\S+\n)+)", workflow)[1]
+    assert paths.split() == [
+        "cloudflare-hsts-stage1/evidence.json",
+        "cloudflare-hsts-stage1/summary.md",
+        "public-edge-validation/evidence.json",
+        "public-edge-validation/summary.md",
+        "hsts-result.txt",
+    ]
+
+
+test_rollback_requires_valid_zero_max_age()
+test_hsts_upload_allows_only_sanitized_evidence()
 PY
 
 echo "Cloudflare HSTS stage-1 tests passed."
