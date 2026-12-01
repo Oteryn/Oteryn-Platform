@@ -167,6 +167,25 @@ fn defaults_and_clock_watermark_fail_closed() {
         .valid(NOW)
     );
 }
+
+#[test]
+fn league_navigation_follows_feature_flag_in_both_locales() {
+    let mut registry = oteryn_ui::Registry::default();
+    crate::navigation::register(&mut registry);
+    for lang in ["pl", "en"] {
+        let chrome = registry.chrome(lang, &format!("/{lang}/"), oteryn_ui::Account::Anonymous);
+        let link = chrome
+            .entries
+            .iter()
+            .find(|entry| entry.section == "league");
+        let path = format!("/{lang}/league");
+        assert_eq!(
+            link.map(|entry| entry.url.as_str()),
+            config::enabled().then_some(path.as_str())
+        );
+    }
+}
+
 #[derive(Debug)]
 struct Trusted {
     generation: u64,
@@ -700,6 +719,117 @@ fn publication(
 async fn enqueue_publication(db: &Db, c: &config::Config, p: &Publication) -> Result<bool> {
     runtime::receive(&db.pool, c, p.path, &p.body, &p.meta, &p.signature).await
 }
+
+#[tokio::test]
+async fn postgres_league_worker_preserves_missing_feed_response_until_both_watermarks() -> TestResult
+{
+    use axum::{
+        Router,
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Db::new().await?.ok_or("PostgreSQL is required")?;
+    let dir = tempfile::tempdir()?;
+    let c = real_config(dir.path());
+    write_recovery(&c, "1")?;
+    let router = |flags| {
+        web::router(League::new(
+            db.pool.clone(),
+            flags,
+            runtime::GameAuthority::new(c.clone()),
+        ))
+    };
+    let worker = || runtime::FeedJob {
+        pool: db.pool.clone(),
+    };
+    let assert_page = async |app: &Router, state, status, header| -> TestResult {
+        for lang in ["pl", "en"] {
+            let response = app
+                .clone()
+                .oneshot(Request::get(format!("/{lang}/league")).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), status, "{lang}: {state}");
+            assert_eq!(
+                response
+                    .headers()
+                    .get("x-oteryn-game-data")
+                    .and_then(|value| value.to_str().ok()),
+                header,
+                "{lang}: {state}"
+            );
+        }
+        Ok(())
+    };
+    let app = router(flags());
+    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+    let missing = Some("unavailable");
+    assert_page(&app, "absent row", unavailable, missing).await?;
+
+    for (generation, families) in [
+        ("1", ["world_event_outcome", "guild_season"]),
+        ("2", ["guild_season", "world_event_outcome"]),
+    ] {
+        write_recovery(&c, generation)?;
+        if generation == "2" {
+            assert_page(&app, "unrecovered row from generation 1", unavailable, None).await?;
+        }
+        worker().run_config(c.clone()).await?;
+        let (ready, events, seasons): (bool, i64, i64) =
+            sqlx::query_as("SELECT ready,event_complete,season_complete FROM league_feed_state")
+                .fetch_one(&db.pool)
+                .await?;
+        assert_eq!((ready, events, seasons), (false, 0, 0));
+        let restarted = router(flags());
+        assert_page(&restarted, "initialized row", unavailable, missing).await?;
+        assert_page(
+            &router(Flags::default()),
+            "flag off",
+            StatusCode::NOT_FOUND,
+            None,
+        )
+        .await?;
+
+        for (index, family) in families.into_iter().enumerate() {
+            let clock = runtime::now()?.to_string();
+            let watermark = admission::Watermark {
+                contract_version: 1,
+                operation: "PublishLeagueWatermarkV1".into(),
+                source_authority: c.authority.clone(),
+                family: family.into(),
+                projection_epoch: "3".into(),
+                complete_through: clock.clone(),
+                observed_at: clock,
+            };
+            let p = publication(&c, admission::WATERMARK, serde_json::to_vec(&watermark)?)?;
+            assert!(!enqueue_publication(&db, &c, &p).await?);
+            worker().run_config(c.clone()).await?;
+            assert!(enqueue_publication(&db, &c, &p).await?);
+            if index == 0 {
+                worker().run_config(c.clone()).await?;
+                assert_page(&restarted, family, unavailable, missing).await?;
+            }
+        }
+        assert_page(&restarted, "complete publication", StatusCode::OK, None).await?;
+    }
+
+    sqlx::query("UPDATE league_feed_state SET ready=false")
+        .execute(&db.pool)
+        .await?;
+    assert_page(&app, "awaiting reconciliation", unavailable, None).await?;
+    sqlx::query("UPDATE league_feed_state SET ready=true,event_complete=1")
+        .execute(&db.pool)
+        .await?;
+    assert_page(&app, "stale publication", unavailable, None).await?;
+    sqlx::query("UPDATE league_feed_state SET conflicted=true,ready=false,event_complete=0")
+        .execute(&db.pool)
+        .await?;
+    assert_page(&app, "conflicted with zero watermark", unavailable, None).await?;
+    db.close().await
+}
+
 #[tokio::test]
 async fn real_authority_worker_enumeration_replay_and_restore() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;

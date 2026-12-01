@@ -58,13 +58,18 @@ impl GameAuthority {
         {
             return Err(Error::Unavailable);
         }
-        if serving && !r.try_get::<bool, _>("ready")? {
-            return Err(Error::Unavailable);
-        }
         let events = u64::try_from(r.try_get::<i64, _>("event_complete")?)
             .map_err(|_| Error::Unavailable)?;
         let seasons = u64::try_from(r.try_get::<i64, _>("season_complete")?)
             .map_err(|_| Error::Unavailable)?;
+        if serving {
+            if events == 0 || seasons == 0 {
+                return Err(Error::MissingGameData);
+            }
+            if !r.try_get::<bool, _>("ready")? {
+                return Err(Error::Unavailable);
+            }
+        }
         let f = Fence {
             epoch: schema::number(&recovery.projection_epoch, false)?,
             recovery_generation: schema::number(&recovery.recovery_generation, false)?,
