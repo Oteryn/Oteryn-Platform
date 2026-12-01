@@ -93,6 +93,8 @@ pub enum Command {
         status: String,
         public_outcome: String,
         moderator_notes: String,
+        #[serde(default, deserialize_with = "form_bool")]
+        clear_moderator_notes: bool,
     },
     Sanction {
         #[serde(default, deserialize_with = "form_bool")]
@@ -161,6 +163,7 @@ impl Command {
                 status,
                 public_outcome,
                 moderator_notes,
+                clear_moderator_notes,
             } => {
                 matches!(
                     status.as_str(),
@@ -170,6 +173,7 @@ impl Command {
                     4000,
                     matches!(status.as_str(), "actioned" | "rejected" | "closed"),
                 ) && text(moderator_notes, 8000, false)
+                    && (!clear_moderator_notes || moderator_notes.trim().is_empty())
             }
             Self::Sanction {
                 status,
@@ -376,6 +380,10 @@ pub trait GameSanctionIssuer: Send + Sync {
 }
 
 pub trait Backend: Clone + Send + Sync + 'static {
+    fn legacy_character_creation_available(&self) -> bool {
+        true
+    }
+
     fn game_sanction_issuer(&self) -> Option<&dyn GameSanctionIssuer> {
         None
     }

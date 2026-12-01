@@ -429,6 +429,26 @@ class StagingDeploy(unittest.TestCase):
             staging.test_accounts()
         self.assertTrue(path.is_symlink())
 
+    def test_worker_email_links_use_public_origin(self):
+        staging = self.staging
+        compose = (HERE / 'staging.compose.yml').read_text()
+        worker = compose.split('\n  worker:\n', 1)[1].split('\n  sample-feed:', 1)[0]
+        self.assertIn('env_file:\n      - portal.env', worker)
+        self.assertIn('- path: worker.env\n        required: false', worker)
+
+        for origin in (staging.ORIGIN, 'https://staging.example.com'):
+            with self.subTest(origin=origin):
+                if origin != staging.ORIGIN:
+                    (self.root / 'public-origin').write_text(origin + '\n')
+                staging.configure(self.root, SHA)
+                env = (self.root / 'worker.env').read_text().splitlines()
+                self.assertIn(f'OTERYN_PUBLIC_ORIGIN={origin}', env)
+                self.assertNotIn('OTERYN_ADMIN_PANEL=false', env)
+
+        (self.root / 'public-origin').write_text('http://staging.example.com\n')
+        with self.assertRaises(staging.Refusal):
+            staging.configure(self.root, SHA)
+
     def test_public_origin_defaults_to_loopback_and_rejects_bad_values(self):
         staging = self.staging
         staging.configure(self.root, SHA)

@@ -366,6 +366,7 @@ impl Reports {
             status,
             public_outcome,
             moderator_notes,
+            clear_moderator_notes,
         } = command
         else {
             return Err(StaffError::Invalid);
@@ -411,13 +412,13 @@ impl Reports {
             "UPDATE atlas_map_reports SET
                 status=CASE $2 WHEN 'actioned' THEN 'resolved' WHEN 'rejected' THEN 'rejected' ELSE status END,
                 moderation_phase=CASE WHEN $2 IN ('reviewing','closed') THEN $2 END,
-                public_outcome=nullif(btrim($3),''),moderator_notes=nullif(btrim($4),''),assigned_to=$5,lock_version=lock_version+1,
+                public_outcome=nullif(btrim($3),''),moderator_notes=CASE WHEN $6 THEN NULL ELSE coalesce($4,moderator_notes) END,assigned_to=$5,lock_version=lock_version+1,
                 processed_at=CASE WHEN $2 IN ('actioned','rejected','closed') THEN clock_timestamp() ELSE processed_at END,
                 updated_at=clock_timestamp()
               WHERE id=$1"
         } else {
             "UPDATE player_reports SET
-                status=$2,public_outcome=nullif(btrim($3),''),moderator_notes=nullif(btrim($4),''),assigned_to=$5,lock_version=lock_version+1,
+                status=$2,public_outcome=nullif(btrim($3),''),moderator_notes=CASE WHEN $6 THEN NULL ELSE coalesce($4,moderator_notes) END,assigned_to=$5,lock_version=lock_version+1,
                 processed_at=CASE WHEN $2 IN ('actioned','rejected','closed') THEN clock_timestamp() ELSE processed_at END,
                 updated_at=clock_timestamp()
               WHERE id=$1"
@@ -426,8 +427,9 @@ impl Reports {
             .bind(id)
             .bind(status)
             .bind(public_outcome)
-            .bind(moderator_notes)
+            .bind(Some(moderator_notes.trim()).filter(|note| !note.is_empty()))
             .bind(actor)
+            .bind(clear_moderator_notes)
             .execute(&mut **tx)
             .await
             .map_err(|_| StaffError::Unavailable)?;
