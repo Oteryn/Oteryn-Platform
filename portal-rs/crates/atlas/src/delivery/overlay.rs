@@ -10,9 +10,10 @@ use oteryn_world::{VersionStatus, WorldStore};
 use tokio::{fs::File, io::AsyncReadExt};
 
 use super::Delivery;
-use crate::tiles::Manifest;
+use crate::{tiles::Manifest, web};
 
 const MANIFEST_LIMIT: u64 = 8 * 1024 * 1024;
+const OVERVIEW_TILE: &str = "0/0/0.webp";
 
 #[derive(Template)]
 #[template(path = "overlay.html", config = "src/delivery/askama.toml")]
@@ -78,7 +79,7 @@ pub(super) async fn render(
         }
         let manifest: Manifest = serde_json::from_slice(&bytes).ok()?;
         let overview = manifest.levels.first()?;
-        let bounds = manifest.bounds;
+        let bounds = &manifest.bounds;
         // The tile builder always fits its coarsest level in one padded tile.
         if manifest.format_version != 1
             || manifest.world_version != *commit
@@ -91,7 +92,6 @@ pub(super) async fn render(
             || !(1..=256).contains(&overview.height)
             || overview.columns != 1
             || overview.rows != 1
-            || !manifest.tiles.iter().any(|tile| tile.path == "0/0/0.webp")
         {
             return None;
         }
@@ -110,9 +110,22 @@ pub(super) async fn render(
             })
             .collect();
         if !markers.is_empty() {
+            let Some(tile) = manifest
+                .tiles
+                .iter()
+                .find(|tile| tile.path == OVERVIEW_TILE)
+            else {
+                continue;
+            };
+            if web::read_verified_tile(directory, &manifest, OVERVIEW_TILE, &tile.sha256)
+                .await
+                .is_none()
+            {
+                continue;
+            }
             floors.push(Floor {
                 number: floor,
-                tile: format!("/atlas/tiles/{commit}/{floor}/0/0/0.webp"),
+                tile: format!("/atlas/tiles/{commit}/{floor}/{OVERVIEW_TILE}"),
                 width: overview.width,
                 height: overview.height,
                 markers,

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{tiles::Bounds, web};
+use crate::web;
 use axum::{
     Router,
     extract::{Path, Query, State},
@@ -76,28 +76,75 @@ fn escape(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-async fn viewer_bounds(service: &Service, data: &Delivery) -> BTreeMap<u8, Bounds> {
-    let mut bounds = BTreeMap::new();
+fn viewer_coordinates(spawn: &Spawn) -> Option<(u8, u32, u32)> {
+    Some((
+        u8::try_from(spawn.floor).ok()?,
+        u32::try_from(spawn.x).ok()?,
+        u32::try_from(spawn.y).ok()?,
+    ))
+}
+
+async fn viewable_spawns(service: &Service, data: &Delivery) -> BTreeSet<(u8, u32, u32)> {
+    let mut viewable = BTreeSet::new();
     let Some(directory) = &service.atlas_directory else {
-        return bounds;
+        return viewable;
     };
-    let floors: BTreeSet<_> = data
+    let mut floors: BTreeMap<u8, BTreeSet<(u32, u32)>> = BTreeMap::new();
+    for (floor, x, y) in data
         .sources
         .iter()
         .flat_map(|source| &source.spawns)
-        .filter_map(|spawn| u8::try_from(spawn.floor).ok())
-        .collect();
-    if !floors.is_empty()
-        && let Ok((version, commit)) = web::active_world(&service.store).await
-        && version == data.version
+        .filter_map(viewer_coordinates)
     {
-        for floor in floors {
-            if let Some(manifest) = web::manifest(directory, &commit, floor).await {
-                bounds.insert(floor, manifest.bounds);
+        floors.entry(floor).or_default().insert((x, y));
+    }
+    if floors.is_empty() {
+        return viewable;
+    }
+    let Ok((version, commit)) = web::active_world(&service.store).await else {
+        return viewable;
+    };
+    if version != data.version {
+        return viewable;
+    }
+    for (floor, points) in floors {
+        let Some(manifest) = web::manifest(directory, &commit, floor).await else {
+            continue;
+        };
+        let Some(level) = manifest.levels.last() else {
+            continue;
+        };
+        // A viewer link without a zoom opens at the finest level, where one
+        // world cell is one pixel. Group points so each required tile is read once.
+        let mut required: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for (x, y) in points {
+            if !web::contains(&manifest.bounds, x, y) {
+                continue;
+            }
+            let column = (x - manifest.bounds.min_x) / manifest.tile_size;
+            let row = (y - manifest.bounds.min_y) / manifest.tile_size;
+            if column < level.columns && row < level.rows {
+                let path = format!("{}/{column}/{row}.webp", level.z);
+                required.entry(path).or_default().push((floor, x, y));
+            }
+        }
+        for tile in &manifest.tiles {
+            if required.is_empty() {
+                break;
+            }
+            if let Some((path, points)) = required.remove_entry(&tile.path)
+                && web::read_verified_tile(directory, &manifest, &path, &tile.sha256)
+                    .await
+                    .is_some()
+            {
+                viewable.extend(points);
             }
         }
     }
-    bounds
+    if !viewable.is_empty() && service.store.active_version_id().await.ok() != Some(Some(version)) {
+        viewable.clear();
+    }
+    viewable
 }
 
 struct Messages(FluentBundle<FluentResource>);
@@ -383,7 +430,7 @@ async fn page(
                 None => body += &format!("<p>{}</p>", t.text("source-map-unavailable")),
             }
         }
-        let bounds = viewer_bounds(&service, &data).await;
+        let viewable = viewable_spawns(&service, &data).await;
         if !creature_only {
             body += &format!("<section><h2>{}</h2>", t.text("shops"));
             if data.shops.is_empty() {
@@ -451,12 +498,7 @@ async fn page(
             body += "<ul>";
             for p in s.spawns {
                 let coordinates = format!("({}, {}, {})", p.x, p.y, p.floor);
-                if let (Ok(floor), Ok(x), Ok(y)) = (
-                    u8::try_from(p.floor),
-                    u32::try_from(p.x),
-                    u32::try_from(p.y),
-                ) && bounds.get(&floor).is_some_and(|b| web::contains(b, x, y))
-                {
+                if viewer_coordinates(&p).is_some_and(|point| viewable.contains(&point)) {
                     body += &format!(
                         "<li><a href=\"/{lang}/atlas?x={}&amp;y={}&amp;z={}&amp;version={}\">{} {coordinates}</a></li>",
                         p.x,

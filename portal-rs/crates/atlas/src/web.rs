@@ -412,17 +412,9 @@ async fn tile(
         .iter()
         .find(|t| t.path == path)
         .ok_or(StatusCode::NOT_FOUND)?;
-    let bytes = tokio::fs::read(
-        v.directory
-            .join(&version)
-            .join(floor.to_string())
-            .join(path),
-    )
-    .await
-    .map_err(|_| StatusCode::NOT_FOUND)?;
-    if format!("{:x}", Sha256::digest(&bytes)) != t.sha256 {
-        return Err(StatusCode::NOT_FOUND);
-    }
+    let bytes = read_verified_tile(&v.directory, &m, &path, &t.sha256)
+        .await
+        .ok_or(StatusCode::NOT_FOUND)?;
     if active_world(&v.world).await? != (id, version) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -435,6 +427,24 @@ async fn tile(
         bytes,
     )
         .into_response())
+}
+
+// Callers supply a server-generated numeric path and its digest from the manifest.
+pub(crate) async fn read_verified_tile(
+    directory: &FsPath,
+    manifest: &Manifest,
+    path: &str,
+    sha256: &str,
+) -> Option<Vec<u8>> {
+    let bytes = tokio::fs::read(
+        directory
+            .join(&manifest.world_version)
+            .join(manifest.floor.to_string())
+            .join(path),
+    )
+    .await
+    .ok()?;
+    (format!("{:x}", Sha256::digest(&bytes)) == sha256).then_some(bytes)
 }
 
 fn rank_markers(

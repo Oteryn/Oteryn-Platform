@@ -438,6 +438,7 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
         body::{Body, to_bytes},
         http::{Request, StatusCode},
     };
+    use sha2::{Digest, Sha256};
     use tower::ServiceExt;
     let Some((pool, schema)) = database().await else {
         return;
@@ -449,16 +450,26 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
         .unwrap();
     let unavailable = [
         (11, 21, 8, StatusCode::SERVICE_UNAVAILABLE),
-        (256, 20, 7, StatusCode::BAD_REQUEST),
-        (10, 256, 7, StatusCode::BAD_REQUEST),
+        (517, 20, 7, StatusCode::BAD_REQUEST),
+        (10, 519, 7, StatusCode::BAD_REQUEST),
     ];
-    let points = unavailable.map(|(x, y, floor, _)| {
-        json!({
-            "cell": {"x":x,"y":y,"floor":floor},
-            "creature": "creature:rat",
-            "respawn_ms": 60000
+    let unavailable_tiles = [
+        (261, 263, "1/1/1.webp"), // Listed, but the file is missing.
+        (10, 263, "1/0/1.webp"),  // On disk, but omitted from the manifest.
+        (261, 20, "1/1/0.webp"),  // Listed, but the digest does not match.
+    ];
+    let points: Vec<_> = unavailable
+        .map(|(x, y, floor, _)| (x, y, floor))
+        .into_iter()
+        .chain(unavailable_tiles.map(|(x, y, _)| (x, y, 7)))
+        .map(|(x, y, floor)| {
+            json!({
+                "cell": {"x":x,"y":y,"floor":floor},
+                "creature": "creature:rat",
+                "respawn_ms": 60000
+            })
         })
-    });
+        .collect();
     sqlx::query(
         "UPDATE world_entities
          SET data=jsonb_set(data, '{declaration,points}', (data #> '{declaration,points}') || $1)
@@ -469,48 +480,58 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
     .execute(&pool)
     .await
     .unwrap();
-    let without_viewer = router(
-        pool.clone(),
-        Options { enabled: true },
-        oteryn_world::WorldOptions { enabled: true },
-    );
-    let response = without_viewer
-        .oneshot(
-            Request::get("/en/atlas/delivery?item=item%3Aore")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    let html = to_bytes(response.into_body(), 1_000_000).await.unwrap();
-    let html = std::str::from_utf8(&html).unwrap();
-    assert!(html.contains("<li>(10, 20, 7)</li>"));
-    assert!(!html.contains(r#"href="/en/atlas?"#));
-
+    let get = |app: axum::Router, url: String| async move {
+        app.oneshot(Request::get(url).body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    };
     let directory = tempfile::tempdir().unwrap();
     let commit = "a".repeat(40);
     let target = directory.path().join(&commit).join("7");
-    std::fs::create_dir_all(&target).unwrap();
+    for path in ["0/0", "1/0", "1/1"] {
+        std::fs::create_dir_all(target.join(path)).unwrap();
+    }
+    let center_tile = target.join("1/0/0.webp");
+    image::RgbaImage::from_pixel(256, 256, image::Rgba([12, 30, 20, 255]))
+        .save(&center_tile)
+        .unwrap();
+    let bytes = std::fs::read(center_tile).unwrap();
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    std::fs::write(target.join("1/0/1.webp"), &bytes).unwrap();
+    std::fs::write(target.join("1/1/0.webp"), b"corrupt tile").unwrap();
     let manifest = crate::tiles::Manifest {
         format_version: 1,
-        world_version: commit,
+        world_version: commit.clone(),
         floor: 7,
         tile_size: 256,
         bounds: crate::tiles::Bounds {
-            min_x: 0,
-            min_y: 0,
-            max_x: 256,
-            max_y: 256,
+            min_x: 5,
+            min_y: 7,
+            max_x: 517,
+            max_y: 519,
         },
-        levels: vec![crate::tiles::Level {
-            z: 0,
-            width: 256,
-            height: 256,
-            columns: 1,
-            rows: 1,
-        }],
-        tiles: vec![],
+        levels: vec![
+            crate::tiles::Level {
+                z: 0,
+                width: 256,
+                height: 256,
+                columns: 1,
+                rows: 1,
+            },
+            crate::tiles::Level {
+                z: 1,
+                width: 512,
+                height: 512,
+                columns: 2,
+                rows: 2,
+            },
+        ],
+        tiles: ["0/0/0.webp", "1/0/0.webp", "1/1/1.webp", "1/1/0.webp"]
+            .map(|path| crate::tiles::Tile {
+                path: path.into(),
+                sha256: digest.clone(),
+            })
+            .into(),
     };
     std::fs::write(
         target.join("manifest.json"),
@@ -518,20 +539,56 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
     )
     .unwrap();
     // Use the same route registrations merged by production dispatch.
-    let app = http::with_static(
-        pool.clone(),
-        Options { enabled: true },
-        oteryn_world::WorldOptions { enabled: true },
-        "static".into(),
-        Some(directory.path().into()),
-        false,
-    )
-    .merge(crate::web::router(crate::web::Viewer {
-        enabled: true,
-        directory: directory.path().into(),
-        world: WorldStore::new(pool.clone(), oteryn_world::WorldOptions { enabled: true }),
-    }));
+    let mount = |delivery, viewer: bool| {
+        http::with_static(
+            pool.clone(),
+            Options { enabled: delivery },
+            oteryn_world::WorldOptions { enabled: true },
+            "static".into(),
+            viewer.then(|| directory.path().into()),
+            false,
+        )
+        .merge(crate::web::router(crate::web::Viewer {
+            enabled: viewer,
+            directory: directory.path().into(),
+            world: WorldStore::new(pool.clone(), oteryn_world::WorldOptions { enabled: true }),
+        }))
+    };
+    let app = mount(true, true);
     for lang in ["en", "pl"] {
+        let delivery_url = format!("/{lang}/atlas/delivery?item=item%3Aore");
+        let disabled = get(mount(false, true), delivery_url.clone()).await;
+        assert_eq!(disabled.status(), 404);
+        let disabled = to_bytes(disabled.into_body(), 1_000_000).await.unwrap();
+        let disabled = std::str::from_utf8(&disabled).unwrap();
+        assert!(!disabled.contains(&format!("href=\"/{lang}/atlas?")));
+        assert!(!disabled.contains("delivery-map"));
+
+        let without_viewer = mount(true, false);
+        let response = get(without_viewer.clone(), delivery_url).await;
+        assert_eq!(response.status(), 200);
+        let html = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+        let html = std::str::from_utf8(&html).unwrap();
+        assert!(html.contains("<li>(10, 20, 7)</li>"));
+        assert!(html.contains("27 item:currency"));
+        assert!(!html.contains(&format!("href=\"/{lang}/atlas?")));
+        assert!(!html.contains("delivery-map"));
+        assert_eq!(
+            get(without_viewer.clone(), format!("/{lang}/atlas"))
+                .await
+                .status(),
+            404
+        );
+        assert_eq!(
+            get(
+                without_viewer,
+                format!("/atlas/tiles/{commit}/7/1/0/0.webp")
+            )
+            .await
+            .status(),
+            404
+        );
+
         let response=app.clone().oneshot(Request::builder().uri(format!("/{lang}/atlas/delivery?item=item%3Aore&count=10&level=&floor=&city=&rarity=&q=&creature=")).body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(response.status(), 200);
         let body = String::from_utf8(
@@ -579,6 +636,20 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
             .await
             .unwrap();
         assert_eq!(stale.status(), 404);
+        let overview_url = format!("/atlas/tiles/{commit}/7/0/0/0.webp");
+        assert_eq!(get(app.clone(), overview_url.clone()).await.status(), 404);
+        let center_url = format!("/atlas/tiles/{commit}/7/1/0/0.webp?publication={version}");
+        let tile = get(app.clone(), center_url).await;
+        assert_eq!(tile.status(), 200);
+        assert_eq!(to_bytes(tile.into_body(), 1_000_000).await.unwrap(), bytes);
+        for (_, _, path) in unavailable_tiles {
+            let tile = get(
+                app.clone(),
+                format!("/atlas/tiles/{commit}/7/{path}?publication={version}"),
+            )
+            .await;
+            assert_eq!(tile.status(), 404);
+        }
         let link = body
             .split("href=\"")
             .skip(1)
@@ -627,9 +698,57 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
                 "unavailable coordinate ({x}, {y}, {floor}) must be plain text"
             );
         }
+        let missing_tile_viewer = get(
+            app.clone(),
+            format!("/{lang}/atlas?x=261&y=263&z=7&version={version}"),
+        )
+        .await;
+        assert_eq!(missing_tile_viewer.status(), 200);
+        for (x, y, _) in unavailable_tiles {
+            assert!(
+                body.contains(&format!("<li>({x}, {y}, 7)</li>")),
+                "coordinate ({x}, {y}, 7) with an unavailable tile must be plain text"
+            );
+        }
+        assert!(!body.contains(&overview_url));
+        let (map_label, unavailable_label) = if lang == "pl" {
+            ("Pokaż na mapie", "Mapa źródeł przedmiotu jest niedostępna.")
+        } else {
+            ("Show on map", "The item source map is unavailable.")
+        };
+        assert!(body.contains(&format!(">{map_label} (10, 20, 7)</a>")));
+        assert!(body.contains(unavailable_label));
         assert_eq!(body.matches(&format!("href=\"/{lang}/atlas?")).count(), 1);
         assert!(body.contains("P95:"));
         assert!(body.contains(&format!("lang=\"{lang}\"")));
+    }
+    std::fs::write(target.join("0/0/0.webp"), &bytes).unwrap();
+    std::fs::write(target.join("1/1/1.webp"), &bytes).unwrap();
+    // Retry with the existing router and with fresh service state.
+    for (lang, app, tab) in [("en", app, "all"), ("pl", mount(true, true), "creatures")] {
+        let response = get(
+            app.clone(),
+            format!("/{lang}/atlas/delivery?item=item%3Aore&tab={tab}"),
+        )
+        .await;
+        assert_eq!(response.status(), 200);
+        let body = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(body.contains(&format!(
+            "/{lang}/atlas?x=261&amp;y=263&amp;z=7&amp;version={version}"
+        )));
+        let overview_url = format!("/atlas/tiles/{commit}/7/0/0/0.webp");
+        assert!(body.contains(&overview_url));
+        assert_eq!(get(app.clone(), overview_url).await.status(), 200);
+        assert_eq!(
+            get(
+                app.clone(),
+                format!("/atlas/tiles/{commit}/7/1/1/1.webp?publication={version}")
+            )
+            .await
+            .status(),
+            200
+        );
     }
     cleanup(pool, schema).await;
     eprintln!(
@@ -764,6 +883,15 @@ async fn postgres_delivery_overlay_uses_ranked_sources_and_matching_tiles() {
     };
     let body = get_delivery("item=item%3Aore").await;
     let filtered = get_delivery("item=item%3Aore&floor=8").await;
+    let overview = directory.path().join(&commit).join("7/0/0/0.webp");
+    let original = std::fs::read(&overview).unwrap();
+    std::fs::write(&overview, b"corrupt overview").unwrap();
+    let partial = get_delivery("item=item%3Aore").await;
+    std::fs::write(&overview, original).unwrap();
+    assert_eq!(partial.matches("class=\"delivery-map\"").count(), 1);
+    assert!(!partial.contains(&format!("/atlas/tiles/{commit}/7/0/0/0.webp")));
+    assert!(partial.contains("<li>(10, 20, 7)</li>"));
+    assert!(partial.contains(&format!("/atlas/tiles/{commit}/8/0/0/0.webp")));
 
     let tab_page = get_delivery(
         "tab=all&item=item%3Aore&count=10&creature=Rat%20%26%20Co&q=a%2Bb&floor=8&city=%C5%81%C3%B3d%C5%BA&level=9&rarity=3",
