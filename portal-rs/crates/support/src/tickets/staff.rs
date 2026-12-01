@@ -119,6 +119,10 @@ pub fn configured_staff_router_from(
     )
 }
 impl Backend for StaffSupport {
+    fn legacy_character_creation_available(&self) -> bool {
+        false
+    }
+
     async fn prepare(
         &self,
         tx: &mut Transaction<'_, Postgres>,

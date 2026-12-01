@@ -160,15 +160,33 @@ async fn postgres_staff_appeal_queue_pages_only_open_owned_workflows()
     }
     sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
         .bind(staff).execute(&pool).await?;
-    let rows = sqlx::query_as::<_, (Uuid, String)>(
+    let mut rows = sqlx::query_as::<_, (Uuid, String)>(
         "INSERT INTO sanctions(account_id,category,status,public_reason,effective_at,expires_at,created_by)
          SELECT $1,'restriction','active','Appeal ' || n,now(),now() + interval '1 hour',$2
-         FROM generate_series(1,33) n RETURNING id,public_reason",
+         FROM generate_series(2,33) n RETURNING id,public_reason",
     )
     .bind(owner)
     .bind(staff)
     .fetch_all(&pool)
     .await?;
+    // Put a typed decision at the start of the queue and a legacy decision on page two.
+    let typed = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO support_enforcement_decisions
+            (id,account_id,character_id,profile,revision,local_only,revoked,effective_at_ms,expires_at_ms,
+             policy_revision,reason_code,public_reason)
+         VALUES($1,$2,$3,'MUTE',1,true,false,
+             floor(extract(epoch FROM now())*1000)::bigint,
+             floor(extract(epoch FROM now()+interval '1 hour')*1000)::bigint,9,42,'Typed appeal')",
+    )
+    .bind(typed)
+    .bind(owner)
+    .bind(Uuid::now_v7())
+    .execute(&pool)
+    .await?;
+    sqlx::query("INSERT INTO support_appeal_workflows(sanction_id,owner_id,status,message,typed_enforcement)
+                 VALUES($1,$2,'requested','Review my character decision',true)")
+        .bind(typed).bind(owner).execute(&pool).await?;
     for (id, title) in &rows {
         let (state, workflow_owner) = match title.as_str() {
             "Appeal 31" => ("reviewing", owner),
@@ -181,6 +199,7 @@ async fn postgres_staff_appeal_queue_pages_only_open_owned_workflows()
             .bind(id).bind(workflow_owner).bind(state).bind(title.trim_start_matches("Appeal ").parse::<i32>()?)
             .execute(&pool).await?;
     }
+    rows.push((typed, "Typed appeal".into()));
     let (appeal_id, title) = rows
         .iter()
         .find(|(_, title)| title == "Appeal 31")

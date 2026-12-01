@@ -108,6 +108,7 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         "OTERYN_SUPPORT_TICKETS" | "OTERYN_REPORTS_ENABLED" | "OTERYN_ADMIN_PANEL" => {
             Some("true".to_owned())
         }
+        "PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED" => Some("true".into()),
         "OTERYN_ADMIN_HOST" => Some(host.clone()),
         // Synthetic test keys; grant checks never decrypt the fixture secret.
         "OTERYN_MFA_KEY" => Some("ab".repeat(32)),
@@ -117,6 +118,37 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
     };
     let app =
         configured_staff_router_from(pool.clone(), &lookup).map_err(|error| error.to_string())?;
+    if scenario.is_none() {
+        let page = app
+            .clone()
+            .oneshot(
+                Request::get("/admin/moderation/enforcement/create")
+                    .header("host", &host)
+                    .header("cookie", &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(page.into_body(), 100_000).await?.to_vec())?;
+        assert!(!html.contains("value=\"character_sanction\""));
+        let form = format!(
+            "lock_version=1&action=character_sanction&create=true&profile=MUTE&target={owner}&character_id={}&status=active&public_reason=Legacy&moderator_notes=&effective_at=1794000000&expires_at=1894000000",
+            Uuid::now_v7()
+        );
+        assert_eq!(
+            staff_post(
+                app.clone(),
+                &host,
+                &cookie,
+                &csrf,
+                "moderation/enforcement",
+                Uuid::now_v7(),
+                &form
+            )
+            .await?,
+            StatusCode::NOT_FOUND
+        );
+    }
     if scenario == Some("locks") {
         let path = schema.clone();
         let concurrent_pool = sqlx::postgres::PgPoolOptions::new().max_connections(8)
