@@ -163,35 +163,40 @@ fn review_path(uri: &OriginalUri) -> &'static str {
 
 // The list, detail and locked write all use the same evidence projection. The
 // digest covers the displayed facts and the generations of mutable records.
-// Native delivery can lose its lease after committing the wallet-linked payout.
+// Either delivery can lose its lease after committing a disposition. Include
+// the expired legacy lease in the digest only when it adds unresolved evidence,
+// preserving existing review versions for all other legacy rows.
 pub(in crate::commerce) const PAYMENTS: &str = "
-    WITH candidates AS MATERIALIZED (
+    WITH refund_jobs AS NOT MATERIALIZED (
+        SELECT job.*, (job.state='dead' OR (job.state='running' AND job.attempts>=job.max_attempts
+                                          AND job.leased_until<=statement_timestamp())) AS exhausted
+        FROM outbox job
+        WHERE job.kind IN ('commerce.refund','payments.coin_refund')
+    ), candidates AS MATERIALIZED (
         SELECT payment_intent_id AS intent_id
         FROM coin_purchase_orders
         WHERE $3 AND review_required AND payment_intent_id IS NOT NULL
         UNION
         SELECT f.intent_id
-        FROM outbox job
+        FROM refund_jobs job
         JOIN commerce_refunds f
           ON f.intent_id=CASE WHEN pg_input_is_valid(job.idempotency_key,'uuid')
                              THEN job.idempotency_key::uuid END
          AND job.idempotency_key=f.intent_id::text AND job.payload->>'operation'=f.operation_id::text
-        WHERE $3 AND job.kind='commerce.refund' AND job.state='dead'
+        WHERE $3 AND job.kind='commerce.refund' AND job.exhausted
         UNION
         SELECT o.payment_intent_id
-        FROM outbox job JOIN coin_purchase_orders o
+        FROM refund_jobs job JOIN coin_purchase_orders o
           ON o.id::text=job.idempotency_key AND job.payload->>'order'=o.id::text
          AND job.payload->>'intent'=o.payment_intent_id::text
-        WHERE $3 AND job.kind='payments.coin_refund'
-          AND (job.state='dead' OR (job.state='running' AND job.attempts>=job.max_attempts
-                                   AND job.leased_until<=statement_timestamp()))
+        WHERE $3 AND job.kind='payments.coin_refund' AND job.exhausted
     )
     SELECT p.id,p.account_id,p.provider,p.currency,p.amount,p.state,o.exponent,
         evidence.refund_settled,evidence.refund_refused,payout.paid_minor AS refund_paid_minor,
         to_char(p.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS') AS updated_at,
         version.observed AS review_version,
         COALESCE(f.state, CASE WHEN o.code='COIN_ORDER_REFUND_QUEUED' THEN 'pending' END) AS refund_state,
-        (native.exhausted OR job.state IS NOT DISTINCT FROM 'dead') AS refund_exhausted,
+        (native.exhausted OR legacy.exhausted) AS refund_exhausted,
         COALESCE(coin_job.attempts, job.attempts) AS refund_attempts,
         evidence.refund_requested,evidence.credited,
         r.kind AS reversal_kind, r.outcome AS reversal_outcome, h.account_id IS NOT NULL AS purchase_hold,
@@ -208,7 +213,7 @@ pub(in crate::commerce) const PAYMENTS: &str = "
     ) p
     LEFT JOIN commerce_refunds f ON f.intent_id=p.id
     LEFT JOIN commerce_operations refund ON refund.id=f.operation_id
-    LEFT JOIN outbox job ON job.kind='commerce.refund' AND job.idempotency_key=p.id::text AND job.payload->>'operation'=f.operation_id::text
+    LEFT JOIN refund_jobs job ON job.kind='commerce.refund' AND job.idempotency_key=p.id::text AND job.payload->>'operation'=f.operation_id::text
     LEFT JOIN coin_purchase_orders o ON o.payment_intent_id=p.id
     LEFT JOIN LATERAL (
         SELECT w.id AS request_id,a.coins
@@ -217,7 +222,7 @@ pub(in crate::commerce) const PAYMENTS: &str = "
           AND w.account_id=o.payer_account_id AND w.account_id=p.account_id AND w.amount=-a.coins
         LIMIT 1
     ) booking ON true
-    LEFT JOIN outbox coin_job ON coin_job.kind='payments.coin_refund' AND coin_job.idempotency_key=o.id::text
+    LEFT JOIN refund_jobs coin_job ON coin_job.kind='payments.coin_refund' AND coin_job.idempotency_key=o.id::text
         AND coin_job.payload->>'order'=o.id::text AND coin_job.payload->>'intent'=p.id::text
         AND coin_job.payload->>'request_id'=booking.request_id::text AND coin_job.payload->'coins'=to_jsonb(booking.coins)
     LEFT JOIN LATERAL (
@@ -229,9 +234,7 @@ pub(in crate::commerce) const PAYMENTS: &str = "
         ORDER BY created_at,id LIMIT 1
     ) payout ON true
     CROSS JOIN LATERAL (
-        SELECT payout.id IS NULL AND COALESCE(coin_job.state='dead'
-            OR (coin_job.state='running' AND coin_job.attempts>=coin_job.max_attempts
-                AND coin_job.leased_until<=statement_timestamp()),false) AS exhausted
+        SELECT payout.id IS NULL AND COALESCE(coin_job.exhausted,false) AS exhausted
     ) native
     LEFT JOIN coin_purchase_reversals r ON r.order_id=o.id
     LEFT JOIN coin_purchase_holds h ON h.account_id=p.account_id
@@ -259,6 +262,10 @@ pub(in crate::commerce) const PAYMENTS: &str = "
             EXISTS(SELECT 1 FROM wallet_operations WHERE id=p.id AND kind='top_up') AS credited
     ) evidence
     CROSS JOIN LATERAL (
+        SELECT COALESCE(job.exhausted,false) AND f.provider_reference IS NULL
+            AND NOT evidence.refund_settled AND NOT evidence.refund_refused AS exhausted
+    ) legacy
+    CROSS JOIN LATERAL (
         SELECT encode(sha256(convert_to((jsonb_build_array(
             p.id,p.account_id,p.provider,p.currency,p.amount,p.state,
             extract(epoch FROM p.updated_at),o.id,o.revision,o.exponent,o.review_required,o.code,
@@ -271,7 +278,9 @@ pub(in crate::commerce) const PAYMENTS: &str = "
         ) || CASE WHEN booking.request_id IS NULL THEN '[]'::jsonb ELSE jsonb_build_array(
             booking.request_id,booking.coins,payout.id,payout.action,payout.paid_minor,
             coin_job.max_attempts,extract(epoch FROM coin_job.leased_until),native.exhausted
-        ) END)::text,'UTF8')),'hex') AS observed
+        ) END || CASE WHEN legacy.exhausted AND job.state='running'
+                 THEN jsonb_build_array('expired_commerce_refund_lease') ELSE '[]'::jsonb END
+        )::text,'UTF8')),'hex') AS observed
     ) version
     LEFT JOIN LATERAL (
         SELECT updated_at,result->>'review_version' AS observed FROM commerce_operations
@@ -279,7 +288,7 @@ pub(in crate::commerce) const PAYMENTS: &str = "
         ORDER BY updated_at DESC,id DESC LIMIT 1
     ) review ON true
     CROSS JOIN LATERAL (
-        SELECT (COALESCE(o.review_required,false) OR job.state IS NOT DISTINCT FROM 'dead'
+        SELECT (COALESCE(o.review_required,false) OR legacy.exhausted
             OR native.exhausted)
             AND review.observed IS DISTINCT FROM version.observed AS pending
     ) needs_review
