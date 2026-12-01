@@ -92,7 +92,9 @@ fn configured_service(pool: sqlx::PgPool) -> Option<Credentials> {
 
 #[path = "staff_confirmation_http.rs"]
 mod staff_confirmation_http;
-pub use staff_confirmation_http::routes as staff_confirmation_routes;
+pub use staff_confirmation_http::{
+    enforcement_routes as enforcement_confirmation_routes, routes as staff_confirmation_routes,
+};
 
 /// Supply the real T16/T21 revoker at composition once those modules are integrated.
 pub fn router(service: Credentials) -> Router {
@@ -316,6 +318,12 @@ fn sudo_target(
     ) {
         return Ok((SudoReturn::StaffRoles, "", None));
     }
+    if matches!(
+        uri.path(),
+        "/en/admin/moderation/enforcement/confirm" | "/pl/admin/moderation/enforcement/confirm"
+    ) {
+        return Ok((SudoReturn::StaffEnforcement, "", None));
+    }
     if ExportConfig::configured().enabled && uri.query() == Some(EXPORT_REAUTH_QUERY) {
         return Ok((SudoReturn::Export, "?continue=account-export", None));
     }
@@ -465,10 +473,10 @@ async fn sudo(
         tx.rollback()
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let mut path = if matches!(return_to, SudoReturn::StaffRoles) && query.is_empty() {
-            "admin/roles/confirm".into()
-        } else {
-            format!("account/sudo{query}")
+        let mut path = match (return_to, query) {
+            (SudoReturn::StaffRoles, "") => "admin/roles/confirm".into(),
+            (SudoReturn::StaffEnforcement, "") => "admin/moderation/enforcement/confirm".into(),
+            _ => format!("account/sudo{query}"),
         };
         if let Some(before) = before {
             path.push_str(&format!("&before={before}"));

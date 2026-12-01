@@ -7,6 +7,7 @@ body = Message
 status = Status
 public_outcome = Public outcome
 moderator_notes = Private moderator notes
+clear_moderator_notes = Clear private moderator notes
 appeal_status = Appeal status
 appeal_outcome = Public appeal outcome
 reply = Add reply or note

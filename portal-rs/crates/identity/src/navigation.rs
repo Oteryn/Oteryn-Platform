@@ -197,6 +197,8 @@ pub enum SudoReturn {
     NativeDevices,
     #[serde(rename = "roles")]
     StaffRoles,
+    #[serde(skip)]
+    StaffEnforcement,
 }
 
 impl SudoReturn {
@@ -207,6 +209,7 @@ impl SudoReturn {
             Self::Closure => "account/privacy/delete",
             Self::NativeDevices => "account/security/native-devices",
             Self::StaffRoles => return "/admin/roles".into(),
+            Self::StaffEnforcement => return "/admin/moderation/enforcement/create".into(),
         };
         format!("/{lang}/{path}")
     }
@@ -218,14 +221,16 @@ impl SudoReturn {
             Self::Closure => "?return_to=closure",
             Self::NativeDevices => "?return_to=native-devices",
             Self::StaffRoles => "?return_to=roles",
+            Self::StaffEnforcement => "",
         }
     }
 
     pub fn sudo_path(self, lang: &str) -> String {
-        if matches!(self, Self::StaffRoles) {
-            return format!("/{lang}/admin/roles/confirm");
+        match self {
+            Self::StaffRoles => format!("/{lang}/admin/roles/confirm"),
+            Self::StaffEnforcement => format!("/{lang}/admin/moderation/enforcement/confirm"),
+            _ => format!("/{lang}/account/sudo{}", self.query()),
         }
-        format!("/{lang}/account/sudo{}", self.query())
     }
 }
 

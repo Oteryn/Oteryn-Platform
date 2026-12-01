@@ -434,7 +434,8 @@ impl Reports {
             return Err(StaffError::Conflict);
         }
         command.transition(&before.status)?;
-        let (status, public_outcome, moderator_notes, linked) = match command {
+        let (status, public_outcome, moderator_notes, clear_moderator_notes, linked) = match command
+        {
             Command::VerifyReportTarget { target } => {
                 if before.report_type != "player"
                     || before
@@ -475,16 +476,24 @@ impl Reports {
                 status,
                 public_outcome,
                 moderator_notes,
+                clear_moderator_notes,
             } => (
                 status.as_str(),
                 public_outcome.as_str(),
-                Some(moderator_notes.as_str()),
+                Some(moderator_notes.trim()).filter(|notes| !notes.is_empty()),
+                *clear_moderator_notes,
                 None,
             ),
             Command::LinkSanction {
                 sanction,
                 public_outcome,
-            } => ("actioned", public_outcome.as_str(), None, Some(*sanction)),
+            } => (
+                "actioned",
+                public_outcome.as_str(),
+                None,
+                false,
+                Some(*sanction),
+            ),
             _ => return Err(StaffError::Invalid),
         };
         if let Some(sanction) = linked {
@@ -508,15 +517,17 @@ impl Reports {
             "UPDATE atlas_map_reports SET
                 status=CASE $2 WHEN 'actioned' THEN 'resolved' WHEN 'rejected' THEN 'rejected' ELSE status END,
                 moderation_phase=CASE WHEN $2 IN ('reviewing','closed') THEN $2 END,
-                public_outcome=nullif(btrim($3),''),moderator_notes=nullif(btrim($4),''),assigned_to=$5,lock_version=lock_version+1,
+                public_outcome=nullif(btrim($3),''),
+                moderator_notes=CASE WHEN $6 THEN NULL ELSE coalesce($4,moderator_notes) END,
+                assigned_to=$5,lock_version=lock_version+1,
                 processed_at=CASE WHEN $2 IN ('actioned','rejected','closed') THEN clock_timestamp() ELSE processed_at END,
                 updated_at=clock_timestamp()
               WHERE id=$1"
         } else {
             "UPDATE player_reports SET
                 status=$2,public_outcome=nullif(btrim($3),''),
-                moderator_notes=CASE WHEN $4::text IS NULL THEN moderator_notes ELSE nullif(btrim($4),'') END,
-                assigned_to=$5,sanction_id=coalesce($6,sanction_id),lock_version=lock_version+1,
+                moderator_notes=CASE WHEN $6 THEN NULL ELSE coalesce($4,moderator_notes) END,
+                assigned_to=$5,sanction_id=coalesce($7,sanction_id),lock_version=lock_version+1,
                 processed_at=CASE WHEN $2 IN ('actioned','rejected','closed') THEN clock_timestamp() ELSE processed_at END,
                 updated_at=clock_timestamp()
               WHERE id=$1"
@@ -526,7 +537,8 @@ impl Reports {
             .bind(status)
             .bind(public_outcome)
             .bind(moderator_notes)
-            .bind(actor);
+            .bind(actor)
+            .bind(clear_moderator_notes);
         let query = if report_type == "atlas" {
             query
         } else {

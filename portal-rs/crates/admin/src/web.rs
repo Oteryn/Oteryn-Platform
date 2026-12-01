@@ -263,6 +263,32 @@ pub fn configured_guard_from(
     configured_guard_with_permissions(routes, pool, &[permission], lookup)
 }
 
+/// Guard the staff password confirmation with the permissions required for Support issuance.
+pub fn configured_enforcement_confirmation_guard(
+    routes: Router,
+    pool: PgPool,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    let identity = PortalIdentity::configured(pool.clone());
+    let auth = Authorizer::new(pool.clone(), identity.clone()).with_game_flags(
+        crate::rbac::GamePermissionFlags {
+            enabled: true,
+            deploy: false,
+        },
+    );
+    Ok(guarded_with_authorizer(
+        routes,
+        pool,
+        PanelConfig::configured()?,
+        identity,
+        auth,
+        &[
+            Permission::ManageSupportEnforcement,
+            Permission::GameSanctionRead,
+            Permission::GameSanctionEnforce,
+        ],
+    ))
+}
+
 /// Bound the preliminary session check for a native media form. The normal
 /// staff guard still validates the full CSRF token and audits rejected writes.
 #[derive(Clone)]

@@ -256,6 +256,10 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 oteryn_support::sanctions::enforcement::Profiles::default()
             };
+            let character_enforcement_available = enforcement_profiles
+                .enabled(oteryn_support::sanctions::enforcement::Profile::Mute)
+                || enforcement_profiles
+                    .enabled(oteryn_support::sanctions::enforcement::Profile::Jail);
             let catalog_db = db.clone();
             let catalog_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let refresh_ready = catalog_ready.clone();
@@ -335,6 +339,16 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 app
             };
+            let app = if character_enforcement_available {
+                app.merge(
+                    oteryn_admin::web::configured_enforcement_confirmation_guard(
+                        credentials_http::enforcement_confirmation_routes(db.clone()),
+                        db.clone(),
+                    )?,
+                )
+            } else {
+                app
+            };
             let app = app.merge(oteryn_admin::staff_invites::router(
                 db.clone(),
                 registration_delivery::staff_invite_key(&db),
@@ -346,11 +360,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_admin::console::access::configured_router(
                 db.clone(),
             )?);
-            let app = if enforcement_profiles
-                .enabled(oteryn_support::sanctions::enforcement::Profile::Mute)
-                || enforcement_profiles
-                    .enabled(oteryn_support::sanctions::enforcement::Profile::Jail)
-            {
+            let app = if character_enforcement_available {
                 let enforcement = oteryn_support::sanctions::enforcement::configured_browser(
                     db.clone(),
                     enforcement_profiles,

@@ -272,7 +272,18 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
             identity.clone(),
             identity,
         ))
-        .merge(crate::login_http::configured_router(pool.clone()));
+        .merge(crate::login_http::configured_router(pool.clone()))
+        .merge(oteryn_admin::web::configured_guard(
+            crate::credentials_http::staff_confirmation_routes(pool.clone()),
+            pool.clone(),
+            oteryn_admin::rbac::Permission::GrantRoles,
+        )?)
+        .merge(
+            oteryn_admin::web::configured_enforcement_confirmation_guard(
+                crate::credentials_http::enforcement_confirmation_routes(pool.clone()),
+                pool.clone(),
+            )?,
+        );
     let app = crate::mfa_http::configured(app, pool.clone(), None)?;
     let app = app.layer(middleware::from_fn_with_state(
         Shell {
@@ -303,7 +314,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         .clone()
         .oneshot(
             browser_request("/admin", STAFF)
-                .header(header::COOKIE, cookie)
+                .header(header::COOKIE, &cookie)
                 .body(Body::empty())?,
         )
         .await?;
@@ -346,6 +357,89 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
                 .oneshot(browser_request(path, host).body(Body::empty())?)
                 .await?;
             assert_eq!(response.status(), status, "{host}{path}");
+        }
+    }
+    let path = "/en/admin/moderation/enforcement/confirm";
+    let get = |path: &str, host| {
+        browser_request(path, host)
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+    };
+    assert_eq!(
+        app.clone().oneshot(get(path, STAFF)?).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("DELETE FROM account_roles WHERE account_id=$1")
+        .bind(account)
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id)
+                   SELECT $1,id FROM roles WHERE key IN ('moderator','game_master_senior')",
+    )
+    .bind(account)
+    .execute(pool)
+    .await?;
+    assert_eq!(
+        app.clone()
+            .oneshot(get("/en/admin/roles/confirm", STAFF)?)
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.clone().oneshot(get(path, PUBLIC)?).await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    let page = app.clone().oneshot(get(path, STAFF)?).await?;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(page.into_body(), 128 * 1024).await?.to_vec())?;
+    let csrf = csrf_token(&html)?;
+    for (token, password, status, destination) in [
+        ("invalid", "test+password", StatusCode::FORBIDDEN, None),
+        (csrf, "wrong", StatusCode::FOUND, Some(path)),
+        (
+            csrf,
+            "test+password",
+            StatusCode::FOUND,
+            Some("/admin/moderation/enforcement/create"),
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                browser_request(path, STAFF)
+                    .method(Method::POST)
+                    .header(header::COOKIE, &cookie)
+                    .header(header::ORIGIN, format!("https://{STAFF}"))
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "_csrf={token}&current_password={password}"
+                    )))?,
+            )
+            .await?;
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|value| value.to_str().ok()),
+            destination
+        );
+        if password == "test+password" && token == csrf {
+            let rotated = session_cookie(&response)?;
+            assert_ne!(rotated, cookie);
+            let raw = rotated.split_once('=').ok_or("invalid session cookie")?.1;
+            assert!(
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT 1 FROM web_sessions
+                 WHERE id_hash=$1 AND account_id=$2 AND sudo_until>clock_timestamp())"
+                )
+                .bind(oteryn_identity::mfa::digest(raw))
+                .bind(account)
+                .fetch_one(pool)
+                .await?
+            );
         }
     }
     db.close().await?;

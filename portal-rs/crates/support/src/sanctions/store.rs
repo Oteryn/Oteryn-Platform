@@ -665,6 +665,7 @@ impl Service {
         let before = current.as_ref().map_or(Value::Null, |row| {
             json!({
                 "status":row.status,"lock_version":version,"sanction_version":row.lock_version,
+                "appeal_status":workflow.as_ref().map(|w|w.0.as_str()),
                 "appeal_version":workflow.as_ref().map(|w|w.1),"category":row.category,
                 "effective_at_ms":row.effective_at_ms,"expires_at_ms":row.expires_at_ms
             })

@@ -144,17 +144,26 @@ pub(crate) fn configured_support_router_from(
     compose_support_router(pool, origin, lookup, None)
 }
 
-fn compose_support_router(
+pub(super) fn compose_support_router(
     pool: PgPool,
     origin: &str,
     lookup: &dyn Fn(&str) -> Option<String>,
     profiles: Option<crate::sanctions::enforcement::Profiles>,
 ) -> std::result::Result<axum::Router, Box<dyn std::error::Error>> {
     let mut staff = StaffSupport::configured_from(pool.clone(), lookup)?;
-    staff.issuer = profiles.map(|profiles| crate::sanctions::enforcement::StaffIssuer {
-        pool: pool.clone(),
-        profiles,
-    });
+    let policy_revision = lookup("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION")
+        .and_then(|raw| raw.parse::<i64>().ok())
+        .filter(|revision| *revision > 0);
+    if let (Some(profiles), Some(policy_revision), Some(notifications)) =
+        (profiles, policy_revision, staff.notifications.clone())
+    {
+        staff.issuer = Some(crate::sanctions::enforcement::StaffIssuer {
+            pool: pool.clone(),
+            profiles,
+            policy_revision,
+            notifications,
+        });
+    }
     let submissions = staff.available(Area::Enforcement).is_ok()
         && oteryn_identity::mfa::challenge_enabled(lookup)
         && oteryn_identity::mfa::Mfa::configured_from(pool.clone(), lookup).is_ok();
@@ -163,6 +172,10 @@ fn compose_support_router(
 }
 
 impl Backend for StaffSupport {
+    fn legacy_character_creation_available(&self) -> bool {
+        false
+    }
+
     fn game_sanction_issuer(&self) -> Option<&dyn GameSanctionIssuer> {
         self.issuer
             .as_ref()

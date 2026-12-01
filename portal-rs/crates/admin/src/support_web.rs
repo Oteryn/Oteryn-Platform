@@ -496,10 +496,10 @@ async fn appeal_queue<A: AccountStateReader, B: Backend>(
         return status(Error::Invalid, lang);
     }
     let rows = sqlx::query_as::<_, QueueAppeal>(
-        "SELECT a.sanction_id AS id, s.public_reason AS title, a.status
-         FROM support_appeal_workflows a
-         JOIN sanctions s ON s.id=a.sanction_id AND s.account_id=a.owner_id
-         WHERE a.status IN ('requested','reviewing') AND s.status<>'pending'
+        "SELECT s.id, s.public_reason AS title, a.status
+         FROM support_staff_sanction_queue s
+         JOIN support_appeal_workflows a ON a.sanction_id=s.id AND a.owner_id=s.account_id
+         WHERE s.appeal_status IN ('requested','reviewing') AND s.status<>'pending'
          ORDER BY a.created_at DESC, a.sanction_id DESC
          LIMIT $1 OFFSET $2",
     )
@@ -638,7 +638,8 @@ async fn create_page<A: AccountStateReader, B: Backend>(
         headers,
         RecordView {
             create: true,
-            character_enabled: config.character_enabled,
+            character_enabled: config.character_enabled
+                && s.backend.legacy_character_creation_available(),
             ..Default::default()
         },
         s.game_profiles(),
@@ -880,7 +881,7 @@ async fn render_record(
                     "revoked" => &["revoked"],
                     _ => &["active", "expired", "revoked"],
                 },
-                ("appeal_status", _) => &["accepted", "rejected"],
+                ("appeal_status", _) => &["reviewing", "accepted", "rejected"],
                 ("category", _) => &["warning", "restriction", "suspension"],
                 ("profile", _) => &["MUTE", "JAIL"],
                 _ => &[],
@@ -966,6 +967,12 @@ async fn render_record(
                 body.push_str("</select></label></p>");
             }
         }
+        if *action == "moderate" {
+            body.push_str(&format!(
+                "<p><label><input type=\"checkbox\" name=\"clear_moderator_notes\" value=\"true\">{}</label></p>",
+                text(lang, "clear_moderator_notes")
+            ));
+        }
         if *action == "reply" {
             body.push_str(&format!("<p><label><input type=\"checkbox\" name=\"internal\" value=\"true\">{}</label></p>",text(lang,"internal")));
         }
@@ -1003,7 +1010,7 @@ async fn render_record(
     ext = "html",
     source = r#"
 <h3>{{ self.t("issue_game_sanction") }}</h3>
-<p><a href="/{{ lang }}/account/sudo">{{ self.t("password-confirmation") }}</a></p>
+<p><a href="{{ self.confirmation_path() }}">{{ self.t("password-confirmation") }}</a></p>
 <form method="post" action="{{ path }}/{{ request_key }}" class="op-stack">
   <input type="hidden" name="_csrf" value="{{ csrf }}">
   <input type="hidden" name="lock_version" value="{{ version }}">
@@ -1036,6 +1043,10 @@ struct GameSanctionForm<'a> {
 }
 
 impl GameSanctionForm<'_> {
+    fn confirmation_path(&self) -> String {
+        oteryn_identity::navigation::SudoReturn::StaffEnforcement.sudo_path(self.lang)
+    }
+
     fn t(&self, key: &str) -> String {
         text(self.lang, key)
     }
@@ -1123,7 +1134,9 @@ async fn change<A: AccountStateReader, B: Backend>(
     if input.command.area() != area {
         return status(Error::Invalid, lang);
     }
-    if !character_enabled && matches!(input.command, Command::CharacterSanction { .. }) {
+    if let Command::CharacterSanction { create, .. } = input.command
+        && (!character_enabled || (create && !s.backend.legacy_character_creation_available()))
+    {
         return status(Error::NotFound, lang);
     }
     let reason = match input.reason() {

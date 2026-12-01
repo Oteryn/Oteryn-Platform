@@ -7,6 +7,7 @@ body = Wiadomość
 status = Status
 public_outcome = Publiczny wynik
 moderator_notes = Prywatne notatki moderatora
+clear_moderator_notes = Wyczyść prywatne notatki moderatora
 appeal_status = Status odwołania
 appeal_outcome = Publiczny wynik odwołania
 reply = Dodaj odpowiedź lub notatkę

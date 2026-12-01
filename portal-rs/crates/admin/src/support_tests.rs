@@ -31,6 +31,7 @@ fn transitions_success_refusal_and_bad_input() {
         status: "actioned".into(),
         public_outcome: "Reviewed".into(),
         moderator_notes: "private".into(),
+        clear_moderator_notes: false,
     };
     assert_eq!(report.transition("submitted"), Ok(()));
     assert_eq!(report.transition("closed"), Err(Error::Conflict));
@@ -38,6 +39,7 @@ fn transitions_success_refusal_and_bad_input() {
         status: "rejected".into(),
         public_outcome: String::new(),
         moderator_notes: String::new(),
+        clear_moderator_notes: false,
     };
     assert_eq!(missing.validate(), Err(Error::Invalid));
     for moderator_notes in ["", " \t\n"] {
@@ -46,9 +48,10 @@ fn transitions_success_refusal_and_bad_input() {
                 status: "reviewing".into(),
                 public_outcome: String::new(),
                 moderator_notes: moderator_notes.into(),
+                clear_moderator_notes: false,
             }
             .validate(),
-            Err(Error::Invalid)
+            Ok(())
         );
     }
     assert_eq!(
@@ -56,6 +59,7 @@ fn transitions_success_refusal_and_bad_input() {
             status: "reviewing".into(),
             public_outcome: String::new(),
             moderator_notes: "Reviewing the report evidence".into(),
+            clear_moderator_notes: false,
         }
         .validate(),
         Ok(())
