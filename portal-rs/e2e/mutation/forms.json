@@ -4458,6 +4458,7 @@
       "actionVariants": [],
       "fields": [
         "_csrf",
+        "sanction_version",
         "version",
         "message"
       ],
