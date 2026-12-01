@@ -17,6 +17,7 @@ fn challenge_links_localized_retry_guidance_to_the_code_field() -> Result<(), as
             recovery_notice: String::new(),
             passkeys_enabled: false,
             recovery_enabled: false,
+            retry_recovery: false,
             secret: String::new(),
             codes: vec![],
             devices: vec![],
@@ -59,6 +60,315 @@ async fn grant_write_failure_withholds_login() -> Result<(), Box<dyn std::error:
     db.close().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn recovery_delivery_requires_both_mfa_and_login_flags()
+-> Result<(), Box<dyn std::error::Error>> {
+    let pool = oteryn_db::lazy_pool("postgres://localhost/unused")?;
+    for disabled in ["OTERYN_ACCOUNT_MFA", "OTERYN_ACCOUNT_LOGIN"] {
+        let app = configured_with(
+            Router::new().route("/{language}/login", get(|| async { "login" })),
+            pool.clone(),
+            None,
+            &|key| (key != disabled).then(|| "true".into()),
+        )?;
+        for language in ["en", "pl"] {
+            let login = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::get(format!("/{language}/login"))
+                        .body(axum::body::Body::empty())?,
+                )
+                .await?;
+            assert_eq!(login.status(), StatusCode::OK);
+            assert_eq!(
+                axum::body::to_bytes(login.into_body(), 1024)
+                    .await?
+                    .as_ref(),
+                b"login"
+            );
+            for method in ["GET", "POST"] {
+                let challenge = app
+                    .clone()
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method(method)
+                            .uri(format!("/{language}{CHALLENGE_PATH}"))
+                            .body(axum::body::Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(challenge.status(), StatusCode::NOT_FOUND);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_recovery_login_rolls_back_and_retries_delivery()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axum::{body::Body, http::Request};
+    use oteryn_identity::mfa::digest;
+    use oteryn_identity::sessions::{Actor, Outcome, Revocation, Sessions, staff_sessions};
+
+    for locale in ["en", "pl"] {
+        let db = database::Database::open()
+            .await?
+            .ok_or("PostgreSQL required")?;
+        let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+        let id: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+             VALUES('recovery@example.test',$1,'active',$2,now()) RETURNING id",
+        )
+        .bind(oteryn_identity::password::hash("test password")?)
+        .bind(locale)
+        .fetch_one(&db.pool)
+        .await?;
+        let enrollment = mfa.enroll(id, "test password").await?.ok_or("enrollment")?;
+        let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
+        let totp = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?;
+        let codes = mfa
+            .confirm(id, "test password", &totp.generate_current()?)
+            .await?
+            .ok_or("confirm")?;
+        let code = &codes[0];
+        sqlx::query("DELETE FROM account_recovery_codes WHERE account_id=$1 AND code_hash<>$2")
+            .bind(id)
+            .bind(digest(code))
+            .execute(&db.pool)
+            .await?;
+
+        let app = || {
+            let mut layer = SessionLayer::new(db.pool.clone());
+            layer.csrf.trusted_origins = vec!["https://portal.example.test".into()];
+            compose(
+                Router::new(),
+                db.pool.clone(),
+                Mfa::new(db.pool.clone(), [7; 32]),
+                layer,
+                false,
+            )
+        };
+        let cookie = |headers: &HeaderMap, name: &str| -> Option<String> {
+            headers
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .filter(|v| !v.contains("Max-Age=0"))
+                .filter_map(|v| v.split(';').next())
+                .find(|v| v.split_once('=').is_some_and(|(key, _)| key == name))
+                .map(str::to_owned)
+        };
+        async fn csrf(response: Response) -> Result<String, Box<dyn std::error::Error>> {
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = String::from_utf8(
+                axum::body::to_bytes(response.into_body(), 65536)
+                    .await?
+                    .to_vec(),
+            )?;
+            Ok(body
+                .split("name=\"_csrf\" value=\"")
+                .nth(1)
+                .and_then(|v| v.split('"').next())
+                .ok_or("csrf")?
+                .to_owned())
+        }
+        let post = |path: &str, cookie: &str, payload: String| {
+            Request::post(format!("/{locale}{path}"))
+                .header(header::COOKIE, cookie)
+                .header(header::ORIGIN, "https://portal.example.test")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1234))))
+                .body(Body::from(payload))
+        };
+        let start =
+            |app: Router| async move {
+                let login = app
+                    .clone()
+                    .oneshot(Request::get(format!("/{locale}/login")).body(Body::empty())?)
+                    .await?;
+                let anonymous =
+                    cookie(login.headers(), session::COOKIE_NAME).ok_or("anonymous cookie")?;
+                let csrf_token = csrf(login).await?;
+                let challenge = app.clone().oneshot(post("/login", &anonymous, format!(
+                "_csrf={csrf_token}&email=recovery%40example.test&password=test+password"
+            ))?).await?;
+                assert_eq!(
+                    challenge
+                        .headers()
+                        .get(header::LOCATION)
+                        .ok_or("challenge location")?,
+                    &format!("/{locale}{CHALLENGE_PATH}")
+                );
+                let browser =
+                    cookie(challenge.headers(), session::COOKIE_NAME).ok_or("challenge cookie")?;
+                let form = app
+                    .oneshot(
+                        Request::get(format!("/{locale}{CHALLENGE_PATH}"))
+                            .header(header::COOKIE, &browser)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                Ok::<_, Box<dyn std::error::Error>>((browser, csrf(form).await?))
+            };
+        let (browser, proof) = start(app()).await?;
+        let submit = |browser: &str, proof: &str, code: &str| {
+            post(
+                CHALLENGE_PATH,
+                browser,
+                format!("_csrf={proof}&code={code}&remember=yes"),
+            )
+        };
+        let remaining = || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM account_recovery_codes WHERE account_id=$1",
+            )
+            .bind(id)
+            .fetch_one(&db.pool)
+        };
+        sqlx::query("ALTER TABLE security_events ADD CONSTRAINT refuse_login CHECK (kind <> 'login_succeeded')")
+            .execute(&db.pool).await?;
+        let failed = app().oneshot(submit(&browser, &proof, code)?).await?;
+        assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(cookie(failed.headers(), session::COOKIE_NAME).is_none());
+        assert_eq!(
+            remaining().await?,
+            1,
+            "login failure must retain the last recovery code"
+        );
+        sqlx::query("ALTER TABLE security_events DROP CONSTRAINT refuse_login")
+            .execute(&db.pool)
+            .await?;
+
+        let lost = app().oneshot(submit(&browser, &proof, code)?).await?;
+        assert_eq!(lost.status(), StatusCode::FOUND);
+        let authenticated =
+            cookie(lost.headers(), session::COOKIE_NAME).ok_or("authenticated cookie")?;
+        let trusted = cookie(lost.headers(), TRUSTED).ok_or("trusted cookie")?;
+        assert_ne!(authenticated, browser);
+        assert_eq!(remaining().await?, 0);
+        drop(lost);
+
+        let anonymous = app()
+            .oneshot(
+                Request::get(format!("/{locale}/mfa"))
+                    .header(header::COOKIE, &browser)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(
+            anonymous
+                .headers()
+                .get(header::LOCATION)
+                .ok_or("login redirect")?,
+            &format!("/{locale}/login")
+        );
+        let retry_page = app()
+            .oneshot(
+                Request::get(format!("/{locale}{CHALLENGE_PATH}"))
+                    .header(header::COOKIE, &browser)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(retry_page.status(), StatusCode::OK);
+        let retry_page = String::from_utf8(
+            axum::body::to_bytes(retry_page.into_body(), 65536)
+                .await?
+                .to_vec(),
+        )?;
+        assert!(retry_page.contains(&format!("name=\"_csrf\" value=\"{proof}\"")));
+        assert!(!retry_page.contains("/mfa/email"));
+        assert!(!retry_page.contains("name=\"remember\""));
+
+        let (other, other_proof) = start(app()).await?;
+        for (response, status) in [
+            (
+                app().oneshot(submit(&browser, &other_proof, code)?).await?,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                app().oneshot(submit(&other, &other_proof, code)?).await?,
+                StatusCode::FOUND,
+            ),
+            (
+                app()
+                    .oneshot(submit(&browser, &proof, &"f".repeat(64))?)
+                    .await?,
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            assert_eq!(response.status(), status);
+            assert!(cookie(response.headers(), session::COOKIE_NAME).is_none());
+            assert!(cookie(response.headers(), TRUSTED).is_none());
+        }
+        let recovered = app()
+            .oneshot(submit(&browser, &proof, &code.to_ascii_uppercase())?)
+            .await?;
+        assert_eq!(recovered.status(), StatusCode::FOUND);
+        assert_eq!(
+            cookie(recovered.headers(), session::COOKIE_NAME),
+            Some(authenticated.clone())
+        );
+        assert_eq!(cookie(recovered.headers(), TRUSTED), Some(trusted));
+        let settings = app()
+            .oneshot(
+                Request::get(format!("/{locale}/mfa"))
+                    .header(header::COOKIE, &authenticated)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(settings.status(), StatusCode::OK);
+        let settings = String::from_utf8(
+            axum::body::to_bytes(settings.into_body(), 65536)
+                .await?
+                .to_vec(),
+        )?;
+        assert!(settings.contains("<span data-recovery-count>0</span>"));
+        let events: (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM web_sessions WHERE account_id=$1),
+                    (SELECT count(*) FROM security_events WHERE account_id=$1 AND kind='login_succeeded'),
+                    (SELECT count(*) FROM audit_log WHERE actor=$1 AND action='mfa.login.recovery'),
+                    (SELECT count(*) FROM email_outbox WHERE account_id=$1 AND category='security')",
+        ).bind(id).fetch_one(&db.pool).await?;
+        assert_eq!(events, (1, 1, 1, 1));
+        let sessions = Sessions {
+            pool: db.pool.clone(),
+        };
+        let actor = Actor {
+            account: id,
+            hash: digest(
+                authenticated
+                    .split_once('=')
+                    .ok_or("session cookie value")?
+                    .1,
+            ),
+        };
+        let (active, history) = sessions.list(&actor).await.map_err(|err| err.to_string())?;
+        assert_eq!(active.len(), 1);
+        assert!(active[0].current);
+        assert_eq!(history.len(), 1);
+        assert_eq!(staff_sessions(&db.pool, id).await?.len(), 1);
+        assert_eq!(
+            sessions
+                .revoke(&actor, Revocation::All)
+                .await
+                .map_err(|err| err.to_string())?,
+            Outcome::SignedOut
+        );
+        let mut replay = submit(&browser, &proof, code)?;
+        replay
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 2], 1234))));
+        let revoked = app().oneshot(replay).await?;
+        assert_eq!(revoked.status(), StatusCode::FORBIDDEN);
+        assert!(cookie(revoked.headers(), session::COOKIE_NAME).is_none());
+        assert!(cookie(revoked.headers(), TRUSTED).is_none());
+        assert_eq!(remaining().await?, 0);
+        db.close().await?;
+    }
+    Ok(())
+}
+
 async fn browser_flow(
     db: &database::Database,
     reject_grant: bool,

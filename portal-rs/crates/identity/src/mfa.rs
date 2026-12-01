@@ -11,6 +11,10 @@ use subtle::ConstantTimeEq;
 use totp_rs::{Algorithm, TOTP};
 use uuid::Uuid;
 
+#[path = "mfa_recovery_login.rs"]
+mod recovery_login;
+pub use recovery_login::{BrowserChallenge, BrowserCompletion, RECOVERY_LOGIN_KEY, RecoveryLogin};
+
 /// Whether browser login mounts the MFA challenge used by staff.
 pub fn challenge_enabled(lookup: &dyn Fn(&str) -> Option<String>) -> bool {
     ["OTERYN_ACCOUNT_MFA", "OTERYN_ACCOUNT_LOGIN"]
@@ -638,8 +642,19 @@ impl Mfa {
         seconds: i32,
     ) -> Result<String, sqlx::Error> {
         let token = random_token()?;
-        sqlx::query("INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,parent_hash,expires_at,created_at) VALUES($1,$2,$3,$4,$5,$6,now()+make_interval(secs=>$7),clock_timestamp())").bind(digest(&token)).bind(id).bind(state.generation).bind(digest(hash)).bind(purpose).bind(parent.map(digest)).bind(f64::from(seconds)).execute(&mut **tx).await?;
+        Self::insert_token(tx, id, state, hash, (purpose, parent, seconds), &token).await?;
         Ok(token)
+    }
+    async fn insert_token(
+        tx: &mut Tx<'_>,
+        id: AccountId,
+        state: &State,
+        hash: &str,
+        (purpose, parent, seconds): (&str, Option<&str>, i32),
+        token: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,parent_hash,expires_at,created_at) VALUES($1,$2,$3,$4,$5,$6,now()+make_interval(secs=>$7),clock_timestamp())").bind(digest(token)).bind(id).bind(state.generation).bind(digest(hash)).bind(purpose).bind(parent.map(digest)).bind(f64::from(seconds)).execute(&mut **tx).await?;
+        Ok(())
     }
     /// Password validation never creates an authenticated session. Unknown accounts do equal-cost hashing.
     pub async fn begin_login(&self, input: &Credentials) -> Result<Option<Challenge>, sqlx::Error> {
@@ -756,8 +771,23 @@ impl Mfa {
         remember: bool,
     ) -> Result<Option<Authenticated>, sqlx::Error> {
         let mut tx = self.pool.begin().await?;
-        let Some((id, state, hash)) = Self::valid(&mut tx, challenge, "challenge").await? else {
-            Self::refuse(tx, None).await?;
+        let completed = self
+            .complete_in(&mut tx, challenge, code, remember, None)
+            .await?;
+        tx.commit().await?;
+        Ok(completed.map(|(auth, _)| auth))
+    }
+
+    async fn complete_in(
+        &self,
+        tx: &mut Tx<'_>,
+        challenge: &str,
+        code: &str,
+        remember: bool,
+        recovery_device: Option<String>,
+    ) -> Result<Option<(Authenticated, bool)>, sqlx::Error> {
+        let Some((id, state, hash)) = Self::valid(tx, challenge, "challenge").await? else {
+            Self::audit(tx, None, "mfa.refused").await?;
             return Ok(None);
         };
         let code = code.trim();
@@ -768,7 +798,7 @@ impl Mfa {
             )
             .bind(id)
             .bind(step)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
             true
         } else if valid_token(code) {
@@ -777,7 +807,7 @@ impl Mfa {
             )
             .bind(id)
             .bind(digest(&code.to_ascii_lowercase()))
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?
             .rows_affected();
             if used == 1 {
@@ -785,32 +815,48 @@ impl Mfa {
                 true
             } else {
                 factor = "email";
-                sqlx::query("DELETE FROM account_mfa_tokens WHERE token_hash=$1 AND parent_hash=$2 AND purpose='email' AND account_id=$3 AND generation=$4 AND credential_hash=$5 AND expires_at>clock_timestamp()").bind(digest(code)).bind(digest(challenge)).bind(id).bind(state.generation).bind(digest(&hash)).execute(&mut *tx).await?.rows_affected()==1
+                sqlx::query("DELETE FROM account_mfa_tokens WHERE token_hash=$1 AND parent_hash=$2 AND purpose='email' AND account_id=$3 AND generation=$4 AND credential_hash=$5 AND expires_at>clock_timestamp()").bind(digest(code)).bind(digest(challenge)).bind(id).bind(state.generation).bind(digest(&hash)).execute(&mut **tx).await?.rows_affected()==1
             }
         } else {
             false
         };
         if !accepted {
-            Self::refuse(tx, Some(id)).await?;
+            Self::audit(tx, Some(id), "mfa.refused").await?;
             return Ok(None);
         }
         sqlx::query("DELETE FROM account_mfa_tokens WHERE token_hash=$1 OR (purpose='email' AND parent_hash=$1)")
             .bind(digest(challenge))
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
-        let grant = Self::token(&mut tx, id, &state, &hash, "grant", None, 86400).await?;
+        let recovery = factor == "recovery";
+        let grant = Self::token(tx, id, &state, &hash, "grant", None, 86400).await?;
         let trusted = if remember {
-            Some(Self::token(&mut tx, id, &state, &hash, "trusted", None, 30 * 86400).await?)
+            if let Some(device) = recovery_device.filter(|_| recovery) {
+                Self::insert_token(
+                    tx,
+                    id,
+                    &state,
+                    &hash,
+                    ("trusted", None, 30 * 86400),
+                    &device,
+                )
+                .await?;
+                Some(device)
+            } else {
+                Some(Self::token(tx, id, &state, &hash, "trusted", None, 30 * 86400).await?)
+            }
         } else {
             None
         };
-        Self::audit(&mut tx, Some(id), &format!("mfa.login.{factor}")).await?;
-        tx.commit().await?;
-        Ok(Some(Authenticated {
-            account: id,
-            grant,
-            trusted,
-        }))
+        Self::audit(tx, Some(id), &format!("mfa.login.{factor}")).await?;
+        Ok(Some((
+            Authenticated {
+                account: id,
+                grant,
+                trusted,
+            },
+            recovery,
+        )))
     }
     /// Trusted devices still require the password and a live, single-use login challenge.
     pub async fn trust(

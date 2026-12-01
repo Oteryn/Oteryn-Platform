@@ -16,7 +16,10 @@ use fluent_bundle::{FluentBundle, FluentResource};
 use oteryn_identity::{
     abuse::turnstile::{Verifier, Widget},
     login::Credentials,
-    mfa::{Authenticated, ManagementAction, ManagementResult, Mfa},
+    mfa::{
+        Authenticated, BrowserChallenge, BrowserCompletion, ManagementAction, ManagementResult,
+        Mfa, RECOVERY_LOGIN_KEY, RecoveryLogin,
+    },
     mutation_actor::MutationActor,
     recovery_key::{FEATURE as RECOVERY_FEATURE, FeatureFlags},
 };
@@ -33,6 +36,7 @@ pub(crate) const PENDING: SessionKey<String> = SessionKey::new("mfa_pending");
 const REFERRAL: SessionKey<String> = SessionKey::new("referral.code");
 const FAILED: SessionKey<bool> = SessionKey::new("mfa_failed");
 const CHALLENGE_FAILED: SessionKey<bool> = SessionKey::new("mfa_challenge_failed");
+const RECOVERY_LOGIN: SessionKey<RecoveryLogin> = SessionKey::new(RECOVERY_LOGIN_KEY);
 const CHALLENGE_PATH: &str = "/mfa/challenge";
 const DISABLE_PATH: &str = "/mfa/disable";
 const DISABLE_FAILED: SessionKey<bool> = SessionKey::new("mfa_disable_failed");
@@ -60,13 +64,19 @@ pub fn configured(
     pool: PgPool,
     fallback_routes: Option<&mut String>,
 ) -> Result<Router, sqlx::Error> {
-    if !std::env::var("OTERYN_ACCOUNT_MFA").is_ok_and(|v| v == "true") {
+    configured_with(app, pool, fallback_routes, &|key| std::env::var(key).ok())
+}
+
+fn configured_with(
+    app: Router,
+    pool: PgPool,
+    fallback_routes: Option<&mut String>,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Router, sqlx::Error> {
+    if !oteryn_identity::mfa::challenge_enabled(lookup) {
         return Ok(app);
     }
-    if !std::env::var("OTERYN_ACCOUNT_LOGIN").is_ok_and(|v| v == "true") {
-        return Ok(app);
-    }
-    let mfa = Mfa::configured(pool.clone())?;
+    let mfa = Mfa::configured_from(pool.clone(), lookup)?;
     let mut sessions = SessionLayer::new(pool.clone());
     sessions.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
         .ok()
@@ -280,6 +290,7 @@ struct Page {
     recovery_notice: String,
     passkeys_enabled: bool,
     recovery_enabled: bool,
+    retry_recovery: bool,
     secret: String,
     codes: Vec<String>,
     devices: Vec<String>,
@@ -300,6 +311,7 @@ impl Page {
             recovery_notice: String::new(),
             passkeys_enabled: false,
             recovery_enabled: false,
+            retry_recovery: false,
             secret: String::new(),
             codes: vec![],
             devices: vec![],
@@ -515,10 +527,24 @@ async fn show_challenge(
     if session.account_id().await.is_some() {
         return Ok(redirect(language, "/"));
     }
-    if pending(&context, &session).await?.is_none() {
+    let retry_recovery = pending(&context, &session).await?.is_none();
+    if retry_recovery
+        && session
+            .get(RECOVERY_LOGIN)
+            .await
+            .map_err(unavailable)?
+            .is_none()
+    {
         return Ok(redirect(language, "/login"));
     }
-    render_page(Page::new(language, "challenge", staff.is_some()), &session).await
+    render_page(
+        Page {
+            retry_recovery,
+            ..Page::new(language, "challenge", staff.is_some())
+        },
+        &session,
+    )
+    .await
 }
 async fn charge(
     limiter: &RateLimiter,
@@ -548,14 +574,14 @@ async fn charge(
     }
     Ok(())
 }
-fn device_cookie(headers: &HeaderMap) -> Option<String> {
+fn read_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     let mut values = headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .filter_map(|v| v.trim().split_once('='))
-        .filter(|(k, _)| *k == TRUSTED)
+        .filter(|(k, _)| *k == name)
         .map(|(_, v)| v.to_owned());
     let first = values.next()?;
     if values.next().is_some() {
@@ -636,14 +662,19 @@ async fn establish(
     } else {
         home_or_return(language, session).await?
     };
-    if let Some(device) = auth.trusted {
+    set_trusted_cookie(&mut response, auth.trusted)?;
+    Ok(response)
+}
+
+fn set_trusted_cookie(response: &mut Response, device: Option<String>) -> Result<(), StatusCode> {
+    if let Some(device) = device {
         let value = HeaderValue::from_str(&format!(
             "{TRUSTED}={device}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000"
         ))
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         response.headers_mut().append(header::SET_COOKIE, value);
     }
-    Ok(response)
+    Ok(())
 }
 async fn login(
     State(context): State<Context>,
@@ -745,7 +776,7 @@ async fn login(
             .set(PENDING, &challenge.token)
             .await
             .map_err(unavailable)?;
-        if let Some(device) = device_cookie(&headers)
+        if let Some(device) = read_cookie(&headers, TRUSTED)
             && let Some(auth) = context
                 .mfa
                 .trust(&challenge.token, &device)
@@ -825,15 +856,23 @@ async fn challenge(
     {
         return Ok(*r);
     }
-    let Some(token) = pending(&context, &session).await? else {
-        return Ok(redirect(language, "/login"));
-    };
-    let id = context
+    let token = session
+        .get(PENDING)
+        .await
+        .map_err(unavailable)?
+        .unwrap_or_default();
+    let pending = context
         .mfa
         .pending_account(&token)
         .await
-        .map_err(unavailable)?
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+        .map_err(unavailable)?;
+    let id = match pending {
+        Some(account) => account,
+        None => match session.get(RECOVERY_LOGIN).await.map_err(unavailable)? {
+            Some(receipt) => receipt.account,
+            None => return Ok(redirect(language, "/login")),
+        },
+    };
     if let Err(r) = charge(
         &limiter,
         peer,
@@ -850,17 +889,69 @@ async fn challenge(
         return Ok(*r);
     }
     let input = form.map(|v| v.0).unwrap_or_default();
-    if let Some(auth) = context
+    let cookie = read_cookie(&headers, session::COOKIE_NAME).ok_or(StatusCode::UNAUTHORIZED)?;
+    let return_to = if staff.is_some() {
+        staff_host::pending_return(&session)
+            .await
+            .map_err(unavailable)?
+            .and_then(|target| oteryn_admin::web::admin_return_path(&target).map(str::to_owned))
+    } else {
+        crate::login_http::pending_return(&session)
+            .await
+            .map_err(unavailable)?
+    };
+    match context
         .mfa
-        .complete(
-            &token,
+        .complete_browser(
+            BrowserChallenge {
+                account: id,
+                cookie: &cookie,
+                token: &token,
+                return_to,
+            },
             &input.code,
             input.remember.as_deref() == Some("yes"),
         )
         .await
         .map_err(unavailable)?
     {
-        return establish(&context, language, &session, auth, staff.is_some()).await;
+        BrowserCompletion::Verified(auth) => {
+            return establish(&context, language, &session, auth, staff.is_some()).await;
+        }
+        BrowserCompletion::Recovery {
+            cookie,
+            trusted,
+            return_to,
+        } => {
+            let mut response = if staff.is_some() {
+                Redirect::to(
+                    return_to
+                        .as_deref()
+                        .and_then(oteryn_admin::web::admin_return_path)
+                        .unwrap_or("/admin"),
+                )
+                .into_response()
+            } else if let Some(target) = return_to {
+                let mut response = Redirect::to(&target).into_response();
+                *response.status_mut() = StatusCode::FOUND;
+                response
+            } else {
+                redirect(language, "/")
+            };
+            let value = HeaderValue::from_str(&format!(
+                "{}={cookie}; Secure; HttpOnly; SameSite=Lax; Path=/",
+                session::COOKIE_NAME,
+            ))
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            response.headers_mut().append(header::SET_COOKIE, value);
+            set_trusted_cookie(&mut response, trusted)?;
+            return Ok(response);
+        }
+        BrowserCompletion::RetryRefused => {
+            crate::login_http::record_failure(&context.mfa.pool()).await;
+            return Err(StatusCode::FORBIDDEN);
+        }
+        BrowserCompletion::Refused => {}
     }
     crate::login_http::record_failure(&context.mfa.pool()).await;
     refusal(language, &session, CHALLENGE_PATH).await
