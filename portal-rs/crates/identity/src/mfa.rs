@@ -354,24 +354,62 @@ impl Mfa {
             .bind(id)
             .execute(&mut *tx)
             .await?;
+        let codes = Self::write_recovery_codes(&mut tx, id).await?;
+        Self::revoke(&mut tx, id).await?;
+        Self::audit(&mut tx, Some(id), "mfa.enrolled").await?;
+        tx.commit().await?;
+        Ok(Some(codes))
+    }
+
+    /// Replace an enrolled owner's codes with a current password and a fresh TOTP.
+    /// The proof, replacement and audit commit together under the account lock.
+    pub async fn replace_recovery_codes(
+        &self,
+        actor: crate::mutation_actor::MutationActor,
+        grant: &str,
+        password: &str,
+        code: &str,
+    ) -> Result<Option<Vec<String>>, sqlx::Error> {
+        let id = actor.account;
+        let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
+        // Grant verification takes the account lock and keeps it through commit.
+        if !self.satisfied_in_transaction(&mut tx, id, grant).await? || !actor.live(&mut tx).await?
+        {
+            Self::refuse(tx, Some(id)).await?;
+            return Ok(None);
+        }
+        let hash = Self::lock(&mut tx, id).await?.ok_or_else(error)?;
+        if !Self::password(password, &hash).await?
+            || !self.verify_totp_in_connection(&mut tx, id, code).await?
+        {
+            Self::refuse(tx, Some(id)).await?;
+            return Ok(None);
+        }
+        let codes = Self::write_recovery_codes(&mut tx, id).await?;
+        Self::audit(&mut tx, Some(id), "mfa.recovery_codes_replaced").await?;
+        tx.commit().await?;
+        Ok(Some(codes))
+    }
+
+    async fn write_recovery_codes(
+        tx: &mut Tx<'_>,
+        id: AccountId,
+    ) -> Result<Vec<String>, sqlx::Error> {
         let mut codes = Vec::new();
         sqlx::query("DELETE FROM account_recovery_codes WHERE account_id=$1")
             .bind(id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         for _ in 0..8 {
             let code = random_token()?;
             sqlx::query("INSERT INTO account_recovery_codes(account_id,code_hash) VALUES($1,$2)")
                 .bind(id)
                 .bind(digest(&code))
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
             codes.push(code);
         }
-        Self::revoke(&mut tx, id).await?;
-        Self::audit(&mut tx, Some(id), "mfa.enrolled").await?;
-        tx.commit().await?;
-        Ok(Some(codes))
+        Ok(codes)
     }
     async fn revoke(tx: &mut Tx<'_>, id: AccountId) -> Result<(), sqlx::Error> {
         sqlx::query("DELETE FROM account_mfa_tokens WHERE account_id=$1")

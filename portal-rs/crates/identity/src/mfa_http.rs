@@ -103,7 +103,10 @@ fn compose(app: Router, pool: PgPool, mfa: Mfa, sessions: SessionLayer) -> Route
                 &format!("{prefix}{DISABLE_PATH}"),
                 get(show_disable).post(disable),
             )
-            .route(&format!("{prefix}/mfa"), get(settings))
+            .route(
+                &format!("{prefix}/mfa"),
+                get(settings).post(replace_recovery_codes),
+            )
             .route(&format!("{prefix}/mfa/enroll"), post(enroll))
             .route(&format!("{prefix}/mfa/confirm"), post(confirm))
             .route(&format!("{prefix}/mfa/devices"), post(remove_device));
@@ -256,6 +259,7 @@ struct Page {
     recovery_enabled: bool,
     secret: String,
     codes: Vec<String>,
+    can_replace_codes: bool,
     devices: Vec<String>,
     turnstile: Widget,
 }
@@ -276,6 +280,7 @@ impl Page {
             recovery_enabled: false,
             secret: String::new(),
             codes: vec![],
+            can_replace_codes: false,
             devices: vec![],
             turnstile: Widget::default(),
         }
@@ -1017,7 +1022,9 @@ async fn settings(
     let Some(id) = session.account_id().await else {
         return Ok(redirect(language, "/login"));
     };
-    let devices = if session_satisfied(&context.mfa, &session).await {
+    let satisfied = session_satisfied(&context.mfa, &session).await;
+    let mode = settings_mode(&context.mfa, id).await?;
+    let devices = if satisfied {
         context.mfa.devices(id).await.map_err(unavailable)?
     } else {
         vec![]
@@ -1025,11 +1032,8 @@ async fn settings(
     render_page(
         Page {
             devices,
-            ..Page::new(
-                language,
-                settings_mode(&context.mfa, id).await?,
-                staff.is_some(),
-            )
+            can_replace_codes: satisfied && mode == "enabled",
+            ..Page::new(language, mode, staff.is_some())
         },
         &session,
     )
@@ -1152,6 +1156,57 @@ async fn confirm(
             ),
         );
         return Ok(response);
+    }
+    refusal(language, &session, "/mfa").await
+}
+async fn replace_recovery_codes(
+    State(context): State<Context>,
+    supplied: Option<Extension<RateLimiter>>,
+    Extension(language): Extension<Language>,
+    Extension(session): Extension<BrowserSession>,
+    (staff, peer): (
+        Option<Extension<StaffHost>>,
+        Option<Extension<ConnectInfo<SocketAddr>>>,
+    ),
+    headers: HeaderMap,
+    form: Result<Form<Input>, axum::extract::rejection::FormRejection>,
+) -> Result<Response, StatusCode> {
+    let Some(id) = session.account_id().await else {
+        return Ok(redirect(language, "/login"));
+    };
+    let limiter = supplied
+        .map(|v| v.0)
+        .unwrap_or_else(|| context.limiter.clone());
+    if let Err(response) = charge(
+        &limiter,
+        peer,
+        &headers,
+        language,
+        (Some(id.to_string()), None, None),
+        &[NamedPolicy::IdentityMfaEnrollment],
+    )
+    .await
+    {
+        return Ok(*response);
+    }
+    let Some(grant) = session.get(GRANT).await.map_err(unavailable)? else {
+        return Err(StatusCode::FORBIDDEN);
+    };
+    let actor = oteryn_identity::mutation_actor::MutationActor::browser(
+        id,
+        session.csrf_token().await.map_err(unavailable)?,
+    );
+    let input = form.map(|value| value.0).unwrap_or_default();
+    if let Some(codes) = context
+        .mfa
+        .replace_recovery_codes(actor, &grant, &input.password, &input.code)
+        .await
+        .map_err(unavailable)?
+    {
+        return Ok(oteryn_web::render(&Page {
+            codes,
+            ..Page::new(language, "replacement-codes", staff.is_some())
+        }));
     }
     refusal(language, &session, "/mfa").await
 }

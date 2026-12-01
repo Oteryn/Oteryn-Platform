@@ -22,6 +22,7 @@ fn challenge_links_localized_retry_guidance_to_the_code_field() -> Result<(), as
             recovery_enabled: false,
             secret: String::new(),
             codes: vec![],
+            can_replace_codes: false,
             devices: vec![],
             turnstile: Widget::default(),
         };
@@ -1509,4 +1510,426 @@ async fn native_step_up_requires_the_owners_fresh_mfa_and_preserves_checkout()
         .await?;
     assert_eq!(wallet.headers()[header::LOCATION], checkout);
     db.close().await
+}
+
+#[tokio::test]
+async fn postgres_lost_enrollment_response_can_replace_recovery_codes()
+-> Result<(), Box<dyn std::error::Error>> {
+    if mfa_test_child(
+        "postgres_lost_enrollment_response_can_replace_recovery_codes",
+        true,
+    )? {
+        for lang in ["en", "pl"] {
+            replace_after_lost_enrollment(lang).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn replace_after_lost_enrollment(lang: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('replace@example.test',$1,'active','en',now()) RETURNING id",
+    )
+    .bind(oteryn_identity::password::hash("test password")?)
+    .fetch_one(&db.pool)
+    .await?;
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let enrollment = mfa.enroll(id, "test password").await?.ok_or("enroll")?;
+    let totp = totp_rs::TOTP::new(
+        totp_rs::Algorithm::SHA1,
+        6,
+        1,
+        30,
+        totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?,
+    )?;
+    let original = "a".repeat(64);
+    let original_csrf = "b".repeat(64);
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES(sha256($1::bytea),$2,$3,'test',now()+interval '1 hour',now()+interval '2 hours')")
+        .bind(original.as_bytes()).bind(id).bind(&original_csrf).execute(&db.pool).await?;
+    let original_cookie = format!("{}={original}", session::COOKIE_NAME);
+    let post_form = |path: &str, cookie: &str, csrf: &str, fields: &str| {
+        axum::http::Request::post(path)
+            .header(header::COOKIE, cookie)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .extension(ConnectInfo(SocketAddr::from((
+                [192, 0, 2, if path.ends_with("/confirm") { 81 } else { 82 }],
+                1234,
+            ))))
+            .body(axum::body::Body::from(format!("_csrf={csrf}&{fields}")))
+    };
+    let get_page = |path: &str, cookie: &str| {
+        axum::http::Request::get(path)
+            .header(header::COOKIE, cookie)
+            .body(axum::body::Body::empty())
+    };
+    let initial = configured(Router::new(), db.pool.clone()).await?;
+    let setup = initial
+        .clone()
+        .oneshot(get_page("/en/mfa", &original_cookie)?)
+        .await?;
+    assert!(
+        !mfa_test_response_body(setup)
+            .await?
+            .contains("Generate new recovery codes")
+    );
+    let seconds = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+    };
+    let elapsed = seconds()? % 30;
+    if elapsed >= 27 {
+        tokio::time::sleep(std::time::Duration::from_secs(30 - elapsed)).await;
+    }
+    let timestamp = seconds()?;
+    let now = totp.generate(timestamp);
+    let previous = totp.generate(timestamp - 30);
+    let response = initial
+        .clone()
+        .oneshot(post_form(
+            "/en/mfa/confirm",
+            &original_cookie,
+            &original_csrf,
+            &format!("password=test+password&code={previous}"),
+        )?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    drop(response);
+    assert!(mfa.enrolled(id).await?);
+    let old_session: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM web_sessions WHERE id_hash=sha256($1::bytea))",
+    )
+    .bind(original.as_bytes())
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(!old_session);
+    let old_hashes = || {
+        sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT code_hash FROM account_recovery_codes WHERE account_id=$1 ORDER BY code_hash",
+        )
+        .bind(id)
+        .fetch_all(&db.pool)
+    };
+    sqlx::query("UPDATE account_recovery_codes SET created_at='2025-01-01' WHERE account_id=$1")
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
+    let lost = old_hashes().await?;
+    assert_eq!(lost.len(), 8);
+    drop(initial);
+
+    // Reopen against the same schema with a fresh pool and router.
+    let schema: String = sqlx::query_scalar("SELECT current_schema()")
+        .fetch_one(&db.pool)
+        .await?;
+    let options = db
+        .pool
+        .connect_options()
+        .as_ref()
+        .clone()
+        .options([("search_path", format!("{schema},pg_catalog"))]);
+    let restarted_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await?;
+    let app = configured(Router::new(), restarted_pool.clone()).await?;
+    let response = app.clone().oneshot(get_page("/en/login", "")?).await?;
+    let cookie = mfa_test_session_cookie(&response)?;
+    let html = mfa_test_response_body(response).await?;
+    let response = app
+        .clone()
+        .oneshot(post_form(
+            "/en/login",
+            &cookie,
+            mfa_test_csrf(&html)?,
+            "email=replace%40example.test&password=test+password",
+        )?)
+        .await?;
+    assert_eq!(response.headers()[header::LOCATION], "/en/mfa/challenge");
+    let cookie = mfa_test_session_cookie(&response)?;
+    let html = mfa_test_response_body(
+        app.clone()
+            .oneshot(get_page("/en/mfa/challenge", &cookie)?)
+            .await?,
+    )
+    .await?;
+    let response = app
+        .clone()
+        .oneshot(post_form(
+            "/en/mfa/challenge",
+            &cookie,
+            mfa_test_csrf(&html)?,
+            &format!("code={now}"),
+        )?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    let cookie = mfa_test_session_cookie(&response)?;
+
+    for (lang, label) in [
+        ("en", "Generate new recovery codes"),
+        ("pl", "Wygeneruj nowe kody odzyskiwania"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(get_page(&format!("/{lang}/mfa"), &cookie)?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = mfa_test_response_body(response).await?;
+        assert!(
+            body.contains(&format!("method=\"post\" action=\"/{lang}/mfa\"")),
+            "Recovery code replacement missing from {lang} MFA settings"
+        );
+        assert!(body.contains(label));
+        assert!(!body.contains("<textarea"));
+    }
+    let stale = app
+        .clone()
+        .oneshot(post_form(
+            "/en/mfa",
+            &original_cookie,
+            &original_csrf,
+            "password=test+password&code=123456",
+        )?)
+        .await?;
+    assert_eq!(stale.status(), StatusCode::FORBIDDEN);
+    let csrf: String =
+        sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE account_id=$1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await?;
+    let settings_path = format!("/{lang}/mfa");
+    let renew = |token: &str, password: &str, code: &str| {
+        post_form(
+            &settings_path,
+            &cookie,
+            token,
+            &format!("password={password}&code={code}"),
+        )
+    };
+    let next = totp.generate(seconds()? + 30);
+    for (token, password, code, expected) in [
+        ("bad", "test+password", next.as_str(), StatusCode::FORBIDDEN),
+        (csrf.as_str(), "wrong", next.as_str(), StatusCode::FOUND),
+        (csrf.as_str(), "test+password", "bad", StatusCode::FOUND),
+        (
+            csrf.as_str(),
+            "test+password",
+            now.as_str(),
+            StatusCode::FOUND,
+        ),
+    ] {
+        let response = app.clone().oneshot(renew(token, password, code)?).await?;
+        assert_eq!(response.status(), expected);
+        assert_eq!(old_hashes().await?, lost);
+    }
+
+    let other_app = configured(Router::new(), db.pool.clone()).await?;
+    let (first, second) = tokio::join!(
+        app.clone().oneshot(renew(&csrf, "test+password", &next)?),
+        other_app.oneshot(renew(&csrf, "test+password", &next)?),
+    );
+    let (first, second) = (first?, second?);
+    let (delivered, replay) = if first.status() == StatusCode::OK {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(delivered.status(), StatusCode::OK);
+    assert_eq!(replay.status(), StatusCode::FOUND);
+    assert_eq!(replay.headers()[header::LOCATION], settings_path.as_str());
+    assert_eq!(
+        delivered.headers()[header::CACHE_CONTROL],
+        "no-store, private"
+    );
+    let html = mfa_test_response_body(delivered).await?;
+    let codes: Vec<_> = html
+        .split("rows=\"2\">")
+        .skip(1)
+        .filter_map(|text| text.split_once("</textarea>").map(|(code, _)| code))
+        .collect();
+    assert_eq!(codes.len(), 8);
+    let mut hashes: Vec<_> = codes
+        .iter()
+        .map(|code| oteryn_identity::mfa::digest(code))
+        .collect();
+    hashes.sort();
+    assert_eq!(old_hashes().await?, hashes);
+    assert!(hashes.iter().all(|hash| !lost.contains(hash)));
+    assert!(mfa.enrolled(id).await?);
+    let renewals: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE actor=$1 AND action='mfa.recovery_codes_replaced'",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(renewals, 1);
+    assert_eq!(
+        app.clone()
+            .oneshot(renew(&csrf, "test+password", &next)?)
+            .await?
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    let raw = cookie.split_once('=').ok_or("malformed session cookie")?.1;
+    let export = crate::export_http::router_with_journal_flag(
+        db.pool.clone(),
+        oteryn_identity::export::ExportConfig { enabled: true },
+        false,
+    );
+    let export_request = || {
+        post_form(
+            &format!("/{lang}/account/privacy/export"),
+            &cookie,
+            &csrf,
+            "",
+        )
+    };
+    assert_eq!(
+        export.clone().oneshot(export_request()?).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("UPDATE web_sessions SET sudo_until=now()+interval '5 minutes' WHERE id_hash=sha256($1::bytea)")
+        .bind(raw.as_bytes()).execute(&db.pool).await?;
+    let response = export.oneshot(export_request()?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let exported: serde_json::Value =
+        serde_json::from_str(&mfa_test_response_body(response).await?)?;
+    let metadata: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT jsonb_build_object('created_at',created_at) FROM account_recovery_codes WHERE account_id=$1",
+    )
+    .bind(id).fetch_all(&db.pool).await?;
+    assert_eq!(
+        exported["account_recovery_codes"],
+        serde_json::json!(metadata)
+    );
+
+    let challenge = mfa
+        .begin_login(&Credentials {
+            email: "replace@example.test".into(),
+            password: "test password".into(),
+        })
+        .await?
+        .ok_or("challenge")?;
+    assert!(
+        mfa.complete(&challenge.token, codes[0], false)
+            .await?
+            .is_some()
+    );
+    let challenge = mfa
+        .begin_login(&Credentials {
+            email: "replace@example.test".into(),
+            password: "test password".into(),
+        })
+        .await?
+        .ok_or("challenge")?;
+    assert!(
+        mfa.complete(&challenge.token, codes[0], false)
+            .await?
+            .is_none()
+    );
+    restarted_pool.close().await;
+    db.close().await
+}
+
+fn mfa_test_session_cookie(response: &Response) -> Result<String, Box<dyn std::error::Error>> {
+    response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .filter(|value| value.starts_with(session::COOKIE_NAME) && !value.contains("Max-Age=0"))
+        .filter_map(|value| value.split(';').next())
+        .next_back()
+        .map(str::to_owned)
+        .ok_or_else(|| "session cookie missing".into())
+}
+
+async fn mfa_test_response_body(response: Response) -> Result<String, Box<dyn std::error::Error>> {
+    Ok(String::from_utf8(
+        axum::body::to_bytes(response.into_body(), 100_000)
+            .await?
+            .to_vec(),
+    )?)
+}
+
+fn mfa_test_csrf(html: &str) -> Result<&str, Box<dyn std::error::Error>> {
+    html.split_once("name=\"_csrf\" value=\"")
+        .and_then(|(_, field)| field.split_once('"'))
+        .map(|(value, _)| value)
+        .ok_or_else(|| "CSRF token missing".into())
+}
+
+#[tokio::test]
+async fn postgres_mfa_off_hides_settings_and_refuses_replacement()
+-> Result<(), Box<dyn std::error::Error>> {
+    if !mfa_test_child(
+        "postgres_mfa_off_hides_settings_and_refuses_replacement",
+        false,
+    )? {
+        return Ok(());
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let app = configured(
+        Router::new().route("/healthz", get(|| async {})),
+        db.pool.clone(),
+    )
+    .await?;
+    let mut registry = oteryn_ui::Registry::default();
+    oteryn_identity::navigation::register(&mut registry);
+    for language in [Language::En, Language::Pl] {
+        let nav = registry.chrome(language.code(), "/account", oteryn_ui::Account::Anonymous);
+        assert!(nav.link("account-mfa").is_none());
+        assert!(nav.link("account-remembered-devices").is_none());
+        for method in ["GET", "POST"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(method)
+                        .uri(format!("/{}/mfa", language.code()))
+                        .body(axum::body::Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+    }
+    let response = app
+        .oneshot(axum::http::Request::get("/healthz").body(axum::body::Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    db.close().await
+}
+
+// Process-local flags let the test use the production composition in both modes.
+fn mfa_test_child(name: &str, enabled: bool) -> Result<bool, Box<dyn std::error::Error>> {
+    const CHILD: &str = "OTERYN_R4_MFA_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return Ok(true);
+    }
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            &format!("mfa_http::tests::{name}"),
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .env("OTERYN_ACCOUNT_LOGIN", "true")
+        .env("OTERYN_ACCOUNT_MFA", enabled.to_string())
+        .env("OTERYN_MFA_KEY", "07".repeat(32))
+        .env_remove("OTERYN_PUBLIC_ORIGIN")
+        .output()?;
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Ok(false)
 }
