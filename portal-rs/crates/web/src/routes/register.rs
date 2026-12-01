@@ -376,7 +376,7 @@ async fn inbox(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
-    super::verify::message(language, &session, "verify-inbox", StatusCode::OK).await
+    Ok(super::verify::message(language, &session, "verify-inbox", StatusCode::OK).await)
 }
 
 fn allows_placeholder_editions() -> bool {
@@ -413,14 +413,18 @@ pub async fn check_live_signup(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
 }
 
 /// Registers legal-document versions and T02's trusted browser origin at process startup.
-/// Deployments set OTERYN_PUBLIC_ORIGIN to the canonical origin, and may override
+/// Deployments set OTERYN_PUBLIC_ORIGIN and may override
 /// OTERYN_TERMS_VERSION and OTERYN_PRIVACY_VERSION when publishing new documents.
 /// Without a configured origin, browser requests carrying Origin remain refused.
 pub fn configured(app: Router) -> Router {
+    configured_with_origin(app, std::env::var("OTERYN_PUBLIC_ORIGIN").ok().as_deref())
+}
+
+pub(super) fn configured_with_origin(app: Router, origin: Option<&str>) -> Router {
     let consents = configured_consent(allows_placeholder_editions());
     let csrf = crate::csrf::CsrfConfig {
-        trusted_origins: std::env::var("OTERYN_PUBLIC_ORIGIN")
-            .ok()
+        trusted_origins: origin
+            .and_then(oteryn_notify::smtp::canonical_origin)
             .into_iter()
             .collect(),
         ..Default::default()

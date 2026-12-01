@@ -4,5 +4,4 @@
 {% if key != "verify-success" %}
 <a href="/{{ lang }}/verify-email/resend">{{ self.text("verify-resend") }}</a>
 {% if correction_enabled && !authenticated %}<a href="/{{ lang }}/verify-email/correct">{{ self.correction_title() }}</a>{% endif %}
-{% if key != "verify-inbox" %}{% if authenticated %}<form method="post" action="/{{ lang }}/verify-email/resend"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="op-button op-button--primary" type="submit">{{ self.text("verify-resend") }}</button></form>{% endif %}{% endif %}
 {% endif %}{% endblock %}

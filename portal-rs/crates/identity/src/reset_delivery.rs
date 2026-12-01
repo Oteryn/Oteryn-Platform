@@ -28,8 +28,13 @@ pub fn register(registry: &mut Registry, pool: PgPool) -> Result<(), Box<dyn std
     if !reset::enabled() {
         return Ok(());
     }
-    let key = DeliveryKey::parse(&std::env::var("OTERYN_RESET_DELIVERY_KEY")?)
-        .ok_or("invalid reset delivery key")?;
+    let Some(key) = std::env::var("OTERYN_RESET_DELIVERY_KEY")
+        .ok()
+        .and_then(|value| DeliveryKey::parse(&value))
+    else {
+        tracing::warn!("password reset delivery disabled: missing or invalid delivery key");
+        return Ok(());
+    };
     let AccountMail {
         transport,
         from,
