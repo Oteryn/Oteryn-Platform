@@ -320,10 +320,15 @@ impl FencedProjection {
         sqlx::query("SELECT id FROM account_character_feed WHERE id=1 FOR SHARE")
             .fetch_one(&mut *connection)
             .await?;
-        let evidence: Option<(bool, Option<bool>, bool)> = sqlx::query_as(
+        let evidence: Option<(bool, bool, Option<bool>, bool)> = sqlx::query_as(
             "SELECT coalesce(f.highest_epoch=f.watermark_epoch AND f.source_authority=$3
                        AND f.complete_through<=t.seconds+$4
                        AND t.seconds-f.complete_through+$4<=$5, false),
+                    EXISTS (
+                        SELECT FROM character_commands
+                        WHERE command='TransferCharacterOwnership' AND state='PENDING'
+                          AND binding_json::jsonb->>'character_id'=$2::uuid::text
+                    ),
                     NOT s.invalid AND s.projection_epoch=f.highest_epoch AND s.source_authority=$3,
                     EXISTS (SELECT FROM account_characters WHERE account_id=$1 AND character_id=$2)
                     AND NOT EXISTS (
@@ -356,8 +361,8 @@ impl FencedProjection {
         .fetch_optional(connection)
         .await?;
         Ok(match evidence {
-            Some((true, Some(true), true)) => Ownership::Owned,
-            Some((true, Some(true), false) | (true, None, _)) => Ownership::NotOwned,
+            Some((true, false, Some(true), true)) => Ownership::Owned,
+            Some((true, false, Some(true), false) | (true, false, None, _)) => Ownership::NotOwned,
             _ => Ownership::Unavailable,
         })
     }

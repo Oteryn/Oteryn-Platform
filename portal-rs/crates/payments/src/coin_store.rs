@@ -375,6 +375,19 @@ async fn lock_character_issuance(tx: &mut PgConnection) -> Result<(), sqlx::Erro
     Ok(())
 }
 
+async fn lock_character_purchase_account(
+    tx: &mut PgConnection,
+    payer: Uuid,
+) -> Result<(), sqlx::Error> {
+    // Character creation can hold this row while waiting to publish through
+    // the issuer. Defer the purchase if the row is busy so the issuer can proceed.
+    sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR SHARE NOWAIT")
+        .bind(payer)
+        .fetch_optional(tx)
+        .await?;
+    Ok(())
+}
+
 fn order_row(row: &PgRow) -> Result<OrderRow, CoinError> {
     let exponent: i16 = row.try_get("exponent")?;
     let state: String = row.try_get("state")?;
@@ -717,22 +730,28 @@ impl CoinPurchases {
             self.owned(payer, character).await?;
         }
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
+        if character.is_some() {
+            lock_character_issuance(&mut tx).await?;
+        }
         if browser_package.is_some() && self.restriction(&mut tx, payer).await?.is_some() {
             return Err(CoinError::Conflict);
         }
         let maturity_enabled = self.coin_maturity;
         if maturity_enabled {
-            sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR SHARE")
-                .bind(payer)
-                .fetch_optional(&mut *tx)
-                .await?;
+            if character.is_some() {
+                lock_character_purchase_account(&mut tx, payer).await?;
+            } else {
+                sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR SHARE")
+                    .bind(payer)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            }
         }
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 90105))")
             .bind(payer)
             .execute(&mut *tx)
             .await?;
         if let Some(character) = character {
-            lock_character_issuance(&mut tx).await?;
             ownership_result(self.host.ownership_in(&mut tx, payer, character).await)?;
         }
         if maturity_enabled {
@@ -1082,6 +1101,12 @@ impl CoinPurchases {
         request: &CoinOrderRequest,
     ) -> Result<Created, CoinError> {
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
+        if request.character_id.is_some() {
+            // Match Character Authority's lock order before taking the account,
+            // payer and wallet locks. Keep the fence through quote consumption.
+            lock_character_issuance(&mut tx).await?;
+            lock_character_purchase_account(&mut tx, payer).await?;
+        }
         if let Some(reason) = self.restriction(&mut tx, payer).await? {
             tx.rollback().await?;
             self.refused(payer, request.request_id, "order", &reason)
@@ -1104,10 +1129,6 @@ impl CoinPurchases {
         .await?;
         if let Some(prior) = prior {
             return Ok(Created::Existing(order_row(&prior)?));
-        }
-        if request.character_id.is_some() {
-            // Character services take the issuance fence before wallet locks.
-            lock_character_issuance(&mut tx).await?;
         }
         // A reversal records its hold under the wallet row lock: share it, then
         // recheck, so a hold committed while this create waited is not missed.

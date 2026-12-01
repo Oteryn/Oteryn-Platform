@@ -2665,7 +2665,7 @@ async fn production_lcfa_ownership_refuses_without_purchase_writes() -> TestResu
         .0,
         StatusCode::OK
     );
-    // The LCFA feed can still report the seller when the transfer commits.
+    // LCFA can still report the seller while Game is processing a transfer.
     let (_, response) = get(
         db.app(&service),
         &format!("{API}/catalogue?character_id={mine}"),
@@ -2676,6 +2676,33 @@ async fn production_lcfa_ownership_refuses_without_purchase_writes() -> TestResu
         .as_str()
         .unwrap()
         .to_owned();
+    let transfer = Uuid::now_v7();
+    sqlx::query("INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,target_account_id,binding_json,intent_json) VALUES($1,$1,'sale','TransferCharacterOwnership',$2,$3,jsonb_build_object('character_id',$4::uuid)::text,'{}')")
+        .bind(transfer).bind(payer).bind(foreign_payer).bind(mine).execute(&db.pool).await?;
+    assert_eq!(host.ownership(payer, mine).await, Ownership::Owned);
+    let request_id = Uuid::now_v7();
+    let order = || order_body(request_id, &stale_quote, Some(mine));
+    let stale_quote_id = Uuid::parse_str(&stale_quote)?;
+    let read_stale_quote = || {
+        sqlx::query_scalar::<_, Value>("SELECT to_jsonb(q) FROM coin_purchase_quotes q WHERE id=$1")
+            .bind(stale_quote_id)
+            .fetch_one(&db.pool)
+    };
+    let unconsumed = read_stale_quote().await?;
+    assert_eq!(
+        post(db.app(&service), &token, order()).await.0,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "pending transfer must defer order creation"
+    );
+    assert_eq!(read_stale_quote().await?, unconsumed);
+    assert_eq!(
+        db.count("SELECT count(*) FROM coin_purchase_orders")
+            .await?,
+        1
+    );
+    assert_eq!(db.count("SELECT count(*) FROM payment_intents").await?, 1);
+
+    // Committing the transfer rejects the seller even before LCFA catches up.
     let receipt = serde_json::json!({
         "character_id": mine,
         "from_account_id": payer,
@@ -2684,10 +2711,14 @@ async fn production_lcfa_ownership_refuses_without_purchase_writes() -> TestResu
         "projection_epoch": "1",
         "character_revision": "2",
         "from_projection_revision": "2",
-        "to_projection_revision": "3"
+        "to_projection_revision": "3",
+        "recovery_generation": "1"
     });
-    sqlx::query("INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,target_account_id,binding_json,intent_json,receipt_json,state) VALUES($1,$1,'sale','TransferCharacterOwnership',$2,$3,jsonb_build_object('character_id',$4::uuid)::text,'{}',$5,'TERMINAL')")
-        .bind(Uuid::now_v7()).bind(payer).bind(foreign_payer).bind(mine).bind(receipt.to_string()).execute(&db.pool).await?;
+    sqlx::query("UPDATE character_commands SET state='TERMINAL', receipt_json=$2 WHERE id=$1")
+        .bind(transfer)
+        .bind(receipt.to_string())
+        .execute(&db.pool)
+        .await?;
     assert_eq!(host.ownership(payer, mine).await, Ownership::Owned);
     let quotes = db
         .count("SELECT count(*) FROM coin_purchase_quotes")
@@ -2708,13 +2739,7 @@ async fn production_lcfa_ownership_refuses_without_purchase_writes() -> TestResu
         quotes
     );
     assert_eq!(
-        post(
-            db.app(&service),
-            &token,
-            order_body(Uuid::now_v7(), &stale_quote, Some(mine))
-        )
-        .await
-        .0,
+        post(db.app(&service), &token, order()).await.0,
         StatusCode::FORBIDDEN
     );
     assert_eq!(
@@ -2723,6 +2748,68 @@ async fn production_lcfa_ownership_refuses_without_purchase_writes() -> TestResu
         1
     );
     assert_eq!(db.count("SELECT count(*) FROM payment_intents").await?, 1);
+    assert_eq!(read_stale_quote().await?, unconsumed);
+
+    let buyer_token = db.token(foreign_payer).await?;
+    sqlx::query(
+        "UPDATE account_characters SET account_id=$2 WHERE account_id=$1 AND character_id=$3",
+    )
+    .bind(payer)
+    .bind(foreign_payer)
+    .bind(mine)
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(
+        "UPDATE account_character_snapshots SET projection_revision='2' WHERE account_id=$1",
+    )
+    .bind(foreign_payer)
+    .execute(&db.pool)
+    .await?;
+    let catalogue = format!("{API}/catalogue?character_id={mine}");
+    assert_eq!(host.ownership(foreign_payer, mine).await, Ownership::Owned);
+    assert_eq!(
+        get(db.app(&service), &catalogue, &buyer_token).await.0,
+        StatusCode::FORBIDDEN,
+        "buyer snapshot is behind the committed receipt's cut"
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM coin_purchase_quotes")
+            .await?,
+        quotes
+    );
+
+    sqlx::query(
+        "UPDATE account_character_snapshots SET projection_revision='3' WHERE account_id=$1",
+    )
+    .bind(foreign_payer)
+    .execute(&db.pool)
+    .await?;
+    let (status, body) = get(db.app(&service), &catalogue, &buyer_token).await;
+    assert_eq!(status, StatusCode::OK);
+    let body = json(&body);
+    let buyer_quote = body["packages"][0]["quote_id"].as_str().unwrap();
+    let buyer_order = order_body(request_id, buyer_quote, Some(mine));
+    let mut creation = db.pool.begin().await?;
+    sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR NO KEY UPDATE")
+        .bind(foreign_payer)
+        .fetch_one(&mut *creation)
+        .await?;
+    // Character creation takes this account lock before asking the same
+    // issuer for its fence. Exercise order creation after OAuth authentication.
+    let request = CoinOrderRequest::decode(buyer_order.as_bytes()).unwrap();
+    assert!(matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            service.create_order(foreign_payer, &request)
+        )
+        .await?,
+        Err(CoinError::Unavailable)
+    ));
+    creation.rollback().await?;
+    assert_eq!(
+        post(db.app(&service), &buyer_token, buyer_order).await.0,
+        StatusCode::OK
+    );
     db.close().await?;
     eprintln!(
         "production_lcfa_ownership_refuses_without_purchase_writes: {:?}",
