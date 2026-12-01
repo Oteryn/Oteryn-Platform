@@ -14,7 +14,8 @@ use oteryn_identity::{
     credentials::{self, Credentials, Outcome, PasswordChange},
     export::{EXPORT_REAUTH_QUERY, ExportConfig},
     native_devices::{self, Device, Revocation},
-    navigation::SudoReturn,
+    navigation::{SudoReturn, game_closure_enabled},
+    termination::status,
 };
 use oteryn_web::{
     Language,
@@ -86,13 +87,20 @@ pub fn configured_router(pool: sqlx::PgPool, closure_intake: bool) -> Router {
             unsubscribe,
         }),
     };
-    router(service, closure_intake)
+    router(service, closure_intake, game_closure_enabled())
 }
 
 #[derive(Clone, Copy)]
-struct ClosureIntake(bool);
+struct ClosureAccess {
+    intake_enabled: bool,
+    game_enabled: bool,
+}
 
-pub(crate) fn router(service: Credentials, closure_intake: bool) -> Router {
+pub(crate) fn router(service: Credentials, closure_intake: bool, game_enabled: bool) -> Router {
+    let closure = ClosureAccess {
+        intake_enabled: closure_intake && game_enabled,
+        game_enabled,
+    };
     let mut sessions = SessionLayer::new(service.pool.clone());
     sessions.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
         .ok()
@@ -121,7 +129,7 @@ pub(crate) fn router(service: Credentials, closure_intake: bool) -> Router {
         }
     }
     let mut routes = routes
-        .layer(Extension(ClosureIntake(closure_intake)))
+        .layer(Extension(closure))
         .route_layer(middleware::from_fn_with_state(
             sessions.clone(),
             session::middleware,
@@ -129,11 +137,11 @@ pub(crate) fn router(service: Credentials, closure_intake: bool) -> Router {
     if !service.enabled {
         // Only closure may use sudo with credentials off. Determine eligibility
         // before session refresh, CSRF verification and form extraction.
-        if !closure_intake {
+        if !closure.intake_enabled {
             routes = routes
                 .route_layer(middleware::from_fn_with_state(
-                    service.pool.clone(),
-                    pending_closure_sudo,
+                    (service.pool.clone(), closure),
+                    cancellable_closure_sudo,
                 ))
                 .route_layer(middleware::from_fn_with_state(
                     sessions,
@@ -304,20 +312,20 @@ async fn closure_sudo_target(request: Request, next: Next) -> Result<Response, S
     Ok(next.run(request).await)
 }
 
-async fn pending_closure_sudo(
-    State(pool): State<sqlx::PgPool>,
+async fn cancellable_closure_sudo(
+    State((pool, closure)): State<(sqlx::PgPool, ClosureAccess)>,
     signed_in: Option<Extension<session::SignedInSession>>,
     request: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
     let Extension(signed_in) = signed_in.ok_or(StatusCode::NOT_FOUND)?;
-    require_pending_closure(&pool, signed_in.account_id).await?;
+    require_cancellable_closure(&pool, signed_in.account_id, closure.game_enabled).await?;
     Ok(next.run(request).await)
 }
 
 async fn show_sudo(
     State(service): State<Credentials>,
-    Extension(intake): Extension<ClosureIntake>,
+    Extension(closure): Extension<ClosureAccess>,
     Extension(lang): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     OriginalUri(uri): OriginalUri,
@@ -325,7 +333,7 @@ async fn show_sudo(
     let (return_to, _, before) = sudo_target(&uri)?;
     if !service.enabled {
         let account = session.account_id().await.ok_or(StatusCode::NOT_FOUND)?;
-        check_closure_sudo(&service.pool, return_to, intake, account).await?;
+        check_closure_sudo(&service.pool, return_to, closure, account).await?;
     }
     page(lang, session, false, return_to, before).await
 }
@@ -333,25 +341,27 @@ async fn show_sudo(
 async fn check_closure_sudo<'a>(
     db: impl sqlx::PgExecutor<'a>,
     target: SudoReturn,
-    intake: ClosureIntake,
+    closure: ClosureAccess,
     account: uuid::Uuid,
 ) -> Result<(), StatusCode> {
     if !matches!(target, SudoReturn::Closure) {
         return Err(StatusCode::NOT_FOUND);
     }
-    if !intake.0 {
-        require_pending_closure(db, account).await?;
+    if !closure.intake_enabled {
+        require_cancellable_closure(db, account, closure.game_enabled).await?;
     }
     Ok(())
 }
 
-async fn require_pending_closure<'a>(
+async fn require_cancellable_closure<'a>(
     db: impl sqlx::PgExecutor<'a>,
     account: uuid::Uuid,
+    game_enabled: bool,
 ) -> Result<(), StatusCode> {
-    if !oteryn_identity::termination::pending_closure(db, account)
+    if !status::latest_status(db, account)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .is_some_and(|state| state.can_cancel(game_enabled))
     {
         Err(StatusCode::NOT_FOUND)
     } else {
@@ -466,7 +476,7 @@ async fn change(
     }
 }
 async fn sudo(
-    (Extension(intake), Extension(lang)): (Extension<ClosureIntake>, Extension<Language>),
+    (Extension(closure), Extension(lang)): (Extension<ClosureAccess>, Extension<Language>),
     State(service): State<Credentials>,
     Extension(session): Extension<BrowserSession>,
     Extension(limiter): Extension<RateLimiter>,
@@ -499,7 +509,7 @@ async fn sudo(
         return Err(StatusCode::UNAUTHORIZED);
     };
     if !service.enabled {
-        check_closure_sudo(&mut *tx, return_to, intake, id).await?;
+        check_closure_sudo(&mut *tx, return_to, closure, id).await?;
     }
     if !credentials::verify(input.current_password, password)
         .await

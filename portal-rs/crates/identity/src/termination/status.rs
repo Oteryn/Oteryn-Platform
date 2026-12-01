@@ -1,6 +1,6 @@
 //! Read-only account closure status derived from the lifecycle and retained Game evidence.
 use super::{AccountId, Error, Result, Terminations};
-use sqlx::{PgPool, types::time::OffsetDateTime};
+use sqlx::{PgExecutor, PgPool, types::time::OffsetDateTime};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +42,17 @@ pub struct ClosureStatus {
 }
 
 impl ClosureStatus {
+    pub fn is_pending(&self) -> bool {
+        matches!(
+            self.platform,
+            PlatformState::Scheduled | PlatformState::Pending
+        )
+    }
+
+    pub fn can_cancel(&self, game_enabled: bool) -> bool {
+        self.is_pending() && (game_enabled || !self.close_issued)
+    }
+
     pub fn game_message(&self) -> Option<&'static str> {
         match (self.platform, self.game) {
             (_, GameState::NotRequired) => None,
@@ -119,8 +130,16 @@ impl From<Evidence> for ClosureStatus {
 impl Terminations {
     /// Call with the account ID from the authenticated player's session.
     pub async fn latest_status(&self, owner: AccountId) -> Result<Option<ClosureStatus>> {
-        read(&self.pool, Some(owner), None).await
+        latest_status(&self.pool, owner).await
     }
+}
+
+/// Read the player's latest closure through either a pool or a locked transaction.
+pub async fn latest_status<'a>(
+    db: impl PgExecutor<'a>,
+    owner: AccountId,
+) -> Result<Option<ClosureStatus>> {
+    read(db, Some(owner), None).await
 }
 
 /// Call after the staff host, session, MFA and audit permission checks.
@@ -132,8 +151,8 @@ pub async fn operator_status(pool: &PgPool, reference: &str) -> Result<Option<Cl
     read(pool, None, Some(id)).await
 }
 
-async fn read(
-    pool: &PgPool,
+async fn read<'a>(
+    db: impl PgExecutor<'a>,
     owner: Option<AccountId>,
     reference: Option<Uuid>,
 ) -> Result<Option<ClosureStatus>> {
@@ -177,7 +196,7 @@ async fn read(
     )
     .bind(owner)
     .bind(reference)
-    .fetch_optional(pool)
+    .fetch_optional(db)
     .await?;
     Ok(evidence.map(Into::into))
 }

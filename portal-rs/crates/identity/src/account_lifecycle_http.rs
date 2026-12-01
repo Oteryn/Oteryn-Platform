@@ -667,20 +667,14 @@ async fn deletion(
     if closure.is_none() && !intake_enabled {
         return Err(StatusCode::NOT_FOUND);
     }
-    let pending = closure.as_ref().is_some_and(|state| {
-        matches!(
-            state.platform,
-            PlatformState::Scheduled | PlatformState::Pending
-        )
-    });
+    let pending = closure.as_ref().is_some_and(ClosureStatus::is_pending);
     let request_enabled = intake_enabled
         && closure
             .as_ref()
             .is_none_or(|state| state.platform == PlatformState::Cancelled);
-    let action = if pending
-        && closure
-            .as_ref()
-            .is_some_and(|state| st.game_enabled || !state.close_issued)
+    let action = if closure
+        .as_ref()
+        .is_some_and(|state| state.can_cancel(st.game_enabled))
     {
         format!("/{}/account/privacy/delete/cancel", l.code())
     } else if request_enabled {
@@ -889,7 +883,7 @@ pub(crate) async fn request_test_termination(
 ) -> Result<termination::Result<termination::Termination>, Box<dyn std::error::Error>> {
     let password = "closure financial fixture password";
     let actor = test_termination_actor(pool, account, password).await?;
-    let service = test_game_terminations(pool)?;
+    let service = test_game_terminations(pool, true)?;
     Ok(service
         .request(account, &actor, password, "TERMINATE")
         .await)
@@ -898,6 +892,7 @@ pub(crate) async fn request_test_termination(
 #[cfg(test)]
 fn test_game_terminations(
     pool: &PgPool,
+    intake: bool,
 ) -> Result<termination::Terminations, Box<dyn std::error::Error>> {
     // Accepting a request must initialize Game closure work in the same transaction.
     let boundary = termination::game_closure::runtime::Config::load(|key| match key {
@@ -910,7 +905,7 @@ fn test_game_terminations(
     Ok(termination::Terminations::new(
         pool.clone(),
         termination::Config {
-            enabled: true,
+            enabled: intake,
             ..Default::default()
         },
         boundary,
@@ -956,11 +951,13 @@ mod deletion_tests {
         };
         let password = "closure+fixture+password";
         let csrf = "b".repeat(64);
-        for (intake, language) in [
-            (true, Language::En),
-            (true, Language::Pl),
-            (false, Language::En),
-            (false, Language::Pl),
+        for (intake, game_enabled, language) in [
+            (true, true, Language::En),
+            (true, true, Language::Pl),
+            (false, false, Language::En),
+            (false, false, Language::Pl),
+            (false, true, Language::En),
+            (false, true, Language::Pl),
         ] {
             let lang = language.code();
             let closure = format!("/{lang}/account/privacy/delete");
@@ -969,66 +966,169 @@ mod deletion_tests {
                 "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
                  VALUES($1,$2,'active','en',now()) RETURNING id",
             )
-            .bind(format!("closure-sudo-{intake}-{lang}@example.test"))
+            .bind(format!(
+                "closure-sudo-{intake}-{game_enabled}-{lang}@example.test"
+            ))
             .bind(oteryn_identity::password::hash("closure fixture password")?)
             .fetch_one(pool)
             .await?;
             let token = oteryn_identity::mfa::random_token()?;
             let hash = Sha256::digest(token.as_bytes()).to_vec();
+            let pending = if !intake && game_enabled {
+                let actor =
+                    test_termination_actor(pool, account, "closure fixture password").await?;
+                let pending = test_game_terminations(pool, true)?
+                    .request(account, &actor, "closure fixture password", "TERMINATE")
+                    .await?;
+                sqlx::query(
+                    "UPDATE account_terminations
+                     SET created_at=now()-interval '15 days', scheduled_for=now()-interval '1 day'
+                     WHERE id=$1",
+                )
+                .bind(pending.id)
+                .execute(pool)
+                .await?;
+                Some(pending.id)
+            } else {
+                None
+            };
             sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
                          VALUES($1,$2,$3,'closure sudo',now()+interval '1 hour',now()+interval '1 day')")
                 .bind(&hash).bind(account).bind(&csrf).execute(pool).await?;
-            let termination = if intake {
-                test_game_terminations(pool)?
-            } else {
-                termination::Terminations::new(
-                    pool.clone(),
-                    termination::Config::default(),
-                    Arc::new(TerminationBoundary),
-                )?
+            let make_app = |game_enabled: bool| -> Result<Router, Box<dyn std::error::Error>> {
+                let termination = if game_enabled {
+                    test_game_terminations(pool, intake)?
+                } else {
+                    termination::Terminations::new(
+                        pool.clone(),
+                        termination::Config::default(),
+                        Arc::new(TerminationBoundary),
+                    )?
+                };
+                Ok(router(pool.clone(), termination, game_enabled)
+                    .merge(crate::credentials_http::router(
+                        service.clone(),
+                        intake,
+                        game_enabled,
+                    ))
+                    .layer(Extension(language)))
             };
-            let app = router(pool.clone(), termination, intake)
-                .merge(crate::credentials_http::router(service.clone(), intake))
-                .layer(Extension(language));
+            let app = make_app(game_enabled)?;
             let cookie = format!("{}={token}", oteryn_web::session::COOKIE_NAME);
             let peer: SocketAddr = "192.0.2.7:12345".parse()?;
-            let send = |method: &'static str, path: &str, cookie: String, form: String| {
-                let app = app.clone();
-                let path = path.to_owned();
-                async move {
-                    let mut request = Request::builder()
-                        .method(method)
-                        .uri(path)
-                        .header(header::COOKIE, cookie)
-                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                        .body(Body::from(form))?;
-                    request.extensions_mut().insert(ConnectInfo(peer));
-                    Ok::<_, Box<dyn std::error::Error>>(app.oneshot(request).await?)
-                }
-            };
+            let send_to =
+                |app: &Router, method: &'static str, path: &str, cookie: String, form: String| {
+                    let app = app.clone();
+                    let path = path.to_owned();
+                    async move {
+                        let mut request = Request::builder()
+                            .method(method)
+                            .uri(path)
+                            .header(header::COOKIE, cookie)
+                            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                            .body(Body::from(form))?;
+                        request.extensions_mut().insert(ConnectInfo(peer));
+                        Ok::<_, Box<dyn std::error::Error>>(app.oneshot(request).await?)
+                    }
+                };
             let form = format!("_csrf={csrf}&current_password={password}");
-            if !intake {
+            if !intake && !game_enabled {
                 for (method, body) in [("GET", String::new()), ("POST", form.clone())] {
                     assert_eq!(
-                        send(method, &sudo, cookie.clone(), body).await?.status(),
+                        send_to(&app, method, &sudo, cookie.clone(), body)
+                            .await?
+                            .status(),
                         StatusCode::NOT_FOUND
                     );
                 }
+                // Legacy closures have no Game work row.
                 sqlx::query("INSERT INTO account_terminations(account_id,scheduled_for) VALUES($1,now()+interval '7 days')")
                     .bind(account).execute(pool).await?;
             }
-            let response = send("GET", &sudo, cookie.clone(), String::new()).await?;
+            let response = send_to(&app, "GET", &sudo, cookie.clone(), String::new()).await?;
             assert_eq!(
                 response.status(),
                 StatusCode::OK,
                 "closure sudo with intake={intake} in {lang}"
             );
-            let page = send("GET", &closure, cookie.clone(), String::new()).await?;
+            let page = send_to(&app, "GET", &closure, cookie.clone(), String::new()).await?;
             assert_eq!(page.status(), StatusCode::OK);
             assert!(
                 std::str::from_utf8(&to_bytes(page.into_body(), 16_384).await?)?
                     .contains(&format!("href=\"{sudo}\""))
             );
+
+            let app = if let Some(pending) = pending {
+                let worker = test_game_terminations(pool, false)?;
+                let result = worker.run_worker(100).await?;
+                assert_eq!((result.blocked, result.finalized), (1, 0));
+                let close_id = || {
+                    sqlx::query_scalar::<_, Uuid>(
+                        "SELECT c.operation_id FROM plat3_closure_work w
+                         JOIN plat3_closure_commands c ON c.operation_id=w.close_operation_id
+                         WHERE w.termination_id=$1 AND c.command='CloseAccount'",
+                    )
+                    .bind(pending)
+                    .fetch_one(pool)
+                };
+                let operation = close_id().await?;
+
+                let disabled = make_app(false)?;
+                let page =
+                    send_to(&disabled, "GET", &closure, cookie.clone(), String::new()).await?;
+                assert_eq!(page.status(), StatusCode::OK);
+                let bytes = to_bytes(page.into_body(), 16_384).await?;
+                let html = std::str::from_utf8(&bytes)?;
+                assert!(html.contains("data-closure-status=\"closure-pending\""));
+                assert!(!html.contains(&sudo));
+                assert!(!html.contains(&format!("{closure}/cancel")));
+
+                let snapshot = || {
+                    sqlx::query_as::<_, (Option<String>, i64, i64, i64)>(
+                        "SELECT (SELECT xmin::text FROM web_sessions WHERE id_hash=$1),
+                                (SELECT count(*) FROM web_sessions WHERE account_id=$2),
+                                (SELECT coalesce(sum(count),0)::bigint FROM web_rate_limits),
+                                (SELECT count(*) FROM credential_security_events
+                                 WHERE account_id=$2 AND kind='sudo_confirmed')",
+                    )
+                    .bind(&hash)
+                    .bind(account)
+                    .fetch_one(pool)
+                };
+                let before = snapshot().await?;
+                // Refuse a form opened before the flag changed, even with valid credentials.
+                let refused =
+                    send_to(&disabled, "POST", &sudo, cookie.clone(), form.clone()).await?;
+                let after = snapshot().await?;
+                assert_eq!(
+                    (
+                        refused.status(),
+                        refused.headers().contains_key(header::SET_COOKIE),
+                        &after
+                    ),
+                    (StatusCode::NOT_FOUND, false, &before),
+                    "issued closure with Game disabled in {lang}",
+                );
+                for (method, body) in [("GET", String::new()), ("POST", String::new())] {
+                    let response = send_to(&disabled, method, &sudo, cookie.clone(), body).await?;
+                    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+                    assert!(!response.headers().contains_key(header::SET_COOKIE));
+                }
+                assert_eq!(snapshot().await?, before);
+                assert_eq!(worker.run_worker(100).await?, result);
+                assert_eq!(close_id().await?, operation);
+
+                let restored = make_app(true)?;
+                let page =
+                    send_to(&restored, "GET", &closure, cookie.clone(), String::new()).await?;
+                assert_eq!(page.status(), StatusCode::OK);
+                let bytes = to_bytes(page.into_body(), 16_384).await?;
+                assert!(std::str::from_utf8(&bytes)?.contains(&format!("href=\"{sudo}\"")));
+                restored
+            } else {
+                app
+            };
+            let send = |method, path: &str, cookie, form| send_to(&app, method, path, cookie, form);
 
             for (path, body, status) in [
                 (
@@ -1126,6 +1226,17 @@ mod deletion_tests {
             .await?;
             assert_eq!(response.status(), StatusCode::SEE_OTHER);
             assert_eq!(termination::pending_closure(pool, account).await?, intake);
+            if let Some(pending) = pending {
+                let resolution: String = sqlx::query_scalar(
+                    "SELECT w.resolution FROM plat3_closure_work w
+                     JOIN plat3_closure_commands c ON c.termination_id=w.termination_id
+                     WHERE w.termination_id=$1 AND c.command='ResolveAccountClosure'",
+                )
+                .bind(pending)
+                .fetch_one(pool)
+                .await?;
+                assert_eq!(resolution, "CANCEL");
+            }
             if !intake {
                 assert_eq!(
                     send("GET", &sudo, rotated.into(), String::new())
@@ -1185,7 +1296,7 @@ mod deletion_tests {
         .fetch_one(pool)
         .await?;
         let password = "closure race fixture password";
-        let service = test_game_terminations(pool)?;
+        let service = test_game_terminations(pool, true)?;
         if cancel {
             let actor = test_termination_actor(pool, account, password).await?;
             service
@@ -1295,7 +1406,7 @@ mod deletion_tests {
             ("confirmation", "TERMINATE"),
         ])?;
         let peer: SocketAddr = "127.0.0.1:12345".parse()?;
-        let response = router(pool.clone(), test_game_terminations(pool)?, true)
+        let response = router(pool.clone(), test_game_terminations(pool, true)?, true)
             .layer(Extension(Language::En))
             .layer(Extension(ConnectInfo(peer)))
             .oneshot(
