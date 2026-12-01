@@ -141,7 +141,7 @@ impl Dispatch {
     }
 
     /// Stripe readback remains available when voluntary refunds are disabled.
-    /// An undispatched booking requires the refund flag for its first POST.
+    /// Recovery requires the refund flag for every POST.
     pub fn configured_recovery(
         pool: PgPool,
         lookup: impl Fn(&str) -> Option<String>,
@@ -314,8 +314,8 @@ impl Dispatch {
         let mut tagged = true;
         let mut may_post = send && (mode == DispatchMode::Delivery || self.recovery_posts_enabled);
         if self.stripe.is_some() {
-            // Preserve the exact POST for attempts created before tagging was
-            // introduced. Only ordinary delivery can reuse a recent POST key.
+            // Reuse only a single recent attempt and preserve its exact POST,
+            // including the original form for attempts recorded before tagging.
             let attempted: Option<(bool, bool)> = sqlx::query_as(
                 "SELECT count(*)=1 AND min(created_at) > clock_timestamp() - interval '23 hours',
                         bool_and(after->>'tagged' IS NOT DISTINCT FROM 'true')
@@ -327,7 +327,7 @@ impl Dispatch {
             .await?;
             match attempted {
                 Some((within_window, recorded_tag)) => {
-                    may_post &= mode == DispatchMode::Delivery && within_window;
+                    may_post &= within_window;
                     tagged = recorded_tag;
                 }
                 None if may_post => {
