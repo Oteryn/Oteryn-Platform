@@ -25,6 +25,7 @@ tokio = { version = "1", features = ["macros"] }
 
 [dev-dependencies]
 oteryn-db = { workspace = true, features = ["test-support"] }
+oteryn-identity.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
 
 [dependencies.axum]

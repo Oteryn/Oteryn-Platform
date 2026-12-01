@@ -1073,6 +1073,7 @@ pub(crate) struct RefundReadback {
     pub capture_id: String,
     pub payment_intent: String,
     pub principal: i64,
+    pub full_refund_pending: bool,
 }
 
 impl StripeProvider {

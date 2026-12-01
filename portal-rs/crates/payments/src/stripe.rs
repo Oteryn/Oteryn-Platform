@@ -434,10 +434,24 @@ impl StripeProvider {
         if let Some(merchant) = &self.merchant {
             self.verify_merchant(merchant).await?;
         }
+        self.send_refund(intent_id, &intent, amount, request, true)
+            .await?
+            .outcome()
+            .ok_or(Error::Unavailable)
+    }
+
+    async fn send_refund(
+        &self,
+        intent_id: Uuid,
+        intent: &str,
+        amount: &Amount,
+        request: Option<Uuid>,
+        refresh_pending: bool,
+    ) -> Result<Refund, Error> {
         let body = {
             let mut fields = form_urlencoded::Serializer::new(String::new());
             fields
-                .append_pair("payment_intent", &intent)
+                .append_pair("payment_intent", intent)
                 .append_pair("amount", &amount.minor_units.to_string());
             if let Some(request) = request {
                 fields.append_pair("metadata[oteryn_refund]", &request.to_string());
@@ -451,11 +465,12 @@ impl StripeProvider {
             return Err(Error::Unavailable);
         }
         let id = refund.id.clone();
-        let refund = if matches!(refund.status.as_str(), "pending" | "requires_action") {
-            self.get(&format!("refunds/{id}")).await?
-        } else {
-            refund
-        };
+        let refund =
+            if refresh_pending && matches!(refund.status.as_str(), "pending" | "requires_action") {
+                self.get(&format!("refunds/{id}")).await?
+            } else {
+                refund
+            };
         if refund.id != id
             || refund.amount != amount.minor_units
             || !refund.currency.eq_ignore_ascii_case(&amount.currency)
@@ -463,11 +478,7 @@ impl StripeProvider {
         {
             return Err(Error::Unavailable);
         }
-        match refund.status.as_str() {
-            "succeeded" => Ok(RefundOutcome::Paid(refund.id)),
-            "failed" | "canceled" => Ok(RefundOutcome::Refused(refund.id)),
-            _ => Err(Error::Unavailable),
-        }
+        Ok(refund)
     }
 }
 
@@ -483,18 +494,65 @@ struct Refund {
     payment_intent: String,
 }
 
+impl Refund {
+    fn outcome(&self) -> Option<RefundOutcome> {
+        match self.status.as_str() {
+            "succeeded" => Some(RefundOutcome::Paid(self.id.clone())),
+            "failed" | "canceled" => Some(RefundOutcome::Refused(self.id.clone())),
+            _ => None,
+        }
+    }
+}
+
 impl StripeProvider {
-    /// Read the authenticated refund list for the captured charge. An
-    /// untagged historical request is attributable only by its original
-    /// idempotent POST, so a matching amount leaves that booking unresolved.
-    pub(crate) async fn read_refund(
+    /// Verify the merchant once for the POST and its capture readback. The
+    /// refund list also gives the current state of pending POST responses.
+    pub(crate) async fn reconcile_purchase_refund(
         &self,
         capture: &RefundReadback,
         refund: &crate::refund_policy::Refund,
         tagged: bool,
+        may_post: bool,
+        previous: Option<&RefundOutcome>,
     ) -> Result<(i64, RefundOutcome), Error> {
+        refund.amount.validate()?;
         let merchant = self.merchant().ok_or(Error::Disabled)?;
         self.verify_merchant(merchant).await?;
+        let posted = if may_post {
+            self.send_refund(
+                refund.intent,
+                &capture.payment_intent,
+                &refund.amount,
+                tagged.then_some(refund.request_id),
+                false,
+            )
+            .await
+            .ok()
+        } else {
+            None
+        };
+        self.read_refund(capture, refund, tagged, posted.as_ref(), previous)
+            .await
+    }
+
+    /// Untagged refunds require a bound provider reference for attribution.
+    async fn read_refund(
+        &self,
+        capture: &RefundReadback,
+        refund: &crate::refund_policy::Refund,
+        tagged: bool,
+        posted: Option<&Refund>,
+        previous: Option<&RefundOutcome>,
+    ) -> Result<(i64, RefundOutcome), Error> {
+        let posted_outcome = posted.and_then(Refund::outcome);
+        let expected = posted_outcome.as_ref().or(previous);
+        let expected_reference = match (posted, expected) {
+            (Some(row), _) => Some(row.id.as_str()),
+            (_, Some(RefundOutcome::Paid(reference) | RefundOutcome::Refused(reference))) => {
+                Some(reference.as_str())
+            }
+            _ => None,
+        };
         #[derive(Deserialize)]
         struct Entry {
             #[serde(flatten)]
@@ -538,15 +596,24 @@ impl StripeProvider {
                 {
                     return Err(Error::Unavailable);
                 }
-                if entry.metadata.get("oteryn_refund") == Some(&request) {
-                    if row.amount != refund.amount.minor_units || own.is_some() {
+                let tag = entry.metadata.get("oteryn_refund");
+                // An older inferred refusal can name a successful independent
+                // refund. It must stay in the cumulative total only.
+                let inferred_refusal = matches!(previous, Some(RefundOutcome::Refused(_)))
+                    && row.status == "succeeded";
+                if tag == Some(&request)
+                    || (tag.is_none()
+                        && !tagged
+                        && !inferred_refusal
+                        && expected_reference == Some(row.id.as_str()))
+                {
+                    if row.amount != refund.amount.minor_units
+                        || own.is_some()
+                        || posted.is_some_and(|posted| posted.id != row.id)
+                    {
                         return Err(Error::Unavailable);
                     }
-                    own = Some(match row.status.as_str() {
-                        "succeeded" => RefundOutcome::Paid(row.id.clone()),
-                        "failed" | "canceled" => RefundOutcome::Refused(row.id.clone()),
-                        _ => return Err(Error::Unavailable),
-                    });
+                    own = Some(row.outcome().ok_or(Error::Unavailable)?);
                 } else if !tagged
                     && row.amount == refund.amount.minor_units
                     && !matches!(row.status.as_str(), "failed" | "canceled")
@@ -565,6 +632,26 @@ impl StripeProvider {
             }
             if !page.has_more {
                 let full = succeeded == capture.principal;
+                if match expected {
+                    Some(RefundOutcome::Paid(reference)) => {
+                        !matches!(&own, Some(RefundOutcome::Paid(actual)) if actual == reference)
+                    }
+                    Some(RefundOutcome::Refused(reference)) => match &own {
+                        Some(RefundOutcome::Refused(actual)) => actual != reference,
+                        // Older conflicts recorded the independent refund ID
+                        // when Stripe never created a refund for the booking.
+                        None => {
+                            posted.is_some()
+                                || ambiguous
+                                || !seen.contains(reference)
+                                || succeeded <= capture.principal - refund.amount.minor_units
+                        }
+                        _ => true,
+                    },
+                    _ => posted.is_some() && own.is_none(),
+                } {
+                    return Err(Error::Unavailable);
+                }
                 let outcome = match (own, ambiguous, last_success) {
                     (Some(RefundOutcome::Refused(reference)), _, _) if full => {
                         RefundOutcome::Superseded(reference)
