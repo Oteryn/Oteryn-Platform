@@ -235,11 +235,6 @@ impl Terminations {
     pub async fn has_pending(&self, account: AccountId) -> Result<bool> {
         Ok(pending_closure(&self.pool, account).await?)
     }
-    /// A pending owner can open the cancellation page when intake is paused.
-    pub async fn deletion_page(&self, account: AccountId) -> Result<Option<bool>> {
-        let pending = self.has_pending(account).await?;
-        Ok((pending || self.accepts_requests()).then_some(pending))
-    }
     fn enabled(&self) -> Result<()> {
         if !self.config.enabled {
             return Err(Error::Disabled);

@@ -611,7 +611,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 ),
                 (export_enabled, "account/privacy/export", "panel-export"),
                 (
-                    true, // The owner check includes pending cancellations.
+                    true, // The owner check also allows existing closure history.
                     "account/privacy/delete",
                     "panel-delete",
                 ),
@@ -652,7 +652,6 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 },
                 staff_host::shell,
             ));
-            let terminations = closure.terminations.clone();
             let export_pool = db.clone();
             let app = app.layer(axum::Extension(vec![
                 oteryn_web::chrome::OwnerLink {
@@ -670,18 +669,10 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                         })
                     }),
                 },
-                oteryn_web::chrome::OwnerLink {
-                    route: "account/privacy/delete",
-                    allows: std::sync::Arc::new(move |account, _| {
-                        let terminations = terminations.clone();
-                        Box::pin(async move {
-                            terminations
-                                .deletion_page(account)
-                                .await
-                                .is_ok_and(|page| page.is_some())
-                        })
-                    }),
-                },
+                account_lifecycle_http::deletion_link(
+                    closure.terminations.clone(),
+                    oteryn_identity::navigation::game_closure_enabled(),
+                ),
             ]));
             let app = if let Some(dashboard) =
                 oteryn_admin::web::configured_dashboard_link(db.clone())?
