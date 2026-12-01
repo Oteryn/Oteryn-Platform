@@ -1,8 +1,8 @@
 //! Delivery of registration verification jobs through the existing outbox worker.
 //! Delivery is at least once: a crash after SMTP acceptance and before outbox acknowledgement can resend the message.
-use crate::worker::{Handler, HandlerFuture, Registry};
+use crate::worker::{DeliveryFuture, DeliveryOutcome, Handler, HandlerFuture, Registry};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
-use oteryn_admin::rbac::staff::{self, InvitationKey};
+use oteryn_admin::rbac::staff::{self, InvitationKey, InvitationMail, InvitationMailError};
 use oteryn_identity::verify::token_hash;
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -12,6 +12,7 @@ struct Mailer {
     smtp: AsyncSmtpTransport<Tokio1Executor>,
     from: lettre::message::Mailbox,
     origin: String,
+    invitation_key: Option<InvitationKey>,
 }
 impl std::fmt::Debug for Mailer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -62,9 +63,14 @@ pub fn register(registry: &mut Registry, pool: PgPool) -> Result<(), Box<dyn std
         smtp,
         from: std::env::var("OTERYN_MAIL_FROM")?.parse()?,
         origin: origin.trim_end_matches('/').into(),
+        invitation_key: if std::env::var("OTERYN_ADMIN_PANEL").as_deref() == Ok("true") {
+            InvitationKey::configured()
+        } else {
+            None
+        },
     });
     registry.register("email.verify", mailer.clone())?;
-    if InvitationKey::configured().is_some() {
+    if mailer.invitation_key.is_some() {
         registry.register(staff::MAIL_JOB, mailer.clone())?;
     }
     registry.register("email.account_exists", mailer)?;
@@ -88,26 +94,16 @@ struct InvitationPayload {
 }
 
 impl Mailer {
-    async fn prepare_invitation(
-        &self,
-        payload: InvitationPayload,
-    ) -> Result<Option<Message>, String> {
-        let key = InvitationKey::configured().ok_or("invitation mail configuration unavailable")?;
-        let mail = staff::mail(&self.pool, &key, payload.invitation, &self.origin)
-            .await
-            .map_err(|_| "invitation delivery unavailable")?;
-        mail.map(|mail| {
-            Message::builder()
-                .from(self.from.clone())
-                .to(mail
-                    .recipient
-                    .parse()
-                    .map_err(|_| "invalid invitation recipient")?)
-                .subject(mail.subject)
-                .body(mail.body)
-                .map_err(|_| "invitation message unavailable".into())
-        })
-        .transpose()
+    fn invitation_message(&self, mail: InvitationMail) -> Result<Message, String> {
+        Message::builder()
+            .from(self.from.clone())
+            .to(mail
+                .recipient
+                .parse()
+                .map_err(|_| "invalid invitation recipient")?)
+            .subject(mail.subject)
+            .body(mail.body)
+            .map_err(|_| "invitation message unavailable".into())
     }
     async fn prepare_existing(&self, payload: &ExistingPayload) -> Result<Option<Message>, String> {
         // Primary email changes permanently advance the hold from its initial -infinity.
@@ -187,26 +183,49 @@ impl Mailer {
 impl Handler for Mailer {
     fn run<'a>(&'a self, job: &'a oteryn_db::outbox::Job) -> HandlerFuture<'a> {
         Box::pin(async move {
+            match self.deliver(job).await? {
+                DeliveryOutcome::Complete => Ok(()),
+                DeliveryOutcome::Deferred => Err("invitation signing key does not match".into()),
+            }
+        })
+    }
+
+    fn deliver<'a>(&'a self, job: &'a oteryn_db::outbox::Job) -> DeliveryFuture<'a> {
+        Box::pin(async move {
             let message = if job.kind == "email.account_exists" {
                 let payload = serde_json::from_str(&job.payload)
                     .map_err(|_| "invalid account-exists payload")?;
                 self.prepare_existing(&payload).await?
             } else if job.kind == staff::MAIL_JOB {
-                let payload =
+                let payload: InvitationPayload =
                     serde_json::from_str(&job.payload).map_err(|_| "invalid invitation payload")?;
-                self.prepare_invitation(payload).await?
+                let key = self
+                    .invitation_key
+                    .as_ref()
+                    .ok_or("invitation mail configuration unavailable")?;
+                match staff::mail(&self.pool, key, payload.invitation, &self.origin).await {
+                    Ok(Some(mail)) => Some(self.invitation_message(mail)?),
+                    Ok(None) => None,
+                    Err(InvitationMailError::KeyMismatch) => {
+                        tracing::warn!(id = %job.id, "staff invitation signing key does not match; delivery deferred");
+                        return Ok(DeliveryOutcome::Deferred);
+                    }
+                    Err(InvitationMailError::Database(_)) => {
+                        return Err("invitation delivery unavailable".into());
+                    }
+                }
             } else {
                 let payload = serde_json::from_str(&job.payload)
                     .map_err(|_| "invalid verification payload")?;
                 self.prepare(&payload).await?
             };
             let Some(message) = message else {
-                return Ok(());
+                return Ok(DeliveryOutcome::Complete);
             };
             self.smtp
                 .send(message)
                 .await
-                .map(|_| ())
+                .map(|_| DeliveryOutcome::Complete)
                 .map_err(|_| "outbox mail delivery failed".into())
         })
     }
@@ -318,6 +337,7 @@ mod tests {
             smtp: AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("127.0.0.1").build(),
             from: "portal@example.test".parse()?,
             origin: "https://portal.example.test".into(),
+            invitation_key: None,
         };
         let raw = String::from_utf8(
             mailer
@@ -407,6 +427,7 @@ mod account_exists_tests {
             smtp: AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("127.0.0.1").build(),
             from: "portal@example.test".parse()?,
             origin: "https://portal.example.test".into(),
+            invitation_key: None,
         };
         let mut registry = Registry::default();
         registry.register("email.account_exists", Arc::new(mailer))?;
@@ -442,6 +463,7 @@ mod account_exists_tests {
             smtp: AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("127.0.0.1").build(),
             from: "portal@example.test".parse()?,
             origin: "https://portal.example.test".into(),
+            invitation_key: None,
         };
         let payload = ExistingPayload {
             account_id: id,

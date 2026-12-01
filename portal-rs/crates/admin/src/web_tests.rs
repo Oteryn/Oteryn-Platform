@@ -69,6 +69,110 @@ async fn request(app: Router, path: &str, host: &str) -> Response {
     .await
     .unwrap()
 }
+
+#[tokio::test]
+async fn legacy_invitation_redemption_requires_panel_and_csrf() {
+    use axum::extract::ConnectInfo;
+    use oteryn_identity::verify::token_hash;
+    use oteryn_web::{ratelimit::RateLimiter, session::COOKIE_NAME};
+    use std::net::SocketAddr;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = crate::rbac::tests::Database::open()
+        .await
+        .expect("PORTAL_TEST_DATABASE_URL required");
+    let pool = &db.pool;
+    let inviter: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,locale,status,email_verified_at)
+         VALUES ('inviter@example.test','fixture','en','active',now()) RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let recipient: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,locale,status,email_verified_at)
+         VALUES ('recipient@example.test','fixture','en','active',now()) RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id)
+         SELECT $1,id FROM roles WHERE key='platform_admin'",
+    )
+    .bind(inviter)
+    .execute(pool)
+    .await
+    .unwrap();
+    crate::test_staff::proof(pool, recipient).await.unwrap();
+    let bearer = "a".repeat(64);
+    let csrf = "b".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,
+                                  user_agent_summary,csrf_token,authorization_generation)
+         SELECT $1,id,now()+interval '1 hour',now()+interval '1 hour','invite-fixture',$2,
+                native_security_generation FROM accounts WHERE id=$3",
+    )
+    .bind(token_hash(&bearer))
+    .bind(&csrf)
+    .bind(recipient)
+    .execute(pool)
+    .await
+    .unwrap();
+    let token = "c".repeat(86);
+    let invitation: Uuid = sqlx::query_scalar(
+        "INSERT INTO staff_invitations(inviter,email,role_id,locale,token_hash,expires_at)
+         SELECT $1,'recipient@example.test',id,'en',$2,now()+interval '1 hour'
+           FROM roles WHERE key='support' RETURNING id",
+    )
+    .bind(inviter)
+    .bind(token_hash(&token))
+    .fetch_one(pool)
+    .await
+    .unwrap();
+
+    for (enabled, method, lang, csrf_header, expected) in [
+        (false, "GET", "en", true, StatusCode::NOT_FOUND),
+        (false, "POST", "pl", true, StatusCode::NOT_FOUND),
+        (true, "GET", "pl", true, StatusCode::OK),
+        (true, "POST", "en", false, StatusCode::FORBIDDEN),
+        (true, "POST", "en", true, StatusCode::OK),
+    ] {
+        let app = invitations::acceptance_router(pool.clone(), enabled)
+            .layer(Extension(RateLimiter::new(pool.clone())));
+        let mut request = Request::builder()
+            .method(method)
+            .uri(format!("/{lang}/staff-invitation?token={token}"))
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9000))))
+            .header(header::COOKIE, format!("{COOKIE_NAME}={bearer}"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        if csrf_header {
+            request = request.header("x-csrf-token", &csrf);
+        }
+        let response = app
+            .oneshot(request.body(Body::from(format!("token={token}"))).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "{enabled} {method} {lang}");
+        let accepted: bool =
+            sqlx::query_scalar("SELECT accepted_at IS NOT NULL FROM staff_invitations WHERE id=$1")
+                .bind(invitation)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        let granted: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM account_roles ar JOIN roles r ON r.id=ar.role_id
+                           WHERE ar.account_id=$1 AND r.key='support')",
+        )
+        .bind(recipient)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let should_grant = enabled && method == "POST" && csrf_header;
+        assert_eq!((accepted, granted), (should_grant, should_grant));
+    }
+    db.close().await;
+}
 #[tokio::test]
 async fn native_login_status_requires_staff_sign_in() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();

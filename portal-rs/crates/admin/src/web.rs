@@ -209,14 +209,16 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
         })
         && std::env::var("OTERYN_REPORTS_UNJUSTIFIED_LIMIT")
             .map_or(true, |v| v.parse::<u8>().is_ok_and(|n| n > 0));
+    let config = config_from_env()?;
+    let acceptance = invitations::acceptance_router(pool.clone(), config.admin_panel);
     let router = panel_router(
         pool.clone(),
-        config_from_env()?,
+        config,
         PortalIdentity::configured(pool.clone()),
         PortalIdentity::configured(pool.clone()),
         std::env::var("OTERYN_ADMIN_PLAYERS").is_ok_and(|value| value == "true"),
     );
-    let router = router.merge(invitations::acceptance_router(pool.clone()));
+    let router = router.merge(acceptance);
     let router = router.merge(crate::errors::configured_router(pool.clone())?);
     let router = router.merge(crate::newsletter::configured_router(pool)?);
     let router = if std::env::var("OTERYN_ADMIN_PRIVILEGED_GRANTS").as_deref() == Ok("true") {

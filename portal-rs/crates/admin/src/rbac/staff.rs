@@ -441,25 +441,39 @@ impl std::fmt::Debug for InvitationMail {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum InvitationMailError {
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+    #[error("invitation signing key does not match")]
+    KeyMismatch,
+}
+
 /// Resolve the recipient and content only while the invitation is pending.
 pub async fn mail(
     pool: &PgPool,
     key: &InvitationKey,
     invitation: Uuid,
     origin: &str,
-) -> Result<Option<InvitationMail>, sqlx::Error> {
+) -> Result<Option<InvitationMail>, InvitationMailError> {
     let token = key.token(invitation);
-    let recipient: Option<(String, String)> = sqlx::query_as(
-        "SELECT i.email,coalesce(a.locale,i.locale)
+    let recipient: Option<(String, String, bool)> = sqlx::query_as(
+        "SELECT i.email,coalesce(a.locale,i.locale),i.token_hash=$2
         FROM staff_invitations i LEFT JOIN accounts a ON lower(a.email)=i.email
-        WHERE i.id=$1 AND i.token_hash=$2 AND i.accepted_at IS NULL AND i.revoked_at IS NULL
+        WHERE i.id=$1 AND i.accepted_at IS NULL AND i.revoked_at IS NULL
           AND i.expires_at>clock_timestamp()",
     )
     .bind(invitation)
     .bind(token_hash(&token))
     .fetch_optional(pool)
     .await?;
-    Ok(recipient.map(|(recipient, locale)| InvitationMail {
+    let Some((recipient, locale, key_matches)) = recipient else {
+        return Ok(None);
+    };
+    if !key_matches {
+        return Err(InvitationMailError::KeyMismatch);
+    }
+    Ok(Some(InvitationMail {
         recipient,
         subject: crate::web::text(&locale, "invite-mail-subject"),
         body: format!(
