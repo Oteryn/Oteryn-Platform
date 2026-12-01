@@ -66,11 +66,14 @@ impl oteryn_notify::AccountState for AccountState {
         })
     }
 }
-pub fn configured_router(pool: sqlx::PgPool) -> Router {
-    if !std::env::var("OTERYN_ACCOUNT_CREDENTIALS").is_ok_and(|v| v == "true") {
-        return Router::new();
-    }
-    configured_service(pool).map_or_else(Router::new, router)
+/// Build the public routes and report whether general password confirmation is available.
+pub fn configured_router(pool: sqlx::PgPool, closure_intake: bool) -> (Router, bool) {
+    let Some(mut service) = configured_service(pool) else {
+        return (Router::new(), false);
+    };
+    let credentials_enabled = oteryn_identity::navigation::sudo_enabled();
+    service.enabled = credentials_enabled;
+    (router(service, closure_intake), credentials_enabled)
 }
 
 fn configured_service(pool: sqlx::PgPool) -> Option<Credentials> {
@@ -95,11 +98,34 @@ mod staff_confirmation_http;
 pub use staff_confirmation_http::game_enforcement_routes as game_enforcement_confirmation_routes;
 pub use staff_confirmation_http::routes as staff_confirmation_routes;
 
-/// Supply the real T16/T21 revoker at composition once those modules are integrated.
-pub fn router(service: Credentials) -> Router {
-    if !service.enabled {
-        return Router::new();
+#[derive(Clone, Copy)]
+struct ClosureOnly {
+    intake_enabled: bool,
+}
+
+impl ClosureOnly {
+    async fn authorize<'a>(
+        self,
+        db: impl sqlx::PgExecutor<'a>,
+        target: SudoReturn,
+        account: uuid::Uuid,
+    ) -> Result<(), StatusCode> {
+        if !matches!(target, SudoReturn::Closure) {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        if self.intake_enabled
+            || oteryn_identity::termination::pending_closure(db, account)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        {
+            Ok(())
+        } else {
+            Err(StatusCode::NOT_FOUND)
+        }
     }
+}
+
+pub(super) fn router(service: Credentials, closure_intake: bool) -> Router {
     let mut sessions = SessionLayer::new(service.pool.clone());
     sessions.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
         .ok()
@@ -115,6 +141,10 @@ pub fn router(service: Credentials) -> Router {
     }
     let mut routes = Router::new();
     for prefix in ["", "/pl", "/en"] {
+        routes = routes.route(&format!("{prefix}/account/sudo"), get(show_sudo).post(sudo));
+        if !service.enabled {
+            continue;
+        }
         routes = routes
             .route(
                 &format!("{prefix}/password/change"),
@@ -122,7 +152,6 @@ pub fn router(service: Credentials) -> Router {
                     .post(change)
                     .put(change),
             )
-            .route(&format!("{prefix}/account/sudo"), get(show_sudo).post(sudo))
             .route(&format!("{prefix}/account/security"), get(security_landing))
             .route(
                 &format!("{prefix}/account/security/native-devices"),
@@ -133,6 +162,11 @@ pub fn router(service: Credentials) -> Router {
                     ),
                 ),
             );
+    }
+    if !service.enabled {
+        routes = routes.layer(Extension(ClosureOnly {
+            intake_enabled: closure_intake,
+        }));
     }
     rate_limited(
         routes.route_layer(axum::middleware::from_fn_with_state(
@@ -300,11 +334,18 @@ impl SudoQuery {
 }
 
 async fn show_sudo(
+    State(service): State<Credentials>,
+    closure: Option<Extension<ClosureOnly>>,
     Extension(lang): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     OriginalUri(uri): OriginalUri,
 ) -> Result<Response, StatusCode> {
     let (return_to, _, before) = sudo_target(&uri)?;
+    if !service.enabled {
+        let Extension(closure) = closure.ok_or(StatusCode::NOT_FOUND)?;
+        let account = session.account_id().await.ok_or(StatusCode::NOT_FOUND)?;
+        closure.authorize(&service.pool, return_to, account).await?;
+    }
     page(lang, session, false, return_to, before).await
 }
 
@@ -438,6 +479,7 @@ async fn change(
 async fn sudo(
     Extension(lang): Extension<Language>,
     State(service): State<Credentials>,
+    closure: Option<Extension<ClosureOnly>>,
     (Extension(session), Extension(limiter)): (Extension<BrowserSession>, Extension<RateLimiter>),
     oteryn_web::ratelimit::ClientSource(peer): oteryn_web::ratelimit::ClientSource,
     parts: axum::http::request::Parts,
@@ -467,6 +509,10 @@ async fn sudo(
     else {
         return Err(StatusCode::UNAUTHORIZED);
     };
+    if !service.enabled {
+        let Extension(closure) = closure.ok_or(StatusCode::NOT_FOUND)?;
+        closure.authorize(&mut *tx, return_to, id).await?;
+    }
     if !credentials::verify(input.current_password, password)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?

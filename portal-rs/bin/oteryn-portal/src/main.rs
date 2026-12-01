@@ -427,8 +427,11 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 oteryn_wiki::entities::EntityState::configured(db.clone(), catalog_ready.clone()),
             );
             let app = app.merge(oteryn_support::tickets::configured_router(db.clone())?);
-            let credentials = credentials_http::configured_router(db.clone());
-            let password_confirmation = credentials.has_routes();
+            let (credentials, password_confirmation) = credentials_http::configured_router(
+                db.clone(),
+                closure.terminations.accepts_requests()
+                    && oteryn_identity::navigation::game_closure_enabled(),
+            );
             let app = app.merge(credentials);
             let export = export_http::configured_router(
                 db.clone(),
