@@ -56,14 +56,6 @@ impl Challenge {
 
 impl Binding<'_> {
     pub(crate) async fn needs_step_up(&self, db: &mut PgConnection) -> Result<bool, Error> {
-        self.needs_step_up_with_native(db, false).await
-    }
-
-    pub(crate) async fn needs_step_up_with_native(
-        &self,
-        db: &mut PgConnection,
-        native: bool,
-    ) -> Result<bool, Error> {
         let threshold = match std::env::var("OTERYN_COIN_OP_AUTH_THRESHOLD") {
             Ok(value) => value
                 .parse::<u64>()
@@ -82,23 +74,15 @@ impl Binding<'_> {
             return Ok(false);
         }
         let known: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT FROM wallet_op_authorizations p JOIN wallet_transfers t
-               ON t.id=p.operation_id AND t.sender_id=p.sender_id AND t.recipient_id=p.recipient_id
-               WHERE p.effect='browser_transfer' AND p.consumed_at IS NOT NULL
-                 AND p.sender_id=$1 AND p.recipient_id=$2)",
-        )
-        .bind(self.sender)
-        .bind(self.recipient)
-        .fetch_one(&mut *db)
-        .await?;
-        if known || !native {
-            return Ok(!known);
-        }
-        let known: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT FROM wallet_coin_wire_operations w
-               JOIN wallet_transfers t ON t.id=w.operation_id
-               WHERE w.version=2 AND w.route='transfers'
-                 AND t.sender_id=$1 AND t.recipient_id=$2)",
+            "SELECT EXISTS (SELECT FROM wallet_transfers t
+                 JOIN wallet_op_authorizations p ON p.operation_id=t.id
+                   AND p.sender_id=t.sender_id AND p.recipient_id=t.recipient_id
+                 WHERE t.sender_id=$1 AND t.recipient_id=$2
+                   AND p.effect='browser_transfer' AND p.consumed_at IS NOT NULL)
+              OR EXISTS (SELECT FROM wallet_transfers t
+                 JOIN wallet_coin_wire_operations w ON w.operation_id=t.id
+                 WHERE t.sender_id=$1 AND t.recipient_id=$2
+                   AND w.version=2 AND w.route='transfers')",
         )
         .bind(self.sender)
         .bind(self.recipient)
@@ -244,7 +228,10 @@ pub(crate) async fn enqueue_confirmation(
                     format(E'%s\n%s: %s\n%s: %s\n%s: %s\n%s: %s',
                            CASE WHEN coalesce(mail_locale,locale)='pl' THEN 'Kod jest ważny przez 10 minut.'
                                 ELSE 'This code expires in 10 minutes.' END,
-                           'Operation', $2::uuid, 'Recipient', $3::uuid, 'Coins', $4::bigint, 'Code', $5::uuid) AS body
+                           CASE WHEN coalesce(mail_locale,locale)='pl' THEN 'Operacja' ELSE 'Operation' END, $2::uuid,
+                           CASE WHEN coalesce(mail_locale,locale)='pl' THEN 'Odbiorca' ELSE 'Recipient' END, $3::uuid,
+                           CASE WHEN coalesce(mail_locale,locale)='pl' THEN 'Monety' ELSE 'Coins' END, $4::bigint,
+                           CASE WHEN coalesce(mail_locale,locale)='pl' THEN 'Kod' ELSE 'Code' END, $5::uuid) AS body
              FROM accounts WHERE id=$1
          ), mail AS (
              INSERT INTO email_outbox (account_id,category,recipient,subject,text_body,html_body)

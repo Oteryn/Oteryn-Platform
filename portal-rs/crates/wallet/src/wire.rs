@@ -181,6 +181,7 @@ fn error(err: Error) -> Response {
             Refusal::Disabled
             | Refusal::TransferStateUnknown
             | Refusal::AuditDenied
+            | Refusal::PurchaseEvidenceRequired
             | Refusal::MarketRestoreFenced
             | Refusal::MarketNoSettlement
             | Refusal::MarketEvidenceIncomplete,
@@ -488,9 +489,6 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
         }
         "market/settlements" => {
             let b = id(&value, "buyer_account_id", false)?;
-            if !replay {
-                ledger.coin_account(b).await?;
-            }
             ledger
                 .settle_wire(
                     key,
