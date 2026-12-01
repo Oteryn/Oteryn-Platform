@@ -331,16 +331,41 @@ async fn display_name_upgrade_preserves_edits_and_erases_closed_accounts() -> Te
     )
     .execute(&pool)
     .await?;
-    migrate(&pool).await?;
-    let rows: Vec<(String, String)> =
-        sqlx::query_as("SELECT display_name,profile_display_name FROM accounts ORDER BY email")
-            .fetch_all(&pool)
-            .await?;
+    MIGRATOR.run_to(20261202102900, &pool).await?;
+    let names = || {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT display_name,profile_display_name FROM accounts ORDER BY email",
+        )
+        .fetch_all(&pool)
+    };
     assert_eq!(
-        rows,
+        names().await?,
         ["", "", "Original", "Żółty Lis", "Newer staff edit"]
             .map(|name| (name.to_owned(), String::new()))
     );
+
+    let staff_name = "ą".repeat(80);
+    sqlx::query("UPDATE accounts SET display_name=$1 WHERE email='staff@example.test'")
+        .bind(&staff_name)
+        .execute(&pool)
+        .await?;
+    migrate(&pool).await?;
+    assert_eq!(
+        names().await?,
+        ["", "", "Original", "Żółty Lis", &staff_name]
+            .map(|name| (name.to_owned(), name.to_owned()))
+    );
+
+    for name in ["ę".repeat(80), String::new()] {
+        let row: (String, String) = sqlx::query_as(
+            "UPDATE accounts SET display_name=$1 WHERE email='staff@example.test'
+             RETURNING display_name,profile_display_name",
+        )
+        .bind(&name)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(row, (name.clone(), name));
+    }
     drop_migration_database(root, pool, database).await
 }
 
