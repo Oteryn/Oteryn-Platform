@@ -290,7 +290,7 @@ test('moderator creates sanctions, revokes them, and adjudicates requested appea
             a.choose_decision, a.reviewing, a.overturn, a.uphold,
           ]);
           await expect(choices).toHaveValue('');
-          await expect(choices.locator('option:checked')).toBeDisabled();
+          await expect(choices.locator('option:checked')).toHaveJSProperty('disabled', true);
           await submitForm(appeal, { appeal_status: 'reviewing', appeal_outcome: 'Review started' });
           await expect(staff.locator('main > p')).toContainText([`${a.appeal_status}: ${a['appeal-reviewing']}`]);
           await labels(staff, ['Review started']);
