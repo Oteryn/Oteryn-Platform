@@ -2848,6 +2848,153 @@ pub(super) mod cutover_tests {
         db.close().await
     }
     #[tokio::test]
+    async fn postgres_sandbox_order_list_respects_checkout_availability() -> TestResult {
+        use crate::{coin::checkout_path, coin_store::CoinPurchases as BrowserPurchases};
+        use axum::{
+            Extension, Router,
+            body::{Body, to_bytes},
+            http::{Request, StatusCode, header},
+            middleware,
+            routing::get,
+        };
+        use oteryn_web::session::{self, BrowserSession, PrivilegeChange, SessionLayer};
+        use tower::ServiceExt;
+
+        let db = Fixture::open().await?;
+        let payer = db.payer;
+        let mut settings = db.service.settings.clone();
+        settings.environment = "stripe:testing".into();
+        settings.packages[0].price.currency = "PLN".into();
+        settings.packages[0].coins = 250;
+        let stripe = Arc::new(
+            BrowserPurchases::with_stripe(
+                db.pool.clone(),
+                settings,
+                crate::stripe::tests::provider_for_offer_fixture(db.pool.clone()),
+                db.service.host.clone(),
+            )
+            .with_test_maturity(),
+        );
+        let package = stripe
+            .catalogue(payer, None)
+            .await?
+            .packages
+            .pop()
+            .ok_or("missing Stripe package")?;
+        let stripe_order = stripe
+            .create_order(
+                payer,
+                &CoinOrderRequest {
+                    request_id: Uuid::now_v7(),
+                    package_id: package.id,
+                    quote_id: package.quote_id,
+                    character_id: None,
+                },
+            )
+            .await?;
+        assert_eq!(stripe_order.state, OrderState::AwaitingPayment);
+        assert!(stripe_order.checkout_url.is_some());
+
+        let awaiting = db.service.create_order(payer, &db.request().await?).await?;
+        let settled = db.service.create_order(payer, &db.request().await?).await?;
+        let settled = db
+            .service
+            .sandbox_complete(payer, settled.order_id, false)
+            .await?;
+        assert!(settled.checkout_url.is_none());
+        let sandbox = Arc::new(BrowserPurchases::new(
+            db.pool.clone(),
+            db.service.settings.clone(),
+            TestProvider::new(&[8; 32])?,
+            db.service.host.clone(),
+        ));
+
+        let session_fixture = Router::new()
+            .route(
+                "/fixture-session",
+                get(
+                    move |Extension(session): Extension<BrowserSession>| async move {
+                        session::rotate(&session, PrivilegeChange::Login(payer))
+                            .await
+                            .map(|_| StatusCode::OK)
+                            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+                    },
+                ),
+            )
+            .route_layer(middleware::from_fn_with_state(
+                SessionLayer::new(db.pool.clone()),
+                session::middleware,
+            ));
+        let login = session_fixture
+            .oneshot(Request::get("/fixture-session").body(Body::empty())?)
+            .await?;
+        assert_eq!(login.status(), StatusCode::OK);
+        let cookie = login.headers()[header::SET_COOKIE]
+            .to_str()?
+            .split(';')
+            .next()
+            .ok_or("missing session cookie")?;
+        let get = |path: &str| {
+            Request::get(path)
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+        };
+        let app = crate::coin_http::router(db.pool.clone(), Some(sandbox.clone()));
+        let stripe_app = crate::coin_http::router(db.pool.clone(), Some(stripe.clone()));
+        let disabled_app = crate::coin_http::router(db.pool.clone(), None);
+        for (lang, state) in [("en", "Awaiting payment"), ("pl", "Oczekuje na płatność")] {
+            let list_path = format!("/{lang}/panel/payments/coin-checkout");
+            let anonymous = app
+                .clone()
+                .oneshot(Request::get(&list_path).body(Body::empty())?)
+                .await?;
+            assert_eq!(anonymous.status(), StatusCode::SEE_OTHER);
+            assert_eq!(
+                anonymous.headers()[header::LOCATION],
+                format!("/{lang}/login")
+            );
+            for disabled in [&stripe_app, &disabled_app] {
+                let response = disabled.clone().oneshot(get(&list_path)?).await?;
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert!(to_bytes(response.into_body(), 65536).await?.is_empty());
+            }
+            let response = app.clone().oneshot(get(&list_path)?).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+            assert!(html.contains(&format!("<html lang=\"{lang}\">")));
+            let stripe_path = format!("{}?lang={lang}", checkout_path(stripe_order.order_id));
+            assert_eq!(
+                app.clone().oneshot(get(&stripe_path)?).await?.status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert!(
+                !html.contains(&format!("href=\"{stripe_path}\"")),
+                "{lang} lists a Stripe checkout link"
+            );
+            let stripe_card = html
+                .split("<article")
+                .find(|card| card.contains("<dd>250</dd>"))
+                .ok_or("missing Stripe order card")?;
+            assert!(stripe_card.contains(state));
+            for order in [&awaiting, &settled] {
+                let path = format!("{}?lang={lang}", checkout_path(order.order_id));
+                assert!(html.contains(&format!("href=\"{path}\"")));
+                assert_eq!(
+                    app.clone().oneshot(get(&path)?).await?.status(),
+                    StatusCode::OK
+                );
+            }
+        }
+        assert_eq!(
+            stripe.order(payer, stripe_order.request_id).await?,
+            stripe_order
+        );
+        assert_eq!(sandbox.order(payer, awaiting.request_id).await?, awaiting);
+        assert_eq!(sandbox.order(payer, settled.request_id).await?, settled);
+        db.close().await
+    }
+
+    #[tokio::test]
     async fn postgres_round_three_sandbox_link_follows_active_checkout_provider() -> TestResult {
         let fixture = Fixture::open().await?;
         let payer = fixture.payer;
