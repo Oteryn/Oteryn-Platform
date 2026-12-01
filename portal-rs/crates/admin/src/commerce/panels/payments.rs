@@ -205,8 +205,10 @@ pub(in crate::commerce) const PAYMENTS: &str = "
     LEFT JOIN coin_purchase_reversals r ON r.order_id=o.id
     LEFT JOIN coin_purchase_holds h ON h.account_id=p.account_id
     CROSS JOIN LATERAL (
-        SELECT COALESCE(SUM(d.owed),0)::bigint AS owed,
-            jsonb_agg(jsonb_build_array(reversal.id,COALESCE(d.owed,0)) ORDER BY reversal.id) AS reversals
+        SELECT COALESCE(SUM(d.owed) FILTER (WHERE d.owed>0),0)::bigint AS owed,
+            MAX(d.owed) FILTER (WHERE reversal.id=r.id) AS native_owed,
+            bool_or(reversal.id IS DISTINCT FROM r.id) AS additional_reversal,
+            jsonb_agg(jsonb_build_array(reversal.id,GREATEST(d.owed,0)) ORDER BY reversal.id) AS reversals
         FROM (
             SELECT r.id WHERE r.payer_account_id=p.account_id
             UNION
@@ -216,7 +218,7 @@ pub(in crate::commerce) const PAYMENTS: &str = "
             JOIN browser_topup_reversals b ON b.receipt_id=i.id AND b.intent_id=i.intent_id
             WHERE i.intent_id=p.id AND i.account_id=p.account_id AND b.payer=p.account_id
         ) reversal
-        LEFT JOIN coin_outstanding_debts d ON d.reversal_id=reversal.id AND d.account_id=p.account_id AND d.owed>0
+        LEFT JOIN coin_outstanding_debts d ON d.reversal_id=reversal.id AND d.account_id=p.account_id
     ) debt
     LEFT JOIN LATERAL (
         SELECT id FROM coin_purchase_hold_releases WHERE account_id=p.account_id
@@ -243,7 +245,10 @@ pub(in crate::commerce) const PAYMENTS: &str = "
             p.id,p.account_id,p.provider,p.currency,p.amount,p.state,
             extract(epoch FROM p.updated_at),o.id,o.revision,o.exponent,o.review_required,o.code,
             r.id,r.kind,r.outcome,
-            CASE WHEN debt.reversals IS NOT NULL THEN jsonb_build_array(debt.owed,debt.reversals) END,
+            -- The digest already includes r.id. Keep the legacy nullable debt scalar
+            -- for that evidence alone and hash the full set for additional reversals.
+            CASE WHEN debt.additional_reversal THEN jsonb_build_array(debt.owed,debt.reversals)
+                 ELSE to_jsonb(debt.native_owed) END,
             h.hold_id,h.order_id,release.id,
             evidence.refund_settled,evidence.refund_refused,evidence.refund_requested,evidence.credited,
             refund_request.id,extract(epoch FROM refund_request.updated_at),

@@ -2985,6 +2985,75 @@ fn payment_review_app(h: &Harness) -> axum::Router {
     )
 }
 
+#[tokio::test]
+async fn postgres_payment_review_panel_flag_controls_route_and_link() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let h = Harness::new().await.expect("PostgreSQL required");
+    let enabled = std::env::var("OTERYN_PANEL_PAYMENTS_ENABLED").as_deref() == Ok("true");
+    let config = crate::web::PanelConfig {
+        admin_panel: true,
+        host: "staff.test".into(),
+    };
+    let landing = crate::web::router(
+        h.pool.clone(),
+        config,
+        Session(h.actor, h.pool.clone()),
+        Authority(h.pool.clone()),
+    );
+    let feature = panels::configured(h.pool.clone()).unwrap();
+    for lang in ["en", "pl"] {
+        let response = landing
+            .clone()
+            .oneshot(
+                HttpRequest::get("/admin")
+                    .header("host", "staff.test")
+                    .header("accept-language", lang)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            to_bytes(response.into_body(), 200_000)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(
+            html.contains(&format!("\"/admin/payment-review?lang={lang}\"")),
+            enabled,
+        );
+        for (method, mounted_status) in [
+            ("GET", StatusCode::SEE_OTHER),
+            ("POST", StatusCode::FORBIDDEN),
+        ] {
+            let request = HttpRequest::builder()
+                .method(method)
+                .uri(format!("/admin/payment-review?lang={lang}"))
+                .header("host", "staff.test")
+                .body(Body::empty())
+                .unwrap();
+            let mounted = enabled
+                && crate::web::PanelConfig::configured()
+                    .unwrap()
+                    .matches_host(request.headers());
+            let response = feature.clone().oneshot(request).await.unwrap();
+            assert_eq!(
+                response.status(),
+                if mounted {
+                    mounted_status
+                } else {
+                    StatusCode::NOT_FOUND
+                },
+                "{method} with payment review flag set to {enabled}",
+            );
+        }
+    }
+    h.close().await;
+}
+
 async fn payment_review_detail(app: &axum::Router, payment: Uuid) -> (String, String) {
     let response = app
         .clone()
@@ -3079,11 +3148,8 @@ async fn repay_review_debt(h: &Harness, coins: i64) {
     tx.commit().await.unwrap();
 }
 
-#[tokio::test]
-async fn postgres_payment_review_sums_capture_debt_and_conflicts_after_repayment() {
-    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
-    let h = Harness::new().await.expect("PostgreSQL required");
-    let payment: Uuid = sqlx::query_scalar(
+async fn seed_native_payment_review(h: &Harness, first_coins: i64) -> (Uuid, Uuid) {
+    sqlx::query_as(
         "WITH wallet AS (
              INSERT INTO wallet_accounts(account_id) VALUES($1)
          ), intent AS (
@@ -3101,31 +3167,264 @@ async fn postgres_payment_review_sums_capture_debt_and_conflicts_after_repayment
                  (id,payer_account_id,request_id,quote_id,package_id,coins,minor_units,currency,exponent,
                   environment,payment_intent_id,state,code,receipt_id,review_required)
              SELECT uuidv7(),$1,uuidv7(),q.id,q.package_id,100,100,'PLN',2,'testing',r.intent_id,
-                    'paid','COIN_ORDER_REVERSAL_REVIEW',r.id,true FROM quote q CROSS JOIN receipt r RETURNING id
+                    'paid','COIN_ORDER_REVERSAL_REVIEW',r.id,true FROM quote q CROSS JOIN receipt r
+             RETURNING id,payment_intent_id
          ), first AS (
              INSERT INTO coin_purchase_reversals
                  (id,order_id,payer_account_id,kind,provider,provider_event_id,coins,debited,outcome,partial,created_at)
-             SELECT uuidv7(),id,$1,'refund','stripe','evt_first',20,0,'held',true,now()-interval '1 day'
+             SELECT uuidv7(),id,$1,'refund','stripe','evt_first',$2,0,'held',true,now()-interval '1 day'
              FROM purchase RETURNING id,order_id
          ), hold AS (
              INSERT INTO coin_purchase_holds(account_id,order_id,reason)
              SELECT $1,id,'reversal_insufficient_balance' FROM purchase
-         ), events AS (
+         ), event AS (
              INSERT INTO stripe_events(event_id,body_sha256,outcome)
-             VALUES ('evt_first',sha256('first'::bytea),'applied'),('evt_later',sha256('later'::bytea),'applied')
-             RETURNING event_id
+             VALUES('evt_first',sha256('first'::bytea),'applied') RETURNING event_id
          ), journal AS (
              INSERT INTO coin_capture_reversals
                  (id,order_id,event_id,payer,phase,minor_units,coins,allocated,debited,dispute_debit_proven)
-             SELECT CASE WHEN event_id='evt_first' THEN first.id ELSE uuidv7() END,order_id,event_id,$1,
-                    'refund',CASE WHEN event_id='evt_first' THEN 20 ELSE 50 END,
-                    CASE WHEN event_id='evt_first' THEN 20 ELSE 30 END,0,0,false FROM first CROSS JOIN events
-         ) SELECT id FROM intent",
+             SELECT id,order_id,event_id,$1,'refund',$2,$2,0,0,false FROM first CROSS JOIN event
+         ) SELECT payment_intent_id,id FROM purchase",
     )
     .bind(h.target)
+    .bind(first_coins)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap()
+}
+
+async fn add_review_capture_reversal(h: &Harness, order: Uuid, minor_units: i64, coins: i64) {
+    sqlx::query(
+        "WITH event AS (
+             INSERT INTO stripe_events(event_id,body_sha256,outcome)
+             VALUES('evt_extra',sha256('extra'::bytea),'applied') RETURNING event_id
+         ) INSERT INTO coin_capture_reversals
+             (id,order_id,event_id,payer,phase,minor_units,coins,allocated,debited,dispute_debit_proven)
+         SELECT uuidv7(),$1,event_id,$2,'refund',$3,$4,0,0,false FROM event",
+    )
+    .bind(order)
+    .bind(h.target)
+    .bind(minor_units)
+    .bind(coins)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn postgres_payment_review_preserves_legacy_digest_until_evidence_changes() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let h = Harness::new().await.expect("PostgreSQL required");
+    let (payment, order) = seed_native_payment_review(&h, 25).await;
+    // Hash the fixture as the previous release did, including its nullable scalar debt slot.
+    let legacy_version = || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT encode(sha256(convert_to(jsonb_build_array(
+                p.id,p.account_id,p.provider,p.currency,p.amount,p.state,
+                extract(epoch FROM p.updated_at),o.id,o.revision,o.exponent,o.review_required,o.code,
+                r.id,r.kind,r.outcome,d.owed,h.hold_id,h.order_id,NULL,
+                false,false,false,false,NULL,NULL,NULL,NULL,NULL,
+                NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL
+             )::text,'UTF8')),'hex')
+             FROM payment_intents p
+             JOIN coin_purchase_orders o ON o.payment_intent_id=p.id
+             JOIN coin_purchase_reversals r ON r.order_id=o.id
+             JOIN coin_purchase_holds h ON h.account_id=p.account_id
+             LEFT JOIN coin_outstanding_debts d ON d.reversal_id=r.id
+             WHERE p.id=$1",
+        )
+        .bind(payment)
+        .fetch_one(&h.pool)
+    };
+    let version = legacy_version().await.unwrap();
+    let recorded_request = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO commerce_operations(id,actor_id,target_id,command,reason_sha256,requires_approval,result)
+         VALUES($1,$2,$3,'{\"kind\":\"reconcile\"}',encode(sha256('evidence_reviewed'::bytea),'hex'),false,
+                jsonb_build_object('resolution_code','reviewed_no_payment_state_change',
+                                   'state','succeeded','intent',$3::uuid,'review_version',$4::text))",
+    )
+    .bind(recorded_request)
+    .bind(h.actor)
+    .bind(payment)
+    .bind(&version)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+
+    let panel = payment_review_app(&h);
+    let legacy = router(
+        h.pool.clone(),
+        crate::web::PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        Session(h.actor, h.pool.clone()),
+        Authority(h.pool.clone()),
+        h.effects(),
+        flags(),
+    );
+    let get = async |app: &axum::Router, url: String| {
+        app.clone()
+            .oneshot(
+                HttpRequest::get(url)
+                    .header("host", "staff.test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    };
+    let html = async |response: axum::response::Response| {
+        assert_eq!(response.status(), StatusCode::OK);
+        String::from_utf8(
+            to_bytes(response.into_body(), 200_000)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap()
+    };
+    let post = async |app: &axum::Router,
+                      path: &str,
+                      request_id: Uuid,
+                      version: &str,
+                      csrf: &str,
+                      cookie: &str| {
+        app.clone()
+            .oneshot(
+                HttpRequest::post(path)
+                    .header("host", "staff.test")
+                    .header("origin", "https://staff.test")
+                    .header("cookie", cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("_csrf={csrf}&id={payment}&request_id={request_id}&version={version}&reason=evidence_reviewed")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    };
+    let queues = [
+        (
+            &panel,
+            "/admin/payment-review",
+            "en",
+            "Last review recorded",
+            "Flagged for review.",
+        ),
+        (
+            &legacy,
+            "/admin/commerce/reconcile",
+            "pl",
+            "Ostatnia zapisana weryfikacja",
+            "Oznaczono do weryfikacji.",
+        ),
+    ];
+    let field = |html: &str, name| {
+        html.split_once(&format!("name=\"{name}\" value=\""))
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    for (app, path, lang, recorded, flagged) in queues {
+        let queue = html(get(app, format!("{path}?lang={lang}&queue=true")).await).await;
+        let list = html(get(app, format!("{path}?lang={lang}")).await).await;
+        assert!(list.contains(&format!("?lang={lang}&amp;id={payment}")));
+        let response = get(app, format!("{path}?lang={lang}&id={payment}")).await;
+        let cookie = response.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let detail = html(response).await;
+        let csrf = field(&detail, "_csrf");
+        let retry = post(
+            app,
+            &format!("{path}?lang={lang}"),
+            recorded_request,
+            &version,
+            &csrf,
+            &cookie,
+        )
+        .await;
+        assert_eq!(
+            (queue.contains(&payment.to_string()), retry),
+            (false, StatusCode::SEE_OTHER),
+            "unchanged legacy review must stay out of the queue and acknowledge its retry",
+        );
+        assert!(detail.contains(&format!("<html lang=\"{lang}\">")));
+        assert!(detail.contains("<dd>25 COINS</dd>"));
+        assert!(detail.contains(recorded));
+        assert!(!detail.contains(flagged));
+        assert_eq!(field(&detail, "version"), version);
+    }
+    assert_eq!(h.count("commerce_operations").await, 1);
+
+    let (detail, cookie) = payment_review_detail(&panel, payment).await;
+    let csrf = field(&detail, "_csrf");
+    let path = "/admin/payment-review?lang=en";
+    assert_eq!(
+        post(&panel, path, recorded_request, "invalid", &csrf, &cookie).await,
+        StatusCode::UNPROCESSABLE_ENTITY,
+    );
+    assert_eq!(
+        post(&panel, path, recorded_request, &version, "invalid", &cookie).await,
+        StatusCode::FORBIDDEN,
+    );
+    repay_review_debt(&h, 25).await;
+    assert_eq!(
+        post(&panel, path, recorded_request, &version, &csrf, &cookie).await,
+        StatusCode::CONFLICT,
+    );
+    let (detail, cookie) = payment_review_detail(&panel, payment).await;
+    assert!(detail.contains("Flagged for review."));
+    assert!(detail.contains("<dd>0 COINS</dd>"));
+    let zero_version = field(&detail, "version");
+    assert_eq!(zero_version, legacy_version().await.unwrap());
+    let csrf = field(&detail, "_csrf");
+    let zero_review = Uuid::now_v7();
+    assert_eq!(
+        post(&panel, path, zero_review, &zero_version, &csrf, &cookie).await,
+        StatusCode::SEE_OTHER,
+    );
+    add_review_capture_reversal(&h, order, 1, 0).await;
+
+    for (app, path, lang, _, _) in queues {
+        let queue = html(get(app, format!("{path}?lang={lang}&queue=true")).await).await;
+        assert!(queue.contains(&payment.to_string()));
+    }
+    assert_eq!(
+        post(&panel, path, zero_review, &zero_version, &csrf, &cookie).await,
+        StatusCode::CONFLICT,
+    );
+    let (detail, _) = payment_review_detail(&panel, payment).await;
+    assert!(detail.contains("<dd>0 COINS</dd>"));
+    assert_ne!(field(&detail, "version"), zero_version);
+    let (reviews, audits): (i64, i64) = sqlx::query_as(
+        "SELECT
+             (SELECT count(*) FROM commerce_operations WHERE target_id=$1),
+             (SELECT count(*) FROM audit_log WHERE action='commerce.payment.reviewed')",
+    )
+    .bind(payment)
     .fetch_one(&h.pool)
     .await
     .unwrap();
+    assert_eq!((reviews, audits), (2, 1));
+    h.close().await;
+}
+
+#[tokio::test]
+async fn postgres_payment_review_sums_capture_debt_and_conflicts_after_repayment() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let h = Harness::new().await.expect("PostgreSQL required");
+    let (payment, order) = seed_native_payment_review(&h, 20).await;
+    add_review_capture_reversal(&h, order, 50, 30).await;
     let app = payment_review_app(&h);
     let (before, _) = payment_review_detail(&app, payment).await;
 
