@@ -322,7 +322,9 @@ impl CoinPurchases {
             || order.minor_units != order.order_minor_units
             || order.currency != event.amount.currency
             || order.currency != order.order_currency
-            || !(1..=order.minor_units).contains(&minor)
+            || minor <= 0
+            || (minor > order.minor_units
+                && !(qualified && matches!(phase, CapturePhase::Lost(..) | CapturePhase::Won(_))))
         {
             return Err(Error::InvalidInput);
         }
@@ -518,13 +520,17 @@ impl CoinPurchases {
         .execute(&mut **tx)
         .await?;
 
-        if !before_credit && matches!(phase, CapturePhase::Refund | CapturePhase::Lost(..)) {
+        let terminal_before_credit = before_credit && covered == order.minor_units;
+        if (!before_credit || terminal_before_credit)
+            && matches!(phase, CapturePhase::Refund | CapturePhase::Lost(..))
+        {
             let target = if disputed > 0 || order.intent_state == "chargeback" {
                 OrderState::Chargeback
             } else {
                 OrderState::Refunded
             };
-            let state = if full && order.receipt_id.is_some() {
+            let terminal = terminal_before_credit || (full && order.receipt_id.is_some());
+            let state = if terminal {
                 target.as_str()
             } else {
                 order.state.as_str()
@@ -552,20 +558,28 @@ impl CoinPurchases {
                     .execute(&mut **tx)
                     .await?;
             }
-            let code = if review {
+            let code = if terminal_before_credit {
+                Some(if target == OrderState::Chargeback {
+                    "COIN_ORDER_CHARGEBACK_BEFORE_CREDIT"
+                } else {
+                    "COIN_ORDER_REFUNDED_BEFORE_CREDIT"
+                })
+            } else if review {
                 Some(REVERSAL_REVIEW_CODE)
             } else {
-                (full && order.receipt_id.is_some()).then_some(target.code())
+                terminal.then_some(target.code())
             };
             sqlx::query(
                 "UPDATE coin_purchase_orders SET state=$2,revision=revision+1,
-                        code=CASE WHEN review_required THEN code ELSE COALESCE($3,code) END,
-                        review_required=review_required OR $4,updated_at=now() WHERE id=$1",
+                        code=CASE WHEN review_required AND NOT $5 THEN code ELSE COALESCE($3,code) END,
+                        review_required=(review_required OR $4) AND NOT $5,
+                        updated_at=now() WHERE id=$1",
             )
             .bind(order.id)
             .bind(state)
             .bind(code)
             .bind(review)
+            .bind(terminal_before_credit)
             .execute(&mut **tx)
             .await?;
         }
@@ -884,7 +898,7 @@ async fn reinstate_dispute(
          ) recovery ORDER BY created_at DESC,position DESC,id DESC",
     ).bind(order.id).bind(dispute).fetch_all(&mut *tx).await?;
     // Reopen the purchase before returning a debit to its original lot.
-    if order.receipt_id.is_some() && covered < order.minor_units {
+    if covered < order.minor_units {
         sqlx::query("UPDATE payment_intents SET state='succeeded',updated_at=now() WHERE id=$1 AND state='chargeback'")
             .bind(event.intent_id).execute(&mut *tx).await?;
     }
@@ -948,15 +962,20 @@ async fn reinstate_dispute(
         return Err(Error::InvalidInput);
     }
 
-    let target = (order.receipt_id.is_some() && order.intent_state == "chargeback").then_some(
-        if covered == order.minor_units && refunded < covered {
-            OrderState::Chargeback
-        } else if refunded >= order.minor_units {
-            OrderState::Refunded
-        } else {
-            OrderState::Paid
-        },
-    );
+    let target = (order.intent_state == "chargeback").then_some(if refunded >= order.minor_units {
+        OrderState::Refunded
+    } else if covered == order.minor_units {
+        OrderState::Chargeback
+    } else if order.receipt_id.is_some() {
+        OrderState::Paid
+    } else {
+        OrderState::Processing
+    });
+    let code = match (target, order.receipt_id) {
+        (Some(OrderState::Refunded), None) => Some("COIN_ORDER_REFUNDED_BEFORE_CREDIT"),
+        (Some(OrderState::Chargeback), None) => Some("COIN_ORDER_CHARGEBACK_BEFORE_CREDIT"),
+        (target, _) => target.map(OrderState::code),
+    };
     if target == Some(OrderState::Refunded) {
         sqlx::query("UPDATE payment_intents SET state='refunded',updated_at=now() WHERE id=$1")
             .bind(event.intent_id)
@@ -987,7 +1006,7 @@ async fn reinstate_dispute(
     .bind(order.id)
     .bind(REVERSAL_REVIEW_CODE)
     .bind(target.map(OrderState::as_str))
-    .bind(target.map(OrderState::code))
+    .bind(code)
     .execute(&mut *tx)
     .await?;
     audit(

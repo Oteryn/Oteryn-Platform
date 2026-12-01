@@ -25,6 +25,8 @@ use transport::{HttpTransport, Transport};
 
 pub(crate) const NAME: &str = "stripe";
 pub(crate) const METHOD: &str = "stripe:checkout";
+/// BLIK and PLN-settled Stripe charges require at least 2.00 PLN.
+pub(crate) const MIN_PLN_MINOR_UNITS: i64 = 200;
 
 #[derive(Clone)]
 pub struct StripeProvider {
@@ -73,7 +75,7 @@ struct Session {
 impl StripeProvider {
     /// The caller gives the configured sandbox precedence. Stripe requires an
     /// explicit flag, both secret files, an HTTPS origin and a PLN catalogue.
-    /// Checkout admission and the provider-to-ledger scan share the same gates.
+    /// This configures new checkout issuance.
     pub fn configured_checkout(
         pool: PgPool,
         lookup: impl Fn(&str) -> Option<String>,
@@ -92,9 +94,11 @@ impl StripeProvider {
     ) -> Option<(CoinSettings, Self)> {
         let packages = parse_packages(&lookup("PORTAL_COIN_PACKAGES")?)?;
         if packages.is_empty()
-            || packages
-                .iter()
-                .any(|p| p.price.currency != "PLN" || p.price.exponent != 2)
+            || packages.iter().any(|p| {
+                p.price.currency != "PLN"
+                    || p.price.exponent != 2
+                    || p.price.minor_units < MIN_PLN_MINOR_UNITS
+            })
         {
             return None;
         }

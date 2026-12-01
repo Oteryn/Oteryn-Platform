@@ -28,44 +28,42 @@ use uuid::Uuid;
 use crate::wallet_topup::Policy;
 
 pub fn configured_router(pool: PgPool) -> Router {
-    let settings = CoinSettings::from_lookup(|key| std::env::var(key).ok());
     let host = Host {
         pool: pool.clone(),
         oauth: oauth::Config::from_env(),
         projection: FencedProjection::new(pool.clone(), overview::configured_projection()),
     };
+    configured_router_with(pool, |key| std::env::var(key).ok(), Arc::new(host))
+}
+
+fn configured_router_with(
+    pool: PgPool,
+    lookup: impl Fn(&str) -> Option<String>,
+    host: Arc<dyn CoinHost>,
+) -> Router {
+    let settings = CoinSettings::from_lookup(&lookup);
     let service = if settings.enabled {
         sandbox_provider().map(|provider| {
             let coins = Arc::new(CoinPurchases::new(
                 pool.clone(),
                 settings,
                 provider.clone(),
-                Arc::new(host),
+                host,
             ));
             (coins, provider)
         })
     } else if let Some((settings, provider)) =
-        StripeProvider::configured_coin_purchases(pool.clone(), |key| std::env::var(key).ok())
+        StripeProvider::configured_coin_purchases(pool.clone(), &lookup)
+            .or_else(|| StripeProvider::configured_settlement(pool.clone(), &lookup))
     {
         let coins = Arc::new(CoinPurchases::with_stripe(
             pool.clone(),
             settings,
             provider.clone(),
-            Arc::new(host),
+            host,
         ));
         let webhook = provider_webhook::stripe_router(coins.clone(), provider);
         return coin_http::router(pool, Some(coins)).merge(webhook);
-    } else if let Some((settings, provider)) =
-        StripeProvider::configured_settlement(pool.clone(), |key| std::env::var(key).ok())
-    {
-        let coins = Arc::new(CoinPurchases::with_stripe(
-            pool.clone(),
-            settings,
-            provider.clone(),
-            Arc::new(host),
-        ));
-        return coin_http::router(pool, None)
-            .merge(provider_webhook::stripe_router(coins, provider));
     } else {
         None
     };
