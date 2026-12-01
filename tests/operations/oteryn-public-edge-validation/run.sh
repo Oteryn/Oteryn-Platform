@@ -95,8 +95,13 @@ for path in "$VALIDATOR" "$SUMMARIZER"; do
 done
 
 python3 - "$WORKFLOW" "$MARKER" <<'PY'
+import os
 from pathlib import Path
+import re
+import subprocess
 import sys
+import tempfile
+from textwrap import dedent
 workflow=Path(sys.argv[1]).read_text(encoding="utf-8")
 marker=Path(sys.argv[2]).read_text(encoding="utf-8")
 required=[
@@ -140,6 +145,47 @@ for forbidden in (
 ):
     if forbidden in workflow:
         raise SystemExit(f"raw evidence could reach issue comment: {forbidden}")
+
+
+def test_main_accepts_inert_marker_without_enabling_observation():
+    main = workflow.split("      - name: Enforce exact trusted-main audit marker\n", 1)[1]
+    script = dedent(main.split("        run: |\n", 1)[1].split("\n  observe:", 1)[0].split("\n      - name:", 1)[0])
+    with tempfile.TemporaryDirectory() as tmp:
+        marker_path = Path(tmp) / "ops/triggers/oteryn-public-edge-validation.md"
+        marker_path.parent.mkdir(parents=True)
+        output = Path(tmp) / "output"
+        for mode in ("inert", "audit", "invalid"):
+            marker_path.write_text(f"# Oteryn public edge validation trigger\n\nmode: {mode}\n")
+            result = subprocess.run(
+                ["bash", "-c", script], cwd=tmp,
+                env={**os.environ, "GITHUB_REF": "refs/heads/main", "GITHUB_OUTPUT": str(output)},
+                capture_output=True, text=True,
+            )
+            if mode == "invalid":
+                assert result.returncode != 0 and not output.exists()
+            else:
+                assert result.returncode == 0, (mode, result.stderr)
+                assert output.read_text() == f"mode={mode}\n"
+                output.unlink()
+
+    observe = workflow.split("\n  observe:\n", 1)[1].split("\n    steps:", 1)[0]
+    assert "needs: classify" in observe
+    assert "if: needs.classify.outputs.mode == 'audit'" in observe
+
+
+def test_public_edge_upload_allows_only_sanitized_evidence():
+    paths = re.search(r"(?m)^          path: \|\n((?: {12}\S+\n)+)", workflow)[1]
+    assert paths.split() == [
+        "cloudflare-edge-audit/evidence.json",
+        "cloudflare-edge-audit/summary.md",
+        "public-edge-validation/evidence.json",
+        "public-edge-validation/summary.md",
+        "public-edge-result.txt",
+    ]
+
+
+test_main_accepts_inert_marker_without_enabling_observation()
+test_public_edge_upload_allows_only_sanitized_evidence()
 PY
 
 echo "Oteryn bounded public edge validation tests passed."
