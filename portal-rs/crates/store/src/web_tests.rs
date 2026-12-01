@@ -520,12 +520,13 @@ async fn postgres_configured_purchase_flag_controls_offer_form() -> TestResult {
                 offered
             );
         }
+        let operation = Uuid::now_v7();
         let form = format!(
-            "_csrf={csrf}&operation={}&character={character}&world={world}&revision={revision}&offer=premium-time&price=25&quantity=1",
-            Uuid::now_v7(),
+            "_csrf={csrf}&operation={operation}&character={character}&world={world}&revision={revision}&offer=premium-time&price=25&quantity=1",
         );
         let response = app
-            .oneshot(post_request("/en/shop", &cookie, form)?)
+            .clone()
+            .oneshot(post_request("/en/shop", &cookie, form.clone())?)
             .await?;
         assert_eq!(
             response.status(),
@@ -541,6 +542,75 @@ async fn postgres_configured_purchase_flag_controls_offer_form() -> TestResult {
             domain.wallet.balance(buyer).await?.available,
             if offered { 25 } else { 50 }
         );
+        if offered {
+            // The purchase has committed. Simulate a lost redirect and an expired feed.
+            sqlx::query(
+                "UPDATE account_character_feed SET complete_through=complete_through-30 WHERE id=1",
+            )
+            .execute(&db.pool)
+            .await?;
+            let retry = app
+                .clone()
+                .oneshot(post_request("/en/shop", &cookie, form.clone())?)
+                .await?;
+            assert_eq!(retry.status(), StatusCode::SEE_OTHER);
+            assert_eq!(retry.headers()[header::LOCATION], "/en/shop/history");
+
+            sqlx::query(
+                "UPDATE account_character_feed SET complete_through=observed_at WHERE id=1",
+            )
+            .execute(&db.pool)
+            .await?;
+            sqlx::query("DELETE FROM account_characters WHERE account_id=$1")
+                .bind(buyer)
+                .execute(&db.pool)
+                .await?;
+            let other = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
+                 VALUES($1,'other-store-buyer@example.invalid',now(),'unused-test-hash','active','en')",
+            )
+            .bind(other)
+            .execute(&db.pool)
+            .await?;
+            let (other_cookie, other_csrf) = session(&db.pool, other).await?;
+            for (cookie, body, expected) in [
+                (&cookie, form.clone(), StatusCode::SEE_OTHER),
+                (
+                    &cookie,
+                    form.replace(&operation.to_string(), &Uuid::now_v7().to_string()),
+                    StatusCode::FORBIDDEN,
+                ),
+                (
+                    &cookie,
+                    form.replace("price=25", "price=26"),
+                    StatusCode::CONFLICT,
+                ),
+                (
+                    &other_cookie,
+                    form.replace(&csrf, &other_csrf),
+                    StatusCode::FORBIDDEN,
+                ),
+                (
+                    &cookie,
+                    form.replace(&csrf, "invalid"),
+                    StatusCode::FORBIDDEN,
+                ),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(post_request("/en/shop", cookie, body)?)
+                    .await?;
+                assert_eq!(response.status(), expected);
+            }
+            assert_eq!(domain.wallet.balance(buyer).await?.available, 25);
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM store_orders")
+                    .fetch_one(&db.pool)
+                    .await?,
+                1
+            );
+        }
     }
     db.close().await
 }

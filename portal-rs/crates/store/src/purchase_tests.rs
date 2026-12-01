@@ -275,6 +275,14 @@ fn configuration_is_default_off_and_fails_closed() {
 }
 #[derive(Debug, Clone, Copy)]
 struct TestAccounts;
+impl crate::web::Access for TestAccounts {
+    fn active(&self, _: Uuid) -> crate::web::FutureResult<'_, bool> {
+        Box::pin(async { Ok(true) })
+    }
+    fn target(&self, _: Uuid, _: Uuid, _: Uuid) -> crate::web::FutureResult<'_, bool> {
+        Box::pin(async { Ok(true) })
+    }
+}
 impl Accounts for TestAccounts {
     async fn state(&self, c: &mut PgConnection, id: Uuid) -> Result<AccountState, Error> {
         let state: Option<String> =
@@ -2093,6 +2101,7 @@ async fn package_credit_and_provider_reversal_history() {
     let browser_credit = Uuid::now_v7();
     let browser_invoice = Uuid::now_v7();
     let partial = Uuid::now_v7();
+    let later_refund = Uuid::now_v7();
     db.fund(ACCOUNT, 1).await;
     let mut tx = db.pool.begin().await.unwrap();
     db.wallet()
@@ -2139,7 +2148,7 @@ async fn package_credit_and_provider_reversal_history() {
         )
         .await
         .unwrap();
-    for (operation, debit) in [(partial, -10), (browser_reversal, -15)] {
+    for (operation, debit) in [(partial, -10), (browser_reversal, -15), (later_refund, -5)] {
         db.wallet()
             .adjust_in(
                 &mut tx,
@@ -2158,8 +2167,19 @@ async fn package_credit_and_provider_reversal_history() {
         .bind(partial_quote).bind(account).bind(package).execute(&mut *tx).await.unwrap();
     sqlx::query("INSERT INTO coin_purchase_orders (id,payer_account_id,request_id,quote_id,package_id,coins,minor_units,currency,exponent,environment,payment_intent_id,state,code,review_required) VALUES ($1,$2,$3,$4,$5,20,20,'EUR',2,'testing',$6,'processing','processing',false)")
         .bind(partial_order).bind(account).bind(Uuid::now_v7()).bind(partial_quote).bind(package).bind(Uuid::now_v7()).execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO coin_purchase_reversals (id,order_id,payer_account_id,kind,provider,provider_event_id,coins,debited,outcome,partial) VALUES ($1,$2,$3,'chargeback','test',$4,20,10,'held',true)")
+    sqlx::query("INSERT INTO coin_purchase_reversals (id,order_id,payer_account_id,kind,provider,provider_event_id,coins,debited,outcome,partial) VALUES ($1,$2,$3,'refund','stripe',$4,12,10,'held',true)")
         .bind(partial).bind(partial_order).bind(account).bind(partial.to_string()).execute(&mut *tx).await.unwrap();
+    // The capture journal records both increments. Only the first has an order-level row.
+    for (operation, coins, allocated, debited) in
+        [(partial, 12_i64, 0_i64, 10_i64), (later_refund, 8, 3, 5)]
+    {
+        sqlx::query("INSERT INTO stripe_events(event_id,body_sha256,outcome) VALUES($1,decode(repeat('00',32),'hex'),'applied')")
+            .bind(operation.to_string()).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO coin_capture_reversals(id,order_id,event_id,payer,phase,minor_units,coins,allocated,debited,dispute_debit_proven)
+                     VALUES($1,$2,$1::uuid::text,$3,'refund',$4,$4,$5,$6,false)")
+            .bind(operation).bind(partial_order).bind(account).bind(coins).bind(allocated)
+            .bind(debited).execute(&mut *tx).await.unwrap();
+    }
     sqlx::query("INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
                  VALUES($1,$2,'test',$1::uuid::text,30,'EUR','refunded')")
         .bind(browser_credit).bind(account).execute(&mut *tx).await.unwrap();
@@ -2192,9 +2212,99 @@ async fn package_credit_and_provider_reversal_history() {
         [
             "COIN_PACKAGE_REVERSAL",
             "COIN_PACKAGE_REVERSAL",
+            "COIN_PACKAGE_REVERSAL",
             "COIN_PACKAGE_CREDIT",
             "COIN_PACKAGE_REVERSAL",
             "COIN_PACKAGE_CREDIT",
+            "OPERATOR_ADJUSTMENT"
+        ]
+    );
+
+    let seller = Uuid::now_v7();
+    db.account(&seller.to_string(), "active").await;
+    db.fund(&seller.to_string(), 10).await;
+    let listing = Uuid::now_v7();
+    let capture = Uuid::now_v7();
+    let sale = Uuid::now_v7();
+    let seller_debit = Uuid::now_v7();
+    let mut tx = db.pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,state,ends_at)
+                 VALUES($1,$2,'character','auction','coins',10,false,'completed',now())",
+    )
+    .bind(listing)
+    .bind(seller)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO bazaar_settlements(id,listing_id,buyer,seller,currency,amount,commission,seller_net,reservation,idempotency_key,completed_at)
+                 VALUES($1,$2,$3,$4,'coins',10,1,9,$2,'fixture',now())")
+        .bind(sale).bind(listing).bind(account).bind(seller).execute(&mut *tx).await.unwrap();
+    sqlx::query(
+        "INSERT INTO wallet_operations(id,kind,account_id,counterparty_id,amount,reference_id)
+                 VALUES($1,'capture',$2,$3,10,$4)",
+    )
+    .bind(capture)
+    .bind(account)
+    .bind(seller)
+    .bind(sale)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO wallet_lot_allocations(operation_id,position,coins,was_pending) VALUES($1,1,10,false)")
+        .bind(capture).execute(&mut *tx).await.unwrap();
+    let allocation: Uuid = sqlx::query_scalar(
+        "INSERT INTO wallet_bazaar_sale_allocations(id,sale_id,capture_operation_id,position,gross_before,gross,net)
+         VALUES(uuidv7(),$1,$2,1,0,10,9) RETURNING id",
+    )
+    .bind(sale)
+    .bind(capture)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    // Both debits use the same reason. Only one has corresponding provider evidence.
+    for operation in [seller_debit, Uuid::now_v7()] {
+        db.wallet()
+            .adjust_in(
+                &mut tx,
+                operation,
+                seller,
+                -2,
+                seller,
+                "bazaar-seller-chargeback",
+            )
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO bazaar_capture_reversal_allocations
+                     (id,reversal_id,sale_allocation_id,seller,gross,net,debited,debit_operation_id)
+                 VALUES(uuidv7(),$1,$2,$3,3,2,2,$4)",
+    )
+    .bind(later_refund)
+    .bind(allocation)
+    .bind(seller)
+    .bind(seller_debit)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let response = db
+        .service(settings())
+        .read(&read_request(true, &seller.to_string(), "0", 32), true)
+        .await
+        .unwrap();
+    let response = value(&response);
+    let kinds: Vec<_> = array(&response, "entries")
+        .iter()
+        .map(|entry| string(entry, "kind"))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "OPERATOR_ADJUSTMENT",
+            "COIN_PACKAGE_REVERSAL",
             "OPERATOR_ADJUSTMENT"
         ]
     );
@@ -2541,7 +2651,7 @@ async fn postgres_maturity_store_purchase_classifies_grant_revisions_and_bundles
             .unwrap();
     let raw = unique(&request(&db.revision));
     assert_eq!(
-        service.purchase_browser(&raw).await,
+        service.purchase_browser(&raw, &TestAccounts).await,
         Err(Error::Funding(
             oteryn_wallet::Refusal::CoinsPendingMaturity {
                 transferable: 0,
@@ -2551,12 +2661,12 @@ async fn postgres_maturity_store_purchase_classifies_grant_revisions_and_bundles
     );
     let larger = change(&raw, "quantity", number(4));
     assert_eq!(
-        service.purchase_browser(&larger).await,
+        service.purchase_browser(&larger, &TestAccounts).await,
         Err(Error::Funding(oteryn_wallet::Refusal::InsufficientFunds)),
     );
     // With earned coins available, retrying the item purchase leaves the pending lot intact.
     db.fund(ACCOUNT, 250).await;
-    let answer = service.purchase_browser(&raw).await.unwrap();
+    let answer = service.purchase_browser(&raw, &TestAccounts).await.unwrap();
     assert_eq!(string(&value(&answer), "result"), "ACCEPTED");
     let balance = db
         .wallet()
@@ -2578,7 +2688,7 @@ async fn postgres_maturity_store_purchase_classifies_grant_revisions_and_bundles
     let entries = db.count("wallet_entries").await;
     let operations = db.count("wallet_operations").await;
     assert_eq!(
-        flag_off.purchase_browser(&raw).await,
+        flag_off.purchase_browser(&raw, &TestAccounts).await,
         Err(Error::Funding(
             oteryn_wallet::Refusal::CoinsPendingMaturity {
                 transferable: 0,

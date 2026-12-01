@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use oteryn_wallet::{AccountStateReader, AuditHook, Ledger, TransferBlockCheck};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use super::{Error, FutureResult, Package, PurchaseForm};
@@ -15,6 +15,15 @@ use crate::{
 pub trait Access: Send + Sync {
     fn active(&self, account: Uuid) -> FutureResult<'_, bool>;
     fn target(&self, account: Uuid, character: Uuid, world: Uuid) -> FutureResult<'_, bool>;
+    fn target_in<'a>(
+        &'a self,
+        _connection: &'a mut PgConnection,
+        account: Uuid,
+        character: Uuid,
+        world: Uuid,
+    ) -> FutureResult<'a, bool> {
+        self.target(account, character, world)
+    }
 }
 
 /// The caller binds a package to server-side pricing and conversion policy. Creation
@@ -37,7 +46,8 @@ pub trait TopUps: Send + Sync {
 
 /// Purchase adapter uses the public T29 API, preserving its transactional decisions.
 pub trait Buy: Send + Sync {
-    fn buy(&self, bytes: Vec<u8>) -> FutureResult<'_, Vec<u8>>;
+    /// An exact decision is account-bound. A fresh decision requires current target access.
+    fn buy<'a>(&'a self, bytes: Vec<u8>, access: &'a dyn Access) -> FutureResult<'a, Vec<u8>>;
     fn authority(&self) -> &str;
     fn allows_browser_offer(&self, _offer: &Offer) -> bool {
         true
@@ -50,8 +60,12 @@ where
     H: AuditHook + 'static,
     C: purchase::Accounts + 'static,
 {
-    fn buy(&self, bytes: Vec<u8>) -> FutureResult<'_, Vec<u8>> {
-        Box::pin(async move { self.purchase_browser(&bytes).await.map_err(Error::from) })
+    fn buy<'a>(&'a self, bytes: Vec<u8>, access: &'a dyn Access) -> FutureResult<'a, Vec<u8>> {
+        Box::pin(async move {
+            self.purchase_browser(&bytes, access)
+                .await
+                .map_err(Error::from)
+        })
     }
     fn allows_browser_offer(&self, offer: &Offer) -> bool {
         self.settings().browser_delivery_available && self.unit_kinds_enabled(offer)
@@ -246,16 +260,9 @@ where
     }
     fn purchase(&self, account: Uuid, form: PurchaseForm) -> FutureResult<'_, ()> {
         Box::pin(async move {
-            if !self
-                .access
-                .target(account, form.character, form.world)
-                .await?
-            {
-                return Err(Error::Denied);
-            }
             let purchases = self.purchases.as_ref().ok_or(Error::Unavailable)?;
             let bytes = purchase_body(purchases.authority(), account, &form)?;
-            let bytes = purchases.buy(bytes).await?;
+            let bytes = purchases.buy(bytes, self.access.as_ref()).await?;
             let result: serde_json::Value =
                 serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
             match result.get("result").and_then(|v| v.as_str()) {
@@ -378,6 +385,19 @@ impl Access for ReadAccounts {
     }
     fn target(&self, account: Uuid, character: Uuid, world: Uuid) -> FutureResult<'_, bool> {
         Box::pin(async move {
+            let mut connection = self.pool.acquire().await.map_err(|_| Error::Unavailable)?;
+            self.target_in(&mut connection, account, character, world)
+                .await
+        })
+    }
+    fn target_in<'a>(
+        &'a self,
+        connection: &'a mut PgConnection,
+        account: Uuid,
+        character: Uuid,
+        world: Uuid,
+    ) -> FutureResult<'a, bool> {
+        Box::pin(async move {
             let Some(authority) = self.roster_authority.as_deref() else {
                 return Ok(false);
             };
@@ -406,7 +426,7 @@ impl Access for ReadAccounts {
             .bind(character)
             .bind(world)
             .bind(authority)
-            .fetch_one(&self.pool)
+            .fetch_one(connection)
             .await
             .map_err(|_| Error::Unavailable)
         })

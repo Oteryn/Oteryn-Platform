@@ -41,7 +41,7 @@ pub struct Purchases<A, B, H, C> {
 }
 enum PurchaseChannel<'a> {
     Legacy,
-    Browser,
+    Browser(&'a dyn crate::web::Access),
     Native(native_intent::Proof<'a>),
 }
 
@@ -205,8 +205,13 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         self.purchase_legacy(raw, PurchaseChannel::Legacy).await
     }
 
-    pub(crate) async fn purchase_browser(&self, raw: &[u8]) -> Result<Vec<u8>, Error> {
-        self.purchase_legacy(raw, PurchaseChannel::Browser).await
+    pub(crate) async fn purchase_browser(
+        &self,
+        raw: &[u8],
+        access: &dyn crate::web::Access,
+    ) -> Result<Vec<u8>, Error> {
+        self.purchase_legacy(raw, PurchaseChannel::Browser(access))
+            .await
     }
 
     async fn purchase_legacy(
@@ -352,23 +357,55 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             PurchaseChannel::Native(proof) => Some(proof),
             _ => None,
         };
-        if let Some(row)=sqlx::query("SELECT request_bytes,answer_bytes,result FROM store_purchase_requests WHERE purchase_request_id=$1").bind(key).fetch_optional(&mut *tx).await? {
-            if row.try_get::<Vec<u8>,_>("request_bytes")? != raw {
+        if let Some(row) = sqlx::query(
+            "SELECT account_id,request_bytes,answer_bytes,result
+             FROM store_purchase_requests WHERE purchase_request_id=$1",
+        )
+        .bind(key)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            if matches!(channel, PurchaseChannel::Browser(_))
+                && row.try_get::<Uuid, _>("account_id")? != account
+            {
+                return Err(Error::Unauthorized.into());
+            }
+            if row.try_get::<Vec<u8>, _>("request_bytes")? != raw {
                 tracing::warn!("products_entitlements.store_purchase_request_conflict");
                 return Err(Error::Conflict.into());
             }
             if let Some(proof) = native
-                && !can_read_decision(&mut tx, proof, row.try_get::<String,_>("result")? == "ACCEPTED").await?
+                && !can_read_decision(
+                    &mut tx,
+                    proof,
+                    row.try_get::<String, _>("result")? == "ACCEPTED",
+                )
+                .await?
             {
                 return Err(Error::Unauthorized.into());
             }
-            let answer=row.try_get("answer_bytes")?;
+            let answer = row.try_get("answer_bytes")?;
             tx.commit().await?;
             return Ok(answer);
         }
-        if matches!(channel, PurchaseChannel::Browser) && !self.settings.browser_delivery_available
-        {
-            return Err(Error::Unavailable.into());
+        // Live roster evidence authorizes a fresh effect. Resolve the owner's
+        // exact stored decision first under the same operation locks.
+        if let PurchaseChannel::Browser(access) = channel {
+            if !self.settings.browser_delivery_available {
+                return Err(Error::Unavailable.into());
+            }
+            if !access
+                .target_in(
+                    &mut tx,
+                    account,
+                    uuid(&request.character_id)?,
+                    uuid(&request.world_id)?,
+                )
+                .await
+                .map_err(|_| Error::Unavailable)?
+            {
+                return Err(Error::Unauthorized.into());
+            }
         }
         // A retired catalog can replay an exact decision. Only the selected
         // capability may authorize a first decision.
@@ -480,7 +517,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         let allows_pending = offer.allows_pending_coins();
         let checkout =
             if native.is_none() && (self.native_wire || op_auth::enabled()) && !allows_pending {
-                if !matches!(channel, PurchaseChannel::Browser) {
+                if !matches!(channel, PurchaseChannel::Browser(_)) {
                     return Err(Error::Unavailable.into());
                 }
                 let session = crate::web::CHECKOUT_SESSION
@@ -569,7 +606,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             )) => {
                 // The browser can retry a funding refusal after maturity or an
                 // account hold or pending provider loss is resolved.
-                if matches!(channel, PurchaseChannel::Browser)
+                if matches!(channel, PurchaseChannel::Browser(_))
                     && (reason == Refusal::PurchaseEvidenceRequired
                         || (report_funding && reason != Refusal::DebtOutstanding))
                 {
@@ -817,7 +854,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                 let kind = match entry.kind.as_str() {
                     "store_purchase" => "STORE_PURCHASE",
                     "top_up" => "COIN_PACKAGE_CREDIT",
-                    "adjustment" => {
+                    "adjustment" if entry.available_delta < 0 => {
                         let reversed: bool = sqlx::query_scalar(
                             "SELECT EXISTS (
                                 SELECT FROM coin_purchase_reversals
@@ -825,6 +862,15 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                                 UNION ALL
                                 SELECT FROM browser_topup_reversals
                                 WHERE id=$1 AND payer=$2 AND debited > 0
+                                UNION ALL
+                                SELECT FROM coin_capture_reversals
+                                WHERE id=$1 AND payer=$2 AND debited > 0
+                                UNION ALL
+                                SELECT FROM bazaar_chargeback_allocations
+                                WHERE debit_operation_id=$1 AND seller=$2 AND debited > 0
+                                UNION ALL
+                                SELECT FROM bazaar_capture_reversal_allocations
+                                WHERE debit_operation_id=$1 AND seller=$2 AND debited > 0
                             )",
                         )
                         .bind(entry.operation_id)
@@ -837,6 +883,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                             "OPERATOR_ADJUSTMENT"
                         }
                     }
+                    "adjustment" => "OPERATOR_ADJUSTMENT",
                     "reserve" | "release" | "capture" => {
                         let bazaar: bool = sqlx::query_scalar(
                             "SELECT reason IS NOT DISTINCT FROM 'Bazaar authority v1'
