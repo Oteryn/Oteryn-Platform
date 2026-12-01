@@ -81,6 +81,7 @@ impl Database {
             20261207200220,
             20261208100210,
             20261209100940,
+            20261210101780,
         ] {
             let migration = oteryn_db::MIGRATOR
                 .iter()
@@ -347,7 +348,7 @@ async fn overdue_alarm_at_five_minutes_for_resultless_operations_only() -> TestR
     let (commands, results, candidates): (i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM support_enforcement_commands),
                 (SELECT count(*) FROM support_enforcement_results),
-                (SELECT count(*) FROM support_enforcement_result_candidates)",
+                (SELECT count(*) FROM support_enforcement_alarm_candidates)",
     )
     .fetch_one(&db.pool)
     .await?;
