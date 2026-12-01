@@ -45,8 +45,8 @@
 {% endfor %}
 {% if pages.previous.is_some() || pages.next.is_some() %}
 <nav aria-label="{{ self.text("pagination") }}" class="op-row">
-  {% if let Some(previous) = pages.previous %}<a rel="prev" href="?page={{ previous }}#replies">{{ self.text("previous") }}</a>{% endif %}
-  {% if let Some(next) = pages.next %}<a rel="next" href="?page={{ next }}#replies">{{ self.text("next") }}</a>{% endif %}
+  {% if let Some(previous) = pages.previous %}<a rel="prev" href="?page={{ previous }}{% if let Some(id) = article_id %}&amp;article_id={{ id }}{% endif %}#replies">{{ self.text("previous") }}</a>{% endif %}
+  {% if let Some(next) = pages.next %}<a rel="next" href="?page={{ next }}{% if let Some(id) = article_id %}&amp;article_id={{ id }}{% endif %}#replies">{{ self.text("next") }}</a>{% endif %}
 </nav>
 {% endif %}
 {% endblock %}

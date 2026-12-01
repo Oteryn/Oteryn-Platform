@@ -94,6 +94,7 @@ impl Pages {
 struct Discussion<'a> {
     lang: &'a str,
     slug: &'a str,
+    article_id: Option<Uuid>,
     article: String,
     replies: Vec<Reply>,
     signed_in: bool,
@@ -112,17 +113,30 @@ impl Discussion<'_> {
     }
 }
 
+#[derive(Deserialize)]
+struct DiscussionQuery {
+    page: Option<i64>,
+    article_id: Option<Uuid>,
+}
+
 async fn show(
     State(pool): State<PgPool>,
     Extension(session): Extension<BrowserSession>,
     Path((lang, slug)): Path<(String, String)>,
-    Query(query): Query<Options>,
+    Query(query): Query<DiscussionQuery>,
     chrome: Option<Extension<oteryn_ui::Chrome>>,
 ) -> Result<Html<String>, Error> {
-    let offset = query.offset(PAGE_SIZE).map_err(|_| Error::Invalid)?;
+    let options = Options {
+        page: query.page,
+        ..Options::default()
+    };
+    let offset = options.offset(PAGE_SIZE).map_err(|_| Error::Invalid)?;
     let account = session.account_id().await;
     let mut tx = pool.begin().await?;
     let article = thread(&mut tx, &lang, &slug).await?;
+    if query.article_id.is_some_and(|id| id != article.id) {
+        return Err(Error::NotFound);
+    }
     let can_write = match account {
         Some(id) => eligible(&mut tx, id).await?,
         None => false,
@@ -140,7 +154,7 @@ async fn show(
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
-    let pages = Pages::new(&query, replies.len());
+    let pages = Pages::new(&options, replies.len());
     let csrf = if can_write {
         Some(session.csrf_token().await?)
     } else {
@@ -149,6 +163,7 @@ async fn show(
     render(Discussion {
         lang: &lang,
         slug: &slug,
+        article_id: query.article_id,
         article: article.title,
         replies: replies.into_iter().take(PAGE_SIZE as usize).collect(),
         signed_in: account.is_some(),
@@ -287,6 +302,7 @@ struct ReviewReply {
     status: String,
     revision: i64,
     article: Option<String>,
+    article_id: Option<Uuid>,
     slug: Option<String>,
     open: bool,
     own: bool,
@@ -339,7 +355,7 @@ async fn detail(
 ) -> Result<Html<String>, Error> {
     let offset = query.offset(PAGE_SIZE).map_err(|_| Error::Invalid)?;
     let reply: ReviewReply = sqlx::query_as(
-        "SELECT r.body,r.status,r.revision,n.title AS article,n.slug,
+        "SELECT r.body,r.status,r.revision,n.title AS article,n.id AS article_id,n.slug,
                 coalesce(NOT n.is_changelog AND n.published_at<=clock_timestamp()
                          AND (n.expires_at IS NULL OR n.expires_at>clock_timestamp()),false) AS open,
                 r.author_id=$2 AS own
@@ -367,10 +383,11 @@ async fn detail(
         (false, "published", _) => vec!["hide"],
         _ => vec![],
     };
-    let discussion_url = match reply.slug.as_deref() {
-        Some(slug) if reply.open && slug_valid(slug) => {
-            Some(format!("{}/en/news/{slug}/discussion", origin.0))
-        }
+    let discussion_url = match (reply.article_id, reply.slug.as_deref()) {
+        (Some(article_id), Some(slug)) if reply.open && slug_valid(slug) => Some(format!(
+            "{}/en/news/{slug}/discussion?article_id={article_id}",
+            origin.0
+        )),
         _ => None,
     };
     render(ReviewPage {
