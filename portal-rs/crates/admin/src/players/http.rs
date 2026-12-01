@@ -26,12 +26,7 @@ pub(crate) fn configured_router_from(
     pool: PgPool,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Router, Box<dyn std::error::Error>> {
-    let flags = Flags {
-        players: lookup("OTERYN_ADMIN_PLAYERS").is_some_and(|v| v == "true"),
-        characters: lookup("OTERYN_ADMIN_PLAYER_CHARACTERS").is_some_and(|v| v == "true"),
-        game_revocation_export: Settings::from_lookup(lookup).enabled,
-        coin_holds: oteryn_payments::coin::CoinSettings::from_lookup(lookup).enabled,
-    };
+    let flags = flags_from_lookup(lookup);
     if !flags.players {
         return Ok(Router::new());
     }
@@ -53,6 +48,17 @@ pub(crate) fn configured_router_from(
     // so a kick-only moderator reaches the kick view.
     web::configured_guard_from(routes, pool, Permission::Access, lookup)
 }
+pub(super) fn flags_from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Flags {
+    let players = lookup("OTERYN_ADMIN_PLAYERS").as_deref() == Some("true");
+    Flags {
+        players,
+        characters: lookup("OTERYN_ADMIN_PLAYER_CHARACTERS").as_deref() == Some("true"),
+        game_revocation_export: Settings::from_lookup(lookup).enabled,
+        // The staff player flag and release permission gate retained obligations.
+        coin_holds: players,
+    }
+}
+
 pub fn router<A, I, S>(
     pool: PgPool,
     flags: Flags,

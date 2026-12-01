@@ -5,7 +5,7 @@ mod tests;
 
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
@@ -13,9 +13,8 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::StripeProvider;
-use crate::{Error, coin::CoinSettings, coin_store::audit_order};
+use crate::{Error, coin_store::audit_order};
 
-const MAX_FACTS: usize = 4_000;
 type Key = (&'static str, String);
 
 #[derive(Clone, Copy)]
@@ -24,7 +23,7 @@ struct Window {
     end: OffsetDateTime,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct Fact {
     amount: i64,
     currency: String,
@@ -32,14 +31,14 @@ struct Fact {
     status: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct PayoutStatement {
     count: usize,
     net: Option<i64>,
     digest: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct Remote {
     fact: Fact,
     statement: Option<PayoutStatement>,
@@ -81,24 +80,32 @@ impl Reconciliation {
     pub const JOB: &str = "stripe.payment-reconciliation";
 
     pub fn configured(pool: PgPool, lookup: impl Fn(&str) -> Option<String>) -> Option<Self> {
-        if lookup("OTERYN_PAYMENTS_ENABLED").as_deref() != Some("true")
-            || CoinSettings::from_lookup(&lookup).enabled
-        {
-            return None;
-        }
-        let (_, provider) = StripeProvider::configured(pool, lookup)?;
+        let (_, provider) = StripeProvider::configured_checkout(pool, lookup)?;
         Some(Self(provider))
     }
 
     async fn run(&self) -> Result<(), Error> {
-        let end = sqlx::query_scalar(
-            "SELECT date_trunc('hour', clock_timestamp(), 'UTC') - interval '1 hour'",
+        let merchant = self.0.merchant().ok_or(Error::Disabled)?;
+        // Keep the rolling three-day observation. If page reads from an
+        // earlier invocation are still pending, finish that exact window first.
+        let start: OffsetDateTime = sqlx::query_scalar(
+            "SELECT COALESCE(
+                 (SELECT min(window_start) FROM stripe_reconciliation_pages p
+                  WHERE p.environment=$1 AND p.merchant=$2 AND NOT EXISTS (
+                      SELECT FROM payment_reconciliation_runs r
+                      WHERE r.environment=p.environment AND r.merchant=p.merchant
+                        AND r.window_start=p.window_start
+                  )),
+                 date_trunc('hour', clock_timestamp(), 'UTC') - interval '73 hours'
+             )",
         )
+        .bind(&self.0.environment)
+        .bind(merchant)
         .fetch_one(&self.0.pool)
         .await?;
         self.scan(Window {
-            start: end - Duration::days(3),
-            end,
+            start,
+            end: start + Duration::days(3),
         })
         .await
     }
@@ -121,7 +128,7 @@ impl Reconciliation {
         }
 
         provider.verify_merchant(merchant).await?;
-        let mut remote = provider.list_facts(window).await?;
+        let mut remote = provider.list_facts(window, Some(window.start)).await?;
         let local = local_facts(pool, &provider.environment, merchant, window, &remote).await?;
         // An object can predate the window even though its local effect falls
         // inside it. Check its ID before asserting absence. Only a 404 (or an
@@ -130,12 +137,22 @@ impl Reconciliation {
             .keys()
             .filter(|key| !remote.contains_key(*key))
             .collect();
-        if absent.len() > provider::MAX_LOOKUPS {
-            return Err(Error::Unavailable);
-        }
-        for key in absent {
-            if let Some(fact) = provider.lookup_fact(key).await? {
-                remote.insert(key.clone(), fact);
+        for batch in absent.chunks(provider::LOOKUP_BATCH) {
+            let mut lookups = tokio::task::JoinSet::new();
+            let start = window.start;
+            for &key in batch {
+                let key = key.clone();
+                let provider = provider.clone();
+                lookups.spawn(async move {
+                    let result = provider.lookup_fact_in_window(&key, Some(start)).await;
+                    (key, result)
+                });
+            }
+            while let Some(result) = lookups.join_next().await {
+                let (key, fact) = result.map_err(|_| Error::Unavailable)?;
+                if let Some(fact) = fact? {
+                    remote.insert(key, fact);
+                }
             }
         }
         let discrepancies = compare(&local, &remote)?;
@@ -189,6 +206,15 @@ impl Reconciliation {
             }),
         )
         .await?;
+        sqlx::query(
+            "DELETE FROM stripe_reconciliation_pages
+             WHERE environment=$1 AND merchant=$2 AND window_start<=$3",
+        )
+        .bind(&provider.environment)
+        .bind(merchant)
+        .bind(window.start)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -222,12 +248,8 @@ async fn local_facts(
         .bind(references("charge"))
         .bind(references("refund"))
         .bind(references("dispute"))
-        .bind(MAX_FACTS as i64 + 1)
         .fetch_all(pool)
         .await?;
-    if rows.len() > MAX_FACTS {
-        return Err(Error::Unavailable);
-    }
     let mut local = BTreeMap::new();
     for row in rows {
         let kind = match row.kind.as_str() {

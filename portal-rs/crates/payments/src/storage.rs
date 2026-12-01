@@ -186,8 +186,26 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
 
     pub async fn intent(&self, id: Uuid) -> Result<Intent, Error> {
         self.enabled()?;
-        let row = sqlx::query("SELECT account_id, amount, currency, state, provider_reference FROM payment_intents WHERE id=$1 AND provider=$2")
-            .bind(id).bind(self.provider.name()).fetch_optional(&self.pool).await?.ok_or(Error::NotFound)?;
+        self.read_intent(id, None).await
+    }
+
+    /// Read an existing checkout for its owner during a pause in new payments.
+    /// The account eligibility check still applies.
+    pub async fn checkout_status(&self, id: Uuid, owner: Uuid) -> Result<Intent, Error> {
+        self.read_intent(id, Some(owner)).await
+    }
+
+    async fn read_intent(&self, id: Uuid, owner: Option<Uuid>) -> Result<Intent, Error> {
+        let row = sqlx::query(
+            "SELECT account_id,amount,currency,state,provider_reference FROM payment_intents
+             WHERE id=$1 AND provider=$2 AND ($3::uuid IS NULL OR account_id=$3)",
+        )
+        .bind(id)
+        .bind(self.provider.name())
+        .bind(owner)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(Error::NotFound)?;
         let account_id = row.try_get("account_id")?;
         self.eligible(account_id).await?;
         Ok(Intent {
@@ -618,6 +636,24 @@ mod tests {
             currency: "EUR".to_owned(),
         };
         let intent = payments.create_intent(payer, amount.clone()).await?;
+        let paused = Payments::new(
+            pool.clone(),
+            provider.clone(),
+            Active,
+            PaymentFlags { enabled: false },
+        );
+        assert!(matches!(
+            paused.intent(intent.id).await,
+            Err(Error::Disabled)
+        ));
+        assert_eq!(
+            paused.checkout_status(intent.id, payer).await?.state,
+            intent.state
+        );
+        assert!(matches!(
+            paused.checkout_status(intent.id, Uuid::now_v7()).await,
+            Err(Error::NotFound)
+        ));
         sqlx::query(
             "INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,
                  minor_units,currency,payment_intent_id) VALUES($1,$2,'test-package',25,$3,$4,$1)",
