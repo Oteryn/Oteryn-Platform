@@ -2910,21 +2910,44 @@ async fn reconcile_loads_charged_back_intent() {
         .unwrap();
     let payment = Uuid::now_v7();
     sqlx::query("INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state) VALUES ($1,$2,'test',$3,100,'PLN','chargeback')").bind(payment).bind(h.target).bind(payment.to_string()).execute(&h.pool).await.unwrap();
+    let legacy_review = || async {
+        h.service()
+            .submit(
+                context(&h.pool, h.actor).await,
+                request(payment, Command::Reconcile),
+            )
+            .await
+            .unwrap();
+    };
+    legacy_review().await;
     let op = Uuid::now_v7();
-    let detail = app
-        .clone()
-        .oneshot(
-            HttpRequest::get(format!("/admin/commerce/reconcile?id={payment}"))
-                .header("host", "staff.test")
-                .header("cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
+    let load_detail = || async {
+        let response = app
+            .clone()
+            .oneshot(
+                HttpRequest::get(format!("/admin/commerce/reconcile?lang=en&id={payment}"))
+                    .header("host", "staff.test")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        String::from_utf8(
+            to_bytes(response.into_body(), 200000)
+                .await
+                .unwrap()
+                .to_vec(),
         )
-        .await
-        .unwrap();
-    assert_eq!(detail.status(), StatusCode::OK);
-    let detail =
-        String::from_utf8(to_bytes(detail.into_body(), 200000).await.unwrap().to_vec()).unwrap();
+        .unwrap()
+    };
+    let detail = load_detail().await;
+    assert!(
+        detail.contains("No reconciliation review recorded."),
+        "a legacy annotation cannot attest to current evidence"
+    );
+    assert!(!detail.contains("Last review recorded"));
     let version = detail
         .split_once("name=\"version\" value=\"")
         .unwrap()
@@ -2953,6 +2976,7 @@ async fn reconcile_loads_charged_back_intent() {
         "legacy target-only reconciliation cannot record a review"
     );
     let response = app
+        .clone()
         .oneshot(post(format!("id={payment}&version={version}")))
         .await
         .unwrap();
@@ -2968,6 +2992,31 @@ async fn reconcile_loads_charged_back_intent() {
             .await
             .unwrap();
     assert_eq!(state, "chargeback");
+    let reviewed = load_detail().await;
+    assert!(reviewed.contains("Last review recorded"));
+    assert!(!reviewed.contains("No reconciliation review recorded."));
+    legacy_review().await;
+    assert!(load_detail().await.contains("Last review recorded"));
+
+    sqlx::query(
+        "UPDATE payment_intents SET updated_at=updated_at + interval '1 second' WHERE id=$1",
+    )
+    .bind(payment)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let stale = load_detail().await;
+    assert!(stale.contains("No reconciliation review recorded."));
+    assert!(!stale.contains("Last review recorded"));
+    assert_eq!(
+        app.clone()
+            .oneshot(post(format!("id={payment}&version={version}")))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT,
+        "a stale evidence version cannot record or replay a review"
+    );
     h.close().await;
 }
 

@@ -153,6 +153,7 @@ fn review_path(uri: &OriginalUri) -> &'static str {
 
 // The list, detail and locked write all use the same evidence projection. The
 // digest covers the displayed facts and the generations of mutable records.
+// Only a review of that digest supplies a timestamp and clears the queue item.
 pub(in crate::commerce) const PAYMENTS: &str = "
     WITH candidates AS MATERIALIZED (
         SELECT payment_intent_id AS intent_id
@@ -235,14 +236,15 @@ pub(in crate::commerce) const PAYMENTS: &str = "
         )::text,'UTF8')),'hex') AS observed
     ) version
     LEFT JOIN LATERAL (
-        SELECT updated_at,result->>'review_version' AS observed FROM commerce_operations
+        SELECT updated_at FROM commerce_operations
         WHERE target_id=p.id AND command->>'kind'='reconcile' AND result->>'resolution_code'='reviewed_no_payment_state_change'
+          AND result->>'review_version'=version.observed
         ORDER BY updated_at DESC,id DESC LIMIT 1
     ) review ON true
     CROSS JOIN LATERAL (
         SELECT (COALESCE(o.review_required,false) OR job.state IS NOT DISTINCT FROM 'dead'
             OR coin_job.state IS NOT DISTINCT FROM 'dead')
-            AND review.observed IS DISTINCT FROM version.observed AS pending
+            AND review.updated_at IS NULL AS pending
     ) needs_review
     WHERE ($1::uuid IS NULL OR p.id=$1) AND ($2::uuid IS NULL OR p.account_id=$2)
       AND (NOT $3 OR needs_review.pending)
