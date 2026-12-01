@@ -256,6 +256,21 @@ def sanitized_child_environment(profile: Path) -> dict[str, str]:
         "PATH",
     }
     child = {key: value for key, value in os.environ.items() if key in allowed and value}
+    if re.fullmatch(r"(?:unix/?)?:[0-9]+(?:\.[0-9]+)?", child.get("DISPLAY", "")):
+        configured = os.environ.get("XAUTHORITY")
+        authority = Path(configured) if configured else Path.home() / ".Xauthority"
+        try:
+            authority = authority.resolve(strict=True)
+            metadata = authority.stat()
+        except OSError:
+            pass
+        else:
+            if (
+                stat.S_ISREG(metadata.st_mode)
+                and metadata.st_uid == os.getuid()
+                and os.access(authority, os.R_OK)
+            ):
+                child["XAUTHORITY"] = str(authority)
     child["HOME"] = str(profile)
     child["TMPDIR"] = str(profile / "tmp")
     child["HISTFILE"] = "/dev/null"
