@@ -993,6 +993,200 @@ async fn postgres_legacy_aliases_leave_daily_page_and_answers_available() -> Tes
 }
 
 #[tokio::test]
+async fn postgres_configured_router_serves_published_quiz_with_legacy_world_flag() -> TestResult {
+    const CHILD_SCHEMA: &str = "OTERYN_PUZZLES_TEST_SCHEMA";
+    if let Ok(schema) = std::env::var(CHILD_SCHEMA) {
+        return check_configured_puzzle_routes(&schema).await;
+    }
+
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let result = async {
+        let day = db.today.next_day().ok_or("test date overflow")?;
+        let publication = serde_json::from_value(serde_json::json!({
+            "publication_id": Uuid::now_v7(),
+            "day": day.to_string(),
+            "puzzles": [{"definition": definition(db.version, Kind::Quiz)}]
+        }))?;
+        let prepared = db
+            .service
+            .prepare_publication(publication, std::path::Path::new("."))
+            .await?;
+        let mut tx = db.pool.begin().await?;
+        let quiz_ids = db
+            .service
+            .activate_publication(&mut tx, prepared)
+            .await?
+            .ok_or("expected a fresh publication")?;
+        tx.commit().await?;
+
+        // A media row from the original publisher has no document publication ID.
+        db.service
+            .publish(day, definition(db.version, Kind::Monster), media(Kind::Monster))
+            .await?;
+        test_clock::set(&db.pool, day.midnight().assume_utc()).await?;
+        let season = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO pass_seasons (id,starts_at,ends_at,price)
+             VALUES ($1,now()-interval '1 day',now()+interval '42 days',1)",
+        )
+        .bind(season)
+        .execute(&db.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO pass_challenges (id,season_id,source,metric,target,xp)
+             VALUES ($1,$2,'portal','daily_puzzles.solved',2,1)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(season)
+        .execute(&db.pool)
+        .await?;
+        let (cookie, csrf) = db.login().await?;
+
+        for (daily, primary, legacy, expected) in [
+            (true, None, "1", StatusCode::OK),
+            (true, Some("true"), "1", StatusCode::OK),
+            (true, Some("true"), "0", StatusCode::SERVICE_UNAVAILABLE),
+            (true, Some("false"), "1", StatusCode::SERVICE_UNAVAILABLE),
+            (false, None, "1", StatusCode::NOT_FOUND),
+        ] {
+            // Start another process so the real environment can vary safely and
+            // each newly configured router opens the same committed rows.
+            let mut child = std::process::Command::new(std::env::current_exe()?);
+            child
+                .args([
+                    "--exact",
+                    "puzzles::tests::postgres_configured_router_serves_published_quiz_with_legacy_world_flag",
+                    "--nocapture",
+                ])
+                .env(CHILD_SCHEMA, &db.schema)
+                .env("OTERYN_PUZZLES_TEST_COOKIE", &cookie)
+                .env("OTERYN_PUZZLES_TEST_CSRF", &csrf)
+                .env("OTERYN_PUZZLES_TEST_STATUS", expected.as_str())
+                .env("OTERYN_DAILY_PUZZLES_ENABLED", daily.to_string())
+                .env("OTERYN_SEASON_PASS_ENABLED", "true")
+                .env("OTERYN_SEASON_PASS_WALLET_ENABLED", "false")
+                .env("OTERYN_ADMIN_PANEL", "false")
+                .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.invalid")
+                .env_remove("OTERYN_WORLD_ENABLED")
+                .env("PORTAL_WORLD_ENABLED", legacy);
+            if let Some(primary) = primary {
+                child.env("OTERYN_WORLD_ENABLED", primary);
+            }
+            if !child.status()?.success() {
+                return Err(format!(
+                    "configured puzzle routes failed with daily={daily}, primary={primary:?}, legacy={legacy}"
+                ).into());
+            }
+        }
+        let answers: Vec<(Uuid, bool)> =
+            sqlx::query_as("SELECT puzzle_id,correct FROM puzzles_answers WHERE account_id=$1")
+                .bind(db.account)
+                .fetch_all(&db.pool)
+                .await?;
+        assert_eq!(answers, [(quiz_ids[0], true)]);
+        Ok(())
+    }
+    .await;
+    db.close().await?;
+    result
+}
+
+async fn check_configured_puzzle_routes(schema: &str) -> TestResult {
+    use sqlx::postgres::PgConnectOptions;
+
+    let options = std::env::var("PORTAL_TEST_DATABASE_URL")?
+        .parse::<PgConnectOptions>()?
+        .options([("search_path", format!("{schema},pg_catalog"))]);
+    let pool = PgPoolOptions::new().connect_with(options).await?;
+    let cookie = std::env::var("OTERYN_PUZZLES_TEST_COOKIE")?;
+    let csrf = std::env::var("OTERYN_PUZZLES_TEST_CSRF")?;
+    let expected = std::env::var("OTERYN_PUZZLES_TEST_STATUS")?.parse::<StatusCode>()?;
+    let app =
+        configured_router(pool.clone()).merge(crate::pass::web::configured_router(pool.clone()));
+    let quiz: Uuid = sqlx::query_scalar("SELECT id FROM puzzles_daily WHERE kind='quiz'")
+        .fetch_one(&pool)
+        .await?;
+    let monster: Uuid = sqlx::query_scalar("SELECT id FROM puzzles_daily WHERE kind='monster'")
+        .fetch_one(&pool)
+        .await?;
+    let get = |path: String| {
+        Request::get(path)
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+    };
+    let submit = |lang: &str, body: String| {
+        Request::post(format!("/{lang}/puzzles/{quiz}/answer"))
+            .header(header::COOKIE, &cookie)
+            .header(header::ORIGIN, "https://portal.example.invalid")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+    };
+    let already_answered: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM puzzles_answers)")
+        .fetch_one(&pool)
+        .await?;
+    for (lang, question, correct) in [
+        ("en", "Which creature lives here?", "Correct answer."),
+        ("pl", "PL Which creature lives here?", "Poprawna odpowiedź."),
+    ] {
+        let path = format!("/{lang}/puzzles");
+        let page = app.clone().oneshot(get(path.clone())?).await?;
+        assert_eq!(page.status(), expected, "{path}");
+        let image = app
+            .clone()
+            .oneshot(get(format!("{path}/{monster}/image"))?)
+            .await?;
+        assert_eq!(image.status(), expected, "{path}/{monster}/image");
+        let pass = app.clone().oneshot(get(format!("/{lang}/pass"))?).await?;
+        assert_eq!(pass.status(), StatusCode::OK);
+        if expected != StatusCode::SERVICE_UNAVAILABLE {
+            let html = String::from_utf8(to_bytes(pass.into_body(), 65536).await?.to_vec())?;
+            assert_eq!(
+                html.contains(&format!("href=\"{path}\"")),
+                expected == StatusCode::OK
+            );
+        }
+        if expected == StatusCode::OK {
+            let html = String::from_utf8(to_bytes(page.into_body(), 65536).await?.to_vec())?;
+            assert!(html.contains(&format!("<p>{question}</p>")));
+            assert!(html.contains(&format!("src=\"{path}/{monster}/image\"")));
+            if already_answered {
+                assert!(html.contains(correct));
+            } else {
+                assert!(html.contains(&format!("action=\"{path}/{quiz}/answer\"")));
+            }
+            assert_eq!(to_bytes(image.into_body(), 65536).await?.as_ref(), webp());
+        }
+    }
+    for lang in ["en", "pl"] {
+        if expected == StatusCode::OK {
+            let refused = app
+                .clone()
+                .oneshot(submit(lang, "choice=1".into())?)
+                .await?;
+            assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+            let invalid = app
+                .clone()
+                .oneshot(submit(lang, format!("choice=8&_csrf={csrf}"))?)
+                .await?;
+            assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        }
+        let result = app
+            .clone()
+            .oneshot(submit(lang, format!("choice=1&_csrf={csrf}"))?)
+            .await?;
+        assert_eq!(
+            result.status(),
+            if expected == StatusCode::OK {
+                StatusCode::SEE_OTHER
+            } else {
+                expected
+            }
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn postgres_browser_flow_localization_csrf_bad_input_and_replay() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());
