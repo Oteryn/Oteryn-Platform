@@ -33,22 +33,23 @@ pub fn configured_router(pool: PgPool) -> Router {
     if !reset::enabled() {
         return Router::new();
     }
-    let key = DeliveryKey::configured_for_browser();
+    let key = DeliveryKey::configured_for_completion();
+    let requests_enabled = DeliveryKey::configured_for_browser().is_some();
     let mut sessions = SessionLayer::new(pool.clone());
     sessions.csrf.trusted_origins = oteryn_notify::smtp::configured_public_origin()
         .into_iter()
         .collect();
     let reissue = Enabled::for_browser(None);
-    router(pool, key, sessions, reissue).layer(Extension(BrowserLogin::configured()))
+    router(pool, key, sessions, reissue, requests_enabled).layer(Extension(BrowserLogin::configured()))
 }
 fn router(
     pool: PgPool,
     key: Option<DeliveryKey>,
     sessions: SessionLayer,
     reissue: Enabled,
+    requests_enabled: bool,
 ) -> Router {
     let limiter = RateLimiter::new(pool.clone());
-    let requests_enabled = key.is_some();
     let mut routes = Router::new().route("/reset-password", get(show_reset).post(submit_reset));
     if requests_enabled {
         routes = routes.route("/forgot-password", axum::routing::post(submit_forgot));
@@ -94,6 +95,7 @@ fn router(
             pool: pool.clone(),
             key,
             reissue,
+            requests_enabled,
         }))
         .layer(axum::middleware::from_fn_with_state(
             limiter,
@@ -334,6 +336,7 @@ struct RecoveryState {
     pool: PgPool,
     key: Option<DeliveryKey>,
     reissue: Enabled,
+    requests_enabled: bool,
 }
 async fn submit_forgot(
     Extension(state): Extension<RecoveryState>,
@@ -552,7 +555,7 @@ async fn start_reissue(
         &session,
         issued.map(Some),
         "",
-        state.key.is_some(),
+        state.requests_enabled,
         login,
     )
     .await
@@ -602,7 +605,7 @@ async fn confirm_reissue(
         &session,
         confirmed.map(|()| None),
         &input.grant,
-        state.key.is_some(),
+        state.requests_enabled,
         login,
     )
     .await

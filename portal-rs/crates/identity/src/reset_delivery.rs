@@ -3,12 +3,11 @@ use crate::{
     reset_http::text,
     worker::{Handler, HandlerFuture, Registry},
 };
-use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor, message::SinglePart};
 use oteryn_identity::{
-    reset::{self, DeliveryKey, audit},
+    reset::{self, DeliveryConfig, DeliveryKey, audit},
     verify::token_hash,
 };
-use oteryn_notify::smtp::AccountMail;
 use oteryn_web::Language;
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -25,29 +24,22 @@ impl std::fmt::Debug for Mailer {
     }
 }
 pub fn register(registry: &mut Registry, pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
-    if !reset::enabled() {
-        return Ok(());
-    }
-    let Some(key) = std::env::var("OTERYN_RESET_DELIVERY_KEY")
-        .ok()
-        .and_then(|value| DeliveryKey::parse(&value))
-    else {
-        tracing::warn!("password reset delivery disabled: missing or invalid delivery key");
-        return Ok(());
+    let config = match DeliveryConfig::configured() {
+        Ok(Some(config)) => config,
+        Ok(None) => return Ok(()),
+        Err(reason) => {
+            tracing::warn!(reason, "password reset delivery unavailable");
+            return Ok(());
+        }
     };
-    let AccountMail {
-        transport,
-        from,
-        origin,
-    } = AccountMail::configured().map_err(|_| "reset mail configuration invalid")?;
     registry.register(
         "email.password-reset",
         Arc::new(Mailer {
             pool,
-            key,
-            smtp: transport,
-            from,
-            origin,
+            key: config.key,
+            smtp: config.smtp,
+            from: config.from,
+            origin: config.origin,
         }),
     )?;
     Ok(())
@@ -65,12 +57,31 @@ impl Handler for Mailer {
             let Some(message) = self.prepare(&payload).await? else {
                 return Ok(());
             };
-            let sent = self.smtp.send(message).await.is_ok();
+            let delivery = self.smtp.send(message).await;
+            let sent = delivery.is_ok();
             let mut tx = self
                 .pool
                 .begin()
                 .await
                 .map_err(|_| "reset audit unavailable")?;
+            // Positive evidence is recorded only by a live owner, and an
+            // unclassified or lost attempt permanently breaks the prefix.
+            if delivery
+                .as_ref()
+                .is_err_and(|error| error.is_transient() || error.is_permanent())
+            {
+                sqlx::query(
+                    "UPDATE outbox SET mail_reset_rejected_attempts=$2
+                     WHERE id=$1 AND kind='email.password-reset' AND attempts=$2
+                       AND mail_reset_rejected_attempts=$2-1
+                       AND state='running' AND leased_until>clock_timestamp()",
+                )
+                .bind(job.id)
+                .bind(job.attempts)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| "reset delivery evidence unavailable")?;
+            }
             audit(
                 &mut tx,
                 Some(payload.account_id),
@@ -119,7 +130,7 @@ impl Mailer {
             .from(self.from.clone())
             .to(email.parse().map_err(|_| "invalid reset recipient")?)
             .subject(text(language, "reset-mail-subject"))
-            .body(body)
+            .singlepart(SinglePart::plain(body))
             .map_err(|_| "invalid reset message")?;
         Ok(Some(message))
     }

@@ -44,22 +44,24 @@ pub(super) async fn enqueue(
     Ok(())
 }
 
-fn link_origin(link: &str) -> Option<&str> {
+fn delivery_link(link: &str) -> Option<(&str, bool)> {
     const HTTPS: &str = "https://";
     let (authority, route) = link.strip_prefix(HTTPS)?.split_once('/')?;
     if authority.contains('@') {
         return None;
     }
     authority.parse::<axum::http::uri::Authority>().ok()?;
-    let token = route
-        .strip_prefix("email-change/confirm/")
-        .or_else(|| route.strip_prefix("email-change/revert/"))?;
+    let (token, confirmation) = if let Some(token) = route.strip_prefix("email-change/confirm/") {
+        (token, true)
+    } else {
+        (route.strip_prefix("email-change/revert/")?, false)
+    };
     if !valid_token(token) {
         return None;
     }
     let origin = &link[..HTTPS.len() + authority.len()];
     url::Url::parse(origin).ok()?;
-    Some(origin)
+    Some((origin, confirmation))
 }
 
 /// T36's sender is reused; its current account-only recipient policy cannot
@@ -135,11 +137,15 @@ impl Worker {
             .begin()
             .await
             .map_err(|_| "email delivery unavailable".to_owned())?;
+        // Leave pending staff proposals to a worker that supports owner notices.
+        // JSON field access also works before the staff proposal columns exist.
         let row: Option<(Uuid, String, String, String, bool)> = sqlx::query_as(
             "SELECT m.id,m.recipient,m.subject,m.body,c.expires_at>clock_timestamp()
              FROM account_email_change_mail m JOIN account_email_changes c ON c.id=m.change_id
              WHERE m.delivered_at IS NULL AND m.next_attempt_at<=clock_timestamp()
                AND c.revert_until>clock_timestamp() AND c.cancelled_at IS NULL AND c.reverted_at IS NULL
+               AND (NOT COALESCE((to_jsonb(c)->>'initiated_by_staff')::boolean, false)
+                    OR to_jsonb(c)->>'owner_approved_at' IS NOT NULL)
              ORDER BY m.created_at,m.id LIMIT 1 FOR UPDATE OF m SKIP LOCKED",
         )
         .fetch_optional(&mut *tx)
@@ -151,15 +157,11 @@ impl Worker {
         if Instant::now() >= last_send {
             return Ok(false);
         }
-        let Some((message, url, origin)) = text
-            .rsplit_once("\n\n")
-            .and_then(|(message, url)| Some((message, url, link_origin(url)?)))
-            .filter(|(_, url, origin)| {
-                confirmation_live || url[origin.len()..].starts_with("/email-change/revert/")
-            })
-        else {
-            // Expired confirmations and invalid payloads cannot heal on retry.
-            // Remove the token and keep the row distinguishable from a send.
+        let Some((message, url, origin)) = text.rsplit_once("\n\n").and_then(|(message, url)| {
+            let (origin, confirmation) = delivery_link(url)?;
+            (!confirmation || confirmation_live).then_some((message, url, origin))
+        }) else {
+            // Erase unusable tokens and keep the row distinguishable from a successful send.
             sqlx::query(
                 "UPDATE account_email_change_mail
                  SET body='', next_attempt_at='infinity', updated_at=clock_timestamp()

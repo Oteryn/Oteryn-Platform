@@ -8,7 +8,7 @@ fn test_router(
     sessions: SessionLayer,
     reissue: Enabled,
 ) -> Router {
-    router(pool, key, sessions, reissue).layer(Extension(BrowserLogin(true)))
+    router(pool, key.clone(), sessions, reissue, key.is_some()).layer(Extension(BrowserLogin(true)))
 }
 
 #[tokio::test]
@@ -21,6 +21,7 @@ async fn browser_forms_csrf_and_limits() -> Result<(), Box<dyn std::error::Error
         Some(DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?),
         SessionLayer::new(db.pool.clone()),
         Enabled(false),
+        true,
     )
     .layer(Extension(ConnectInfo(
         "127.0.0.1:1234".parse::<SocketAddr>()?,
@@ -136,6 +137,7 @@ async fn browser_reset_success_and_bad_input() -> TestResult {
         Some(key.clone()),
         SessionLayer::new(db.pool.clone()),
         Enabled(false),
+        true,
     )
     .layer(Extension(ConnectInfo(
         "127.0.0.2:2345".parse::<SocketAddr>()?,
@@ -271,6 +273,7 @@ async fn missing_source_and_cross_origin_deny() -> TestResult {
         Some(DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?),
         SessionLayer::new(db.pool.clone()),
         Enabled(false),
+        true,
     );
     let response = app
         .clone()
@@ -331,6 +334,7 @@ async fn reset_and_source_limits_and_authenticated_refusal() -> TestResult {
         Some(DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?),
         SessionLayer::new(db.pool.clone()),
         Enabled(false),
+        true,
     );
     for (source, path, limit) in [
         ("127.0.0.3:1234", "/en/reset-password", 5),
@@ -442,6 +446,7 @@ async fn r9_bare_forgot_password_redirects() -> Result<(), Box<dyn std::error::E
         Some(DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?),
         SessionLayer::new(db.pool.clone()),
         Enabled(false),
+        true,
     )
     .fallback(oteryn_web::redirects::redirect);
     let response = app
@@ -506,6 +511,7 @@ async fn browser_backup_key_reissue() -> TestResult {
             Some(key),
             SessionLayer::new(db.pool.clone()),
             Enabled(case != "disabled"),
+            true,
         )
         .layer(Extension(ConnectInfo(
             "127.0.0.2:2345".parse::<SocketAddr>()?,
@@ -716,6 +722,7 @@ impl ForgotBrowser {
             Some(key),
             SessionLayer::new(pool.clone()),
             Enabled(false),
+            true,
         )
         .layer(Extension(ConnectInfo(
             "127.0.0.2:2345".parse::<SocketAddr>()?,
@@ -801,15 +808,26 @@ pub(crate) async fn assert_replacement_is_single_use(
         .await?;
     assert_eq!(stored, recipient);
 
+    assert_reset_completions(
+        pool,
+        &[
+            (RESET_PRIMARY, original, reset::Completion::Refused),
+            (recipient, &tokens[1], reset::Completion::Completed),
+            (recipient, &tokens[1], reset::Completion::Refused),
+        ],
+    )
+    .await
+}
+
+pub(crate) async fn assert_reset_completions(
+    pool: &PgPool,
+    cases: &[(&str, &str, reset::Completion)],
+) -> TestResult {
     let password = "a long replacement password";
     let digest = oteryn_identity::breach::sha1_hex(password);
     sqlx::query("INSERT INTO registration_password_ranges(prefix,suffixes,expires_at,complete,complete_xact) VALUES($1,ARRAY[]::text[],now()+interval '1 hour',true,pg_current_xact_id())")
         .bind(&digest[..5]).execute(pool).await?;
-    for (email, token, expected) in [
-        (RESET_PRIMARY, original, reset::Completion::Refused),
-        (recipient, &tokens[1], reset::Completion::Completed),
-        (recipient, &tokens[1], reset::Completion::Refused),
-    ] {
+    for &(email, token, expected) in cases {
         let input = Input {
             email: email.into(),
             token: token.into(),
@@ -978,7 +996,7 @@ async fn browser_reset_accepts_canonical_origin_and_completes_with_login_disable
     sessions.csrf.trusted_origins = oteryn_notify::smtp::public_origin("https://portal.example/")
         .into_iter()
         .collect();
-    let app = router(db.pool.clone(), Some(key.clone()), sessions, Enabled(true))
+    let app = router(db.pool.clone(), Some(key.clone()), sessions, Enabled(true), true)
         .layer(Extension(BrowserLogin(false)))
         .layer(Extension(ConnectInfo(
             "127.0.0.2:2345".parse::<SocketAddr>()?,

@@ -747,6 +747,66 @@ async fn email_change_mail_quarantines_invalid_links_and_retries_other_origins()
 }
 
 #[tokio::test]
+async fn rollback_email_change_worker_preserves_pending_staff_notice() -> TestResult {
+    let (db, service, account) = setup().await?.ok_or("PostgreSQL is required")?;
+    // The staff proposal columns exist when integration-19 has been deployed.
+    sqlx::query(
+        "ALTER TABLE account_email_changes
+             ADD COLUMN initiated_by_staff boolean NOT NULL DEFAULT false,
+             ADD COLUMN owner_approved_at timestamptz",
+    )
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(
+        service.request(account, input(false, false)).await?,
+        Outcome::Requested
+    );
+    let body = "Proposed email change\n\nnew-staff@example.invalid\n\nhttps://portal.example.invalid/pl/account/security/email";
+    let notice: Uuid = sqlx::query_scalar(
+        "WITH account AS (
+            INSERT INTO accounts(email,password_hash,status,locale)
+            VALUES ('staff-target@example.invalid','!fixture','active','pl') RETURNING id
+         ), change AS (
+            INSERT INTO account_email_changes(account_id,kind,old_email,new_email,
+                confirmation_hash,revert_hash,immediate,apply_after,expires_at,revert_until,
+                initiated_by_staff)
+            SELECT id,'primary','staff-target@example.invalid','new-staff@example.invalid',
+                sha256('confirm'::bytea),sha256('revert'::bytea),false,
+                now()+interval '7 days',now()+interval '8 days',now()+interval '30 days',true
+            FROM account RETURNING id,old_email
+         )
+         INSERT INTO account_email_change_mail(change_id,recipient,subject,body,created_at)
+         SELECT id,old_email,'Fixture',$1,now()-interval '1 day' FROM change RETURNING id",
+    )
+    .bind(body)
+    .fetch_one(&db.pool)
+    .await?;
+    let worker = Worker {
+        service,
+        sender: Arc::new(RejectOld),
+    };
+    worker.tick().await?;
+    let state: (bool, bool, i32, bool) = sqlx::query_as(
+        "SELECT body=$2, delivered_at IS NULL, delivery_attempts, next_attempt_at='-infinity'
+         FROM account_email_change_mail WHERE id=$1",
+    )
+    .bind(notice)
+    .bind(body)
+    .fetch_one(&db.pool)
+    .await?;
+    let confirmation_delivered: bool = sqlx::query_scalar(
+        "SELECT delivered_at IS NOT NULL FROM account_email_change_mail
+         WHERE recipient='new@example.invalid'",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    db.close().await?;
+    assert_eq!(state, (true, true, 0, true));
+    assert!(confirmation_delivered);
+    Ok(())
+}
+
+#[tokio::test]
 async fn bzb_failed_email_does_not_starve_later_delivery() -> TestResult {
     let started = std::time::Instant::now();
     let Some((db, service, account)) = setup().await? else {
@@ -1638,5 +1698,67 @@ async fn backup_confirmation_and_removal_leave_outgoing_hold_unchanged() -> Test
     let (confirmation, _) = tokens(&db.pool).await?;
     assert_eq!(service.confirm(&confirmation).await?, Outcome::Changed);
     assert!(hold().await?.is_some());
+    db.close().await
+}
+
+#[tokio::test]
+async fn email_change_backlog_only_sends_links_with_live_deadlines() -> TestResult {
+    #[derive(Debug, Default)]
+    struct Deliveries(std::sync::Mutex<Vec<(String, String)>>);
+
+    impl oteryn_notify::EmailSender for Deliveries {
+        fn send<'a>(
+            &'a self,
+            email: &'a oteryn_notify::Email,
+        ) -> oteryn_notify::NotifyFuture<'a, ()> {
+            Box::pin(async move {
+                self.0
+                    .lock()
+                    .map_err(|_| "delivery capture unavailable")?
+                    .push((email.recipient.clone(), email.text.clone()));
+                Ok(())
+            })
+        }
+    }
+
+    let (db, service, account) = setup().await?.ok_or("PostgreSQL is required")?;
+    assert_eq!(
+        service.request(account, input(false, false)).await?,
+        Outcome::Requested
+    );
+    let (confirm, revert) = tokens(&db.pool).await?;
+    sqlx::query(
+        "UPDATE account_email_changes SET expires_at=now()-interval '1 day',
+                apply_after=now()-interval '2 days'",
+    )
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(service.confirm(&confirm).await?, Outcome::Refused);
+    let sender = Arc::new(Deliveries::default());
+    let worker = Worker {
+        service,
+        sender: sender.clone(),
+    };
+    worker.tick().await?;
+    let sent = sender
+        .0
+        .lock()
+        .map_err(|_| "delivery capture unavailable")?
+        .clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, "old@example.invalid");
+    assert!(
+        sent[0]
+            .1
+            .ends_with(&format!("/email-change/revert/{revert}"))
+    );
+    assert_eq!(worker.service.revert(&revert).await?, Outcome::Cancelled);
+    let confirmation: (bool, bool) = sqlx::query_as(
+        "SELECT body='', delivered_at IS NULL FROM account_email_change_mail
+         WHERE recipient='new@example.invalid'",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(confirmation, (true, true));
     db.close().await
 }

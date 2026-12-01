@@ -523,9 +523,20 @@ fn register_playerdata_jobs(
 impl Handler for weekly::WeeklyEmail {
     fn run<'a>(&'a self, job: &'a Job) -> HandlerFuture<'a> {
         Box::pin(async move {
-            weekly::WeeklyEmail::deliver(self, job)
-                .await
-                .map_err(|e| e.to_string())
+            match Handler::deliver(self, job).await? {
+                DeliveryOutcome::Complete => Ok(()),
+                DeliveryOutcome::Deferred => Err("weekly report source unavailable".into()),
+            }
+        })
+    }
+
+    fn deliver<'a>(&'a self, job: &'a Job) -> DeliveryFuture<'a> {
+        Box::pin(async move {
+            match weekly::WeeklyEmail::deliver(self, job).await {
+                Ok(weekly::Delivery::Complete) => Ok(DeliveryOutcome::Complete),
+                Ok(weekly::Delivery::SourceUnavailable) => Ok(DeliveryOutcome::Deferred),
+                Err(error) => Err(error.to_string()),
+            }
         })
     }
 }
@@ -800,6 +811,9 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         "email.verify",
         "email.account_exists",
         oteryn_admin::rbac::staff::MAIL_JOB,
+        // Preserve newer producers' rows if this worker is the rollback version.
+        "email.staff-invite",
+        "operations.refresh-statistics",
         oteryn_notify::EMAIL_JOB,
         money_events::SCAN_JOB,
         observability_alerts::ALERT_JOB,

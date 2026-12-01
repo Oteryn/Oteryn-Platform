@@ -39,12 +39,16 @@ fn snapshot(owner: Uuid) -> Snapshot {
 struct Source {
     owner: Uuid,
     deny: std::sync::atomic::AtomicBool,
+    unavailable: std::sync::atomic::AtomicBool,
 }
 impl JournalSource for Source {
     fn snapshot(&self, account: Uuid, week: Week) -> SourceFuture<'_, Snapshot> {
         Box::pin(async move {
             if account != self.owner || self.deny.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(Error::Denied);
+            }
+            if self.unavailable.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Error::Unavailable);
             }
             let mut data = snapshot(account);
             let delta = week.start - START;
@@ -129,12 +133,16 @@ fn localized_pages_escape_notes() -> TestResult {
             std::fs::write(format!("{directory}/note-{}.html", locale.code()), &html)?;
         }
         let report = build(id(1), Week::new(START, NOW)?, snapshot(id(1)))?;
-        assert!(!render::weekly(locale, &report, "token", false)?.contains("604800"));
+        let enabled = render::weekly(locale, &report, "token", true, false)?;
+        assert!(!enabled.contains("604800"));
+        assert!(enabled.contains(&render::message(locale, "optin")?));
+        let subscribed = render::weekly(locale, &report, "token", false, true)?;
+        assert!(subscribed.contains(&render::message(locale, "optout")?));
+        assert!(!subscribed.contains(&render::message(locale, "optin")?));
+        let unsubscribed = render::weekly(locale, &report, "token", false, false)?;
+        assert!(!unsubscribed.contains("reports/email"));
         if let Ok(directory) = std::env::var("PORTAL_REPORTS_RENDER_DIR") {
-            std::fs::write(
-                format!("{directory}/week-{}.html", locale.code()),
-                render::weekly(locale, &report, "token", false)?,
-            )?;
+            std::fs::write(format!("{directory}/week-{}.html", locale.code()), enabled)?;
         }
     }
     Ok(())
@@ -222,6 +230,7 @@ impl Database {
         let source = Arc::new(Source {
             owner: id(1),
             deny: false.into(),
+            unavailable: false.into(),
         });
         (
             Reports {
@@ -800,6 +809,69 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
             assert!(body.contains(expected));
         }
     }
+    sqlx::query(
+        "INSERT INTO account_notification_prefs(account_id,category,email_enabled)
+         VALUES($1,'news',true)",
+    )
+    .bind(id(1))
+    .execute(&db.pool)
+    .await?;
+    let email_app = http::configured_router_from(db.pool.clone(), |key| match key {
+        "OTERYN_JOURNAL_REPORTS_ENABLED" => Some("true".into()),
+        "PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY" => Some("game.test".into()),
+        weekly::DELIVERY_MODE_ENV => Some("smtp".into()),
+        _ => None,
+    });
+    let (preferences, _) = db.service();
+    let csrf = format!("_csrf={}", "c".repeat(64));
+    let opt_in = format!("{csrf}&enabled=true");
+    for lang in ["pl", "en"] {
+        let page = report.replacen("/en/", &format!("/{lang}/"), 1);
+        let path = format!("/{lang}/account/journal/reports/email");
+        let (status, body) = journal_request(&app, &page, "a", None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains("reports/email"));
+        assert_eq!(
+            journal_request(&app, &path, "a", Some(&opt_in)).await?.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(!preferences.email_enabled(id(1)).await?);
+
+        let (status, body) = journal_request(&email_app, &page, "a", None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("name=\"enabled\""));
+        for (input, expected) in [
+            ("_csrf=wrong&enabled=true", StatusCode::FORBIDDEN),
+            (
+                &format!("{csrf}&enabled=invalid"),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (opt_in.as_str(), StatusCode::NO_CONTENT),
+        ] {
+            assert_eq!(
+                journal_request(&email_app, &path, "a", Some(input))
+                    .await?
+                    .0,
+                expected
+            );
+            assert_eq!(
+                preferences.email_enabled(id(1)).await?,
+                expected == StatusCode::NO_CONTENT
+            );
+        }
+
+        let (status, body) = journal_request(&app, &page, "a", None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("reports/email"));
+        assert!(!body.contains("name=\"enabled\""));
+        assert!(preferences.email_enabled(id(1)).await?);
+        assert_eq!(
+            journal_request(&app, &path, "a", Some(&csrf)).await?.0,
+            StatusCode::NO_CONTENT
+        );
+        assert!(!preferences.email_enabled(id(1)).await?);
+    }
+
     let (status, foreign) =
         journal_request(&app, &format!("{report}&format=json"), "b", None).await?;
     assert_ne!(status, StatusCode::OK);
@@ -992,4 +1064,151 @@ async fn journal_request(
         response.status(),
         String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?,
     ))
+}
+
+#[tokio::test]
+async fn weekly_email_retries_unavailable_source_and_checks_consent_and_mail_locale() -> TestResult
+{
+    use oteryn_db::outbox::{self, Cleanup};
+    use oteryn_notify::{Email, EmailSender, NotifyFuture, Unsubscribe};
+    use std::sync::{Mutex, atomic::Ordering};
+
+    #[derive(Debug, Default)]
+    struct Sender(Mutex<Vec<(Uuid, String)>>);
+    impl EmailSender for Sender {
+        fn send<'a>(&'a self, email: &'a Email) -> NotifyFuture<'a, ()> {
+            Box::pin(async move {
+                self.0
+                    .lock()
+                    .map_err(|_| "mail capture unavailable")?
+                    .push((email.id, email.text.clone()));
+                Ok(())
+            })
+        }
+    }
+
+    let db = Database::new().await?.ok_or("PostgreSQL is required")?;
+    let (service, source) = db.service();
+    service.email_preference(id(1), true).await?;
+    sqlx::query(
+        "INSERT INTO account_notification_prefs(account_id,category,email_enabled)
+                 VALUES($1,'news',true)",
+    )
+    .bind(id(1))
+    .execute(&db.pool)
+    .await?;
+    sqlx::query("UPDATE accounts SET mail_locale='pl' WHERE id=$1")
+        .bind(id(1))
+        .execute(&db.pool)
+        .await?;
+    let sender = Arc::new(Sender::default());
+    let worker = weekly::WeeklyEmail::new(
+        service,
+        sender.clone(),
+        Unsubscribe::new(
+            vec![7; 32],
+            "https://portal.example.invalid/unsubscribe".into(),
+        )
+        .map_err(|e| e.to_string())?,
+        "https://portal.example.invalid".into(),
+    )?;
+    worker.clean().await?;
+    let (job_id, max_attempts): (Uuid, i32) =
+        sqlx::query_as("SELECT id,max_attempts FROM outbox WHERE kind=$1")
+            .bind(weekly::DELIVERY_JOB)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(max_attempts, 5);
+
+    let jobs = outbox::claim(&db.pool, 1, 60).await?;
+    let [job] = jobs.as_slice() else {
+        return Err("expected one weekly email claim".into());
+    };
+    assert_eq!(job.id, job_id);
+    assert_eq!(job.attempts, 1);
+    source.unavailable.store(true, Ordering::SeqCst);
+    // The worker test covers acknowledging and reclaiming deferred deliveries.
+    for _ in 0..max_attempts {
+        assert_eq!(
+            worker.deliver(job).await,
+            Ok(weekly::Delivery::SourceUnavailable)
+        );
+    }
+    source.unavailable.store(false, Ordering::SeqCst);
+    worker.clean().await?;
+    assert!(outbox::claim(&db.pool, 2, 60).await?.is_empty());
+    source.deny.store(true, Ordering::SeqCst);
+    assert_eq!(worker.deliver(job).await?, weekly::Delivery::Complete);
+    source.deny.store(false, Ordering::SeqCst);
+    sqlx::query("UPDATE account_notification_prefs SET email_enabled=false WHERE account_id=$1")
+        .bind(id(1))
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(worker.deliver(job).await?, weekly::Delivery::Complete);
+    assert!(
+        sender
+            .0
+            .lock()
+            .map_err(|_| "mail capture unavailable")?
+            .is_empty()
+    );
+
+    sqlx::query("UPDATE account_notification_prefs SET email_enabled=true WHERE account_id=$1")
+        .bind(id(1))
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(worker.deliver(job).await?, weekly::Delivery::Complete);
+    assert!(outbox::finish(&db.pool, job, None, false).await?);
+    let emails = sender
+        .0
+        .lock()
+        .map_err(|_| "mail capture unavailable")?
+        .clone();
+    assert_eq!(emails.len(), 1);
+    assert_eq!(emails[0].0, job_id);
+    assert!(emails[0].1.contains("/pl/account/journal/reports"));
+    let mut job = job.clone();
+    job.payload = "{}".into();
+    assert_eq!(worker.deliver(&job).await, Err(Error::Invalid));
+
+    // An older delivery already outside its recovery window exhausts normally.
+    let mut payload: serde_json::Value =
+        sqlx::query_scalar("SELECT payload FROM outbox WHERE id=$1")
+            .bind(job_id)
+            .fetch_one(&db.pool)
+            .await?;
+    let earlier_week = payload["week_start"].as_i64().ok_or("missing week")? - 604800;
+    payload["week_start"] = earlier_week.into();
+    sqlx::query(
+        "INSERT INTO pd_report_deliveries (account_id,week_start,created_at)
+         VALUES ($1,$2,now()-interval '2 days')",
+    )
+    .bind(id(1))
+    .bind(earlier_week)
+    .execute(&db.pool)
+    .await?;
+    let aged_job: Uuid = sqlx::query_scalar(
+        "INSERT INTO outbox (kind,payload,idempotency_key,created_at,attempts,max_attempts)
+         VALUES ($1,$2,$3,now()-interval '2 days',4,5) RETURNING id",
+    )
+    .bind(weekly::DELIVERY_JOB)
+    .bind(payload)
+    .bind(format!("{}:{earlier_week}", id(1)))
+    .fetch_one(&db.pool)
+    .await?;
+    source.unavailable.store(true, Ordering::SeqCst);
+    let jobs = outbox::claim(&db.pool, 1, 60).await?;
+    let [job] = jobs.as_slice() else {
+        return Err("expected the aged weekly email job".into());
+    };
+    assert_eq!(job.id, aged_job);
+    assert_eq!(worker.deliver(job).await, Err(Error::Unavailable));
+    let retry_error = Error::Unavailable.to_string();
+    assert!(outbox::finish(&db.pool, job, Some(&retry_error), false).await?);
+    let state: String = sqlx::query_scalar("SELECT state FROM outbox WHERE id=$1")
+        .bind(aged_job)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(state, "dead");
+    db.close().await
 }

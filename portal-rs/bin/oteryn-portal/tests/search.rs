@@ -353,7 +353,7 @@ async fn postgres_operator_contributions_require_staff_guards()
             _ => lookup(key),
         };
         let publication_app = operator_routes::mount_configured(
-            Router::new(), pool.clone(), &publication_config,
+            Router::new(), pool.clone(), None, &publication_config,
         )?;
         let publish = async |app: Router, host: &str, token: &str, payload: String| {
             let response = app.oneshot(Request::post("/admin/puzzles/publish")
@@ -407,7 +407,7 @@ async fn postgres_operator_contributions_require_staff_guards()
         } else {
             publication_config(key)
         };
-        let disabled = operator_routes::mount_configured(Router::new(), pool.clone(), &off)?;
+        let disabled = operator_routes::mount_configured(Router::new(), pool.clone(), None, &off)?;
         assert_eq!(publish(disabled, staff_host, &csrf, payload.clone()).await?.status(), StatusCode::NOT_FOUND);
         assert_eq!(publish(publication_app.clone(), "public.example.invalid", &csrf, payload.clone()).await?.status(), StatusCode::NOT_FOUND);
         // The fixture continues to have only event/catalog grants here.

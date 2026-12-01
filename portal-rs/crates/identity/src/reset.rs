@@ -41,17 +41,26 @@ pub fn valid_email(email: &str) -> bool {
     email.len() <= 254 && email.is_ascii() && email_address::EmailAddress::is_valid(&email)
 }
 /// Protects queued recovery links; debug output is always redacted.
+#[path = "reset_delivery_config.rs"]
+mod delivery_config;
+pub use delivery_config::DeliveryConfig;
+
 #[derive(Clone)]
 pub struct DeliveryKey([u8; 32]);
 impl DeliveryKey {
-    /// Configuration required to issue a new reset link.
+    /// The browser and worker share the same validated delivery prerequisites.
     pub fn configured_for_browser() -> Option<Self> {
-        if !enabled() {
-            return None;
-        }
-        let key = Self::parse(&std::env::var("OTERYN_RESET_DELIVERY_KEY").ok()?)?;
-        oteryn_notify::smtp::AccountMail::configured().ok()?;
-        Some(key)
+        DeliveryConfig::configured()
+            .ok()
+            .flatten()
+            .map(|config| config.key)
+    }
+
+    /// Already-issued links can be completed while outbound mail is unavailable.
+    pub fn configured_for_completion() -> Option<Self> {
+        DeliveryConfig::key_from_lookup(&|key| std::env::var(key))
+            .ok()
+            .flatten()
     }
 
     pub fn parse(value: &str) -> Option<Self> {
@@ -143,7 +152,8 @@ async fn request_with_policy(
     if let Some(id) = candidate {
         let token = new_token()?;
         // Lock the delivery witness against a worker claim. A live link can
-        // be replaced only before the first claim. SMTP acceptance can outlive
+        // be replaced before a claim, or after definitive rejection of every attempt.
+        // SMTP acceptance can outlive
         // both the worker's acknowledgement and a subsequent terminal failure.
         // In that case, resend the same message to its original eligible recipient.
         // While a browser-bound reissue grant is live, reserve the reset row
@@ -159,7 +169,7 @@ async fn request_with_policy(
                     AND NOT EXISTS(SELECT FROM owners WHERE id<>$1)
             ), delivery AS MATERIALIZED (
                 SELECT o.payload::text AS payload, o.state, o.attempts, o.mail_cancelled_at,
-                       o.created_at, r.recovery_email, r.backup_verified_at, r.created_at AS issued_at
+                       o.created_at, o.mail_reset_rejected_attempts, r.recovery_email, r.backup_verified_at, r.created_at AS issued_at
                 FROM outbox o
                 JOIN account_password_resets r ON r.account_id=$1
                 WHERE $4 AND EXISTS(SELECT FROM eligible)
@@ -174,12 +184,16 @@ async fn request_with_policy(
                   )
                 FOR UPDATE OF o SKIP LOCKED
             ), replaceable_delivery AS (
-                SELECT FROM delivery d WHERE d.attempts=0
-                  AND (d.state='pending' OR (d.state='dead' AND d.mail_cancelled_at IS NOT NULL))
+                SELECT d.state, d.attempts FROM delivery d
+                WHERE ((d.attempts=0 AND
+                         (d.state='pending' OR (d.state='dead' AND d.mail_cancelled_at IS NOT NULL)))
+                        OR (d.state='dead' AND d.mail_cancelled_at IS NULL AND d.attempts>0
+                            AND d.mail_reset_rejected_attempts=d.attempts))
                   AND NOT EXISTS (
                       SELECT FROM outbox claimed WHERE claimed.kind='email.password-reset'
                         AND claimed.payload->>'account_id'=$1::uuid::text
-                        AND claimed.mail_reset_issued_at=d.issued_at AND claimed.attempts>0
+                        AND claimed.mail_reset_issued_at=d.issued_at
+                        AND claimed.attempts>claimed.mail_reset_rejected_attempts
                   )
             ), issued AS (
                 INSERT INTO account_password_resets(account_id,token_hash,expires_at,recovery_email,backup_verified_at)
@@ -189,9 +203,11 @@ async fn request_with_policy(
                     WHERE r.account_id=$1 AND (
                         r.key_reissue_expires_at>clock_timestamp()
                         OR (r.created_at>clock_timestamp()-interval '60 seconds' AND NOT (
+                            EXISTS(SELECT FROM replaceable_delivery WHERE state='dead' AND attempts>0)
+                            OR (
                             eligible.verified_at IS NOT NULL AND r.backup_verified_at IS NULL
                             AND r.recovery_email IS DISTINCT FROM $3
-                            AND EXISTS(SELECT FROM replaceable_delivery)
+                            AND EXISTS(SELECT FROM replaceable_delivery))
                         ))
                         OR (r.used_at IS NULL AND r.expires_at>clock_timestamp()
                             AND NOT EXISTS(SELECT FROM replaceable_delivery) AND (
@@ -213,6 +229,7 @@ async fn request_with_policy(
             ) SELECT EXISTS(SELECT FROM issued),
                      (SELECT d.payload FROM delivery d
                       WHERE d.state='dead' AND d.attempts>0 AND d.mail_cancelled_at IS NULL
+                        AND d.mail_reset_rejected_attempts<d.attempts
                         AND d.created_at<=clock_timestamp()-interval '60 seconds'
                         AND d.recovery_email=$3 AND d.backup_verified_at IS NOT DISTINCT FROM eligible.verified_at)
               FROM eligible",
