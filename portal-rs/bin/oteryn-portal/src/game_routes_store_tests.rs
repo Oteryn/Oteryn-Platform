@@ -359,8 +359,19 @@ async fn db_mounted_purchase_accepts_once_replays_bytes_and_refuses_conflicts() 
         golden("balance-response.valid.json", &bytes, &["read_at"])
     );
     let raw = request(&db.revision, Some("0192b6a0-4c00-7000-8000-000000000401"));
-    let (status, first) = call(&app, STORE, PURCHASE, &raw).await;
-    assert_eq!(status, StatusCode::OK);
+    use crate::internal_tls::tests::{call as tls_call, listener_with, post_request};
+    use rcgen::ExtendedKeyUsagePurpose::ClientAuth;
+
+    let listener = listener_with(app.clone(), None).await.unwrap();
+    let (cert, key) = listener.ca.issue(&[STORE], ClientAuth).unwrap();
+    let wire = post_request(PURCHASE, std::str::from_utf8(&raw).unwrap());
+    let response = tls_call(&listener, Some((&cert, &key)), &wire)
+        .await
+        .unwrap()
+        .unwrap();
+    let (headers, first) = response.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 200 "), "{headers}");
+    let first = first.as_bytes().to_vec();
     // Generated per run: the order id and the decision time; the digest is
     // checked against the raw request below.
     assert_eq!(first, accepted_item_answer(&first));
@@ -371,11 +382,24 @@ async fn db_mounted_purchase_accepts_once_replays_bytes_and_refuses_conflicts() 
     assert_eq!(db.written().await, [1, 1, 1, 1, 1]);
     assert_eq!(db.available().await, 1225);
 
+    // Reconnect with an unusable SAN: even replay must pass peer authorization.
+    for names in [&[][..], &[STORE, PREMIUM]] {
+        let (cert, key) = listener.ca.issue(names, ClientAuth).unwrap();
+        let response = tls_call(&listener, Some((&cert, &key)), &wire)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 401 "), "{response}");
+        assert!(response.ends_with("\r\n\r\n"));
+    }
     // Lost response: the identical retry returns the stored bytes, no second debit.
-    assert_eq!(
-        call(&app, STORE, PURCHASE, &raw).await,
-        (StatusCode::OK, first)
-    );
+    let replay = tls_call(&listener, Some((&cert, &key)), &wire)
+        .await
+        .unwrap()
+        .unwrap();
+    let (headers, body) = replay.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 200 "), "{headers}");
+    assert_eq!(body.as_bytes(), first);
     // The same id with another binding writes nothing.
     let mut changed = decode(&raw);
     set(&mut changed, "quantity", Value::Unsigned(2));

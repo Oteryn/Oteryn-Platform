@@ -17,11 +17,12 @@
 //! `oteryn-admin-agent/<agent_id>` and that configured agent's identity equals
 //! the verified leaf's DNS SAN or SPKI SHA-256. ADM routes receive the matched
 //! identity. Ordinary routes use their own transport proof.
-use crate::game_ingress::{GameIngress, Peer};
+use crate::game_ingress::{BAZAAR_PREFIX, GameIngress, Peer};
 use axum::{
     Router,
+    body::Body,
     extract::{ConnectInfo, Request},
-    http::{StatusCode, Version},
+    http::{Method, StatusCode, Version},
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
@@ -30,6 +31,7 @@ use oteryn_internal_api::guard::{Identity, VerifiedClient};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use sha2::{Digest, Sha256};
 use std::{io::BufReader, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use tower::ServiceExt;
 use x509_parser::prelude::{FromDer, GeneralName, X509Certificate};
 
 const KEYS: [&str; 4] = [
@@ -185,6 +187,20 @@ fn admin_control_path(path: &str) -> bool {
         .is_some_and(|endpoint| !endpoint.is_empty() && !endpoint.contains('/'))
 }
 
+/// These namespaces must answer even a CA-verified leaf with no usable DNS
+/// SAN. Bazaar uses its pin or the disabled fallback, and Store's guard
+/// produces the contractual refusal without a VerifiedClient.
+fn permits_missing_san<B>(request: &axum::http::Request<B>) -> bool {
+    request.method() == Method::POST
+        && [
+            BAZAAR_PREFIX,
+            "/internal/v1/products-entitlements/store/",
+            "/internal/v2/products-entitlements/store/",
+        ]
+        .iter()
+        .any(|prefix| request.uri().path().starts_with(prefix))
+}
+
 /// Bind and serve `app` on the private listener; `None` when not configured.
 pub async fn start(
     app: Router,
@@ -258,21 +274,22 @@ pub async fn serve(
             let agent = agents
                 .as_deref()
                 .and_then(|agents| admin_peer(agents, leaf.as_ref(), identity.as_ref()));
-            if identity.is_none()
-                && agent.is_none()
-                && !pinned_peer
+            let known_peer = identity.is_some()
+                || agent.is_some()
+                || pinned_peer
                     .as_ref()
-                    .is_some_and(|peer| game.recognizes(peer))
-            {
-                return;
-            }
+                    .is_some_and(|peer| game.recognizes(peer));
             let app = if game.is_configured() || identity.is_none() {
                 let has_san = identity.is_some();
                 let has_agent = agent.is_some();
                 let empty = Router::new();
                 Router::new().fallback_service(tower::service_fn(move |request: Request| {
                     let game = game.clone();
-                    let app = if has_san || has_agent && admin_control_path(request.uri().path()) {
+                    let path = request.uri().path();
+                    let app = if has_san
+                        || has_agent && admin_control_path(path)
+                        || permits_missing_san(&request)
+                    {
                         app.clone()
                     } else {
                         empty.clone()
@@ -286,12 +303,27 @@ pub async fn serve(
             } else {
                 app
             };
-            let service = hyper_util::service::TowerToHyperService::new(scoped(
+            let app = scoped(
                 app,
                 identity.map(VerifiedClient::from_verified_tls13_http11),
                 agent,
                 peer,
-            ));
+            );
+            let service = hyper::service::service_fn(
+                move |request: hyper::Request<hyper::body::Incoming>| {
+                    let app = app.clone();
+                    async move {
+                        if !known_peer && !permits_missing_san(&request) {
+                            return Err(std::io::ErrorKind::PermissionDenied.into());
+                        }
+                        Ok::<_, std::io::Error>(
+                            app.oneshot(request.map(Body::new))
+                                .await
+                                .unwrap_or_else(|never| match never {}),
+                        )
+                    }
+                },
+            );
             let connection = hyper::server::conn::http1::Builder::new()
                 .max_buf_size(65536)
                 .header_read_timeout(HANDSHAKE_TIMEOUT)
@@ -339,7 +371,7 @@ pub(crate) fn scoped(
 
 #[cfg(test)]
 #[path = "internal_tls_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 #[test]

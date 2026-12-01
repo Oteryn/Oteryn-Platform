@@ -11,7 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 const PEER: &str = "game-peer.oteryn.internal";
 
-struct Authority {
+pub(crate) struct Authority {
     cert: rcgen::Certificate,
     key: KeyPair,
 }
@@ -23,7 +23,7 @@ impl Authority {
         let cert = params.self_signed(&key)?;
         Ok(Self { cert, key })
     }
-    fn issue(
+    pub(crate) fn issue(
         &self,
         names: &[&str],
         usage: ExtendedKeyUsagePurpose,
@@ -138,11 +138,12 @@ fn app() -> Result<Router, guard::ConfigError> {
         .route("/internalv2/test", post(|| async { "never" })))
 }
 
-struct Fixture {
+pub(crate) struct Fixture {
     _dir: tempfile::TempDir,
     addr: SocketAddr,
     ca_pem: String,
-    ca: Authority,
+    pub(crate) ca: Authority,
+    server: tokio::task::JoinHandle<()>,
 }
 
 async fn listener() -> Result<Fixture, Box<dyn std::error::Error>> {
@@ -194,28 +195,37 @@ fn tls_credential_configuration() -> TestResult {
     Ok(())
 }
 
-async fn listener_with(
+pub(crate) async fn listener_with(
     app: Router,
     agents: Option<Arc<AgentIdentities>>,
 ) -> Result<Fixture, Box<dyn std::error::Error>> {
+    listener_with_ingress(app, agents, Authority::new()?, GameIngress::default()).await
+}
+
+async fn listener_with_ingress(
+    app: Router,
+    agents: Option<Arc<AgentIdentities>>,
+    ca: Authority,
+    game: GameIngress,
+) -> Result<Fixture, Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let ca = Authority::new()?;
     let config = write_tls_config(dir.path(), &ca)?;
     let ca_pem = ca.cert.pem();
     let tls = config.server_config()?;
     let socket = tokio::net::TcpListener::bind(config.bind).await?;
     let addr = socket.local_addr()?;
-    tokio::spawn(serve(socket, tls, app, agents, GameIngress::default()));
+    let server = tokio::spawn(serve(socket, tls, app, agents, game));
     Ok(Fixture {
         _dir: dir,
         addr,
         ca_pem,
         ca,
+        server,
     })
 }
 
 /// Raw HTTP/1.1 over TLS 1.3; `None` when the handshake or exchange is refused.
-async fn call(
+pub(crate) async fn call(
     fixture: &Fixture,
     client: Option<(&str, &str)>,
     request: &str,
@@ -661,4 +671,280 @@ async fn documented_premium_and_store_certificates_use_dns_san() -> TestResult {
         );
     }
     Ok(())
+}
+
+fn lazy_pool() -> Result<sqlx::PgPool, sqlx::Error> {
+    sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://localhost/unused")
+}
+
+async fn mounted_game_app(settings: &[(&str, &str)]) -> Result<Router, Box<dyn std::error::Error>> {
+    let pool = lazy_pool()?;
+    let values = settings
+        .iter()
+        .map(|&(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
+    let app =
+        crate::game_routes::Routes::configured(pool, &values, oteryn_core::Environment::Testing)
+            .await
+            .mount(app()?);
+    Ok(app)
+}
+
+async fn mounted_game_listener(
+    settings: &[(&str, &str)],
+) -> Result<Fixture, Box<dyn std::error::Error>> {
+    listener_with(mounted_game_app(settings).await?, None).await
+}
+
+pub(crate) fn post_request(path: &str, body: &str) -> String {
+    format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn post_invalid(path: &str) -> String {
+    post_request(path, "!")
+}
+
+fn assert_bazaar_unavailable(response: Option<String>) -> TestResult {
+    assert_eq!(status(&response), Some("503"), "{response:?}");
+    let (headers, body) = response
+        .as_deref()
+        .and_then(|response| response.split_once("\r\n\r\n"))
+        .ok_or("expected HTTP response")?;
+    assert!(
+        headers
+            .lines()
+            .any(|line| line == "cache-control: no-store")
+    );
+    assert_eq!(body, "");
+    Ok(())
+}
+
+fn bazaar_ingress(pin: [u8; 32]) -> Result<GameIngress, Box<dyn std::error::Error>> {
+    use oteryn_bazaar::game::{
+        Authority, AuthorityConfig, PINNED_CONTRACT_SHA256, RecoveryFence,
+        authority_http::{BAZAAR_GROUP, router},
+    };
+
+    let authority = Authority {
+        config: AuthorityConfig {
+            enabled: true,
+            contract_sha256: Some(PINNED_CONTRACT_SHA256),
+            v2_receipts_accepted: true,
+            eligibility_and_escrow_accepted: true,
+            inbox_and_item_classes_accepted: true,
+            gold_fee_and_headroom_accepted: true,
+            common_recovery_scope_qualified: true,
+            signing_and_retention_accepted: true,
+            receipt_authority: "game/receipts".into(),
+            projection_authority: "game/bazaar".into(),
+            snapshot_keys: vec![(
+                "test-key".into(),
+                ed25519_dalek::SigningKey::from_bytes(&[42; 32]).verifying_key(),
+            )],
+            ..AuthorityConfig::default()
+        },
+        fence: RecoveryFence {
+            projection_epoch: 1,
+            recovery_generation: 1,
+        },
+    };
+    let identities = Arc::new(IdentityMap::new(vec![Binding {
+        identity: Identity::spki_sha256(pin),
+        group: BAZAAR_GROUP.into(),
+    }])?);
+    Ok(GameIngress::bazaar_only(
+        router(authority, lazy_pool()?, identities),
+        pin,
+        [43; 32],
+    ))
+}
+
+#[tokio::test]
+async fn pin_only_bazaar_peer_gets_disabled_fallback() -> TestResult {
+    let ca = Authority::new()?;
+    let (cert, key) = ca.issue(&[], ExtendedKeyUsagePurpose::ClientAuth)?;
+    let client = Some((cert.as_str(), key.as_str()));
+    let der = CertificateDer::from_pem_slice(cert.as_bytes())?;
+    let leaf = parse_leaf(&der).ok_or("invalid test certificate")?;
+    let pin = Sha256::digest(leaf.public_key().raw).into();
+    let game = bazaar_ingress(pin)?;
+    let app = mounted_game_app(&[]).await?;
+    let enabled = listener_with_ingress(app.clone(), None, ca, game).await?;
+    let request = post_invalid("/internal/v1/bazaar/commands/pending");
+    assert_eq!(
+        status(&call(&enabled, client, &request).await?),
+        Some("400")
+    );
+    let (other, other_key) = enabled
+        .ca
+        .issue(&[PEER], ExtendedKeyUsagePurpose::ClientAuth)?;
+    let response = call(&enabled, Some((&other, &other_key)), &request).await?;
+    assert_eq!(status(&response), Some("401"));
+    assert!(response.is_some_and(|response| response.ends_with("\r\n\r\n")));
+
+    // Repeat with the same CA and leaf after restarting with Bazaar disabled.
+    enabled.server.abort();
+    let _ = enabled.server.await;
+    let fixture = listener_with_ingress(app, None, enabled.ca, GameIngress::default()).await?;
+    for suffix in [
+        "commands/pending",
+        "commands/read",
+        "commands/reconcile",
+        "transferability",
+        "status",
+        "watermark",
+    ] {
+        let request = post_invalid(&format!("/internal/v1/bazaar/{suffix}"));
+        assert_bazaar_unavailable(call(&fixture, client, &request).await?)?;
+    }
+    assert_eq!(call(&fixture, client, POST).await?, None);
+    let rogue = Authority::new()?;
+    let (cert, key) = rogue.issue(&[], ExtendedKeyUsagePurpose::ClientAuth)?;
+    let request = post_invalid("/internal/v1/bazaar/commands/pending");
+    assert_eq!(call(&fixture, Some((&cert, &key)), &request).await?, None);
+    assert_eq!(call(&fixture, None, &request).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn store_refuses_missing_and_ambiguous_sans_over_tls() -> TestResult {
+    use oteryn_store::{delivery, purchase};
+
+    let store = "store.oteryn.internal";
+    for (enabled, expected) in [("true", "401"), ("false", "503")] {
+        let fixture = mounted_game_listener(&[
+            ("APP_ENV", "testing"),
+            ("OTERYN_COINS_V2_WIRE", "true"),
+            ("PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED", enabled),
+            ("PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED", enabled),
+            (
+                "PRODUCTS_ENTITLEMENTS_STORE_SOURCE_AUTHORITY",
+                "oteryn-game/store-consumer",
+            ),
+            ("PRODUCTS_ENTITLEMENTS_STORE_MTLS_CLIENT_IDENTITY", store),
+        ])
+        .await?;
+        for names in [&[][..], &[store, PEER], &[PEER]] {
+            let (cert, key) = fixture
+                .ca
+                .issue(names, ExtendedKeyUsagePurpose::ClientAuth)?;
+            for path in [
+                delivery::http::PENDING_PATH,
+                delivery::http::READ_PATH,
+                delivery::http::RECEIPT_PATH,
+                delivery::http::RECONCILE_PATH,
+                "/internal/v2/products-entitlements/store/operations/pending",
+                "/internal/v2/products-entitlements/store/operations/read",
+                "/internal/v2/products-entitlements/store/operations/receipt",
+                "/internal/v2/products-entitlements/store/operations/reconcile",
+                purchase::http::BALANCE_PATH,
+                purchase::http::HISTORY_PATH,
+                purchase::http::PURCHASE_PATH,
+                purchase::http::PURCHASE_V2_PATH,
+                purchase::http::INTENT_V2_PATH,
+            ] {
+                let response = call(&fixture, Some((&cert, &key)), &post_invalid(path)).await?;
+                assert_eq!(status(&response), Some(expected), "{path}, {names:?}");
+                assert!(response.is_some_and(|response| response.ends_with("\r\n\r\n")));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn journal_san_configuration(
+    identity: &str,
+    flags: &[&str],
+    source: (&str, &str),
+    paths: &[&str],
+) -> TestResult {
+    for (enabled, san, expected) in [
+        ("true", "urn:oteryn:journal", "503"),
+        ("true", "", "503"),
+        ("false", PEER, "503"),
+        ("true", PEER, "400"),
+    ] {
+        let mut settings = vec![
+            source,
+            ("PORTAL_PLAYERDATA_JOURNAL_FAMILIES", "BANK,ITEMS,stamina"),
+        ];
+        settings.extend(flags.iter().map(|&flag| (flag, enabled)));
+        if !san.is_empty() {
+            settings.push((identity, san));
+        }
+        let fixture = mounted_game_listener(&settings).await?;
+        for (name, expected) in [
+            (PEER, expected),
+            (
+                "stranger.test",
+                if expected == "400" { "401" } else { expected },
+            ),
+        ] {
+            let (cert, key) = fixture
+                .ca
+                .issue(&[name], ExtendedKeyUsagePurpose::ClientAuth)?;
+            for path in paths {
+                let response = call(&fixture, Some((&cert, &key)), &post_invalid(path)).await?;
+                assert_eq!(
+                    status(&response),
+                    Some(expected),
+                    "{identity}={san:?}, {name}, {path}: {response:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sessions_routes_require_a_dns_san_binding() -> TestResult {
+    use oteryn_playerdata::sessions;
+    let mut paths = vec![sessions::RECORDS];
+    paths.extend(sessions::COMMANDS);
+    journal_san_configuration(
+        sessions::IDENTITY,
+        &[
+            "PORTAL_PLAYERDATA_G9_INGEST_ENABLED",
+            "PORTAL_PLAYERDATA_G9_REPLAY_COMMANDS_ENABLED",
+        ],
+        (
+            "PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY",
+            "oteryn-game/sessions",
+        ),
+        &paths,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn items_journal_routes_require_a_dns_san_binding() -> TestResult {
+    use oteryn_playerdata::journal;
+    journal_san_configuration(
+        journal::ITEMS_IDENTITY,
+        &[journal::ITEMS_ENABLED],
+        (journal::ITEMS_SOURCE, "OTERYN_GAME_JOURNAL"),
+        &[
+            oteryn_playerdata::sessions::RECORDS,
+            "/internal/v1/playerdata/journal/cursor",
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn progress_journal_routes_require_a_dns_san_binding() -> TestResult {
+    use oteryn_playerdata::journal;
+    journal_san_configuration(
+        journal::PROGRESS_IDENTITY,
+        &[journal::PROGRESS_ENABLED],
+        (journal::PROGRESS_SOURCE, "oteryn:journal:primary"),
+        &[
+            "/internal/v1/playerdata/progress/record",
+            "/internal/v1/playerdata/progress/watermark",
+        ],
+    )
+    .await
 }
