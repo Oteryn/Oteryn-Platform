@@ -4,12 +4,11 @@ use crate::{
 };
 use oteryn_identity::{
     accounts::{address_available, normalize_email},
-    email_change::{DenySecurity, Service, text},
+    email_change::text,
     reset::valid_email,
     verify::token_hash,
 };
-use sqlx::{PgConnection, PgPool};
-use std::sync::Arc;
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Default)]
@@ -19,18 +18,15 @@ pub(super) struct Settings {
 }
 
 impl Settings {
-    pub fn configured(pool: PgPool, lookup: &dyn Fn(&str) -> Option<String>) -> Self {
-        let enabled = |key| lookup(key).as_deref() == Some("true");
-        let security_edits = enabled("OTERYN_ADMIN_ACCOUNT_SECURITY_EDITS_ENABLED");
-        let email = Service {
-            pool,
-            enabled: security_edits && enabled("OTERYN_ACCOUNT_EMAIL_CHANGE"),
-            security: Arc::new(DenySecurity),
-            origin: lookup("OTERYN_PUBLIC_ORIGIN").unwrap_or_default(),
-        };
+    pub fn configured(
+        lookup: &dyn Fn(&str) -> Option<String>,
+        delivery_origin: impl FnOnce() -> Option<String>,
+    ) -> Self {
+        let security_edits =
+            lookup("OTERYN_ADMIN_ACCOUNT_SECURITY_EDITS_ENABLED").as_deref() == Some("true");
         Self {
             status: security_edits,
-            email_origin: email.ready().then_some(email.origin),
+            email_origin: security_edits.then(delivery_origin).flatten(),
         }
     }
 }

@@ -788,7 +788,7 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
             10,
             Arc::new(EnforcementExpiry {
                 pool: pool.clone(),
-                profiles: enforcement.profiles,
+                profiles,
                 character_expiry,
             }),
         )?;

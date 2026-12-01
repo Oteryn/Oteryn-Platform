@@ -562,9 +562,10 @@ async fn gm_appeal(
             "SELECT reconcile_at_ms FROM support_character_enforcement_decisions WHERE operation_id=$1",
         ).bind(operation).fetch_one(pool).await
     };
-    for (revision, state, code, stream_state, armed) in [
-        (1, "ACCEPTED_PENDING", "PENDING_RUNTIME", "PENDING", None),
-        (2, "APPLIED", "OK", "ACTIVE", Some(ends)),
+    assert_eq!(timer().await?, Some(ends));
+    for (revision, state, code, stream_state) in [
+        (1, "ACCEPTED_PENDING", "PENDING_RUNTIME", "PENDING"),
+        (2, "APPLIED", "OK", "ACTIVE"),
     ] {
         let receipt = format!(
             concat!(
@@ -585,7 +586,7 @@ async fn gm_appeal(
             starts + 500,
         );
         enforcement::ingest_test_receipt(pool, receipt.as_bytes()).await?;
-        assert_eq!(timer().await?, armed);
+        assert_eq!(timer().await?, Some(ends));
     }
 
     let accept = Command::Appeal {

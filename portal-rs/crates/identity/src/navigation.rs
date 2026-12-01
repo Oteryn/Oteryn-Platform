@@ -195,6 +195,7 @@ pub enum SudoReturn {
     Security,
     Export,
     Closure,
+    Mfa,
     #[serde(rename = "native-devices")]
     NativeDevices,
     #[serde(rename = "roles")]
@@ -209,6 +210,7 @@ impl SudoReturn {
             Self::Security => "account/security",
             Self::Export => "account/privacy/export",
             Self::Closure => "account/privacy/delete",
+            Self::Mfa => "mfa",
             Self::NativeDevices => "account/security/native-devices",
             Self::StaffRoles => return "/admin/roles".into(),
             Self::StaffEnforcement => return "/admin/moderation/enforcement/create".into(),
@@ -221,6 +223,7 @@ impl SudoReturn {
             Self::Security => "",
             Self::Export => "?return_to=export",
             Self::Closure => "?return_to=closure",
+            Self::Mfa => "?return_to=mfa",
             Self::NativeDevices => "?return_to=native-devices",
             Self::StaffRoles => "?return_to=roles",
             Self::StaffEnforcement => "",
@@ -278,21 +281,31 @@ mod tests {
     }
 
     #[test]
-    fn sudo_return_targets_accept_only_named_actions() {
+    fn sudo_return_targets_accept_only_named_actions() -> Result<(), serde::de::value::Error> {
         use serde::Deserialize;
         use serde::de::value::{Error, StrDeserializer};
         let parse = |value| SudoReturn::deserialize(StrDeserializer::<Error>::new(value));
         assert!(matches!(parse("export"), Ok(SudoReturn::Export)));
         assert!(matches!(parse("closure"), Ok(SudoReturn::Closure)));
+        let mfa = parse("mfa")?;
+        for lang in ["en", "pl"] {
+            assert_eq!(mfa.path(lang), format!("/{lang}/mfa"));
+            assert_eq!(
+                mfa.sudo_path(lang),
+                format!("/{lang}/account/sudo?return_to=mfa")
+            );
+        }
         for value in [
             "",
             "unknown",
             "staffgameenforcement",
             "/account",
+            "/pl/mfa",
             "//example.invalid",
             "https://example.invalid",
         ] {
             assert!(parse(value).is_err());
         }
+        Ok(())
     }
 }

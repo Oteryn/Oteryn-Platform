@@ -301,16 +301,16 @@ fn private_response(mut response: Response) -> Response {
     response
 }
 #[derive(Clone, Copy)]
-struct Locale(&'static str);
+pub(super) struct Locale(&'static str);
 impl Locale {
-    fn parse(lang: &str) -> Result<Self, StatusCode> {
+    pub(super) fn parse(lang: &str) -> Result<Self, StatusCode> {
         match lang {
             "pl" => Ok(Self("pl")),
             "en" => Ok(Self("en")),
             _ => Err(StatusCode::NOT_FOUND),
         }
     }
-    fn text(self, key: &str) -> String {
+    pub(super) fn text(self, key: &str) -> String {
         self.text_args(key, None)
     }
     fn gift_codes(self) -> &'static str {

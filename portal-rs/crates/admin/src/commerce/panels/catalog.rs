@@ -178,7 +178,7 @@ async fn revision_page(
     // Keep pending approvals first and use the same ordering for the cursor.
     let mut rows = sqlx::query_as::<_, (String, Vec<u8>, Option<Uuid>, Option<Uuid>)>(
         r#"WITH revisions AS NOT MATERIALIZED (
-               SELECT i.catalog_revision,i.canonical_bytes,i.created_at,r.request_id,r.requested_by,
+               SELECT i.catalog_revision,i.canonical_bytes,i.created_at,i.imported_by,r.request_id,r.requested_by,
                       (r.request_id IS NOT NULL) AS pending
                FROM store_price_list_imports i
                LEFT JOIN store_catalog_activation_requests r
@@ -187,6 +187,7 @@ async fn revision_page(
            )
            SELECT catalog_revision,canonical_bytes,request_id,requested_by FROM revisions
            WHERE catalog_revision IS DISTINCT FROM $1
+             AND imported_by <> $5
              AND position(convert_to('"schema":"OTERYN_STORE_RUNTIME_CATALOGUE/v1"','UTF8')
                           IN canonical_bytes)>0
              AND ($3::text IS NULL OR (pending,created_at,catalog_revision) < (
@@ -198,6 +199,7 @@ async fn revision_page(
     .bind(generation)
     .bind(cursor)
     .bind((REVISION_PAGE_SIZE + 1) as i64)
+    .bind(actor)
     .fetch_all(pool)
     .await?;
     let has_older = rows.len() > REVISION_PAGE_SIZE;
@@ -472,13 +474,18 @@ async fn apply_activation(
     if prior.as_deref() == Some(&revision) && decision == ActivationDecision::Request {
         return Ok(None);
     }
-    let bytes: Vec<u8> = sqlx::query_scalar(DOCUMENT)
-        .bind(&revision)
-        .fetch_optional(&mut *conn)
-        .await?
-        .ok_or(Error::Invalid)?;
+    let (bytes, imported_by): (Vec<u8>, Uuid) = sqlx::query_as(
+        "SELECT canonical_bytes, imported_by FROM store_price_list_imports WHERE catalog_revision=$1",
+    )
+    .bind(&revision)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or(Error::Invalid)?;
     if !Catalog::verified_game_import(&bytes, &revision) {
         return Err(Error::Invalid);
+    }
+    if imported_by == actor {
+        return Err(Error::Forbidden);
     }
 
     let ActivationDecision::Approve(id) = decision else {
@@ -576,79 +583,4 @@ fn finish(result: Result<(), Error>, chrome: &Chrome, route: &str) -> Response {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use oteryn_store::catalog::Unit;
-
-    #[test]
-    fn catalog_activation_form_requires_explicit_request_or_approval() -> Result<(), Error> {
-        let id = Uuid::now_v7();
-        assert_eq!(
-            ActivationDecision::parse("new")?,
-            ActivationDecision::Request
-        );
-        assert_eq!(
-            ActivationDecision::parse(&id.to_string())?,
-            ActivationDecision::Approve(id)
-        );
-        for value in ["", "approve", "bad"] {
-            assert!(matches!(
-                ActivationDecision::parse(value),
-                Err(Error::Invalid)
-            ));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn catalog_browser_checkout_requires_enabled_checkout_and_eligible_offer()
-    -> Result<(), askama::Error> {
-        let mut page = Page {
-            chrome: Chrome {
-                lang: "en".into(),
-                ..Chrome::default()
-            },
-            title: "commerce-catalog",
-            csrf: String::new(),
-            current: String::new(),
-            generation: 0,
-            offers: vec![Offer {
-                offer_key: "premium-time".into(),
-                currency: "COINS".into(),
-                unit_price: "25".into(),
-                max_quantity: 1,
-                purchasable: true,
-                units: vec![Unit {
-                    product_id: "oteryn.premium_time".into(),
-                    product_version: "1".into(),
-                    unit_kind: "PREMIUM_TIME".into(),
-                    grant_key: "premium_time".into(),
-                    grant_revision: "1".into(),
-                    quantity: 5,
-                }],
-            }],
-            proposals: vec![],
-            revisions: vec![],
-            next_revision: None,
-            activation: false,
-            browser_checkout_enabled: false,
-        };
-        assert!(
-            page.render()?
-                .contains("<p>Browser Store checkout · Unavailable for purchase</p>")
-        );
-
-        page.browser_checkout_enabled = true;
-        assert!(
-            page.render()?
-                .contains("<p>Browser Store checkout · Available for purchase</p>")
-        );
-
-        page.offers[0].purchasable = false;
-        assert!(
-            page.render()?
-                .contains("<p>Browser Store checkout · Unavailable for purchase</p>")
-        );
-        Ok(())
-    }
-}
+mod tests;

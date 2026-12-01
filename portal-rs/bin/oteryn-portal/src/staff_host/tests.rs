@@ -275,6 +275,11 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
             .env("OTERYN_ACCOUNT_MFA", "true")
             .env("PORTAL_GAME_ENFORCEMENT_ENABLED", "true")
             .env("OTERYN_MFA_KEY", "07".repeat(32))
+            .env("OTERYN_ACCOUNT_CREDENTIALS", "true")
+            .env("OTERYN_PANEL_NATIVE_DEVICES_ENABLED", "true")
+            .env("OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED", "true")
+            .env("OTERYN_ENV", "testing")
+            .env("APP_ENV", "testing")
             .status()?;
         assert!(result.success());
         return Ok(());
@@ -303,6 +308,18 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
     let grant = sqlx::query("INSERT INTO account_roles(account_id, role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
         .bind(account).execute(pool).await?;
     assert_eq!(grant.rows_affected(), 1);
+    let family = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO device_sessions(id,account_id,client_id,enrollment_token_id,game_generation,
+         native_generation,absolute_expires_at,idle_expires_at,persistence_class)
+         VALUES($1,$2,$3,$4,1,1,9999999999,9999999999,'remembered')",
+    )
+    .bind(family)
+    .bind(account)
+    .bind(uuid::Uuid::now_v7())
+    .bind(family.to_string())
+    .execute(pool)
+    .await?;
 
     let identity = PortalIdentity::configured(pool.clone());
     let app = public_routes(pool.clone())
@@ -314,6 +331,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
             identity,
         ))
         .merge(crate::login_http::configured_router(pool.clone()))
+        .merge(crate::credentials_http::configured_router(pool.clone(), false).0)
         .merge(oteryn_admin::web::configured_guard(
             crate::credentials_http::staff_confirmation_routes(pool.clone()),
             pool.clone(),
@@ -380,7 +398,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         )
         .await?;
     }
-    finish_mfa(
+    let public_cookie = finish_mfa(
         &app,
         PUBLIC,
         "/en/login?next=%2Fadmin",
@@ -388,6 +406,13 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         "/en/",
     )
     .await?;
+    check_native_device_controls(&app, &cookie, &public_cookie, family).await?;
+    let revoked: bool =
+        sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM device_sessions WHERE id=$1")
+            .bind(family)
+            .fetch_one(pool)
+            .await?;
+    assert!(revoked);
     for (host, admin, news) in [
         (STAFF, StatusCode::SEE_OTHER, StatusCode::NOT_FOUND),
         (PUBLIC, StatusCode::NOT_FOUND, StatusCode::OK),
@@ -484,6 +509,93 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         }
     }
     db.close().await?;
+    Ok(())
+}
+
+async fn check_native_device_controls(
+    app: &Router,
+    staff_cookie: &str,
+    public_cookie: &str,
+    family: uuid::Uuid,
+) -> TestResult {
+    let revoke = "/en/mfa/native-devices";
+    let sudo = "/en/account/sudo";
+    for (host, cookie) in [(STAFF, staff_cookie), (PUBLIC, public_cookie)] {
+        let get = |path, cookie: &str| {
+            browser_request(path, host)
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+        };
+        let post = |path: &str, cookie: &str, data: String| {
+            browser_request(path, host)
+                .method(Method::POST)
+                .header(header::COOKIE, cookie)
+                .header(header::ORIGIN, format!("https://{host}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(data))
+        };
+        let settings = app.clone().oneshot(get("/en/mfa", cookie)?).await?;
+        assert_eq!(settings.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(settings.into_body(), 128 * 1024).await?.to_vec())?;
+        assert!(html.contains("id=\"remembered-devices\""));
+        assert_eq!(
+            html.contains("Remembered game clients"),
+            host == PUBLIC,
+            "{host} native device section"
+        );
+        assert_eq!(html.contains(revoke), host == PUBLIC, "{host} revoke form");
+        assert_eq!(html.contains(sudo), host == PUBLIC, "{host} sudo link");
+        assert_eq!(html.contains(&family.to_string()), host == PUBLIC);
+
+        let confirmation = app.clone().oneshot(get(sudo, cookie)?).await?;
+        let refused = app
+            .clone()
+            .oneshot(post(
+                revoke,
+                cookie,
+                format!("_csrf={}&family={family}", csrf_token(&html)?),
+            )?)
+            .await?;
+        if host == STAFF {
+            assert_eq!(confirmation.status(), StatusCode::NOT_FOUND);
+            assert_eq!(refused.status(), StatusCode::NOT_FOUND);
+            continue;
+        }
+        assert_eq!(confirmation.status(), StatusCode::OK);
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+
+        let confirmation_html = String::from_utf8(
+            to_bytes(confirmation.into_body(), 128 * 1024)
+                .await?
+                .to_vec(),
+        )?;
+        let confirmed = app
+            .clone()
+            .oneshot(post(
+                sudo,
+                cookie,
+                format!(
+                    "_csrf={}&current_password=test+password",
+                    csrf_token(&confirmation_html)?
+                ),
+            )?)
+            .await?;
+        assert_eq!(confirmed.status(), StatusCode::FOUND);
+        let cookie = session_cookie(&confirmed)?;
+        let settings = app.clone().oneshot(get("/en/mfa", &cookie)?).await?;
+        assert_eq!(settings.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(settings.into_body(), 128 * 1024).await?.to_vec())?;
+        let revoked = app
+            .clone()
+            .oneshot(post(
+                revoke,
+                &cookie,
+                format!("_csrf={}&family={family}", csrf_token(&html)?),
+            )?)
+            .await?;
+        assert_eq!(revoked.status(), StatusCode::FOUND);
+        assert_eq!(revoked.headers()[header::LOCATION], "/en/mfa");
+    }
     Ok(())
 }
 

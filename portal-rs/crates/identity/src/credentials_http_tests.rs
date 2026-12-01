@@ -39,6 +39,168 @@ async fn security_landing_preserves_the_language() {
     }
 }
 
+#[test]
+fn postgres_public_mfa_confirmation_returns_with_fresh_session()
+-> Result<(), Box<dyn std::error::Error>> {
+    const CHILD: &str = "PORTAL_MFA_SUDO_RETURN_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(public_mfa_confirmation_flow());
+    }
+    if std::env::var_os("PORTAL_TEST_DATABASE_URL").is_none() {
+        eprintln!(
+            "SKIPPED public MFA confirmation PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset"
+        );
+        return Ok(());
+    }
+    // Set process-wide native device flags in an isolated child.
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "credentials_http::tests::postgres_public_mfa_confirmation_returns_with_fresh_session",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .env("APP_ENV", "testing")
+        .env("OTERYN_ENV", "testing")
+        .env("OTERYN_ACCOUNT_LOGIN", "true")
+        .env("OTERYN_ACCOUNT_MFA", "true")
+        .env("OTERYN_ACCOUNT_CREDENTIALS", "true")
+        .env("OTERYN_MFA_KEY", "07".repeat(32))
+        .env("OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED", "true")
+        .env("OTERYN_PANEL_NATIVE_DEVICES_ENABLED", "true")
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{stderr}"
+    );
+    Ok(())
+}
+
+async fn public_mfa_confirmation_flow() -> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let service = configured_service(db.pool.clone()).ok_or("credentials configuration")?;
+    let app = crate::mfa_http::configured(router(service.clone()), db.pool.clone(), None)?;
+    let id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('mfa-return@example.test',$1,'active','pl',now()) RETURNING id",
+    )
+    .bind(oteryn_identity::password::hash("test password")?)
+    .fetch_one(&db.pool)
+    .await?;
+    let raw = "a".repeat(64);
+    let csrf = "b".repeat(64);
+    let hash = Sha256::digest(raw.as_bytes()).to_vec();
+    let cookie = format!("{}={raw}", session::COOKIE_NAME);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,
+             idle_expires_at,absolute_expires_at,authorization_generation)
+         SELECT $1,id,$3,'test',now()+interval '1 hour',now()+interval '1 day',
+             native_security_generation FROM accounts WHERE id=$2",
+    )
+    .bind(&hash)
+    .bind(id)
+    .bind(&csrf)
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO device_sessions(id,account_id,client_id,enrollment_token_id,game_generation,
+             native_generation,absolute_expires_at,idle_expires_at,persistence_class)
+         SELECT uuidv7(),id,uuidv7(),'mfa-return-test',game_auth_generation,native_security_generation,
+             extract(epoch FROM now())::bigint+3600,extract(epoch FROM now())::bigint+1800,'remembered'
+         FROM accounts WHERE id=$1",
+    )
+    .bind(id)
+    .execute(&db.pool)
+    .await?;
+
+    let settings_path = "/pl/mfa";
+    let sudo_path = "/pl/account/sudo?return_to=mfa";
+    let get_page = async |path: &str, cookie: &str| -> Result<String, Box<dyn std::error::Error>> {
+        let response = app
+            .clone()
+            .oneshot(request("GET", path, cookie, "", "")?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 32768).await?;
+        Ok(String::from_utf8(bytes.to_vec())?)
+    };
+    let post_confirmation = async |path: &str, token: &str, password: &str| {
+        let mut request = request(
+            "POST",
+            path,
+            &cookie,
+            "",
+            &format!("current_password={password}&_csrf={token}"),
+        )?;
+        request.headers_mut().remove("x-csrf-token");
+        Ok::<_, Box<dyn std::error::Error>>(app.clone().oneshot(request).await?)
+    };
+    let html = get_page(settings_path, &cookie).await?;
+    assert!(html.contains(&format!("href=\"{sudo_path}\"")));
+    let html = get_page(sudo_path, &cookie).await?;
+    assert!(html.contains("href=\"/pl/mfa\""));
+    assert!(html.contains(&format!("name=\"_csrf\" value=\"{csrf}\"")));
+
+    for (path, token, password, status) in [
+        (
+            "/pl/account/sudo?return_to=%2Fpl%2Fmfa",
+            csrf.as_str(),
+            "test+password",
+            StatusCode::BAD_REQUEST,
+        ),
+        (sudo_path, "", "test+password", StatusCode::FORBIDDEN),
+        (sudo_path, csrf.as_str(), "wrong", StatusCode::FOUND),
+    ] {
+        let response = post_confirmation(path, token, password).await?;
+        assert_eq!(response.status(), status);
+        if status == StatusCode::FOUND {
+            assert_eq!(response.headers()[header::LOCATION], sudo_path);
+        }
+        assert_eq!(service.require_sudo(&hash).await?, None);
+    }
+    let response = post_confirmation(sudo_path, &csrf, "test+password").await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    let location = response.headers()[header::LOCATION].to_str()?;
+    assert_eq!(location, settings_path);
+    let new_cookie = response.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("rotated cookie")?;
+    assert_ne!(new_cookie, cookie);
+    assert_eq!(service.require_sudo(&hash).await?, None);
+    let new_hash: [u8; 32] = Sha256::digest(
+        new_cookie
+            .split_once('=')
+            .ok_or("invalid cookie")?
+            .1
+            .as_bytes(),
+    )
+    .into();
+    assert_eq!(service.require_sudo(&new_hash).await?, Some(id));
+    let html = get_page(location, new_cookie).await?;
+    let new_csrf: String =
+        sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+            .bind(new_hash.as_slice())
+            .fetch_one(&db.pool)
+            .await?;
+    assert_ne!(new_csrf, csrf);
+    let (_, native_form) = html
+        .split_once("action=\"/pl/mfa/native-devices\"")
+        .ok_or("missing native device form")?;
+    let (native_form, _) = native_form.split_once("</form>").ok_or("unclosed form")?;
+    assert!(native_form.contains(&format!("name=\"_csrf\" value=\"{new_csrf}\"")));
+    db.close().await?;
+    Ok(())
+}
+
 /// Cache a complete range for `password` so the change makes no range request.
 async fn cache_range(
     pool: &sqlx::PgPool,

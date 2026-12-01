@@ -642,14 +642,31 @@ impl Database {
         Ok(db)
     }
     async fn legacy() -> TestResult<Option<Self>> {
+        let Some(db) = Self::empty().await? else {
+            return Ok(None);
+        };
+        sqlx::raw_sql(concat!(
+            include_str!("../../../../migrations/20261105160001_t22_character_commands.sql"),
+            include_str!("../../../../migrations/20261105160020_t23_restore_reconciliation.sql"),
+        ))
+        .execute(&db.pool)
+        .await?;
+        sqlx::raw_sql(include_str!(
+            "../../../../migrations/20261115100001_support_enforcement_commands.sql"
+        ))
+        .execute(&db.pool)
+        .await?;
+        Ok(Some(db))
+    }
+    async fn empty() -> TestResult<Option<Self>> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("SKIP enforcement wire PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return Ok(None);
         };
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&url)
-            .await?;
+        Ok(Some(Self::isolated(&url).await?))
+    }
+    async fn isolated(url: &str) -> TestResult<Self> {
+        let admin = PgPoolOptions::new().max_connections(1).connect(url).await?;
         let schema = format!("enforcement_wire_{}", Uuid::now_v7().simple());
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
@@ -667,24 +684,13 @@ impl Database {
                     Ok(())
                 })
             })
-            .connect(&url)
+            .connect(url)
             .await?;
-        sqlx::raw_sql(concat!(
-            include_str!("../../../../migrations/20261105160001_t22_character_commands.sql"),
-            include_str!("../../../../migrations/20261105160020_t23_restore_reconciliation.sql"),
-        ))
-        .execute(&pool)
-        .await?;
-        sqlx::raw_sql(include_str!(
-            "../../../../migrations/20261115100001_support_enforcement_commands.sql"
-        ))
-        .execute(&pool)
-        .await?;
-        Ok(Some(Self {
+        Ok(Self {
             pool,
             admin,
             schema,
-        }))
+        })
     }
     async fn seed_legacy_commands(&self) -> TestResult {
         // These two fixtures predate the active-results view. Preserve the
@@ -794,6 +800,287 @@ fn result_with(from: &str, to: &str) -> String {
 
 const REJECTED_REPLACEMENT_TIMER_MIGRATION: &str =
     include_str!("../../../../migrations/20261207100350_enforcement_restore_rejection_timers.sql");
+
+#[tokio::test]
+async fn postgres_first_apply_expires_without_terminal_receipt() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::empty()
+        .await?
+        .ok_or("PostgreSQL test database required")?;
+    let result = first_apply_expiry(&db).await;
+    db.cleanup().await?;
+    result
+}
+
+async fn first_apply_expiry(db: &Database) -> TestResult {
+    oteryn_db::MIGRATOR.run_to(20261202103000, &db.pool).await?;
+    let apply = apply();
+    sqlx::query(
+        "INSERT INTO accounts(id,email,password_hash,status,locale)
+         VALUES ($1,'owner@example.invalid','fixture','active','en'),
+                ($2,'staff@example.invalid','fixture','active','en')",
+    )
+    .bind(apply.account_id)
+    .bind(id(1))
+    .execute(&db.pool)
+    .await?;
+    let future: i64 = sqlx::query_scalar(
+        "SELECT floor(extract(epoch FROM clock_timestamp() + interval '1 hour')*1000)::bigint",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let mut tx = db.pool.begin().await?;
+    for (n, deadline) in [
+        (0, apply.expires_at_ms),
+        (1, apply.expires_at_ms),
+        (2, apply.expires_at_ms),
+        (3, Some(future)),
+    ] {
+        let mut command = Command {
+            operation_id: id(0x101 + n),
+            sanction_stream_id: id(0x201 + n),
+            character_id: id(0x301 + n),
+            expires_at_ms: deadline,
+            ..apply.clone()
+        };
+        command.decision_revision = persist_platform_sanction(&mut tx, &command, id(1), None)
+            .await
+            .map_err(|error| format!("persist restriction: {error:?}"))?;
+        persist_typed_decision(&mut tx, &command).await?;
+        record(&mut tx, &mute(), &command)
+            .await?
+            .ok_or("missing APPLY")?;
+    }
+    tx.commit().await?;
+
+    // Reproduce a pre-upgrade APPLY whose deadline was never scheduled.
+    sqlx::query(
+        "UPDATE support_character_enforcement_decisions SET reconcile_at_ms=NULL
+         WHERE operation_id=$1",
+    )
+    .bind(id(0x102))
+    .execute(&db.pool)
+    .await?;
+
+    let pending = result_with(
+        r#""state":"APPLIED","result_code":"OK""#,
+        r#""state":"ACCEPTED_PENDING","result_code":"PENDING_RUNTIME""#,
+    );
+    ingest_test_receipt(&db.pool, pending.as_bytes()).await?;
+    let refused = Command {
+        operation_id: id(0x103),
+        sanction_stream_id: id(0x203),
+        character_id: id(0x303),
+        ..apply
+    };
+    let receipt = format!(
+        concat!(
+            r#"{{"schema":"oteryn.enforcement_result.v1","operation_id":"{}","sanction_stream_id":"{}","#,
+            r#""command_digest":"{}","receipt_revision":1,"state":"REJECTED","result_code":"TARGET_NOT_APPLICABLE","#,
+            r#""accepted_decision_revision":0,"stream_state":"NONE","effective_until_ms":null,"#,
+            r#""runtime_effect":"NONE","capability_revision":"enforcement.1","recovery_generation":1,"decided_at_ms":1700000000500}}"#,
+        ),
+        refused.operation_id,
+        refused.sanction_stream_id,
+        digest(&refused.encode()?),
+    );
+    ingest_test_receipt(&db.pool, receipt.as_bytes()).await?;
+
+    let expired = || async {
+        sqlx::query_as::<_, (Uuid, i64)>(
+            "SELECT sanction_stream_id,decision_revision FROM support_enforcement_commands
+             WHERE intent='EXPIRE' ORDER BY sanction_stream_id",
+        )
+        .fetch_all(&db.pool)
+        .await
+    };
+    Expiry::new(db.pool.clone(), Profiles::default())
+        .reconcile()
+        .await?;
+    assert!(expired().await?.is_empty());
+
+    let worker = Expiry::new(db.pool.clone(), mute());
+    worker.reconcile().await?;
+    assert_eq!(expired().await?, [(id(0x201), 1)]);
+
+    oteryn_db::migrate(&db.pool).await?;
+    let scheduled: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT operation_id FROM support_character_enforcement_decisions
+         WHERE reconcile_at_ms IS NOT NULL ORDER BY operation_id",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(scheduled, [id(0x102), id(0x104)]);
+    worker.reconcile().await?;
+    assert_eq!(expired().await?, [(id(0x201), 1), (id(0x202), 1)]);
+
+    let late_confirmation = result_with(r#""receipt_revision":1"#, r#""receipt_revision":2"#);
+    ingest_test_receipt(&db.pool, late_confirmation.as_bytes()).await?;
+    worker.reconcile().await?;
+    assert_eq!(expired().await?, [(id(0x201), 1), (id(0x202), 1)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn refused_expiry_blocks_replacement_in_dossier_on_postgres() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::isolated(&std::env::var("PORTAL_TEST_DATABASE_URL")?).await?;
+    let result = refused_expiry_dossier(&db).await;
+    db.cleanup().await?;
+    result
+}
+
+async fn refused_expiry_dossier(db: &Database) -> TestResult {
+    oteryn_db::migrate(&db.pool).await?;
+    let apply = apply();
+    let target = Target {
+        account: apply.account_id,
+        character: apply.character_id,
+        name: "Fixture".into(),
+    };
+    let actor = id(1);
+    for account in [actor, target.account] {
+        sqlx::query(
+            "INSERT INTO accounts(id,email,password_hash,status,locale)
+                     VALUES($1,$2,'fixture','active','en')",
+        )
+        .bind(account)
+        .bind(format!("{account}@example.invalid"))
+        .execute(&db.pool)
+        .await?;
+    }
+    let mut tx = db.pool.begin().await?;
+    persist_platform_sanction(&mut tx, &apply, actor, None)
+        .await
+        .map_err(|error| format!("persist APPLY: {error:?}"))?;
+    persist_typed_decision(&mut tx, &apply).await?;
+    record(&mut tx, &mute(), &apply)
+        .await?
+        .ok_or("APPLY missing")?;
+    tx.commit().await?;
+
+    let browser = BrowserJournal {
+        profiles: mute(),
+        exchange_available: true,
+        authority: None,
+    };
+    let dossier = async |browser: &BrowserJournal| -> TestResult<Restriction> {
+        let mut tx = db.pool.begin().await?;
+        let row = browser
+            .restrictions(&mut tx, &target)
+            .await
+            .map_err(|error| format!("load dossier: {error:?}"))?
+            .into_iter()
+            .find(|row| matches!(row.profile, BrowserProfile::Mute))
+            .ok_or("MUTE row missing")?;
+        tx.commit().await?;
+        Ok(row)
+    };
+    let app = router(db.pool.clone(), on(6000), identities()?);
+    let post = async |body: Vec<u8>| status(&app, request(RESULTS_PATH, body, Some(RESULTS))).await;
+    assert_eq!(post(RESULT_APPLIED.to_vec()).await?, StatusCode::OK);
+    assert_eq!(
+        dossier(&browser).await?.actions,
+        &[Action::Replace, Action::Revoke]
+    );
+
+    let worker = Expiry::new(db.pool.clone(), mute());
+    worker.reconcile().await?;
+    let (operation, command_digest, decided_at): (Uuid, String, i64) = sqlx::query_as(
+        "SELECT operation_id,command_digest,
+                (convert_from(command,'UTF8')::jsonb->>'decided_at_ms')::bigint
+         FROM support_enforcement_commands
+         WHERE sanction_stream_id=$1 AND intent='EXPIRE' AND decision_revision=1",
+    )
+    .bind(apply.sanction_stream_id)
+    .fetch_one(&db.pool)
+    .await?;
+    let pending = dossier(&browser).await?;
+    assert!(pending.expiry_pending);
+    assert!(!pending.expiry_blocked);
+    assert!(pending.actions.is_empty());
+
+    let expiry_receipt = std::str::from_utf8(RESULT_APPLIED)?
+        .replace(&apply.operation_id.to_string(), &operation.to_string())
+        .replace("\"recovery_generation\":1", "\"recovery_generation\":2")
+        .replace("1700000000500", &decided_at.to_string())
+        .replace(
+            "\"runtime_effect\":\"ONLINE_APPLIED\"",
+            "\"runtime_effect\":\"NONE\"",
+        );
+    let refused = expiry_receipt.replace(
+        "APPLIED\",\"result_code\":\"OK",
+        "REJECTED\",\"result_code\":\"LIFECYCLE_CONFLICT",
+    );
+    // An unbound receipt cannot change the pending dossier.
+    assert_eq!(
+        post(refused.as_bytes().to_vec()).await?,
+        StatusCode::CONFLICT
+    );
+    assert!(dossier(&browser).await?.expiry_pending);
+    let refused = refused.replace(&digest(COMMAND_APPLY), &command_digest);
+    assert_eq!(post(refused.into_bytes()).await?, StatusCode::OK);
+    let blocked = dossier(&browser).await?;
+    assert!(matches!(blocked.state, StateLabel::Refused));
+    assert!(matches!(blocked.current, StateLabel::Applied));
+    assert_eq!(blocked.operation, Some(operation));
+    assert!(!blocked.expiry_pending);
+    assert!(
+        blocked.expiry_blocked,
+        "the refused EXPIRE still leaves the timed revision active"
+    );
+    assert_eq!(blocked.actions, &[Action::Revoke]);
+
+    let mut tx = db.pool.begin().await?;
+    let replace = Decision {
+        actor,
+        profile: BrowserProfile::Mute,
+        action: Action::Replace,
+        operation: Uuid::now_v7(),
+        version: blocked.version,
+        minutes: Some(60),
+        reason: oteryn_admin::console::enforcement::Reason::DisruptiveBehavior,
+    };
+    assert!(matches!(
+        browser.submit(&mut tx, &target, replace).await,
+        Err(BrowserError::Conflict)
+    ));
+    tx.rollback().await?;
+    let disabled = BrowserJournal {
+        exchange_available: false,
+        profiles: mute(),
+        authority: None,
+    };
+    assert!(dossier(&disabled).await?.actions.is_empty());
+
+    let mut tx = db.pool.begin().await?;
+    let event = Uuid::now_v7();
+    insert_restore_notice(&mut tx, event, 2, 3).await?;
+    assert_eq!(restore::reopen_in_tx(&mut tx, event, 2, 3).await?, 1);
+    tx.commit().await?;
+    let reopened = dossier(&browser).await?;
+    assert!(reopened.expiry_pending);
+    assert!(!reopened.expiry_blocked);
+    assert!(reopened.actions.is_empty());
+    let expired = expiry_receipt
+        .replace(&digest(COMMAND_APPLY), &command_digest)
+        .replace("\"state\":\"APPLIED\"", "\"state\":\"EXPIRED\"")
+        .replace(
+            "\"stream_state\":\"ACTIVE\"",
+            "\"stream_state\":\"EXPIRED\"",
+        )
+        .replace(
+            "\"effective_until_ms\":1700003600000",
+            "\"effective_until_ms\":null",
+        )
+        .replace("\"recovery_generation\":2", "\"recovery_generation\":3");
+    assert_eq!(post(expired.into_bytes()).await?, StatusCode::OK);
+    let expired = dossier(&browser).await?;
+    assert!(matches!(expired.current, StateLabel::Expired));
+    assert!(!expired.expiry_blocked);
+    assert_eq!(expired.actions, &[Action::Apply]);
+    Ok(())
+}
 
 #[tokio::test]
 async fn routes_serve_fixture_bytes_on_postgres() -> TestResult {

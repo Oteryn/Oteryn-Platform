@@ -125,6 +125,7 @@ test('staff stage proposals and activate verified Game revisions with replay fen
   const opts = {baseURL: origin, locale: lang, viewport: info.project.use.viewport};
   const staffContext = await browser.newContext(opts);
   const importContext = await browser.newContext(opts);
+  const requesterContext = await browser.newContext(opts);
   const reviewerContext = await browser.newContext(opts);
   const offers = `/admin/store-catalog?lang=${lang}`;
   const activation = `/admin/store-activation?lang=${lang}`;
@@ -132,6 +133,8 @@ test('staff stage proposals and activate verified Game revisions with replay fen
   try {
     const {id} = await actor(staffContext, lang, 'platform_admin');
     const admin = await staffContext.newPage();
+    await actor(requesterContext, lang, 'platform_admin');
+    const requester = await requesterContext.newPage();
     const {id: reviewerId} = await actor(reviewerContext, lang, 'platform_admin');
     const reviewer = await reviewerContext.newPage();
     const importRole = unique();
@@ -195,19 +198,22 @@ test('staff stage proposals and activate verified Game revisions with replay fen
       const fields = await card.locator('form').evaluate(form => Object.fromEntries(new FormData(form)));
       return {...fields, reason: 'game_catalog_verified'};
     }
-    const proposed = await activationForm(admin, verified);
+    await open(admin, activation);
+    await expect(admin.locator('article').filter({hasText: verified})).toHaveCount(0);
+    const proposed = await activationForm(requester, verified);
     expect(proposed.request).toBe('new');
-    await csrfRejected(admin, activation, proposed);
-    await post(admin, activation, {...proposed, revision: 'bad'}, 422);
+    await csrfRejected(requester, activation, proposed);
+    await post(requester, activation, {...proposed, revision: 'bad'}, 422);
     await post(page, activation, {...proposed, _csrf: refusedCsrf}, 403);
     await post(importer, activation, {...proposed, _csrf: importCsrf}, 403);
-    await post(admin, activation, proposed, 303);
+    await post(admin, activation, {...proposed, _csrf: csrf}, 403);
+    await post(requester, activation, proposed, 303);
     expect((await query('SELECT catalog_revision FROM store_active_catalog WHERE id=1'))[0].catalog_revision).toBe(current);
     const approve = await activationForm(reviewer, verified);
-    await post(admin, activation, {...approve, _csrf: proposed._csrf}, 403);
+    await post(requester, activation, {...approve, _csrf: proposed._csrf}, 403);
     await post(reviewer, activation, approve, 303);
-    const returnToA = await activationForm(admin, current);
-    await post(admin, activation, returnToA, 303);
+    const returnToA = await activationForm(requester, current);
+    await post(requester, activation, returnToA, 303);
     await post(reviewer, activation, await activationForm(reviewer, current), 303);
     await post(reviewer, activation, approve, 409);
     expect((await query('SELECT catalog_revision FROM store_active_catalog WHERE id=1'))[0].catalog_revision).toBe(current);
@@ -219,6 +225,7 @@ test('staff stage proposals and activate verified Game revisions with replay fen
   } finally {
     await query('UPDATE store_active_catalog SET catalog_revision=$1 WHERE id=1', [previous]);
     await reviewerContext.close();
+    await requesterContext.close();
     await importContext.close();
     await staffContext.close();
   }

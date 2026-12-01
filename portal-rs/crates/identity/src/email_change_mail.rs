@@ -47,10 +47,6 @@ pub(super) async fn enqueue(
 fn link_origin(link: &str) -> Option<&str> {
     const HTTPS: &str = "https://";
     let (authority, route) = link.strip_prefix(HTTPS)?.split_once('/')?;
-    if authority.contains('@') {
-        return None;
-    }
-    authority.parse::<axum::http::uri::Authority>().ok()?;
     let token = route
         .strip_prefix("email-change/confirm/")
         .or_else(|| route.strip_prefix("email-change/revert/"))?;
@@ -58,8 +54,7 @@ fn link_origin(link: &str) -> Option<&str> {
         return None;
     }
     let origin = &link[..HTTPS.len() + authority.len()];
-    url::Url::parse(origin).ok()?;
-    Some(origin)
+    valid_origin(origin).then_some(origin)
 }
 
 /// T36's sender is reused; its current account-only recipient policy cannot
@@ -218,10 +213,7 @@ impl Worker {
 fn owner_notice_origin(link: &str) -> Option<&str> {
     for suffix in ["/pl/account/security/email", "/en/account/security/email"] {
         if let Some(origin) = link.strip_suffix(suffix) {
-            let authority = origin.strip_prefix("https://")?;
-            if !authority.contains('@') && authority.parse::<axum::http::uri::Authority>().is_ok() {
-                return Some(origin);
-            }
+            return valid_origin(origin).then_some(origin);
         }
     }
     None
@@ -235,7 +227,7 @@ impl oteryn_db::outbox::Cleanup for Worker {
 
 #[cfg(test)]
 mod tests {
-    use super::{link_origin, owner_notice_origin, text};
+    use super::{link_origin, owner_notice_origin, text, valid_origin};
 
     #[test]
     fn assisted_email_notice_exists_in_both_catalogs() {
@@ -244,6 +236,37 @@ mod tests {
             assert!(
                 message.as_ref().is_ok_and(|value| !value.trim().is_empty()),
                 "{locale}: {message:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn staff_owner_notice_is_localized() -> Result<(), sqlx::Error> {
+        let english = text("en", "assisted")?;
+        let polish = text("pl", "assisted")?;
+        assert!(!english.is_empty());
+        assert!(!polish.is_empty());
+        assert_ne!(english, polish);
+        Ok(())
+    }
+
+    #[test]
+    fn email_change_readiness_rejects_unusable_link_origins() {
+        let origin = "https://portal.example.invalid:8443";
+        assert!(valid_origin(origin));
+        assert_eq!(
+            owner_notice_origin(&format!("{origin}/en/account/security/email")),
+            Some(origin)
+        );
+        for origin in [
+            "https://user@portal.example.invalid",
+            "https://portal.example.invalid:99999",
+            "https://portal.example.invalid/path",
+        ] {
+            assert!(!valid_origin(origin), "{origin}");
+            assert_eq!(
+                owner_notice_origin(&format!("{origin}/en/account/security/email")),
+                None
             );
         }
     }

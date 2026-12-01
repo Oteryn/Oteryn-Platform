@@ -372,6 +372,9 @@ fn sudo_target(
     }
     let Query(query) =
         Query::<SudoQuery>::try_from_uri(uri).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if matches!(query.return_to, SudoReturn::Mfa) && !oteryn_identity::navigation::mfa_enabled() {
+        return Err(StatusCode::NOT_FOUND);
+    }
     Ok((
         query.return_to,
         query.return_to.query(),

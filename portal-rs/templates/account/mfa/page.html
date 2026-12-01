@@ -73,7 +73,7 @@
 {% if native_devices.is_empty() %}
 <p>{{ self.text("panel-identity-no-native-devices") }}</p>
 {% else %}
-<a href="/{{ lang }}/account/sudo">{{ self.text("panel-identity-recent-auth") }}</a>
+<a href="{{ self.recent_auth_path() }}">{{ self.text("panel-identity-recent-auth") }}</a>
 {% for family in native_devices %}
 <form method="post" action="/{{ lang }}/mfa/native-devices">
 <input type="hidden" name="_csrf" value="{{ csrf }}">
