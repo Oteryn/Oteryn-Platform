@@ -461,6 +461,18 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
     assert!(html.contains("<li>(10, 20, 7)</li>"));
     assert!(!html.contains(r#"href="/en/atlas?"#));
 
+    sqlx::query(
+        "UPDATE world_entities SET data = jsonb_set(data, '{declaration,points}', (data #> '{declaration,points}') || $1)
+         WHERE kind = 'Spawn.Source' AND key = 'spawn:one'",
+    )
+    .bind(json!([
+        {"cell":{"x":256,"y":20,"floor":7},"creature":"creature:rat","respawn_ms":60000},
+        {"cell":{"x":30,"y":40,"floor":8},"creature":"creature:rat","respawn_ms":60000}
+    ]))
+    .execute(&pool)
+    .await
+    .unwrap();
+
     let directory = tempfile::tempdir().unwrap();
     let version = "a".repeat(40);
     let target = directory.path().join(&version).join("7");
@@ -552,6 +564,13 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
             .await
             .unwrap();
         assert_eq!(stale.status(), 404);
+        for coordinate in ["(256, 20, 7)", "(30, 40, 8)"] {
+            assert!(
+                body.contains(&format!("<li>{coordinate}</li>")),
+                "{lang}: missing plain-text coordinates {coordinate}"
+            );
+        }
+        assert_eq!(body.matches(&format!("href=\"/{lang}/atlas?")).count(), 1);
         let link = body
             .split("href=\"")
             .skip(1)
@@ -577,6 +596,20 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
             link,
             format!("/{lang}/atlas?x=10&y=20&z=7&version={version}")
         );
+        for (x, y, floor, status) in [(256, 20, 7, 400), (30, 40, 8, 503)] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!(
+                        "/{lang}/atlas?x={x}&y={y}&z={floor}&version={version}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+        }
         let viewer = String::from_utf8(
             to_bytes(response.into_body(), 1_000_000)
                 .await
@@ -691,7 +724,7 @@ async fn postgres_delivery_overlay_uses_ranked_sources_and_matching_tiles() {
         world,
         "static".into(),
         Some(directory.path().into()),
-        false,
+        true, // The source-ranking assertions compare Wiki-linked headings.
     )
     .merge(crate::web::router(crate::web::Viewer {
         enabled: true,
@@ -768,6 +801,7 @@ async fn postgres_delivery_overlay_uses_ranked_sources_and_matching_tiles() {
     write_manifest(8, &"b".repeat(40));
     let mismatched = get_delivery("item=item%3Aore").await;
     write_manifest(8, &commit);
+    let restored = get_delivery("item=item%3Aore").await;
 
     let selected = load(&store)
         .await
@@ -786,7 +820,7 @@ async fn postgres_delivery_overlay_uses_ranked_sources_and_matching_tiles() {
         .execute(&pool)
         .await
         .unwrap();
-    let stale = overlay::render(&store, directory.path(), &selected, "Map", "Floor").await;
+    let stale = overlay::load(&store, directory.path(), &selected, "Map", "Floor").await;
     cleanup(pool, schema).await;
 
     assert_eq!(body.matches("class=\"delivery-map\"").count(), 2);
@@ -804,6 +838,9 @@ async fn postgres_delivery_overlay_uses_ranked_sources_and_matching_tiles() {
     assert!(!unselected.contains("class=\"delivery-map\""));
     assert!(!mismatched.contains("class=\"delivery-map\""));
     assert!(mismatched.contains("The item source map is unavailable."));
+    assert!(mismatched.contains("<li>(30, 40, 8)</li>"));
+    assert!(mismatched.contains("href=\"/en/atlas?x=10&amp;y=20&amp;z=7"));
+    assert!(restored.contains("href=\"/en/atlas?x=30&amp;y=40&amp;z=8"));
     assert!(stale.is_none());
     assert!(mismatched.contains(">creature:rat</a>"));
     assert!(mismatched.contains(">creature:weaker</a>"));

@@ -1,6 +1,7 @@
 //! Public atlas viewer. Only active, successfully built world versions are served.
 use std::{
     collections::HashMap,
+    io,
     path::{Path as FsPath, PathBuf},
     sync::Arc,
 };
@@ -19,6 +20,7 @@ use fluent_bundle::{FluentBundle, FluentResource};
 use oteryn_world::{Entity, WorldOptions, WorldStore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::{fs::File, io::AsyncReadExt};
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -125,26 +127,49 @@ pub(crate) async fn active_world(world: &WorldStore) -> Result<(Uuid, String), S
     Ok((id, report.source_commit))
 }
 pub(crate) async fn manifest(directory: &FsPath, version: &str, floor: u8) -> Option<Manifest> {
-    let bytes = tokio::fs::read(
+    read_manifest(directory, version, floor).await.ok()
+}
+
+pub(crate) async fn read_manifest(
+    directory: &FsPath,
+    version: &str,
+    floor: u8,
+) -> io::Result<Manifest> {
+    const MANIFEST_LIMIT: u64 = 8 * 1024 * 1024;
+    let file = File::open(
         directory
             .join(version)
             .join(floor.to_string())
             .join("manifest.json"),
     )
-    .await
-    .ok()?;
-    if bytes.len() > 8 * 1024 * 1024 {
-        return None;
+    .await?;
+    let mut bytes = Vec::new();
+    file.take(MANIFEST_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    if bytes.len() as u64 > MANIFEST_LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "oversized manifest",
+        ));
     }
-    let m: Manifest = serde_json::from_slice(&bytes).ok()?;
-    (m.format_version == 1
+    let m: Manifest = serde_json::from_slice(&bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if m.format_version == 1
         && m.world_version == version
         && m.floor == floor
         && m.tile_size == 256
         && m.bounds.max_x > m.bounds.min_x
         && m.bounds.max_y > m.bounds.min_y
-        && !m.levels.is_empty())
-    .then_some(m)
+        && !m.levels.is_empty()
+    {
+        Ok(m)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid manifest",
+        ))
+    }
 }
 
 #[derive(Serialize)]

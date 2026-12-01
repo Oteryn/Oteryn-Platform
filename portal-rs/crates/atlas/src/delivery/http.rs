@@ -341,22 +341,25 @@ async fn page(
         } else {
             body += &format!("<p>{}: {}</p>", t.text("sprite"), t.text("unavailable"));
         }
-        if let Some(directory) = &service.atlas_directory
+        let map = if let Some(directory) = &service.atlas_directory
             && data.sources.iter().any(|source| !source.spawns.is_empty())
         {
-            match overlay::render(
+            let map = overlay::load(
                 &service.store,
                 directory,
                 &data,
                 &t.message("source-map"),
                 &t.message("floor"),
             )
-            .await
-            {
-                Some(map) => body += &map,
+            .await;
+            match map.as_ref().and_then(|map| map.overview.as_deref()) {
+                Some(overview) => body += overview,
                 None => body += &format!("<p>{}</p>", t.text("source-map-unavailable")),
             }
-        }
+            map
+        } else {
+            None
+        };
         if !creature_only {
             body += &format!("<section><h2>{}</h2>", t.text("shops"));
             if data.shops.is_empty() {
@@ -424,7 +427,7 @@ async fn page(
             body += "<ul>";
             for p in s.spawns {
                 let coordinates = format!("({}, {}, {})", p.x, p.y, p.floor);
-                if service.atlas_directory.is_some() {
+                if map.as_ref().is_some_and(|map| map.has_waypoint(&p)) {
                     body += &format!(
                         "<li><a href=\"/{lang}/atlas?x={}&amp;y={}&amp;z={}&amp;version={}\">{} {coordinates}</a></li>",
                         p.x,

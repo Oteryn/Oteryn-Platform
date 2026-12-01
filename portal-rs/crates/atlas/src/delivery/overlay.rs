@@ -6,13 +6,10 @@ use std::{
 };
 
 use askama::Template;
-use oteryn_world::{VersionStatus, WorldStore};
-use tokio::{fs::File, io::AsyncReadExt};
+use oteryn_world::WorldStore;
 
-use super::Delivery;
-use crate::tiles::Manifest;
-
-const MANIFEST_LIMIT: u64 = 8 * 1024 * 1024;
+use super::{Delivery, Spawn};
+use crate::{tiles::Manifest, web};
 
 #[derive(Template)]
 #[template(path = "overlay.html", config = "src/delivery/askama.toml")]
@@ -30,22 +27,41 @@ struct Floor {
     markers: Vec<(f64, f64)>,
 }
 
-pub(super) async fn render(
+pub(super) struct Map {
+    waypoints: BTreeMap<u8, BTreeSet<(u32, u32)>>,
+    pub(super) overview: Option<String>,
+}
+
+impl Map {
+    pub(super) fn has_waypoint(&self, spawn: &Spawn) -> bool {
+        let (Ok(floor), Ok(x), Ok(y)) = (
+            u8::try_from(spawn.floor),
+            u32::try_from(spawn.x),
+            u32::try_from(spawn.y),
+        ) else {
+            return false;
+        };
+        self.waypoints
+            .get(&floor)
+            .is_some_and(|points| points.contains(&(x, y)))
+    }
+}
+
+pub(super) async fn load(
     store: &WorldStore,
     directory: &Path,
     delivery: &Delivery,
     title: &str,
     floor_label: &str,
-) -> Option<String> {
-    let report = store.import_report(delivery.version).await.ok()??;
-    let commit = &report.source_commit;
-    if report.status != VersionStatus::Ready
+) -> Option<Map> {
+    let (version, commit) = web::active_world(store).await.ok()?;
+    if version != delivery.version
         || !matches!(commit.len(), 40 | 64)
         || !commit.bytes().all(|byte| byte.is_ascii_hexdigit())
     {
         return None;
     }
-    let mut points: BTreeMap<u8, BTreeSet<(u32, u32)>> = BTreeMap::new();
+    let mut waypoints: BTreeMap<u8, BTreeSet<(u32, u32)>> = BTreeMap::new();
     for spawn in delivery.sources.iter().flat_map(|source| &source.spawns) {
         let (Ok(floor), Ok(x), Ok(y)) = (
             u8::try_from(spawn.floor),
@@ -54,39 +70,57 @@ pub(super) async fn render(
         ) else {
             continue;
         };
-        points.entry(floor).or_default().insert((x, y));
+        waypoints.entry(floor).or_default().insert((x, y));
     }
 
-    let mut floors = Vec::new();
-    for (floor, points) in points {
-        let path = directory
-            .join(commit)
-            .join(floor.to_string())
-            .join("manifest.json");
-        let file = match File::open(path).await {
-            Ok(file) => file,
-            Err(error) if error.kind() == ErrorKind::NotFound => continue,
-            Err(_) => return None,
+    let mut floors = Some(Vec::new());
+    for (&floor, points) in &mut waypoints {
+        let manifest = match web::read_manifest(directory, &commit, floor).await {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                points.clear();
+                if error.kind() != ErrorKind::NotFound {
+                    floors = None;
+                }
+                continue;
+            }
         };
-        let mut bytes = Vec::new();
-        file.take(MANIFEST_LIMIT + 1)
-            .read_to_end(&mut bytes)
-            .await
-            .ok()?;
-        if bytes.len() as u64 > MANIFEST_LIMIT {
-            return None;
+        points.retain(|&(x, y)| web::contains(&manifest, x, y));
+        if let Some(floors_so_far) = &mut floors {
+            match Floor::overview(&manifest, points) {
+                Some(floor) if !floor.markers.is_empty() => floors_so_far.push(floor),
+                Some(_) => {}
+                None => floors = None,
+            }
         }
-        let manifest: Manifest = serde_json::from_slice(&bytes).ok()?;
+    }
+    // An import can republish the same commit under a different world version.
+    if store.active_version_id().await.ok()? != Some(version) {
+        return None;
+    }
+    let overview = floors
+        .filter(|floors| !floors.is_empty())
+        .and_then(|floors| {
+            Overlay {
+                title,
+                floor_label,
+                floors,
+            }
+            .render()
+            .ok()
+        });
+    Some(Map {
+        waypoints,
+        overview,
+    })
+}
+
+impl Floor {
+    fn overview(manifest: &Manifest, points: &BTreeSet<(u32, u32)>) -> Option<Self> {
         let overview = manifest.levels.first()?;
-        let bounds = manifest.bounds;
+        let bounds = &manifest.bounds;
         // The tile builder always fits its coarsest level in one padded tile.
-        if manifest.format_version != 1
-            || manifest.world_version != *commit
-            || manifest.floor != floor
-            || manifest.tile_size != 256
-            || bounds.min_x >= bounds.max_x
-            || bounds.min_y >= bounds.max_y
-            || overview.z != 0
+        if overview.z != 0
             || !(1..=256).contains(&overview.width)
             || !(1..=256).contains(&overview.height)
             || overview.columns != 1
@@ -97,37 +131,24 @@ pub(super) async fn render(
         }
         let x_scale = f64::from(overview.width) / f64::from(bounds.max_x - bounds.min_x);
         let y_scale = f64::from(overview.height) / f64::from(bounds.max_y - bounds.min_y);
-        let markers: Vec<_> = points
-            .into_iter()
-            .filter(|(x, y)| {
-                (bounds.min_x..bounds.max_x).contains(x) && (bounds.min_y..bounds.max_y).contains(y)
-            })
-            .map(|(x, y)| {
+        let markers = points
+            .iter()
+            .map(|&(x, y)| {
                 (
                     f64::from(x - bounds.min_x) * x_scale,
                     f64::from(y - bounds.min_y) * y_scale,
                 )
             })
             .collect();
-        if !markers.is_empty() {
-            floors.push(Floor {
-                number: floor,
-                tile: format!("/atlas/tiles/{commit}/{floor}/0/0/0.webp"),
-                width: overview.width,
-                height: overview.height,
-                markers,
-            });
-        }
+        Some(Self {
+            number: manifest.floor,
+            tile: format!(
+                "/atlas/tiles/{}/{}/0/0/0.webp",
+                manifest.world_version, manifest.floor
+            ),
+            width: overview.width,
+            height: overview.height,
+            markers,
+        })
     }
-    // An import can republish the same commit under a different world version.
-    if floors.is_empty() || store.active_version_id().await.ok()? != Some(delivery.version) {
-        return None;
-    }
-    Overlay {
-        title,
-        floor_label,
-        floors,
-    }
-    .render()
-    .ok()
 }

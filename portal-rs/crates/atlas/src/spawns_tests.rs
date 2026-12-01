@@ -11,10 +11,17 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 async fn flags_deny_and_locales_are_complete() -> TestResult {
     let pool = oteryn_db::lazy_pool("postgres://localhost/unreachable")?;
     for (enabled, world) in [(false, true), (true, false)] {
-        let response = router(pool.clone(), enabled, world)
-            .oneshot(Request::get("/atlas/spawns").body(Body::empty())?)
-            .await?;
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        for path in [
+            "/atlas/spawns",
+            "/atlas/private-markers",
+            "/atlas/spawns-text/pl",
+            "/atlas/spawns-text/en",
+        ] {
+            let response = router(pool.clone(), enabled, world)
+                .oneshot(Request::get(path).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
     }
     for lang in ["pl", "en"] {
         let Json(text) = texts(Path(lang.into()))
@@ -436,7 +443,61 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
     .bind(first)
     .execute(&pool)
     .await?;
+    // Save through the owner route while floor 8 exists, then simulate a tiles deploy
+    // that omits that floor but retains the same world publication.
+    let floor_path = directory.path().join("a".repeat(40)).join("8");
+    let floor_file = floor_path.join("manifest.json");
+    let mut floor = manifest(directory.path(), &"a".repeat(40), 7)
+        .await
+        .ok_or("missing fixture manifest")?;
+    floor.floor = 8;
+    std::fs::create_dir_all(&floor_path)?;
+    std::fs::write(&floor_file, serde_json::to_vec(&floor)?)?;
+    let response = call(
+        &app,
+        "POST",
+        "/atlas/private-markers",
+        Some(&token),
+        Some(&csrf),
+        &serde_json::json!({
+            "version": version, "x": 100, "y": 200, "floor": 8, "text": "Omitted floor"
+        })
+        .to_string(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let omitted = json(response).await?;
+    std::fs::remove_file(&floor_file)?;
+    assert_eq!(
+        json(
+            call(
+                &app,
+                "GET",
+                "/atlas/private-markers",
+                Some(&token),
+                None,
+                ""
+            )
+            .await?
+        )
+        .await?["markers"],
+        serde_json::json!([omitted])
+    );
     browser_check(&pool, &app, directory.path(), &token).await?;
+    let omitted_id = omitted["id"].as_str().ok_or("missing omitted marker id")?;
+    assert_eq!(
+        call(
+            &app,
+            "DELETE",
+            &format!("/atlas/private-markers/{omitted_id}"),
+            Some(&token),
+            Some(&csrf),
+            ""
+        )
+        .await?
+        .status(),
+        StatusCode::NO_CONTENT
+    );
     let same_commit = publish_test_map(&pool, directory.path()).await?;
     assert_ne!(same_commit, version);
     assert_eq!(

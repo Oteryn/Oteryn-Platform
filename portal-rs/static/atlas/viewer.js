@@ -114,7 +114,7 @@
   view.onpointerup = view.onpointercancel = () => { drag=null; };
   new ResizeObserver(draw).observe(view);
   draw();
-  atlasSpawns(data.publication, wikiEntities, draw, fn => { overlay=fn; draw(); });
+  atlasSpawns(data.publication, data.manifests, wikiEntities, draw, fn => { overlay=fn; draw(); });
 })();
 
 function announce(node, value) {
@@ -130,7 +130,7 @@ function wikiEntityLabel(enabled, lang, kind, key, label = key) {
 }
 
 // Uses the shared viewer coordinate frame and its keyboard navigation.
-async function atlasSpawns(publication, wikiEntities, redraw, install) {
+async function atlasSpawns(publication, manifests, wikiEntities, redraw, install) {
   const lang = document.documentElement.lang;
   let text;
   try {
@@ -268,16 +268,28 @@ async function atlasSpawns(publication, wikiEntities, redraw, install) {
       }
       item.append(details); list.append(item);
     }
-    for(const marker of privateMarkers) if (marker.version === publication && visible(marker)) dot(marker,'◆','#a7dcff');
+    for(const marker of privateMarkers) if (visible(marker) && privateWaypoint(marker)) dot(marker,'◆','#a7dcff');
   });
   const privateTitle=element('h2',text.private), privateList=element('ul');
   privateTitle.id='private-markers-title';
   privateTitle.tabIndex=-1;
   privateList.setAttribute('aria-labelledby', privateTitle.id);
 
+  function privateWaypoint(marker) {
+    if (marker.version !== publication) return false;
+    const bounds = manifests.find(m => m.floor === marker.floor)?.bounds;
+    return !!bounds && marker.x >= bounds.min_x && marker.x < bounds.max_x
+      && marker.y >= bounds.min_y && marker.y < bounds.max_y;
+  }
+
   function appendPrivate(marker) {
     const item=element('li');
-    const waypoint=marker.version === publication ? link(marker,marker.label) : element('span',marker.label);
+    const label = publication
+      ? `${marker.label} (${marker.x}, ${marker.y}, ${marker.floor})`
+      : marker.label;
+    const waypoint=privateWaypoint(marker)
+      ? link(marker,marker.label)
+      : element('span',label);
     waypoint.id=`private-marker-${marker.id}`;
     const remove=button('remove',async()=>{
       if (remove.getAttribute('aria-disabled') === 'true') return;

@@ -40,6 +40,11 @@ const assert = require('node:assert/strict');
         const groups = page.locator('.spawn-panel>ul').first().locator(':scope >li');
         assert.equal(await groups.count(), 1);
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+        const omitted = page.locator('#private-markers-title + ul li').filter({hasText: 'Omitted floor'});
+        await omitted.waitFor();
+        assert.equal(await omitted.getByRole('link').count(), 0, 'omitted floor must have no waypoint link');
+        assert.equal(await omitted.locator('span').textContent(), 'Omitted floor (100, 200, 8)');
+        assert.equal(await omitted.getByRole('button', {name: labels.remove}).count(), 1);
         const place = page.getByRole('link', { name: labels.place });
         assert.match(await place.getAttribute('href'), /x=100.*y=200.*z=7.*zoom=0/);
 
@@ -116,6 +121,8 @@ const assert = require('node:assert/strict');
     await focused(save);
     await page.keyboard.press('Enter');
     await page.getByRole('link',{name:'Browser marker',exact:true}).waitFor();
+    const waypoint = await page.getByRole('link',{name:'Browser marker',exact:true}).getAttribute('href');
+    assert.equal((await page.request.get(new URL(waypoint, origin).href)).status(), 200);
     await focused(save);
     // Hold the spawns load behind the report refusal: a late load must not erase the refusal.
     let release; const held=new Promise(resolve=>{release=resolve;});
