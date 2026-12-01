@@ -1143,7 +1143,7 @@ pub(crate) async fn resolve_reversal_refund_in(
 impl outbox::Cleanup for Dispatch {
     fn clean(&self) -> outbox::CleanupFuture<'_> {
         Box::pin(async {
-            self.recover_dead(false)
+            self.recover_outstanding(false)
                 .await
                 .map_err(|error| error.to_string())
         })
@@ -1154,7 +1154,7 @@ impl outbox::Cleanup for Recovery {
     fn clean(&self) -> outbox::CleanupFuture<'_> {
         Box::pin(async {
             self.dispatch
-                .recover_dead(self.allow_initial_post)
+                .recover_outstanding(self.allow_initial_post)
                 .await
                 .map_err(|error| error.to_string())
         })
@@ -1206,18 +1206,21 @@ impl Dispatch {
         .await?)
     }
 
-    async fn recover_dead(&self, allow_initial_post: bool) -> Result<(), Error> {
+    async fn recover_outstanding(&self, allow_initial_post: bool) -> Result<(), Error> {
         let Some(stripe) = &self.stripe else {
             return Ok(());
         };
-        // Claim a bounded read-only recovery attempt. Never reset the POST
-        // budget or use a new provider key after an exhausted delivery.
-        let job: Option<(Uuid, String, String)> = sqlx::query_as(
+        // While delivery is paused, read back due bookings without spending
+        // attempts or taking over live leases. Enabled delivery owns retries.
+        let job: Option<(Uuid, String, String, i32, time::OffsetDateTime)> = sqlx::query_as(
             "WITH due AS (
                  SELECT j.id FROM outbox j
                  JOIN coin_purchase_orders o ON o.id::text=j.idempotency_key
                  JOIN stripe_capture_evidence c ON c.order_id=o.id
-                 WHERE j.kind=$1 AND j.state='dead' AND j.run_after<=clock_timestamp()
+                 WHERE j.kind=$1 AND j.run_after<=clock_timestamp()
+                   AND (j.state='dead' OR (NOT $4 AND (
+                        j.state='pending' OR (j.state='running' AND j.leased_until<=now())
+                   )))
                    AND j.payload->>'order'=j.idempotency_key
                    AND o.environment=$2 AND c.environment=$2 AND c.merchant=$3
                    AND (EXISTS (SELECT FROM audit_log a WHERE a.target=o.id::text
@@ -1233,14 +1236,16 @@ impl Dispatch {
                  ORDER BY j.run_after,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
              )
              UPDATE outbox j SET run_after=clock_timestamp()+interval '5 minutes'
-             FROM due WHERE j.id=due.id RETURNING j.id,j.idempotency_key,j.payload::text",
+             FROM due WHERE j.id=due.id
+             RETURNING j.id,j.idempotency_key,j.payload::text,j.attempts,j.run_after",
         )
         .bind(JOB_KIND)
         .bind(&self.environment)
         .bind(stripe.merchant())
+        .bind(allow_initial_post)
         .fetch_optional(&self.pool)
         .await?;
-        let Some((job, order_key, payload)) = job else {
+        let Some((job, order_key, payload, attempts, retry_after)) = job else {
             return Ok(());
         };
         let refund = Refund::from_payload(&payload)?;
@@ -1300,8 +1305,18 @@ impl Dispatch {
         } else {
             tx.commit().await?;
         }
-        sqlx::query("UPDATE outbox SET state='done',last_error=NULL,updated_at=now() WHERE id=$1 AND state='dead'")
-            .bind(job).execute(&self.pool).await?;
+        // A worker can reclaim the job after delivery is re-enabled. Leave
+        // acknowledgement to a newer claim or a newer recovery attempt.
+        sqlx::query(
+            "UPDATE outbox SET state='done',leased_until=NULL,last_error=NULL,updated_at=now()
+             WHERE id=$1 AND attempts=$2 AND run_after=$3
+               AND (state IN ('pending','dead') OR (state='running' AND leased_until<=now()))",
+        )
+        .bind(job)
+        .bind(attempts)
+        .bind(retry_after)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 }

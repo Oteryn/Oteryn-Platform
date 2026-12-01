@@ -1259,6 +1259,7 @@ struct QualifiedRemote {
     refund_conflict: bool,
     external_refund_on_post: bool,
     lose_refund_response: bool,
+    show_lost_refund: AtomicBool,
     external_refunded: AtomicBool,
     external_refund_amount: Option<i64>,
     state: Mutex<RemoteState>,
@@ -1332,7 +1333,9 @@ impl Transport for QualifiedRemote {
                     } else {
                         Vec::new()
                     };
-                    if (!self.lose_refund_response || self.external_refunded.load(Ordering::SeqCst))
+                    if (!self.lose_refund_response
+                        || self.show_lost_refund.load(Ordering::SeqCst)
+                        || self.external_refunded.load(Ordering::SeqCst))
                         && let Some(mut refund) = self
                             .state
                             .lock()
@@ -3313,6 +3316,194 @@ async fn postgres_exhausted_undispatched_stripe_refund_recovers_original_booking
     assert!(settled);
     h.assert_state(&order, OrderState::Paid, 60).await?;
     h.close().await
+}
+
+#[tokio::test]
+async fn postgres_paused_refunds_recover_lost_payouts_without_posting() -> TestResult {
+    use crate::refund_policy::{Dispatch, JOB_KIND};
+    use oteryn_db::outbox::{self, Cleanup};
+    use std::time::Duration;
+
+    for (state, final_attempt) in [("pending", false), ("running", true), ("dead", true)] {
+        let remote = Arc::new(QualifiedRemote {
+            lose_refund_response: true,
+            ..Default::default()
+        });
+        let (h, provider) = Harness::qualified(remote.clone()).await?;
+        let order = h.new_order().await?;
+        h.start(&order).await?;
+        bind_qualified_order(&h, &order, true).await?;
+        h.deliver(
+            &charge_capture(
+                &order,
+                "paused_refund_capture",
+                webhook::now()?,
+                authenticated_card(),
+            ),
+            StatusCode::OK,
+        )
+        .await?;
+        let booking = h
+            .coins
+            .refund_order(h.payer, order.order_id, Uuid::now_v7(), 40)
+            .await?;
+
+        let worker = h
+            .pool
+            .options()
+            .clone()
+            .connect_with((*h.pool.connect_options()).clone())
+            .await?;
+        let dispatch = Dispatch::for_checkout(
+            worker.clone(),
+            provider.environment.clone(),
+            Some(provider.clone()),
+        );
+        let job = outbox::claim(&worker, 1, 60)
+            .await?
+            .pop()
+            .ok_or("refund job")?;
+        let recovery = dispatch.clone().recovery(false);
+        // A live refund lease belongs to the original worker, even after a flag flip.
+        recovery.clean().await?;
+        assert!(
+            remote
+                .state
+                .lock()
+                .map_err(|_| "remote fixture lock")?
+                .refunds
+                .is_empty()
+        );
+        assert!(matches!(
+            dispatch.deliver(&job).await,
+            Err(Error::Unavailable)
+        ));
+
+        // A returned error schedules a retry. A crashed worker leaves its lease
+        // behind, including a lease on its final delivery attempt.
+        match state {
+            "pending" | "dead" => {
+                assert!(outbox::finish(&worker, &job, Some("lost response"), final_attempt).await?)
+            }
+            _ => {
+                sqlx::query("UPDATE outbox SET attempts=max_attempts,leased_until=now()-interval '1 second' WHERE id=$1")
+                    .bind(job.id).execute(&worker).await?;
+            }
+        }
+        let due = || {
+            sqlx::query("UPDATE outbox SET run_after=clock_timestamp() WHERE id=$1")
+                .bind(job.id)
+                .execute(&h.pool)
+        };
+        due().await?;
+        drop((dispatch, recovery));
+        worker.close().await;
+
+        let restarted = h
+            .pool
+            .options()
+            .clone()
+            .connect_with((*h.pool.connect_options()).clone())
+            .await?;
+        let dispatch = Dispatch::for_checkout(
+            restarted.clone(),
+            provider.environment.clone(),
+            Some(provider),
+        );
+        let recovery = dispatch.clone().recovery(false);
+        assert!(
+            outbox::claim_excluding_with_deadline(
+                &restarted,
+                1,
+                60,
+                Duration::from_secs(5),
+                &[JOB_KIND.into()]
+            )
+            .await?
+            .is_empty()
+        );
+
+        let recorded = || {
+            sqlx::query_as::<_, (String, i32, bool, i64)>(
+            "SELECT state,attempts,EXISTS(SELECT FROM wallet_incoming_capacity WHERE id=$2),
+                    (SELECT count(*) FROM audit_log WHERE request_id=$2 AND action='coin_purchase.refund_dispatched')
+             FROM outbox WHERE id=$1",
+        ).bind(job.id).bind(booking.request_id).fetch_one(&h.pool)
+        };
+        let attempts = recorded().await?.1;
+        assert_eq!(recovery.clean().await, Err(Error::Unavailable.to_string()));
+        assert_eq!(recorded().await?, (state.into(), attempts, true, 0));
+        // The cooldown yields to other bookings without spending a delivery attempt.
+        recovery.clean().await?;
+
+        let set_provider_amount = |amount| -> TestResult {
+            let mut remote = remote.state.lock().map_err(|_| "remote fixture lock")?;
+            remote.successful_refund.as_mut().ok_or("provider payout")?["amount"] = json!(amount);
+            Ok(())
+        };
+        remote.show_lost_refund.store(true, Ordering::SeqCst);
+        set_provider_amount(booking.amount.minor_units + 1)?;
+        due().await?;
+        assert_eq!(recovery.clean().await, Err(Error::Unavailable.to_string()));
+        assert_eq!(recorded().await?, (state.into(), attempts, true, 0));
+
+        set_provider_amount(booking.amount.minor_units)?;
+        due().await?;
+        let (first, second) = tokio::join!(recovery.clean(), recovery.clean());
+        first?;
+        second?;
+        recovery.clean().await?;
+        assert_eq!(recorded().await?, ("done".into(), attempts, false, 1));
+        let current = h.coins.order(h.payer, order.request_id).await?;
+        assert_eq!(current.display_state(), "coin-refund-partial");
+        h.assert_state(&order, OrderState::Paid, 60).await?;
+        let cookie = crate::account::test_session_cookie(&h.pool, h.payer).await?;
+        let checkout = checkout_path(order.order_id);
+        let app = crate::coin_http::router(h.pool.clone(), Some(h.coins.clone())).merge(
+            crate::account::router(
+                h.pool.clone(),
+                crate::account::Flags {
+                    panel_premium_payments: true,
+                },
+            ),
+        );
+        for (lang, label) in [
+            ("en", "Partially refunded"),
+            ("pl", "Zwrócono część płatności"),
+        ] {
+            for path in [
+                format!("{checkout}?lang={lang}"),
+                format!("/{lang}/panel/payments"),
+            ] {
+                let page = app
+                    .clone()
+                    .oneshot(
+                        Request::get(path)
+                            .header("cookie", &cookie)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(page.status(), StatusCode::OK);
+                let html = String::from_utf8(to_bytes(page.into_body(), 65536).await?.to_vec())?;
+                assert!(html.contains(label));
+                assert!(!html.contains("name=\"refund_request\""));
+            }
+        }
+        assert_eq!(
+            remote
+                .state
+                .lock()
+                .map_err(|_| "remote fixture lock")?
+                .refunds,
+            [(
+                format!("refund:{}", booking.intent),
+                booking.amount.minor_units
+            )]
+        );
+        restarted.close().await;
+        h.close().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
