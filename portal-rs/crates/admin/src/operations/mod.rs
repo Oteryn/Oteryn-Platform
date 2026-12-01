@@ -1,6 +1,10 @@
 use crate::{
-    analytics::IngestAvailability, audit_evidence::EXPORT_MINUTE_QUOTA,
-    downloads::PUBLICATION_MINUTE_QUOTA, rbac::Permission, staff_quotas, web,
+    analytics::IngestAvailability,
+    audit_evidence::EXPORT_MINUTE_QUOTA,
+    control::controls::{STEP_UP_RATE_LIMIT, STEP_UP_RATE_POLICY, STEP_UP_RATE_WINDOW_SECONDS},
+    downloads::PUBLICATION_MINUTE_QUOTA,
+    rbac::Permission,
+    staff_quotas, web,
 };
 use askama::Template;
 use axum::{
@@ -348,25 +352,36 @@ async fn rate_rows(pool: &PgPool) -> Result<Rows, StatusCode> {
         .map(|policy| (policy.name(), policy.limit(), policy.window_seconds()))
         .chain(identity)
         .chain(staff)
+        .chain([(
+            STEP_UP_RATE_POLICY,
+            i64::from(STEP_UP_RATE_LIMIT),
+            STEP_UP_RATE_WINDOW_SECONDS,
+        )])
         .collect();
     policies.sort_unstable_by_key(|policy| policy.0);
     let names: Vec<_> = policies.iter().map(|policy| policy.0).collect();
     let thresholds: Vec<_> = policies.iter().map(|policy| policy.1).collect();
-    // The counter saturates at limit + 1. Each saturated window proves at least
-    // one denied key charge, but cannot tell us how many later charges it denied.
+    // Web counters saturate at limit + 1. The shared step-up limiter retains
+    // only the latest window per staff account in its own table.
     let counts = bounded(pool, |connection| {
         Box::pin(
             sqlx::query_scalar::<_, i64>(
-                "SELECT count(r.limiter_name)
+                "SELECT CASE WHEN p.name = $3 THEN (
+             SELECT count(*) FROM admin_control_step_up_attempts
+             WHERE attempts > p.threshold
+               AND window_start BETWEEN extract(epoch FROM statement_timestamp()) - 3600
+                                    AND extract(epoch FROM statement_timestamp())
+           ) ELSE count(r.limiter_name) END
          FROM unnest($1::text[], $2::bigint[]) WITH ORDINALITY AS p(name, threshold, ord)
-         LEFT JOIN web_rate_limits r ON r.limiter_name = p.name
+         LEFT JOIN web_rate_limits r ON p.name <> $3 AND r.limiter_name = p.name
            AND (r.denied OR (r.limit_threshold IS NULL AND r.count > p.threshold))
            AND r.window_start >= statement_timestamp() - interval '1 hour'
            AND r.window_start <= statement_timestamp()
-         GROUP BY p.ord ORDER BY p.ord",
+         GROUP BY p.ord, p.name, p.threshold ORDER BY p.ord",
             )
             .bind(names)
             .bind(thresholds)
+            .bind(STEP_UP_RATE_POLICY)
             .fetch_all(connection),
         )
     })

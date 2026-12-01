@@ -1172,3 +1172,6 @@ async fn refusal_documents_have_a_localized_nonempty_title() -> TestResult {
     }
     Ok(())
 }
+
+#[path = "step_up_inventory_tests.rs"]
+mod step_up_inventory;

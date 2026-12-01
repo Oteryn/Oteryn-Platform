@@ -10,6 +10,9 @@ use uuid::Uuid;
 
 const STEP_UP_NAME: &str = "admin_control_step_up";
 const STEP_UP: SessionKey<StepUp> = SessionKey::new(STEP_UP_NAME);
+pub(crate) const STEP_UP_RATE_POLICY: &str = "staff-totp-step-up";
+pub(crate) const STEP_UP_RATE_LIMIT: i32 = 5;
+pub(crate) const STEP_UP_RATE_WINDOW_SECONDS: i64 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RiskClass {
@@ -397,9 +400,23 @@ impl<A: Authority, T: TotpVerifier> Controls<A, T> {
         let now = self.now().await?;
         // Atomic, account-wide limit persists across sessions and processes. Failed
         // verification and malformed codes consume the same five attempts/minute.
-        let attempts: i32 = sqlx::query_scalar("INSERT INTO admin_control_step_up_attempts(account_id,window_start,attempts) VALUES($1,$2,1) ON CONFLICT(account_id) DO UPDATE SET window_start=CASE WHEN admin_control_step_up_attempts.window_start <= $2-60 THEN $2 ELSE admin_control_step_up_attempts.window_start END, attempts=CASE WHEN admin_control_step_up_attempts.window_start <= $2-60 THEN 1 ELSE LEAST(admin_control_step_up_attempts.attempts+1,1000000) END,updated_at=now() RETURNING attempts")
-            .bind(account).bind(now).fetch_one(&self.pool).await?;
-        if attempts > 5 {
+        let attempts: i32 = sqlx::query_scalar(
+            "INSERT INTO admin_control_step_up_attempts AS counter(account_id, window_start, attempts)
+             VALUES ($1, $2, 1)
+             ON CONFLICT (account_id) DO UPDATE SET
+                 window_start = CASE WHEN counter.window_start <= $2 - $3 THEN $2
+                                     ELSE counter.window_start END,
+                 attempts = CASE WHEN counter.window_start <= $2 - $3 THEN 1
+                                 ELSE LEAST(counter.attempts + 1, 1000000) END,
+                 updated_at = now()
+             RETURNING attempts",
+        )
+        .bind(account)
+        .bind(now)
+        .bind(STEP_UP_RATE_WINDOW_SECONDS)
+        .fetch_one(&self.pool)
+        .await?;
+        if attempts > STEP_UP_RATE_LIMIT {
             return Err(Refusal::RateLimited);
         }
         if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
