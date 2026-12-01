@@ -136,6 +136,57 @@ fn cookie_validation_denies_ambiguous_and_malformed_input() {
 }
 
 #[tokio::test]
+async fn postgres_session_panel_displays_suspension_onset_in_english_and_polish() -> TestResult {
+    use oteryn_identity::security_revocations::{Page, read_page};
+
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL is required")?;
+    let (account, cookie, _, _) = fixture(&db.pool, "Sessions reader").await;
+    // Retained evidence for an elapsed suspension whose first export was delayed.
+    sqlx::query(
+        "INSERT INTO identity_effective_suspensions(sanction_id, account_id, effective_at)
+                 VALUES (uuidv7(), $1, '2025-04-15 12:34:56+00')",
+    )
+    .bind(account)
+    .execute(&db.pool)
+    .await?;
+    read_page(
+        &db.pool,
+        Page {
+            after: None,
+            limit: 1,
+        },
+    )
+    .await?;
+    let app =
+        router(db.pool.clone(), SessionLayer::new(db.pool.clone())).layer(Extension(Language::En));
+    for (lang, label) in [
+        ("en", "Account restriction took effect"),
+        ("pl", "Ograniczenie konta weszło w życie"),
+    ] {
+        let path = format!("/{lang}/account/sessions");
+        let response = app
+            .clone()
+            .oneshot(request("GET", &path, &cookie, ""))
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_LANGUAGE], lang);
+        let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+        assert!(html.contains(&format!("{label} · 2025-04-15 12:34:56 UTC")));
+        assert_eq!(
+            app.clone()
+                .oneshot(request("GET", &path, "", ""))
+                .await?
+                .status(),
+            StatusCode::FOUND
+        );
+    }
+    db.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn postgres_login_observer_commits_before_cookie_and_denies_enqueue_failure() -> TestResult {
     let Some(db) = database::Database::open().await? else {
         return Ok(());

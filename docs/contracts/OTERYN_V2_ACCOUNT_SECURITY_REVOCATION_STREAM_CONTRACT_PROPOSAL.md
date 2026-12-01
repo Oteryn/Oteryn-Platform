@@ -50,7 +50,7 @@ Each item, in this exact member order:
 | account_id | UUIDv7 |
 | native_security_generation | positive signed 64-bit JSON integer: the account's generation after the change; non-decreasing per account in stream order |
 | cause | integer: 1 credential (password, email, verification, MFA), 2 status (closed, terminated, recovery), 3 sanction (account ban or suspension became effective), 4 staff_kick |
-| effective_at_ms | positive Unix milliseconds of the Platform commit |
+| effective_at_ms | positive Unix milliseconds of the revocation cutoff. For a suspension, this is its recorded onset. For other causes, this is the append time. |
 
 The stream carries no reason text, staff identity, IP, device or credential data.
 
@@ -79,7 +79,8 @@ It changes no account status, sanction or credential. It also revokes device ses
 - Poll this stream, and N009 for display only.
 - Apply records in position order. Idempotency key: `revocation_id`.
 - On a record for account A with generation G, make terminal every Game session of A whose admission carried a native security generation lower than G. Then refuse its current and candidate `oteryn-game-reconnect-v1` proofs (FND-04B-AMEND-1, refusal `RECONNECT_PROOF_INVALID` / `RECONNECT_NOT_ELIGIBLE`).
-- Cause 3 also applies when the generation did not change. In that case, all sessions of A become terminal.
+- Cause 3 also makes sessions of A at generation G terminal if Game's original authoritative admission time for the session predates `effective_at_ms`. Retain that time across reconnects and compare on the same Unix millisecond time base. Keep a session admitted at or after the cutoff unless another record revokes it.
+- Grants presented across a revocation cutoff follow the existing rules for security changes after issuance. [Pre-admission handoff](OTERYN_V2_PRE_ADMISSION_HANDOFF_CONTRACT.md#platform-account-security-changes-after-issuance)
 - An empty page means the consumer is caught up. It does not prove that nothing was revoked.
 - If the stream is unavailable, Game keeps current play and retries. It fails closed for fast reconnect: without proof of a read within its registered freshness bound, the reconnect is refused and the player re-authenticates through Platform (decision 3).
 
@@ -97,7 +98,8 @@ Additional cases:
 
 - a cursor replay after a lost page applies each record once;
 - a rolled-back Platform transaction publishes nothing;
-- a stream outage blocks no current play and revives no session.
+- a stream outage blocks no current play and revives no session;
+- after a suspension begins and ends during a polling outage, poll with an older session and a new login made after expiry at the same security generation. The older session becomes terminal and the new session stays live.
 
 ## Owner decisions
 
@@ -111,7 +113,7 @@ Still open: Game implementation authority for the consumer. Platform implementat
 
 - Producer: `portal-rs/crates/identity/src/security_revocations.rs`, migration `portal-rs/migrations/20261111231501_security_revocations.sql`, mounted on the internal mTLS listener next to N009. Fixtures: `fixtures/security-revocation-v1/request.json`, `page.json`, `empty.json` (byte-exact, no terminal newline).
 - Cause mapping for an `accounts` update that advances `native_security_generation` (first match wins): status changed → 2; password hash, email, email verification or MFA requirement changed → 1; generation-only advance by the staff kick → 4; generation-only advance from a nested trigger (confirmed TOTP replace/remove fence) → 1; any other generation-only advance (recovery-key use, termination request) → 2. A login-time password rehash changes the hash and therefore publishes cause 1.
-- Cause 3 carries the account's current generation without advancing it. A T34 `suspension` publishes once per sanction when it is active, effective and unexpired; a future-dated suspension is published by the read-time reconciler (under the publication lock, before the page is selected) once its start has passed. A typed `ban` revision publishes when it moves the ban from none, inactive or expired to effective; extensions do not. Suspensions already effective when the migration ran are not replayed.
-- `effective_at_ms` is the database clock when the record is appended under the publication lock inside the committing transaction; the exact commit instant is not observable from a trigger.
+- Cause 3 carries the account's current generation without advancing it. A T34 `suspension` publishes once per effective sanction, including when the read-time reconciler first sees it after expiry or lift. A scheduled suspension cancelled before its onset never publishes. A typed `ban` revision publishes when it moves the ban from none, inactive or expired to effective. The append time is sampled under the publication lock.
+- Migration `20261215000711` applies recorded onsets to subsequent suspension publications, including pending suspensions from earlier versions. Existing journal records retain their original timestamps and cursor replay remains byte-stable. Roll out the Game cutoff rule before enabling export to a Game consumer.
 - Accounts whose id is not UUIDv7 cannot hold a native Game admission; their changes commit and publish nothing.
 - Staff kick: `POST /admin/players/{id}` with `action=kick` and a reason, permission `account.security.kick` (built-in `moderator` and `platform_admin`), staff session, CSRF and confirmed staff MFA (the players page itself is also gated by `support.tickets.manage`). The audit action is `players.kick` with the reason and the new generation.

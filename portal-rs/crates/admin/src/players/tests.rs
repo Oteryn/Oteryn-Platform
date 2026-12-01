@@ -942,6 +942,87 @@ impl StaffSession for KickBrowser {
         })
     }
 }
+
+#[tokio::test]
+async fn postgres_player_detail_localizes_suspension_cutoff_and_keeps_role_and_flag_gates() {
+    use oteryn_identity::security_revocations::{Page, read_page};
+
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open().await.expect("PostgreSQL is required");
+    kick_fixture(&db).await;
+    sqlx::query(
+        "INSERT INTO identity_effective_suspensions(sanction_id, account_id, effective_at)
+         VALUES (uuidv7(), $1, '2025-04-15 12:34:56+00')",
+    )
+    .bind(db.target)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    read_page(
+        &db.pool,
+        Page {
+            after: None,
+            limit: 1,
+        },
+    )
+    .await
+    .unwrap();
+    let moderator = Uuid::now_v7();
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='moderator'")
+        .bind(moderator)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    for (account, export, history, kick) in [
+        (db.approver, true, true, true),
+        (db.approver, false, true, false),
+        (db.support, true, true, false),
+        (moderator, true, false, true),
+    ] {
+        let app = http::router(
+            db.pool.clone(),
+            Flags {
+                players: true,
+                characters: false,
+                coin_holds: false,
+                game_revocation_export: export,
+            },
+            PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            KickBrowser { account, mfa: true },
+            Staff,
+            Backend { id: db.target },
+        );
+        for (lang, label) in [
+            ("en", "Account restriction took effect"),
+            ("pl", "Ograniczenie konta weszło w życie"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/admin/players/{}", db.target))
+                        .header("host", "staff.test")
+                        .header("accept-language", lang)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 100_000).await.unwrap();
+            let html = std::str::from_utf8(&body).unwrap();
+            assert_eq!(
+                html.contains(&format!("{label} · 2025-04-15 12:34:56 UTC")),
+                history
+            );
+            assert_eq!(html.contains("value=\"kick\""), kick);
+        }
+    }
+    db.close().await;
+}
+
 async fn kick_session(app: axum::Router, path: &str) -> (String, String) {
     let response = app
         .oneshot(

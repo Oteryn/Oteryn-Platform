@@ -206,6 +206,10 @@ struct Database {
 }
 impl Database {
     async fn new() -> TestResult<Option<Self>> {
+        Self::open(None).await
+    }
+
+    async fn open(through: Option<i64>) -> TestResult<Option<Self>> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!(
                 "SKIPPED security revocation PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset"
@@ -235,7 +239,11 @@ impl Database {
             })
             .connect(&url)
             .await?;
-        oteryn_db::migrate(&pool).await?;
+        if let Some(version) = through {
+            oteryn_db::MIGRATOR.run_to(version, &pool).await?;
+        } else {
+            oteryn_db::migrate(&pool).await?;
+        }
         Ok(Some(Self {
             pool,
             admin,
@@ -841,5 +849,145 @@ async fn retention_future_suspension_read_after_expiry() -> TestResult {
     assert_eq!(result["items"][0]["cause"], 3);
     page(&db, Some(1), 500).await?;
     assert_eq!(db.records().await?, vec![(1, account, 1, 3)]);
+    db.cleanup().await
+}
+
+#[tokio::test]
+async fn security_revocation_upgrade_polls_expired_suspension_at_recorded_onset() -> TestResult {
+    let db = Database::open(Some(20261206103040))
+        .await?
+        .ok_or("PostgreSQL is required")?;
+    let actor = db.account().await?;
+    let account = db.account().await?;
+    // A publication from the old producer must retain its original bytes.
+    sqlx::query("UPDATE accounts SET password_hash='updated' WHERE id=$1")
+        .bind(account)
+        .execute(&db.pool)
+        .await?;
+    let old_page = page(&db, None, 1).await?;
+    let (sanction, onset, expiry): (Uuid, i64, i64) = sqlx::query_as(
+        "INSERT INTO sanctions(account_id,category,status,public_reason,effective_at,expires_at,created_by)
+         VALUES($1,'suspension','active','Scheduled suspension',
+                statement_timestamp()+interval '500 milliseconds',
+                statement_timestamp()+interval '1 second',$2)
+         RETURNING id, floor(extract(epoch FROM effective_at)*1000)::bigint,
+                       floor(extract(epoch FROM expires_at)*1000)::bigint",
+    )
+    .bind(account)
+    .bind(actor)
+    .fetch_one(&db.pool)
+    .await?;
+    oteryn_db::migrate(&db.pool).await?;
+    let post_expiry: i64 = sqlx::query_scalar(
+        "SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint
+         FROM sanctions, LATERAL pg_sleep(greatest(0, extract(epoch FROM expires_at - clock_timestamp())) + 0.01)
+         WHERE id=$1",
+    )
+    .bind(sanction)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(post_expiry >= expiry);
+
+    let after =
+        br#"{"schema":"oteryn.security_revocation_stream_request.v1","after":"v1:1","limit":1}"#;
+    let enabled = app(db.pool.clone(), true)?;
+    for (router, body, san, expected) in [
+        (
+            app(db.pool.clone(), false)?,
+            after.as_slice(),
+            SAN,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            enabled.clone(),
+            after.as_slice(),
+            "other.game.example.invalid",
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            enabled.clone(),
+            b"{}".as_slice(),
+            SAN,
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let response = router.oneshot(request(body, Some(san))?).await?;
+        assert_eq!(response.status(), expected);
+    }
+    assert_eq!(db.records().await?, [(1, account, 2, 1)]);
+    // A rolled-back publication leaves the pending marker and cursor intact.
+    let mut tx = db.pool.begin().await?;
+    sqlx::query("SELECT identity_security_revocation_reconcile()")
+        .execute(&mut *tx)
+        .await?;
+    tx.rollback().await?;
+    assert_eq!(db.records().await?, [(1, account, 2, 1)]);
+
+    let response = enabled
+        .oneshot(request(after.as_slice(), Some(SAN))?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), MAX_RESPONSE).await?;
+    let published: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let item = &published["items"][0];
+    assert_eq!(item["account_id"], account.to_string());
+    assert_eq!(item["native_security_generation"], 2);
+    assert_eq!(item["cause"], 3);
+    assert_eq!(item["effective_at_ms"], onset);
+    assert!(item["effective_at_ms"].as_i64().ok_or("missing cutoff")? < post_expiry);
+    assert_eq!(published["next_cursor"], "v1:2");
+    assert_eq!(
+        db.records().await?,
+        [(1, account, 2, 1), (2, account, 2, 3)]
+    );
+    let replay = app(db.pool.clone(), true)?
+        .oneshot(request(after.as_slice(), Some(SAN))?)
+        .await?;
+    assert_eq!(to_bytes(replay.into_body(), MAX_RESPONSE).await?, bytes);
+    assert_eq!(page(&db, None, 1).await?, old_page);
+    assert_eq!(
+        page(&db, Some(2), 1).await?["next_cursor"],
+        serde_json::Value::Null
+    );
+    db.cleanup().await
+}
+
+#[tokio::test]
+async fn security_revocation_synchronous_edit_uses_original_suspension_onset() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL is required")?;
+    let actor = db.account().await?;
+    let account = db.account().await?;
+    let id = suspension(
+        &db,
+        account,
+        actor,
+        "active",
+        "clock_timestamp()+interval '500 milliseconds'",
+    )
+    .await?;
+    assert!(db.records().await?.is_empty());
+    wait_for_suspension_onset(&db, id).await?;
+    // An acknowledgement can be the first synchronous publication after
+    // onset. Make the two timestamps observably different.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let onset: i64 = sqlx::query_scalar(
+        "UPDATE sanctions SET acknowledged_at=clock_timestamp() WHERE id=$1
+         RETURNING floor(extract(epoch FROM effective_at)*1000)::bigint",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(db.records().await?, [(1, account, 1, 3)]);
+    let response = app(db.pool.clone(), true)?
+        .oneshot(request(REQUEST, Some(SAN))?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), MAX_RESPONSE).await?)?;
+    assert_eq!(result["items"][0]["effective_at_ms"], onset);
+    assert_eq!(
+        page(&db, Some(1), 1).await?["next_cursor"],
+        serde_json::Value::Null
+    );
     db.cleanup().await
 }

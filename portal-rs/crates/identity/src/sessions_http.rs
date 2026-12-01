@@ -135,7 +135,7 @@ async fn actor(session: &BrowserSession, headers: &HeaderMap) -> Result<Actor, S
 <h3>{{ self.text("revocation-game-status") }}</h3><p>{{ self.text("revocation-unavailable") }}</p>
 <h3>{{ self.text("revocation-history") }}</h3>
 {% if let Some(records) = game_revocations %}
-<ul class="op-stack">{% for record in records %}<li>{{ self.text(record.cause_label()) }} · {{ record.published_at }} UTC</li>{% else %}<li>{{ self.text("revocation-empty") }}</li>{% endfor %}</ul>
+<ul class="op-stack">{% for record in records %}<li>{{ self.text(record.cause_label()) }} · {{ record.effective_at }} UTC</li>{% else %}<li>{{ self.text("revocation-empty") }}</li>{% endfor %}</ul>
 {% else %}<p>{{ self.text("revocation-unavailable") }}</p>{% endif %}
 </section>
 {% if self.mfa_enabled() %}<p><a href="/{{ lang }}/mfa#remembered-devices">{{ self.text("shell-account-remembered-devices") }}</a></p>{% endif %}

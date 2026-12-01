@@ -581,24 +581,15 @@ async fn db_access_transaction_serializes_suspension_and_rolls_back_ticket_failu
     db.cleanup().await
 }
 
-#[tokio::test]
-async fn db_http_admission_success_then_suspension_denies_fresh_and_replay() -> TestResult {
-    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
-    use axum::{
-        body::{Body, to_bytes},
-        http::{Request, StatusCode},
-    };
+fn admission_test_app(db: &Database) -> Result<axum::Router, Box<dyn std::error::Error>> {
     use sha2::{Digest, Sha256};
-    use tower::ServiceExt;
-    let Some(db) = Database::new().await? else {
-        return Ok(());
-    };
+
     let path = std::env::temp_dir().join(format!("sanctions-service-{}", Uuid::now_v7()));
     std::fs::write(&path, format!("{:x}", Sha256::digest(b"synthetic-service")))?;
     std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     let tokens = admission::ServiceTokens::from_files(&path, None)?;
     std::fs::remove_file(path)?;
-    let app = admission_router(
+    Ok(admission_router(
         db.pool.clone(),
         admission::AdmissionConfig {
             enabled: true,
@@ -607,22 +598,38 @@ async fn db_http_admission_success_then_suspension_denies_fresh_and_replay() -> 
         },
         Authority(db.target),
         ENABLED,
+    ))
+}
+
+fn admission_test_request(
+    character: Uuid,
+    attempt: Uuid,
+) -> Result<axum::http::Request<axum::body::Body>, axum::http::Error> {
+    let body = format!(
+        r#"{{"protocol_version":2,"game_login_ticket":"synthetic-ticket-{attempt}","attempt_ref":"{attempt}","character_id":"{character}","channel_id":null,"offer":{{"client_build":"0.1.0+test","client_platform":"windows","transports":[{{"protocol_major":1,"transport_profile":1,"alpn":"oteryn-game/1"}}]}}}}"#
     );
+    axum::http::Request::post("/internal/v1/game-auth/native-admissions")
+        .header("authorization", "Bearer synthetic-service")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body))
+}
+
+#[tokio::test]
+async fn db_http_admission_success_then_suspension_denies_fresh_and_replay() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let app = admission_test_app(&db)?;
     let attempt = Uuid::now_v7();
-    let body = |attempt: Uuid| {
-        format!(
-            r#"{{"protocol_version":2,"game_login_ticket":"synthetic-ticket-{attempt}","attempt_ref":"{attempt}","character_id":"{}","channel_id":null,"offer":{{"client_build":"0.1.0+test","client_platform":"windows","transports":[{{"protocol_major":1,"transport_profile":1,"alpn":"oteryn-game/1"}}]}}}}"#,
-            db.target
-        )
-    };
-    let send = |raw: String| {
-        Request::post("/internal/v1/game-auth/native-admissions")
-            .header("authorization", "Bearer synthetic-service")
-            .header("content-type", "application/json")
-            .body(Body::from(raw))
-    };
+    let send = |id| admission_test_request(db.target, id);
     assert_eq!(
-        app.clone().oneshot(send(body(attempt))?).await?.status(),
+        app.clone().oneshot(send(attempt)?).await?.status(),
         StatusCode::OK
     );
     db.service()
@@ -633,7 +640,7 @@ async fn db_http_admission_success_then_suspension_denies_fresh_and_replay() -> 
         )
         .await?;
     for id in [attempt, Uuid::now_v7()] {
-        let response = app.clone().oneshot(send(body(id))?).await?;
+        let response = app.clone().oneshot(send(id)?).await?;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(
             to_bytes(response.into_body(), 6144).await?.as_ref(),
@@ -641,7 +648,15 @@ async fn db_http_admission_success_then_suspension_denies_fresh_and_replay() -> 
         );
     }
     assert_eq!(
-        app.clone().oneshot(send("{}".into())?).await?.status(),
+        app.clone()
+            .oneshot(
+                Request::post("/internal/v1/game-auth/native-admissions")
+                    .header("authorization", "Bearer synthetic-service")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))?,
+            )
+            .await?
+            .status(),
         StatusCode::BAD_REQUEST
     );
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM native_admissions")
@@ -649,6 +664,91 @@ async fn db_http_admission_success_then_suspension_denies_fresh_and_replay() -> 
         .await?;
     assert_eq!(count, 1);
     drop(app);
+    db.cleanup().await
+}
+
+#[tokio::test]
+async fn db_http_admission_after_expiry_survives_delayed_revocation_cutoff() -> TestResult {
+    use axum::http::StatusCode;
+    use oteryn_identity::security_revocations::{Page, read_page};
+    use tower::ServiceExt;
+
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.ok_or("PostgreSQL is required")?;
+    for version in [
+        20261111231501,
+        20261118120000,
+        20261128120900,
+        20261215000711,
+    ] {
+        let migration = oteryn_db::MIGRATOR
+            .iter()
+            .find(|entry| entry.version == version)
+            .ok_or("security revocation migration missing")?;
+        sqlx::raw_sql(migration.sql.as_ref())
+            .execute(&db.pool)
+            .await?;
+    }
+    let app = admission_test_app(&db)?;
+    let send = |id| admission_test_request(db.target, id);
+    let pre = Uuid::now_v7();
+    let post = Uuid::now_v7();
+    assert_eq!(
+        app.clone().oneshot(send(pre)?).await?.status(),
+        StatusCode::OK
+    );
+    let mut decision = db.decision(Category::Suspension, false).await?;
+    decision.effective_at_ms = db.now().await? + 500;
+    decision.expires_at_ms = Some(decision.effective_at_ms + 1000);
+    let receipt = db
+        .service()
+        .create(staff(&db.pool, db.actor).await, Uuid::now_v7(), decision)
+        .await?;
+    sqlx::query("SELECT pg_sleep(greatest(0, extract(epoch FROM effective_at - clock_timestamp()))) FROM sanctions WHERE id=$1")
+        .bind(receipt.id).execute(&db.pool).await?;
+    assert_eq!(
+        app.clone().oneshot(send(post)?).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    sqlx::query("SELECT pg_sleep(greatest(0, extract(epoch FROM expires_at - clock_timestamp()))) FROM sanctions WHERE id=$1")
+        .bind(receipt.id).execute(&db.pool).await?;
+    assert_eq!(
+        app.clone().oneshot(send(post)?).await?.status(),
+        StatusCode::OK
+    );
+    assert_eq!(app.oneshot(send(post)?).await?.status(), StatusCode::OK);
+
+    let durable_admissions: Vec<(Uuid, i64, i64)> = sqlx::query_as(
+        "SELECT attempt_ref, security_generation, floor(extract(epoch FROM created_at)*1000)::bigint
+         FROM native_admissions WHERE account_id=$1 ORDER BY created_at",
+    ).bind(db.target).fetch_all(&db.pool).await?;
+    let [
+        (older, old_generation, old_at),
+        (newer, new_generation, new_at),
+    ] = durable_admissions.as_slice()
+    else {
+        return Err("expected two committed admissions".into());
+    };
+    assert_eq!((*older, *newer), (pre, post));
+    assert_eq!(old_generation, new_generation);
+    let response: serde_json::Value = serde_json::from_slice(
+        &read_page(
+            &db.pool,
+            Page {
+                after: None,
+                limit: 10,
+            },
+        )
+        .await?,
+    )?;
+    let revocation = &response["items"][0];
+    assert_eq!(revocation["account_id"], db.target.to_string());
+    assert_eq!(revocation["cause"], 3);
+    assert_eq!(revocation["native_security_generation"], *new_generation);
+    let cutoff = revocation["effective_at_ms"]
+        .as_i64()
+        .ok_or("missing cutoff")?;
+    assert!(*old_at < cutoff && cutoff < *new_at);
     db.cleanup().await
 }
 

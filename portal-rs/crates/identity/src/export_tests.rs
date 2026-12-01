@@ -290,6 +290,57 @@ async fn ordinary_browser_export(pool: &PgPool, token: &str) -> TestResult<Value
 }
 
 #[tokio::test]
+async fn postgres_export_distinguishes_suspension_cutoff_from_publication() -> TestResult {
+    use crate::security_revocations::{Page, read_page};
+    use tower::ServiceExt;
+
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let (pool, admin, schema) = deadline_database::database(&url).await?;
+    let (owner, token) = journal_owner(&pool, "suspended-owner", 'a').await?;
+    let (_, foreign_token) = journal_owner(&pool, "other-owner", 'b').await?;
+    let onset: i64 = sqlx::query_scalar(
+        "INSERT INTO identity_effective_suspensions(sanction_id, account_id, effective_at)
+         VALUES (uuidv7(), $1, '2025-04-15 12:34:56+00')
+         RETURNING floor(extract(epoch FROM effective_at)*1000)::bigint",
+    )
+    .bind(owner)
+    .fetch_one(&pool)
+    .await?;
+    read_page(
+        &pool,
+        Page {
+            after: None,
+            limit: 1,
+        },
+    )
+    .await?;
+    let document = ordinary_browser_export(&pool, &token).await?;
+    let revocations = document["identity_security_revocations"]
+        .as_array()
+        .ok_or("missing revocations")?;
+    assert_eq!(revocations.len(), 1);
+    assert_eq!(revocations[0]["cause"], 3);
+    assert_eq!(revocations[0]["effective_at_ms"], onset);
+    assert!(
+        revocations[0]["created_at"]
+            .as_str()
+            .ok_or("missing publication time")?
+            > "2025-04-15"
+    );
+    let foreign = ordinary_browser_export(&pool, &foreign_token).await?;
+    assert_eq!(
+        foreign["identity_security_revocations"],
+        serde_json::json!([])
+    );
+    let disabled = router(pool.clone(), ExportConfig::default())
+        .oneshot(journal_post(&token, None, true)?)
+        .await?;
+    assert_eq!(disabled.status(), StatusCode::NOT_FOUND);
+    deadline_database::close(pool, admin, schema).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn postgres_export_keeps_wallet_confirmation_mail_metadata_only() -> TestResult {
     use oteryn_wallet::op_auth::{Binding, Challenge, Effect, prepare_in};
 

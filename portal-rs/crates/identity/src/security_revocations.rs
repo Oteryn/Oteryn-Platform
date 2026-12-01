@@ -171,7 +171,7 @@ impl Page {
 #[derive(Debug, sqlx::FromRow)]
 pub struct RecentRevocation {
     cause: i16,
-    pub published_at: String,
+    pub effective_at: String,
     pub native_security_generation: i64,
 }
 
@@ -195,7 +195,7 @@ pub async fn recent_for_account(
     sqlx::query_as(
         "SELECT cause, native_security_generation,
                 to_char(to_timestamp(effective_at_ms / 1000.0) AT TIME ZONE 'UTC',
-                        'YYYY-MM-DD HH24:MI:SS') AS published_at
+                        'YYYY-MM-DD HH24:MI:SS') AS effective_at
          FROM identity_security_revocations WHERE account_id = $1
          ORDER BY position DESC LIMIT 10",
     )
