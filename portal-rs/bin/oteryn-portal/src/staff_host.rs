@@ -120,6 +120,7 @@ fn auth_path(path: &str) -> bool {
         path,
         "/login"
             | "/logout"
+            | "/account/sudo"
             | "/mfa/login"
             | "/mfa/challenge"
             | "/mfa/email"
@@ -128,6 +129,7 @@ fn auth_path(path: &str) -> bool {
             | "/mfa/enroll"
             | "/mfa/confirm"
             | "/mfa/devices"
+            | "/mfa/native-devices"
             | "/mfa/manage"
             | "/mfa/replace/confirm"
             | "/forgot-password"

@@ -15,6 +15,8 @@ use std::{
 };
 use tower::ServiceExt;
 
+#[path = "account_security_tests.rs"]
+mod account_security_tests;
 #[path = "shared_origin_tests.rs"]
 mod shared_origin_tests;
 
@@ -44,6 +46,26 @@ fn public_routes(pool: PgPool) -> Router {
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../static"),
     )
     .merge(oteryn_web::favicon::router())
+}
+
+#[test]
+fn staff_host_allows_only_the_required_account_security_paths() {
+    for prefix in ["", "/en", "/pl"] {
+        let required = ["/account/sudo", "/mfa/native-devices"];
+        assert_eq!(
+            required.map(|path| auth_path(&format!("{prefix}{path}"))),
+            [true, true],
+            "{prefix}{required:?}"
+        );
+        for path in [
+            "/account/sudo/extra",
+            "/account/security",
+            "/account/security/native-devices",
+            "/mfa/native-devices/extra",
+        ] {
+            assert!(!auth_path(&format!("{prefix}{path}")), "{prefix}{path}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -261,6 +283,27 @@ async fn finish_mfa(
     Ok(authenticated_cookie)
 }
 
+async fn seed_operator(pool: &PgPool) -> TestResult<(uuid::Uuid, Vec<String>)> {
+    let account: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES('operator@example.test',$1,'active','en',now()) RETURNING id",
+    )
+    .bind(oteryn_identity::password::hash("test password")?)
+    .fetch_one(pool).await?;
+    let mfa = Mfa::new(pool.clone(), [7; 32]);
+    let enrollment = mfa
+        .enroll(account, "test password")
+        .await?
+        .ok_or("enrollment")?;
+    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
+    let code = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?
+        .generate(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
+    let codes = mfa
+        .confirm(account, "test password", &code)
+        .await?
+        .ok_or("confirmation")?;
+    Ok((account, codes))
+}
+
 #[tokio::test]
 async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() -> TestResult {
     const CHILD: &str = "STAFF_HOST_BROWSER_TEST_CHILD";
@@ -285,23 +328,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         .await?
         .ok_or("PostgreSQL required")?;
     let pool = &db.pool;
-    let account: uuid::Uuid = sqlx::query_scalar(
-        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES('operator@example.test',$1,'active','en',now()) RETURNING id",
-    )
-    .bind(oteryn_identity::password::hash("test password")?)
-    .fetch_one(pool).await?;
-    let mfa = Mfa::new(pool.clone(), [7; 32]);
-    let enrollment = mfa
-        .enroll(account, "test password")
-        .await?
-        .ok_or("enrollment")?;
-    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
-    let code = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?
-        .generate(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
-    let codes = mfa
-        .confirm(account, "test password", &code)
-        .await?
-        .ok_or("confirmation")?;
+    let (account, codes) = seed_operator(pool).await?;
     let grant = sqlx::query("INSERT INTO account_roles(account_id, role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
         .bind(account).execute(pool).await?;
     assert_eq!(grant.rows_affected(), 1);
