@@ -196,6 +196,7 @@ async fn browser_session(
         account,
         csrf: "a".repeat(64),
         language: "en".into(),
+        login_enabled: true,
     }));
     let session_hash = hash(&Uuid::now_v7().to_string());
     let Some(account) = account else {
@@ -393,6 +394,7 @@ async fn flag_off_challenge_page_is_not_routed_and_touches_no_database() -> Test
         account: None,
         csrf: String::new(),
         language: "en".into(),
+        login_enabled: true,
     };
     let off = browser_routes_with(pool.clone(), oauth(), ChallengeConfig::default())
         .layer(Extension(browser.clone()));
@@ -1091,7 +1093,33 @@ async fn postgres_challenge_page_validates_binding_identity_and_csrf() -> TestRe
         )
         .await?;
     assert_eq!(r.status(), StatusCode::SEE_OTHER);
-    assert_eq!(r.headers()["location"], "/en/login");
+    let pending = r
+        .extensions()
+        .get::<PendingLogin>()
+        .ok_or("pending login")?;
+    assert_eq!(
+        r.headers()["location"],
+        format!("/en/login?native_login={}", pending.id)
+    );
+    let without_login =
+        browser_routes_with(db.pool.clone(), oauth(), config.clone()).layer(Extension(Browser {
+            account: None,
+            csrf: String::new(),
+            language: "en".into(),
+            login_enabled: false,
+        }));
+    let r = without_login
+        .oneshot(
+            Request::get(format!(
+                "/oauth/challenge?{}",
+                attempt_query(&id, RETURN, STATE)
+            ))
+            .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!r.headers().contains_key("location"));
+    assert!(r.extensions().get::<PendingLogin>().is_none());
     // Only an IPv4 loopback URI registered for the client is a return target.
     for redirect in [
         "http://[::1]:50123/callback",

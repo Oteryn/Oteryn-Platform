@@ -105,6 +105,19 @@ async fn postgres_sudo_rotation_csrf_refusal_and_expiry() -> Result<(), Box<dyn 
             assert_eq!(response.status(), StatusCode::NOT_FOUND);
         }
     }
+    // Stamp the confirmation on the database clock after a delayed write.
+    sqlx::raw_sql(
+        "CREATE FUNCTION stamp_sudo_confirmation() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM pg_sleep(0.02);
+             NEW.created_at = clock_timestamp();
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER stamp_sudo_confirmation BEFORE INSERT ON credential_security_events
+         FOR EACH ROW WHEN (NEW.kind='sudo_confirmed') EXECUTE FUNCTION stamp_sudo_confirmation()",
+    )
+    .execute(&pool)
+    .await?;
     let app = router(service.clone(), false);
     let malformed = "/en/account/sudo?return_to=https%3A%2F%2Fexample.invalid";
     for method in ["GET", "POST"] {
@@ -188,6 +201,15 @@ async fn postgres_sudo_rotation_csrf_refusal_and_expiry() -> Result<(), Box<dyn 
     let raw = rotated.split_once('=').ok_or("invalid cookie")?.1;
     let hash = Sha256::digest(raw.as_bytes()).to_vec();
     assert_eq!(service.require_sudo(&hash).await?, Some(id));
+    let deadline_from_db: bool = sqlx::query_scalar(
+        "SELECT s.sudo_until >= e.created_at + interval '15 minutes'
+         FROM web_sessions s JOIN credential_security_events e USING(account_id)
+         WHERE s.id_hash=$1 AND e.kind='sudo_confirmed'",
+    )
+    .bind(&hash)
+    .fetch_one(&pool)
+    .await?;
+    assert!(deadline_from_db);
     let next_csrf: String =
         sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
             .bind(&hash)

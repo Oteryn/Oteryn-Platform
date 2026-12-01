@@ -2,7 +2,7 @@
 {% block content %}
 <h1>{{ self.text("register-title") }}</h1>
 {% if !errors.is_empty() || character_invalid %}<p class="op-error" role="alert">{{ self.text("register-errors") }}</p>{% endif %}
-<form class="op-stack" method="post" action="/{{ lang }}/register">
+<form class="op-stack" method="post" action="/{{ lang }}/register{{ native_query }}">
 <input type="hidden" name="work_token" value="">
 <input type="hidden" name="work_nonce" value="">
 <script src="/register/abuse.js" defer></script>

@@ -533,6 +533,7 @@ async fn verification_carries_only_valid_anonymous_native_return()
         "192.0.2.82:1234".parse::<std::net::SocketAddr>()?,
     )));
     let target = "/oauth/authorize?response_type=code&state=signup";
+    let other = "/oauth/authorize?response_type=code&state=other-tab";
     for (index, saved, authenticated, expected) in [
         (1, target, false, Some(target)),
         (
@@ -542,6 +543,8 @@ async fn verification_carries_only_valid_anonymous_native_return()
             None,
         ),
         (3, target, true, None),
+        (4, other, false, Some(target)),
+        (5, other, false, Some(other)),
     ] {
         let account: oteryn_identity::AccountId = sqlx::query_scalar(
             "INSERT INTO accounts(email,password_hash,locale) VALUES($1,'unused','en') RETURNING id",
@@ -555,6 +558,23 @@ async fn verification_carries_only_valid_anonymous_native_return()
           VALUES($1,$2,'oauth verification',$3,now()+interval '1 hour',now()+interval '1 day',jsonb_build_object('oauth_return',$4::text,'discard',true))")
             .bind(Sha256::digest(raw.as_bytes()).to_vec()).bind(authenticated.then_some(account))
             .bind(&csrf).bind(saved).execute(&db.pool).await?;
+        if index >= 4 {
+            let owner = if index == 4 {
+                account
+            } else {
+                oteryn_identity::AccountId::now_v7()
+            };
+            sqlx::query(
+                "UPDATE web_sessions SET data=data||jsonb_build_object('native_signups',
+                jsonb_build_array(jsonb_build_object('account',$2::uuid,'target',$3::text)))
+                WHERE id_hash=$1",
+            )
+            .bind(Sha256::digest(raw.as_bytes()).to_vec())
+            .bind(owner)
+            .bind(target)
+            .execute(&db.pool)
+            .await?;
+        }
         sqlx::query("INSERT INTO account_email_tokens(account_id,token_hash,purpose,expires_at) VALUES($1,$2,'verify_email',now()+interval '1 hour')")
             .bind(account).bind(verify::token_hash(&token)).execute(&db.pool).await?;
         let response = app
@@ -579,7 +599,7 @@ async fn verification_carries_only_valid_anonymous_native_return()
             .ok_or("missing cookie value")?
             .1;
         let (target, discard, owner): (Option<String>, bool, Option<oteryn_identity::AccountId>) = sqlx::query_as(
-            "SELECT data->>'oauth_return', data ? 'discard', account_id FROM web_sessions WHERE id_hash=$1",
+            "SELECT COALESCE(data->>'native_oauth_return',data->>'oauth_return'), data ? 'discard', account_id FROM web_sessions WHERE id_hash=$1",
         ).bind(Sha256::digest(next.as_bytes()).to_vec()).fetch_one(&db.pool).await?;
         assert_eq!(target.as_deref(), expected);
         assert!(!discard);

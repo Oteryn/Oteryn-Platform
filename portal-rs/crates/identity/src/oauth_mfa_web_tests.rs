@@ -53,6 +53,7 @@ fn postgres_web_oauth_authorize_requires_account_bound_mfa() -> Result {
         .env(CHILD, "1")
         .env("OTERYN_MFA_KEY", key)
         .env("PORTAL_OAUTH_CONFIG", config.to_string())
+        .env("OTERYN_ACCOUNT_LOGIN", "true")
         .output()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -101,9 +102,28 @@ async fn flow(db: &Database) -> Result {
             app.clone().oneshot(approve(cookie)?).await?,
         ] {
             assert_eq!(response.status(), StatusCode::SEE_OTHER);
-            assert_eq!(
-                response.headers().get(header::LOCATION).ok_or("location")?,
-                "/en/login"
+            let location = response.headers()[header::LOCATION].to_str()?;
+            let selector = location
+                .strip_prefix("/en/login?native_login=")
+                .ok_or("MFA login selector")?;
+            let bound: (String, String) = sqlx::query_as(
+                "SELECT attempt->>'target', attempt->>'step_up' FROM web_sessions,
+                 jsonb_array_elements(data->'native_login_attempts') AS attempt
+                 WHERE account_id IS NULL AND attempt->>'id'=$1",
+            )
+            .bind(selector)
+            .fetch_one(&db.pool)
+            .await?;
+            assert_eq!(bound.0, show("")?.uri().to_string());
+            assert_eq!(bound.1, owner.to_string());
+            assert!(
+                response
+                    .headers()
+                    .get_all(header::SET_COOKIE)
+                    .iter()
+                    .any(|value| value
+                        .to_str()
+                        .is_ok_and(|value| value.starts_with("__Host-oteryn_native_")))
             );
         }
     }
@@ -289,6 +309,7 @@ fn postgres_web_native_challenge_completes_through_the_router() -> Result {
         ])
         .env(CHALLENGE_CHILD, "1")
         .env("PORTAL_OAUTH_CONFIG", config.to_string())
+        .env("OTERYN_ACCOUNT_LOGIN", "true")
         .env("PORTAL_NATIVE_LOGIN_CHALLENGE", r#"{"enabled":true}"#)
         .env(
             "PORTAL_NATIVE_LOGIN_CHALLENGE_KEYS",
@@ -476,20 +497,23 @@ async fn challenge_flow(db: &Database) -> Result {
         )
         .await?;
     assert_eq!(r.status(), StatusCode::SEE_OTHER);
-    assert_eq!(
-        r.headers().get(header::LOCATION).ok_or("login")?,
-        "/en/login"
+    assert!(
+        r.headers()
+            .get(header::LOCATION)
+            .ok_or("login")?
+            .to_str()?
+            .starts_with("/en/login?native_login=")
     );
     // The anonymous session keeps exactly this path and query for the login
     // to return to (`login_http_tests`: the login side of the same target).
     let guest = set_cookie(&r)?;
     let stored: Option<String> = sqlx::query_scalar(
-        "SELECT data->>'oauth_return' FROM web_sessions WHERE account_id IS NULL",
+        "SELECT data->'native_login_attempts'->0->>'target' FROM web_sessions WHERE account_id IS NULL",
     )
     .fetch_one(&db.pool)
     .await?;
     assert_eq!(stored.as_deref(), Some(target.as_str()));
-    assert!(guest.starts_with("__Host-oteryn_session="));
+    assert!(guest.starts_with("__Host-oteryn_native_"));
     let signed_in = cookie;
     let r = app
         .clone()

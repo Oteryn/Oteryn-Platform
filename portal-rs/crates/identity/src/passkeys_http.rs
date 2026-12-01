@@ -106,6 +106,7 @@ fn language(lang: &str) -> Result<Language, StatusCode> {
 struct Page {
     lang: &'static str,
     csrf: String,
+    native_query: String,
     account: bool,
     ids: Vec<Uuid>,
 }
@@ -150,10 +151,13 @@ impl Page {
 async fn page(
     State(service): State<Passkeys>,
     Path(lang): Path<String>,
+    uri: Uri,
     Extension(session): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
     let lang = language(&lang)?;
     let account = session.account_id().await;
+    let attempt = crate::login_http::LoginAttempt::parse(&uri, false)?;
+    attempt.target(&session).await?;
     let ids = if let Some(id) = account {
         service.list(id).await.map_err(|error| match error {
             Error::Refused => StatusCode::FORBIDDEN,
@@ -168,6 +172,7 @@ async fn page(
             .csrf_token()
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+        native_query: attempt.query(),
         account: account.is_some(),
         ids,
     };
@@ -269,7 +274,7 @@ macro_rules! endpoint {
             Extension(session): Extension<BrowserSession>,
             Extension(limiter): Extension<RateLimiter>,
             peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-            headers: HeaderMap,
+            (headers, uri): (HeaderMap, Uri),
             payload: Result<Json<$payload>, axum::extract::rejection::JsonRejection>,
         ) -> Response {
             let Ok(lang) = language(path.get("lang").map_or("", String::as_str)) else {
@@ -282,7 +287,7 @@ macro_rules! endpoint {
             let result = async {
                 let Json(input) = payload.map_err(|_| Error::Refused)?;
                 let binding = session.csrf_token().await?;
-                $body(&service, &session, &binding, input, &path).await
+                $body(&service, &session, &binding, input, &path, &uri).await
             }
             .await;
             refused(&service, &session, result).await
@@ -295,6 +300,7 @@ async fn begin_register(
     binding: &str,
     input: Password,
     _: &std::collections::HashMap<String, String>,
+    _: &Uri,
 ) -> Result<serde_json::Value, Error> {
     let account = confirm(service, session, input).await?;
     serde_json::to_value(
@@ -310,6 +316,7 @@ async fn end_register(
     binding: &str,
     input: Completion,
     path: &std::collections::HashMap<String, String>,
+    _: &Uri,
 ) -> Result<serde_json::Value, Error> {
     let account = session.account_id().await.ok_or(Error::Refused)?;
     service.finish_registration(binding, account, input).await?;
@@ -323,6 +330,7 @@ async fn begin_authenticate(
     binding: &str,
     _: Empty,
     _: &std::collections::HashMap<String, String>,
+    _: &Uri,
 ) -> Result<serde_json::Value, Error> {
     if session.account_id().await.is_some() {
         return Err(Error::Refused);
@@ -335,10 +343,24 @@ async fn end_authenticate(
     binding: &str,
     input: Completion,
     _: &std::collections::HashMap<String, String>,
+    uri: &Uri,
 ) -> Result<serde_json::Value, Error> {
     if session.account_id().await.is_some() {
         return Err(Error::Refused);
     }
+    let target = crate::login_http::LoginAttempt::parse(uri, false)
+        .map_err(|_| Error::Refused)?
+        .target(session)
+        .await
+        .map_err(|status| {
+            if status == StatusCode::BAD_REQUEST {
+                Error::Refused
+            } else {
+                Error::Storage(sqlx::Error::Protocol(
+                    "native login continuation unavailable".into(),
+                ))
+            }
+        })?;
     let proof = match service.finish_authorized(binding, input).await {
         Err(Error::Refused) => {
             crate::login_http::record_failure(&service.pool).await;
@@ -366,7 +388,7 @@ async fn end_authenticate(
         .await
         .map_err(|_| Error::Refused)?;
     let mut result = serde_json::json!({"ok":true});
-    if let Some(target) = crate::login_http::take_return(session).await? {
+    if let Some(target) = crate::login_http::selected_return(session, target).await? {
         result["location"] = target.into();
     }
     Ok(result)

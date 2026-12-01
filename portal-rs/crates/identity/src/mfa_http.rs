@@ -1,6 +1,6 @@
 //! Composition adapter, compiled by the binary to keep identity independent of web.
 use crate::login_http::{
-    TurnstileAdmission, TurnstileForm, record_password_submission, submission_source,
+    LoginAttempt, TurnstileAdmission, TurnstileForm, record_password_submission, submission_source,
 };
 use crate::staff_host::{self, StaffHost};
 use askama::Template;
@@ -29,6 +29,7 @@ use serde::Deserialize;
 use sqlx::PgPool;
 use std::net::SocketAddr;
 pub(crate) const PENDING: SessionKey<String> = SessionKey::new("mfa_pending");
+const CHALLENGE_RETURN_KEY: &str = "mfa_return";
 const REFERRAL: SessionKey<String> = SessionKey::new("referral.code");
 const FAILED: SessionKey<bool> = SessionKey::new("mfa_failed");
 const CHALLENGE_FAILED: SessionKey<bool> = SessionKey::new("mfa_challenge_failed");
@@ -53,11 +54,10 @@ pub async fn session_satisfied(mfa: &Mfa, session: &BrowserSession) -> bool {
     };
     mfa.satisfied(id, &grant).await.unwrap_or(false)
 }
-pub fn configured(app: Router, pool: PgPool) -> Result<Router, sqlx::Error> {
-    if !std::env::var("OTERYN_ACCOUNT_MFA").is_ok_and(|v| v == "true") {
-        return Ok(app);
-    }
-    if !std::env::var("OTERYN_ACCOUNT_LOGIN").is_ok_and(|v| v == "true") {
+pub async fn configured(app: Router, pool: PgPool) -> Result<Router, sqlx::Error> {
+    let login = oteryn_identity::login::enabled();
+    let enabled = std::env::var("OTERYN_ACCOUNT_MFA").as_deref() == Ok("true");
+    if !mfa_required(&pool, login, enabled).await? {
         return Ok(app);
     }
     let mfa = Mfa::configured(pool.clone())?;
@@ -68,6 +68,22 @@ pub fn configured(app: Router, pool: PgPool) -> Result<Router, sqlx::Error> {
         .collect();
     Ok(compose(app, pool, mfa, sessions))
 }
+async fn mfa_required(pool: &PgPool, login: bool, enabled: bool) -> Result<bool, sqlx::Error> {
+    if login && !enabled {
+        let enrolled: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM accounts WHERE login_mfa_required AND status <> 'closed')",
+        )
+        .fetch_one(pool)
+        .await?;
+        if enrolled {
+            return Err(sqlx::Error::Protocol(
+                "OTERYN_ACCOUNT_MFA must remain enabled while accounts require MFA".into(),
+            ));
+        }
+    }
+    Ok(login && enabled)
+}
+
 fn compose(app: Router, pool: PgPool, mfa: Mfa, sessions: SessionLayer) -> Router {
     let context = Context {
         mfa,
@@ -169,9 +185,7 @@ async fn rewrite_login(mut request: Request, next: Next) -> Response {
     {
         // The MFA password entry is an alias of the protected browser login.
         let mut login = path.replace("/mfa/login", "/login");
-        if request.extensions().get::<StaffHost>().is_some()
-            && let Some(query) = request.uri().query()
-        {
+        if let Some(query) = request.uri().query() {
             login.push('?');
             login.push_str(query);
         }
@@ -180,7 +194,11 @@ async fn rewrite_login(mut request: Request, next: Next) -> Response {
     let recovery_off = matches!(path, DISABLE_PATH | "/pl/mfa/disable" | "/en/mfa/disable")
         && !recovery_enabled(request.extensions().get::<FeatureFlags>());
     if ["/login", "/pl/login", "/en/login"].contains(&path) {
-        let replacement = path.replace("/login", "/mfa/login");
+        let mut replacement = path.replace("/login", "/mfa/login");
+        if let Some(query) = request.uri().query() {
+            replacement.push('?');
+            replacement.push_str(query);
+        }
         if let Ok(uri) = replacement.parse() {
             *request.uri_mut() = uri;
         }
@@ -213,24 +231,7 @@ fn redirect(language: Language, path: &str) -> Response {
     *response.status_mut() = StatusCode::FOUND;
     response
 }
-/// After a completed login: the stored OAuth authorize or checkout target
-/// (consumed once), otherwise the home page.
-async fn home_or_return(
-    language: Language,
-    session: &BrowserSession,
-) -> Result<Response, StatusCode> {
-    match crate::login_http::take_return(session)
-        .await
-        .map_err(unavailable)?
-    {
-        Some(target) => {
-            let mut response = Redirect::to(&target).into_response();
-            *response.status_mut() = StatusCode::FOUND;
-            Ok(response)
-        }
-        None => Ok(redirect(language, "/")),
-    }
-}
+
 fn unavailable(_: sqlx::Error) -> StatusCode {
     StatusCode::SERVICE_UNAVAILABLE
 }
@@ -247,6 +248,8 @@ struct Page {
     mode: &'static str,
     failed: bool,
     recovery_notice: String,
+    native_query: String,
+    step_up: bool,
     passkeys_enabled: bool,
     recovery_enabled: bool,
     secret: String,
@@ -264,6 +267,8 @@ impl Page {
             mode,
             failed: false,
             recovery_notice: String::new(),
+            native_query: String::new(),
+            step_up: false,
             passkeys_enabled: false,
             recovery_enabled: false,
             secret: String::new(),
@@ -346,21 +351,35 @@ async fn show_login(
     (Extension(nonce), verifier, rejection): TurnstileForm,
     staff: Option<Extension<StaffHost>>,
 ) -> Result<Response, StatusCode> {
+    let attempt = LoginAttempt::parse(&uri, staff.is_some())?;
+    let native = attempt.resolve(&session).await?;
+    let step_up = native.as_ref().and_then(|attempt| attempt.step_up);
+    if staff.is_none() && step_up.is_none() && session.account_id().await.is_some() {
+        return crate::login_http::signed_in_return(
+            language,
+            &session,
+            native.map(|attempt| attempt.target),
+        )
+        .await;
+    }
     let rejected = rejection.is_some();
-    if !rejected && let Some(staff) = &staff {
-        staff.remember_return(&session).await?;
-        if session.account_id().await.is_some() {
-            return staff_host::return_after_login(&session).await;
-        }
+    if !rejected
+        && let Some(staff) = &staff
+        && session.account_id().await.is_some()
+    {
+        return Ok(staff_host::login_destination(staff.destination()));
     }
     render_page(
         Page {
+            native_query: crate::login_http::form_query(attempt, staff.as_deref()),
             recovery_notice: if rejected {
                 String::new()
             } else {
                 crate::login_http::take_recovery_notice(&session, language).await?
             },
+            step_up: step_up.is_some(),
             passkeys_enabled: staff.is_none()
+                && step_up.is_none()
                 && crate::passkeys_http::sign_in_available(&uri, &headers),
             recovery_enabled: recovery_enabled(flags.as_deref()),
             turnstile: Widget::new(
@@ -549,37 +568,42 @@ async fn establish(
     context: &Context,
     language: Language,
     session: &BrowserSession,
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    challenge: &str,
     auth: Authenticated,
     staff: bool,
 ) -> Result<Response, StatusCode> {
-    let authorization = context
-        .mfa
-        .authorize_session(&auth)
-        .await
-        .map_err(unavailable)?
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    session
-        .set(PENDING, &String::new())
-        .await
-        .map_err(unavailable)?;
-    session::rotate(
-        session,
-        PrivilegeChange::AuthorizedLogin(auth.account, authorization.generation()),
-    )
-    .await
-    .map_err(unavailable)?;
-    if let Err(error) = session.set(GRANT, &auth.grant).await {
-        session::rotate(session, PrivilegeChange::Logout)
+    let (rotation, data) =
+        session::finish_mfa_in(session, &mut tx, auth.account, challenge, &auth.grant)
             .await
             .map_err(unavailable)?;
-        return Err(unavailable(error));
-    }
-    validate_rotated_session(context, session, &authorization).await?;
-    crate::sessions_http::complete_login(&context.mfa.pool(), session, auth.account).await?;
     let mut response = if staff {
-        staff_host::return_after_login(session).await?
+        staff_host::login_destination(data["identity.staff_return"].as_str())
     } else {
-        home_or_return(language, session).await?
+        let (target, key) = crate::login_http::mfa_return(&data);
+        if let Some(key) = key {
+            rotation
+                .remove_data(&mut tx, key)
+                .await
+                .map_err(unavailable)?;
+        }
+        if let Some(target) = target
+            .as_deref()
+            .filter(|target| data["mfa_native_return"].as_str() == Some(*target))
+        {
+            for key in [
+                oteryn_identity::login::RETURN_KEY,
+                oteryn_identity::login::NATIVE_RETURN_KEY,
+            ] {
+                if data[key].as_str() == Some(target) {
+                    rotation
+                        .remove_data(&mut tx, key)
+                        .await
+                        .map_err(unavailable)?;
+                }
+            }
+        }
+        crate::login_http::login_destination(language, target)
     };
     if let Some(device) = auth.trusted {
         let value = HeaderValue::from_str(&format!(
@@ -588,6 +612,23 @@ async fn establish(
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         response.headers_mut().append(header::SET_COOKIE, value);
     }
+    oteryn_identity::sessions::Sessions {
+        pool: context.mfa.pool(),
+    }
+    .record_login_in(
+        &mut tx,
+        &oteryn_identity::sessions::Actor {
+            account: auth.account,
+            hash: rotation.identity_hash(),
+        },
+    )
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    tx.commit().await.map_err(unavailable)?;
+    session::apply_rotation(session, rotation).await;
+    response
+        .extensions_mut()
+        .insert(crate::sessions_http::LoginRecorded);
     Ok(response)
 }
 async fn login(
@@ -618,6 +659,11 @@ async fn login(
         )
         .await;
     }
+    let attempt = LoginAttempt::parse(&uri.0, staff.is_some())?;
+    let retry = format!(
+        "/login{}",
+        crate::login_http::form_query(attempt, staff.as_deref())
+    );
     let limiter = supplied
         .map(|v| v.0)
         .unwrap_or_else(|| context.limiter.clone());
@@ -635,16 +681,23 @@ async fn login(
         record_password_submission(&pool, source, None).await?;
         return Ok(error.response(language, false));
     }
-    if session.account_id().await.is_some() {
+    let native = attempt.resolve(&session).await?;
+    let step_up = native.as_ref().and_then(|attempt| attempt.step_up);
+    let native_target = native.map(|attempt| attempt.target);
+    let current = session.account_id().await;
+    if current.is_some() && current != step_up {
         record_password_submission(&pool, source, None).await?;
-        if staff.is_some() {
-            return staff_host::return_after_login(&session).await;
+        if let Some(staff) = &staff {
+            return Ok(staff_host::login_destination(staff.destination()));
         }
-        return Ok(redirect(language, "/"));
+        if step_up.is_some() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        return crate::login_http::signed_in_return(language, &session, native_target).await;
     }
     let Some(Form(input)) = form.ok().filter(|Form(input)| input.valid()) else {
         record_password_submission(&pool, source, None).await?;
-        return refusal(language, &session, "/login").await;
+        return refusal(language, &session, &retry).await;
     };
     let email = oteryn_identity::accounts::normalize_email(&input.email);
     keys.email = Some(email.clone());
@@ -653,53 +706,72 @@ async fn login(
         return Ok(error.response(language, false));
     }
     let challenge = context.mfa.begin_login(&input).await;
-    if !matches!(challenge, Ok(None)) {
-        record_password_submission(&pool, source, None).await?;
+    match &challenge {
+        Ok(None) if step_up.is_some() => {
+            crate::login_http::record_failure(&pool).await;
+            record_password_submission(&pool, source, Some(&email)).await?;
+        }
+        Ok(None) => {}
+        _ => record_password_submission(&pool, source, None).await?,
     }
-    if let Some(challenge) = challenge.map_err(unavailable)? {
-        // The logout rotation drops the session; the challenge session keeps
-        // a valid post-login target so `establish` can return to it.
-        let target = if staff.is_some() {
-            staff_host::pending_return(&session).await
+    if let Some(challenge) = challenge
+        .map_err(unavailable)?
+        .filter(|challenge| step_up.is_none_or(|account| challenge.account == account))
+    {
+        let mut data = serde_json::Map::new();
+        if let Some(staff) = &staff {
+            if let Some(target) = staff.destination() {
+                data.insert("identity.staff_return".into(), target.into());
+            }
         } else {
-            crate::login_http::pending_return(&session).await
+            let (target, key) = match native_target {
+                Some(target) => {
+                    data.insert("mfa_native_return".into(), target.clone().into());
+                    (Some(target), None)
+                }
+                None => crate::login_http::pending_return(&session)
+                    .await
+                    .map_err(unavailable)?,
+            };
+            data.insert(CHALLENGE_RETURN_KEY.into(), target.into());
+            if let Some(key) = key {
+                data.insert("mfa_return_source".into(), key.into());
+            }
         }
-        .map_err(unavailable)?;
-        let referral = if session.account_id().await.is_none() {
-            session.get(REFERRAL).await.map_err(unavailable)?
-        } else {
-            None
-        };
-        session::rotate(&session, PrivilegeChange::Logout)
+        if let Some(code) = session.get(REFERRAL).await.map_err(unavailable)? {
+            data.insert("referral.code".into(), code.into());
+        }
+        data.insert("mfa_pending".into(), challenge.token.clone().into());
+        session::rotate_for_mfa(&session, data, step_up)
             .await
             .map_err(unavailable)?;
-        if let Some(code) = referral {
-            session.set(REFERRAL, &code).await.map_err(unavailable)?;
-        }
-        if staff.is_some() {
-            staff_host::keep_return(&session, target).await
-        } else {
-            crate::login_http::keep_return(&session, target).await
-        }
-        .map_err(unavailable)?;
-        session
-            .set(GRANT, &String::new())
-            .await
-            .map_err(unavailable)?;
-        session
-            .set(PENDING, &challenge.token)
-            .await
-            .map_err(unavailable)?;
-        if let Some(device) = device_cookie(&headers)
-            && let Some(auth) = context
+        if step_up.is_none()
+            && let Some(device) = device_cookie(&headers)
+        {
+            let mut tx = pool.begin().await.map_err(unavailable)?;
+            if let Some(auth) = context
                 .mfa
-                .trust(&challenge.token, &device)
+                .trust_in(&mut tx, &challenge.token, &device)
                 .await
                 .map_err(unavailable)?
-        {
-            return establish(&context, language, &session, auth, staff.is_some()).await;
+            {
+                return establish(
+                    &context,
+                    language,
+                    &session,
+                    tx,
+                    &challenge.token,
+                    auth,
+                    staff.is_some(),
+                )
+                .await;
+            }
+            tx.commit().await.map_err(unavailable)?;
         }
         return Ok(redirect(language, CHALLENGE_PATH));
+    }
+    if step_up.is_some() {
+        return refusal(language, &session, &retry).await;
     }
     let authorization = context.mfa.password_session(input).await;
     let refused = matches!(authorization, Ok(None));
@@ -725,12 +797,12 @@ async fn login(
         .map_err(unavailable)?;
         validate_rotated_session(&context, &session, &authorization).await?;
         crate::sessions_http::complete_login(&context.mfa.pool(), &session, account).await?;
-        if staff.is_some() {
-            return staff_host::return_after_login(&session).await;
+        if let Some(staff) = &staff {
+            return Ok(staff_host::login_destination(staff.destination()));
         }
-        return home_or_return(language, &session).await;
+        return crate::login_http::complete_return(language, &session, native_target).await;
     }
-    refusal(language, &session, "/login").await
+    refusal(language, &session, &retry).await
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -795,9 +867,12 @@ async fn challenge(
         return Ok(*r);
     }
     let input = form.map(|v| v.0).unwrap_or_default();
+    let pool = context.mfa.pool();
+    let mut tx = pool.begin().await.map_err(unavailable)?;
     if let Some(auth) = context
         .mfa
-        .complete(
+        .complete_in(
+            &mut tx,
             &token,
             &input.code,
             input.remember.as_deref() == Some("yes"),
@@ -805,8 +880,18 @@ async fn challenge(
         .await
         .map_err(unavailable)?
     {
-        return establish(&context, language, &session, auth, staff.is_some()).await;
+        return establish(
+            &context,
+            language,
+            &session,
+            tx,
+            &token,
+            auth,
+            staff.is_some(),
+        )
+        .await;
     }
+    tx.commit().await.map_err(unavailable)?;
     crate::login_http::record_failure(&context.mfa.pool()).await;
     refusal(language, &session, CHALLENGE_PATH).await
 }
@@ -863,8 +948,16 @@ async fn email(
     // SMTP must be configured before creating a fallback code; no browser response contains it.
     let host = std::env::var("OTERYN_SMTP_HOST").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let from = std::env::var("OTERYN_MAIL_FROM").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let Some((to, code)) = context.mfa.email_code(&token).await.map_err(unavailable)? else {
-        return Ok(redirect(language, "/login"));
+    let Some(deadline) = session.usable_until().await.map_err(unavailable)? else {
+        return Err(StatusCode::CONFLICT);
+    };
+    let Some((to, code)) = context
+        .mfa
+        .email_code_until(&token, Some(deadline))
+        .await
+        .map_err(unavailable)?
+    else {
+        return Ok(redirect(language, CHALLENGE_PATH));
     };
     let text = Page::new(language, "", false);
     let subject = text.text("mfa-email-subject");

@@ -889,3 +889,37 @@ async fn r10_admin_logout_uses_route_origin() -> TestResult {
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     Ok(())
 }
+
+#[tokio::test]
+async fn r2_mfa_rotation_preserves_cookie_against_concurrent_verification() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let (cookie, _) = credentials(&app(db.pool.clone())).await?;
+    let mut request = HttpRequest::get("/")
+        .header(header::COOKIE, cookie)
+        .body(Body::empty())?;
+    let layer = SessionLayer::new(db.pool.clone());
+    let verification = run(&layer, &mut request, true).await?;
+    let mfa = run(&layer, &mut request, true).await?;
+    let another_login = run(&layer, &mut request, true).await?;
+    let previous = mfa.identity_hash().await.ok_or("old identity")?;
+    mfa.set(SessionKey::new("discard"), &true).await?;
+    let mut data = serde_json::Map::new();
+    data.insert("mfa_pending".into(), "pending fixture".into());
+    rotate_for_mfa(&mfa, data.clone(), None).await?;
+    assert_ne!(mfa.identity_hash().await, Some(previous));
+    assert!(rotate_for_mfa(&another_login, data, None).await.is_err());
+    assert!(
+        logout_for_verification(&verification, Uuid::now_v7())
+            .await?
+            .is_none()
+    );
+    assert!(verification.inner.lock().await.cookie.is_none());
+    assert_eq!(
+        mfa.get(SessionKey::<String>::new("mfa_pending"))
+            .await?
+            .as_deref(),
+        Some("pending fixture")
+    );
+    assert_eq!(mfa.get(SessionKey::<bool>::new("discard")).await?, None);
+    db.close().await
+}

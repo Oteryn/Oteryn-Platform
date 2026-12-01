@@ -75,8 +75,8 @@ pub(super) async fn register(
     config: &ConsentConfig,
     locale: &str,
     ip: IpAddr,
-    settings: &Settings,
-    character: Selection,
+    (settings, character): (&Settings, Selection),
+    (session, native_target): (&crate::session::BrowserSession, Option<&str>),
 ) -> Result<(), Error> {
     abuse::check_password(pool, &input.password)
         .await
@@ -152,6 +152,9 @@ pub(super) async fn register(
             return Err(IdentityError::LegalUnavailable.into());
         }
         verify::issue(&mut tx, account.id, locale).await?;
+        session
+            .record_native_signup(&mut tx, account.id, native_target)
+            .await?;
         enqueue(
             &mut tx,
             account.id,

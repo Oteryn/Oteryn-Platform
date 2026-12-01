@@ -442,7 +442,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_playerdata::reminders::push::router(db.clone()));
             let app = app.merge(oteryn_playerdata::progress::web::router(db.clone()));
             let app = owner_surfaces::mount(app, db.clone());
-            let app = mfa_http::configured(app, db.clone())?;
+            let app = mfa_http::configured(app, db.clone()).await?;
             let app = app.merge(oteryn_web::search::routes(
                 oteryn_web::search::SearchState {
                     pool: db.clone(),
