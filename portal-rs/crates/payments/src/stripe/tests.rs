@@ -4614,6 +4614,7 @@ async fn postgres_round_three_mixed_pre_credit_reversal_is_terminal_without_an_i
     let mut loss = partial_reversal(&order, "held_partial_loss", true, timestamp, true);
     loss["data"]["object"]["amount"] = json!(374);
     h.deliver(&loss, StatusCode::ACCEPTED).await?;
+    let unproved_loss = loss.clone();
     h.run_recovery(&provider).await?;
     h.assert_state(&order, OrderState::Processing, 0).await?;
     assert!(matches!(
@@ -4646,7 +4647,155 @@ async fn postgres_round_three_mixed_pre_credit_reversal_is_terminal_without_an_i
         h.coins.reconcile(h.payer, order.request_id).await,
         Err(CoinError::Conflict)
     ));
+
+    let mut win = qualified_dispute(&order, "held_partial_win", "won", timestamp + 1);
+    win["data"]["object"]["amount"] = json!(373);
+    h.deliver(&win, StatusCode::UNPROCESSABLE_ENTITY).await?;
+    h.assert_state(&order, OrderState::Chargeback, 0).await?;
+
+    win["id"] = json!("evt_held_proven_win");
+    win["data"]["object"]["amount"] = json!(374);
+    h.deliver(&win, StatusCode::ACCEPTED).await?;
+    h.run_recovery(&provider).await?;
+    assert_eq!(h.journal_status("evt_held_proven_win").await?, "applied");
+    assert_eq!(h.deliver(&win, StatusCode::OK).await?["replay"], true);
+
+    // A newly constructed service must recover the credit from the durable
+    // order and its financial evidence, using the payer's normal retry path.
+    let restarted = h.service(&provider)?;
+    assert!(matches!(
+        restarted.reconcile(Uuid::now_v7(), order.request_id).await,
+        Err(CoinError::NotFound)
+    ));
+    let reopened = restarted.order(h.payer, order.request_id).await?;
+    assert_eq!(reopened.state, OrderState::Processing);
+    assert!(reopened.checkout_url.is_none() && reopened.receipt_id.is_none());
+    let balance = restarted.balance(h.payer).await?;
+    assert_eq!(balance.total_coins, 0);
+    let catalogue = restarted.catalogue(h.payer, None).await?;
+    assert_eq!(catalogue.recent_orders, std::slice::from_ref(&reopened));
+    let cookie = crate::account::test_session_cookie(&h.pool, h.payer).await?;
+    assert_mixed_win_payment_pages(&h, &cookie, &reopened).await?;
+    // The original pending loss holds credit until its existing retry path
+    // checks the newer dispute revision and records it as superseded.
+    assert!(matches!(
+        restarted.reconcile(h.payer, order.request_id).await,
+        Err(CoinError::Conflict)
+    ));
+    h.deliver(&unproved_loss, StatusCode::OK).await?;
+    assert_eq!(h.journal_status("evt_held_partial_loss").await?, "ignored");
+    let paid = restarted.reconcile(h.payer, order.request_id).await?;
+    let receipt = paid.receipt_id.ok_or("missing reconciled receipt")?;
+    assert_eq!(paid.state, OrderState::Paid);
+    assert!(!paid.review_required);
+    assert!(reopened.review_required);
+    assert!(balance.review_required);
+    assert_eq!(reopened.code, crate::coin::REVIEW_CODE);
+    assert_eq!(restarted.reconcile(h.payer, order.request_id).await?, paid);
+    assert_eq!(h.deliver(&win, StatusCode::OK).await?["replay"], true);
+    h.assert_state(&order, OrderState::Paid, 75).await?;
+
+    let durable: (String, Uuid, i64, i64, i64) = sqlx::query_as(
+        "SELECT i.state,o.receipt_id,l.credited,l.remaining,
+                (SELECT count(*) FROM invoices WHERE intent_id=i.id)
+         FROM coin_purchase_orders o JOIN payment_intents i ON i.id=o.payment_intent_id
+         JOIN wallet_purchase_lots l ON l.purchase_id=o.id WHERE o.id=$1",
+    )
+    .bind(order.order_id)
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(durable, ("succeeded".into(), receipt, 75, 75, 1));
+    assert!(!restarted.balance(h.payer).await?.review_required);
+    let catalogue = restarted.catalogue(h.payer, None).await?;
+    assert_eq!(catalogue.recent_orders, std::slice::from_ref(&paid));
+    assert_mixed_win_payment_pages(&h, &cookie, &paid).await?;
     h.close().await
+}
+
+async fn assert_mixed_win_payment_pages(
+    h: &Harness,
+    cookie: &str,
+    order: &CoinOrder,
+) -> TestResult {
+    use crate::account::{Flags, router};
+    use axum::http::header;
+
+    let account = router(
+        h.pool.clone(),
+        Flags {
+            panel_premium_payments: true,
+        },
+    );
+    let checkout = crate::coin_http::router(h.pool.clone(), Some(h.coins.clone()));
+    let checkout_off = crate::coin_http::router(h.pool.clone(), None);
+    let account_off = router(h.pool.clone(), Flags::default());
+    let get = |app: &Router, path| {
+        let app = app.clone();
+        async move {
+            Ok::<_, Box<dyn std::error::Error>>(
+                app.oneshot(
+                    Request::get(path)
+                        .header(header::COOKIE, cookie)
+                        .body(Body::empty())?,
+                )
+                .await?,
+            )
+        }
+    };
+    for (lang, review_notice) in [
+        ("pl", "To zamówienie wymaga sprawdzenia przez zespół."),
+        ("en", "This order requires staff review."),
+    ] {
+        let history = format!("/{lang}/panel/payments");
+        let checkout_link = format!("{}?lang={lang}", checkout_path(order.order_id));
+        for (app, path, status) in [
+            (&account_off, history.clone(), StatusCode::NOT_FOUND),
+            (
+                &checkout_off,
+                checkout_link.clone(),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ] {
+            let response = get(app, path).await?;
+            assert_eq!(response.status(), status);
+            assert!(!response.headers().contains_key(header::LOCATION));
+        }
+        let render = |response: axum::response::Response| async move {
+            assert_eq!(response.status(), StatusCode::OK);
+            Ok::<_, Box<dyn std::error::Error>>(String::from_utf8(
+                to_bytes(response.into_body(), 65536).await?.to_vec(),
+            )?)
+        };
+        let checkout_html = render(get(&checkout, checkout_link).await?).await?;
+        assert_eq!(
+            checkout_html.contains(review_notice),
+            order.receipt_id.is_none(),
+            "{lang}"
+        );
+        assert!(!checkout_html.contains("retry_credit"));
+        assert_eq!(
+            checkout_html.contains("max=\"75\""),
+            order.receipt_id.is_some(),
+            "{lang}"
+        );
+        let history_html = render(get(&account, history.clone()).await?).await?;
+        if let Some(receipt) = order.receipt_id {
+            let detail = format!("{history}/receipts/{receipt}");
+            assert!(
+                history_html.contains(&format!("href=\"{detail}\"")),
+                "{lang}"
+            );
+            assert_eq!(
+                get(&account_off, detail.clone()).await?.status(),
+                StatusCode::NOT_FOUND
+            );
+            let receipt_html = render(get(&account, detail).await?).await?;
+            assert!(receipt_html.contains(&receipt.to_string()), "{lang}");
+        } else {
+            assert!(!history_html.contains("/payments/receipts/"), "{lang}");
+        }
+    }
+    Ok(())
 }
 
 fn qualified_dispute(order: &CoinOrder, id: &str, status: &str, timestamp: i64) -> Value {
