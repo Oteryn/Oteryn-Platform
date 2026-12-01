@@ -257,7 +257,11 @@ fn configured_router_from_lookup(
         .filter(|authority| enabled("OTERYN_LCFA_ENABLED") && !authority.is_empty());
     let flags = Flags {
         shop: enabled("OTERYN_SHOP_ENABLED"),
-        top_ups: topups.is_some() && enabled("OTERYN_SHOP_TOP_UPS_ENABLED"),
+        // Match wallet credit delivery prerequisites while retaining the adapter for status reads.
+        top_ups: topups.is_some()
+            && enabled("OTERYN_SHOP_TOP_UPS_ENABLED")
+            && enabled("OTERYN_PAYMENTS_ENABLED")
+            && enabled("OTERYN_WALLET_ENABLED"),
         purchases: settings.purchase_enabled,
         transfers: enabled("OTERYN_SHOP_TRANSFERS_ENABLED"),
     };
