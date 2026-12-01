@@ -15,6 +15,26 @@ pub struct CsrfConfig {
     pub api_allow_list: Vec<(Method, String)>,
 }
 
+/// Serialize a configured HTTP origin the way browsers send it in Origin.
+pub(crate) fn serialize_configured_origin(value: &str) -> Option<String> {
+    // Uri ignores fragments. Check the raw value before validating its shape.
+    if value.contains('#') {
+        return None;
+    }
+    let uri: axum::http::Uri = value.parse().ok()?;
+    let authority = uri.authority()?;
+    if !matches!(uri.scheme_str(), Some("https" | "http"))
+        || uri.path() != "/"
+        || uri.query().is_some()
+        || authority.as_str().contains('@')
+        || (authority.port().is_none() && authority.as_str() != authority.host())
+    {
+        return None;
+    }
+    let url = url::Url::parse(value).ok()?;
+    Some(url.origin().ascii_serialization())
+}
+
 /// Normalize an HTTPS host and optional port for routing and serialized origins.
 pub fn https_authority(value: &str) -> Option<String> {
     let authority: axum::http::uri::Authority = value.parse().ok()?;
@@ -150,7 +170,44 @@ pub async fn verify(
 
 #[cfg(test)]
 mod tests {
-    use super::https_authority;
+    use super::{https_authority, serialize_configured_origin};
+
+    #[test]
+    fn configured_origin_matches_browser_serialization() {
+        for (configured, browser) in [
+            (
+                "https://Staff.Example.test:443/",
+                "https://staff.example.test",
+            ),
+            (
+                "https://staff.example.test:8443/",
+                "https://staff.example.test:8443",
+            ),
+            ("http://localhost:80/", "http://localhost"),
+            ("http://[0:0:0:0:0:0:0:1]:8080/", "http://[::1]:8080"),
+        ] {
+            assert_eq!(
+                serialize_configured_origin(configured).as_deref(),
+                Some(browser)
+            );
+            assert_eq!(
+                serialize_configured_origin(browser).as_deref(),
+                Some(browser)
+            );
+        }
+        for invalid in [
+            "//staff.example.test",
+            "ftp://staff.example.test",
+            "https://staff.example.test:",
+            "https://staff.example.test:65536",
+            "https://@staff.example.test",
+            "https://staff.example.test/a/..",
+            "https://staff.example.test/?query",
+            "https://staff.example.test/#fragment",
+        ] {
+            assert_eq!(serialize_configured_origin(invalid), None, "{invalid}");
+        }
+    }
 
     #[test]
     fn https_authority_matches_browser_serialization() {

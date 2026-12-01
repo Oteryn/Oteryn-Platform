@@ -15,6 +15,9 @@ use std::{
 };
 use tower::ServiceExt;
 
+#[path = "shared_origin_tests.rs"]
+mod shared_origin_tests;
+
 const STAFF: &str = "staff.example.test";
 const PUBLIC: &str = "public.example.test";
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;

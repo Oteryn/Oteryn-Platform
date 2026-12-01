@@ -396,7 +396,7 @@ pub async fn check_live_signup(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
 }
 
 /// Registers legal-document versions and T02's trusted browser origin at process startup.
-/// Deployments set OTERYN_PUBLIC_ORIGIN to the canonical origin, and may override
+/// Deployments set OTERYN_PUBLIC_ORIGIN to their public origin, and may override
 /// OTERYN_TERMS_VERSION and OTERYN_PRIVACY_VERSION when publishing new documents.
 /// Without a configured origin, browser requests carrying Origin remain refused.
 pub fn configured(app: Router) -> Router {
@@ -404,6 +404,8 @@ pub fn configured(app: Router) -> Router {
     let csrf = crate::csrf::CsrfConfig {
         trusted_origins: std::env::var("OTERYN_PUBLIC_ORIGIN")
             .ok()
+            .as_deref()
+            .and_then(crate::csrf::serialize_configured_origin)
             .into_iter()
             .collect(),
         ..Default::default()
