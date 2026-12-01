@@ -1215,7 +1215,7 @@ impl CoinPurchases {
             .await
     }
 
-    /// Read the local checkout and whether the configured rail owns its binding.
+    /// Read the local checkout and validate eligibility before offering sandbox actions.
     pub(crate) async fn checkout_status(
         &self,
         payer: Uuid,
@@ -1224,6 +1224,9 @@ impl CoinPurchases {
         self.enabled()?;
         let row = self.find_order(payer, order).await?;
         let bound = self.checkout_binding(&row).await?;
+        if bound && self.sandbox_enabled() && row.order.state == OrderState::AwaitingPayment {
+            self.payable(payer, order, "checkout").await?;
+        }
         Ok((row.order, bound))
     }
 
@@ -2468,17 +2471,15 @@ pub(super) mod cutover_tests {
             Arc::new(Host(fixture.pool.clone())),
         );
         let app = crate::coin_http::router(fixture.pool.clone(), Some(Arc::new(service)));
-        let get = Request::get(&path)
-            .header(header::COOKIE, &cookie)
-            .body(Body::empty())?;
-        assert_eq!(app.clone().oneshot(get).await?.status(), StatusCode::OK);
-        assert!(!has_intent().await?);
-        for (token, action, status) in [
-            ("bad", "pay", StatusCode::FORBIDDEN),
-            (csrf.as_str(), "unknown", StatusCode::BAD_REQUEST),
-            (csrf.as_str(), "pay", StatusCode::SEE_OTHER),
-        ] {
-            let post = Request::post(&path)
+        let read = |method: &str| {
+            Request::builder()
+                .method(method)
+                .uri(&path)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+        };
+        let post = |token: &str, action: &str| {
+            Request::post(&path)
                 .header(header::COOKIE, &cookie)
                 .header(header::ORIGIN, &origin)
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
@@ -2486,8 +2487,46 @@ pub(super) mod cutover_tests {
                     trusted_origins: vec![origin.clone()],
                     ..Default::default()
                 })
-                .body(Body::from(format!("_csrf={token}&action={action}")))?;
-            assert_eq!(app.clone().oneshot(post).await?.status(), status);
+                .body(Body::from(format!("_csrf={token}&action={action}")))
+        };
+        for method in ["GET", "HEAD"] {
+            let response = app.clone().oneshot(read(method)?).await?;
+            assert_eq!(response.status(), StatusCode::OK, "{method}");
+        }
+        assert!(!has_intent().await?);
+
+        sqlx::query(
+            "INSERT INTO coin_purchase_holds(account_id,order_id,reason)
+             VALUES($1,$2,'reversal_insufficient_balance')",
+        )
+        .bind(payer)
+        .bind(row.order.order_id)
+        .execute(&fixture.pool)
+        .await?;
+        let mut statuses = Vec::new();
+        for method in ["GET", "HEAD", "POST"] {
+            let request = if method == "POST" {
+                post(&csrf, "pay")?
+            } else {
+                read(method)?
+            };
+            let response = app.clone().oneshot(request).await?;
+            statuses.push(response.status());
+            assert!(!has_intent().await?);
+        }
+        assert_eq!(statuses, [StatusCode::CONFLICT; 3], "GET, HEAD, POST");
+        sqlx::query("DELETE FROM coin_purchase_holds WHERE account_id=$1")
+            .bind(payer)
+            .execute(&fixture.pool)
+            .await?;
+
+        for (token, action, status) in [
+            ("bad", "pay", StatusCode::FORBIDDEN),
+            (csrf.as_str(), "unknown", StatusCode::BAD_REQUEST),
+            (csrf.as_str(), "pay", StatusCode::SEE_OTHER),
+        ] {
+            let response = app.clone().oneshot(post(token, action)?).await?;
+            assert_eq!(response.status(), status);
             assert_eq!(has_intent().await?, status == StatusCode::SEE_OTHER);
         }
         assert_eq!(fixture.service.balance(payer).await?.available_coins, 100);
