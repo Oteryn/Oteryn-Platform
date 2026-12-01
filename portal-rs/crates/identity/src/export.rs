@@ -594,6 +594,25 @@ pub async fn export_account(
     authorized_account(pool, session).await
 }
 
+/// An active account with a live session can be sent to password confirmation.
+pub async fn needs_password_confirmation(
+    pool: &PgPool,
+    config: &ExportConfig,
+    session: &str,
+) -> Result<bool, StatusCode> {
+    validate_request(config, session)?;
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM web_sessions s JOIN accounts a ON a.id=s.account_id
+         WHERE s.id_hash=$1 AND s.idle_expires_at>now() AND s.absolute_expires_at>now()
+           AND a.status='active' AND a.email_verified_at IS NOT NULL
+           AND (s.sudo_until IS NULL OR s.sudo_until<=now()))",
+    )
+    .bind(Sha256::digest(session.as_bytes()).to_vec())
+    .fetch_one(pool)
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
 #[cfg(test)]
 #[path = "export_http.rs"]
 mod http;

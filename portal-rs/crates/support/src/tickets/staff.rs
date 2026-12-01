@@ -107,6 +107,16 @@ pub fn configured_staff_router(
 ) -> std::result::Result<axum::Router, Box<dyn std::error::Error>> {
     configured_staff_router_from(pool, &|key| std::env::var(key).ok())
 }
+/// Wire game-backed appeal decisions to the same validated exchange as the GM panel.
+pub fn configured_staff_router_with_game(
+    pool: PgPool,
+    profiles: crate::sanctions::enforcement::Profiles,
+) -> std::result::Result<axum::Router, Box<dyn std::error::Error>> {
+    let lookup = |key: &str| std::env::var(key).ok();
+    let mut backend = StaffSupport::configured_from(pool.clone(), &lookup)?;
+    backend.sanctions = backend.sanctions.with_game_enforcement(profiles);
+    oteryn_admin::support::web::configured_router_from(pool, backend, &lookup)
+}
 /// [`configured_staff_router`] reading its configuration through `lookup`.
 pub fn configured_staff_router_from(
     pool: PgPool,
@@ -130,7 +140,7 @@ impl Backend for StaffSupport {
         self.available(command.area())?;
         let mut atlas_report = false;
         let owner: Uuid = match command {
-            Command::Reply { .. } | Command::TicketStatus { .. } => {
+            Command::Reply { .. } | Command::TicketStatus { .. } | Command::AssignTicket { .. } => {
                 sqlx::query_scalar("SELECT account_id FROM tickets WHERE id=$1")
                     .bind(id)
                     .fetch_optional(&mut **tx)
@@ -170,7 +180,7 @@ impl Backend for StaffSupport {
             oteryn_admin::web::PortalIdentity::configured(self.pool.clone()),
         );
         let resource_query = match command {
-            Command::Reply { .. } | Command::TicketStatus { .. } => {
+            Command::Reply { .. } | Command::TicketStatus { .. } | Command::AssignTicket { .. } => {
                 "SELECT id FROM tickets WHERE id=$1 FOR UPDATE"
             }
             Command::Moderate { .. } if atlas_report => {
@@ -183,15 +193,43 @@ impl Backend for StaffSupport {
             _ => "SELECT id FROM sanctions WHERE id=$1 FOR UPDATE",
         };
         let enforcement = matches!(command.area(), Area::Enforcement);
+        let mut accounts = vec![actor, owner];
+        if let Command::AssignTicket {
+            assignee: Some(assignee),
+        } = command
+        {
+            accounts.push(*assignee);
+        }
+        if let Command::VerifyReportTarget { target } = command {
+            accounts.push(*target);
+        }
+        let linked_sanction = if let Command::LinkSanction { sanction, .. } = command {
+            let target = sqlx::query_scalar("SELECT account_id FROM sanctions WHERE id=$1")
+                .bind(sanction)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(|_| StaffError::Unavailable)?
+                .ok_or(StaffError::NotFound)?;
+            accounts.push(target);
+            Some(*sanction)
+        } else {
+            None
+        };
         oteryn_admin::rbac::authorize_mutation_with_resources(
             tx,
-            &[actor, owner],
+            &accounts,
             move |connection| {
                 Box::pin(async move {
                     sqlx::query(resource_query)
                         .bind(id)
                         .execute(&mut *connection)
                         .await?;
+                    if let Some(sanction) = linked_sanction {
+                        sqlx::query("SELECT id FROM sanctions WHERE id=$1 FOR SHARE")
+                            .bind(sanction)
+                            .execute(&mut *connection)
+                            .await?;
+                    }
                     if enforcement {
                         sqlx::query("SELECT id FROM support_enforcement_decisions WHERE id=$1 FOR UPDATE")
                             .bind(id).execute(&mut *connection).await?;
@@ -203,10 +241,7 @@ impl Backend for StaffSupport {
             },
             &auth,
             context,
-            &[
-                oteryn_admin::rbac::Permission::Access,
-                command.area().permission(),
-            ],
+            command.permissions(),
         )
         .await
         .map_err(|error| match error {
@@ -217,6 +252,16 @@ impl Backend for StaffSupport {
     }
 
     async fn list(&self, area: Area, page: u32) -> std::result::Result<Vec<Record>, StaffError> {
+        self.list_filtered(area, page, &TicketFilter::default())
+            .await
+    }
+
+    async fn list_filtered(
+        &self,
+        area: Area,
+        page: u32,
+        filter: &TicketFilter,
+    ) -> std::result::Result<Vec<Record>, StaffError> {
         self.available(area)?;
         let query = match area {
             Area::Tickets => {
@@ -256,6 +301,43 @@ impl Backend for StaffSupport {
                 enforcement: None,
             })
             .collect())
+    }
+    async fn details(
+        &self,
+        area: Area,
+        record: &Record,
+    ) -> std::result::Result<Details, StaffError> {
+        self.available(area)?;
+        let query = match area {
+            Area::Tickets => {
+                "SELECT assigned_to,NULL::uuid,false FROM tickets WHERE id=$1 AND lock_version=$2"
+            }
+            Area::Reports => {
+                "SELECT sanction_id,verified_target_account_id,report_type='player'
+                 FROM player_reports WHERE id=$1 AND lock_version=$2"
+            }
+            Area::Enforcement => return Ok(Details::default()),
+        };
+        let (reference, verified_target, player_report): (Option<Uuid>, Option<Uuid>, bool) =
+            sqlx::query_as(query)
+                .bind(record.id)
+                .bind(record.version)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|_| StaffError::Unavailable)?
+                .ok_or(StaffError::Conflict)?;
+        Ok(match area {
+            Area::Tickets => Details {
+                assigned_to: reference,
+                ..Details::default()
+            },
+            _ => Details {
+                linked_sanction: reference,
+                verified_target,
+                player_report,
+                ..Details::default()
+            },
+        })
     }
     async fn load(
         &self,
@@ -313,6 +395,23 @@ impl Backend for StaffSupport {
             .await
             .map_err(|_| StaffError::Unavailable)?
             .ok_or(StaffError::NotFound)?;
+        let platform_status = row.try_get("status").map_err(|_| StaffError::Unavailable)?;
+        let character = if area == Area::Enforcement {
+            row.try_get::<Option<String>, _>("enforcement_profile")
+                .map_err(|_| StaffError::Unavailable)?
+        } else {
+            None
+        };
+        let (status, character_enforcement) = if let Some(profile) = character {
+            let (status, state) =
+                crate::sanctions::enforcement::moderation_state(&self.pool, id, &profile)
+                    .await
+                    .map_err(|_| StaffError::Unavailable)?
+                    .ok_or(StaffError::Unavailable)?;
+            (status, Some(state))
+        } else {
+            (platform_status, None)
+        };
         let decode = || -> std::result::Result<Record, sqlx::Error> {
             let mut messages = vec![];
             for (column, internal) in [
@@ -378,6 +477,37 @@ impl Backend for StaffSupport {
         self.available(command.area())?;
         let notifications = self.notifications.as_ref().ok_or(StaffError::Unavailable)?;
         match command {
+            Command::AssignTicket { assignee } => {
+                let (status, current, before): (String, i64, Option<Uuid>) = sqlx::query_as(
+                    "SELECT status,lock_version,assigned_to FROM tickets WHERE id=$1 FOR UPDATE",
+                )
+                .bind(id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(|_| StaffError::Unavailable)?
+                .ok_or(StaffError::NotFound)?;
+                if current != version {
+                    return Err(StaffError::Conflict);
+                }
+                command.transition(&status)?;
+                let assignee = assignee.unwrap_or(actor);
+                if before == Some(assignee) {
+                    return Err(StaffError::Conflict);
+                }
+                let next: i64 = sqlx::query_scalar(
+                    "UPDATE tickets SET lock_version=lock_version+1,updated_at=clock_timestamp(),assigned_to=$2
+                     WHERE id=$1 RETURNING lock_version",
+                )
+                .bind(id)
+                .bind(assignee)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(|_| StaffError::Unavailable)?;
+                Ok((
+                    serde_json::json!({"lock_version":version,"assigned_to":before}),
+                    serde_json::json!({"lock_version":next,"assigned_to":assignee}),
+                ))
+            }
             Command::Reply { body, .. } | Command::TicketStatus { status: body } => {
                 let tickets = self.tickets.as_ref().ok_or(StaffError::NotFound)?;
                 let change = match command {
@@ -387,16 +517,25 @@ impl Backend for StaffSupport {
                     },
                     _ => Change::Status(body),
                 };
-                let (ticket, before_status) = tickets
-                    .change_in(tx, actor, Some(context), (id, version), change, false)
+                let (ticket, before_status, message_id) = tickets
+                    .change_in(
+                        tx,
+                        actor,
+                        Some(context),
+                        (id, version),
+                        change,
+                        MutationSource::Queue,
+                    )
                     .await
                     .map_err(ticket_error)?;
                 Ok((
                     serde_json::json!({"lock_version":version,"status":before_status}),
-                    serde_json::json!({"lock_version":ticket.lock_version,"status":ticket.status}),
+                    ticket.audit_change(message_id),
                 ))
             }
-            Command::Moderate { .. } => {
+            Command::Moderate { .. }
+            | Command::VerifyReportTarget { .. }
+            | Command::LinkSanction { .. } => {
                 self.reports
                     .staff_apply(tx, actor, (id, version), command, notifications)
                     .await

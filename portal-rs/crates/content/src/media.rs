@@ -42,33 +42,42 @@ pub struct ProcessedImage {
     pub width: u32,
     pub height: u32,
 }
-/// Decode only verified containers with bounded dimensions and allocation.
-pub fn process(name: &str, bytes: &[u8]) -> Result<ProcessedImage, StatusCode> {
-    let bad = StatusCode::UNPROCESSABLE_ENTITY;
-    if bytes.is_empty() || bytes.len() > MAX_BYTES {
-        return Err(bad);
-    }
+fn file_format(name: &str) -> Result<(ImageFormat, &'static str), StatusCode> {
     let extension = name
         .rsplit('.')
         .next()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let (format, mime) = match extension.as_str() {
-        "jpg" | "jpeg" => (ImageFormat::Jpeg, "image/jpeg"),
-        "png" => (ImageFormat::Png, "image/png"),
-        "webp" => (ImageFormat::WebP, "image/webp"),
-        _ => return Err(bad),
-    };
+    match extension.as_str() {
+        "jpg" | "jpeg" => Ok((ImageFormat::Jpeg, "image/jpeg")),
+        "png" => Ok((ImageFormat::Png, "image/png")),
+        "webp" => Ok((ImageFormat::WebP, "image/webp")),
+        _ => Err(StatusCode::UNPROCESSABLE_ENTITY),
+    }
+}
+
+/// Decode only verified containers with bounded dimensions and allocation.
+pub fn process(name: &str, bytes: &[u8]) -> Result<ProcessedImage, StatusCode> {
+    let (format, mime) = file_format(name)?;
+    process_image(format, mime, bytes)
+}
+
+fn process_image(
+    format: ImageFormat,
+    mime: &'static str,
+    bytes: &[u8],
+) -> Result<ProcessedImage, StatusCode> {
+    let bad = StatusCode::UNPROCESSABLE_ENTITY;
+    if bytes.is_empty() || bytes.len() > MAX_BYTES {
+        return Err(bad);
+    }
     if image::guess_format(bytes).map_err(invalid)? != format {
         return Err(bad);
     }
     let boundary = match format {
-        ImageFormat::Jpeg => bytes.ends_with(&[255, 217]),
-        ImageFormat::Png => bytes.ends_with(b"\0\0\0\0IEND\xaeB`\x82"),
-        ImageFormat::WebP => bytes
-            .get(4..8)
-            .and_then(|b| <[u8; 4]>::try_from(b).ok())
-            .is_some_and(|b| u32::from_le_bytes(b) as u64 + 8 == bytes.len() as u64),
+        ImageFormat::Jpeg => verify_jpeg_structure(bytes).is_some(),
+        ImageFormat::Png => verify_png_end(bytes).is_some(),
+        ImageFormat::WebP => verify_webp_chunks(bytes).is_some(),
         _ => false,
     };
     if !boundary {
@@ -85,13 +94,17 @@ pub fn process(name: &str, bytes: &[u8]) -> Result<ProcessedImage, StatusCode> {
     {
         return Err(bad);
     }
-    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(6000);
-    limits.max_image_height = Some(6000);
-    limits.max_alloc = Some(160_000_000);
-    reader.limits(limits);
-    let decoded = reader.decode().map_err(invalid)?;
+    let (decoded, preview) = if format == ImageFormat::Jpeg {
+        decode_jpeg(bytes, width, height)?
+    } else {
+        let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(6000);
+        limits.max_image_height = Some(6000);
+        limits.max_alloc = Some(MAX_DECODE_BYTES as u64);
+        reader.limits(limits);
+        (reader.decode().map_err(invalid)?, None)
+    };
     if decoded.dimensions() != (width, height) {
         return Err(bad);
     }
@@ -111,8 +124,15 @@ pub fn process(name: &str, bytes: &[u8]) -> Result<ProcessedImage, StatusCode> {
         Ok(bytes)
     };
     let content = encode(&decoded)?;
-    let thumbnail = if width > 320 || height > 320 {
-        Some(encode(&decoded.thumbnail(320, 320))?)
+    let thumbnail = if width.max(height) > THUMBNAIL_EDGE {
+        let thumb = if let Some(preview) = preview {
+            let scale = f64::from(THUMBNAIL_EDGE) / f64::from(width.max(height));
+            let edge = |length| ((f64::from(length) * scale).round() as u32).max(1);
+            preview.thumbnail_exact(edge(width), edge(height))
+        } else {
+            decoded.thumbnail(THUMBNAIL_EDGE, THUMBNAIL_EDGE)
+        };
+        Some(encode(&thumb)?)
     } else {
         None
     };
@@ -124,6 +144,247 @@ pub fn process(name: &str, bytes: &[u8]) -> Result<ProcessedImage, StatusCode> {
         height,
     })
 }
+/// Validate every chunk, including ancillary chunks the decoder can ignore.
+fn verify_png_end(bytes: &[u8]) -> Option<()> {
+    let mut rest = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
+    loop {
+        let (length, chunks) = rest.split_first_chunk::<4>()?;
+        let crc_offset = usize::try_from(u32::from_be_bytes(*length))
+            .ok()?
+            .checked_add(4)?;
+        let (chunk, checksum) = chunks.split_at_checked(crc_offset)?;
+        let (checksum, next) = checksum.split_first_chunk::<4>()?;
+        if crc32fast::hash(chunk) != u32::from_be_bytes(*checksum) {
+            return None;
+        }
+        if matches!(chunk.get(..4)?, b"acTL" | b"fcTL" | b"fdAT") {
+            return None;
+        }
+        if chunk.starts_with(b"IEND") {
+            return (chunk.len() == 4 && next.is_empty()).then_some(());
+        }
+        rest = next;
+    }
+}
+
+fn verify_webp_chunks(bytes: &[u8]) -> Option<()> {
+    let riff = bytes.strip_prefix(b"RIFF")?;
+    let (size, data) = riff.split_first_chunk::<4>()?;
+    if u64::from(u32::from_le_bytes(*size)) != data.len() as u64 {
+        return None;
+    }
+    let mut rest = data.strip_prefix(b"WEBP")?;
+    while !rest.is_empty() {
+        let (kind, body) = rest.split_first_chunk::<4>()?;
+        let (size, data) = body.split_first_chunk::<4>()?;
+        let length = usize::try_from(u32::from_le_bytes(*size)).ok()?;
+        let (payload, next) = data.split_at_checked(length)?;
+        rest = next;
+        if !length.is_multiple_of(2) {
+            rest = rest.strip_prefix(&[0])?;
+        }
+        if matches!(kind, b"ANIM" | b"ANMF") || (kind == b"VP8X" && payload.first()? & 0x02 != 0) {
+            return None;
+        }
+    }
+    Some(())
+}
+
+/// Require the first parsed EOI to terminate the upload and every frame
+/// component to have initial scan data before that marker.
+fn verify_jpeg_structure(bytes: &[u8]) -> Option<()> {
+    use oxiarc_jpeg::Marker;
+
+    let mut rest = bytes.strip_prefix(b"\xff\xd8")?;
+    let mut in_scan = false;
+    let mut frame: Option<(&[u8], bool)> = None;
+    let mut initial_components = 0u8;
+    let mut approximation = [[None; 64]; JPEG_MAX_COMPONENTS as usize];
+    loop {
+        if in_scan {
+            rest = &rest[memchr::memchr(0xff, rest)?..];
+        }
+        rest = rest.strip_prefix(&[0xff])?;
+        let code_index = rest.iter().position(|&byte| byte != 0xff)?;
+        let (&code, tail) = rest[code_index..].split_first()?;
+        rest = tail;
+        match Marker::from_code(code) {
+            None | Some(Marker::Rst(_)) if in_scan => continue,
+            Some(Marker::Eoi) => {
+                let (components, _) = frame?;
+                let all_components = (1 << (components.len() / 3)) - 1;
+                return (rest.is_empty() && initial_components == all_components).then_some(());
+            }
+            None | Some(Marker::Soi | Marker::Rst(_)) => return None,
+            Some(Marker::Tem) => continue,
+            Some(marker) => {
+                let length = usize::from(u16::from_be_bytes(rest.get(..2)?.try_into().ok()?));
+                if length < 2 {
+                    return None;
+                }
+                let payload = rest.get(2..length)?;
+                match marker {
+                    Marker::Sof(code) => {
+                        let count = *payload.get(5)?;
+                        if frame.is_some() || !(1..=JPEG_MAX_COMPONENTS).contains(&count) {
+                            return None;
+                        }
+                        let components = payload.get(6..6 + usize::from(count) * 3)?;
+                        frame = Some((components, matches!(code, 0xc2 | 0xca)));
+                    }
+                    Marker::Sos => {
+                        let (components, progressive) = frame?;
+                        let count = *payload.first()?;
+                        if !(1..=JPEG_MAX_COMPONENTS).contains(&count) {
+                            return None;
+                        }
+                        let selectors_end = 1 + usize::from(count) * 2;
+                        let selectors = payload.get(1..selectors_end)?;
+                        let spectral = payload
+                            .get(selectors_end..selectors_end + 3)?
+                            .try_into()
+                            .ok()?;
+                        let mut seen = 0u8;
+                        for selector in selectors.as_chunks::<2>().0 {
+                            let index = components
+                                .as_chunks::<3>()
+                                .0
+                                .iter()
+                                .position(|component| component[0] == selector[0])?;
+                            let mask = 1 << index;
+                            if seen & mask != 0 {
+                                return None;
+                            }
+                            seen |= mask;
+                            if progressive {
+                                verify_progressive_scan(
+                                    &mut approximation[index],
+                                    spectral,
+                                    count,
+                                )?;
+                            }
+                            if !progressive || approximation[index][0].is_some() {
+                                initial_components |= 1 << index;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                rest = rest.get(length..)?;
+                in_scan = marker == Marker::Sos;
+            }
+        }
+    }
+}
+
+fn verify_progressive_scan(
+    coefficients: &mut [Option<u8>; 64],
+    [start, end, approximation]: [u8; 3],
+    components: u8,
+) -> Option<()> {
+    let high = approximation >> 4;
+    let low = approximation & 15;
+    if start > end || high > 13 || low > 13 || (high != 0 && high != low + 1) {
+        return None;
+    }
+    if (start == 0 && end != 0) || (start != 0 && (components != 1 || coefficients[0].is_none())) {
+        return None;
+    }
+    let band = coefficients.get_mut(usize::from(start)..=usize::from(end))?;
+    let previous = (high != 0).then_some(high);
+    if band.iter().any(|&value| value != previous) {
+        return None;
+    }
+    band.fill(Some(low));
+    Some(())
+}
+
+fn decode_jpeg(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<(image::DynamicImage, Option<image::DynamicImage>), StatusCode> {
+    use zune_jpeg::{
+        JpegDecoder,
+        zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions},
+    };
+
+    // Zune can synthesize entropy bits after a premature EOI even in strict
+    // mode. Require a complete scan decode through EOI before using its pixels.
+    // OxiArc stores full-resolution i32 coefficients even at 1/8 output
+    // scale. Each of the four supported components can occupy a full frame
+    // with up to 31 padding samples per axis (8 samples × a factor of 4).
+    const MAX_MCU_PADDING: u64 = 8 * 4 - 1;
+    let max_coefficient_bytes = (u64::from(width) + MAX_MCU_PADDING)
+        * (u64::from(height) + MAX_MCU_PADDING)
+        * u64::from(JPEG_MAX_COMPONENTS)
+        * size_of::<i32>() as u64;
+    let verification = oxiarc_jpeg::DecodeOptions {
+        limits: oxiarc_jpeg::DecodeLimits {
+            max_width: width,
+            max_height: height,
+            max_pixels: u64::from(width) * u64::from(height),
+            max_input_bytes: MAX_BYTES as u64,
+            max_output_bytes: MAX_DECODE_BYTES as u64,
+            max_components: JPEG_MAX_COMPONENTS,
+            max_coefficient_bytes,
+            ..oxiarc_jpeg::DecodeLimits::strict()
+        },
+        // At 1/8 scale the validator still entropy-decodes every MCU.
+        scale: oxiarc_jpeg::Scale::ONE_EIGHTH,
+        ..oxiarc_jpeg::DecodeOptions::strict()
+    };
+    let mut verifier = oxiarc_jpeg::Decoder::with_options(bytes, verification);
+    let scaled_pixels = verifier.decode().map_err(invalid)?;
+    // The strict scan verification already produces a downsampled image.
+    // Reuse it when it has enough pixels for the thumbnail at the same aspect ratio.
+    let preview =
+        verifier.info().and_then(|info| {
+            let (w, h) = (info.scaled_width, info.scaled_height);
+            if w.max(h) < THUMBNAIL_EDGE || (w, h) == (width, height) {
+                return None;
+            }
+            match info.pixel_format() {
+                oxiarc_jpeg::PixelFormat::L8 => image::GrayImage::from_raw(w, h, scaled_pixels)
+                    .map(image::DynamicImage::ImageLuma8),
+                oxiarc_jpeg::PixelFormat::Rgb8 => image::RgbImage::from_raw(w, h, scaled_pixels)
+                    .map(image::DynamicImage::ImageRgb8),
+                _ => None,
+            }
+        });
+    drop(verifier);
+
+    let options = DecoderOptions::default()
+        .set_strict_mode(true)
+        .set_max_width(width as usize)
+        .set_max_height(height as usize);
+    let bad = StatusCode::UNPROCESSABLE_ENTITY;
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    decoder.decode_headers().map_err(invalid)?;
+    if decoder.dimensions() != Some((width as usize, height as usize)) {
+        return Err(bad);
+    }
+    let color = match decoder.input_colorspace().ok_or(bad)? {
+        color @ (ColorSpace::Luma | ColorSpace::LumaA | ColorSpace::RGBA) => color,
+        _ => ColorSpace::RGB,
+    };
+    decoder.set_options(decoder.options().jpeg_set_out_colorspace(color));
+    let pixels = decoder.decode().map_err(invalid)?;
+    let decoded = match color {
+        ColorSpace::Luma => {
+            image::GrayImage::from_raw(width, height, pixels).map(image::DynamicImage::ImageLuma8)
+        }
+        ColorSpace::LumaA => image::GrayAlphaImage::from_raw(width, height, pixels)
+            .map(image::DynamicImage::ImageLumaA8),
+        ColorSpace::RGBA => {
+            image::RgbaImage::from_raw(width, height, pixels).map(image::DynamicImage::ImageRgba8)
+        }
+        _ => image::RgbImage::from_raw(width, height, pixels).map(image::DynamicImage::ImageRgb8),
+    }
+    .ok_or(bad)?;
+    Ok((decoded, preview))
+}
+
 /// Routes must be wrapped in the staff guard before mounting.
 pub fn admin_router(pool: PgPool) -> Router {
     Router::new()
@@ -162,7 +423,13 @@ fn configured_router_from(
         .layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT))
         .layer(axum::middleware::from_fn(headers)),
         lookup,
-    )
+    )?;
+    let routes = staff
+        .wrap(admin_router(pool))
+        .layer(axum::middleware::from_fn_with_state(staff, multipart_csrf))
+        .layer(DefaultBodyLimit::max(MAX_BYTES + 16384))
+        .layer(axum::middleware::from_fn(headers));
+    oteryn_admin::web::configured_host_boundary_from(routes, lookup)
 }
 
 async fn read_upload_body(body: Body, read_error: StatusCode) -> Result<Bytes, StatusCode> {
@@ -189,6 +456,7 @@ async fn multipart_csrf(mut request: Request, next: Next) -> Result<Response, St
         && request.uri().path() == "/admin/media"
         && !request.headers().contains_key("x-csrf-token")
     {
+        let started = Instant::now();
         let content_type = request
             .headers()
             .get(header::CONTENT_TYPE)
@@ -250,6 +518,7 @@ struct MediaPage {
     next: u64,
     previous: Option<u32>,
     more: bool,
+    next_label: String,
     lang: &'static str,
     query: String,
     messages: FluentBundle<FluentResource>,
@@ -305,6 +574,7 @@ async fn index(
     Extension(context): Extension<CheckContext>,
     Extension(auth): Extension<MutationAuthorization>,
     Extension(session): Extension<oteryn_web::session::BrowserSession>,
+    language: Option<Extension<Language>>,
     Query(options): Query<Options>,
 ) -> Result<Html<String>, StatusCode> {
     use askama::Template;
@@ -430,8 +700,15 @@ async fn upload(
     State(pool): State<PgPool>,
     Extension(context): Extension<CheckContext>,
     Extension(auth): Extension<MutationAuthorization>,
-    mut multipart: Multipart,
+    Query(options): Query<Options>,
+    headers: HeaderMap,
+    CheckedMultipart(mut multipart): CheckedMultipart,
 ) -> Result<Response, StatusCode> {
+    let bad = StatusCode::UNPROCESSABLE_ENTITY;
+    let mut upload_key = None;
+    for value in headers.get_all("idempotency-key") {
+        set_upload_key(&mut upload_key, value.to_str().map_err(invalid)?)?;
+    }
     let mut image = None;
     let mut alt = None;
     let mut lang = None;
@@ -445,7 +722,7 @@ async fn upload(
                 let mime = field.content_type().map(str::to_owned);
                 validate_upload_metadata(&name, mime.as_deref())?;
                 let bytes = field.bytes().await.map_err(invalid)?;
-                image = Some((name, bytes));
+                image = Some((name, declared_type, bytes));
             }
             Some("_csrf") => {
                 let _ = field.text().await.map_err(invalid)?;
@@ -503,6 +780,16 @@ async fn upload(
                 unavailable(e)
             }
         })?;
+    if let Some((key, fingerprint)) = &fingerprint
+        && let Some(previous) = upload_receipt(&mut *tx, context.account, *key).await?
+    {
+        if previous.as_slice() != fingerprint.as_slice() {
+            return Err(StatusCode::CONFLICT);
+        }
+        tx.commit().await.map_err(unavailable)?;
+        return Ok(media_redirect(&options));
+    }
+    let processed = processed.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let recent: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE actor=$1 AND action='editorial_media.uploaded' AND created_at > now()-interval '1 minute'").bind(context.account).fetch_one(&mut *tx).await.map_err(unavailable)?;
     if recent >= 10 {
         return Err(StatusCode::TOO_MANY_REQUESTS);
@@ -883,7 +1170,41 @@ async fn replace_in_news(
 mod media_tests;
 
 async fn headers(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let native_form = request.method() == axum::http::Method::POST
+        && request.uri().path() == "/admin/media"
+        && !request.headers().contains_key("x-csrf-token")
+        && request
+            .headers()
+            .get(header::ACCEPT)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|accept| accept.contains("text/html"));
+    let language = native_form.then(|| {
+        request
+            .extensions()
+            .get::<Language>()
+            .copied()
+            .unwrap_or_else(|| {
+                Query::<Options>::try_from_uri(request.uri())
+                    .unwrap_or(Query(Options::default()))
+                    .language()
+            })
+    });
     let mut response = next.run(request).await;
+    if let Some(language) = language
+        && let Some(body) = upload_error_page(response.status(), language)
+    {
+        let (mut parts, _) = response.into_parts();
+        parts.headers.remove(header::CONTENT_LENGTH);
+        parts.headers.insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        parts.headers.insert(
+            header::CONTENT_LANGUAGE,
+            header::HeaderValue::from_static(language.code()),
+        );
+        response = Response::from_parts(parts, axum::body::Body::from(body));
+    }
     for (name, value) in [
         ("cache-control", "private, no-store"),
         ("x-content-type-options", "nosniff"),

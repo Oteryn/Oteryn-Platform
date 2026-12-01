@@ -99,13 +99,27 @@ pub fn router(service: Credentials) -> Router {
         .ok()
         .into_iter()
         .collect();
+    if let Ok(host) = std::env::var("OTERYN_ADMIN_HOST")
+        && let Ok(authority) = host.parse::<axum::http::uri::Authority>()
+    {
+        sessions
+            .csrf
+            .trusted_origins
+            .push(format!("https://{authority}"));
+    }
     let limiter = RateLimiter::new(service.pool.clone());
     let mut routes = Router::new();
     for prefix in ["", "/pl", "/en"] {
         routes = routes
             .route(
                 &format!("{prefix}/password/change"),
-                get(show_password).post(change).put(change),
+                oteryn_web::html::get(show_password)
+                    .post(change)
+                    .put(change),
+            )
+            .route(
+                &format!("{prefix}/account/sudo"),
+                oteryn_web::html::get(show_sudo).post(sudo),
             )
             .route(&format!("{prefix}/account/sudo"), get(show_sudo).post(sudo))
             .route(&format!("{prefix}/account/security"), get(security_landing))
@@ -392,11 +406,26 @@ async fn change(
         Outcome::Unavailable => Err(StatusCode::SERVICE_UNAVAILABLE),
     }
 }
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SudoDestination {
+    #[default]
+    Security,
+    Export,
+    Roles,
+}
+
+#[derive(serde::Deserialize)]
+struct SudoQuery {
+    #[serde(default)]
+    return_to: SudoDestination,
+}
+
 async fn sudo(
+    Query(destination): Query<SudoQuery>,
     Extension(lang): Extension<Language>,
     State(service): State<Credentials>,
-    Extension(session): Extension<BrowserSession>,
-    Extension(limiter): Extension<RateLimiter>,
+    (Extension(session), Extension(limiter)): (Extension<BrowserSession>, Extension<RateLimiter>),
     oteryn_web::ratelimit::ClientSource(peer): oteryn_web::ratelimit::ClientSource,
     parts: axum::http::request::Parts,
     Form(input): Form<Input>,

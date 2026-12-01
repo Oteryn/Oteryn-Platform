@@ -70,3 +70,13 @@ revocation-sanction = Account restriction took effect
 revocation-staff-kick = Staff requested Game sign-out
 revocation-unavailable = This information is currently unavailable.
 revocation-kick-help = The portal records this request in the revocation stream.
+audit = Audit
+
+new-email = New email address
+request-email = Request email change
+email-help = The account owner must approve the request with their password and security proof. The new address must then be verified. The change takes effect after the seven-day waiting period.
+email-pending = An email change is awaiting owner approval, address verification, or the end of the waiting period.
+review-flag = Needs staff review
+save-flag = Save review flag
+save-status = Save account status
+support-reason = Support case

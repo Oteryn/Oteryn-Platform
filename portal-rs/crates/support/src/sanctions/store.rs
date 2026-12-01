@@ -7,6 +7,7 @@ use oteryn_admin::{
     rbac::{self, Authorizer, CheckContext, Permission},
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
@@ -259,13 +260,19 @@ impl Service {
             return Err(Error::Denied);
         }
         let row = sqlx::query(
-            "SELECT status,created_by,lock_version FROM sanctions WHERE id=$1 FOR UPDATE",
+            "SELECT status,created_by,lock_version,enforcement_profile FROM sanctions WHERE id=$1 FOR UPDATE",
         )
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
         // Revalidate the durable session and grant after the sanction-row wait.
         self.staff(&mut tx, context, request).await?;
+        if row
+            .try_get::<Option<String>, _>("enforcement_profile")?
+            .is_some()
+        {
+            return Err(Error::Denied);
+        }
         let current: i64 = row.try_get("lock_version")?;
         if current != version {
             return Err(Error::Conflict);
@@ -536,6 +543,22 @@ impl Service {
     }
 }
 
+#[derive(sqlx::FromRow)]
+struct StaffSanction {
+    status: String,
+    lock_version: i64,
+    account_id: Uuid,
+    category: String,
+    effective_at_ms: i64,
+    expires_at_ms: Option<i64>,
+    public_reason: String,
+    moderator_notes: Option<String>,
+}
+
+fn text_digest(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
 impl Service {
     /// Caller commits the decision, returned audit diff, notifications and any
     /// eligible game command together.
@@ -698,7 +721,12 @@ impl Service {
                     {
                         return Err(StaffError::Conflict);
                     }
-                    if version != 1 || status != "active" {
+                    if version != 1
+                        || status != "active"
+                        || !oteryn_admin::support::valid_sanction_duration(
+                            expires_at - effective_at,
+                        )
+                    {
                         return Err(StaffError::Invalid);
                     }
                     command.transition("absent")?;
@@ -771,6 +799,16 @@ impl Service {
                     &row.status
                 };
                 sqlx::query("UPDATE sanctions SET status=$2,lock_version=lock_version+1,updated_at=clock_timestamp() WHERE id=$1").bind(id).bind(next).execute(&mut **tx).await.map_err(|_|StaffError::Unavailable)?;
+                if let Some(command) = game_revoke {
+                    super::enforcement::publish_appeal_revoke(
+                        tx,
+                        actor,
+                        command,
+                        self.game_enforcement,
+                    )
+                    .await?;
+                    game_revoke_requested = true;
+                }
                 next.to_owned()
             }
             _ => return Err(StaffError::Invalid),
@@ -821,9 +859,25 @@ impl Service {
             Command::Appeal { appeal_status, .. } => Some(appeal_status.as_str()),
             _ => Some(workflow.as_ref().map_or("none", |w| w.0.as_str())),
         };
+        let (public_reason, moderator_notes): (String, Option<String>) =
+            sqlx::query_as("SELECT public_reason,moderator_notes FROM sanctions WHERE id=$1")
+                .bind(id)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(|_| StaffError::Unavailable)?;
         Ok((
             before,
-            json!({"status":next,"account_id":target,"category":category,"effective_at_ms":effective_at_ms,"expires_at_ms":expires_at_ms,"appeal_status":appeal_status,"lock_version":if current.is_none(){1}else{version+1+i64::from(matches!(command,Command::Appeal{..}))}}),
+            json!({
+                "status": next,
+                "account_id": target,
+                "category": category,
+                "effective_at_ms": effective_at_ms,
+                "expires_at_ms": expires_at_ms,
+                "appeal_status": appeal_status,
+                "lock_version": if current.is_none() { 1 } else { version+1+i64::from(matches!(command, Command::Appeal { .. })) },
+                "public_reason_sha256": text_digest(&public_reason),
+                "moderator_notes_sha256": moderator_notes.as_deref().map(text_digest),
+            }),
         ))
     }
 

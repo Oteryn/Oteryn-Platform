@@ -1,3 +1,4 @@
+{% macro role_reason(id) %}<div class="op-field"><label for="{{ id }}">{{ reason_label }}</label><select class="op-input" id="{{ id }}" name="reason"><option value=""></option><option value="role_assignment">{{ reason_assignment }}</option></select></div>{% endmacro %}
 <!doctype html>
 <html lang="{{ lang }}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ title }}</title><link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"></head>
 <body class="op-theme"><main class="op-panel op-stack"><h1>{{ title }}</h1><nav class="op-tabs" aria-label="{{ title }}">
@@ -81,6 +82,7 @@
 <input class="op-input" id="role-key" name="key" required maxlength="64">
 <label for="create-permissions">{% if lang == "pl" %}Uprawnienia (oddzielone spacjami){% else %}Permissions (separated by spaces){% endif %}</label>
 <textarea class="op-input" id="create-permissions" name="permissions"></textarea>
+{% call role_reason("create-reason") %}{% endcall %}
 <button class="op-button" name="action" value="create">{% if lang == "pl" %}Utwórz rolę{% else %}Create role{% endif %}</button>
 </form>
 <form method="post" action="/admin/roles" class="op-stack">
@@ -89,6 +91,7 @@
 <select class="op-input" id="edit-role" name="role" required>{% for (id,key) in roles %}<option value="{{ id }}">{{ key }}</option>{% endfor %}</select>
 <label for="edit-permissions">{% if lang == "pl" %}Nowy zestaw uprawnień (oddzielone spacjami){% else %}Replacement permissions (separated by spaces){% endif %}</label>
 <textarea class="op-input" id="edit-permissions" name="permissions"></textarea>
+{% call role_reason("edit-reason") %}{% endcall %}
 <button class="op-button" name="action" value="set-permissions">{% if lang == "pl" %}Zapisz uprawnienia{% else %}Save permissions{% endif %}</button>
 </form>
 </section>{% endif %}

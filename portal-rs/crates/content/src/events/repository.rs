@@ -223,6 +223,23 @@ impl Events {
         .await?
         .ok_or(Error::NotFound)
     }
+    pub(crate) async fn public_destination(
+        &self,
+        slug: &str,
+        preferred: &str,
+    ) -> Result<Option<(String, String)>, Error> {
+        Ok(sqlx::query_as(
+            "SELECT COALESCE(translated.locale, source.locale), COALESCE(translated.slug, source.slug)
+             FROM event_translations source JOIN events e ON e.id = source.event_id
+             LEFT JOIN event_translations translated ON translated.event_id = e.id AND translated.locale = $2
+             WHERE source.slug = $1 AND e.status = 'published' AND e.published_by IS NOT NULL
+             ORDER BY (source.locale = $2) DESC LIMIT 1",
+        )
+        .bind(slug)
+        .bind(preferred)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
     pub(crate) async fn digest(
         &self,
         locale: &str,

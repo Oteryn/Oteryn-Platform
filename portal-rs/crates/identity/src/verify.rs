@@ -5,6 +5,14 @@ use sqlx::{PgPool, Postgres, Transaction};
 pub fn token_hash(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }
+/// Generate an opaque one-use email credential.
+pub fn new_token() -> Result<String, sqlx::Error> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes)
+        .map_err(|_| sqlx::Error::Protocol("secure randomness unavailable".into()))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// Caller must hold the account lock when replacing an existing token.
 pub async fn issue(
     tx: &mut Transaction<'_, Postgres>,

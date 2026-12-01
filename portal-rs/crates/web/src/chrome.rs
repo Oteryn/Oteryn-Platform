@@ -1,8 +1,8 @@
 //! Read the existing browser session for presentation without adding a CSRF gate.
-use crate::session::SessionLayer;
+use crate::{Language, session::SessionLayer};
 use axum::{
     body::Body,
-    extract::{Request, State},
+    extract::{Query, Request, State},
     http::header,
     middleware::Next,
     response::Response,
@@ -15,6 +15,29 @@ pub struct Shell {
     pub registry: Registry,
     pub sessions: SessionLayer,
 }
+pub type StaffAccess = std::sync::Arc<
+    dyn Fn(sqlx::types::Uuid) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+        + Send
+        + Sync,
+>;
+
+#[derive(Clone)]
+pub struct StaffDashboard {
+    pub url: String,
+    pub allows: StaffAccess,
+}
+
+impl std::fmt::Debug for StaffDashboard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StaffDashboard").finish_non_exhaustive()
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct LocaleQuery {
+    lang: Option<String>,
+}
+
 /// CSP for portal HTML that only loads same-origin scripts and styles.
 pub const PORTAL_CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
@@ -130,10 +153,10 @@ pub async fn with_chrome(
                     replacement.headers_mut().insert(name, value.clone());
                 }
             }
-            for value in response.headers().get_all(header::SET_COOKIE) {
-                replacement
-                    .headers_mut()
-                    .append(header::SET_COOKIE, value.clone());
+            for name in [header::SET_COOKIE, header::CACHE_CONTROL, header::PRAGMA] {
+                for value in response.headers().get_all(&name) {
+                    replacement.headers_mut().append(&name, value.clone());
+                }
             }
             for (name, value) in [
                 ("content-security-policy", PORTAL_CONTENT_SECURITY_POLICY),
@@ -153,10 +176,7 @@ pub async fn with_chrome(
                     .entry(axum::http::HeaderName::from_static(name))
                     .or_insert(axum::http::HeaderValue::from_static(value));
             }
-            replacement.headers_mut().insert(
-                header::CACHE_CONTROL,
-                axum::http::HeaderValue::from_static("no-store"),
-            );
+            ensure_no_store(replacement.headers_mut());
             response = replacement;
         }
     }
@@ -708,6 +728,107 @@ mod response_tests {
         Ok(())
     }
 
+    #[test]
+    fn no_store_must_be_a_directive_not_quoted_text() {
+        for value in [
+            r#"private, ext="v,no-store,v""#,
+            r#"private, ext="escaped\",no-store,text""#,
+        ] {
+            assert!(!has_no_store(&header::HeaderValue::from_static(value)));
+        }
+        assert!(has_no_store(&header::HeaderValue::from_static(
+            r#"private, ext="v,no-store,v", NO-STORE"#
+        )));
+    }
+
+    #[tokio::test]
+    async fn unavailable_responses_preserve_cache_directives()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool =
+            sqlx::postgres::PgPoolOptions::new().connect_lazy("postgresql://localhost/unused")?;
+        let app = Router::new()
+            .route(
+                "/en/analytics/data",
+                get(|| async {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [
+                            (header::CACHE_CONTROL, "no-store, private"),
+                            (header::PRAGMA, "no-cache"),
+                        ],
+                    )
+                }),
+            )
+            .route(
+                "/en/private",
+                get(|| async {
+                    let mut headers = axum::http::HeaderMap::new();
+                    for value in ["private", "max-age=0"] {
+                        headers.append(
+                            header::CACHE_CONTROL,
+                            header::HeaderValue::from_static(value),
+                        );
+                    }
+                    (StatusCode::SERVICE_UNAVAILABLE, headers)
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                Shell {
+                    registry: Registry::default(),
+                    sessions: SessionLayer::new(pool),
+                },
+                middleware,
+            ));
+        for accept in ["text/html", "application/json"] {
+            for (path, expected) in [
+                ("/en/analytics/data", &["no-store, private"][..]),
+                ("/en/private", &["private", "max-age=0", "no-store"][..]),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::get(path)
+                            .header(header::ACCEPT, accept)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let actual = response
+                    .headers()
+                    .get_all(header::CACHE_CONTROL)
+                    .iter()
+                    .map(|value| value.to_str())
+                    .collect::<Result<Vec<_>, _>>()?;
+                assert_eq!(actual, expected);
+                if path == "/en/analytics/data" {
+                    assert_eq!(response.headers()[header::PRAGMA], "no-cache");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn existing_no_store_is_not_duplicated() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.append(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("private"),
+        );
+        headers.append(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-cache, No-Store"),
+        );
+        super::ensure_no_store(&mut headers);
+        assert_eq!(
+            headers
+                .get_all(header::CACHE_CONTROL)
+                .iter()
+                .collect::<Vec<_>>(),
+            ["private", "no-cache, No-Store"],
+        );
+    }
+
     #[tokio::test]
     async fn public_refusals_are_documents_and_api_statuses_stay_intact()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -717,16 +838,21 @@ mod response_tests {
             .route(
                 "/{lang}/cold",
                 get(|| async {
-                    (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        [
-                            (header::RETRY_AFTER, "17"),
-                            (header::STRICT_TRANSPORT_SECURITY, "max-age=7"),
-                            (header::REFERRER_POLICY, "no-referrer"),
-                            (header::SET_COOKIE, "probe=value; Secure; HttpOnly"),
-                        ],
-                        "",
-                    )
+                    let mut headers = axum::http::HeaderMap::new();
+                    for (name, value) in [
+                        (header::RETRY_AFTER, "17"),
+                        (header::CACHE_CONTROL, "private, no-cache"),
+                        (
+                            header::CACHE_CONTROL,
+                            r#"extension="a,no-store,b", max-age=0"#,
+                        ),
+                        (header::STRICT_TRANSPORT_SECURITY, "max-age=7"),
+                        (header::REFERRER_POLICY, "no-referrer"),
+                        (header::SET_COOKIE, "probe=value; Secure; HttpOnly"),
+                    ] {
+                        headers.append(name, axum::http::HeaderValue::from_static(value));
+                    }
+                    (StatusCode::SERVICE_UNAVAILABLE, headers, "")
                 }),
             )
             .route("/api/refused", get(|| async { StatusCode::FORBIDDEN }))
@@ -742,6 +868,32 @@ mod response_tests {
                 },
                 middleware,
             ));
+        for method in ["GET", "HEAD"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri("/en/cold")
+                        .header(header::ACCEPT, "application/json")
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                response
+                    .headers()
+                    .get_all(header::CACHE_CONTROL)
+                    .iter()
+                    .collect::<Vec<_>>(),
+                [
+                    "private, no-cache",
+                    r#"extension="a,no-store,b", max-age=0"#,
+                    "no-store"
+                ],
+            );
+            assert_eq!(response.headers()[header::RETRY_AFTER], "17");
+        }
         for lang in ["pl", "en"] {
             let response = app
                 .clone()
@@ -757,7 +909,18 @@ mod response_tests {
                     .to_str()?
                     .starts_with("text/html")
             );
-            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            assert_eq!(
+                response
+                    .headers()
+                    .get_all(header::CACHE_CONTROL)
+                    .iter()
+                    .collect::<Vec<_>>(),
+                [
+                    "private, no-cache",
+                    r#"extension="a,no-store,b", max-age=0"#,
+                    "no-store"
+                ],
+            );
             assert_eq!(
                 response.headers()[header::X_CONTENT_TYPE_OPTIONS],
                 "nosniff"
@@ -817,4 +980,38 @@ mod response_tests {
         assert!(!response.headers().contains_key(header::CONTENT_TYPE));
         Ok(())
     }
+}
+
+pub(crate) fn ensure_no_store(headers: &mut axum::http::HeaderMap) {
+    let no_store = headers
+        .get_all(header::CACHE_CONTROL)
+        .iter()
+        .any(has_no_store);
+    if !no_store {
+        headers.append(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        );
+    }
+}
+
+fn has_no_store(value: &header::HeaderValue) -> bool {
+    let mut quoted = false;
+    let mut escaped = false;
+    value
+        .as_bytes()
+        .split(|byte| {
+            if escaped {
+                escaped = false;
+                return false;
+            }
+            match byte {
+                b'"' => quoted = !quoted,
+                b'\\' if quoted => escaped = true,
+                b',' if !quoted => return true,
+                _ => {}
+            }
+            false
+        })
+        .any(|directive| directive.trim_ascii().eq_ignore_ascii_case(b"no-store"))
 }

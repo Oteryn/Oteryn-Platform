@@ -26,6 +26,9 @@
 <li><a href="{{ link.url }}">{{ link.label }}</a></li>
 {% endfor %}
 </ul>
+<h3>{{ self.label("panel-characters-services") }}</h3>
+<p>{{ self.label("panel-characters-updated") }} <span>{{ updated }}</span></p>
+<dl>{% for action in lifecycle %}<dt>{{ action }}</dt><dd>{{ unavailable }}</dd>{% endfor %}</dl>
 </section>
 {% endif %}
 <section class="op-stack" aria-labelledby="characters">

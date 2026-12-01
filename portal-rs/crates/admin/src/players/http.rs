@@ -1,6 +1,7 @@
 //! SSR routes; always wrapped in the existing staff host/session/CSRF/MFA guard.
 use super::*;
 use crate::web::{self, PanelConfig, PortalIdentity, StaffSession};
+use crate::{rbac::MutationAuthorization, staff_actions};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
@@ -36,7 +37,7 @@ pub(crate) fn configured_router_from(
         return Ok(Router::new());
     }
     let characters_enabled = flags.characters;
-    let routes = routes(Players::new(
+    let mut players = Players::new(
         pool.clone(),
         flags,
         PortalIdentity::configured_from(pool.clone(), lookup),
@@ -48,10 +49,15 @@ pub(crate) fn configured_router_from(
                 lookup,
             )),
         },
-    ));
+    );
+    players.edits = edits::Settings::configured(pool.clone(), lookup);
+    let routes = routes(players);
     // Every handler checks its own permission; the guard admits any staff member
     // so a kick-only moderator reaches the kick view.
-    web::configured_guard_from(routes, pool, Permission::Access, lookup)
+    Ok(
+        web::configured_guard_from(routes, pool, Permission::Access, lookup)?
+            .layer(Extension(oteryn_web::csrf::LocalizedRefusal)),
+    )
 }
 pub fn router<A, I, S>(
     pool: PgPool,
@@ -68,6 +74,7 @@ where
 {
     let routes = routes(Players::new(pool.clone(), flags, staff.clone(), accounts));
     web::guarded(routes, pool, panel, identity, staff, Permission::Access)
+        .layer(Extension(oteryn_web::csrf::LocalizedRefusal))
 }
 fn routes<A: AccountStateReader + 'static, I: Accounts>(players: Players<A, I>) -> Router {
     Router::new()
@@ -107,6 +114,7 @@ struct Action {
     action: String,
     #[serde(default)]
     body: String,
+    submission: Option<Uuid>,
     #[serde(default)]
     reason: String,
     evidence: Option<Uuid>,
@@ -142,6 +150,8 @@ struct Page {
     characters_unavailable: bool,
     csrf: String,
     add_note: String,
+    note_submission: Uuid,
+    support_reason: String,
     logout: String,
     reason: String,
     reset: String,
@@ -242,6 +252,8 @@ impl Page {
             characters_unavailable: false,
             csrf: String::new(),
             add_note: text(lang, "add-note"),
+            note_submission: Uuid::now_v7(),
+            support_reason: text(lang, "support-reason"),
             logout: text(lang, "logout"),
             reason: text(lang, "reason"),
             reset: text(lang, "reset"),
@@ -417,9 +429,26 @@ async fn detail<A: AccountStateReader, I: Accounts>(
     }
     Ok(oteryn_web::render(&page))
 }
+async fn can_edit<A: AccountStateReader, I: Accounts>(
+    players: &Players<A, I>,
+    actor: CheckContext,
+    field: edits::Field,
+) -> Result<bool, Error> {
+    match players.check(actor, field.permission()).await {
+        Ok(()) => Ok(true),
+        Err(Error::Denied | Error::Authorization(crate::rbac::Error::Denied)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 async fn change<A: AccountStateReader, I: Accounts>(
     State(s): State<Arc<Players<A, I>>>,
     Extension(context): Extension<CheckContext>,
+    Extension(authority): Extension<MutationAuthorization>,
+    (csrf, chrome): (
+        Option<Extension<oteryn_web::csrf::Verified>>,
+        Option<Extension<oteryn_ui::Chrome>>,
+    ),
     Path(id): Path<Uuid>,
     headers: HeaderMap,
     Form(form): Form<Action>,
@@ -453,7 +482,6 @@ async fn change<A: AccountStateReader, I: Accounts>(
         return Ok(Redirect::to(&location).into_response());
     }
     match form.action.as_str() {
-        "note" => s.note(context, id, &form.body).await?,
         "logout" => s.logout_all(context, id, &form.reason).await?,
         "kick" => {
             s.kick(context, id, &form.reason).await?;

@@ -4,7 +4,7 @@ use crate::web::{self, PanelConfig, StaffSession};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
-    extract::{Path, Query, State},
+    extract::{Path, Query, State, rejection::QueryRejection},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Redirect, Response},
     routing::get,
@@ -57,10 +57,30 @@ struct MessagePaging {
 #[derive(Deserialize)]
 struct Input {
     lock_version: i64,
+    reason: Option<String>,
     #[serde(rename = "_csrf", default)]
     _csrf: Option<String>,
     #[serde(flatten)]
     command: Command,
+}
+
+impl Input {
+    fn reason(&self) -> Result<&str, Error> {
+        let (reason, max) = match &self.command {
+            Command::Moderate {
+                moderator_notes, ..
+            } => (moderator_notes.as_str(), 8000),
+            Command::ApplySanction { public_reason, .. }
+            | Command::RevokeSanction { public_reason }
+            | Command::Sanction { public_reason, .. } => (public_reason.as_str(), 4000),
+            _ => (self.reason.as_deref().unwrap_or_default(), 500),
+        };
+        if super::text(reason, max, true) {
+            Ok(reason)
+        } else {
+            Err(Error::Invalid)
+        }
+    }
 }
 
 pub fn configured_router<B: Backend>(
@@ -98,7 +118,7 @@ pub fn configured_router_from<B: Backend>(
         routes = routes.merge(web::configured_guard_from(
             area_routes(area, state, character_enabled),
             pool.clone(),
-            area.permission(),
+            area.permissions(),
             lookup,
         )?);
     }
@@ -127,7 +147,7 @@ pub fn router<I: StaffSession, A: AccountStateReader + Clone + 'static, B: Backe
             config.clone(),
             identity.clone(),
             accounts.clone(),
-            area.permission(),
+            area.permissions(),
         ));
     }
     routes
@@ -135,7 +155,7 @@ pub fn router<I: StaffSession, A: AccountStateReader + Clone + 'static, B: Backe
 fn base(area: Area) -> &'static str {
     match area {
         Area::Tickets => "/admin/support/tickets",
-        Area::Reports => "/admin/moderation/reports",
+        Area::Reports => REPORTS_PATH,
         Area::Enforcement => "/admin/moderation/enforcement",
     }
 }
@@ -155,8 +175,12 @@ fn area_routes<A: AccountStateReader + 'static, B: Backend>(
     } else {
         routes
     };
+    let routes = if area == Area::Tickets {
+        routes.route(base(area), get(ticket_queue::<A, B>))
+    } else {
+        routes.route(base(area), get(list::<A, B>))
+    };
     routes
-        .route(base(area), get(list::<A, B>))
         .route(
             &format!("{}/{{id}}", base(area)),
             get(show::<A, B>).post(change::<A, B>),
@@ -187,15 +211,22 @@ fn valid_record(area: Area, record: &Record) -> bool {
             ),
         }
 }
-fn status(error: Error) -> Response {
-    match error {
+fn status(error: Error, lang: &str) -> Response {
+    let code = match error {
         Error::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         Error::Denied => StatusCode::FORBIDDEN,
         Error::NotFound => StatusCode::NOT_FOUND,
         Error::Invalid => StatusCode::UNPROCESSABLE_ENTITY,
         Error::Conflict => StatusCode::CONFLICT,
-    }
-    .into_response()
+    };
+    let key = match error {
+        Error::Unavailable => "error-unavailable",
+        Error::Denied => "error-denied",
+        Error::NotFound => "error-not-found",
+        Error::Invalid => "error-invalid",
+        Error::Conflict => "error-conflict",
+    };
+    (code, text(lang, key)).into_response()
 }
 fn language(headers: &HeaderMap) -> &'static str {
     if headers
@@ -230,39 +261,117 @@ pub(crate) fn text(lang: &str, key: &str) -> String {
         .map(|p| bundle.format_pattern(p, None, &mut vec![]).into_owned())
         .unwrap_or_default()
 }
-fn escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
-fn shell(lang: &str, body: String) -> Response {
-    axum::response::Html(format!("<!doctype html><html lang=\"{lang}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"><title>{}</title><body class=\"op-theme\"><main class=\"op-stack\"><h1>{}</h1>{body}</main></body></html>",text(lang,"title"),text(lang,"title"))).into_response()
-}
 async fn list<A: AccountStateReader, B: Backend>(
     State(s): State<Arc<Panel<A, B>>>,
     Extension(area): Extension<Area>,
     Query(paging): Query<Paging>,
     headers: HeaderMap,
 ) -> Response {
-    let page = paging.page.unwrap_or(1);
-    if page == 0 || page > MAX_PAGE {
-        return status(Error::Invalid);
+    queue(
+        &s.backend,
+        area,
+        paging,
+        TicketFilter::default(),
+        language(&headers),
+    )
+    .await
+}
+async fn ticket_queue<A: AccountStateReader, B: Backend>(
+    State(s): State<Arc<Panel<A, B>>>,
+    paging: Result<Query<Paging>, QueryRejection>,
+    filter: Result<Query<TicketFilter>, QueryRejection>,
+    headers: HeaderMap,
+) -> Response {
+    let lang = language(&headers);
+    let (Ok(Query(paging)), Ok(Query(filter))) = (paging, filter) else {
+        return QueuePage {
+            lang,
+            title: text(lang, "title"),
+            error: Some(text(lang, "error-queue-query")),
+            queue: None,
+        }
+        .response(StatusCode::BAD_REQUEST);
+    };
+    queue(&s.backend, Area::Tickets, paging, filter, lang).await
+}
+
+#[derive(Template)]
+#[template(path = "support_queue.html")]
+struct QueuePage<'a> {
+    lang: &'a str,
+    title: String,
+    error: Option<String>,
+    queue: Option<Queue>,
+}
+
+impl QueuePage<'_> {
+    fn response(&self, status: StatusCode) -> Response {
+        match self.render() {
+            Ok(html) => (status, axum::response::Html(html)).into_response(),
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
     }
-    let records = match s.backend.list(area, page).await {
+}
+
+struct Queue {
+    heading: String,
+    base: &'static str,
+    filters: Option<QueueFilters>,
+    all: String,
+    filter: String,
+    previous: Option<String>,
+    previous_label: String,
+    next: Option<String>,
+    next_label: String,
+    enforcement: bool,
+    create: String,
+    rows: Vec<QueueRow>,
+}
+
+struct QueueRow {
+    id: Uuid,
+    title: String,
+    status: String,
+}
+
+struct QueueFilter {
+    label: String,
+    choices: Vec<QueueChoice>,
+}
+
+struct QueueFilters {
+    status: QueueFilter,
+    category: QueueFilter,
+}
+
+struct QueueChoice {
+    value: &'static str,
+    label: String,
+    selected: bool,
+}
+
+async fn queue<B: Backend>(
+    backend: &B,
+    area: Area,
+    paging: Paging,
+    filter: TicketFilter,
+    lang: &str,
+) -> Response {
+    let page = paging.page.unwrap_or(1);
+    if page == 0 || page > MAX_PAGE || !filter.valid() {
+        return status(Error::Invalid, lang);
+    }
+    let records = match backend.list_filtered(area, page, &filter).await {
         Ok(v) => v,
-        Err(e) => return status(e),
+        Err(e) => return status(e, lang),
     };
     if records.len() > 30 || records.iter().any(|record| !valid_record(area, record)) {
-        return status(Error::Unavailable);
+        return status(Error::Unavailable, lang);
     }
-    let lang = language(&headers);
     let has_next = if records.len() == 30 && page < MAX_PAGE {
-        match s.backend.list(area, page + 1).await {
+        match backend.list_filtered(area, page + 1, &filter).await {
             Ok(rows) => !rows.is_empty(),
-            Err(e) => return status(e),
+            Err(e) => return status(e, lang),
         }
     } else {
         false
@@ -402,8 +511,9 @@ async fn show<A: AccountStateReader, B: Backend>(
     Query(paging): Query<MessagePaging>,
     headers: HeaderMap,
 ) -> Response {
+    let lang = language(&headers);
     if id.is_nil() {
-        return status(Error::Invalid);
+        return status(Error::Invalid, lang);
     }
     let loaded = if area == Area::Enforcement {
         s.backend.load_enforcement(id, paging.after).await
@@ -415,7 +525,7 @@ async fn show<A: AccountStateReader, B: Backend>(
     };
     let (mut record, character) = match loaded {
         Ok(v) => v,
-        Err(e) => return status(e),
+        Err(e) => return status(e, lang),
     };
     if record.id != id
         || !valid_record(area, &record)
@@ -464,10 +574,11 @@ async fn create_page<A: AccountStateReader, B: Backend>(
     Extension(config): Extension<AreaConfig>,
     headers: HeaderMap,
 ) -> Response {
+    let lang = language(&headers);
     let record = Record {
         id: Uuid::now_v7(),
         version: 1,
-        title: text(language(&headers), "create"),
+        title: text(lang, "create"),
         status: "active".into(),
         appeal_status: None,
         messages: vec![],
@@ -489,9 +600,20 @@ async fn create_page<A: AccountStateReader, B: Backend>(
     )
     .await
 }
+
+enum RecordForm {
+    CreateSanction,
+    Detail {
+        can_verify: bool,
+        can_link: bool,
+        can_open_tickets: bool,
+    },
+}
+
 async fn render_record(
     area: Area,
     record: Record,
+    details: Details,
     session: BrowserSession,
     headers: HeaderMap,
     view: RecordView,
@@ -505,7 +627,7 @@ async fn render_record(
     } = view;
     let csrf = match session.csrf_token().await {
         Ok(v) => v,
-        Err(_) => return status(Error::Unavailable),
+        Err(_) => return status(Error::Unavailable, lang),
     };
     let lang = language(&headers);
     let mut body = format!("<h2>{}</h2>", escape(&record.title));
@@ -584,11 +706,11 @@ async fn render_record(
                 .map_or_else(String::new, |id| format!(" id=\"message-{id}\"")),
             text(
                 lang,
-                if message.internal {
-                    "internal"
-                } else {
-                    "public"
-                }
+                match (area, message.internal) {
+                    (_, true) => "internal",
+                    (Area::Reports, false) => "report-evidence",
+                    _ => "public",
+                },
             ),
             escape(&message.body)
         ));
@@ -850,8 +972,16 @@ async fn change<A: AccountStateReader, B: Backend>(
     Path(id): Path<Uuid>,
     Form(input): Form<Input>,
 ) -> Response {
+    let lang = language(&headers);
+    let Ok(Path(id)) = id else {
+        return (StatusCode::BAD_REQUEST, text(lang, "error-invalid")).into_response();
+    };
+    let input = match input {
+        Ok(Form(input)) => input,
+        Err(error) => return (error.status(), text(lang, "error-invalid")).into_response(),
+    };
     if input.command.area() != area {
-        return status(Error::Invalid);
+        return status(Error::Invalid, lang);
     }
     if !character_enabled && matches!(input.command, Command::CharacterSanction { .. }) {
         return status(Error::NotFound);
@@ -869,9 +999,9 @@ async fn change<A: AccountStateReader, B: Backend>(
         &s.auth,
         &s.backend,
         context,
-        id,
-        input.lock_version,
+        (id, input.lock_version),
         &input.command,
+        Some(reason),
     )
     .await
     {
@@ -942,7 +1072,16 @@ mod tests {
     fn localized_labels_and_escaping() {
         assert_eq!(text("en", "internal"), "Internal staff note");
         assert_eq!(text("pl", "internal"), "Wewnętrzna notatka zespołu");
-        assert!(!escape("<script>\"&").contains('<'));
+        let html = QueuePage {
+            lang: "en",
+            title: "Support".into(),
+            error: Some("<script>\"&".into()),
+            queue: None,
+        }
+        .render()
+        .unwrap();
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("&#60;script&#62;&#34;&#38;"));
     }
 }
 

@@ -70,3 +70,13 @@ revocation-sanction = Ograniczenie konta weszło w życie
 revocation-staff-kick = Obsługa zleciła wylogowanie z gry
 revocation-unavailable = Te informacje są obecnie niedostępne.
 revocation-kick-help = Portal zapisuje to zlecenie w strumieniu unieważnień.
+audit = Audyt
+
+new-email = Nowy adres e-mail
+request-email = Zleć zmianę adresu e-mail
+email-help = Właściciel konta musi zatwierdzić zmianę hasłem i kodem 2FA lub kluczem odzyskiwania. Następnie należy potwierdzić nowy adres. Zmiana nastąpi po siedmiodniowym okresie oczekiwania.
+email-pending = Zmiana adresu czeka na zgodę właściciela, potwierdzenie adresu lub koniec okresu oczekiwania.
+review-flag = Wymaga sprawdzenia przez zespół
+save-flag = Zapisz oznaczenie
+save-status = Zapisz status konta
+support-reason = Sprawa zgłoszona do pomocy

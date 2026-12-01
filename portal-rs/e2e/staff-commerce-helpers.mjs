@@ -1,5 +1,4 @@
 import crypto from "node:crypto";
-import path from 'node:path';
 import {expect} from '@playwright/test';
 import {submit} from './helpers.mjs';
 import {staffState} from './staff-rbac-helpers.mjs';

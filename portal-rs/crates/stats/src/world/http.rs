@@ -238,7 +238,9 @@ async fn page(
     State(state): State<World>,
     OriginalUri(uri): OriginalUri,
     RawQuery(raw): RawQuery,
+    headers: axum::http::HeaderMap,
 ) -> Response {
+    let en = oteryn_ui::browser_language(uri.path(), &headers) == "en";
     let response = async {
         if !state.config.enabled {
             return StatusCode::NOT_FOUND.into_response();

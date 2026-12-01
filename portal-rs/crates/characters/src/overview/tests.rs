@@ -457,6 +457,7 @@ async fn audit_a210_postgres_overview_main_selection_and_removed_ownership()
         include_str!("../../../../migrations/20261105220202_t04_login_guard.sql"),
         include_str!("../../../../migrations/20261105220225_t09b_account_terminations.sql"),
         include_str!("../../../../migrations/20261105160001_t22_character_commands.sql"),
+        include_str!("../../../../migrations/20261105160020_t23_restore_reconciliation.sql"),
         include_str!("../../../../migrations/20261105145653_t18_account_characters.sql"),
         include_str!("../../../../migrations/20261105231104_t45_profile_preferences.sql"),
         include_str!("../../../../migrations/20261105220226_t09c_privacy.sql"),
@@ -475,7 +476,9 @@ async fn audit_a210_postgres_overview_main_selection_and_removed_ownership()
     }
     sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority='oteryn:character-authority:primary',complete_through=1000,observed_at=1000 WHERE id=1").execute(&pool).await?;
     for (id, name) in [(one, "Aldric"), (two, "Belric")] {
-        sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,$4,'AVAILABLE')").bind(account).bind(id).bind(Uuid::now_v7()).bind(name).execute(&pool).await?;
+        let world = Uuid::now_v7();
+        seed_creation(&pool, account, id, world).await?;
+        sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,$4,'AVAILABLE')").bind(account).bind(id).bind(world).bind(name).execute(&pool).await?;
     }
     sqlx::query("UPDATE accounts SET email_verified_at=now()")
         .execute(&pool)

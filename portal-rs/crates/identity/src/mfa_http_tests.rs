@@ -74,7 +74,7 @@ async fn browser_flow(
         .ok_or("confirm")?;
     let mut layer = SessionLayer::new(db.pool.clone());
     layer.csrf.trusted_origins = vec!["https://portal.example.test".into()];
-    let app = compose(Router::new(), db.pool.clone(), mfa.clone(), layer);
+    let app = compose(Router::new(), db.pool.clone(), mfa.clone(), layer, false);
     let response = app
         .clone()
         .oneshot(
@@ -299,17 +299,32 @@ async fn browser_flow(
             .fetch_one(&db.pool)
             .await?;
     let device = mfa.devices(id).await?.pop().ok_or("remembered device")?;
-    let response = app
-        .clone()
-        .oneshot(
-            axum::http::Request::post("/en/mfa/devices")
-                .header(header::COOKIE, authenticated_cookie)
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .extension(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>()?))
-                .body(axum::body::Body::from(format!(
-                    "_csrf={authenticated_csrf}&device={device}"
-                )))?,
-        )
+    let remove_request = || -> Result<_, Box<dyn std::error::Error>> {
+        Ok(axum::http::Request::post("/en/mfa/devices")
+            .header(header::COOKIE, authenticated_cookie)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .extension(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>()?))
+            .body(axum::body::Body::from(format!(
+                "_csrf={authenticated_csrf}&device={device}"
+            )))?)
+    };
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse_browser_reissue() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'test refusal of browser reissue'; END $$;
+         CREATE TRIGGER refuse_browser_reissue BEFORE UPDATE OF id_hash ON web_sessions
+         FOR EACH ROW WHEN (OLD.id_hash IS DISTINCT FROM NEW.id_hash)
+         EXECUTE FUNCTION refuse_browser_reissue();",
+    )
+    .execute(&db.pool)
+    .await?;
+    let failed = app.clone().oneshot(remove_request()?).await?;
+    assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        mfa.devices(id).await?.as_slice(),
+        std::slice::from_ref(&device)
+    );
+    sqlx::query("DROP TRIGGER refuse_browser_reissue ON web_sessions")
+        .execute(&db.pool)
         .await?;
     assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(
@@ -357,6 +372,7 @@ async fn postgres_mfa_limits_and_missing_transport() -> Result<(), Box<dyn std::
         return Ok(());
     };
     let context = Context {
+        native_enabled: false,
         mfa: Mfa::new(db.pool.clone(), [7; 32]),
         limiter: RateLimiter::new(db.pool.clone()),
     };
@@ -427,6 +443,7 @@ async fn mfa_composition_preserves_unrelated_response_policy()
         pool.clone(),
         Mfa::new(pool.clone(), [7; 32]),
         SessionLayer::new(pool),
+        false,
     );
     let response = app
         .oneshot(
@@ -459,6 +476,7 @@ async fn postgres_password_browser_rotation_releases_account_lock()
         db.pool.clone(),
         Mfa::new(db.pool.clone(), [7; 32]),
         SessionLayer::new(db.pool.clone()),
+        false,
     );
     let response = app
         .clone()
@@ -550,6 +568,7 @@ async fn postgres_mfa_http_refusal_records_only_the_session_account()
         db.pool.clone(),
         Mfa::new(db.pool.clone(), [7; 32]),
         SessionLayer::new(db.pool.clone()),
+        false,
     );
     let post = || {
         axum::http::Request::post("/en/mfa/devices")
@@ -606,7 +625,7 @@ async fn r9_admin_origin_login_reaches_challenge() -> Result<(), Box<dyn std::er
             .env("OTERYN_ACCOUNT_LOGIN", "true")
             .env("OTERYN_ACCOUNT_PASSKEYS", "true")
             .env("OTERYN_ADMIN_PANEL", "true")
-            .env("OTERYN_ADMIN_HOST", "admin.example.test")
+            .env("OTERYN_ADMIN_HOST", "admin.example.test:443")
             .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test")
             .env("OTERYN_MFA_KEY", "07".repeat(32))
             .status()?;
@@ -616,7 +635,7 @@ async fn r9_admin_origin_login_reaches_challenge() -> Result<(), Box<dyn std::er
     let db = database::Database::open()
         .await?
         .ok_or("PostgreSQL required")?;
-    let app = oteryn_web::register::configured(configured(Router::new(), db.pool.clone())?);
+    let app = oteryn_web::register::configured(configured(Router::new(), db.pool.clone(), None)?);
     let mfa = Mfa::new(db.pool.clone(), [7; 32]);
     let id:uuid::Uuid=sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES('browser@example.test',$1,'active','en',now()) RETURNING id").bind(oteryn_identity::password::hash("test password")?).fetch_one(&db.pool).await?;
     let enrollment = mfa.enroll(id, "test password").await?.ok_or("enrollment")?;
@@ -721,6 +740,7 @@ async fn authenticated_challenge_routes_redirect_home() -> Result<(), Box<dyn st
         db.pool.clone(),
         Mfa::new(db.pool.clone(), [7; 32]),
         SessionLayer::new(db.pool.clone()),
+        false,
     );
     for (method, path) in [
         ("GET", "challenge"),

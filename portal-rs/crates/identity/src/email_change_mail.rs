@@ -132,9 +132,26 @@ impl Worker {
             .begin()
             .await
             .map_err(|_| "email delivery unavailable".to_owned())?;
-        let row:Option<(Uuid,String,String,String)>=sqlx::query_as("SELECT m.id,m.recipient,m.subject,m.body FROM account_email_change_mail m JOIN account_email_changes c ON c.id=m.change_id WHERE m.delivered_at IS NULL AND m.next_attempt_at<=clock_timestamp() AND c.revert_until>now() AND c.cancelled_at IS NULL AND c.reverted_at IS NULL ORDER BY m.created_at,m.id LIMIT 1 FOR UPDATE OF m SKIP LOCKED").fetch_optional(&mut *tx).await.map_err(|_|"email delivery unavailable".to_owned())?;
-        let Some((id, recipient, subject, text)) = row else {
+        let row: Option<(Uuid, String, String, String, bool)> = sqlx::query_as(
+            "SELECT m.id,m.recipient,m.subject,m.body,
+                    c.initiated_by_staff AND c.owner_approved_at IS NULL
+             FROM account_email_change_mail m JOIN account_email_changes c ON c.id=m.change_id
+             WHERE m.delivered_at IS NULL AND m.next_attempt_at<=clock_timestamp()
+               AND c.revert_until>now() AND c.cancelled_at IS NULL AND c.reverted_at IS NULL
+               AND (NOT c.initiated_by_staff OR c.owner_approved_at IS NOT NULL
+                    OR (c.expires_at>clock_timestamp() AND m.recipient=c.old_email))
+             ORDER BY m.created_at,m.id LIMIT 1 FOR UPDATE OF m SKIP LOCKED",
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| "email delivery unavailable".to_owned())?;
+        let Some((id, recipient, subject, text, owner_proposal)) = row else {
             return Ok(false);
+        };
+        let link_origin: fn(&str) -> Option<&str> = if owner_proposal {
+            owner_notice_origin
+        } else {
+            link_origin
         };
         if Instant::now() >= last_send {
             return Ok(false);
@@ -198,8 +215,44 @@ impl Worker {
         Ok(true)
     }
 }
+fn owner_notice_origin(link: &str) -> Option<&str> {
+    for suffix in ["/pl/account/security/email", "/en/account/security/email"] {
+        if let Some(origin) = link.strip_suffix(suffix) {
+            let authority = origin.strip_prefix("https://")?;
+            if !authority.contains('@') && authority.parse::<axum::http::uri::Authority>().is_ok() {
+                return Some(origin);
+            }
+        }
+    }
+    None
+}
+
 impl oteryn_db::outbox::Cleanup for Worker {
     fn clean(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
         Box::pin(self.tick())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{link_origin, owner_notice_origin};
+
+    #[test]
+    fn owner_notice_links_are_localized_settings_routes_without_tokens() {
+        let origin = "https://portal.example.invalid";
+        for lang in ["pl", "en"] {
+            let url = format!("{origin}/{lang}/account/security/email");
+            assert_eq!(owner_notice_origin(&url), Some(origin));
+            assert_eq!(link_origin(&url), None);
+        }
+        for invalid in [
+            "http://portal.example.invalid/en/account/security/email",
+            "https://user@portal.example.invalid/en/account/security/email",
+            "https://portal.example.invalid/en/account/security/email?return_to=roles",
+            "https://portal.example.invalid/en/account/security/email#confirmation",
+            "https://portal.example.invalid/de/account/security/email",
+        ] {
+            assert_eq!(owner_notice_origin(invalid), None);
+        }
     }
 }

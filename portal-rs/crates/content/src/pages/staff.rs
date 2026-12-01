@@ -781,7 +781,7 @@ async fn save_page(
     let before: Option<serde_json::Value> = sqlx::query_scalar(
         "SELECT to_jsonb(e) FROM editorial_pages e WHERE page_id=$1 AND locale=$2",
     )
-    .bind(id)
+    .bind(slug)
     .bind(locale)
     .fetch_optional(&mut *tx)
     .await?;
@@ -825,10 +825,16 @@ async fn save_page(
             .bind(locale)
             .execute(&mut *tx)
             .await?;
+        if deleted.rows_affected() != 1 {
+            return Err(Error::InvalidInput);
+        }
+        Value::Null
     } else {
         let mut content =
             json!({"title":form.title,"body":form.body,"effective":form.legal_effective_date});
-        if legal(slug) && !form.published_at.is_empty() {
+        let publishing_legal = legal(slug) && !form.published_at.is_empty();
+        let mut final_approved = form.final_approved == "yes";
+        if publishing_legal {
             let old:Option<serde_json::Value>=sqlx::query_scalar("SELECT content FROM page_legal_versions WHERE page_id=$1 AND locale=$2 AND version=$3").bind(id).bind(locale).bind(&form.legal_version).fetch_optional(&mut *tx).await?;
             final_approved |= old
                 .as_ref()
@@ -868,7 +874,7 @@ async fn save_page(
                 actor: Some(context.account),
                 request_id: Uuid::now_v7(),
             },
-            action: if form.action == "delete" {
+            action: if deleting {
                 "cms.page.deleted"
             } else if restored_from.is_some() {
                 "cms.page.restored"

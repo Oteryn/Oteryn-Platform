@@ -19,9 +19,9 @@ test('staff premium grant persists entitlement and audit; player cannot grant',a
   ignoreHTTPSErrors:true,
   locale:info.project.metadata.locale,
  });
+ const db=pool();
  try {
   const target=(await db.query('SELECT id FROM accounts WHERE email=$1',[account.email])).rows[0].id;
-  const admin=await staff.newPage();
   expect((await admin.goto('/admin/commerce')).status(),'staff commerce page').toBe(200);
   // Selector and fields: crates/admin/src/commerce/page.html; route: commerce/http.rs.
   const selector='form[action="/admin/commerce/grant"]';

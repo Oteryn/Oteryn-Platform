@@ -16,11 +16,8 @@ use oteryn_web::{
     session::{self, BrowserSession, SessionLayer, SignedInSession},
 };
 use sqlx::PgPool;
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 use tokio::sync::Semaphore;
-
-// The portal pool has 16 connections. Leave capacity for other routes.
-const MAX_CONCURRENT_READS: usize = 4;
 
 #[derive(Template)]
 #[template(
@@ -278,6 +275,15 @@ fn public_router<A: Authority + 'static>(
             sample,
         }))
 }
+#[cfg(test)]
+pub(super) fn router_with_clock<A: Authority + 'static>(
+    league: League<A>,
+    _request_clock: fn() -> i64,
+) -> Router {
+    // Compatibility for the projection-lock test: the store owns the read clock.
+    router(league)
+}
+
 pub fn configured_router(pool: PgPool) -> Router {
     let flags = super::config::owner_flags(super::config::enabled());
     let authority = super::runtime::GameAuthority::configured();
@@ -493,7 +499,10 @@ mod tests {
             assert!(!p.message.is_empty());
             let html = p.render()?;
             assert!(html.contains("width=device-width"));
-            assert!(html.contains("min(100%,22rem)"));
+            assert!(html.contains("/static/css/league.css"));
+            assert!(!html.contains("<style"));
+            let css = include_str!("../../../../static/css/league.css");
+            assert!(css.contains("min(100%,22rem)"));
             assert!(!html.contains("<form"));
             assert!(!html.contains("<section"));
             assert!(!html.contains("<h2"));

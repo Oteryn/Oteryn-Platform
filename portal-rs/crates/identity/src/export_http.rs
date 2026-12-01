@@ -340,13 +340,13 @@ pub(super) fn router_with_journal_flag(
     Router::new()
         .route(
             "/pl/account/privacy/export",
-            get(confirmation)
+            oteryn_web::html::get(confirmation)
                 .post(handler)
                 .layer(Extension(Language::Pl)),
         )
         .route(
             "/en/account/privacy/export",
-            get(confirmation)
+            oteryn_web::html::get(confirmation)
                 .post(handler)
                 .layer(Extension(Language::En)),
         )

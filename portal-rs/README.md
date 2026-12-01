@@ -38,6 +38,7 @@ the configured public origin.
 Staff sign in with a password and MFA on the dedicated host. The sign-in flow
 returns to `/admin` by default and preserves a requested same-host path under
 `/admin` through MFA. The public host continues to serve the player portal.
+Daily puzzle operators use the [publication CLI and JSON format](crates/minigames/src/puzzles/README.md#publish-a-utc-day).
 
 ## Native login protocol 3 and recovery (contract §19, testing only)
 
@@ -127,3 +128,13 @@ trusted. In this mode a request uses `CF-Connecting-IP` only if its TCP peer
 matches and exactly one header contains a single IP address. All other
 requests use the socket peer's IP. The portal ignores `X-Forwarded-For` in
 tunnel mode.
+## Staff invitations
+
+Role managers can open Staff invitations from the Roles page or the Access
+console. The inviter must currently hold each selected role. The public link
+uses `OTERYN_PUBLIC_ORIGIN`. Sending uses the existing registration SMTP settings
+and `OTERYN_RESET_DELIVERY_KEY` to encrypt the queued token. The recipient uses
+the matching verified email account and reopens the link after signing in and
+completing MFA. Each issuer sees and revokes their own pending invitations. Privileged invitations
+wait for a second role manager who currently holds the selected roles. To request
+approval, share the approval link from the pending invitations page.

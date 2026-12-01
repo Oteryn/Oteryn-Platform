@@ -194,11 +194,15 @@ fn language(path: &str, selected: Option<&str>) -> Result<&'static str, Error> {
     match path.split('/').nth(1) {
         Some("en") => Ok("en"),
         Some("pl") => Ok("pl"),
-        Some("today") => Ok(if selected == Some("en") { "en" } else { "pl" }),
+        Some("today") => Ok(match selected {
+            Some("en") => "en",
+            Some(_) => "pl",
+            None => fallback,
+        }),
         _ => Err(Error::BadInput),
     }
 }
-fn request_language(path: &str, raw: Option<&str>) -> &'static str {
+fn request_language(path: &str, raw: Option<&str>, fallback: &'static str) -> &'static str {
     let selected = serde_urlencoded::from_str::<Vec<(String, String)>>(raw.unwrap_or_default())
         .ok()
         .and_then(|pairs| {
@@ -209,7 +213,7 @@ fn request_language(path: &str, raw: Option<&str>) -> &'static str {
             let first = values.next()?.clone();
             values.next().is_none().then_some(first)
         });
-    language(path, selected.as_deref()).unwrap_or("pl")
+    language(path, selected.as_deref(), fallback).unwrap_or(fallback)
 }
 async fn load(state: &Surface, options: &Options, lang: &str) -> Result<super::DailyView, Error> {
     let world = options.world(&state.config)?;
@@ -240,6 +244,7 @@ async fn data(
     State(state): State<Surface>,
     OriginalUri(uri): OriginalUri,
     RawQuery(raw): RawQuery,
+    headers: HeaderMap,
 ) -> Response {
     let mut r = match requested_view(&state, uri.path(), raw.as_deref()).await {
         Ok(view) => axum::Json(Data {
@@ -260,6 +265,7 @@ async fn widget(
     State(state): State<Surface>,
     OriginalUri(uri): OriginalUri,
     RawQuery(raw): RawQuery,
+    headers: HeaderMap,
 ) -> Response {
     let lang = request_language(uri.path(), raw.as_deref());
     let result = requested_view(&state, uri.path(), raw.as_deref()).await;

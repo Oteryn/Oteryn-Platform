@@ -190,7 +190,31 @@ async fn postgres_sudo_rotation_csrf_refusal_and_expiry() -> Result<(), Box<dyn 
             .bind(&hash)
             .fetch_one(&pool)
             .await?;
-    assert_ne!(csrf, next_csrf);
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(response.headers()[header::LOCATION], destination);
+        let new_cookie = response
+            .headers()
+            .get(header::SET_COOKIE)
+            .ok_or("missing cookie")?
+            .to_str()?
+            .split(';')
+            .next()
+            .ok_or("missing cookie")?
+            .to_owned();
+        assert_ne!(new_cookie, rotated);
+        assert_eq!(service.require_sudo(&hash).await?, None);
+        rotated = new_cookie;
+        let raw = rotated.split_once('=').ok_or("invalid cookie")?.1;
+        hash = Sha256::digest(raw.as_bytes()).to_vec();
+        assert_eq!(service.require_sudo(&hash).await?, Some(id));
+        let new_csrf: String =
+            sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+                .bind(&hash)
+                .fetch_one(&pool)
+                .await?;
+        assert_ne!(new_csrf, next_csrf);
+        next_csrf = new_csrf;
+    }
     assert_eq!(app.clone().oneshot(request("POST","/en/password/change",&rotated,&next_csrf,"current_password=test+password&password=next+password&password_confirmation=next+password")?).await?.status(),StatusCode::SERVICE_UNAVAILABLE);
     sqlx::query("UPDATE web_sessions SET sudo_until=now() WHERE id_hash=$1")
         .bind(&hash)

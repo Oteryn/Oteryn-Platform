@@ -12,6 +12,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{any, get, post},
 };
+use oteryn_ui::Chrome;
 use oteryn_web::session::{BrowserSession, SessionKey, SessionLayer};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -271,6 +272,14 @@ impl CheckoutQuery {
         } else {
             path
         }
+    }
+}
+
+fn checkout_language(chrome: Option<Extension<Chrome>>) -> &'static str {
+    if chrome.is_some_and(|Extension(chrome)| chrome.lang == "en") {
+        "en"
+    } else {
+        "pl"
     }
 }
 

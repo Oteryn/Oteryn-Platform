@@ -52,6 +52,15 @@ impl AccountView {
     }
 }
 
+enum FeedEpoch {
+    Unavailable,
+    Stale,
+    Live {
+        epoch: String,
+        complete_through: i64,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct Projection {
     pub(super) pool: PgPool,
@@ -148,6 +157,95 @@ impl Projection {
         tx.commit().await?;
         Ok(Outcome::Accepted)
     }
+    async fn feed_epoch(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        now: Option<i64>,
+    ) -> Result<FeedEpoch, Error> {
+        // A shared feed lock spans metadata and rows, excluding epoch changes,
+        // snapshot replacement and watermark updates until the read completes.
+        let Some(feed) = sqlx::query("SELECT highest_epoch, watermark_epoch, source_authority, complete_through FROM account_character_feed WHERE id = 1 FOR SHARE")
+            .fetch_optional(&mut **tx).await? else { return Ok(FeedEpoch::Unavailable); };
+        let Some(highest) = feed.try_get::<Option<String>, _>("highest_epoch")? else {
+            return Ok(FeedEpoch::Stale);
+        };
+        let watermark: Option<String> = feed.try_get("watermark_epoch")?;
+        let authority: Option<String> = feed.try_get("source_authority")?;
+        let complete: Option<i64> = feed.try_get("complete_through")?;
+        let now = match now {
+            Some(now) => now,
+            // Read the database clock in a separate statement after the lock
+            // wait. A timestamp from before the wait can admit a stale feed.
+            None => {
+                sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+                    .fetch_one(&mut **tx)
+                    .await?
+            }
+        };
+        let uncertainty = i64::from(self.settings.clock_uncertainty_seconds);
+        Ok(
+            if watermark.as_deref() == Some(highest.as_str())
+                && authority.as_deref() == Some(&self.settings.source_authority)
+                && let Some(complete_through) = complete
+                && complete_through <= now.saturating_add(uncertainty)
+                && now
+                    .saturating_sub(complete_through)
+                    .saturating_add(uncertainty)
+                    <= i64::from(self.settings.freshness_seconds)
+            {
+                FeedEpoch::Live {
+                    epoch: highest,
+                    complete_through,
+                }
+            } else {
+                FeedEpoch::Stale
+            },
+        )
+    }
+
+    /// Corroborate ownership for an authorized staff read, including suspended accounts.
+    /// The watermark must cover the result's completion, rounded up to a
+    /// whole second, plus the configured clock uncertainty.
+    pub async fn staff_character_owner(
+        &self,
+        character: CharacterId,
+        completed_at: i64,
+    ) -> Result<Option<AccountId>, Error> {
+        if !self.settings.available() || completed_at < 0 {
+            return Ok(None);
+        }
+        let mut tx = self.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
+        let FeedEpoch::Live {
+            epoch,
+            complete_through,
+        } = self.feed_epoch(&mut tx, None).await?
+        else {
+            return Ok(None);
+        };
+        if complete_through
+            < completed_at.saturating_add(i64::from(self.settings.clock_uncertainty_seconds))
+        {
+            return Ok(None);
+        }
+        let owners = sqlx::query_as::<_, (uuid::Uuid, bool)>(
+            "SELECT c.account_id, s.invalid
+             FROM account_characters c JOIN account_character_snapshots s USING (account_id)
+             WHERE c.character_id=$1 AND s.projection_epoch=$2 AND s.source_authority=$3
+             LIMIT 2",
+        )
+        .bind(character.0)
+        .bind(epoch)
+        .bind(&self.settings.source_authority)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(match owners.as_slice() {
+            [(account, false)] => Some(AccountId(*account)),
+            _ => None,
+        })
+    }
+
     /// An internal API for an already authenticated caller. The caller must bind
     /// the requested account to its authenticated principal before invoking this.
     pub async fn list_characters(

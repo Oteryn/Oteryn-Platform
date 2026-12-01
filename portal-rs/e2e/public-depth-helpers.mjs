@@ -60,7 +60,7 @@ export async function redirect(request, path, location, status = 303) {
 }
 
 async function seed(entity, input) {
-  const databaseUrl = disposableDatabaseUrl();
+  const databaseUrl = fixtureDatabaseURL();
   const binary = process.env.PORTAL_E2E_BINARY;
   if (!binary) throw new Error('The E2E launcher must supply PORTAL_E2E_BINARY');
   // SQLx reads PGHOSTADDR and other libpq defaults before applying the URL.

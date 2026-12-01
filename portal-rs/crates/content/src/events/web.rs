@@ -60,15 +60,11 @@ pub fn public_router(pool: PgPool) -> Router {
             ratelimit::supply,
         ));
     Router::new()
-        .route("/events", get(|| async { Redirect::to("/pl/events") }))
         .route(
-            "/events/{slug}",
-            get(|Path(slug): Path<String>| async move {
-                if valid_slug(&slug) {
-                    Redirect::to(&format!("/pl/events/{slug}")).into_response()
-                } else {
-                    StatusCode::NOT_FOUND.into_response()
-                }
+            "/events",
+            get(|headers: axum::http::HeaderMap| async move {
+                let locale = oteryn_ui::preferred_language(&headers);
+                Redirect::to(&format!("/{locale}/events"))
             }),
         )
         .route("/events/calendar.css", get(calendar::stylesheet))
@@ -242,6 +238,7 @@ struct PublicPage<'a> {
     preview_notice: String,
     next: u64,
     next_label: String,
+    more: bool,
 }
 
 async fn index(
@@ -269,12 +266,8 @@ async fn index(
         .await
     {
         Ok(mut rows) => {
-            let next_label = if rows.len() > PAGE_SIZE {
-                rows.truncate(PAGE_SIZE);
-                text(&lang, "next")
-            } else {
-                String::new()
-            };
+            let more = rows.len() > PAGE_SIZE;
+            rows.truncate(PAGE_SIZE);
             oteryn_web::render(&PublicPage {
                 lang: &lang,
                 title: text(&lang, "events"),
@@ -283,6 +276,7 @@ async fn index(
                 export_label: text(&lang, "export-upcoming"),
                 zone,
                 empty: text(&lang, "empty"),
+                more,
                 next: q.next(),
                 next_label,
                 events: rows
@@ -398,20 +392,11 @@ fn staff_routes<A: AccountStateReader + 'static>(pool: PgPool, accounts: A) -> R
         .with_state(state)
         .layer(middleware::from_fn(headers))
 }
-fn lang(h: &axum::http::HeaderMap) -> &'static str {
-    if h.get(header::ACCEPT_LANGUAGE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.starts_with("en"))
-    {
-        "en"
-    } else {
-        "pl"
-    }
-}
 #[derive(Template)]
 #[template(path = "admin/events/index.html", config = "src/events/askama.toml")]
 struct AdminList {
     next: u64,
+    next_label: String,
     more: bool,
     lang: &'static str,
     title: String,
@@ -534,7 +519,7 @@ async fn form<A: AccountStateReader>(
     h: axum::http::HeaderMap,
     id: Option<Uuid>,
 ) -> Response {
-    let lang = lang(&h);
+    let lang = crate::staff_language(&h);
     let (form, status) = if let Some(id) = id {
         let (e, en, pl) = match s.events.load(id).await {
             Ok(v) => v,

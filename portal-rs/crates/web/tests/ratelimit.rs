@@ -791,3 +791,38 @@ fn explicit_proxy_configuration_rejects_invalid_addresses() -> TestResult {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn invitation_account_budgets_span_source_addresses() -> TestResult {
+    let db = Database::open()
+        .await?
+        .ok_or("PostgreSQL is required for invitation quotas")?;
+    let limiter = RateLimiter::new(db.pool.clone());
+    for (source_policy, account_policy) in [
+        (
+            NamedPolicy::StaffInviteManage,
+            NamedPolicy::StaffInviteManageAccount,
+        ),
+        (
+            NamedPolicy::StaffInviteAccept,
+            NamedPolicy::StaffInviteAcceptAccount,
+        ),
+    ] {
+        for host in 1..=13 {
+            let mut key = keys(&format!("192.0.2.{host}"))?;
+            key.account = Some("invitation-account".into());
+            limiter
+                .check(source_policy, std::slice::from_ref(&key))
+                .await?;
+            let account = limiter.check(account_policy, &[key.clone()]).await;
+            if host == 13 {
+                assert!(matches!(account, Err(Denial::Limited { .. })));
+                key.account = Some("other-account".into());
+                limiter.check(account_policy, &[key]).await?;
+            } else {
+                account?;
+            }
+        }
+    }
+    db.close().await
+}

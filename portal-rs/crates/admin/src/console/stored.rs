@@ -19,7 +19,32 @@ struct QuerySpec<'a> {
     target: control::Target,
     params: Value,
     risk: control::RiskClass,
+    retry: Option<Uuid>,
 }
+
+#[derive(Clone, Copy)]
+pub(super) struct SnapshotAdmission<'a> {
+    pub session: Option<&'a BrowserSession>,
+    pub retry: Option<Uuid>,
+}
+
+fn terminal_dossier_status(
+    status: control::Status,
+    expires_at: OffsetDateTime,
+) -> Option<QueryStatus> {
+    use control::Status;
+    match status {
+        Status::Rejected => Some(QueryStatus::Rejected),
+        Status::Failed => Some(QueryStatus::Failed),
+        Status::Cancelled => Some(QueryStatus::Cancelled),
+        Status::Expired => Some(QueryStatus::Expired),
+        Status::Queued | Status::Delivered if expires_at <= OffsetDateTime::now_utc() => {
+            Some(QueryStatus::Expired)
+        }
+        _ => None,
+    }
+}
+
 impl StoredChannel {
     pub fn configured(pool: PgPool) -> Result<Self, Box<dyn std::error::Error>> {
         let config = control::Config::from_env();
@@ -74,6 +99,7 @@ impl StoredChannel {
 
     async fn owner(
         &self,
+        conn: &mut sqlx::PgConnection,
         agent: Option<&str>,
         operation: &str,
         target: Option<&str>,
@@ -84,7 +110,7 @@ impl StoredChannel {
         }
         let mut candidates = self
             .store
-            .agents()
+            .agents_in(conn)
             .await
             .map_err(|_| Error::Unavailable)?
             .into_iter()
@@ -194,6 +220,7 @@ impl StoredChannel {
             target,
             params,
             risk,
+            retry,
         } = query;
         if !control::catalog::valid_read_target(operation, &target) {
             return Err(Error::Read(GameReadError::InvalidTarget));
@@ -234,6 +261,18 @@ impl StoredChannel {
         control::store::ownership_lock(&mut tx, true)
             .await
             .map_err(|_| Error::Unavailable)?;
+        if risk == control::RiskClass::R1
+            && !self
+                .store
+                .sole_live_query_agent(&mut tx, operation)
+                .await
+                .map_err(|_| Error::Unavailable)?
+                .is_some_and(|live| {
+                    live.agent_id == agent.agent_id && live.owner_epoch == agent.owner_epoch
+                })
+        {
+            return Err(Error::Unavailable);
+        }
         let owns: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_control_agents a WHERE a.agent_id=$1 AND a.owner_epoch=$2 AND a.last_seen_at>clock_timestamp()-interval '30 seconds' AND a.last_seen_at<=clock_timestamp() AND ($3::text IS NULL OR $3=ANY(a.served_worlds)) AND ($4::text IS NULL OR $4=ANY(a.served_nodes)) AND a.advertised_operations @> $5 AND NOT EXISTS(SELECT 1 FROM admin_control_agents b WHERE b.agent_id<>a.agent_id AND b.owner_epoch>=a.owner_epoch AND ($3=ANY(b.served_worlds) OR $4=ANY(b.served_nodes))))")
             .bind(&agent.agent_id).bind(agent.owner_epoch).bind(&target.world_id).bind(&target.node_id)
             .bind(json!([{"operation":operation,"operation_version":1,"kind":"query"}])).fetch_one(&mut *tx).await?;
@@ -399,7 +438,7 @@ impl StoredChannel {
         Ok(request_id)
     }
     async fn authorized_request(
-        &self,
+        conn: &mut sqlx::PgConnection,
         actor: Uuid,
         agent: &control::Agent,
         operation: &str,
@@ -407,8 +446,23 @@ impl StoredChannel {
         params: &Value,
         request_id: Option<Uuid>,
     ) -> Result<Option<control::Request>, Error> {
-        let owns: bool = sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM admin_control_agents WHERE agent_id<>$1 AND owner_epoch>=$2 AND ($3::text=ANY(served_worlds) OR $4::text=ANY(served_nodes)))")
-            .bind(&agent.agent_id).bind(agent.owner_epoch).bind(&target.world_id).bind(&target.node_id).fetch_one(&self.pool).await?;
+        let owns: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM admin_control_agents g
+             WHERE g.agent_id=$1 AND g.owner_epoch=$2
+                 AND g.last_seen_at>clock_timestamp()-interval '30 seconds'
+                 AND g.last_seen_at<=clock_timestamp()
+                 AND ($3::text IS NULL OR $3=ANY(g.served_worlds))
+                 AND ($4::text IS NULL OR $4=ANY(g.served_nodes))
+                 AND NOT EXISTS(SELECT 1 FROM admin_control_agents other
+                     WHERE other.agent_id<>g.agent_id AND other.owner_epoch>=g.owner_epoch
+                         AND ($3=ANY(other.served_worlds) OR $4=ANY(other.served_nodes))))",
+        )
+        .bind(&agent.agent_id)
+        .bind(agent.owner_epoch)
+        .bind(&target.world_id)
+        .bind(&target.node_id)
+        .fetch_one(&mut *conn)
+        .await?;
         if !owns {
             return Err(Error::Unavailable);
         }
@@ -416,14 +470,7 @@ impl StoredChannel {
         // Signed issuance timestamps have whole-second precision.
         let request = sqlx::query_as(
             "SELECT r.* FROM admin_control_requests r
-             JOIN audit_log a ON a.request_id=r.request_id AND a.actor=r.actor
-                 AND a.action='console.query.admitted'
-             JOIN admin_control_agents g ON g.agent_id=$6 AND g.owner_epoch=$7
-                 AND g.last_seen_at>clock_timestamp()-interval '30 seconds'
-                 AND g.last_seen_at<=clock_timestamp()
-                 AND (r.target->>'world_id' IS NULL OR r.target->>'world_id'=ANY(g.served_worlds))
-                 AND (r.target->>'node_id' IS NULL OR r.target->>'node_id'=ANY(g.served_nodes))
-             WHERE r.actor=$1 AND r.operation=$2 AND r.target=$3 AND r.params=$4
+             WHERE r.actor=$1 AND r.operation=$2 AND r.target=$3 AND r.params=$4 AND r.kind='query'
                  AND ($5::uuid IS NULL OR r.request_id=$5) AND r.issued_at<=clock_timestamp()
                  AND NOT EXISTS (SELECT 1 FROM admin_control_agents other
                      WHERE other.agent_id<>g.agent_id AND other.owner_epoch>=g.owner_epoch
@@ -451,6 +498,7 @@ impl StoredChannel {
     }
     async fn verified_result(
         &self,
+        conn: &mut sqlx::PgConnection,
         agent: &control::Agent,
         request: Option<&control::Request>,
     ) -> Result<Option<signer::ResultEnvelope>, Error> {
@@ -461,9 +509,28 @@ impl StoredChannel {
         if request.expires_at <= now || request.agent_id.as_deref() != Some(&agent.agent_id) {
             return Ok(None);
         }
+        // A legacy completion can fall back to admission only when the
+        // same owner admitted it.
+        let current: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM admin_control_agents g
+             JOIN audit_log a ON a.request_id=$1 AND a.actor=$4 AND a.action='console.query.admitted'
+             WHERE g.agent_id=$2 AND g.owner_epoch=$3
+                 AND g.last_seen_at>clock_timestamp()-interval '30 seconds'
+                 AND g.last_seen_at<=clock_timestamp()
+                 AND COALESCE(
+                 (SELECT t.after->>'owner_epoch' FROM audit_log t WHERE t.request_id=$1
+                      AND t.action='admin.control.transition' AND t.after->>'status'='succeeded' LIMIT 1),
+                 CASE WHEN a.target=g.agent_id THEN a.after->>'owner_epoch' END
+             ) = g.owner_epoch::text)",
+        )
+        .bind(request.request_id).bind(&agent.agent_id).bind(agent.owner_epoch).bind(request.actor)
+        .fetch_one(&mut *conn).await?;
+        if !current {
+            return Ok(None);
+        }
         let rows = self
             .store
-            .results(request.request_id, 1)
+            .results_in(conn, request.request_id, 1)
             .await
             .map_err(|_| Error::Unavailable)?;
         let Some(row) = rows
@@ -534,10 +601,20 @@ impl StoredChannel {
         }
         Ok(Some(result))
     }
+
+    async fn read_fence(&self) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, Error> {
+        let mut tx = self.pool.begin().await?;
+        crate::rbac::mutation_budget(&mut tx).await?;
+        control::store::ownership_lock(&mut tx, true)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        Ok(tx)
+    }
+
     pub(super) async fn snapshot(
         &self,
         actor: CheckContext,
-        session: Option<&BrowserSession>,
+        admission: SnapshotAdmission<'_>,
         operation: &str,
         permission: &str,
         character: Option<&str>,
@@ -560,6 +637,16 @@ impl StoredChannel {
         if let Some((request, result)) = request.zip(result)
             && result.status == signer::Status::Succeeded
         {
+            tx.commit().await?;
+            return Err(access::Error::Terminal(request.request_id, status));
+        }
+        if admission.retry.is_none()
+            && let Some((request, result)) = self
+                .verified_result(&mut tx, &agent, selected)
+                .await
+                .map_err(|_| access::Error::Unavailable)?
+        {
+            tx.commit().await?;
             return Ok(Some((
                 request.request_id,
                 result.completed_at.unwrap_or_default(),
@@ -577,6 +664,7 @@ impl StoredChannel {
                     target,
                     params,
                     risk: control::RiskClass::R1,
+                    retry: admission.retry,
                 },
             )
             .await?;
@@ -641,7 +729,7 @@ impl Channel for StoredChannel {
                 _ if verified.is_none() => QueryStatus::Unavailable,
                 Status::Accepted => QueryStatus::Pending,
                 Status::InProgress => QueryStatus::InProgress,
-                Status::Succeeded => QueryStatus::Succeeded,
+                Status::Succeeded => QueryStatus::Unavailable,
                 Status::Failed => QueryStatus::Failed,
                 Status::Rejected => QueryStatus::Rejected,
                 Status::Expired => QueryStatus::Expired,
@@ -686,7 +774,11 @@ impl Channel for StoredChannel {
         operation: Operation,
         target: Option<&str>,
     ) -> Result<Uuid, Error> {
-        let owner = self.owner(Some(agent), operation.name(), target).await?;
+        let owner = {
+            let mut conn = self.pool.acquire().await?;
+            self.owner(&mut conn, Some(agent), operation.name(), target)
+                .await?
+        };
         let scope = Self::ops_target(&owner, operation, target)?;
         self.submit_query(
             context,
@@ -698,6 +790,7 @@ impl Channel for StoredChannel {
                 target: scope,
                 params: Self::ops_params(operation),
                 risk: control::RiskClass::R0,
+                retry: None,
             },
         )
         .await
@@ -707,3 +800,34 @@ impl Channel for StoredChannel {
 #[cfg(test)]
 #[path = "stored_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod dossier_status_tests {
+    use super::*;
+
+    #[test]
+    fn dossier_retry_requires_a_failure_or_expired_pending_request() {
+        use control::Status;
+        let now = OffsetDateTime::now_utc();
+        let future = now + time::Duration::hours(1);
+        for (status, key) in [
+            (Status::Rejected, "rejected"),
+            (Status::Failed, "failed"),
+            (Status::Cancelled, "cancelled"),
+            (Status::Expired, "expired"),
+        ] {
+            assert_eq!(
+                terminal_dossier_status(status, future).map(QueryStatus::key),
+                Some(key)
+            );
+        }
+        assert_eq!(
+            terminal_dossier_status(Status::Delivered, now).map(QueryStatus::key),
+            Some("expired")
+        );
+        assert!(terminal_dossier_status(Status::Delivered, future).is_none());
+        assert!(terminal_dossier_status(Status::Succeeded, now).is_none());
+        assert!(terminal_dossier_status(Status::Accepted, now).is_none());
+        assert!(terminal_dossier_status(Status::InProgress, now).is_none());
+    }
+}

@@ -7,6 +7,9 @@ mod errors;
 pub mod rbac;
 
 mod hireling_status;
+mod hireling_status;
+pub mod staff_actions;
+pub mod staff_invites;
 pub mod web;
 
 pub mod bazaar;

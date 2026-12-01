@@ -361,6 +361,7 @@ async fn page(
     State(state): State<Houses>,
     OriginalUri(uri): OriginalUri,
     RawQuery(raw): RawQuery,
+    headers: axum::http::HeaderMap,
 ) -> Response {
     if !state.config.serving_enabled {
         return StatusCode::NOT_FOUND.into_response();

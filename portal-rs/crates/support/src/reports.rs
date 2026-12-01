@@ -351,6 +351,36 @@ impl Reports {
 #[cfg(test)]
 mod tests;
 
+#[derive(sqlx::FromRow)]
+struct ModerationRecord {
+    status: String,
+    lock_version: i64,
+    report_type: String,
+    target_reference: String,
+    assigned_to: Option<Uuid>,
+    sanction_id: Option<Uuid>,
+    verified_target_account_id: Option<Uuid>,
+    public_outcome: Option<String>,
+    moderator_notes: Option<String>,
+}
+
+impl ModerationRecord {
+    fn audit(&self) -> serde_json::Value {
+        let digest = |value: Option<&str>| {
+            value.map(|text| format!("{:x}", Sha256::digest(text.as_bytes())))
+        };
+        serde_json::json!({
+            "status": self.status,
+            "lock_version": self.lock_version,
+            "assigned_to": self.assigned_to,
+            "sanction_id": self.sanction_id,
+            "verified_target_account_id": self.verified_target_account_id,
+            "public_outcome_sha256": digest(self.public_outcome.as_deref()),
+            "moderator_notes_sha256": digest(self.moderator_notes.as_deref()),
+        })
+    }
+}
+
 impl Reports {
     /// Staff domain mutation in the caller's authorization/audit transaction.
     pub(crate) async fn staff_apply(
@@ -382,15 +412,16 @@ impl Reports {
                 .ok_or(StaffError::NotFound)?;
         // Staff resolve existing reports even when their reporter is suspended
         // or closed; submission/owner-access admission does not govern moderation.
-        let owner_state: Option<String> =
-            sqlx::query_scalar("SELECT status FROM accounts WHERE id=$1 FOR UPDATE")
+        let owner_state: Option<(String, String)> =
+            sqlx::query_as("SELECT status,locale FROM accounts WHERE id=$1 FOR UPDATE")
                 .bind(owner)
                 .fetch_optional(&mut **tx)
                 .await
                 .map_err(|_| StaffError::Unavailable)?;
+        let (owner_state, locale) = owner_state.ok_or(StaffError::Denied)?;
         if !matches!(
-            owner_state.as_deref(),
-            Some("active" | "pending_verification" | "suspended" | "closed")
+            owner_state.as_str(),
+            "active" | "pending_verification" | "suspended" | "closed"
         ) {
             return Err(StaffError::Denied);
         }

@@ -1,9 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { test, expect } from '../fixtures.mjs';
-import { disposableDatabaseUrl, pool } from '../helpers.mjs';
+import { disposableDatabaseUrl, fixtureDatabaseEnv, pool } from '../helpers.mjs';
 import { messages, visit } from '../public-depth-helpers.mjs';
 
-test('unprefixed wiki routes negotiate locale and stats aliases default to Polish', async ({ page }, info) => {
+test('unprefixed wiki and stats aliases negotiate locale, with a Polish stats fallback', async ({ page, browser, browserDiagnostics }, info) => {
   const lang = info.project.metadata.locale;
   const wiki = messages('crates/wiki/src/entities', lang);
   const article = messages('crates/wiki/src/i18n', lang);
@@ -12,11 +12,21 @@ test('unprefixed wiki routes negotiate locale and stats aliases default to Polis
   }
   await visit(page, '/wiki/articles/absent-e2e', 404, { lang, message: article.missing });
 
-  const world = messages('templates/stats/world', 'pl');
-  await visit(page, '/stats/world', 200, { lang: 'pl', message: world['world-title'] });
-  await expect(page.locator('select[name=world]')).toBeVisible();
-  const guilds = messages('templates/stats/guilds', 'pl');
-  await visit(page, '/stats/guilds', 503, { lang: 'pl', message: guilds['guild-unavailable'] });
+  const fallback = await browser.newContext({
+    baseURL: info.project.use.baseURL, viewport: info.project.use.viewport, locale: 'fr-FR',
+  });
+  browserDiagnostics(fallback);
+  try {
+    for (const [screen, expected] of [[page, lang], [await fallback.newPage(), 'pl']]) {
+      const world = messages('templates/stats/world', expected);
+      await visit(screen, '/stats/world', 200, { lang: expected, message: world['world-title'] });
+      await expect(screen.locator('select[name=world]')).toBeVisible();
+      const guilds = messages('templates/stats/guilds', expected);
+      await visit(screen, '/stats/guilds', 503, { lang: expected, message: guilds['guild-unavailable'] });
+    }
+  } finally {
+    await fallback.close();
+  }
 });
 
 const resources = [
@@ -77,4 +87,19 @@ test('explicit fixture pool URLs take precedence and receive the same validation
     'postgresql://127.0.0.1/postgres', explicit + '?hostaddr=127.0.0.2']) {
     expect(() => pool(url)).toThrow();
   }
+});
+
+test('fixture commands use the validated URL without PostgreSQL destination defaults', () => {
+  const database = 'postgresql://fixture@127.0.0.1/portal_e2e_explicit';
+  const defaults = {
+    PGHOST: '127.0.0.2', PGHOSTADDR: '127.0.0.2', PGPORT: '1', PGDATABASE: 'postgres',
+    PGOPTIONS: '-csearch_path=other',
+  };
+  const env = fixtureDatabaseEnv(database, {
+    ...defaults, OTERYN_DATABASE_URL: 'postgresql://127.0.0.2/postgres', OTERYN_ENV: 'testing',
+  });
+  expect(env.OTERYN_DATABASE_URL).toBe(database);
+  expect(env.OTERYN_ENV).toBe('testing');
+  for (const key of Object.keys(defaults)) expect(env).not.toHaveProperty(key);
+  expect(() => fixtureDatabaseEnv(`${database}?hostaddr=127.0.0.2`)).toThrow('no destination overrides');
 });

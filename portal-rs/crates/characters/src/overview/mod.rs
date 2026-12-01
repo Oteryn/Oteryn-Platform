@@ -527,3 +527,40 @@ fn parse_limits(active: &str, total: &str) -> Option<(u16, u16)> {
     let total = total.parse::<u16>().ok()?;
     (active > 0 && total >= active).then_some((active, total))
 }
+
+/// Register the private roster alongside the existing creation navigation.
+pub fn register_navigation(registry: &mut oteryn_ui::Registry) {
+    use oteryn_ui::panels::{Entry, Panel, Permission};
+    registry.panels.register(
+        flag("OTERYN_ACCOUNT_OVERVIEW_ENABLED"),
+        Entry {
+            panel: Panel::Player,
+            route: "/account#characters",
+            label: "panel-characters",
+            permission: Permission::AccountOwner,
+        },
+    );
+}
+
+fn flag(key: &str) -> bool {
+    std::env::var(key).as_deref() == Ok("true")
+}
+
+fn creation_enabled() -> bool {
+    flag("OTERYN_CHARACTER_CREATE_WEB_ENABLED")
+        && flag("OTERYN_CHARACTER_COMMANDS_ENABLED")
+        && flag("OTERYN_CHARACTER_COMMAND_CREATE_ENABLED")
+}
+
+/// The existing owner view uses the restricted Game projection configuration.
+pub fn outfit_enabled() -> bool {
+    flag("PORTAL_PUBLIC_PROJECTIONS_ENABLED")
+        && flag("PORTAL_G4_OUTFIT_SERVING_ENABLED")
+        && oteryn_core::restricted_environment(|key| std::env::var(key).ok())
+        && std::env::var("PORTAL_PUBLIC_PROJECTIONS_AUTHORITY").is_ok_and(|authority| {
+            (1..=128).contains(&authority.len())
+                && authority
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._:/-".contains(&byte))
+        })
+}

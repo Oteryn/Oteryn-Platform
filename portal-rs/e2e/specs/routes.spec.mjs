@@ -12,7 +12,7 @@ test.beforeAll(async({browser},info)=>{
  const context=await browser.newContext({ignoreHTTPSErrors:true,baseURL:process.env.PORTAL_E2E_ORIGIN||'https://localhost:18443',locale:info.project.metadata.locale,viewport:info.project.use.viewport});
  const page=await context.newPage();account=await register(page,info.project.metadata.locale);await login(page,info.project.metadata.locale,account);cookies=await context.cookies();await context.close();
 });
-for(const row of rows)test(`route ${row.crate} ${row.route}`,async({page,context},info)=>{
+for(const row of rows)test(row.case??`route ${row.crate} ${row.route}`,async({page,context,browser},info)=>{
  const lang=info.project.metadata.locale;
  if(row.actor==='staff') {
    if (!staffCookies) {
@@ -68,9 +68,13 @@ for(const row of rows)test(`route ${row.crate} ${row.route}`,async({page,context
  expect(response.status(),`${target}: ${row.reason}`).toBe(row.status);
  if(row.status===503)expect(response.headers()['cache-control']).toContain('no-store');
  documentPath=new URL(response.url()).pathname;
+ if (row.method === 'GET' && (row.exactPath || (row.actor === 'staff' || gmRoute))) {
+   expect(documentPath, 'terminal route').toBe(new URL(row.redirect ? sample(row.redirect, lang) : target, response.url()).pathname);
+ }
  const text=await response.text();
  if(row.method==='GET'&&response.headers()['content-type']?.startsWith('text/html')&&/<html[\s>]/i.test(text)) {
    expect((await page.goto(target)).status()).toBe(row.status);
+   if (row.route.endsWith('/privacy/export')) expect(new URL(page.url()).searchParams.get('return_to')).toBe('export');
    expect(new URL(page.url()).pathname).toBe(documentPath);
    await assertShell(page,{status:row.status});
  }

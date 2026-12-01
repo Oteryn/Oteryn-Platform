@@ -540,6 +540,21 @@ async fn postgres_http_actor_search_detail_csrf_note_and_refusals() {
     let Some(db) = Db::open().await else {
         return;
     };
+    sqlx::query(
+        "INSERT INTO accounts(id,email,password_hash,locale) VALUES($1,'note@example.test','test-only','en')",
+    )
+    .bind(db.target)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at)
+         VALUES($1,'staff-note@example.test','test-only','active','en',now())",
+    )
+    .bind(db.support)
+    .execute(&db.pool)
+    .await
+    .unwrap();
     let app = http::router(
         db.pool.clone(),
         Flags {
@@ -579,6 +594,10 @@ async fn postgres_http_actor_search_detail_csrf_note_and_refusals() {
         .next()
         .unwrap()
         .to_owned();
+    crate::test_staff::browser(&db.pool, db.support, &cookie)
+        .await
+        .unwrap();
+    let submission = Uuid::now_v7();
     let body = String::from_utf8(
         to_bytes(response.into_body(), 100000)
             .await
@@ -635,6 +654,7 @@ async fn postgres_http_actor_search_detail_csrf_note_and_refusals() {
     for (token, status) in [
         ("wrong", StatusCode::FORBIDDEN),
         (csrf, StatusCode::SEE_OTHER),
+        (csrf, StatusCode::SEE_OTHER),
     ] {
         let response = app
             .clone()
@@ -645,7 +665,7 @@ async fn postgres_http_actor_search_detail_csrf_note_and_refusals() {
                     .header("cookie", &cookie)
                     .header("content-type", "application/x-www-form-urlencoded")
                     .body(Body::from(format!(
-                        "_csrf={token}&action=note&body=Example"
+                        "_csrf={token}&action=note&body=Example&reason=support_case&submission={submission}"
                     )))
                     .unwrap(),
             )
@@ -653,6 +673,16 @@ async fn postgres_http_actor_search_detail_csrf_note_and_refusals() {
             .unwrap();
         assert_eq!(response.status(), status);
     }
+    let writes: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM player_notes WHERE id=$1),
+                (SELECT count(*) FROM audit_log WHERE target=$2 AND action='players.note.added')",
+    )
+    .bind(submission)
+    .bind(db.target.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(writes, (1, 1));
     for (uri, host, status) in [
         (
             "/admin/players?q=example%40example.invalid",
@@ -2113,6 +2143,14 @@ async fn postgres_http_kick_only_moderator_sees_only_the_kick_view() {
     };
     kick_fixture(&db).await;
     let moderator = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO accounts(id,email,password_hash,status,email_verified_at,locale)
+         VALUES($1,'moderator@example.test','test-only','active',now(),'en')",
+    )
+    .bind(moderator)
+    .execute(&db.pool)
+    .await
+    .unwrap();
     sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='moderator'")
         .bind(moderator)
         .execute(&db.pool)
@@ -2202,6 +2240,9 @@ async fn postgres_http_kick_only_moderator_sees_only_the_kick_view() {
         .next()
         .unwrap()
         .to_owned();
+    crate::test_staff::browser(&db.pool, moderator, &cookie)
+        .await
+        .unwrap();
     // Support data and actions stay refused for the moderator.
     let search = app(moderator)
         .oneshot(
@@ -2219,7 +2260,10 @@ async fn postgres_http_kick_only_moderator_sees_only_the_kick_view() {
             app(moderator),
             &path,
             &cookie,
-            format!("_csrf={csrf}&action=note&body=Note")
+            format!(
+                "_csrf={csrf}&action=note&body=Note&reason=support_case&submission={}",
+                Uuid::now_v7()
+            )
         )
         .await,
         StatusCode::FORBIDDEN
