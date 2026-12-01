@@ -13,7 +13,7 @@ pub fn configured(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
         (
             enabled("OTERYN_PANEL_STORE_CATALOG_ENABLED"),
             Permission::ImportStoreCatalog,
-            catalog::staging(pool.clone()),
+            catalog::staging(pool.clone(), |key| std::env::var(key).ok()),
         ),
         (
             enabled("OTERYN_PANEL_STORE_CATALOG_ENABLED"),

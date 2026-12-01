@@ -18,9 +18,19 @@ use serde::Deserialize;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-pub fn staging(pool: PgPool) -> Router {
+#[derive(Clone, Copy)]
+struct BrowserCheckoutEnabled(bool);
+
+pub fn staging(pool: PgPool, get_config: impl Fn(&str) -> Option<String>) -> Router {
+    let checkout_enabled = get_config("OTERYN_SHOP_ENABLED").as_deref() == Some("true")
+        && oteryn_store::purchase::Settings::from_lookup(get_config).valid();
     Router::new()
-        .route("/admin/store-catalog", get(offers).post(stage))
+        .route(
+            "/admin/store-catalog",
+            get(offers)
+                .layer(Extension(BrowserCheckoutEnabled(checkout_enabled)))
+                .post(stage),
+        )
         .with_state(pool)
 }
 
@@ -46,6 +56,7 @@ struct Page {
     revisions: Vec<Comparison>,
     next_revision: Option<String>,
     activation: bool,
+    browser_checkout_enabled: bool,
 }
 
 struct Comparison {
@@ -76,10 +87,11 @@ async fn offers(
     State(pool): State<PgPool>,
     Extension(chrome): Extension<Chrome>,
     Extension(session): Extension<BrowserSession>,
+    Extension(BrowserCheckoutEnabled(browser_checkout_enabled)): Extension<BrowserCheckoutEnabled>,
     Query(query): Query<Language>,
 ) -> Response {
     let chrome = localized(chrome, query.lang.as_deref());
-    match offer_page(&pool, &session, chrome.clone()).await {
+    match offer_page(&pool, &session, chrome.clone(), browser_checkout_enabled).await {
         Ok(page) => render(&page),
         Err(error) => error.response(&chrome),
     }
@@ -89,6 +101,7 @@ async fn offer_page(
     pool: &PgPool,
     session: &BrowserSession,
     chrome: Chrome,
+    browser_checkout_enabled: bool,
 ) -> Result<Page, Error> {
     let csrf = session.csrf_token().await.map_err(|_| Error::Unavailable)?;
     let current: Option<String> = sqlx::query_scalar(CURRENT).fetch_one(pool).await?;
@@ -119,6 +132,7 @@ async fn offer_page(
         revisions: vec![],
         next_revision: None,
         activation: false,
+        browser_checkout_enabled,
     })
 }
 
@@ -253,6 +267,7 @@ async fn revision_page(
         revisions,
         next_revision,
         activation: true,
+        browser_checkout_enabled: false,
     })
 }
 
@@ -563,6 +578,7 @@ fn finish(result: Result<(), Error>, chrome: &Chrome, route: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oteryn_store::catalog::Unit;
 
     #[test]
     fn catalog_activation_form_requires_explicit_request_or_approval() -> Result<(), Error> {
@@ -581,6 +597,58 @@ mod tests {
                 Err(Error::Invalid)
             ));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_browser_checkout_requires_enabled_checkout_and_eligible_offer()
+    -> Result<(), askama::Error> {
+        let mut page = Page {
+            chrome: Chrome {
+                lang: "en".into(),
+                ..Chrome::default()
+            },
+            title: "commerce-catalog",
+            csrf: String::new(),
+            current: String::new(),
+            generation: 0,
+            offers: vec![Offer {
+                offer_key: "premium-time".into(),
+                currency: "COINS".into(),
+                unit_price: "25".into(),
+                max_quantity: 1,
+                purchasable: true,
+                units: vec![Unit {
+                    product_id: "oteryn.premium_time".into(),
+                    product_version: "1".into(),
+                    unit_kind: "PREMIUM_TIME".into(),
+                    grant_key: "premium_time".into(),
+                    grant_revision: "1".into(),
+                    quantity: 5,
+                }],
+            }],
+            proposals: vec![],
+            revisions: vec![],
+            next_revision: None,
+            activation: false,
+            browser_checkout_enabled: false,
+        };
+        assert!(
+            page.render()?
+                .contains("<p>Browser Store checkout · Unavailable for purchase</p>")
+        );
+
+        page.browser_checkout_enabled = true;
+        assert!(
+            page.render()?
+                .contains("<p>Browser Store checkout · Available for purchase</p>")
+        );
+
+        page.offers[0].purchasable = false;
+        assert!(
+            page.render()?
+                .contains("<p>Browser Store checkout · Unavailable for purchase</p>")
+        );
         Ok(())
     }
 }

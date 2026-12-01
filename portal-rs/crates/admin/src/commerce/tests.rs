@@ -3250,6 +3250,110 @@ async fn login(app: axum::Router) -> (String, String) {
 }
 
 #[tokio::test]
+async fn postgres_catalog_displays_browser_checkout_availability() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let h = Harness::new().await.expect("PostgreSQL required");
+    let catalog = oteryn_store::catalog::Catalog::parse(
+        br#"{"contract_version":1,"offers":[{"offer_key":"premium-time","currency":"COINS","unit_price":"25","max_quantity":1,"purchasable":true,"units":[{"product_id":"oteryn.premium_time","product_version":"1","unit_kind":"PREMIUM_TIME","grant_key":"premium_time","grant_revision":"1","quantity":5}]}]}"#,
+    )
+    .unwrap();
+    assert!(catalog.offers()[0].available());
+    sqlx::query(
+        "INSERT INTO store_price_list_imports(catalog_revision,canonical_bytes,imported_by)
+         VALUES ($1,$2,$3)",
+    )
+    .bind(catalog.revision())
+    .bind(catalog.canonical_bytes())
+    .bind(h.actor)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE store_active_catalog SET catalog_revision=$1 WHERE id=1")
+        .bind(catalog.revision())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let request = |path: &str| {
+        HttpRequest::get(path)
+            .header("host", "staff.test")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let app_for = |actor, disabled_setting| {
+        let routes = panels::catalog::staging(h.pool.clone(), |key| {
+            if Some(key) == disabled_setting {
+                return None;
+            }
+            match key {
+                "OTERYN_SHOP_ENABLED"
+                | "OTERYN_PREMIUM_ENABLED"
+                | "PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED"
+                | "PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED" => Some("true".into()),
+                "OTERYN_ENV" => Some("testing".into()),
+                "PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS" => {
+                    Some(r#"["PREMIUM_TIME"]"#.into())
+                }
+                "PRODUCTS_ENTITLEMENTS_STORE_SOURCE_AUTHORITY" => Some("testing.game".into()),
+                "PRODUCTS_ENTITLEMENTS_STORE_MTLS_CLIENT_IDENTITY" => {
+                    Some("store.game.test".into())
+                }
+                _ => None,
+            }
+        });
+        crate::web::guarded(
+            routes.layer(axum::Extension(oteryn_ui::Chrome::default())),
+            h.pool.clone(),
+            crate::web::PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            Session(actor, h.pool.clone()),
+            Authority(h.pool.clone()),
+            rbac::Permission::ImportStoreCatalog,
+        )
+    };
+    let path = "/admin/store-catalog?lang=en";
+    for disabled_setting in [
+        Some("OTERYN_SHOP_ENABLED"),
+        Some("PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED"),
+        Some("PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED"),
+        Some("PRODUCTS_ENTITLEMENTS_STORE_MTLS_CLIENT_IDENTITY"),
+        None,
+    ] {
+        let response = app_for(h.actor, disabled_setting)
+            .oneshot(request(path))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            to_bytes(response.into_body(), 200_000)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains("<p>Catalog purchase flag · Available for purchase</p>"));
+        let expected = if disabled_setting.is_none() {
+            "<p>Browser Store checkout · Available for purchase</p>"
+        } else {
+            "<p>Browser Store checkout · Unavailable for purchase</p>"
+        };
+        assert!(html.contains(expected), "{disabled_setting:?}: {html}");
+    }
+    let forbidden = app_for(h.target, None)
+        .oneshot(request(path))
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+    let bad_query = app_for(h.actor, None)
+        .oneshot(request("/admin/store-catalog?lang=en&unknown=1"))
+        .await
+        .unwrap();
+    assert_eq!(bad_query.status(), StatusCode::BAD_REQUEST);
+    h.close().await;
+}
+
+#[tokio::test]
 async fn commerce_review_owner_cannot_cancel_refund() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let h = Harness::new().await.expect("PostgreSQL required");
