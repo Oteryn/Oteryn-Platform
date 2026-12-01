@@ -80,12 +80,16 @@ impl Database {
         Ok(key)
     }
     fn app(&self) -> Router {
+        self.app_with_login(true)
+    }
+    fn app_with_login(&self, login: bool) -> Router {
         oteryn_web::router(
             oteryn_web::AppState {
                 db: self.pool.clone(),
             },
             "static",
         )
+        .layer(axum::Extension(crate::login::BrowserLogin(login)))
         .layer(axum::Extension(FeatureFlags::from([FEATURE.to_owned()])))
         .layer(axum::Extension(axum::extract::ConnectInfo(
             std::net::SocketAddr::from(([127, 0, 0, 1], 4321)),
@@ -882,4 +886,60 @@ async fn r10_recovery_charges_shared_source_once() -> Result {
     db.close().await?;
     assert_eq!(count, 1);
     Ok(())
+}
+
+#[tokio::test]
+async fn postgres_recovery_key_generation_starts_budget_after_crypto_queue() -> Result {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let id = db.account().await?;
+    let keys = db.keys();
+    let permits = ARGON2_SLOTS.acquire_many(2).await?;
+    let generation = keys.generate(id, CURRENT);
+    tokio::pin!(generation);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(4), &mut generation)
+            .await
+            .is_err()
+    );
+    drop(permits);
+    let raw = generation.await?;
+    assert!(matches!(
+        keys.confirm(id, "wrong password", &raw).await,
+        Err(Error::Rejected)
+    ));
+    keys.confirm(id, CURRENT, &raw).await?;
+    db.close().await
+}
+
+#[tokio::test]
+async fn browser_recovery_completes_with_login_disabled() -> Result {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let id = db.account().await?;
+    let key = db.key(id).await?;
+    let cookie = db.session(None).await?;
+    let form = |proof: &str| {
+        serde_urlencoded::to_string([
+            ("_csrf", "b".repeat(64)),
+            ("email", "owner@example.test".into()),
+            ("recovery_key", proof.into()),
+            ("password", NEW.into()),
+            ("password_confirmation", NEW.into()),
+        ])
+    };
+    let app = db.app_with_login(false);
+    let denied = app
+        .clone()
+        .oneshot(post("/pl/recovery-key", &cookie, &form("wrong key")?)?)
+        .await?;
+    assert_eq!(denied.status(), StatusCode::FOUND);
+    let success = app
+        .oneshot(post("/pl/recovery-key", &cookie, &form(&key)?)?)
+        .await?;
+    assert_eq!(success.status(), StatusCode::OK);
+    assert_eq!(success.headers()[header::CACHE_CONTROL], "no-store");
+    assert!(!success.headers().contains_key(header::LOCATION));
+    let body = String::from_utf8(to_bytes(success.into_body(), 65536).await?.to_vec())?;
+    assert!(body.contains("Twoje nowe hasło jest aktywne."));
+    assert!(!body.contains(&key));
+    db.close().await
 }

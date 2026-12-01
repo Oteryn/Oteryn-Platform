@@ -10,6 +10,13 @@ use std::{future::Future, pin::Pin};
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Enabled(pub bool);
 impl Enabled {
+    pub fn for_browser(flags: Option<&FeatureFlags>) -> Self {
+        Self(
+            std::env::var("OTERYN_ACCOUNT_RECOVERY_KEYS").as_deref() == Ok("true")
+                || flags.is_some_and(|flags| flags.contains(FEATURE)),
+        )
+    }
+
     pub(crate) fn check(self) -> Result<(), Error> {
         if self.0 { Ok(()) } else { Err(Error::Disabled) }
     }
@@ -120,15 +127,38 @@ impl RecoveryKeys {
             Err(Error::Rejected)
         }
     }
-    async fn authorize(conn: &mut PgConnection, id: AccountId, current: &str) -> Result<(), Error> {
+    // Keep password verification outside the writer's lock budget. The caller
+    // must check this exact hash again after taking the account lock.
+    async fn verify_password(&self, id: AccountId, current: &str) -> Result<String, Error> {
         if current.is_empty() || current.len() > 1024 {
             return Err(Error::InvalidInput);
         }
-        let account = Self::locked(conn, id).await?;
+        let hash: String = sqlx::query_scalar(
+            "SELECT password_hash FROM accounts WHERE id=$1
+             AND status IN ('active','pending_verification')",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(Error::Rejected)?;
         let current = current.to_owned();
-        let verified =
-            expensive(move || password::verify(&current, &account.password_hash)).await?;
+        let (hash, verified) = expensive(move || {
+            let verified = password::verify(&current, &hash);
+            (hash, verified)
+        })
+        .await?;
         if verified {
+            Ok(hash)
+        } else {
+            Err(Error::Rejected)
+        }
+    }
+    async fn lock_authorized(
+        conn: &mut PgConnection,
+        id: AccountId,
+        password_hash: &str,
+    ) -> Result<(), Error> {
+        if Self::locked(conn, id).await?.password_hash == password_hash {
             Ok(())
         } else {
             Err(Error::Rejected)
@@ -142,14 +172,15 @@ impl RecoveryKeys {
         let actor = id.into();
         let id = actor.account;
         self.gate()?;
+        let password_hash = self.verify_password(id, current).await?;
+        let (raw, digest) = generate_candidate().await?;
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
-        Self::authorize(&mut tx, id, current).await?;
+        Self::lock_authorized(&mut tx, id, &password_hash).await?;
         if !actor.live(&mut tx).await? {
             return Err(Error::Rejected);
         }
         Self::verified(&mut tx, id).await?;
 
-        let (raw, digest) = generate_candidate().await?;
         crate::reset::clear_key_reissue(&mut tx, id).await?;
         store_candidate(&mut tx, id, &digest).await?;
         tx.commit().await?;
@@ -165,15 +196,21 @@ impl RecoveryKeys {
         let id = actor.account;
         self.gate()?;
         validate_key(raw)?;
+        let password_hash = self.verify_password(id, current).await?;
+        let digest = key_digest(&self.pool, id, false)
+            .await?
+            .ok_or(Error::Rejected)?;
+        if !matches_digest(Some(digest.clone()), raw).await? {
+            return Err(Error::Rejected);
+        }
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
-        Self::authorize(&mut tx, id, current).await?;
+        Self::lock_authorized(&mut tx, id, &password_hash).await?;
         if !actor.live(&mut tx).await? {
             return Err(Error::Rejected);
         }
         Self::verified(&mut tx, id).await?;
 
-        let digest: Option<String>=sqlx::query_scalar("SELECT key_hash FROM account_recovery_keys WHERE account_id=$1 AND confirmed_at IS NULL AND used_at IS NULL AND revoked_at IS NULL").bind(id).fetch_optional(&mut *tx).await?;
-        if !matches_digest(digest, raw).await? {
+        if key_digest(&mut *tx, id, false).await?.as_deref() != Some(digest.as_str()) {
             return Err(Error::Rejected);
         }
         crate::reset::clear_key_reissue(&mut tx, id).await?;
@@ -189,8 +226,9 @@ impl RecoveryKeys {
         let actor = id.into();
         let id = actor.account;
         self.gate()?;
+        let password_hash = self.verify_password(id, current).await?;
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
-        Self::authorize(&mut tx, id, current).await?;
+        Self::lock_authorized(&mut tx, id, &password_hash).await?;
         if !actor.live(&mut tx).await? {
             return Err(Error::Rejected);
         }
@@ -234,16 +272,31 @@ impl RecoveryKeys {
         let hash = expensive(move || password::hash(&new_password))
             .await?
             .map_err(|_| Error::Unavailable)?;
+        let id: AccountId = sqlx::query_scalar(
+            "SELECT id FROM accounts WHERE lower(email)=$1
+             AND status IN ('active','pending_verification')",
+        )
+        .bind(&email)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(Error::Rejected)?;
+        let digest = key_digest(&self.pool, id, true)
+            .await?
+            .ok_or(Error::Rejected)?;
+        if !matches_digest(Some(digest.clone()), raw).await? {
+            return Err(Error::Rejected);
+        }
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
-        let id: Option<AccountId> =
+        let locked_id: Option<AccountId> =
             sqlx::query_scalar("SELECT id FROM accounts WHERE lower(email)=$1 FOR UPDATE")
                 .bind(email)
                 .fetch_optional(&mut *tx)
                 .await?;
-        let id = id.ok_or(Error::Rejected)?;
+        if locked_id != Some(id) {
+            return Err(Error::Rejected);
+        }
         Self::locked(&mut tx, id).await?;
-        let digest:Option<String>=sqlx::query_scalar("SELECT key_hash FROM account_recovery_keys WHERE account_id=$1 AND confirmed_at IS NOT NULL AND used_at IS NULL AND revoked_at IS NULL").bind(id).fetch_optional(&mut *tx).await?;
-        if !matches_digest(digest, raw).await? {
+        if key_digest(&mut *tx, id, true).await?.as_deref() != Some(digest.as_str()) {
             return Err(Error::Rejected);
         }
         reset_base(&mut tx, id).await?;
@@ -270,6 +323,21 @@ impl RecoveryKeys {
         tx.commit().await?;
         Ok(id)
     }
+}
+
+async fn key_digest<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    id: AccountId,
+    confirmed: bool,
+) -> Result<Option<String>, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT key_hash FROM account_recovery_keys WHERE account_id=$1
+         AND (confirmed_at IS NOT NULL)=$2 AND used_at IS NULL AND revoked_at IS NULL",
+    )
+    .bind(id)
+    .bind(confirmed)
+    .fetch_optional(db)
+    .await?)
 }
 
 pub(crate) async fn generate_candidate() -> Result<(String, String), Error> {
@@ -338,7 +406,7 @@ pub(crate) async fn matches_digest(digest: Option<String>, raw: &str) -> Result<
 
 // The permit belongs to the blocking closure: cancelling a request must not
 // admit more Argon2 work while its uncancellable computation is still running.
-static ARGON2_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+pub(super) static ARGON2_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 async fn expensive<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, Error> {

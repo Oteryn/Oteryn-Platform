@@ -61,7 +61,6 @@ struct VerifyPage {
     lang: &'static str,
     language: Language,
     key: &'static str,
-    csrf: String,
     authenticated: bool,
     correction_enabled: bool,
     native_query: String,
@@ -79,32 +78,28 @@ pub(crate) async fn message(
     session: &BrowserSession,
     key: &'static str,
     status: StatusCode,
-) -> Result<Response, StatusCode> {
-    message_with_login(language, session, key, status, String::new()).await
+) -> Response {
+    render_message(language, key, status, session.account_id().await.is_some(), String::new())
 }
 
-async fn message_with_login(
+fn render_message(
     language: Language,
-    session: &BrowserSession,
     key: &'static str,
     status: StatusCode,
+    authenticated: bool,
     native_query: String,
-) -> Result<Response, StatusCode> {
+) -> Response {
     let page = VerifyPage {
         lang: language.code(),
         language,
         key,
-        authenticated: session.account_id().await.is_some(),
+        authenticated,
         correction_enabled: correction_enabled(),
         native_query,
-        csrf: session
-            .csrf_token()
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
     };
     let mut response = crate::render(&page);
     *response.status_mut() = status;
-    Ok(response)
+    response
 }
 #[derive(Template)]
 #[template(
@@ -176,114 +171,125 @@ async fn verification(
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
             }));
         }
-        return message(
+        return Ok(message(
             language,
             &session,
             "verify-invalid",
             StatusCode::UNPROCESSABLE_ENTITY,
         )
-        .await;
+        .await);
     }
     let valid = verify::consume(&state.db, token)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    if let Some(id) = valid {
-        let Some(mut data) = crate::session::logout_for_verification(&session, id)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        else {
-            return message(language, &session, "verify-success", StatusCode::OK).await;
-        };
-        if let Some(code) = data.remove("referral.code") {
-            session.set(REFERRAL, &code).await.map_err(storage)?;
-        }
-        let id_text = id.to_string();
-        let mut signups = data
-            .remove("native_signups")
-            .and_then(|value| value.as_array().cloned())
-            .unwrap_or_default();
-        let mut target = None;
-        signups.retain(|signup| {
-            if signup["account"].as_str() != Some(&id_text) {
-                return true;
-            }
-            target = signup["target"]
-                .as_str()
-                .filter(|target| oteryn_identity::login::authorize_return(target))
-                .map(str::to_owned);
-            false
-        });
-        if !signups.is_empty() {
-            session
-                .set(SessionKey::new("native_signups"), &signups)
-                .await
-                .map_err(storage)?;
-        }
-        if let Some(attempts) = data.remove("native_login_attempts") {
-            session
-                .set(SessionKey::new("native_login_attempts"), &attempts)
-                .await
-                .map_err(storage)?;
-        } else {
-            // Compatibility for a signup started before selectors were issued.
-            for key in [
-                oteryn_identity::login::NATIVE_RETURN_KEY,
-                oteryn_identity::login::RETURN_KEY,
-            ] {
-                if let Some(value) = data
-                    .get(key)
-                    .and_then(|value| value.as_str())
-                    .filter(|target| oteryn_identity::login::authorize_return(target))
-                {
-                    session
-                        .set(SessionKey::new(key), &value)
-                        .await
-                        .map_err(storage)?;
-                    break;
-                }
-            }
-        }
-        let native_query = if let Some(target) = target {
-            session
-                .set(
-                    SessionKey::new(oteryn_identity::login::NATIVE_RETURN_KEY),
-                    &target,
-                )
-                .await
-                .map_err(storage)?;
-            let selector = sqlx::types::Uuid::now_v7();
-            session
-                .store_native_login(selector, &target, None)
-                .await
-                .map_err(storage)?;
-            format!("?native_login={selector}")
-        } else {
-            String::new()
-        };
-        session
-            .set(FLASH, &language.text("verify-success"))
-            .await
-            .map_err(storage)?;
-        message_with_login(
-            language,
-            &session,
-            "verify-success",
-            StatusCode::OK,
-            native_query,
-        )
-        .await
-    } else {
-        message(
+    let Some(id) = valid else {
+        return Ok(message(
             language,
             &session,
             "verify-invalid",
             StatusCode::UNPROCESSABLE_ENTITY,
         )
-        .await
-    }
+        .await);
+    };
+    // Activation has committed. Browser session storage cannot change the result.
+    let native_query = match refresh_verified_session(&session, id, language).await {
+        Ok(query) => query,
+        Err(_) => {
+            tracing::warn!("verification browser session cleanup or continuation failed");
+            String::new()
+        }
+    };
+    Ok(render_message(
+        language,
+        "verify-success",
+        StatusCode::OK,
+        false,
+        native_query,
+    ))
 }
-fn storage(_: sqlx::Error) -> StatusCode {
-    StatusCode::INTERNAL_SERVER_ERROR
+
+async fn refresh_verified_session(
+    session: &BrowserSession,
+    id: AccountId,
+    language: Language,
+) -> Result<String, sqlx::Error> {
+    let Some(mut data) = crate::session::logout_for_verification(session, id).await? else {
+        return Ok(String::new());
+    };
+    if let Some(code) = data.remove("referral.code") {
+        session.set(REFERRAL, &code).await?;
+    }
+    let id_text = id.to_string();
+    let mut signups = data
+        .remove("native_signups")
+        .and_then(|value| value.as_array().cloned())
+        .unwrap_or_default();
+    let mut target = None;
+    signups.retain(|signup| {
+        if signup["account"].as_str() != Some(&id_text) {
+            return true;
+        }
+        target = signup["target"]
+            .as_str()
+            .filter(|target| oteryn_identity::login::authorize_return(target))
+            .map(str::to_owned);
+        false
+    });
+    if !signups.is_empty() {
+        session
+            .set(SessionKey::new("native_signups"), &signups)
+            .await
+            ?;
+    }
+    if let Some(attempts) = data.remove("native_login_attempts") {
+        session
+            .set(SessionKey::new("native_login_attempts"), &attempts)
+            .await
+            ?;
+    } else {
+        // Compatibility for a signup started before selectors were issued.
+        for key in [
+            oteryn_identity::login::NATIVE_RETURN_KEY,
+            oteryn_identity::login::RETURN_KEY,
+        ] {
+            if let Some(value) = data
+                .get(key)
+                .and_then(|value| value.as_str())
+                .filter(|target| oteryn_identity::login::authorize_return(target))
+            {
+                session
+                    .set(SessionKey::new(key), &value)
+                    .await
+                    ?;
+                break;
+            }
+        }
+    }
+    let native_query = if let Some(target) = target {
+        session
+            .set(
+                SessionKey::new(oteryn_identity::login::NATIVE_RETURN_KEY),
+                &target,
+            )
+            .await
+            ?;
+        let selector = sqlx::types::Uuid::now_v7();
+        session
+            .store_native_login(selector, &target, None)
+            .await
+            ?;
+        format!("?native_login={selector}")
+    } else {
+        String::new()
+    };
+    if session
+        .set(FLASH, &language.text("verify-success"))
+        .await
+        .is_err()
+    {
+        tracing::warn!("verification success flash write failed");
+    }
+    Ok(native_query)
 }
 
 #[derive(Template)]
@@ -312,23 +318,20 @@ impl ResendPage {
 }
 #[derive(Deserialize)]
 struct ResendForm {
-    email: String,
+    email: Option<String>,
 }
 async fn resend_form(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
-    if session.account_id().await.is_none() {
-        return Ok(crate::render(&ResendPage {
-            lang: language.code(),
-            language,
-            csrf: session
-                .csrf_token()
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        }));
-    }
-    message(language, &session, "verify-resend", StatusCode::OK).await
+    Ok(crate::render(&ResendPage {
+        lang: language.code(),
+        language,
+        csrf: session
+            .csrf_token()
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    }))
 }
 async fn resend(
     State(state): State<AppState>,
@@ -356,7 +359,8 @@ async fn resend(
     {
         return Ok(error.response(language, false));
     }
-    let actor = if let Some(id) = session.account_id().await {
+    let account = session.account_id().await;
+    if let Some(id) = account {
         keys.account = Some(id.to_string());
         if let Err(error) = limiter
             .check(
@@ -367,28 +371,34 @@ async fn resend(
         {
             return Ok(error.response(language, false));
         }
-        Some(oteryn_identity::mutation_actor::MutationActor::browser(
-            id,
-            session
-                .csrf_token()
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        ))
-    } else {
-        let axum::Form(form) = form.map_err(|_| StatusCode::BAD_REQUEST)?;
-        sqlx::query_scalar::<_, oteryn_identity::AccountId>(
-            "SELECT id FROM accounts WHERE lower(email)=$1 AND status='pending_verification'",
-        )
-        .bind(oteryn_identity::accounts::normalize_email(&form.email))
-        .fetch_optional(&state.db)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .map(Into::into)
+    }
+    let email = match form {
+        Ok(axum::Form(form)) => form.email,
+        Err(axum::extract::rejection::FormRejection::InvalidFormContentType(_))
+            if account.is_some() =>
+        {
+            None
+        }
+        Err(_) => return Err(StatusCode::BAD_REQUEST),
     };
-    if let Some(actor) = actor {
+    if let Some(email) = email {
+        let email = normalize_email(&email);
+        if reset::valid_email(&email) {
+            verify::resend_to_email(&state.db, &email)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        }
+    } else if let Some(id) = account {
+        let binding = session
+            .csrf_token()
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let actor = oteryn_identity::mutation_actor::MutationActor::browser(id, binding);
         verify::resend(&state.db, actor)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    } else {
+        return Err(StatusCode::BAD_REQUEST);
     }
     Ok(Redirect::to(&format!("/{}/register/check-inbox", language.code())).into_response())
 }
@@ -479,7 +489,7 @@ async fn correction_page(
     if failed && response.status() == StatusCode::OK {
         *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
     }
-    Ok(response)
+    response
 }
 
 async fn correction_form(
@@ -511,7 +521,7 @@ async fn correct(
     let email = normalize_email(&form.email);
     let new_email = normalize_email(&form.new_email);
     if !reset::valid_email(&email)
-        || !reset::valid_email(&new_email)
+        || !oteryn_identity::register::valid_verification_email(&new_email)
         || email == new_email
         || form.password.is_empty()
         || form.password.len() > 256
@@ -619,3 +629,24 @@ pub async fn protect_token(
 #[cfg(test)]
 #[path = "verify_budget_tests.rs"]
 mod budget_tests;
+
+#[cfg(test)]
+#[test]
+fn r2_expired_anonymous_verification_offers_resend() -> Result<(), askama::Error> {
+    for language in [Language::En, Language::Pl] {
+        let mut page = VerifyPage {
+            lang: language.code(),
+            language,
+            key: "verify-invalid",
+            authenticated: false,
+            correction_enabled: false,
+        };
+        let resend = format!("href=\"/{}/verify-email/resend\"", language.code());
+        let html = page.render()?;
+        assert!(html.contains(&resend));
+        assert!(!html.contains(&format!("href=\"/{}/login\"", language.code())));
+        page.key = "verify-success";
+        assert!(!page.render()?.contains(&resend));
+    }
+    Ok(())
+}

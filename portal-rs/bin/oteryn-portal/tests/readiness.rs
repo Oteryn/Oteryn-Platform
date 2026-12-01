@@ -156,10 +156,19 @@ fn check_signup_delivery(url: &str) -> std::io::Result<()> {
         ("OTERYN_SMTP_USERNAME", "synthetic-user"),
         ("OTERYN_SMTP_PASSWORD", "synthetic-password"),
         ("OTERYN_MAIL_FROM", "signup@example.test"),
+        ("OTERYN_SMTP_FROM", "security@example.test"),
+        ("OTERYN_ACCOUNT_LOGIN", "true"),
         ("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test"),
     ];
     let ready = portal_with_env(url, &signup, &smtp)?;
     assert!(ready.status.success(), "{ready:?}");
+    let no_login: Vec<_> = smtp
+        .into_iter()
+        .filter(|(key, _)| *key != "OTERYN_ACCOUNT_LOGIN")
+        .collect();
+    let refusal = portal_with_env(url, &signup, &no_login)?;
+    assert!(!refusal.status.success());
+    assert!(String::from_utf8_lossy(&refusal.stderr).contains("browser login is not configured"));
     let mut invalid = smtp.to_vec();
     invalid.push(("OTERYN_SMTP_TLS_MODE", "plaintext"));
     let refusal = portal_with_env(url, &signup, &invalid)?;

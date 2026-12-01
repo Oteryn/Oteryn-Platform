@@ -382,10 +382,9 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_support::tickets::configured_router(db.clone())?);
             let app = app.merge(credentials_http::configured_router(
                 db.clone(),
-                closure.terminations.accepts_requests()
-                    && oteryn_identity::navigation::game_closure_enabled(),
+                oteryn_identity::navigation::closure_enabled(),
             ));
-            let app = app.merge(export_http::router(
+            let app = app.merge(account_export_router(
                 db.clone(),
                 export::ExportConfig::configured(),
             ));
@@ -566,7 +565,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             // Internal-only exports stay off the public and native listeners.
             // Apply browser configuration after all public modules are merged.
             let app = oteryn_web::register::configured(app);
-            let app = registration_delivery::admission(app, db.clone());
+            let app = registration_delivery::admission(app);
             let app = app.merge(code_routes::configured(db.clone())?);
             let app = with_proxy_policy(app, db.clone(), proxies);
             let app = match turnstile {
@@ -664,6 +663,123 @@ type ListenerCompletion = (
     &'static str,
     Result<std::io::Result<()>, tokio::task::JoinError>,
 );
+
+struct AccountJournal(sqlx::PgPool);
+
+impl export::JournalSource for AccountJournal {
+    fn snapshot(&self, owner: uuid::Uuid) -> export::JournalSnapshotFuture<'_> {
+        Box::pin(async move {
+            oteryn_playerdata::journal_export::export_snapshot(&self.0, owner)
+                .await
+                .map_err(|_| export::JournalSourceError)
+        })
+    }
+}
+
+fn account_export_router(pool: sqlx::PgPool, config: export::ExportConfig) -> axum::Router {
+    let router = export_http::router(pool.clone(), config.clone());
+    if config.enabled
+        && std::env::var(oteryn_playerdata::journal_export::ENABLED).as_deref() == Ok("true")
+    {
+        router.layer(axum::Extension(export::JournalExportSource(
+            std::sync::Arc::new(AccountJournal(pool)),
+        )))
+    } else {
+        router
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn journal_export_router_delivers_qualified_opt_in() -> Result<(), Box<dyn std::error::Error>>
+{
+    use axum::{
+        body::Body,
+        extract::ConnectInfo,
+        http::{Request, StatusCode, header},
+    };
+    use sha2::{Digest, Sha256};
+    use tower::ServiceExt;
+
+    const FLAG: &str = oteryn_playerdata::journal_export::ENABLED;
+    const CHILD: &str = "PORTAL_TEST_JOURNAL_EXPORT_ROUTER";
+    if std::env::var_os(CHILD).is_none() {
+        for enabled in ["true", "false"] {
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "journal_export_router_delivers_qualified_opt_in"])
+                .env(CHILD, "1")
+                .env(FLAG, enabled)
+                .env("OTERYN_ACCOUNT_EXPORT_ENABLED", "true")
+                .env("OTERYN_ACCOUNT_CREDENTIALS", "false")
+                .status()?;
+            assert!(result.success());
+        }
+        return Ok(());
+    }
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let (pool, admin, schema) = privacy_web::test_support::database(&url).await?;
+    let owner: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('journal-router@example.invalid','!fixture','active','en',now()) RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await?;
+    let token = "a".repeat(64);
+    let csrf = "c".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until)
+         VALUES($1,$2,$3,'journal export router fixture',now()+interval '1 hour',now()+interval '1 day',now()+interval '5 minutes')",
+    ).bind(Sha256::digest(token.as_bytes()).to_vec()).bind(owner).bind(&csrf).execute(&pool).await?;
+    let app = account_export_router(pool.clone(), export::ExportConfig::configured());
+    let request = |method, path: &str, valid_csrf| {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::COOKIE, format!("__Host-oteryn_session={token}"))
+            .extension(ConnectInfo(std::net::SocketAddr::from((
+                [192, 0, 2, 1],
+                1000,
+            ))));
+        if valid_csrf {
+            request = request.header("x-csrf-token", &csrf);
+        }
+        request.body(Body::empty())
+    };
+    let enabled = std::env::var(FLAG).as_deref() == Ok("true");
+    for (language, label) in [("en", "with Game journal"), ("pl", "z dziennikiem gry")] {
+        let path = format!("/{language}/account/privacy/export");
+        let response = app.clone().oneshot(request("GET", &path, false)?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 65_536).await?;
+        let html = std::str::from_utf8(&body)?;
+        assert_eq!(
+            html.contains(&format!("formaction=\"{path}?include_journal=true\"")),
+            enabled
+        );
+        assert_eq!(html.contains(label), enabled);
+    }
+    let path = "/en/account/privacy/export?include_journal=true";
+    if enabled {
+        let refused = app.clone().oneshot(request("POST", path, false)?).await?;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let download = app.clone().oneshot(request("POST", path, true)?).await?;
+        assert_eq!(download.status(), StatusCode::OK);
+        assert!(download.headers().contains_key(header::CONTENT_DISPOSITION));
+        let body = axum::body::to_bytes(download.into_body(), 262_144).await?;
+        let document: serde_json::Value = serde_json::from_slice(&body)?;
+        for (family, section) in [("g9", "hunts"), ("g10", "items"), ("g11", "stamina")] {
+            assert_eq!(
+                document["journal"][family][section]["availability"],
+                "unavailable"
+            );
+        }
+    } else {
+        let response = app.oneshot(request("POST", path, true)?).await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    privacy_web::test_support::close(pool, admin, schema).await?;
+    Ok(())
+}
 
 fn register_private_listeners(
     handles: [(&'static str, Option<tokio::task::JoinHandle<()>>); 2],

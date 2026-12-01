@@ -5,9 +5,10 @@ use crate::{
 };
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use oteryn_identity::{
-    reset::{DeliveryKey, audit},
+    reset::{self, DeliveryKey, audit},
     verify::token_hash,
 };
+use oteryn_notify::smtp::AccountMail;
 use oteryn_web::Language;
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -24,35 +25,29 @@ impl std::fmt::Debug for Mailer {
     }
 }
 pub fn register(registry: &mut Registry, pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
-    if !std::env::var("OTERYN_ACCOUNT_PASSWORD_RESET").is_ok_and(|v| v == "true") {
+    if !reset::enabled() {
         return Ok(());
     }
-    let key = DeliveryKey::parse(&std::env::var("OTERYN_RESET_DELIVERY_KEY")?)
-        .ok_or("invalid reset delivery key")?;
-    let origin = std::env::var("OTERYN_PUBLIC_ORIGIN")?;
-    let uri: axum::http::Uri = origin.parse()?;
-    if uri.scheme_str() != Some("https")
-        || uri.authority().is_none()
-        || uri.path() != "/"
-        || uri.query().is_some()
-    {
-        return Err("reset origin must be an HTTPS origin".into());
-    }
-    let smtp = oteryn_notify::smtp::transport(
-        &std::env::var("OTERYN_SMTP_HOST")?,
-        std::env::var("OTERYN_SMTP_USERNAME")?,
-        std::env::var("OTERYN_SMTP_PASSWORD")?,
-    )
-    .map_err(|_| "SMTP configuration invalid")?;
-    let from = std::env::var("OTERYN_MAIL_FROM")?.parse()?;
+    let Some(key) = std::env::var("OTERYN_RESET_DELIVERY_KEY")
+        .ok()
+        .and_then(|value| DeliveryKey::parse(&value))
+    else {
+        tracing::warn!("password reset delivery disabled: missing or invalid delivery key");
+        return Ok(());
+    };
+    let AccountMail {
+        transport,
+        from,
+        origin,
+    } = AccountMail::configured().map_err(|_| "reset mail configuration invalid")?;
     registry.register(
         "email.password-reset",
         Arc::new(Mailer {
             pool,
             key,
-            smtp,
+            smtp: transport,
             from,
-            origin: origin.trim_end_matches('/').into(),
+            origin,
         }),
     )?;
     Ok(())

@@ -38,8 +38,13 @@ pub async fn command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
 
 async fn serve(require_signup: bool) -> Result<bool, Box<dyn std::error::Error>> {
     let db = pool()?;
-    if require_signup && !crate::registration_delivery::ready(db.clone()) {
-        return Err("registration delivery is not configured".into());
+    if require_signup {
+        if !crate::registration_delivery::ready() {
+            return Err("registration delivery is not configured".into());
+        }
+        if !oteryn_identity::login::enabled() {
+            return Err("browser login is not configured".into());
+        }
     }
     Ok(tokio::time::timeout(BUDGET, schema(&db)).await??)
 }

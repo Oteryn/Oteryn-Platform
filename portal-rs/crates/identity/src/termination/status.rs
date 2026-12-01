@@ -1,4 +1,5 @@
 //! Read-only account closure status derived from the lifecycle and retained Game evidence.
+use super::game_closure::RETRYABLE_REFUSALS;
 use super::{AccountId, Error, Result, Terminations};
 use sqlx::{PgPool, types::time::OffsetDateTime};
 use uuid::Uuid;
@@ -78,6 +79,7 @@ struct Evidence {
     close_issued: bool,
     conflict: bool,
     outcome: Option<String>,
+    result_code: Option<String>,
     terminal_confirmed: bool,
 }
 
@@ -97,6 +99,13 @@ impl From<Evidence> for ClosureStatus {
                 GameState::NotRequired
             }
             (_, _, true, _) => GameState::Review,
+            (PlatformState::Cancelled, _, _, Some("REJECTED"))
+                if e.result_code
+                    .as_deref()
+                    .is_some_and(|code| RETRYABLE_REFUSALS.contains(&code)) =>
+            {
+                GameState::Unavailable
+            }
             (_, _, _, Some("REJECTED")) => GameState::Refused,
             (PlatformState::Cancelled | PlatformState::Finalized, _, _, Some("COMMITTED"))
                 if e.terminal_confirmed =>
@@ -145,6 +154,7 @@ async fn read(
                 w.close_operation_id IS NOT NULL AS close_issued,
                 COALESCE(w.invalid OR (w.close_operation_id IS NOT NULL AND (s.invalid OR f.invalid)), false) AS conflict,
                 attempt.receipt->>'outcome' AS outcome,
+                attempt.receipt->>'result_code' AS result_code,
                 COALESCE(f.highest_epoch = s.epoch
                     AND attempt.receipt->'result_data'->>'closure_state' =
                         CASE WHEN t.cancelled_at IS NOT NULL THEN 'CANCELLED'

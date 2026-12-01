@@ -109,6 +109,20 @@ pub async fn assemble(pool: &PgPool, owner: AccountId) -> Result<JournalExport, 
     .await
 }
 
+/// Adapt qualified owner sections to the identity download format.
+pub async fn export_snapshot(
+    pool: &PgPool,
+    owner: AccountId,
+) -> Result<oteryn_identity::export::JournalSnapshot, Error> {
+    let export = assemble(pool, owner).await?;
+    let sections = |families| serde_json::to_value(families).map_err(|_| Error::Unavailable);
+    Ok(oteryn_identity::export::JournalSnapshot {
+        g9: sections(export.g9)?,
+        g10: sections(export.g10)?,
+        g11: sections(export.g11)?,
+    })
+}
+
 async fn assemble_with(
     pool: &PgPool,
     owner: AccountId,

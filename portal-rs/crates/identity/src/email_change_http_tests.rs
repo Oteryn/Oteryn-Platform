@@ -24,6 +24,10 @@ fn req(
         .insert(ConnectInfo("192.0.2.44:1234".parse::<SocketAddr>()?));
     Ok(request)
 }
+fn test_router(service: Service, sessions: SessionLayer, mail_ready: bool) -> Router {
+    router(service, sessions, mail_ready).layer(Extension(BrowserLogin(true)))
+}
+
 #[tokio::test]
 async fn disabled_routes_are_absent() -> TestResult {
     let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
@@ -33,7 +37,7 @@ async fn disabled_routes_are_absent() -> TestResult {
         origin: "https://portal.example.invalid".into(),
         security: Arc::new(DenySecurity),
     };
-    let app = router(service, SessionLayer::new(pool), false);
+    let app = test_router(service, SessionLayer::new(pool), false);
     for path in ["/en/account/security/email", "/en/email-change/recover"] {
         assert_eq!(
             app.clone()
@@ -56,7 +60,7 @@ async fn postgres_browser_token_form_csrf_refusal_and_bad_input() -> TestResult 
         origin: "https://portal.example.invalid".into(),
         security: Arc::new(DenySecurity),
     };
-    let app = router(service, SessionLayer::new(db.pool.clone()), false);
+    let app = test_router(service, SessionLayer::new(db.pool.clone()), false);
     let path = format!("/en/email-change/revert/{}", "a".repeat(64));
     let response = app.clone().oneshot(req("GET", &path, "", "")?).await?;
     assert_eq!(response.status(), StatusCode::OK);
@@ -115,17 +119,30 @@ async fn postgres_browser_token_form_csrf_refusal_and_bad_input() -> TestResult 
     Ok(())
 }
 struct Authority;
-type SecurityFuture<'a> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, sqlx::Error>> + Send + 'a>>;
+type SecurityFuture<'a, T = bool> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, sqlx::Error>> + Send + 'a>>;
 impl Security for Authority {
+    fn prepare_recovery<'a>(
+        &'a self,
+        _: &'a PgPool,
+        _: Option<Uuid>,
+        raw: &'a str,
+        _: bool,
+    ) -> SecurityFuture<'a, Option<String>> {
+        Box::pin(async move { Ok(Some(raw.to_owned())) })
+    }
+
     fn proof<'a>(
         &'a self,
         _: &'a mut sqlx::PgConnection,
         _: Uuid,
         _: bool,
         proof: &'a str,
-    ) -> SecurityFuture<'a> {
-        Box::pin(async move { Ok(proof == "verified-test-proof") })
+        _: bool,
+    ) -> SecurityFuture<'a, Option<VerifiedProof>> {
+        Box::pin(
+            async move { Ok((proof == "verified-test-proof").then_some(VerifiedProof::Current)) },
+        )
     }
     fn revoke<'a>(&'a self, _: &'a mut sqlx::PgConnection, _: Uuid) -> SecurityFuture<'a> {
         Box::pin(async { Ok(true) })
@@ -170,7 +187,7 @@ async fn postgres_browser_confirmation_changes_address_and_rejects_replay() -> T
         .next()
         .ok_or("missing confirmation token")?;
     let path = format!("/en/email-change/confirm/{token}");
-    let app = router(service, SessionLayer::new(db.pool.clone()), false);
+    let app = test_router(service, SessionLayer::new(db.pool.clone()), false);
     let response = app.clone().oneshot(req("GET", &path, "", "")?).await?;
     assert_eq!(response.status(), StatusCode::OK);
     let cookie = response
@@ -228,7 +245,7 @@ async fn postgres_signed_out_email_recovery_uses_key_and_confirms_without_wait()
             [9; 32],
         ))),
     };
-    let app = router(service, SessionLayer::new(db.pool.clone()), true);
+    let app = test_router(service, SessionLayer::new(db.pool.clone()), true);
     let path = "/en/email-change/recover";
     let response = app.clone().oneshot(req("GET", path, "", "")?).await?;
     assert_eq!(response.status(), StatusCode::OK);
@@ -360,7 +377,7 @@ async fn backup_confirmation_and_removal_preserve_authenticated_settings_flow() 
             .await?,
         Outcome::Requested
     );
-    let app = router(service, SessionLayer::new(db.pool.clone()), false);
+    let app = test_router(service, SessionLayer::new(db.pool.clone()), false);
     let settings = "/en/account/security/email";
     let mut results = Vec::new();
     for (recipient, action, expected_backup, notice) in [
@@ -449,7 +466,7 @@ async fn postgres_email_change_without_delivery_preserves_recovery_key_and_sessi
         origin: "https://portal.example.invalid".into(),
         security: Arc::new(TransactionalSecurity(Mfa::new(db.pool.clone(), [7; 32]))),
     };
-    let app = router(service, SessionLayer::new(db.pool.clone()), false);
+    let app = test_router(service, SessionLayer::new(db.pool.clone()), false);
     let csrf = "c".repeat(64);
     let signed_in = "a".repeat(64);
     let guest = "b".repeat(64);
@@ -487,4 +504,77 @@ async fn postgres_email_change_without_delivery_preserves_recovery_key_and_sessi
     ).bind(id).fetch_one(&db.pool).await?);
     db.close().await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn browser_email_change_and_revert_complete_with_login_disabled() -> TestResult {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let id: Uuid = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES('old@example.invalid',$1,'active','en',now()) RETURNING id")
+        .bind(oteryn_identity::password::hash("test-password")?).fetch_one(&db.pool).await?;
+    let service = Service {
+        pool: db.pool.clone(),
+        enabled: true,
+        origin: "https://portal.example.invalid".into(),
+        security: Arc::new(Authority),
+    };
+    let outcome = service
+        .request(
+            id,
+            Request {
+                email: "new@example.invalid".into(),
+                email_confirmation: "new@example.invalid".into(),
+                current_password: "test-password".into(),
+                proof: "verified-test-proof".into(),
+                recovery: true,
+                backup: false,
+            },
+        )
+        .await?;
+    assert_eq!(outcome, Outcome::Requested);
+    let app = router(service, SessionLayer::new(db.pool.clone()), true)
+        .layer(Extension(BrowserLogin(false)));
+    for (recipient, action, message) in [
+        ("new@example.invalid", "confirm", "Email updated."),
+        ("old@example.invalid", "revert", "Email change reverted."),
+    ] {
+        let mail: String =
+            sqlx::query_scalar("SELECT body FROM account_email_change_mail WHERE recipient=$1")
+                .bind(recipient)
+                .fetch_one(&db.pool)
+                .await?;
+        let token = mail.rsplit('/').next().ok_or("missing token")?;
+        let path = format!("/en/email-change/{action}/{token}");
+        let response = app.clone().oneshot(req("GET", &path, "", "")?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response.headers()[header::SET_COOKIE]
+            .to_str()?
+            .split(';')
+            .next()
+            .ok_or("missing cookie")?
+            .to_owned();
+        let html = String::from_utf8(to_bytes(response.into_body(), 100000).await?.to_vec())?;
+        let csrf = html
+            .split("name=\"_csrf\" value=\"")
+            .nth(1)
+            .and_then(|part| part.split('"').next())
+            .ok_or("missing CSRF")?;
+        let refused = app
+            .clone()
+            .oneshot(req("POST", &path, &cookie, "")?)
+            .await?;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let success = app
+            .clone()
+            .oneshot(req("POST", &path, &cookie, &format!("_csrf={csrf}"))?)
+            .await?;
+        assert_eq!(success.status(), StatusCode::OK);
+        assert!(!success.headers().contains_key(header::LOCATION));
+        assert_eq!(success.headers()[header::CACHE_CONTROL], "no-store");
+        let html = String::from_utf8(to_bytes(success.into_body(), 100000).await?.to_vec())?;
+        assert!(html.contains(message));
+        assert!(!html.contains(token));
+    }
+    db.close().await
 }

@@ -31,6 +31,7 @@ struct Services {
     notifications: Option<Arc<oteryn_notify::Notifications>>,
     termination: termination::Terminations,
     game_enabled: bool,
+    intake_enabled: bool,
 }
 #[derive(Debug)]
 pub(crate) struct TerminationBoundary;
@@ -139,10 +140,16 @@ pub fn configured_router(pool: PgPool, termination: termination::Terminations) -
         pool,
         termination,
         oteryn_identity::navigation::game_closure_enabled(),
+        oteryn_identity::navigation::closure_enabled(),
     )
 }
 
-fn router(pool: PgPool, termination: termination::Terminations, game_enabled: bool) -> Router {
+fn router(
+    pool: PgPool,
+    termination: termination::Terminations,
+    game_enabled: bool,
+    intake_qualified: bool,
+) -> Router {
     let notifications = oteryn_notify::Unsubscribe::configured()
         .ok()
         .map(|unsubscribe| {
@@ -164,7 +171,8 @@ fn router(pool: PgPool, termination: termination::Terminations, game_enabled: bo
             "/{lang}/account/privacy/delete/cancel",
             axum::routing::post(cancel),
         );
-    if termination.accepts_requests() && game_enabled {
+    let intake_enabled = termination.accepts_requests() && game_enabled && intake_qualified;
+    if intake_enabled {
         routes = routes.route(
             "/{lang}/account/privacy/delete",
             axum::routing::post(delete),
@@ -195,6 +203,7 @@ fn router(pool: PgPool, termination: termination::Terminations, game_enabled: bo
             notifications,
             termination,
             game_enabled,
+            intake_enabled,
         })
         .layer(tower_http::limit::RequestBodyLimitLayer::new(16 * 1024));
     oteryn_web::ratelimit::finish_routes(routes)
@@ -663,8 +672,7 @@ async fn deletion(
 ) -> Result<Response, StatusCode> {
     let id = s.account_id().await.ok_or(StatusCode::FORBIDDEN)?;
     let closure = st.termination.latest_status(id).await.map_err(failure)?;
-    let intake_enabled = st.termination.accepts_requests() && st.game_enabled;
-    if closure.is_none() && !intake_enabled {
+    if closure.is_none() && !st.intake_enabled {
         return Err(StatusCode::NOT_FOUND);
     }
     let pending = closure.as_ref().is_some_and(|state| {
@@ -673,7 +681,7 @@ async fn deletion(
             PlatformState::Scheduled | PlatformState::Pending
         )
     });
-    let request_enabled = intake_enabled
+    let request_enabled = st.intake_enabled
         && closure
             .as_ref()
             .is_none_or(|state| state.platform == PlatformState::Cancelled);
@@ -1045,6 +1053,100 @@ mod deletion_tests {
         result
     }
 
+    #[tokio::test]
+    async fn closure_intake_requires_login_and_lcfa_in_browser_router()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const PROFILE: &str = "PORTAL_TEST_CLOSURE_INTAKE";
+        let Ok(profile) = std::env::var(PROFILE) else {
+            for profile in ["enabled", "login-disabled", "lcfa-disabled"] {
+                let status = std::process::Command::new(std::env::current_exe()?)
+                    .args(["--exact", "account_lifecycle_http::deletion_tests::closure_intake_requires_login_and_lcfa_in_browser_router"])
+                    .env(PROFILE, profile)
+                    .env("PORTAL_ACCOUNT_TERMINATION_ENABLED", "true")
+                    .env("PORTAL_ACCOUNT_CLOSURE_ENABLED", "true")
+                    .env("PORTAL_ACCOUNT_CLOSURE_RECOVERY_GENERATION", "3")
+                    .env("OTERYN_ACCOUNT_LOGIN", (profile != "login-disabled").to_string())
+                    .env("OTERYN_LCFA_ENABLED", (profile != "lcfa-disabled").to_string())
+                    .env("OTERYN_LCFA_SOURCE_AUTHORITY", "oteryn:portfolio")
+                    .env("OTERYN_ENV", "testing")
+                    .status()?;
+                assert!(status.success(), "{profile}");
+            }
+            return Ok(());
+        };
+        let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+        let (pool, admin, schema) = crate::privacy_web::test_support::database(&url).await?;
+        let account = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+             VALUES('closure-gate@example.test','!fixture','active','en',now()) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await?;
+        let password = "closure gate fixture password";
+        let actor = test_termination_actor(&pool, account, password).await?;
+        let session = Sha256::digest(actor.0.as_bytes()).to_vec();
+        let csrf: String =
+            sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+                .bind(&session)
+                .fetch_one(&pool)
+                .await?;
+        let runtime = crate::account_closure::configured(pool.clone())?;
+        let app = configured_router(pool.clone(), runtime.terminations)
+            .layer(Extension(Language::En))
+            .layer(Extension(ConnectInfo(
+                "127.0.0.1:12345".parse::<SocketAddr>()?,
+            )));
+        let request = |method, csrf| {
+            let form = serde_urlencoded::to_string([
+                ("_csrf", csrf),
+                ("current_password", password),
+                ("confirmation", "TERMINATE"),
+            ])?;
+            Ok::<_, Box<dyn std::error::Error>>(
+                Request::builder()
+                    .method(method)
+                    .uri("/en/account/privacy/delete")
+                    .header(
+                        "cookie",
+                        format!("{}={}", oteryn_web::session::COOKIE_NAME, actor.0),
+                    )
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(form))?,
+            )
+        };
+        let enabled = profile == "enabled";
+        let page = app.clone().oneshot(request("GET", "")?).await?;
+        assert_eq!(
+            page.status(),
+            if enabled {
+                StatusCode::OK
+            } else {
+                StatusCode::NOT_FOUND
+            }
+        );
+        if enabled {
+            let refusal = app.clone().oneshot(request("POST", "bad")?).await?;
+            assert_eq!(refusal.status(), StatusCode::FORBIDDEN);
+        }
+        let submit = app.oneshot(request("POST", csrf.as_str())?).await?;
+        assert_eq!(
+            submit.status(),
+            if enabled {
+                StatusCode::SEE_OTHER
+            } else {
+                StatusCode::METHOD_NOT_ALLOWED
+            }
+        );
+        let live: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT FROM web_sessions WHERE id_hash=$1)")
+                .bind(session)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(live, !enabled);
+        crate::privacy_web::test_support::close(pool, admin, schema).await?;
+        Ok(())
+    }
+
     async fn post_delete_with_character(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
         let account: Uuid = sqlx::query_scalar(
             "INSERT INTO accounts(email,password_hash,status,locale)
@@ -1075,7 +1177,7 @@ mod deletion_tests {
             ("confirmation", "TERMINATE"),
         ])?;
         let peer: SocketAddr = "127.0.0.1:12345".parse()?;
-        let response = router(pool.clone(), test_game_terminations(pool)?, true)
+        let response = router(pool.clone(), test_game_terminations(pool)?, true, true)
             .layer(Extension(Language::En))
             .layer(Extension(ConnectInfo(peer)))
             .oneshot(

@@ -707,3 +707,149 @@ async fn reset_requests_preserve_live_link_past_cooldown() -> Result<(), Box<dyn
     assert_ne!(token(&db.pool).await?, original);
     db.close().await
 }
+
+#[tokio::test]
+async fn r2_claimed_reset_survives_terminal_smtp_failure() -> Result<(), Box<dyn std::error::Error>>
+{
+    let db = open().await?.ok_or("PostgreSQL required")?;
+    let id = account(&db.pool).await?;
+    let email = "reset@example.test";
+    request_with_replacement(&db.pool, email, &key()).await?;
+    let original = token(&db.pool).await?;
+    sqlx::query(
+        "WITH aged AS (
+             UPDATE account_password_resets SET created_at=clock_timestamp()-interval '2 minutes'
+             WHERE account_id=$1 RETURNING created_at
+         )
+         UPDATE outbox SET state='dead', attempts=5,last_error='reset delivery failed',
+             mail_reset_issued_at=aged.created_at FROM aged WHERE kind='email.password-reset'",
+    )
+    .bind(id)
+    .execute(&db.pool)
+    .await?;
+    request_with_replacement(&db.pool, email, &key()).await?;
+    assert!(token(&db.pool).await? == original);
+    assert_eq!(
+        complete(&db.pool, input("other@example.test", &original)).await?,
+        Completion::Refused
+    );
+    assert_eq!(
+        complete(&db.pool, input(email, &original)).await?,
+        Completion::Completed
+    );
+    assert_eq!(
+        complete(&db.pool, input(email, &original)).await?,
+        Completion::Refused
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn r2_backup_reissue_waits_for_crypto_outside_writer()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = open().await?.ok_or("PostgreSQL required")?;
+    let id = account(&db.pool).await?;
+    let backup = "backup@example.test";
+    let browser = b"expected browser";
+    sqlx::query("INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,$2,clock_timestamp())")
+        .bind(id).bind(backup).execute(&db.pool).await?;
+    request(&db.pool, backup, &key()).await?;
+    let raw = token(&db.pool).await?;
+    assert!(matches!(
+        issue_key_reissue(&db.pool, Enabled(true), backup, &"f".repeat(64), browser).await,
+        Err(Error::Rejected)
+    ));
+    let slots = recovery_key::ARGON2_SLOTS.acquire_many(2).await?;
+    let pool = db.pool.clone();
+    let issue = tokio::spawn(async move {
+        issue_key_reissue(&pool, Enabled(true), backup, &raw, browser).await
+    });
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+    drop(slots);
+    let grant = issue.await??;
+    assert!(matches!(
+        confirm_key_reissue(
+            &db.pool,
+            Enabled(true),
+            &grant.grant,
+            &grant.recovery_key,
+            b"other browser"
+        )
+        .await,
+        Err(Error::Rejected)
+    ));
+    let slots = recovery_key::ARGON2_SLOTS.acquire_many(2).await?;
+    let pool = db.pool.clone();
+    let confirmation = tokio::spawn(async move {
+        confirm_key_reissue(
+            &pool,
+            Enabled(true),
+            &grant.grant,
+            &grant.recovery_key,
+            browser,
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+    drop(slots);
+    confirmation.await??;
+    let stored: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM account_recovery_keys WHERE account_id=$1 AND confirmed_at IS NOT NULL)")
+        .bind(id).fetch_one(&db.pool).await?;
+    assert!(stored);
+    db.close().await
+}
+
+#[tokio::test]
+async fn forgot_password_preserves_live_backup_reissue_grant()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = open().await?.ok_or("PostgreSQL required")?;
+    let id = account(&db.pool).await?;
+    let backup = "backup@example.test";
+    let browser = b"owner browser";
+    sqlx::query("INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,$2,clock_timestamp())")
+        .bind(id).bind(backup).execute(&db.pool).await?;
+    request_with_replacement(&db.pool, backup, &key()).await?;
+    let raw = token(&db.pool).await?;
+    sqlx::query("UPDATE account_password_resets SET created_at=clock_timestamp()-interval '2 minutes' WHERE account_id=$1")
+        .bind(id).execute(&db.pool).await?;
+    let grant = issue_key_reissue(&db.pool, Enabled(true), backup, &raw, browser).await?;
+    request_with_replacement(&db.pool, "reset@example.test", &key()).await?;
+    request_with_replacement(&db.pool, backup, &key()).await?;
+    assert!(matches!(
+        confirm_key_reissue(
+            &db.pool,
+            Enabled(true),
+            &grant.grant,
+            &grant.recovery_key,
+            b"other browser"
+        )
+        .await,
+        Err(Error::Rejected)
+    ));
+    confirm_key_reissue(
+        &db.pool,
+        Enabled(true),
+        &grant.grant,
+        &grant.recovery_key,
+        browser,
+    )
+    .await?;
+    assert!(matches!(
+        confirm_key_reissue(
+            &db.pool,
+            Enabled(true),
+            &grant.grant,
+            &grant.recovery_key,
+            browser
+        )
+        .await,
+        Err(Error::Rejected)
+    ));
+    request_with_replacement(&db.pool, backup, &key()).await?;
+    let jobs: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM outbox WHERE kind='email.password-reset'")
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(jobs, 2);
+    db.close().await
+}

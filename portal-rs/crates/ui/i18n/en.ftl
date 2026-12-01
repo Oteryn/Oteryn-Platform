@@ -97,6 +97,9 @@ register-password-error = Use at least 10 characters and at most 256 bytes.
 register-confirm-error = Passwords must match.
 register-consent-error = Accept the current document version.
 verify-title = E-mail verification
+register-work-error = We could not complete the registration check. Try again.
+register-work-throttled = There have been too many registration checks. Try again shortly.
+register-work-retry = There have been too many registration checks. Try again in %s s.
 verify-inbox = Check your inbox for an e-mail with the next steps.
 verify-success = Your e-mail has been verified.
 verify-invalid = This link is invalid or has expired. Request a new verification e-mail.
@@ -350,6 +353,7 @@ shell-account-closure-pending = Pending account closure
 shell-account-overview-back = Back to account overview
 shell-account-sudo = Confirm your password
 shell-account-export-sudo = Confirm your password to download your account data.
+shell-account-export-with-journal = Download account data with Game journal
 # Client onboarding
 onboarding-guide = Client setup guide
 onboarding-download-intro = Choose the current Oteryn client for your operating system and processor.
