@@ -55,6 +55,18 @@ async fn reads_success_and_bad_input() -> TestResult {
         .connect_with(options.database(&name))
         .await?;
     oteryn_db::MIGRATOR.run_to(20261202101200, &pool).await?;
+    // Three charges were accepted under the registration limits of five.
+    sqlx::query("UPDATE registration_abuse_policy SET enabled=true WHERE singleton")
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count) VALUES
+         ('identity-registration-attempt',decode(repeat('04',32),'hex'),now()-interval '5 minutes',3),
+         ('identity-registration-challenge',decode(repeat('05',32),'hex'),now()-interval '5 minutes',3),
+         ('identity-termination',decode(repeat('06',32),'hex'),now()-interval '5 minutes',4)",
+    )
+    .execute(&pool)
+    .await?;
     sqlx::query(
         "WITH history AS (
            INSERT INTO accounts(email, password_hash, locale, created_at)
@@ -220,6 +232,7 @@ async fn reads_success_and_bad_input() -> TestResult {
             .await
             .map_err(|status| status.to_string())?,
     )?;
+    assert_eq!(before, 1, "legacy denial for a fixed limit still counts");
     for _ in 0..policy.limit() + 2 {
         // Extra denied charges must still contribute only one saturated window.
         let _ = limiter.check(policy, std::slice::from_ref(&keys)).await;
@@ -309,6 +322,33 @@ async fn reads_success_and_bad_input() -> TestResult {
             StatusCode::BAD_REQUEST,
             "{path}"
         );
+    }
+    let mut connection = pool.acquire().await?;
+    let mut policy = oteryn_identity::abuse::policy::read(&mut *connection)
+        .await?
+        .values;
+    policy.attempt_limit = 2;
+    policy.challenge_limit = 2;
+    oteryn_identity::abuse::policy::update(&mut connection, &policy).await?;
+    drop(connection);
+    for (path, attempt, challenge) in [
+        (
+            ROUTES[1].0,
+            "identity-registration-attempt</th><td>2</td><td>120</td><td>1</td>",
+            "identity-registration-challenge</th><td>2</td><td>120</td><td>0</td>",
+        ),
+        (
+            ROUTES[2].0,
+            "identity-registration-attempt,2,120,1\r\n",
+            "identity-registration-challenge,2,120,0\r\n",
+        ),
+    ] {
+        let response = send(app.clone(), path, "").await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 256 * 1024).await?;
+        let report = String::from_utf8_lossy(&body);
+        assert!(report.contains(attempt), "{path}: {report}");
+        assert!(report.contains(challenge), "{path}: {report}");
     }
     for (path, query, english, polish) in [
         (
