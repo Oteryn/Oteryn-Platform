@@ -120,8 +120,10 @@ fn opt_uuid(s: Option<&str>) -> Result<Uuid> {
 pub async fn admit(tx: &mut PgConnection, scope: &Scope) -> Result<Admission> {
     let account_id = uuid(&scope.account).map_err(|_| Error::Conflict)?;
     let items = ITEM_FAMILIES.contains(&scope.family.as_str());
+    // Match restore disposition and receipt publication before proving the cut.
+    shared_restore_fence(tx).await?;
     account(tx, account_id).await?;
-    shared_fences(tx).await?;
+    shared_issuance_fence(tx).await?;
     let restored = restore_generation(tx).await?;
     let recovery = counter(&scope.recovery).map_err(|_| Error::Conflict)?;
     // Zero denotes no restore notice. Once acknowledged, the generation

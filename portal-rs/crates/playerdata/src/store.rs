@@ -748,11 +748,6 @@ impl Store {
         let mut tx = self.pool.begin().await?;
         lock_account(&mut tx, &scope.account).await?;
         shared_authority(&mut tx, &scope.authority).await?;
-        if scope.family == "game_login" {
-            // Admission takes the account row and issuance locks before promotion.
-            // Take restore first to match the disposition operator's lock order.
-            crate::authority::shared_restore_fence(&mut tx).await?;
-        }
         if !lease.fence(&mut tx, &scope).await?.is_owner() {
             return Err(Error::Conflict);
         }
