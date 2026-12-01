@@ -728,9 +728,15 @@ async fn recovery_fixture(
     let mut ring =
         keys::Keyring::create_scoped(settings, keys::Scope::Recovery, Memory::default())?;
     let key = ring.generate_next("recovery-wave2")?;
-    registry.publish(&key).await?;
+    registry
+        .publish(&key)
+        .await
+        .map_err(|cause| format!("recovery fixture trust publication: {cause}"))?;
     sqlx::query("UPDATE native_game_signing_trust_key_versions SET trusted_at=trusted_at-interval '60 seconds'").execute(&f.db.pool).await?;
-    let trust = registry.snapshot().await?;
+    let trust = registry
+        .snapshot()
+        .await
+        .map_err(|cause| format!("recovery fixture trust snapshot: {cause}"))?;
     let now: i64 =
         sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
             .fetch_one(&f.db.pool)
