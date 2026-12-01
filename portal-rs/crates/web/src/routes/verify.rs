@@ -16,12 +16,14 @@ use oteryn_identity::{
     AccountId,
     accounts::{address_available, claim_lock, normalize_email},
     consents::FeatureFlags,
+    login::{RETURN_KEY, authorize_return},
     password, reset, verify,
 };
 use serde::Deserialize;
 const FLASH: SessionKey<String> = SessionKey::new("identity.verification_flash");
 /// Pending referral code set by the community referral link (anonymous browsers).
 const REFERRAL: SessionKey<String> = SessionKey::new("referral.code");
+const OAUTH_RETURN: SessionKey<serde_json::Value> = SessionKey::new(RETURN_KEY);
 const CORRECTION_FEATURE: &str = "pending-signup-email-correction";
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -176,16 +178,30 @@ async fn verification(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if let Some(id) = valid {
-        // A fresh anonymous session keeps only a pending referral code.
         let referral = session
             .get(REFERRAL)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let oauth_return = if session.account_id().await.is_none() {
+            session
+                .get(OAUTH_RETURN)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .filter(|target| target.as_str().is_some_and(authorize_return))
+        } else {
+            None
+        };
         if !crate::session::logout_for_verification(&session, id)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         {
             return message(language, &session, "verify-success", StatusCode::OK).await;
+        }
+        if let Some(target) = oauth_return {
+            session
+                .set(OAUTH_RETURN, &target)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         }
         if let Some(code) = referral {
             session

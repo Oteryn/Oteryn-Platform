@@ -68,6 +68,111 @@ async fn audit02_resend_locales_share_source_budget_and_cooldown()
 }
 
 #[tokio::test]
+async fn verification_preserves_legacy_oauth_return() -> Result<(), Box<dyn std::error::Error>> {
+    let target = "/oauth/authorize?response_type=code&client_id=oteryn-client&state=s%20t";
+    verify_legacy_oauth_return(serde_json::json!(target), Some(target)).await
+}
+
+#[tokio::test]
+async fn verification_discards_invalid_legacy_oauth_return()
+-> Result<(), Box<dyn std::error::Error>> {
+    for stored in [
+        serde_json::json!("//elsewhere.example.test/oauth/authorize?state=s"),
+        serde_json::json!({"target": "/oauth/authorize?state=s"}),
+    ] {
+        verify_legacy_oauth_return(stored, None).await?;
+    }
+    Ok(())
+}
+
+async fn verify_legacy_oauth_return(
+    stored: serde_json::Value,
+    expected: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let id: AccountId = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,locale) VALUES('verify-oauth@example.test','unused','en') RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let raw = "a".repeat(64);
+    let hash = Sha256::digest(raw.as_bytes()).to_vec();
+    let csrf = "b".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at,data)
+         VALUES($1,'regression',$2,now()+interval '1 hour',now()+interval '1 day',$3)",
+    )
+    .bind(&hash)
+    .bind(&csrf)
+    .bind(serde_json::json!({
+        "oauth_return": stored,
+        "referral.code": "invite-code",
+        "mfa_pending": "old-challenge"
+    }))
+    .execute(&db.pool)
+    .await?;
+    let token = "c".repeat(64);
+    sqlx::query(
+        "INSERT INTO account_email_tokens(account_id,token_hash,purpose,expires_at)
+         VALUES($1,$2,'verify_email',now()+interval '1 hour')",
+    )
+    .bind(id)
+    .bind(verify::token_hash(&token))
+    .execute(&db.pool)
+    .await?;
+    let app = crate::router(
+        AppState {
+            db: db.pool.clone(),
+        },
+        "static",
+    )
+    .layer(Extension(ConnectInfo(
+        "192.0.2.81:1234".parse::<std::net::SocketAddr>()?,
+    )));
+    let response = app
+        .oneshot(
+            Request::post(format!("/en/verify-email?token={token}"))
+                .header("x-csrf-token", &csrf)
+                .header("cookie", format!("{}={raw}", crate::session::COOKIE_NAME))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response.headers()["set-cookie"].to_str()?;
+    let fresh = cookie
+        .strip_prefix(&format!("{}=", crate::session::COOKIE_NAME))
+        .and_then(|rest| rest.split_once(';'))
+        .ok_or("missing replacement session cookie")?
+        .0;
+    assert_ne!(fresh, raw);
+    let (account, fresh_csrf, data): (Option<AccountId>, String, serde_json::Value) =
+        sqlx::query_as("SELECT account_id,csrf_token,data FROM web_sessions WHERE id_hash=$1")
+            .bind(Sha256::digest(fresh.as_bytes()).to_vec())
+            .fetch_one(&db.pool)
+            .await?;
+    assert!(account.is_none());
+    assert_ne!(fresh_csrf, csrf);
+    assert_eq!(data["referral.code"], "invite-code");
+    assert!(data.get("mfa_pending").is_none());
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM web_sessions WHERE id_hash=$1)"
+        )
+        .bind(hash)
+        .fetch_one(&db.pool)
+        .await?
+    );
+    db.close().await?;
+    assert_eq!(
+        data.get("oauth_return"),
+        expected.map(serde_json::Value::from).as_ref()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn verification_preserves_unrelated_session_and_logs_out_own_account()
 -> Result<(), Box<dyn std::error::Error>> {
     verify_session_ownership(SessionCase::SignedIn).await
