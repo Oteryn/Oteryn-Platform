@@ -804,19 +804,26 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
     let csrf = format!("_csrf={}", "c".repeat(64));
     let opt_in = format!("{csrf}&enabled=true");
     for unavailable in [&app, &configured(Some("true"))] {
-        assert_eq!(
-            journal_request(unavailable, preference, "a", Some(&opt_in))
-                .await?
-                .0,
-            StatusCode::SERVICE_UNAVAILABLE
-        );
         for lang in ["en", "pl"] {
+            let email = format!("/{lang}/account/journal/reports/email");
+            assert_eq!(
+                journal_request(unavailable, &email, "a", Some(&opt_in))
+                    .await?
+                    .0,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
             let path = report.replace("/en/", &format!("/{lang}/"));
             let (status, body) = journal_request(unavailable, &path, "a", None).await?;
             assert_eq!(status, StatusCode::OK);
             assert!(!body.contains("action=\"reports/email\""));
         }
     }
+    let stored: Option<bool> =
+        sqlx::query_scalar("SELECT email_enabled FROM pd_report_preferences WHERE account_id=$1")
+            .bind(id(1))
+            .fetch_optional(&db.pool)
+            .await?;
+    assert_eq!(stored, None, "refused opt-ins must leave no preference row");
     for (body, expected) in [
         ("enabled=true", StatusCode::FORBIDDEN),
         (
