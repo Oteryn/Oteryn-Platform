@@ -1642,6 +1642,240 @@ impl Handoff {
     }
 }
 
+async fn assert_reversed_payment_pages(
+    h: &Harness,
+    order: &Handoff,
+    receipt: Uuid,
+    state: OrderState,
+) -> TestResult {
+    use axum::{Extension, middleware, routing::get};
+    use oteryn_payments::{account, coin::checkout_path, coin_http};
+    use oteryn_web::session::{self, BrowserSession, PrivilegeChange, SessionLayer};
+
+    sqlx::query(
+        "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
+                 VALUES($1,$1::text||'@example.invalid',now(),'unused','active','en')",
+    )
+    .bind(order.payer)
+    .execute(&h.pool)
+    .await?;
+    let payer = order.payer;
+    let login = Router::new()
+        .route(
+            "/test-login",
+            get(
+                move |Extension(session): Extension<BrowserSession>| async move {
+                    session::rotate(&session, PrivilegeChange::Login(payer))
+                        .await
+                        .unwrap();
+                    StatusCode::OK
+                },
+            ),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            SessionLayer::new(h.pool.clone()),
+            session::middleware,
+        ));
+    let login = login
+        .oneshot(Request::get("/test-login").body(Body::empty())?)
+        .await?;
+    let cookie = login.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("missing cookie")?;
+    let pages = account::router(
+        h.pool.clone(),
+        account::Flags {
+            panel_premium_payments: true,
+        },
+    )
+    .merge(coin_http::router(h.pool.clone(), Some(h.coins(true))));
+    let checkout = checkout_path(order.purchase);
+    for (lang, label) in match state {
+        OrderState::Refunded => [("en", "Refunded"), ("pl", "Zwrócona")],
+        OrderState::Chargeback => [("en", "Chargeback"), ("pl", "Obciążenie zwrotne")],
+        _ => return Err("expected a reversal".into()),
+    } {
+        let receipt_path = format!("/{lang}/panel/payments/receipts/{receipt}");
+        let get = |path: &str| {
+            Request::get(path)
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+        };
+        let (status, html) = send(&pages, get(&format!("/{lang}/panel/payments"))?).await;
+        assert_eq!(status, StatusCode::OK);
+        let html = String::from_utf8(html)?;
+        assert!(html.contains(label));
+        assert!(html.contains(&receipt_path));
+        assert!(!html.contains(&checkout));
+        assert_eq!(send(&pages, get(&receipt_path)?).await.0, StatusCode::OK);
+        let (status, html) = send(
+            &pages,
+            get(&format!("/{lang}/panel/payments/coin-checkout"))?,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let html = String::from_utf8(html)?;
+        assert!(html.contains(label));
+        assert!(html.contains(&format!("{checkout}?lang={lang}")));
+        let (status, html) = send(&pages, get(&format!("{checkout}?lang={lang}"))?).await;
+        assert_eq!(status, StatusCode::OK);
+        let html = String::from_utf8(html)?;
+        assert!(html.contains(&format!("data-payment-state>{label}")));
+        assert!(!html.contains("name=\"action\" value=\"refund\""));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sandbox_reversal_absorbs_exhausted_refund_booking() -> TestResult {
+    use oteryn_db::outbox;
+    use oteryn_payments::refund_policy::{Dispatch, JOB_KIND};
+
+    for (kind, booked, target) in [
+        ("refund", 200, OrderState::Refunded),
+        ("chargeback", 500, OrderState::Chargeback),
+    ] {
+        let h = Harness::new().await?.ok_or("PostgreSQL is required")?;
+        let dispatch = Dispatch::configured(h.pool.clone(), |key| match key {
+            "OTERYN_REFUNDS_ENABLED" | "PORTAL_COIN_PURCHASES_ENABLED" => Some("true".into()),
+            "OTERYN_ENV" => Some("testing".into()),
+            "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.example".into()),
+            _ => None,
+        })
+        .ok_or("sandbox refund worker is required")?;
+        let order = Handoff::new(&h, false).await;
+        let (intent, request, receipt): (Uuid, Uuid, Uuid) = sqlx::query_as(
+            "SELECT payment_intent_id, request_id, receipt_id FROM coin_purchase_orders WHERE id=$1",
+        )
+        .bind(order.purchase)
+        .fetch_one(&h.pool)
+        .await?;
+        let booking = Uuid::now_v7();
+        let mut tx = h.pool.begin().await?;
+        dispatch
+            .queue_in(
+                &mut tx,
+                intent,
+                booking,
+                Some(booked),
+                order.payer,
+                Some(order.payer),
+            )
+            .await?;
+        tx.commit().await?;
+        let body = order.event(&format!("exhausted-{kind}"), kind);
+        let app = h.app();
+        assert_eq!(
+            deliver(&app, &body).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        // Start at the last retry and exhaust it using the worker's claim/finish API.
+        sqlx::query(
+            "UPDATE outbox SET attempts=max_attempts-1 WHERE kind=$1 AND idempotency_key=$2",
+        )
+        .bind(JOB_KIND)
+        .bind(order.purchase.to_string())
+        .execute(&h.pool)
+        .await?;
+        let job = outbox::claim(&h.pool, 1, 60)
+            .await?
+            .pop()
+            .ok_or("missing refund job")?;
+        assert_eq!(
+            deliver(&app, &body).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(outbox::finish(&h.pool, &job, Some("refund delivery failed"), false).await?);
+        drop(app);
+
+        let app = h.app();
+        let unsigned = Request::post(PATH).body(Body::from(body.clone()))?;
+        assert_eq!(send(&app, unsigned).await.0, StatusCode::UNAUTHORIZED);
+        let invalid = event(&format!("wrong-{kind}"), kind, &order.reference, 498);
+        assert_eq!(
+            deliver(&app, &invalid).await.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            deliver(&router(None), &body).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        if booked < 500 {
+            let failing = h.app_with(h.coins_failing(true, 4));
+            assert_eq!(
+                deliver(&failing, &body).await.0,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            let still_booked: (String, bool) = sqlx::query_as(
+                "SELECT state, EXISTS(SELECT FROM wallet_incoming_capacity WHERE id=$2)
+                 FROM outbox WHERE id=$1",
+            )
+            .bind(job.id)
+            .bind(booking)
+            .fetch_one(&h.pool)
+            .await?;
+            assert_eq!(still_booked, ("dead".into(), true));
+        }
+        assert_eq!(h.state(order.payer, request).await, OrderState::Paid);
+        assert_eq!(h.balance(order.payer).await, 500 - booked);
+
+        let (status, reply) = deliver(&app, &body).await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {reply}");
+        assert_eq!(reply["outcome"], "applied");
+        assert_eq!(h.state(order.payer, request).await, target);
+        assert!(
+            h.coins(true)
+                .catalogue(order.payer, None)
+                .await?
+                .recent_orders
+                .iter()
+                .any(|recent| recent.order_id == order.purchase && recent.state == target)
+        );
+        assert_eq!(deliver(&h.app(), &body).await.1["replay"], true);
+        dispatch.deliver(&job).await?;
+        assert_eq!(h.balance(order.payer).await, 0);
+        let result: (String, i64, i64, String, String, bool, bool, i64) = sqlx::query_as(
+            "SELECT r.kind,r.coins,r.debited,r.outcome,j.state,r.id=$2,
+                    EXISTS(SELECT FROM wallet_incoming_capacity WHERE id=$2),
+                    (SELECT count(*) FROM audit_log WHERE request_id=$2 AND action='coin_purchase.refund_superseded')
+             FROM coin_purchase_reversals r JOIN outbox j ON j.id=$3
+             JOIN wallet_entries e ON e.operation_id=r.id AND e.account_id=r.payer_account_id
+                                  AND e.available_delta=-r.debited
+             WHERE r.order_id=$1",
+        )
+        .bind(order.purchase)
+        .bind(booking)
+        .bind(job.id)
+        .fetch_one(&h.pool)
+        .await?;
+        let recorded = if booked == 500 { 500 } else { 500 - booked };
+        assert_eq!(
+            result,
+            (
+                kind.into(),
+                recorded,
+                recorded,
+                "debited".into(),
+                "done".into(),
+                booked == 500,
+                false,
+                1
+            )
+        );
+        let net_debits: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(-sum(e.available_delta),0)::bigint FROM wallet_entries e
+             WHERE e.account_id=$1 AND e.operation_id IN ($2,(SELECT id FROM coin_purchase_reversals WHERE order_id=$3))",
+        ).bind(order.payer).bind(booking).bind(order.purchase).fetch_one(&h.pool).await?;
+        assert_eq!(net_debits, 500);
+        assert_reversed_payment_pages(&h, &order, receipt, target).await?;
+        h.finish().await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn reversal_routes_after_concurrent_bazaar_capture() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;

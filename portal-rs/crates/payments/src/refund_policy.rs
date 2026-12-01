@@ -566,6 +566,47 @@ pub(crate) struct PaidRefund {
     pub prior_capture_refunded_minor: i64,
 }
 
+/// A verified full reversal can absorb an exhausted sandbox booking. Sandbox
+/// dispatch has no external payout and commits its disposition under the same
+/// intent and purchase locks. A live or retryable job must still settle first.
+/// Return the coins already removed and the booking ID if this reversal
+/// absorbed the debit.
+pub(crate) async fn full_reversal_refund_coins_in(
+    tx: &mut Transaction<'_, Postgres>,
+    order: Uuid,
+    intent: Uuid,
+    provider: &str,
+    event: &str,
+) -> Result<(i64, Option<Uuid>), Error> {
+    match paid_refund_in(tx, order).await {
+        Ok(paid) => return Ok((paid.coins, None)),
+        Err(Error::Unavailable) if provider == "test" => (),
+        Err(error) => return Err(error),
+    }
+
+    let (request, coins) = booked_in(tx, order).await?.ok_or(Error::Unavailable)?;
+    let exhausted = sqlx::query(
+        "UPDATE outbox SET state='done',leased_until=NULL,last_error=NULL,updated_at=now()
+         WHERE kind=$1 AND idempotency_key=$2::uuid::text
+           AND payload @> jsonb_build_object('order',$2::uuid,'intent',$3::uuid,
+                                              'request_id',$4::uuid,'coins',$5::bigint)
+           AND (state='dead' OR (state='running' AND attempts>=max_attempts
+                                 AND leased_until<=clock_timestamp()))",
+    )
+    .bind(JOB_KIND)
+    .bind(order)
+    .bind(intent)
+    .bind(request)
+    .bind(coins)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    if exhausted != 1 || !resolve_reversal_refund_in(tx, order, intent, event, None).await? {
+        return Err(Error::Unavailable);
+    }
+    Ok((coins, Some(request)))
+}
+
 pub(crate) async fn paid_refund_in(
     tx: &mut PgConnection,
     order: Uuid,

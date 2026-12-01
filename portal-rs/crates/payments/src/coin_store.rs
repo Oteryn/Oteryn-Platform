@@ -1827,8 +1827,15 @@ impl CoinPurchases {
                 .bind(event.intent_id).bind(event.state.as_str())
                 .execute(&mut **tx).await?;
             if reversal.is_none() {
-                self.record_reversal(tx, key, event, order, kind, ("fenced", 0))
-                    .await?;
+                self.record_reversal(
+                    tx,
+                    key,
+                    event,
+                    order,
+                    kind,
+                    ("fenced", order.order.coins, 0),
+                )
+                .await?;
                 sqlx::query("UPDATE coin_purchase_orders SET state='processing', revision=revision+1, checkout_url=NULL, code=$2, review_required=true, updated_at=now() WHERE id=$1")
                     .bind(order.order.order_id).bind(REVERSAL_REVIEW_CODE)
                     .execute(&mut **tx).await?;
@@ -1849,12 +1856,6 @@ impl CoinPurchases {
             .bind(event.state.as_str())
             .execute(&mut **tx)
             .await?;
-        let mut remaining = order.clone();
-        if reversal.is_none() {
-            remaining.order.coins -=
-                crate::refund_policy::returned_coins_in(tx, order.order.order_id).await?;
-        }
-        let order = &remaining;
         let outcome = match reversal {
             // Refund then chargeback: the credit was reversed (or held) once.
             Some((_, outcome)) => outcome,
@@ -1867,6 +1868,15 @@ impl CoinPurchases {
                 .bind(order.payer)
                 .fetch_optional(&mut **tx)
                 .await?;
+                let (returned, booking) = crate::refund_policy::full_reversal_refund_coins_in(
+                    tx,
+                    order.order.order_id,
+                    event.intent_id,
+                    self.provider.name(),
+                    &event.event_id,
+                )
+                .await?;
+                let remaining = order.order.coins - returned;
                 oteryn_wallet::unwind_purchase_reservations_in(
                     tx,
                     order.payer,
@@ -1896,16 +1906,28 @@ impl CoinPurchases {
                         .map_err(host_error)?
                         .available
                 };
-                let debited = available.min(order.order.coins);
-                let outcome = if debited == order.order.coins {
+                let debited = available.min(remaining);
+                let outcome = if debited == remaining {
                     "debited"
                 } else {
                     "held"
                 };
+                // A fully booked reversal uses the existing Wallet operation.
+                // With a remainder, the reversal row binds only the new debit.
+                let full_booking = booking.filter(|_| remaining == 0);
+                let key = full_booking.unwrap_or(key);
+                let booked_debit = full_booking.map_or(0, |_| returned);
                 // Bind the adjustment key to its exact source purchase before
                 // allocating lots. A refused debit rolls back this row too.
-                self.record_reversal(tx, key, event, order, kind, (outcome, debited))
-                    .await?;
+                self.record_reversal(
+                    tx,
+                    key,
+                    event,
+                    order,
+                    kind,
+                    (outcome, remaining + booked_debit, debited + booked_debit),
+                )
+                .await?;
                 if debited > 0
                     && self
                         .host
@@ -1945,11 +1967,11 @@ impl CoinPurchases {
         event: &CoinEvent,
         order: &OrderRow,
         kind: &str,
-        (outcome, debited): (&str, i64),
+        (outcome, coins, debited): (&str, i64, i64),
     ) -> Result<(), Error> {
         sqlx::query("INSERT INTO coin_purchase_reversals (id,order_id,payer_account_id,kind,provider,provider_event_id,coins,debited,outcome) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)")
             .bind(key).bind(order.order.order_id).bind(order.payer).bind(kind)
-            .bind(self.provider.name()).bind(&event.event_id).bind(order.order.coins)
+            .bind(self.provider.name()).bind(&event.event_id).bind(coins)
             .bind(debited).bind(outcome)
             .execute(&mut **tx).await?;
         audit(
@@ -1962,7 +1984,7 @@ impl CoinPurchases {
             json!({
                 "kind": kind,
                 "outcome": outcome,
-                "coins": order.order.coins,
+                "coins": coins,
                 "debited": debited,
                 "event_id": event.event_id,
                 "payer_account_id": order.payer,

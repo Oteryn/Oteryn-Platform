@@ -575,11 +575,16 @@ impl CoinPurchases {
         Ok(Some(Outcome::Applied))
     }
 
-    async fn apply(&self, db: &mut PgConnection, event: &CoinEvent) -> Result<Disposition, Error> {
+    async fn apply(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        event: &CoinEvent,
+    ) -> Result<Disposition, Error> {
+        let db = &mut **tx;
         lock_gate(db).await?;
         let provider = self.provider.name();
         let payer = crate::storage::prepare_intent_account(db, event.intent_id, provider).await?;
-        let mut order = reversal_order(db, event.intent_id, provider).await?;
+        let order = reversal_order(db, event.intent_id, provider).await?;
         if order.sandbox_expired || order.receipt_id.is_none() {
             return Ok(Disposition::Native);
         }
@@ -646,33 +651,45 @@ impl CoinPurchases {
         {
             return Err(Error::IllegalTransition);
         }
-        if first.is_none() {
-            order.coins -= crate::refund_policy::returned_coins_in(db, order.id).await?;
-        }
-        if first.is_none() && awaiting_game(db, &order, &event.event_id).await? {
-            return Ok(Disposition::Done(None));
-        }
-
         let review = if let Some(first) = first {
             first != "debited"
         } else {
-            let key = oteryn_core::new_id();
-            let recovered = recover(db, key, &order, order.coins, false, true).await?;
-            if recovered.payer_short(order.coins) {
+            let returned = if provider == "test" {
+                None
+            } else {
+                Some(crate::refund_policy::returned_coins_in(db, order.id).await?)
+            };
+            if awaiting_game(db, &order, &event.event_id).await? {
+                return Ok(Disposition::Done(None));
+            }
+            let (returned, booking) = match returned {
+                Some(coins) => (coins, None),
+                None => {
+                    crate::refund_policy::full_reversal_refund_coins_in(
+                        tx,
+                        order.id,
+                        event.intent_id,
+                        provider,
+                        &event.event_id,
+                    )
+                    .await?
+                }
+            };
+            let db = &mut **tx;
+            let remaining = order.coins - returned;
+            let full_booking = booking.filter(|_| remaining == 0);
+            let key = full_booking.unwrap_or_else(oteryn_core::new_id);
+            let mut recovered = recover(db, key, &order, remaining, false, true).await?;
+            let booked_debit = full_booking.map_or(0, |_| returned);
+            let coins = remaining + booked_debit;
+            recovered.debited += booked_debit;
+            if recovered.payer_short(coins) {
                 hold_payer(db, payer, order.id).await?;
             }
-            record_recovery(
-                db,
-                &order,
-                event,
-                key,
-                &recovered,
-                (order.coins, false),
-                provider,
-            )
-            .await?;
-            recovered.payer_short(order.coins) || recovered.seller_debt
+            record_recovery(db, &order, event, key, &recovered, (coins, false), provider).await?;
+            recovered.payer_short(coins) || recovered.seller_debt
         };
+        let db = &mut **tx;
         close_waits(db, order.id).await?;
         sqlx::query("UPDATE payment_intents SET state=$2,updated_at=now() WHERE id=$1")
             .bind(event.intent_id)
@@ -1349,6 +1366,8 @@ mod tests {
         let listing = Uuid::now_v7();
         let sale = Uuid::now_v7();
         let capture = Uuid::now_v7();
+        let commission = gross / 10;
+        let seller_net = gross - commission;
         let mut tx = pool.begin().await?;
         sqlx::query("UPDATE wallet_purchase_lots SET remaining=$2 WHERE purchase_id=$1")
             .bind(order.order_id)
@@ -1365,8 +1384,9 @@ mod tests {
                  VALUES($1,$2,'character','auction','coins',$4,false,'completed',now(),$3,$4,$1,true,true)")
         .bind(listing).bind(seller).bind(payer).bind(gross).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO bazaar_settlements(id,listing_id,buyer,seller,currency,amount,commission,seller_net,reservation,idempotency_key,completed_at)
-                 VALUES($1,$2,$3,$4,'coins',$5,$5-450,450,$2,'fixture',now())")
-        .bind(sale).bind(listing).bind(payer).bind(seller).bind(gross).execute(&mut *tx).await?;
+                 VALUES($1,$2,$3,$4,'coins',$5,$6,$7,$2,'fixture',now())")
+        .bind(sale).bind(listing).bind(payer).bind(seller).bind(gross).bind(commission).bind(seller_net)
+        .execute(&mut *tx).await?;
         sqlx::query(
             "INSERT INTO wallet_operations(id,kind,account_id,counterparty_id,amount,reference_id)
                  VALUES($1,'capture',$2,$3,$4,$5)",
@@ -1397,7 +1417,8 @@ mod tests {
     .bind(gross)
     .execute(&mut *tx)
     .await?;
-        wallet::bazaar_funding::credit_sale_in(&mut tx, capture, sale, seller, gross, 450).await?;
+        wallet::bazaar_funding::credit_sale_in(&mut tx, capture, sale, seller, gross, seller_net)
+            .await?;
         tx.commit().await?;
         Ok(SellerSale {
             service,
@@ -1524,7 +1545,11 @@ mod tests {
         seller_reversal(225, IntentState::Refunded).await
     }
 
-    async fn provider_full_recovery(payer_debit: i64, bazaar_gross: i64) -> TestResult {
+    async fn provider_full_recovery(
+        payer_debit: i64,
+        bazaar_gross: i64,
+        booked: i64,
+    ) -> TestResult {
         let _guard = oteryn_db::test_support::global_lock_guard().await?;
         let (admin, pool, schema) = payment_test_pool().await?;
         let SellerSale {
@@ -1533,14 +1558,50 @@ mod tests {
             payer,
             seller,
             order,
+            intent_id,
             provider_reference,
             ..
         } = seller_sale(&pool, bazaar_gross, payer_debit).await?;
         let ledger = Host(pool.clone()).ledger();
+        let seller_net = bazaar_gross - bazaar_gross / 10;
         assert_eq!(ledger.balance(payer).await?.available, payer_debit);
-        assert_eq!(ledger.balance(seller).await?.available, 450);
+        assert_eq!(ledger.balance(seller).await?.available, seller_net);
         let paid = service.order(payer, order.request_id).await?;
         assert!(paid.receipt_id.is_some());
+        let booking = Uuid::now_v7();
+        if booked > 0 {
+            let dispatch =
+                CoinPurchases::refund_dispatch(pool.clone(), "testing".into(), &service.provider);
+            let mut tx = pool.begin().await?;
+            dispatch
+                .queue_in(
+                    &mut tx,
+                    intent_id,
+                    booking,
+                    Some(booked),
+                    payer,
+                    Some(payer),
+                )
+                .await?;
+            tx.commit().await?;
+            sqlx::query(
+                "UPDATE outbox SET attempts=max_attempts-1 WHERE kind=$1 AND idempotency_key=$2",
+            )
+            .bind(crate::refund_policy::JOB_KIND)
+            .bind(order.order_id.to_string())
+            .execute(&pool)
+            .await?;
+            let job = oteryn_db::outbox::claim(&pool, 1, 60)
+                .await?
+                .pop()
+                .ok_or("missing refund job")?;
+            // The worker crashed on the last attempt and its lease expired.
+            sqlx::query("UPDATE outbox SET leased_until=now()-interval '1 minute' WHERE id=$1")
+                .bind(job.id)
+                .execute(&pool)
+                .await?;
+            assert_eq!(ledger.balance(payer).await?.available, payer_debit - booked);
+        }
         let service = Arc::new(service);
         let secret = "provider-full-recovery-secret-0123456789abcdef";
         let settings = WebhookSettings::from_lookup(|key| match key {
@@ -1599,10 +1660,10 @@ mod tests {
             reversal,
             (
                 "debited".into(),
-                order.coins,
-                payer_debit,
+                order.coins - booked,
+                payer_debit - booked,
                 bazaar_gross,
-                450
+                seller_net
             )
         );
         assert_eq!(ledger.balance(payer).await?.available, 0);
@@ -1617,6 +1678,19 @@ mod tests {
         .fetch_one(&pool)
         .await?;
         assert_eq!(journal, "applied");
+        if booked > 0 {
+            let (state, capacity, superseded, debit): (String, bool, i64, i64) = sqlx::query_as(
+                "SELECT j.state, EXISTS(SELECT FROM wallet_incoming_capacity WHERE id=$2),
+                        (SELECT count(*) FROM audit_log WHERE request_id=$2 AND action='coin_purchase.refund_superseded'),
+                        (SELECT -amount FROM wallet_operations WHERE id=r.id)
+                 FROM coin_purchase_reversals r JOIN outbox j ON j.kind=$3 AND j.idempotency_key=r.order_id::text
+                 WHERE r.order_id=$1",
+            ).bind(order.order_id).bind(booking).bind(crate::refund_policy::JOB_KIND).fetch_one(&pool).await?;
+            assert_eq!(
+                (state.as_str(), capacity, superseded, debit),
+                ("done", false, 1, payer_debit - booked)
+            );
+        }
         pool.close().await;
         sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&admin)
@@ -1627,12 +1701,17 @@ mod tests {
 
     #[tokio::test]
     async fn provider_chargeback_fully_recovers_with_zero_payer_debit() -> TestResult {
-        provider_full_recovery(0, 500).await
+        provider_full_recovery(0, 500, 0).await
     }
 
     #[tokio::test]
     async fn provider_chargeback_fully_recovers_with_nonzero_payer_debit() -> TestResult {
-        provider_full_recovery(1, 499).await
+        provider_full_recovery(1, 499, 0).await
+    }
+
+    #[tokio::test]
+    async fn sandbox_bazaar_chargeback_absorbs_expired_refund_booking() -> TestResult {
+        provider_full_recovery(50, 450, 25).await
     }
 
     #[tokio::test]
