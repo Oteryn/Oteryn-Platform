@@ -3,8 +3,8 @@ use fluent_bundle::{FluentBundle, FluentResource};
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 
-const EN: &str = "title = Email security\nrecover-title = Recover your email address\nrecover = Use your recovery key to request a new primary email address. You will need to confirm the new address.\ncurrent-email = Current email\nrecovery-key = Recovery key\nconfirm = Confirm your new email address. Without a recovery key the change takes seven days.\nrevert = This was not me: cancel or revert this email change. This link expires after 30 days.\nemail = New email\nrepeat = Repeat email\npassword = Current password\nproof = MFA code or recovery key\nrecovery = Use recovery key\nbackup = Set backup email\nbackup-confirmed = Backup email confirmed.\nbackup-removed = Backup email removed.\nsubmit = Continue\nfailed = Request refused or invalid input.\nrequested = Check your new email address for the confirmation link. We will send a cancellation link to the current address.\nconfirmed = Address confirmed. The change will take effect after the waiting period.\nchanged = Email updated. Sign in again. Trading and email changes are blocked for 72 hours. To change your primary address again, wait until the revert link expires.\ncancelled = Email change cancelled.\nreverted = Email change reverted. Sign in again.\n";
-const PL: &str = "title = Bezpieczeństwo adresu e-mail\nrecover-title = Odzyskaj adres e-mail\nrecover = Użyj klucza odzyskiwania, aby zmienić główny adres e-mail. Potwierdź nowy adres, aby dokończyć zmianę.\ncurrent-email = Obecny adres e-mail\nrecovery-key = Klucz odzyskiwania\nconfirm = Potwierdź nowy adres e-mail. Bez klucza odzyskiwania zmiana nastąpi po siedmiu dniach.\nrevert = To nie ja: anuluj lub cofnij zmianę adresu e-mail. Link wygasa po 30 dniach.\nemail = Nowy adres e-mail\nrepeat = Powtórz adres e-mail\npassword = Obecne hasło\nproof = Kod 2FA lub klucz odzyskiwania\nrecovery = Użyj klucza odzyskiwania\nbackup = Ustaw zapasowy e-mail\nbackup-confirmed = Zapasowy adres e-mail został potwierdzony.\nbackup-removed = Zapasowy adres e-mail został usunięty.\nsubmit = Kontynuuj\nfailed = Odmowa lub nieprawidłowe dane.\nrequested = Sprawdź nowy adres e-mail, aby potwierdzić zmianę. Link do anulowania wyślemy na obecny adres.\nconfirmed = Adres potwierdzony. Zmiana nastąpi po okresie oczekiwania.\nchanged = E-mail zmieniony. Zaloguj się ponownie. Handel i zmiany adresu są zablokowane przez 72 godziny. Aby ponownie zmienić główny adres, poczekaj, aż link do cofnięcia zmiany wygaśnie.\ncancelled = Zmiana adresu anulowana.\nreverted = Zmiana adresu cofnięta. Zaloguj się ponownie.\n";
+const EN: &str = "title = Email security\nrecover-title = Recover your email address\nrecover = Use your recovery key to request a new primary email address. You will need to confirm the new address.\ncurrent-email = Current email\nrecovery-key = Recovery key\nconfirm = Confirm your new email address. Without a recovery key the change takes seven days.\nstaff-notice = Staff proposed changing your primary email address. Sign in to your email settings to review the proposal.\nrevert = This was not me: cancel or revert this email change. This link expires after 30 days.\nemail = New email\nrepeat = Repeat email\npassword = Current password\nproof = MFA code or recovery key\nrecovery = Use recovery key\nbackup = Set backup email\nbackup-confirmed = Backup email confirmed.\nbackup-removed = Backup email removed.\nsubmit = Continue\nfailed = Request refused or invalid input.\nrequested = Check your new email address for the confirmation link. We will send a cancellation link to the current address.\nconfirmed = Address confirmed. The change will take effect after the waiting period.\nchanged = Email updated. Sign in again. Trading and email changes are blocked for 72 hours. To change your primary address again, wait until the revert link expires.\ncancelled = Email change cancelled.\nreverted = Email change reverted. Sign in again.\n";
+const PL: &str = "title = Bezpieczeństwo adresu e-mail\nrecover-title = Odzyskaj adres e-mail\nrecover = Użyj klucza odzyskiwania, aby zmienić główny adres e-mail. Potwierdź nowy adres, aby dokończyć zmianę.\ncurrent-email = Obecny adres e-mail\nrecovery-key = Klucz odzyskiwania\nconfirm = Potwierdź nowy adres e-mail. Bez klucza odzyskiwania zmiana nastąpi po siedmiu dniach.\nstaff-notice = Zespół pomocy zaproponował zmianę Twojego głównego adresu e-mail. Zaloguj się i przejdź do ustawień adresu e-mail, aby sprawdzić propozycję.\nrevert = To nie ja: anuluj lub cofnij zmianę adresu e-mail. Link wygasa po 30 dniach.\nemail = Nowy adres e-mail\nrepeat = Powtórz adres e-mail\npassword = Obecne hasło\nproof = Kod 2FA lub klucz odzyskiwania\nrecovery = Użyj klucza odzyskiwania\nbackup = Ustaw zapasowy e-mail\nbackup-confirmed = Zapasowy adres e-mail został potwierdzony.\nbackup-removed = Zapasowy adres e-mail został usunięty.\nsubmit = Kontynuuj\nfailed = Odmowa lub nieprawidłowe dane.\nrequested = Sprawdź nowy adres e-mail, aby potwierdzić zmianę. Link do anulowania wyślemy na obecny adres.\nconfirmed = Adres potwierdzony. Zmiana nastąpi po okresie oczekiwania.\nchanged = E-mail zmieniony. Zaloguj się ponownie. Handel i zmiany adresu są zablokowane przez 72 godziny. Aby ponownie zmienić główny adres, poczekaj, aż link do cofnięcia zmiany wygaśnie.\ncancelled = Zmiana adresu anulowana.\nreverted = Zmiana adresu cofnięta. Zaloguj się ponownie.\n";
 pub fn text(locale: &str, key: &str) -> Result<String, sqlx::Error> {
     let invalid = || sqlx::Error::Protocol("email translation unavailable".into());
     let source = match locale {
@@ -119,6 +119,10 @@ impl Worker {
             .await
             .map_err(|_| "email change application deadline exceeded".to_owned())?
             .map_err(|_| "email change application failed".to_owned())?;
+        timeout_at(deadline, self.requeue_quarantined_staff_notices())
+            .await
+            .map_err(|_| "staff notice recovery deadline exceeded".to_owned())?
+            .map_err(|_| "staff notice recovery unavailable".to_owned())?;
         let last_send = deadline - Duration::from_secs(3);
         for _ in 0..100 {
             if Instant::now() >= last_send
@@ -129,6 +133,49 @@ impl Worker {
                 break;
             }
         }
+        Ok(())
+    }
+
+    async fn requeue_quarantined_staff_notices(&self) -> Result<(), sqlx::Error> {
+        let link = |locale| format!("{}/{locale}/account/security/email", self.service.origin);
+        let en_link = link("en");
+        if delivery_link(&en_link, true).is_none() {
+            return Ok(());
+        }
+        let pl_link = link("pl");
+        // The staff producer wrote exactly one notice in the proposal transaction.
+        // After quarantine, its localized subject is the only record of the original
+        // language. Rebuild a token-free notice and retain the original Message-ID.
+        // Inspect the optional staff fields through the row for pre-upgrade schemas.
+        sqlx::query(
+            r#"WITH quarantined AS (
+                SELECT m.id, m.subject
+                FROM account_email_change_mail m
+                JOIN account_email_changes c ON c.id=m.change_id
+                JOIN accounts a ON a.id=c.account_id
+                WHERE m.delivered_at IS NULL AND m.next_attempt_at='infinity' AND m.body=''
+                  AND m.subject IN ($1,$2) AND m.created_at=c.created_at
+                  AND c.kind='primary' AND c.applied_at IS NULL AND c.confirmed_at IS NULL
+                  AND c.cancelled_at IS NULL AND c.reverted_at IS NULL
+                  AND c.expires_at>clock_timestamp() AND c.revert_until>clock_timestamp()
+                  AND m.recipient=c.old_email AND a.email=c.old_email
+                  AND a.status='active' AND a.email_verified_at IS NOT NULL
+                  AND to_jsonb(c) @> '{"initiated_by_staff":true,"owner_approved_at":null}'
+                  AND NOT EXISTS (SELECT FROM account_email_change_mail other
+                                  WHERE other.change_id=m.change_id AND other.id<>m.id)
+                ORDER BY m.created_at,m.id LIMIT 100 FOR UPDATE OF m,c,a SKIP LOCKED
+            )
+            UPDATE account_email_change_mail m
+            SET body=CASE WHEN q.subject=$1 THEN $3 ELSE $4 END,
+                next_attempt_at=clock_timestamp(), updated_at=clock_timestamp()
+            FROM quarantined q WHERE q.id=m.id"#,
+        )
+        .bind(text("en", "title")?)
+        .bind(text("pl", "title")?)
+        .bind(format!("{}\n\n{en_link}", text("en", "staff-notice")?))
+        .bind(format!("{}\n\n{pl_link}", text("pl", "staff-notice")?))
+        .execute(&self.service.pool)
+        .await?;
         Ok(())
     }
 
@@ -153,7 +200,10 @@ impl Worker {
              WHERE m.delivered_at IS NULL AND m.next_attempt_at<=clock_timestamp()
                AND c.revert_until>clock_timestamp() AND c.cancelled_at IS NULL AND c.reverted_at IS NULL
                AND (NOT staff.awaiting_owner OR
-                    (c.expires_at>clock_timestamp() AND m.recipient=c.old_email))
+                    (c.expires_at>clock_timestamp() AND m.recipient=c.old_email
+                     AND EXISTS (SELECT FROM accounts a WHERE a.id=c.account_id
+                                 AND a.email=c.old_email AND a.status='active'
+                                 AND a.email_verified_at IS NOT NULL)))
              ORDER BY m.created_at,m.id LIMIT 1 FOR UPDATE OF m SKIP LOCKED"#,
         )
         .fetch_optional(&mut *tx)

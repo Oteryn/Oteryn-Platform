@@ -835,6 +835,226 @@ async fn rollback_worker_delivers_pending_staff_email_notices() -> TestResult {
 }
 
 #[tokio::test]
+async fn rollback_worker_reissues_only_live_quarantined_staff_notices() -> TestResult {
+    use oteryn_db::outbox::Cleanup;
+    use sha2::{Digest, Sha256};
+
+    #[derive(Debug, Default)]
+    struct Recorder(std::sync::Mutex<Vec<(Uuid, String, String)>>);
+
+    impl oteryn_notify::EmailSender for Recorder {
+        fn send<'a>(
+            &'a self,
+            email: &'a oteryn_notify::Email,
+        ) -> oteryn_notify::NotifyFuture<'a, ()> {
+            Box::pin(async move {
+                let mut attempts = self.0.lock().unwrap();
+                let retry = attempts.iter().any(|(id, _, _)| *id == email.id);
+                attempts.push((email.id, email.recipient.clone(), email.text.clone()));
+                if retry {
+                    Ok(())
+                } else {
+                    Err("temporary refusal".into())
+                }
+            })
+        }
+    }
+
+    let (db, mut service, _) = setup().await?.ok_or("PostgreSQL is required")?;
+    sqlx::query(
+        "ALTER TABLE account_email_changes
+         ADD COLUMN initiated_by_staff boolean NOT NULL DEFAULT false,
+         ADD COLUMN owner_approved_at timestamptz CHECK (owner_approved_at IS NULL OR initiated_by_staff)",
+    )
+    .execute(&db.pool)
+    .await?;
+    // Restore the rows left by the older worker. The producer wrote one notice
+    // in the same transaction as the proposal, with the locale in its subject.
+    let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "WITH fixtures(name, subject) AS (VALUES
+             ('en', 'Email security'), ('pl', 'Bezpieczeństwo adresu e-mail'),
+             ('expired', 'Email security'), ('approved', 'Email security'),
+             ('cancelled', 'Email security'), ('other-recipient', 'Email security'),
+             ('changed-owner', 'Email security'), ('ordinary', 'Email security'),
+             ('unknown-subject', 'Unknown'), ('later-mail', 'Email security'),
+             ('already-delivered', 'Email security'), ('duplicate', 'Email security')
+         ), owners AS (
+             INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+             SELECT name || '@example.invalid','!fixture','active','en',now()
+             FROM fixtures RETURNING id,email
+         ), proposals AS (
+             INSERT INTO account_email_changes(account_id,kind,old_email,new_email,
+                confirmation_hash,revert_hash,immediate,apply_after,expires_at,revert_until,
+                initiated_by_staff,owner_approved_at,cancelled_at,created_at)
+             SELECT id,'primary',
+                CASE WHEN name='changed-owner' THEN 'former@example.invalid' ELSE email END,
+                'new@example.invalid',sha256(('confirm-' || name)::bytea),
+                sha256(('revert-' || name)::bytea),false,now()+interval '6 days',
+                now()+CASE WHEN name='expired' THEN interval '-1 hour' ELSE interval '7 days' END,
+                now()+interval '29 days',name<>'ordinary',
+                CASE WHEN name='approved' THEN now() END,
+                CASE WHEN name='cancelled' THEN now() END,now()-interval '1 day'
+             FROM owners JOIN fixtures ON email=name || '@example.invalid'
+             RETURNING id,account_id,old_email,created_at
+         )
+         INSERT INTO account_email_change_mail(change_id,recipient,subject,body,
+             next_attempt_at,created_at,delivered_at)
+         SELECT proposals.id,CASE WHEN name='other-recipient' THEN 'wrong@example.invalid'
+                                  ELSE old_email END,subject,'','infinity',
+             proposals.created_at+CASE WHEN name='later-mail' THEN interval '1 second'
+                                       ELSE interval '0 seconds' END,
+             CASE WHEN name='already-delivered' THEN now() END
+         FROM proposals JOIN owners ON owners.id=account_id
+         JOIN fixtures ON owners.email=name || '@example.invalid'
+         RETURNING id,recipient,subject",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_email_change_mail(change_id,recipient,subject,body,delivered_at)
+         SELECT change_id,recipient,subject,'',now()
+         FROM account_email_change_mail WHERE recipient='duplicate@example.invalid'",
+    )
+    .execute(&db.pool)
+    .await?;
+    let eligible: Vec<_> = rows
+        .iter()
+        .filter(|(_, recipient, _)| {
+            matches!(
+                recipient.as_str(),
+                "en@example.invalid" | "pl@example.invalid"
+            )
+        })
+        .collect();
+    let state = || {
+        sqlx::query_as::<_, (Uuid, bool, bool)>(
+            "SELECT id, delivered_at IS NOT NULL, next_attempt_at='infinity'
+             FROM account_email_change_mail ORDER BY id",
+        )
+        .fetch_all(&db.pool)
+    };
+    let before = state().await?;
+    let sender = Arc::new(Recorder::default());
+    let worker = |service| Worker {
+        service,
+        sender: sender.clone(),
+    };
+    service.enabled = false;
+    assert!(worker(service.clone()).clean().await.is_err());
+    assert!(sender.0.lock().unwrap().is_empty());
+    assert_eq!(state().await?, before);
+
+    service.enabled = true;
+    worker(Service {
+        origin: "https://user@portal.example.invalid".into(),
+        ..service.clone()
+    })
+    .clean()
+    .await?;
+    assert!(sender.0.lock().unwrap().is_empty());
+    assert_eq!(state().await?, before);
+
+    worker(service.clone()).clean().await?;
+    assert_eq!(
+        sender.0.lock().unwrap().len(),
+        2,
+        "both old notices must be reissued"
+    );
+    for (id, recipient, _) in &eligible {
+        let locale = recipient.split_once('@').unwrap().0;
+        let link = format!("{}/{locale}/account/security/email", service.origin);
+        let (body, attempts, backed_off, unsent): (String, i32, bool, bool) = sqlx::query_as(
+            "SELECT body, delivery_attempts, next_attempt_at>clock_timestamp(), delivered_at IS NULL
+             FROM account_email_change_mail WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!((attempts, backed_off, unsent), (1, true, true));
+        assert!(body.ends_with(&format!("\n\n{link}")));
+        assert!(!body.contains("/email-change/"));
+        assert!(
+            sender
+                .0
+                .lock()
+                .unwrap()
+                .contains(&(*id, recipient.clone(), body))
+        );
+    }
+    worker(service.clone()).clean().await?;
+    assert_eq!(
+        sender.0.lock().unwrap().len(),
+        2,
+        "the restart must respect backoff"
+    );
+    sqlx::query(
+        "UPDATE account_email_change_mail SET next_attempt_at=now() WHERE delivery_attempts=1",
+    )
+    .execute(&db.pool)
+    .await?;
+    let first = worker(service.clone());
+    let second = worker(service);
+    tokio::try_join!(first.clean(), second.clean())?;
+    first.clean().await?;
+    assert_eq!(
+        sender.0.lock().unwrap().len(),
+        4,
+        "one retry for each stable mail ID"
+    );
+    let after: Vec<(Uuid, bool, bool, bool)> = sqlx::query_as(
+        "SELECT id, delivered_at IS NOT NULL, next_attempt_at='infinity', body=''
+         FROM account_email_change_mail ORDER BY id",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    let expected: Vec<_> = before
+        .into_iter()
+        .map(|(id, delivered, quarantined)| {
+            if eligible.iter().any(|(mail, _, _)| *mail == id) {
+                (id, true, false, true)
+            } else {
+                (id, delivered, quarantined, true)
+            }
+        })
+        .collect();
+    assert_eq!(after, expected);
+
+    // The owner export reads delivery metadata from the same row.
+    let token = "a".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,
+             idle_expires_at,absolute_expires_at,sudo_until)
+         SELECT $1,id,$2,'mail test',now()+interval '1 hour',now()+interval '1 day',
+             now()+interval '5 minutes' FROM accounts WHERE email='en@example.invalid'",
+    )
+    .bind(Sha256::digest(token.as_bytes()).to_vec())
+    .bind("c".repeat(64))
+    .execute(&db.pool)
+    .await?;
+    let export = crate::export::download(
+        &db.pool,
+        &crate::export::ExportConfig { enabled: true },
+        &token,
+    )
+    .await
+    .map_err(|status| status.to_string())?;
+    let notices = export["account_email_change_mail"]
+        .as_array()
+        .ok_or("missing export section")?;
+    let (id, recipient, subject) = eligible
+        .iter()
+        .find(|(_, address, _)| address == "en@example.invalid")
+        .unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0]["id"], id.to_string());
+    assert_eq!(notices[0]["recipient"], recipient.as_str());
+    assert_eq!(notices[0]["subject"], subject.as_str());
+    assert!(notices[0]["delivered_at"].is_string());
+    assert!(notices[0].get("body").is_none());
+    db.close().await
+}
+
+#[tokio::test]
 async fn bzb_failed_email_does_not_starve_later_delivery() -> TestResult {
     let started = std::time::Instant::now();
     let Some((db, service, account)) = setup().await? else {
