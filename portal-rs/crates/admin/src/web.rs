@@ -982,8 +982,7 @@ fn language_for(requested: Option<&str>, headers: &axum::http::HeaderMap) -> &'s
 pub(crate) async fn charge_staff_quota(
     pool: &PgPool,
     actor: Uuid,
-    name: &str,
-    limit: i64,
+    (name, limit): crate::staff_quotas::MinuteQuota,
 ) -> Result<Option<i64>, sqlx::Error> {
     let (count, retry_after): (i64, i64) = sqlx::query_as(
         "INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count)

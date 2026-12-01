@@ -2,7 +2,8 @@
 use crate::{
     audit::{self, AuditContext, Entry},
     rbac::{self, AccountStateReader, CheckContext, MutationAuthorization, Permission},
-    web::{Panel, StaffSession, language, message, messages},
+    staff_quotas,
+    web::{Panel, StaffSession, charge_staff_quota, language, message, messages},
 };
 use askama::Template;
 use axum::{
@@ -341,24 +342,11 @@ enum Quota {
 }
 
 async fn charge(pool: &PgPool, actor: Uuid, quota: Quota) -> Result<(), Error> {
-    let (name, limit) = match quota {
-        Quota::Read => ("incident-read", 60_i64),
-        Quota::Change => ("incident-change", 30_i64),
+    let policy = match quota {
+        Quota::Read => staff_quotas::INCIDENT_READ,
+        Quota::Change => staff_quotas::INCIDENT_CHANGE,
     };
-    let (count, retry_after): (i64, i64) = sqlx::query_as(
-        "INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count)
-         VALUES($1,sha256(uuid_send($2)),date_trunc('minute',statement_timestamp()),1)
-         ON CONFLICT(limiter_name,key_hash,window_start) DO UPDATE
-         SET count=least(web_rate_limits.count+1,$3+1)
-         RETURNING count,greatest(1,ceil(extract(epoch FROM
-           window_start + interval '1 minute' - statement_timestamp())))::bigint",
-    )
-    .bind(name)
-    .bind(actor)
-    .bind(limit)
-    .fetch_one(pool)
-    .await?;
-    if count > limit {
+    if let Some(retry_after) = charge_staff_quota(pool, actor, policy).await? {
         return Err(Error::Limited(retry_after));
     }
     Ok(())

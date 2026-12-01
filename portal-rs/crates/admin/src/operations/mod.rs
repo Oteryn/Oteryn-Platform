@@ -1,6 +1,6 @@
 use crate::{
     analytics::IngestAvailability, audit_evidence::EXPORT_MINUTE_QUOTA,
-    downloads::PUBLICATION_MINUTE_QUOTA, rbac::Permission, web,
+    downloads::PUBLICATION_MINUTE_QUOTA, rbac::Permission, staff_quotas, web,
 };
 use askama::Template;
 use axum::{
@@ -328,13 +328,26 @@ async fn rate_rows(pool: &PgPool) -> Result<Rows, StatusCode> {
             i64::from(registration.rate_window_seconds),
         ),
     ];
-    let admin =
-        [PUBLICATION_MINUTE_QUOTA, EXPORT_MINUTE_QUOTA].map(|(name, limit)| (name, limit, 60));
+    let staff = [
+        PUBLICATION_MINUTE_QUOTA,
+        EXPORT_MINUTE_QUOTA,
+        staff_quotas::INCIDENT_READ,
+        staff_quotas::INCIDENT_CHANGE,
+        staff_quotas::CHARACTER_CASE_WRITE,
+        staff_quotas::MAIL_OUTBOX_READ,
+        staff_quotas::MAIL_OUTBOX_CHANGE,
+        staff_quotas::MAIL_OUTBOX_BATCH,
+        staff_quotas::OPERATIONAL_MAIL_PREVIEW,
+        staff_quotas::OPERATIONAL_MAIL_REVIEW,
+        // Enforced by community's worlds::uptime module.
+        ("world-incident-change", 30),
+    ]
+    .map(|(name, limit)| (name, limit, 60));
     let mut policies: Vec<_> = NamedPolicy::ALL
         .iter()
         .map(|policy| (policy.name(), policy.limit(), policy.window_seconds()))
         .chain(identity)
-        .chain(admin)
+        .chain(staff)
         .collect();
     policies.sort_unstable_by_key(|policy| policy.0);
     let names: Vec<_> = policies.iter().map(|policy| policy.0).collect();

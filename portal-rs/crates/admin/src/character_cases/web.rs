@@ -1,6 +1,7 @@
 use super::{Error, Operation, REVIEW, Review, Submission, decide, load, submit};
 use crate::{
     rbac::{CheckContext, MutationAuthorization},
+    staff_quotas::CHARACTER_CASE_WRITE,
     web::{self, Panel, StaffSession},
 };
 use askama::Template;
@@ -23,7 +24,6 @@ use uuid::Uuid;
 
 const PATH: &str = "/admin/character-cases";
 const PAGE_SIZE: usize = 30;
-pub(super) const WRITES_PER_MINUTE: i64 = 30;
 
 pub(crate) fn routes<I: StaffSession, A: crate::rbac::AccountStateReader + 'static>()
 -> Router<Arc<Panel<I, A>>> {
@@ -244,19 +244,7 @@ async fn open_ticket(pool: &PgPool, ticket: Option<Uuid>) -> Result<bool, Error>
 }
 
 pub(super) async fn charge_write(pool: &PgPool, actor: Uuid) -> Result<(), Error> {
-    let (count, retry_after): (i64, i64) = sqlx::query_as(
-        "INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count)
-         VALUES('staff-character-case-write',sha256(uuid_send($1)),date_trunc('minute',statement_timestamp()),1)
-         ON CONFLICT(limiter_name,key_hash,window_start) DO UPDATE
-         SET count=least(web_rate_limits.count+1,$2+1)
-         RETURNING count,greatest(1,ceil(extract(epoch FROM
-           window_start + interval '1 minute' - statement_timestamp())))::bigint",
-    )
-    .bind(actor)
-    .bind(WRITES_PER_MINUTE)
-    .fetch_one(pool)
-    .await?;
-    if count > WRITES_PER_MINUTE {
+    if let Some(retry_after) = web::charge_staff_quota(pool, actor, CHARACTER_CASE_WRITE).await? {
         return Err(Error::Limited(retry_after));
     }
     Ok(())

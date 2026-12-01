@@ -366,6 +366,199 @@ async fn reads_success_and_bad_input() -> TestResult {
 }
 
 #[tokio::test]
+async fn staff_quota_denials_appear_in_both_inventory_routes() -> TestResult {
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let root = PgPool::connect(&url).await?;
+    let name = format!("staff_quota_test_{}", uuid::Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&root)
+        .await?;
+    let options: sqlx::postgres::PgConnectOptions = url.parse()?;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_with(options.database(&name))
+        .await?;
+    oteryn_db::migrate(&pool).await?;
+    let actor: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('staff@quota.test','unused','active','en',now()) RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id)
+         SELECT $1,id FROM roles WHERE key='platform_admin'",
+    )
+    .bind(actor)
+    .execute(&pool)
+    .await?;
+    let (_, cookie) = crate::test_staff::proof_with_cookie(&pool, actor).await?;
+    let compose = |enabled: bool| -> TestResult<Router> {
+        let lookup = |key: &str| match key {
+            "OTERYN_ADMIN_PANEL" => Some(enabled.to_string()),
+            "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+            "OTERYN_MFA_KEY" => Some("19".repeat(32)),
+            _ => None,
+        };
+        let identity = web::PortalIdentity::configured_from(pool.clone(), &lookup);
+        let panel = web::router(
+            pool.clone(),
+            web::config_from(&lookup)?,
+            identity.clone(),
+            identity,
+        );
+        Ok(panel.merge(operations_router(
+            pool.clone(),
+            IngestAvailability(false),
+            &lookup,
+        )?))
+    };
+    let request = |path: &str, lang: &str| {
+        Request::get(path)
+            .header(header::HOST, "staff.test")
+            .header(header::COOKIE, &cookie)
+            .header(header::ACCEPT_LANGUAGE, lang)
+            .body(Body::empty())
+    };
+    let html_path = ROUTES[1].0;
+    let csv_path = ROUTES[2].0;
+    for path in ["/admin", "/admin/incidents", html_path, csv_path] {
+        assert_eq!(
+            compose(false)?
+                .oneshot(request(path, "en")?)
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+
+    let panel = compose(true)?;
+    let incidents = "/admin/incidents";
+    assert_eq!(
+        panel
+            .clone()
+            .oneshot(request(incidents, "en")?)
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    // Leave the current and next window at the limit so the denial is stable
+    // across a minute boundary. Only the real handler can saturate either row.
+    sqlx::query(
+        "INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count)
+         SELECT 'incident-read',sha256(uuid_send($1)),window_start,60
+         FROM generate_series(date_trunc('minute',statement_timestamp()),
+             date_trunc('minute',statement_timestamp()) + interval '1 minute',
+             interval '1 minute') AS window_start
+         ON CONFLICT(limiter_name,key_hash,window_start) DO UPDATE SET count=excluded.count",
+    )
+    .bind(actor)
+    .execute(&pool)
+    .await?;
+    let denied = panel.oneshot(request(incidents, "en")?).await?;
+    assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        (1..=60).contains(
+            &denied.headers()[header::RETRY_AFTER]
+                .to_str()?
+                .parse::<u64>()?
+        )
+    );
+    let durable: (i64, Option<i64>, bool) = sqlx::query_as(
+        "SELECT count,limit_threshold,denied FROM web_rate_limits
+         WHERE limiter_name='incident-read' AND key_hash=sha256(uuid_send($1))
+         ORDER BY count DESC LIMIT 1",
+    )
+    .bind(actor)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(durable, (61, None, false));
+
+    // Existing rows can have no observed threshold. Only saturated windows
+    // within the last hour contribute to the reported total.
+    let sibling_policies = [
+        ("incident-change", 30_i64),
+        ("staff-character-case-write", 30),
+        ("mail-outbox-read", 60),
+        ("mail-outbox-change", 30),
+        ("mail-outbox-batch", 5),
+        ("operational-mail-preview", 5),
+        ("operational-mail-review", 15),
+        ("world-incident-change", 30),
+    ];
+    for (policy, limit) in sibling_policies {
+        sqlx::query(
+            "INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count)
+             SELECT $1,sha256(uuid_send($2)),date_trunc('minute',statement_timestamp()) + age,$3 + excess
+             FROM (VALUES (interval '-2 hours', 1), (interval '-2 minutes', 1),
+                          (interval '-1 minute', 0), (interval '2 minutes', 1)) AS sample(age,excess)",
+        )
+        .bind(policy)
+        .bind(actor)
+        .bind(limit)
+        .execute(&pool)
+        .await?;
+    }
+
+    // Build a new router after the charge to read the persisted state.
+    let app = compose(true)?;
+    for (lang, title) in [("en", "Rate limits"), ("pl", "Limity żądań")] {
+        let home = app.clone().oneshot(request("/admin", lang)?).await?;
+        assert_eq!(home.status(), StatusCode::OK);
+        let home = to_bytes(home.into_body(), 256 * 1024).await?;
+        assert!(String::from_utf8_lossy(&home).contains(&format!("href=\"{html_path}\"")));
+        let html = app.clone().oneshot(request(html_path, lang)?).await?;
+        let csv = app.clone().oneshot(request(csv_path, lang)?).await?;
+        for response in [&html, &csv] {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
+        let html = to_bytes(html.into_body(), 256 * 1024).await?;
+        let html = String::from_utf8_lossy(&html);
+        let csv = to_bytes(csv.into_body(), 16 * 1024).await?;
+        let csv = String::from_utf8_lossy(&csv);
+        assert!(html.contains(&format!("<h1>{title}</h1>")));
+        assert!(html.contains(&format!("href=\"{csv_path}\"")));
+        for (policy, limit) in [("incident-read", 60)].into_iter().chain(sibling_policies) {
+            let row =
+                format!("<th scope=\"row\">{policy}</th><td>{limit}</td><td>60</td><td>1</td>");
+            assert!(html.contains(&row), "{lang}: missing {row}");
+            let row = format!("{policy},{limit},60,1");
+            assert_eq!(csv.lines().filter(|line| *line == row).count(), 1, "{row}");
+        }
+    }
+    for path in [html_path, csv_path] {
+        let invalid = format!("{path}?account=another");
+        assert_eq!(
+            app.clone()
+                .oneshot(request(&invalid, "en")?)
+                .await?
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    sqlx::query(
+        "DELETE FROM role_permissions
+         WHERE permission='admin.rate_limits.view'
+         AND role_id=(SELECT id FROM roles WHERE key='platform_admin')",
+    )
+    .execute(&pool)
+    .await?;
+    for path in [html_path, csv_path] {
+        assert_eq!(
+            app.clone().oneshot(request(path, "pl")?).await?.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    drop(app);
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
+        .execute(&root)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn every_read_refuses_anonymous_sessions() -> TestResult {
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy("postgres://unused@127.0.0.1:1/unused")?;
