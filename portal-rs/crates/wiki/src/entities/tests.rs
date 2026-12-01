@@ -731,6 +731,43 @@ async fn postgres_native_export_cache_refuses_unknown_and_proves_synthetic_200()
             assert!(body.contains("Training Sword"));
         }
     }
+    // Even the same visible key in an unrelated Atlas publication cannot
+    // establish a delivery link for the native entity.
+    db.entity("items", key, json!({"name":"Legacy sword"}), true, false)
+        .await;
+    let mut state = EntityState::new(db.pool.clone(), true);
+    state.catalog = db.catalog.clone();
+    state.delivery = true;
+    let app = mount(crate::web::public_router(db.pool.clone()), state);
+    for legacy_version in [Some(db.version), None] {
+        sqlx::query("UPDATE world_active_version SET version_id=$1")
+            .bind(legacy_version)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(&detail)
+                    .extension(ConnectInfo(
+                        "127.0.0.2:12345".parse::<std::net::SocketAddr>().unwrap(),
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+        let html = std::str::from_utf8(&html).unwrap();
+        assert!(html.contains("Training Sword"));
+        assert!(!html.contains("/atlas/delivery?"));
+    }
+    sqlx::query("UPDATE world_active_version SET version_id=$1")
+        .bind(db.version)
+        .execute(&db.pool)
+        .await
+        .unwrap();
     db.world().deny("Item", key).await.unwrap();
     assert_eq!(db.get(&detail, true).await.0, StatusCode::NOT_FOUND);
     assert!(
@@ -977,11 +1014,20 @@ async fn wiki_item_creature_map_actions_follow_delivery_selectors() {
                 .to_vec(),
         )
         .unwrap();
-        let link = oteryn_atlas::delivery::wiki_map_link("en", kind, key).unwrap();
-        assert_eq!(link, format!("/en/atlas/delivery?{selector}={encoded_key}"));
+        let link = format!(
+            "/en/atlas/delivery?{selector}={encoded_key}&version={}",
+            db.version
+        );
+        let escaped = link.replace('&', "&#38;");
+        let label = if kind == "creatures" {
+            "Look up creature loot"
+        } else {
+            "Find item sources"
+        };
+        assert!(html.contains(&format!(">{label}</a>")));
         assert!(
-            html.contains(&format!("href=\"{link}\"")),
-            "missing map action"
+            html.contains(&format!("href=\"{escaped}\"")),
+            "missing delivery action"
         );
         let response = app
             .oneshot(Request::get(link).body(Body::empty()).unwrap())
@@ -999,7 +1045,7 @@ async fn wiki_item_creature_map_actions_follow_delivery_selectors() {
         assert!(html.contains(&format!("value=\"{key}\"")));
         // Default-off state does not expose a map action.
         let (_, html) = db.get(&uri, true).await;
-        assert!(!html.contains("Show on map"));
+        assert!(!html.contains(&format!(">{label}</a>")));
     }
     db.close().await;
     eprintln!(
