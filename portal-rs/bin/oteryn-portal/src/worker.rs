@@ -272,7 +272,9 @@ pub struct Registry {
 impl Default for Registry {
     fn default() -> Self {
         Self {
-            disabled: Vec::new(),
+            // Keep this producer's mail on rollback builds without an invite
+            // consumer. Registering the consumer re-enables claims for the kind.
+            disabled: vec!["email.staff-invite".into()],
             handlers: BTreeMap::new(),
             schedules: BTreeMap::new(),
             execution_budget: Duration::from_secs(30),

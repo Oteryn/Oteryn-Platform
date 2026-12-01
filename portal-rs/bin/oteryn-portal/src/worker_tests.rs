@@ -188,6 +188,31 @@ async fn retry_then_dead_and_unknown_kind() -> TestResult {
 }
 
 #[tokio::test]
+async fn rollback_worker_preserves_new_producer_jobs_without_claiming_them() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let invite = db.enqueue("email.staff-invite", "from-new-producer", 5).await?;
+    let unknown = db.enqueue("unknown.rollback-test", "unrelated", 5).await?;
+    assert_eq!(Registry::default().batch(&db.pool).await?, 1);
+    let state = |id| {
+        outbox::query_as::<_, (String, i32, Option<String>)>(
+            "SELECT state,attempts,last_error FROM outbox WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
+    };
+    assert_eq!(state(invite).await?, ("pending".into(), 0, None));
+    assert_eq!(
+        state(unknown).await?,
+        (
+            "dead".into(),
+            1,
+            Some("unknown job kind: unknown.rollback-test".into())
+        )
+    );
+    db.close().await
+}
+
+#[tokio::test]
 async fn lease_expiry_fences_old_owner_and_exhausts_final_attempt() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());
