@@ -3,12 +3,47 @@ use super::{Error, Locale, Reports, Result, Week, render};
 use oteryn_db::outbox::{self, Job, OffsetDateTime};
 use oteryn_notify::{Category, Email, EmailSender, EmailTemplate, Unsubscribe};
 use serde::{Deserialize, Serialize};
+use sqlx::{PgConnection, PgPool};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 pub const SCHEDULE_JOB: &str = "journal.weekly-email.schedule";
 pub const DELIVERY_JOB: &str = "journal.weekly-email.deliver";
 pub const DELIVERY_MODE_ENV: &str = "OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY";
+
+// Use the two-integer advisory lock namespace, scoped to the preferences table.
+// Multiple workers can advertise concurrently. Session state cannot be restored
+// from a backup or carried over by a worker that restarts with delivery off.
+const WORKER_PRESENCE: i32 = 121250;
+
+/// Hold this connection while running both configured weekly email jobs.
+pub async fn register_worker(pool: &PgPool) -> Result<PgConnection> {
+    let mut connection = pool.acquire().await?.detach();
+    // Bound stale presence if the worker stops reaching the database.
+    sqlx::query("SET idle_session_timeout = '2min'")
+        .execute(&mut connection)
+        .await?;
+    sqlx::query("SELECT pg_advisory_lock_shared($1, 'pd_report_preferences'::regclass::oid::int)")
+        .bind(WORKER_PRESENCE)
+        .execute(&mut connection)
+        .await?;
+    Ok(connection)
+}
+
+pub async fn worker_ready(pool: &PgPool) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT FROM pg_locks
+            WHERE locktype = 'advisory' AND granted AND mode = 'ShareLock'
+              AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+              AND classid = $1::int::oid AND objsubid = 2
+              AND objid = 'pd_report_preferences'::regclass::oid
+        )",
+    )
+    .bind(WORKER_PRESENCE)
+    .fetch_one(pool)
+    .await?)
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

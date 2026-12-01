@@ -42,6 +42,15 @@ pub struct Flags {
     pub weekly_email: bool,
 }
 
+impl Flags {
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        Self {
+            enabled: get("OTERYN_JOURNAL_REPORTS_ENABLED").as_deref() == Some("true"),
+            weekly_email: get(weekly::DELIVERY_MODE_ENV).as_deref() == Some("smtp"),
+        }
+    }
+}
+
 /// UTC Monday 00:00 inclusive to next Monday exclusive, only completed weeks.
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct Week {
@@ -345,9 +354,16 @@ impl Reports {
         .await?;
         Ok(value == Some(true))
     }
+    async fn can_opt_in(&self) -> Result<bool> {
+        if !self.flags.weekly_email {
+            return Ok(false);
+        }
+        weekly::worker_ready(&self.pool).await
+    }
+
     pub async fn email_preference(&self, account: Uuid, enabled: bool) -> Result<()> {
         self.enabled()?;
-        if enabled && !self.flags.weekly_email {
+        if enabled && !self.can_opt_in().await? {
             return Err(Error::Disabled);
         }
         sqlx::query("INSERT INTO pd_report_preferences(account_id,email_enabled) VALUES($1,$2) ON CONFLICT(account_id) DO UPDATE SET email_enabled=$2,updated_at=now()")

@@ -125,7 +125,7 @@ async fn report(
     };
     match (format, dataset) {
         ("html", "sessions") => {
-            let email_enabled = if service.flags.weekly_email {
+            let email_enabled = if service.can_opt_in().await.map_err(status)? {
                 Some(service.email_enabled(account).await.map_err(status)?)
             } else {
                 None
@@ -385,10 +385,7 @@ pub fn configured_router(pool: PgPool) -> Router {
 }
 
 pub(super) fn configured_router_from(pool: PgPool, get: impl Fn(&str) -> Option<String>) -> Router {
-    let flags = Flags {
-        enabled: get("OTERYN_JOURNAL_REPORTS_ENABLED").as_deref() == Some("true"),
-        weekly_email: get(weekly::DELIVERY_MODE_ENV).as_deref() == Some("smtp"),
-    };
+    let flags = Flags::from_lookup(&get);
     router(Reports::with_session_source(pool, flags, get))
 }
 

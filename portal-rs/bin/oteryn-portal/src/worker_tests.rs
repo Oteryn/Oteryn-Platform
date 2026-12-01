@@ -2312,6 +2312,110 @@ impl oteryn_playerdata::reports::JournalSource for WeeklyTestSource {
 }
 
 #[tokio::test]
+async fn postgres_weekly_email_presence_requires_configured_worker() -> TestResult {
+    const PHASE: &str = "PORTAL_TEST_WEEKLY_EMAIL_PHASE";
+    const SCHEMA: &str = "PORTAL_TEST_WEEKLY_EMAIL_SCHEMA";
+    if let Ok(phase) = std::env::var(PHASE) {
+        let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+        let options: sqlx::postgres::PgConnectOptions = url.parse()?;
+        let pool = outbox::PgPoolOptions::new()
+            .connect_with(options.options([("search_path", std::env::var(SCHEMA)?)]))
+            .await?;
+        assert!(!weekly::worker_ready(&pool).await?);
+        let mut registry = Registry::default();
+        let result = register_playerdata_jobs(&mut registry, &pool);
+        if phase == "missing-unsubscribe" {
+            let Err(error) = result else {
+                return Err("weekly email registered without an unsubscribe key".into());
+            };
+            assert_eq!(
+                error.to_string(),
+                "weekly report email unsubscribe configuration invalid"
+            );
+        } else {
+            result?;
+        }
+        let enabled = phase == "on";
+        assert_eq!(
+            registry.schedules.contains_key(weekly::SCHEDULE_JOB),
+            enabled
+        );
+        assert_eq!(
+            registry.handlers.contains_key(weekly::DELIVERY_JOB),
+            enabled
+        );
+        assert!(registry.schedules.contains_key("cleanup.journal-payloads"));
+        if !enabled {
+            assert!(!weekly::worker_ready(&pool).await?);
+            return Ok(());
+        }
+        let (stop, shutdown) = tokio::sync::oneshot::channel();
+        tokio::try_join!(
+            run_until(
+                pool.clone(),
+                registry,
+                async {
+                    let _ = shutdown.await;
+                },
+                Duration::from_secs(15),
+            ),
+            async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !weekly::worker_ready(&pool).await? {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Ok::<_, reports::Error>(())
+                })
+                .await??;
+                stop.send(()).map_err(|()| "worker already stopped")?;
+                Ok::<_, Box<dyn std::error::Error>>(())
+            }
+        )?;
+        return Ok(());
+    }
+    let db = Database::new().await?.ok_or("PostgreSQL is required")?;
+    for phase in ["missing-unsubscribe", "on", "off", "on"] {
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        command
+            .args([
+                "--exact",
+                "worker::tests::postgres_weekly_email_presence_requires_configured_worker",
+            ])
+            .env(PHASE, phase)
+            .env(SCHEMA, &db.schema)
+            .env("OTERYN_JOURNAL_REPORTS_ENABLED", "true")
+            .env(
+                weekly::DELIVERY_MODE_ENV,
+                if phase == "off" { "off" } else { "smtp" },
+            )
+            .env("PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY", "fixture")
+            .env("OTERYN_SMTP_HOST", "smtp.example.test")
+            .env("OTERYN_SMTP_USERNAME", "fixture")
+            .env("OTERYN_SMTP_PASSWORD", "fixture")
+            .env("OTERYN_SMTP_FROM", "fixture@example.test")
+            .env("OTERYN_SMTP_TLS_MODE", "starttls")
+            .env_remove("OTERYN_SMTP_PORT")
+            .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test")
+            .env(
+                "OTERYN_NOTIFY_UNSUBSCRIBE_URL",
+                "https://portal.example.test/en/unsubscribe",
+            )
+            .env_remove("OTERYN_NOTIFY_UNSUBSCRIBE_KEY");
+        if phase != "missing-unsubscribe" {
+            command.env("OTERYN_NOTIFY_UNSUBSCRIBE_KEY", "u".repeat(32));
+        }
+        let output = command.output()?;
+        assert!(
+            output.status.success(),
+            "{phase}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    db.close().await
+}
+
+#[tokio::test]
 async fn postgres_weekly_email_worker_deduplicates_and_rechecks_consent() -> TestResult {
     use oteryn_playerdata::reports::{Flags, Reports};
 

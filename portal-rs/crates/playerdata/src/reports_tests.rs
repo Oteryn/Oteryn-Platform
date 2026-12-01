@@ -480,6 +480,7 @@ async fn postgres_optional_email_deduplicates_and_denies_unknown_owner() -> Test
             .email_week(id(1), START, NOW, Locale::En, &notify)
             .await?
     );
+    let _worker = weekly::register_worker(&db.pool).await?;
     service.email_preference(id(1), true).await?;
     assert!(
         !service
@@ -541,6 +542,7 @@ async fn postgres_email_week_real_account_adapter_one_connection() -> TestResult
         .await?;
     let (mut service, _) = db.service();
     service.pool = pool.clone();
+    let _worker = weekly::register_worker(&db.pool).await?;
     service.email_preference(id(1), true).await?;
     sqlx::query("INSERT INTO account_notification_prefs(account_id,category,email_enabled,portal_enabled) VALUES($1,'news',true,false)").bind(id(1)).execute(&pool).await?;
     let notify = oteryn_notify::Notifications {
@@ -800,53 +802,95 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
     };
     let app = configured(None);
     let smtp = configured(Some("smtp"));
-    let preference = "/en/account/journal/reports/email";
     let csrf = format!("_csrf={}", "c".repeat(64));
     let opt_in = format!("{csrf}&enabled=true");
-    for unavailable in [&app, &configured(Some("true"))] {
-        assert_eq!(
-            journal_request(unavailable, preference, "a", Some(&opt_in))
-                .await?
-                .0,
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        for lang in ["en", "pl"] {
-            let path = report.replace("/en/", &format!("/{lang}/"));
-            let (status, body) = journal_request(unavailable, &path, "a", None).await?;
-            assert_eq!(status, StatusCode::OK);
-            assert!(!body.contains("action=\"reports/email\""));
+    let assert_off = |unavailable: &axum::Router| {
+        let unavailable = unavailable.clone();
+        let opt_in = &opt_in;
+        let report = &report;
+        async move {
+            for lang in ["en", "pl"] {
+                let preference = format!("/{lang}/account/journal/reports/email");
+                assert_eq!(
+                    journal_request(&unavailable, &preference, "a", Some(opt_in))
+                        .await?
+                        .0,
+                    StatusCode::SERVICE_UNAVAILABLE
+                );
+                let path = report.replace("/en/", &format!("/{lang}/"));
+                let (status, body) = journal_request(&unavailable, &path, "a", None).await?;
+                assert_eq!(status, StatusCode::OK);
+                assert!(!body.contains("action=\"reports/email\""));
+            }
+            Ok::<_, Box<dyn std::error::Error>>(())
+        }
+    };
+    for unavailable in [&app, &configured(Some("true")), &smtp] {
+        assert_off(unavailable).await?;
+    }
+    let worker = weekly::register_worker(&db.pool).await?;
+    assert_off(&app).await?;
+    let invalid = format!("{csrf}&enabled=no");
+    for lang in ["en", "pl"] {
+        let preference = format!("/{lang}/account/journal/reports/email");
+        for (token, body, expected) in [
+            ("a", "enabled=true", StatusCode::FORBIDDEN),
+            ("a", invalid.as_str(), StatusCode::UNPROCESSABLE_ENTITY),
+            ("f", opt_in.as_str(), StatusCode::FORBIDDEN),
+        ] {
+            assert_eq!(
+                journal_request(&smtp, &preference, token, Some(body))
+                    .await?
+                    .0,
+                expected
+            );
         }
     }
-    for (body, expected) in [
-        ("enabled=true", StatusCode::FORBIDDEN),
-        (
-            &format!("{csrf}&enabled=no"),
-            StatusCode::UNPROCESSABLE_ENTITY,
-        ),
-    ] {
-        assert_eq!(
-            journal_request(&smtp, preference, "a", Some(body)).await?.0,
-            expected
-        );
-    }
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM pd_report_preferences")
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(stored, 0);
     let (service, _) = db.service();
-    assert!(!service.email_enabled(id(1)).await?);
-    assert_eq!(
-        journal_request(&smtp, preference, "a", Some(&opt_in))
-            .await?
-            .0,
-        StatusCode::NO_CONTENT
-    );
-    assert!(service.email_enabled(id(1)).await?);
     for lang in ["en", "pl"] {
         let path = report.replace("/en/", &format!("/{lang}/"));
+        let preference = format!("/{lang}/account/journal/reports/email");
+        assert_eq!(
+            journal_request(&smtp, &preference, "a", Some(&opt_in))
+                .await?
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        assert!(service.email_enabled(id(1)).await?);
         let (status, body) = journal_request(&smtp, &path, "a", None).await?;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("action=\"reports/email\""));
         assert!(body.contains("name=\"enabled\" value=\"true\" checked"));
     }
+    sqlx::Connection::close(worker).await?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while weekly::worker_ready(&db.pool).await? {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        Ok::<_, Error>(())
+    })
+    .await??;
+    assert_off(&smtp).await?;
+    assert!(service.email_enabled(id(1)).await?);
+    let worker = weekly::register_worker(&db.pool).await?;
+    {
+        for lang in ["en", "pl"] {
+            let path = report.replace("/en/", &format!("/{lang}/"));
+            let (status, body) = journal_request(&smtp, &path, "a", None).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.contains("action=\"reports/email\""));
+            assert!(body.contains("name=\"enabled\" value=\"true\" checked"));
+        }
+    }
+    sqlx::Connection::close(worker).await?;
     assert_eq!(
-        journal_request(&app, preference, "a", Some(&csrf)).await?.0,
+        journal_request(&app, "/en/account/journal/reports/email", "a", Some(&csrf))
+            .await?
+            .0,
         StatusCode::NO_CONTENT
     );
     assert!(!service.email_enabled(id(1)).await?);
@@ -1080,6 +1124,7 @@ async fn weekly_email_retries_unavailable_source_and_checks_consent_and_mail_loc
 
     let db = Database::new().await?.ok_or("PostgreSQL is required")?;
     let (service, source) = db.service();
+    let _worker = weekly::register_worker(&db.pool).await?;
     service.email_preference(id(1), true).await?;
     sqlx::query(
         "INSERT INTO account_notification_prefs(account_id,category,email_enabled)

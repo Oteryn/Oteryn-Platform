@@ -3,7 +3,7 @@ use oteryn_db::outbox::{self, Job, PgPool};
 use oteryn_notify::money_events;
 use oteryn_playerdata::reports::{self, weekly};
 use oteryn_support::sanctions::enforcement::{self, Command, Intent, Profile, Profiles};
-use sqlx::Row;
+use sqlx::{Connection, PgConnection, Row};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc, time::Duration};
 
@@ -417,6 +417,9 @@ async fn run_until(
 ) -> Result<(), Box<dyn std::error::Error>> {
     tokio::pin!(shutdown);
     let mut progress_due = tokio::time::Instant::now();
+    let weekly_enabled = registry.schedules.contains_key(weekly::SCHEDULE_JOB)
+        && registry.handlers.contains_key(weekly::DELIVERY_JOB);
+    let mut weekly_presence: Option<PgConnection> = None;
     loop {
         tokio::select! {
             biased;
@@ -430,6 +433,7 @@ async fn run_until(
         let count = tokio::select! {
             biased;
             () = &mut shutdown => {
+                drop(weekly_presence);
                 // Pool setup has no claim to drain. Polling it again here could
                 // start a claim after shutdown. Let an issued claim drive to
                 // completion so a committed lease can be delivered.
@@ -451,6 +455,20 @@ async fn run_until(
         if tokio::time::Instant::now() >= progress_due {
             if let Err(error) = oteryn_admin::system::record_worker_heartbeat(&pool).await {
                 tracing::warn!(%error, "worker progress could not be recorded");
+            }
+            if weekly_enabled {
+                let refresh = async {
+                    if let Some(mut connection) = weekly_presence.take()
+                        && connection.ping().await.is_ok()
+                    {
+                        return Ok(connection);
+                    }
+                    weekly::register_worker(&pool).await
+                };
+                match tokio::time::timeout(Duration::from_secs(5), refresh).await {
+                    Ok(Ok(connection)) => weekly_presence = Some(connection),
+                    _ => tracing::warn!("weekly email worker presence could not be recorded"),
+                }
             }
             progress_due = tokio::time::Instant::now() + progress_interval;
         }
@@ -496,22 +514,22 @@ fn register_playerdata_jobs(
     pool: &PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     register_journal_cleanup(registry, pool)?;
-    let flags = reports::Flags {
-        enabled: std::env::var("OTERYN_JOURNAL_REPORTS_ENABLED").as_deref() == Ok("true"),
-        weekly_email: std::env::var(weekly::DELIVERY_MODE_ENV).as_deref() == Ok("smtp"),
-    };
+    let lookup = |key: &str| std::env::var(key).ok();
+    let flags = reports::Flags::from_lookup(lookup);
     if !flags.enabled || !flags.weekly_email {
         registry
             .disabled
             .extend([weekly::SCHEDULE_JOB.into(), weekly::DELIVERY_JOB.into()]);
         return Ok(());
     }
-    let reports =
-        reports::Reports::with_session_source(pool.clone(), flags, |key| std::env::var(key).ok());
+    let reports = reports::Reports::with_session_source(pool.clone(), flags, lookup);
     let sender = oteryn_notify::SmtpSender::configured()
         .map_err(|_| "weekly report email SMTP configuration invalid")?;
     let unsubscribe = oteryn_notify::Unsubscribe::configured()
         .map_err(|_| "weekly report email unsubscribe configuration invalid")?;
+    if !unsubscribe.operational_ready() {
+        return Err("weekly report email unsubscribe configuration invalid".into());
+    }
     let origin = std::env::var("OTERYN_PUBLIC_ORIGIN")?;
     register_weekly_reports(registry, reports, Arc::new(sender), unsubscribe, origin)?;
     Ok(())
