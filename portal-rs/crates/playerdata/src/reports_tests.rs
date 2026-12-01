@@ -1006,15 +1006,37 @@ async fn weekly_email_retries_unavailable_source_and_checks_consent_and_mail_loc
     use oteryn_notify::{Email, EmailSender, NotifyFuture, Unsubscribe};
     use std::sync::{Mutex, atomic::Ordering};
 
-    #[derive(Debug, Default)]
-    struct Sender(Mutex<Vec<String>>);
+    #[derive(Debug)]
+    struct Sender {
+        pool: PgPool,
+        emails: Mutex<Vec<Email>>,
+    }
     impl EmailSender for Sender {
         fn send<'a>(&'a self, email: &'a Email) -> NotifyFuture<'a, ()> {
             Box::pin(async move {
-                self.0
+                for sql in [
+                    "UPDATE pd_report_preferences SET email_enabled=false WHERE account_id=$1",
+                    "UPDATE account_notification_prefs SET email_enabled=false WHERE account_id=$1 AND category='news'",
+                ] {
+                    let mut withdrawal = self.pool.begin().await?;
+                    sqlx::query("SET LOCAL lock_timeout = '100ms'")
+                        .execute(&mut *withdrawal)
+                        .await?;
+                    let result = sqlx::query(sql).bind(id(1)).execute(&mut *withdrawal).await;
+                    let Err(error) = result else {
+                        withdrawal.commit().await?;
+                        return Err("withdrawal committed before SMTP started".into());
+                    };
+                    assert_eq!(
+                        error.as_database_error().and_then(|e| e.code()).as_deref(),
+                        Some("55P03")
+                    );
+                    withdrawal.rollback().await?;
+                }
+                self.emails
                     .lock()
                     .map_err(|_| "mail capture unavailable")?
-                    .push(email.text.clone());
+                    .push(email.clone());
                 Ok(())
             })
         }
@@ -1034,35 +1056,68 @@ async fn weekly_email_retries_unavailable_source_and_checks_consent_and_mail_loc
         .bind(id(1))
         .execute(&db.pool)
         .await?;
-    let sender = Arc::new(Sender::default());
-    let worker = weekly::WeeklyEmail::new(
-        service,
-        sender.clone(),
-        Unsubscribe::new(
-            vec![7; 32],
-            "https://portal.example.invalid/unsubscribe".into(),
+    let sender = Arc::new(Sender {
+        pool: db.pool.clone(),
+        emails: Mutex::new(Vec::new()),
+    });
+    let unsubscribe = Unsubscribe::new(
+        vec![7; 32],
+        "https://portal.example.invalid/unsubscribe".into(),
+    )
+    .map_err(|e| e.to_string())?;
+    let origin = "https://portal.example.invalid";
+    let app = http::router(service.clone());
+    let new_worker = || {
+        weekly::WeeklyEmail::new(
+            service.clone(),
+            sender.clone(),
+            unsubscribe.clone(),
+            origin.into(),
         )
-        .map_err(|e| e.to_string())?,
-        "https://portal.example.invalid".into(),
-    )?;
-    worker.clean().await?;
-    let (job_id, payload, max_attempts): (Uuid, String, i32) =
-        sqlx::query_as("SELECT id,payload::text,max_attempts FROM outbox WHERE kind=$1")
-            .bind(weekly::DELIVERY_JOB)
-            .fetch_one(&db.pool)
-            .await?;
-    assert_eq!(max_attempts, 5);
-    let mut job = outbox::Job {
-        id: job_id,
-        kind: weekly::DELIVERY_JOB.into(),
-        payload,
-        attempts: 1,
     };
+    let disabled = weekly::WeeklyEmail::new(
+        Reports {
+            flags: Flags {
+                enabled: true,
+                weekly_email: false,
+            },
+            ..service.clone()
+        },
+        sender.clone(),
+        unsubscribe.clone(),
+        origin.into(),
+    )?;
+    disabled.clean().await?;
+    assert_eq!(outbox::counts(&db.pool).await?.pending, 0);
+    let first_worker = new_worker()?;
+    first_worker.clean().await?;
+    let mut job = outbox::claim(&db.pool, 1, 60)
+        .await?
+        .pop()
+        .ok_or("missing queued weekly mail job")?;
+    assert_eq!(job.kind, weekly::DELIVERY_JOB);
+    let max_attempts: i32 = sqlx::query_scalar("SELECT max_attempts FROM outbox WHERE id=$1")
+        .bind(job.id)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(max_attempts, 5);
 
     source.unavailable.store(true, Ordering::SeqCst);
-    assert_eq!(worker.deliver(&job).await, Err(Error::Unavailable));
+    disabled.deliver(&job).await?;
+    assert_eq!(first_worker.deliver(&job).await, Err(Error::Unavailable));
+    drop(first_worker);
     source.unavailable.store(false, Ordering::SeqCst);
-    job.attempts += 1;
+    assert!(outbox::finish(&db.pool, &job, Some("source unavailable"), false).await?);
+    sqlx::query("UPDATE outbox SET run_after=now() WHERE id=$1")
+        .bind(job.id)
+        .execute(&db.pool)
+        .await?;
+    job = outbox::claim(&db.pool, 1, 60)
+        .await?
+        .pop()
+        .ok_or("missing queued weekly mail job")?;
+    assert_eq!(job.attempts, 2);
+    let worker = new_worker()?;
     source.deny.store(true, Ordering::SeqCst);
     worker.deliver(&job).await?;
     source.deny.store(false, Ordering::SeqCst);
@@ -1073,7 +1128,7 @@ async fn weekly_email_retries_unavailable_source_and_checks_consent_and_mail_loc
     worker.deliver(&job).await?;
     assert!(
         sender
-            .0
+            .emails
             .lock()
             .map_err(|_| "mail capture unavailable")?
             .is_empty()
@@ -1083,14 +1138,115 @@ async fn weekly_email_retries_unavailable_source_and_checks_consent_and_mail_loc
         .bind(id(1))
         .execute(&db.pool)
         .await?;
-    worker.deliver(&job).await?;
+    let csrf = format!("_csrf={}", "c".repeat(64));
+    assert_eq!(
+        journal_request(
+            &app,
+            "/en/account/journal/reports/email",
+            "a",
+            Some("_csrf=wrong")
+        )
+        .await?
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        journal_request(
+            &app,
+            "/en/account/journal/reports/email",
+            "a",
+            Some(&format!("{csrf}&enabled=bad"))
+        )
+        .await?
+        .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let reference: serde_json::Value = serde_json::from_str(&job.payload)?;
+    let week = reference["week_start"]
+        .as_i64()
+        .ok_or("missing queued week")?;
+    for (lang, enabled) in [("en", false), ("pl", true)] {
+        let form = if enabled {
+            format!("{csrf}&enabled=true")
+        } else {
+            csrf.clone()
+        };
+        assert_eq!(
+            journal_request(
+                &app,
+                &format!("/{lang}/account/journal/reports/email"),
+                "a",
+                Some(&form)
+            )
+            .await?
+            .0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(service.email_enabled(id(1)).await?, enabled);
+        let (status, page) = journal_request(
+            &app,
+            &format!("/{lang}/account/journal/reports?week={week}"),
+            "a",
+            None,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("name=\"enabled\" value=\"true\""));
+        assert_eq!(
+            page.contains("name=\"enabled\" value=\"true\" checked"),
+            enabled
+        );
+        if !enabled {
+            worker.deliver(&job).await?;
+            assert!(
+                sender
+                    .emails
+                    .lock()
+                    .map_err(|_| "mail capture unavailable")?
+                    .is_empty()
+            );
+        }
+    }
+
+    let result = worker.deliver(&job).await;
+    assert!(
+        service.email_enabled(id(1)).await?,
+        "report withdrawal committed before SMTP started"
+    );
+    result?;
+    // A crash after SMTP but before acknowledgement leaves a retryable lease.
+    // The fresh worker uses the current locale and keeps the same Message-ID.
+    sqlx::query("UPDATE outbox SET leased_until=now() WHERE id=$1")
+        .bind(job.id)
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("UPDATE accounts SET mail_locale='en' WHERE id=$1")
+        .bind(id(1))
+        .execute(&db.pool)
+        .await?;
+    job = outbox::claim(&db.pool, 1, 60)
+        .await?
+        .pop()
+        .ok_or("missing queued weekly mail job")?;
+    assert_eq!(job.attempts, 3);
+    new_worker()?.deliver(&job).await?;
     let emails = sender
-        .0
+        .emails
         .lock()
         .map_err(|_| "mail capture unavailable")?
         .clone();
-    assert_eq!(emails.len(), 1);
-    assert!(emails[0].contains("/pl/account/journal/reports"));
+    assert_eq!(emails.len(), 2);
+    for (email, locale) in emails.iter().zip(["pl", "en"]) {
+        assert_eq!(email.id, job.id);
+        assert!(
+            email
+                .text
+                .contains(&format!("/{locale}/account/journal/reports"))
+        );
+    }
+    assert!(outbox::finish(&db.pool, &job, None, false).await?);
+    assert_eq!(outbox::counts(&db.pool).await?.done, 1);
+    assert!(outbox::claim(&db.pool, 1, 60).await?.is_empty());
     job.payload = "{}".into();
     assert_eq!(worker.deliver(&job).await, Err(Error::Invalid));
     db.close().await

@@ -3,7 +3,10 @@ use super::{Error, Locale, Reports, Result, Week, render};
 use oteryn_db::outbox::{self, Job, OffsetDateTime};
 use oteryn_notify::{Category, Email, EmailSender, EmailTemplate, Unsubscribe};
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use uuid::Uuid;
 
 pub const SCHEDULE_JOB: &str = "journal.weekly-email.schedule";
@@ -108,7 +111,7 @@ impl WeeklyEmail {
 
     async fn enqueue(&self, reference: Reference) -> Result<()> {
         let mut tx = self.reports.pool.begin().await?;
-        if recipient(&mut *tx, reference.account_id, None)
+        if recipient(&mut tx, reference.account_id, None)
             .await?
             .is_none()
         {
@@ -160,14 +163,12 @@ impl WeeklyEmail {
             Err(Error::Unavailable) => return Err(Error::Unavailable),
             Err(Error::Denied | Error::Invalid | Error::Disabled) => return Ok(()),
         }
-        // Resolve the current verified address and both consents after the source
-        // check, immediately before rendering/sending. Queue payloads carry neither.
-        let Some((address, locale)) = recipient(
-            &self.reports.pool,
-            reference.account_id,
-            Some(reference.week_start),
-        )
-        .await?
+        // Resolve the current address and both consents after the source check.
+        // Keep their locks through SMTP to serialize dispatch with withdrawal.
+        let mut tx = self.reports.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
+        let Some((address, locale)) =
+            recipient(&mut tx, reference.account_id, Some(reference.week_start)).await?
         else {
             return Ok(());
         };
@@ -192,17 +193,20 @@ impl WeeklyEmail {
             .link(reference.account_id, Category::News, now)
             .map_err(|_| Error::Unavailable)?;
         // The job ID is the SMTP Message-ID on every retry.
-        self.sender
-            .send(&Email {
-                id: job.id,
-                recipient: address,
-                subject: rendered.subject,
-                text: rendered.text,
-                html: rendered.html,
-                unsubscribe: Some(unsubscribe),
-            })
+        let email = Email {
+            id: job.id,
+            recipient: address,
+            subject: rendered.subject,
+            text: rendered.text,
+            html: rendered.html,
+            unsubscribe: Some(unsubscribe),
+        };
+        tokio::time::timeout(Duration::from_secs(10), self.sender.send(&email))
             .await
-            .map_err(|_| Error::Unavailable)
+            .map_err(|_| Error::Unavailable)?
+            .map_err(|_| Error::Unavailable)?;
+        tx.commit().await?;
+        Ok(())
     }
 }
 
@@ -212,8 +216,8 @@ impl outbox::Cleanup for WeeklyEmail {
     }
 }
 
-async fn recipient<'e>(
-    executor: impl sqlx::PgExecutor<'e>,
+async fn recipient(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     account: Uuid,
     queued_week: Option<i64>,
 ) -> Result<Option<(String, String)>> {
@@ -230,6 +234,6 @@ async fn recipient<'e>(
     )
     .bind(account)
     .bind(queued_week)
-    .fetch_optional(executor)
+    .fetch_optional(&mut **tx)
     .await?)
 }

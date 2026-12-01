@@ -313,3 +313,225 @@ async fn opted_in_email_delivery_and_expired_unsubscribe() -> Result<()> {
     outbox::finish(&db.pool, &job, None, false).await?;
     db.close().await
 }
+
+#[derive(Debug)]
+struct ConcurrentOptOut {
+    service: Notifications,
+    account: Uuid,
+    token: String,
+    category: Category,
+    capture: CaptureSender,
+}
+
+impl EmailSender for ConcurrentOptOut {
+    fn send<'a>(&'a self, email: &'a Email) -> NotifyFuture<'a, ()> {
+        Box::pin(async move {
+            for thread_only in [false, true] {
+                if thread_only && self.category != Category::Forum {
+                    continue;
+                }
+                let mut withdrawal = self.service.pool.begin().await?;
+                outbox::query("SET LOCAL lock_timeout = '100ms'")
+                    .execute(&mut *withdrawal)
+                    .await?;
+                let result: Result<()> = async {
+                    if thread_only {
+                        outbox::query(
+                            "DELETE FROM forum_subscriptions s USING forum_mail_batches m
+                             WHERE m.email_id=$1 AND s.account_id=m.account_id AND s.thread_id=m.thread_id",
+                        )
+                            .bind(email.id)
+                            .execute(&mut *withdrawal)
+                            .await?;
+                    } else {
+                        // Match the signed HTTP route's account lock and withdrawal.
+                        outbox::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+                            .bind(self.account)
+                            .execute(&mut *withdrawal)
+                            .await?;
+                        self.service
+                            .unsubscribe(&mut withdrawal, &self.token)
+                            .await?;
+                    }
+                    Ok(())
+                }
+                .await;
+                let Err(error) = result else {
+                    withdrawal.commit().await?;
+                    return Err("withdrawal committed before SMTP started".into());
+                };
+                assert_eq!(
+                    error
+                        .downcast_ref::<outbox::Error>()
+                        .and_then(outbox::Error::as_database_error)
+                        .and_then(|e| e.code())
+                        .as_deref(),
+                    Some("55P03")
+                );
+                withdrawal.rollback().await?;
+            }
+            self.capture.send(email).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn optional_dispatch_serializes_signed_opt_out() -> Result<()> {
+    let db = Database::new().await?.ok_or("PostgreSQL is required")?;
+    let service = db.service();
+    let account = Uuid::now_v7();
+    outbox::query(
+        "INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at)
+         VALUES($1,'reader@example.invalid','fixture','active','en',now())",
+    )
+    .bind(account)
+    .execute(&db.pool)
+    .await?;
+    for (category, template) in [
+        (
+            Category::News,
+            Some(EmailTemplate::News {
+                title: "News".into(),
+                body: "A news update".into(),
+            }),
+        ),
+        (
+            Category::Support,
+            Some(EmailTemplate::Support {
+                body: "A support update".into(),
+            }),
+        ),
+        (Category::Forum, None),
+    ] {
+        let mut tx = db.pool.begin().await?;
+        service
+            .preferences(&mut tx, account, category, true, false)
+            .await?;
+        for _ in 0..2 {
+            if let Some(template) = &template {
+                service.enqueue(&mut tx, account, template).await?;
+            } else {
+                enqueue_forum_fixture(&mut tx, account).await?;
+            }
+        }
+        tx.commit().await?;
+        exercise_optional_dispatch(&db, account, category).await?;
+    }
+    db.close().await
+}
+
+async fn enqueue_forum_fixture(
+    tx: &mut outbox::Transaction<'_, outbox::Postgres>,
+    account: Uuid,
+) -> Result<()> {
+    let id: Uuid = outbox::query_scalar(
+        "WITH author AS (
+             INSERT INTO accounts(email,password_hash,status,locale)
+             VALUES(uuidv7()::text || '@example.invalid','fixture','active','en') RETURNING id
+         ), board AS (
+             INSERT INTO forum_boards(name_pl,name_en,position,visibility)
+             VALUES('Forum','Forum',100,'public') RETURNING id
+         ), thread AS (
+             INSERT INTO forum_threads(board_id,author_id,title)
+             SELECT board.id,author.id,'Thread' FROM board,author RETURNING id,author_id
+         ), subscription AS (
+             INSERT INTO forum_subscriptions(thread_id,account_id,subscribed_at)
+             SELECT id,$1,now() FROM thread
+         ), reply AS (
+             INSERT INTO forum_posts(thread_id,author_id,position,body,created_at)
+             SELECT id,author_id,1,'Reply',now()+interval '1 second' FROM thread
+         ), mail AS (
+             INSERT INTO email_outbox(account_id,category,recipient,subject,text_body,html_body)
+             VALUES($1,'forum','reader@example.invalid','Forum','Reply','Reply') RETURNING id
+         )
+         INSERT INTO forum_mail_batches(thread_id,account_id,window_starts,email_id,visibility)
+         SELECT thread.id,$1,now(),mail.id,'public' FROM thread,mail RETURNING email_id",
+    )
+    .bind(account)
+    .fetch_one(&mut **tx)
+    .await?;
+    outbox::enqueue(
+        tx,
+        EMAIL_JOB,
+        &serde_json::to_string(&id)?,
+        &id.to_string(),
+        OffsetDateTime::now_utc(),
+        5,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn exercise_optional_dispatch(
+    db: &Database,
+    account: Uuid,
+    category: Category,
+) -> Result<()> {
+    let service = db.service();
+    let token = service.unsubscribe.token(
+        account,
+        category,
+        OffsetDateTime::now_utc().unix_timestamp() + 60,
+    )?;
+    let sender = ConcurrentOptOut {
+        service: db.service(),
+        account,
+        token,
+        category,
+        capture: CaptureSender::default(),
+    };
+    let claimed = outbox::claim(&db.pool, 1, 60)
+        .await?
+        .pop()
+        .ok_or("missing queued mail job")?;
+    let mail_id: Uuid = serde_json::from_str(&claimed.payload)?;
+    service.deliver(&claimed, &sender).await?;
+    assert!(outbox::finish(&db.pool, &claimed, None, false).await?);
+    assert!(
+        outbox::query_scalar::<_, bool>(
+            "SELECT delivered_at IS NOT NULL FROM email_outbox WHERE id=$1"
+        )
+        .bind(mail_id)
+        .fetch_one(&db.pool)
+        .await?,
+        "{category:?} send did not record delivery"
+    );
+    let mut tx = db.pool.begin().await?;
+    assert!(
+        service
+            .unsubscribe(&mut tx, &format!("{}0", sender.token))
+            .await
+            .is_err()
+    );
+    service.unsubscribe(&mut tx, &sender.token).await?;
+    service.unsubscribe(&mut tx, &sender.token).await?;
+    tx.commit().await?;
+    assert!(!service.preference(account, category).await?.0);
+    let restarted = db.service();
+    restarted.deliver(&claimed, &sender).await?;
+    let queued = outbox::claim(&db.pool, 1, 60)
+        .await?
+        .pop()
+        .ok_or("missing queued mail job")?;
+    restarted.deliver(&queued, &sender).await?;
+    assert!(outbox::finish(&db.pool, &queued, None, false).await?);
+    let suppressed_id: Uuid = serde_json::from_str(&queued.payload)?;
+    assert!(
+        !outbox::query_scalar::<_, bool>(
+            "SELECT delivered_at IS NOT NULL FROM email_outbox WHERE id=$1"
+        )
+        .bind(suppressed_id)
+        .fetch_one(&db.pool)
+        .await?
+    );
+    assert_eq!(
+        sender
+            .capture
+            .emails
+            .lock()
+            .map_err(|_| "mail capture unavailable")?
+            .len(),
+        1
+    );
+    Ok(())
+}
