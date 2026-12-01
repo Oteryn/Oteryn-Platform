@@ -244,9 +244,7 @@ pub(super) fn acceptance_router(pool: PgPool, enabled: bool) -> Router {
         return Router::new();
     }
     let mut layer = SessionLayer::new(pool.clone());
-    layer.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
-        .ok()
-        .map(|origin| origin.trim_end_matches('/').to_owned())
+    layer.csrf.trusted_origins = oteryn_notify::smtp::configured_public_origin()
         .into_iter()
         .collect();
     let csrf = layer.csrf.clone();
