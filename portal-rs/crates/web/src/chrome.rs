@@ -3,9 +3,9 @@ use crate::session::SessionLayer;
 use axum::{
     body::Body,
     extract::{Request, State},
-    http::header,
+    http::{Method, StatusCode, header},
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Redirect, Response},
 };
 use oteryn_ui::Registry;
 
@@ -19,6 +19,11 @@ pub struct Shell {
 /// A localized destination resolved by the page handler from validated data.
 #[derive(Clone, Debug)]
 pub struct AlternateUrl(pub String);
+
+/// The browser composition has a passkey sign-in page for this request's host.
+#[derive(Clone, Copy, Debug)]
+pub struct PasskeySignInAvailable;
+
 /// CSP for portal HTML that only loads same-origin scripts and styles.
 pub const PORTAL_CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
@@ -86,25 +91,48 @@ pub async fn with_chrome(
         .strip_prefix("/pl/")
         .or_else(|| path.strip_prefix("/en/"))
         .unwrap_or(path.trim_start_matches('/'));
-    if request.method() == axum::http::Method::GET
-        && matches!(account, oteryn_ui::Account::Anonymous)
+    let anonymous_get =
+        request.method() == Method::GET && matches!(account, oteryn_ui::Account::Anonymous);
+    if anonymous_get
         // The passkey page doubles as the anonymous passkey sign-in ceremony.
         && local != "account/passkeys"
         && (local == "account"
             || local.starts_with("account/")
             || local.starts_with("panel/")
-            || local.starts_with("support/tickets")
             || local.starts_with("support/reports")
             || matches!(local, "pass" | "atlas/places"))
     {
-        use axum::response::IntoResponse;
-        return axum::response::Redirect::to(&format!("/{lang}/login")).into_response();
+        return Redirect::to(&format!("/{lang}/login")).into_response();
     }
+    let ticket_get =
+        anonymous_get && (local == "support/tickets" || local.starts_with("support/tickets/"));
+    let passkey_sign_in = request
+        .extensions()
+        .get::<PasskeySignInAvailable>()
+        .is_some();
     let mut chrome = shell.registry.chrome(lang, &path, account);
     customize(&mut chrome);
     request.extensions_mut().insert(chrome.clone());
     let browser = accepts_html(&request);
     let mut response = next.run(request).await;
+    // Let the mounted ticket handler reject the missing session. Unmounted routes
+    // and invalid path inputs can then keep their own responses.
+    let ticket_refusal = ticket_get && response.status() == StatusCode::FORBIDDEN;
+    if ticket_refusal {
+        let sign_in = if shell.registry.login {
+            Some("login")
+        } else {
+            passkey_sign_in.then_some("account/passkeys")
+        };
+        if let Some(sign_in) = sign_in {
+            let mut redirect = Redirect::to(&format!("/{lang}/{sign_in}")).into_response();
+            redirect.headers_mut().insert(
+                header::CACHE_CONTROL,
+                header::HeaderValue::from_static("no-store"),
+            );
+            return redirect;
+        }
+    }
     // Range offsets describe the original representation.
     if response.status() == axum::http::StatusCode::PARTIAL_CONTENT
         || response.headers().contains_key(header::CONTENT_RANGE)
@@ -118,7 +146,16 @@ pub async fn with_chrome(
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.starts_with("text/html"));
         if !html {
-            let mut replacement = oteryn_ui::error(&chrome, response.status());
+            let mut replacement = if ticket_refusal {
+                let message = if lang == "en" {
+                    "Support tickets require a signed-in account. Sign-in is currently unavailable."
+                } else {
+                    "Zgłoszenia do pomocy wymagają zalogowania na konto. Logowanie jest obecnie niedostępne."
+                };
+                oteryn_ui::error_with_message(&chrome, response.status(), message)
+            } else {
+                oteryn_ui::error(&chrome, response.status())
+            };
             for name in [
                 header::ALLOW,
                 header::RETRY_AFTER,
@@ -581,6 +618,73 @@ mod response_tests {
         routing::get,
     };
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn anonymous_ticket_get_respects_mounted_routes() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let pool = oteryn_db::lazy_pool("postgres://localhost/unused")?;
+        for lang in ["pl", "en"] {
+            let path = format!("/{lang}/support/tickets");
+            for (tickets, login) in [(true, false), (true, true), (false, true)] {
+                let mut registry = Registry::default();
+                registry.login = login;
+                let mut app = Router::new();
+                if login {
+                    app = app.route("/{lang}/login", get(|| async { StatusCode::OK }));
+                }
+                if tickets {
+                    app = app.route(
+                        "/{lang}/support/tickets",
+                        get(|| async { StatusCode::FORBIDDEN }),
+                    );
+                }
+                let response = app
+                    .layer(axum::middleware::from_fn_with_state(
+                        Shell {
+                            registry,
+                            sessions: SessionLayer::new(pool.clone()),
+                        },
+                        middleware,
+                    ))
+                    .oneshot(
+                        Request::get(&path)
+                            .header(header::ACCEPT, "text/html")
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                match (tickets, login) {
+                    (true, true) => {
+                        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+                        assert_eq!(
+                            response.headers()[header::LOCATION],
+                            format!("/{lang}/login")
+                        );
+                    }
+                    (true, false) => {
+                        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+                        assert!(!response.headers().contains_key(header::LOCATION));
+                        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                        let html = String::from_utf8(
+                            axum::body::to_bytes(response.into_body(), 100_000)
+                                .await?
+                                .to_vec(),
+                        )?;
+                        assert!(html.contains(if lang == "en" {
+                            "Sign-in is currently unavailable."
+                        } else {
+                            "Logowanie jest obecnie niedostępne."
+                        }));
+                    }
+                    (false, _) => {
+                        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+                        assert!(!response.headers().contains_key(header::LOCATION));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn partial_html_preserves_payload_and_range() -> Result<(), Box<dyn std::error::Error>> {
         const PAGE: &str = "<html><body><main>Feature</main></body></html>";

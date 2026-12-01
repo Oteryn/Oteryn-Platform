@@ -44,6 +44,242 @@ fn public_routes(pool: PgPool) -> Router {
 }
 
 #[tokio::test]
+async fn postgres_expired_ticket_links_respect_available_sign_in() -> TestResult {
+    const CHILD: &str = "TICKET_SIGN_IN_TEST_MODE";
+    let Ok(mode) = std::env::var(CHILD) else {
+        for mode in ["passkey", "password", "unavailable", "tickets-off"] {
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "staff_host::tests::postgres_expired_ticket_links_respect_available_sign_in",
+                    "--nocapture",
+                ])
+                .env(CHILD, mode)
+                .env("OTERYN_ADMIN_PANEL", "true")
+                .env("OTERYN_ADMIN_HOST", STAFF)
+                .env("OTERYN_PUBLIC_ORIGIN", format!("https://{PUBLIC}"))
+                .env("OTERYN_WEBAUTHN_RP_ID", PUBLIC)
+                .env(
+                    "OTERYN_SUPPORT_TICKETS",
+                    (mode != "tickets-off").to_string(),
+                )
+                .env("OTERYN_ACCOUNT_LOGIN", (mode == "password").to_string())
+                .env("OTERYN_ACCOUNT_PASSKEYS", (mode == "passkey").to_string())
+                .env("OTERYN_NOTIFY_UNSUBSCRIBE_KEY", "07".repeat(32))
+                .env(
+                    "OTERYN_NOTIFY_UNSUBSCRIBE_URL",
+                    format!("https://{PUBLIC}/unsubscribe"),
+                )
+                .status()?;
+            assert!(result.success(), "ticket sign-in mode {mode}");
+        }
+        return Ok(());
+    };
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    sqlx::query(
+        "UPDATE editorial_pages SET published_at=NULL
+         WHERE page_id IN (SELECT id FROM pages WHERE slug='support')",
+    )
+    .execute(pool)
+    .await?;
+    let (owner, other): (uuid::Uuid, uuid::Uuid) = sqlx::query_as(
+        "WITH a AS (INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES ('ticket-owner@example.test','test','active','en',now()),
+                ('ticket-other@example.test','test','active','en',now()) RETURNING id,email)
+         SELECT owner.id, other.id FROM a owner, a other
+         WHERE owner.email='ticket-owner@example.test' AND other.email='ticket-other@example.test'",
+    )
+    .fetch_one(pool)
+    .await?;
+    let ticket: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO tickets(account_id,request_key,category,subject,created_at)
+         VALUES ($1,uuidv7(),'account','A private ticket',now()-interval '1 year') RETURNING id",
+    )
+    .bind(owner)
+    .fetch_one(pool)
+    .await?;
+    let screenshot: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO ticket_screenshots(ticket_id,uploader_id,request_key,mime_type,content)
+         VALUES ($1,$2,uuidv7(),'image/png',decode('89504e470d0a1a0a','hex')) RETURNING id",
+    )
+    .bind(ticket)
+    .bind(owner)
+    .fetch_one(pool)
+    .await?;
+    let mut cookies = Vec::new();
+    for account in [owner, other] {
+        let raw = uuid::Uuid::now_v7().simple().to_string().repeat(2);
+        let session: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,
+                                      idle_expires_at,absolute_expires_at,authorization_generation)
+             SELECT sha256(convert_to($1,'UTF8')),id,$2,'test',now()+interval '1 hour',now()+interval '1 day',
+                    native_security_generation
+             FROM accounts WHERE id=$3 RETURNING session_id",
+        )
+        .bind(&raw)
+        .bind("a".repeat(64))
+        .bind(account)
+        .fetch_one(pool)
+        .await?;
+        cookies.push((format!("{COOKIE_NAME}={raw}"), session));
+    }
+    let [(owner_cookie, owner_session), (other_cookie, _)] = &cookies[..] else {
+        return Err("expected owner and non-owner sessions".into());
+    };
+
+    let mut registry = oteryn_ui::Registry::default();
+    registry.login = oteryn_identity::login::enabled();
+    registry.account = true;
+    oteryn_identity::navigation::register(&mut registry);
+    oteryn_support::navigation::register(&mut registry);
+    let app = configured(oteryn_web::register::configured(
+        oteryn_web::router_with_portal_entry_points(
+            oteryn_web::AppState { db: pool.clone() },
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../static"),
+        )
+        .merge(oteryn_content::pages::router(pool.clone()))
+        .merge(oteryn_support::tickets::configured_router(pool.clone())?)
+        .merge(crate::login_http::configured_router(pool.clone()))
+        .merge(crate::passkeys_http::configured_router(pool.clone())?)
+        .layer(middleware::from_fn_with_state(
+            Shell {
+                registry,
+                sessions: SessionLayer::new(pool.clone()),
+            },
+            shell,
+        )),
+    ))?;
+    let get = async |path: &str, host: &str, cookie: &str| -> TestResult<Response> {
+        Ok(app
+            .clone()
+            .oneshot(
+                browser_request(path, host)
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())?,
+            )
+            .await?)
+    };
+
+    for lang in ["pl", "en"] {
+        let list = format!("/{lang}/support/tickets");
+        let detail = format!("{list}/{ticket}");
+        let help = get(&format!("/{lang}/help"), PUBLIC, owner_cookie).await?;
+        assert_eq!(help.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(help.into_body(), 250_000).await?.to_vec())?;
+        assert_eq!(
+            html.contains(&format!("href=\"{list}/create\"")),
+            mode != "tickets-off"
+        );
+        assert_eq!(
+            html.contains(&format!("href=\"{list}\"")),
+            mode != "tickets-off"
+        );
+        if mode != "tickets-off" {
+            let response = get(&list, PUBLIC, owner_cookie).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 250_000).await?.to_vec())?;
+            assert!(html.contains(&format!("href=\"{detail}\"")));
+            let response = get(&detail, PUBLIC, owner_cookie).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 250_000).await?.to_vec())?;
+            assert!(html.contains("A private ticket"));
+            let download = format!("{detail}/attachments/{screenshot}");
+            assert!(html.contains(&format!("href=\"{download}\"")));
+            let response = get(&download, PUBLIC, owner_cookie).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+            let response = get(&detail, PUBLIC, other_cookie).await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            let response = get(&download, PUBLIC, other_cookie).await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            let response = get(&format!("{list}/invalid-id"), PUBLIC, owner_cookie).await?;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+    }
+    sqlx::query(
+        "UPDATE web_sessions SET idle_expires_at=now()-interval '1 second' WHERE session_id=$1",
+    )
+    .bind(owner_session)
+    .execute(pool)
+    .await?;
+
+    for lang in ["pl", "en"] {
+        let list = format!("/{lang}/support/tickets");
+        for path in [
+            list.clone(),
+            format!("{list}/create"),
+            format!("{list}/{ticket}"),
+            format!("{list}/{ticket}/attachments/{screenshot}"),
+            list.clone(), // Replay the same expired bookmark.
+        ] {
+            let response = get(&path, PUBLIC, owner_cookie).await?;
+            if mode == "tickets-off" {
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+                assert!(!response.headers().contains_key(header::LOCATION));
+            } else if mode == "unavailable" {
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+                assert!(!response.headers().contains_key(header::LOCATION));
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                let html =
+                    String::from_utf8(to_bytes(response.into_body(), 250_000).await?.to_vec())?;
+                assert!(html.contains(if lang == "en" {
+                    "Sign-in is currently unavailable."
+                } else {
+                    "Logowanie jest obecnie niedostępne."
+                }));
+                assert!(!html.contains("A private ticket"));
+            } else {
+                assert_eq!(response.status(), StatusCode::SEE_OTHER);
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                let location = response.headers()[header::LOCATION].to_str()?;
+                let target = if mode == "passkey" {
+                    "account/passkeys"
+                } else {
+                    "login"
+                };
+                assert_eq!(location, format!("/{lang}/{target}"));
+                let sign_in = get(location, PUBLIC, owner_cookie).await?;
+                assert_eq!(sign_in.status(), StatusCode::OK);
+                let html =
+                    String::from_utf8(to_bytes(sign_in.into_body(), 250_000).await?.to_vec())?;
+                assert!(html.contains(&format!("lang=\"{lang}\"")));
+                assert!(html.contains(if mode == "passkey" {
+                    "data-passkey=\"authenticate\""
+                } else {
+                    "name=\"password\""
+                }));
+            }
+        }
+        let staff = get(&list, STAFF, owner_cookie).await?;
+        assert_eq!(staff.status(), StatusCode::NOT_FOUND);
+        if mode == "passkey" {
+            let wrong_host = get(&list, "other.example.test", owner_cookie).await?;
+            assert_eq!(wrong_host.status(), StatusCode::FORBIDDEN);
+            assert!(!wrong_host.headers().contains_key(header::LOCATION));
+            let mutation = app
+                .clone()
+                .oneshot(
+                    browser_request(&list, PUBLIC)
+                        .method(Method::POST)
+                        .header(header::COOKIE, owner_cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(mutation.status(), StatusCode::FORBIDDEN);
+        }
+    }
+    let tickets: Vec<(uuid::Uuid, i64, bool)> =
+        sqlx::query_as("SELECT id,lock_version,unread_reply FROM tickets")
+            .fetch_all(pool)
+            .await?;
+    assert_eq!(tickets, [(ticket, 1, false)]);
+    db.close().await
+}
+
+#[tokio::test]
 async fn staff_host_homes_redirect_and_public_routes_keep_their_responses() -> TestResult {
     let pool = oteryn_db::lazy_pool("postgres://localhost/unreachable")?;
     let routes = public_routes(pool);
