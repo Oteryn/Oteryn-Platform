@@ -39,3 +39,5 @@ denied = Nie masz uprawnień do wykonania tej czynności.
 unavailable = Wysyłka newslettera jest chwilowo niedostępna.
 back-preview = Wróć do podglądu
 back-list = Wróć do kampanii
+
+request-conflict = Ten formularz został już przesłany z inną treścią. Otwórz nowy formularz, aby utworzyć kolejny szkic.

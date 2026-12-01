@@ -75,6 +75,7 @@ struct Page {
     links: Vec<(String, String, String)>,
     discovery_id: Option<Uuid>,
     version: i64,
+    request_key: Option<Uuid>,
     fields: Vec<(&'static str, String)>,
     rows: Vec<(Uuid, String, String)>,
     history: String,
@@ -132,6 +133,7 @@ async fn index(
         action: String::new(),
         discovery_id: None,
         version: 0,
+        request_key: None,
         fields: vec![],
         links: vec![],
         rows,
@@ -188,6 +190,7 @@ async fn new(
         action: "/admin/announcements".into(),
         discovery_id: None,
         version: 0,
+        request_key: Some(Uuid::now_v7()),
         fields,
         links: vec![],
         rows: vec![],
@@ -243,6 +246,7 @@ async fn edit(
         version,
         links,
         discovery_id: Some(id),
+        request_key: None,
         fields,
         rows: vec![],
         history: Target::Announcement(id).history_path(),
@@ -277,7 +281,12 @@ async fn restore<A: AccountStateReader + Clone + 'static>(
 ) -> Result<Redirect, StatusCode> {
     let auth = Authorizer::new(pool.clone(), accounts);
     Announcements::new(pool)
-        .save_change(&auth, context, Some(id), Edit::Restore { source, form })
+        .save_change(
+            &auth,
+            context,
+            SaveTarget::Edit(id, form.expected_revision),
+            Edit::Restore { source, form },
+        )
         .await
         .map_err(status)?;
     Ok(editor_redirect(id))
@@ -326,6 +335,8 @@ fn preview_complete(title: &str, body: &str, url: Option<&str>, label: Option<&s
 #[derive(Deserialize)]
 struct Submission {
     lock_version: i64,
+    #[serde(default)]
+    request_key: Uuid,
     #[serde(flatten)]
     fields: std::collections::HashMap<String, String>,
 }
@@ -383,8 +394,11 @@ async fn persist<A: AccountStateReader>(
 ) -> Result<Response, StatusCode> {
     let input = form.input()?;
     let auth = Authorizer::new(pool.clone(), accounts);
+    let target = id.map_or(SaveTarget::Create(form.request_key), |id| {
+        SaveTarget::Edit(id, form.lock_version)
+    });
     let id = Announcements::new(pool)
-        .save(&auth, context, id.map(|id| (id, form.lock_version)), input)
+        .save(&auth, context, target, input)
         .await
         .map_err(status)?;
     Ok(editor_redirect(id).into_response())

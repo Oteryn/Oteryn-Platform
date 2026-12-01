@@ -23,6 +23,13 @@ struct Panel {
 }
 
 pub(crate) fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
+    configured_router_from(pool, &|key| std::env::var(key).ok())
+}
+
+pub(crate) fn configured_router_from(
+    pool: PgPool,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Router, Box<dyn std::error::Error>> {
     let panel = Panel {
         limiter: RateLimiter::new(pool.clone()),
         service: Newsletters {
@@ -31,7 +38,7 @@ pub(crate) fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::err
         },
         auth: Arc::new(rbac::Authorizer::new(
             pool.clone(),
-            PortalIdentity::configured(pool.clone()),
+            PortalIdentity::configured_from(pool.clone(), lookup),
         )),
     };
     let mut routes = Router::new();
@@ -55,10 +62,11 @@ pub(crate) fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::err
             Permission::NewsletterSend,
         ),
     ] {
-        routes = routes.merge(web::configured_guard(
+        routes = routes.merge(web::configured_guard_from(
             oteryn_web::ratelimit::finish_routes(router.with_state(panel.clone())),
             pool.clone(),
             permission,
+            lookup,
         )?);
     }
     Ok(routes.layer(DefaultBodyLimit::max(64 * 1024)))
@@ -97,6 +105,7 @@ struct Index {
     lang: &'static str,
     csrf: String,
     compose: bool,
+    request_key: Uuid,
     campaigns: Vec<(Uuid, String, String, String)>,
     next: Option<Uuid>,
 }
@@ -161,6 +170,7 @@ async fn index(
                 .check(context, Permission::NewsletterCompose)
                 .await
                 .is_ok(),
+            request_key: Uuid::now_v7(),
             campaigns,
             next,
         }))
@@ -332,6 +342,7 @@ fn outcome(
             let (status, description) = match error {
                 Error::Invalid => (StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
                 Error::Missing => (StatusCode::NOT_FOUND, "missing"),
+                Error::Conflict => (StatusCode::CONFLICT, "request-conflict"),
                 Error::State => (StatusCode::CONFLICT, "state"),
                 Error::RecentAuth => (StatusCode::FORBIDDEN, "recent-auth"),
                 Error::SelfOptIn => (StatusCode::CONFLICT, "self-opt-in"),

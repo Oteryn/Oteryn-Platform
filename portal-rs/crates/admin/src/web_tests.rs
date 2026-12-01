@@ -288,6 +288,7 @@ fn localized_responsive_labelled_template() {
             editorial_links: vec![("/admin/news", text(lang, "cms-news"))],
             section_links: Vec::new(),
             privileged_grants: None,
+            grant_request_key: None,
             grant_viewer: Uuid::nil(),
             next_grant: None,
             enforcement_link: Some("Enforcement".into()),

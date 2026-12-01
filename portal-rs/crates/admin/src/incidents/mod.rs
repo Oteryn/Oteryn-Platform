@@ -1,6 +1,7 @@
 //! Platform incident assignments and an allowlisted projection of durable ADM history.
 use crate::{
     audit::{self, AuditContext, Entry},
+    create_requests::{self, Claim, Operation},
     rbac::{self, AccountStateReader, CheckContext, MutationAuthorization, Permission},
     web::{Panel, StaffSession, language, message, messages},
 };
@@ -201,6 +202,7 @@ fn optional_uuid(value: &str) -> Result<Option<Uuid>, Error> {
 
 #[derive(Debug, Deserialize)]
 pub(super) struct Create {
+    request_key: Uuid,
     investigator: Uuid,
     world_id: String,
     node_id: String,
@@ -211,7 +213,8 @@ pub(super) struct Create {
 
 impl Create {
     fn validate(&self) -> Result<(), Error> {
-        if self.investigator.is_nil()
+        if self.request_key.is_nil()
+            || self.investigator.is_nil()
             || !identifier(&self.world_id)
             || [&self.character_id, &self.node_id]
                 .into_iter()
@@ -286,6 +289,7 @@ struct Page {
     next: Option<String>,
     more: bool,
     csrf: Option<String>,
+    request_key: Option<Uuid>,
     unavailable: String,
 }
 
@@ -302,6 +306,7 @@ impl Page {
             next: None,
             more: false,
             csrf: None,
+            request_key: None,
             unavailable: crate::console::access::tr(lang, "unavailable"),
         })
     }
@@ -414,6 +419,7 @@ pub(super) async fn index<I: StaffSession, A: AccountStateReader + 'static>(
     .await?;
     tx.commit().await?;
     let mut page = Page::new(&headers)?;
+    page.request_key = csrf.as_ref().map(|_| Uuid::now_v7());
     page.csrf = csrf;
     page.receipt = receipt;
     page.more = cases.len() > CASE_LIMIT;
@@ -573,6 +579,29 @@ pub(super) async fn create<I: StaffSession, A: AccountStateReader + 'static>(
     let mut tx = state.pool.begin().await?;
     rbac::mutation_budget(&mut tx).await?;
     rbac::authorize_mutation(&mut tx, &[form.investigator], &auth, context, &MANAGE).await?;
+    let id = match create_requests::claim(
+        &mut tx,
+        Operation::Incident,
+        context.account,
+        form.request_key,
+        &json!([
+            form.investigator,
+            form.world_id,
+            form.node_id,
+            form.character_id,
+            account_ref,
+            alarm_id
+        ]),
+    )
+    .await?
+    {
+        Claim::New(id) => id,
+        Claim::Replay(id) => {
+            tx.commit().await?;
+            return Ok(case_redirect(id, form.investigator == context.account));
+        }
+        Claim::Conflict => return Err(Error::Conflict),
+    };
     eligible(&mut tx, &state.auth, form.investigator).await?;
     if let Some(alarm) = alarm_id {
         let exists: bool = sqlx::query_scalar(
@@ -586,17 +615,18 @@ pub(super) async fn create<I: StaffSession, A: AccountStateReader + 'static>(
             return Err(Error::Invalid);
         }
     }
-    let id: Uuid = sqlx::query_scalar(
-        "INSERT INTO admin_incident_cases (investigator, world_id, node_id, character_id, account_ref, alarm_id)
-         VALUES($1,$2,NULLIF($3,''),NULLIF($4,''),$5,$6) RETURNING id",
+    sqlx::query(
+        "INSERT INTO admin_incident_cases (id, investigator, world_id, node_id, character_id, account_ref, alarm_id)
+         VALUES($1,$2,$3,NULLIF($4,''),NULLIF($5,''),$6,$7)",
     )
+    .bind(id)
     .bind(form.investigator)
     .bind(form.world_id)
     .bind(form.node_id)
     .bind(form.character_id)
     .bind(account_ref)
     .bind(alarm_id)
-    .fetch_one(&mut *tx)
+    .execute(&mut *tx)
     .await?;
     record(
         &mut tx,
@@ -608,10 +638,14 @@ pub(super) async fn create<I: StaffSession, A: AccountStateReader + 'static>(
     )
     .await?;
     tx.commit().await?;
-    if form.investigator == context.account {
-        Ok(Redirect::to(&format!("/admin/incidents/{id}")))
+    Ok(case_redirect(id, form.investigator == context.account))
+}
+
+fn case_redirect(id: Uuid, own_case: bool) -> Redirect {
+    if own_case {
+        Redirect::to(&format!("/admin/incidents/{id}"))
     } else {
-        Ok(Redirect::to(&format!("/admin/incidents?receipt={id}")))
+        Redirect::to(&format!("/admin/incidents?receipt={id}"))
     }
 }
 
@@ -670,11 +704,7 @@ pub(super) async fn assign<I: StaffSession, A: AccountStateReader + 'static>(
     )
     .await?;
     tx.commit().await?;
-    if form.investigator == context.account {
-        Ok(Redirect::to(&format!("/admin/incidents/{id}")))
-    } else {
-        Ok(Redirect::to(&format!("/admin/incidents?receipt={id}")))
-    }
+    Ok(case_redirect(id, form.investigator == context.account))
 }
 
 #[cfg(test)]

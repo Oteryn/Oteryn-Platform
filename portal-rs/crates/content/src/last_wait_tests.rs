@@ -117,7 +117,7 @@ async fn postgres_last_wait_grant_expiry_rolls_back_content() -> TestResult {
             .save(
                 &auth,
                 context,
-                None,
+                crate::announcements::SaveTarget::Create(Uuid::now_v7()),
                 crate::announcements::Input {
                     publication_state: "draft".into(),
                     severity: "info".into(),

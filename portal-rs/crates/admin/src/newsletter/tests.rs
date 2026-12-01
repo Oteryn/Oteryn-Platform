@@ -72,6 +72,7 @@ async fn exercise(pool: &PgPool) -> TestResult {
         )?),
     };
     let draft = || Draft {
+        request_key: Uuid::now_v7(),
         _csrf: String::new(),
         audience: Audience::Pl,
         subject_pl: "Wieści".into(),

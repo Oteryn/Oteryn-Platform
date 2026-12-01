@@ -101,6 +101,7 @@
     <h2>{{ self.label("incident-create") }}</h2>
     <form class="op-stack" method="post" action="/admin/incidents">
       <input name="_csrf" type="hidden" value="{{ token }}">
+      {% if let Some(key) = request_key %}<input type="hidden" name="request_key" value="{{ key }}">{% endif %}
       <label for="investigator">{{ self.label("incident-investigator") }}</label>
       <input class="op-input" id="investigator" name="investigator" maxlength="36" required>
       <label for="world-id">{{ self.label("incident-world") }}</label>

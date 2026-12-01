@@ -112,14 +112,23 @@ async fn postgres_announcements_and_today() {
         oteryn_admin::web::PortalIdentity::configured(pool.clone()),
     );
     assert!(matches!(
-        service.save(&auth, context, None, input()).await,
+        service
+            .save(&auth, context, SaveTarget::Create(Uuid::now_v7()), input())
+            .await,
         Err(Error::Authorization(_))
     ));
     sqlx::query("INSERT INTO account_roles (account_id,role_id) SELECT $1,id FROM roles WHERE key='content_editor'").bind(actor).execute(&pool).await.unwrap();
     let op_service = Announcements::new(pool.clone());
     let op_auth = auth.clone();
     let result = crate::test_staff::race_session_revocation(&pool, actor, async move {
-        op_service.save(&op_auth, context, None, input()).await
+        op_service
+            .save(
+                &op_auth,
+                context,
+                SaveTarget::Create(Uuid::now_v7()),
+                input(),
+            )
+            .await
     })
     .await
     .unwrap();
@@ -128,20 +137,27 @@ async fn postgres_announcements_and_today() {
         Err(Error::Authorization(oteryn_admin::rbac::Error::Denied))
     ));
     context.session_proof = Some(crate::test_staff::proof(&pool, actor).await.unwrap());
-    let id = service.save(&auth, context, None, input()).await.unwrap();
+    let id = service
+        .save(&auth, context, SaveTarget::Create(Uuid::now_v7()), input())
+        .await
+        .unwrap();
     let at = OffsetDateTime::now_utc();
     assert_eq!(service.active("en", at, 5).await.unwrap().len(), 1);
     assert_eq!(service.active("pl", at, 5).await.unwrap().len(), 1);
     assert!(service.active("de", at, 5).await.is_err());
     assert!(service.active("en", at, 0).await.is_err());
     assert!(matches!(
-        service.save(&auth, context, Some((id, 99)), input()).await,
+        service
+            .save(&auth, context, SaveTarget::Edit(id, 99), input())
+            .await,
         Err(Error::Conflict)
     ));
     let mut bad = input();
     bad.action_url = Some("//outside.test".into());
     assert!(matches!(
-        service.save(&auth, context, None, bad).await,
+        service
+            .save(&auth, context, SaveTarget::Create(Uuid::now_v7()), bad)
+            .await,
         Err(Error::Invalid)
     ));
     sqlx::query("UPDATE announcements SET starts_at=$2,ends_at=$2+interval '1 hour' WHERE id=$1")
@@ -287,7 +303,7 @@ async fn postgres_announcements_and_today() {
             .unwrap();
     edit.title = "Updated source".into();
     service
-        .save(&auth, context, Some((id, 1)), edit.clone())
+        .save(&auth, context, SaveTarget::Edit(id, 1), edit.clone())
         .await
         .unwrap();
     assert!(
@@ -299,7 +315,7 @@ async fn postgres_announcements_and_today() {
     );
     edit.translation_published_at = Some(OffsetDateTime::now_utc());
     service
-        .save(&auth, context, Some((id, 2)), edit)
+        .save(&auth, context, SaveTarget::Edit(id, 2), edit)
         .await
         .unwrap();
     assert_eq!(
@@ -480,8 +496,18 @@ async fn postgres_staff_announcement_dispatch() {
         .split('"')
         .next()
         .unwrap();
+    let key_field = html
+        .split("name=\"request_key\" value=\"")
+        .nth(1)
+        .and_then(|value| value.split('"').next())
+        .map_or_else(String::new, |key| format!("&request_key={key}"));
     let send = |path: String, token: &str, version, state: &str, title: &str, translation: &str| {
-        Request::post(path).header("host","staff.test").header("origin","https://staff.test").header("cookie",&cookie).header("content-type","application/x-www-form-urlencoded").body(Body::from(format!("_csrf={token}&lock_version={version}&publication_state={state}&severity=info&starts_at=2026-01-01T00:00:00Z&title={title}&body=Body&title_pl=Tytul&body_pl=Tresc&translation_published_at={translation}"))).unwrap()
+        let key = if path == "/admin/announcements" {
+            &key_field
+        } else {
+            ""
+        };
+        Request::post(path).header("host","staff.test").header("origin","https://staff.test").header("cookie",&cookie).header("content-type","application/x-www-form-urlencoded").body(Body::from(format!("_csrf={token}&lock_version={version}&publication_state={state}&severity=info&starts_at=2026-01-01T00:00:00Z&title={title}&body=Body&title_pl=Tytul&body_pl=Tresc&translation_published_at={translation}{key}"))).unwrap()
     };
     let service = Announcements::new(pool.clone());
     for (lang, body, message) in [
@@ -536,8 +562,23 @@ async fn postgres_staff_announcement_dispatch() {
             .status(),
         StatusCode::FORBIDDEN
     );
-    let r = app(true, "staff.test", true)
-        .oneshot(send(
+    assert_eq!(
+        app(false, "staff.test", true)
+            .oneshot(send(
+                "/admin/announcements".into(),
+                token,
+                0,
+                "draft",
+                "Original",
+                ""
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let submit = || {
+        app(true, "staff.test", true).oneshot(send(
             "/admin/announcements".into(),
             token,
             0,
@@ -545,10 +586,48 @@ async fn postgres_staff_announcement_dispatch() {
             "Original",
             "",
         ))
+    };
+    sqlx::query("ALTER TABLE audit_log ADD CONSTRAINT refuse_announcement_audit CHECK (action <> 'portal.announcement_saved') NOT VALID")
+        .execute(&pool).await.unwrap();
+    assert_eq!(
+        submit().await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    sqlx::query("ALTER TABLE audit_log DROP CONSTRAINT refuse_announcement_audit")
+        .execute(&pool)
         .await
         .unwrap();
-    assert_eq!(r.status(), StatusCode::SEE_OTHER);
-    let path = r.headers()["location"].to_str().unwrap().to_owned();
+
+    let (first, second) = tokio::join!(submit(), submit());
+    let first = first.unwrap();
+    let second = second.unwrap();
+    assert_eq!(first.status(), StatusCode::SEE_OTHER);
+    assert_eq!(second.status(), StatusCode::SEE_OTHER);
+    let path = first.headers()["location"].to_str().unwrap().to_owned();
+    assert_eq!(second.headers()["location"], path);
+    assert_eq!(
+        app(true, "staff.test", true)
+            .oneshot(send(
+                "/admin/announcements".into(),
+                token,
+                0,
+                "draft",
+                "Different",
+                ""
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT,
+    );
+    let durable: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM announcements),
+                (SELECT count(*) FROM audit_log WHERE action='portal.announcement_saved')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(durable, (1, 1));
     assert!(
         service
             .active("en", OffsetDateTime::now_utc(), 10)
@@ -641,6 +720,34 @@ async fn postgres_staff_announcement_dispatch() {
         let expected = if version <= 1 { "Original" } else { "Edited" };
         assert_eq!(html.contains(expected), visible);
     }
+    let id = path
+        .trim_start_matches("/admin/announcements/")
+        .trim_end_matches("/edit");
+    let source: i64 = sqlx::query_scalar(
+        "SELECT min(id) FROM editorial_revisions WHERE kind='announcement' AND object_key=$1",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let restore = app(true, "staff.test", true)
+        .oneshot(
+            Request::post(format!(
+                "/admin/announcements/{id}/revisions/{source}/restore"
+            ))
+            .header("host", "staff.test")
+            .header("origin", "https://staff.test")
+            .header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!("_csrf={token}&expected_revision=5")))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(restore.status(), StatusCode::SEE_OTHER);
+    let replay = submit().await.unwrap();
+    assert_eq!(replay.status(), StatusCode::SEE_OTHER);
+    assert_eq!(replay.headers()["location"], path);
     let response = app(true, "staff.test", true)
         .oneshot(get(&path))
         .await
@@ -653,7 +760,21 @@ async fn postgres_staff_announcement_dispatch() {
             .to_vec(),
     )
     .unwrap();
-    assert!(html.contains("value=\"5\""));
+    assert!(html.contains("value=\"6\""));
+    assert!(html.contains(">Original</textarea>"));
+    let revisions = app(true, "staff.test", true)
+        .oneshot(get(&format!("/admin/announcements/{id}/revisions")))
+        .await
+        .unwrap();
+    assert_eq!(revisions.status(), StatusCode::OK);
+    for lang in ["pl", "en"] {
+        let preview = app(true, "staff.test", true)
+            .oneshot(get(&format!("/admin/announcements/{id}/preview/{lang}/6")))
+            .await
+            .unwrap();
+        assert_eq!(preview.status(), StatusCode::OK);
+    }
+
     assert_eq!(
         app(true, "staff.test", true)
             .oneshot(get("/admin/announcements"))
@@ -669,12 +790,13 @@ async fn postgres_staff_announcement_dispatch() {
         .unwrap();
     assert_eq!(
         app(true, "staff.test", true)
-            .oneshot(send(path, token, 5, "published", "Denied", ""))
+            .oneshot(send(path, token, 6, "published", "Denied", ""))
             .await
             .unwrap()
             .status(),
         StatusCode::FORBIDDEN
     );
+    assert_eq!(submit().await.unwrap().status(), StatusCode::FORBIDDEN);
     pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&root)

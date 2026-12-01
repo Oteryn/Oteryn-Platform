@@ -39,3 +39,5 @@ denied = You do not have permission for this action.
 unavailable = Newsletter delivery is currently unavailable.
 back-preview = Back to the preview
 back-list = Back to campaigns
+
+request-conflict = This form has already been submitted with different content. Open a new compose form to create another draft.

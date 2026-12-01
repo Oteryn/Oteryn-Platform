@@ -1,6 +1,7 @@
 use oteryn_admin::rbac::{
     AccountState, AccountStateReader, AccountStateUnavailable, Authorizer, CheckContext,
 };
+use oteryn_content::announcements::SaveTarget;
 use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -152,7 +153,7 @@ async fn announcement_save_completes_with_one_connection() -> TestResult {
     };
     tokio::time::timeout(
         std::time::Duration::from_secs(3),
-        announcements.save(&auth, db.actor, None, input),
+        announcements.save(&auth, db.actor, SaveTarget::Create(Uuid::now_v7()), input),
     )
     .await??;
     assert_eq!(
@@ -414,14 +415,21 @@ async fn editorial_mutations_require_access() -> TestResult {
     let auth = Authorizer::new(db.pool.clone(), Active);
     let announcements = Announcements::new(db.pool.clone());
     let events = Events::new(db.pool.clone());
-    let announcement = announcements.save(&auth, db.actor, None, notice()).await?;
+    let announcement = announcements
+        .save(
+            &auth,
+            db.actor,
+            SaveTarget::Create(Uuid::now_v7()),
+            notice(),
+        )
+        .await?;
     let event = events.save(&auth, db.actor, None, event_draft()).await?;
     sqlx::query("DELETE FROM role_permissions WHERE permission='admin.access'")
         .execute(&db.pool)
         .await?;
     assert!(matches!(
         announcements
-            .save(&auth, db.actor, Some((announcement, 1)), notice())
+            .save(&auth, db.actor, SaveTarget::Edit(announcement, 1), notice())
             .await,
         Err(oteryn_content::announcements::Error::Authorization(_))
     ));
@@ -462,7 +470,14 @@ async fn editorial_mutations_bound_fence_and_resource_waits() -> TestResult {
     let auth = Authorizer::new(db.pool.clone(), Active);
     let announcements = Announcements::new(db.pool.clone());
     let events = Events::new(db.pool.clone());
-    let announcement = announcements.save(&auth, db.actor, None, notice()).await?;
+    let announcement = announcements
+        .save(
+            &auth,
+            db.actor,
+            SaveTarget::Create(Uuid::now_v7()),
+            notice(),
+        )
+        .await?;
     let event = events.save(&auth, db.actor, None, event_draft()).await?;
     for resource in [false, true] {
         for kind in ["announcement", "event-save", "event-status"] {
@@ -488,7 +503,7 @@ async fn editorial_mutations_bound_fence_and_resource_waits() -> TestResult {
             let refused = tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 match kind {
                     "announcement" => announcements
-                        .save(&auth, db.actor, Some((announcement, 1)), notice())
+                        .save(&auth, db.actor, SaveTarget::Edit(announcement, 1), notice())
                         .await
                         .is_err(),
                     "event-save" => events
@@ -541,11 +556,23 @@ async fn announcement_unchanged_and_metadata_saves_preserve_translation() -> Tes
     let auth = Authorizer::new(db.pool.clone(), Active);
     let service = oteryn_content::announcements::Announcements::new(db.pool.clone());
     let mut input = notice();
-    let id = service.save(&auth, db.actor, None, input.clone()).await?;
+    let id = service
+        .save(
+            &auth,
+            db.actor,
+            SaveTarget::Create(Uuid::now_v7()),
+            input.clone(),
+        )
+        .await?;
     for (version, severity) in [(1, "info"), (2, "warning")] {
         input.severity = severity.into();
         service
-            .save(&auth, db.actor, Some((id, version)), input.clone())
+            .save(
+                &auth,
+                db.actor,
+                SaveTarget::Edit(id, version),
+                input.clone(),
+            )
             .await?;
         for locale in ["en", "pl"] {
             assert_eq!(
@@ -571,7 +598,7 @@ async fn announcement_unchanged_and_metadata_saves_preserve_translation() -> Tes
     }
     input.title = "Changed source".into();
     service
-        .save(&auth, db.actor, Some((id, 3)), input.clone())
+        .save(&auth, db.actor, SaveTarget::Edit(id, 3), input.clone())
         .await?;
     assert!(
         service
@@ -580,7 +607,9 @@ async fn announcement_unchanged_and_metadata_saves_preserve_translation() -> Tes
             .is_empty()
     );
     input.severity = "maintenance".into();
-    service.save(&auth, db.actor, Some((id, 4)), input).await?;
+    service
+        .save(&auth, db.actor, SaveTarget::Edit(id, 4), input)
+        .await?;
     assert!(
         service
             .active("pl", time::OffsetDateTime::now_utc(), 5)
@@ -608,7 +637,14 @@ async fn editorial_writers_reject_grant_expired_during_resource_wait() -> TestRe
     let auth = Authorizer::new(db.pool.clone(), Active);
     let notices = Announcements::new(db.pool.clone());
     let events = Events::new(db.pool.clone());
-    let notice_id = notices.save(&auth, db.actor, None, notice()).await?;
+    let notice_id = notices
+        .save(
+            &auth,
+            db.actor,
+            SaveTarget::Create(Uuid::now_v7()),
+            notice(),
+        )
+        .await?;
     let event_id = events.save(&auth, db.actor, None, event_draft()).await?;
     let generation: Uuid = sqlx::query_scalar("INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES($1,$2,true) RETURNING generation")
         .bind(db.actor.account).bind(vec![1_u8;32]).fetch_one(&db.pool).await?;
@@ -658,7 +694,7 @@ async fn editorial_writers_reject_grant_expired_during_resource_wait() -> TestRe
             let auth = Authorizer::new(pool.clone(), Active);
             match kind {
                 "announcement" => Announcements::new(pool)
-                    .save(&auth, context, Some((notice_id, 1)), notice())
+                    .save(&auth, context, SaveTarget::Edit(notice_id, 1), notice())
                     .await
                     .is_err(),
                 "event-save" => Events::new(pool)

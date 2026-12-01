@@ -1,8 +1,11 @@
 mod http;
+#[cfg(test)]
+pub(crate) use http::configured_router_from;
 pub(crate) use http::{configured_router, label};
 
 use crate::{
     audit::{self, AuditContext, Entry},
+    create_requests::{self, Claim, Operation},
     rbac::{self, CheckContext, MutationAuthorization, Permission},
 };
 use oteryn_identity::{
@@ -34,6 +37,8 @@ impl SendApproval {
 enum Error {
     #[error("campaign copy is invalid")]
     Invalid,
+    #[error("campaign request key is already bound to different input")]
+    Conflict,
     #[error("campaign does not exist")]
     Missing,
     #[error("campaign cannot perform this action in its current state")]
@@ -55,6 +60,7 @@ enum Error {
 struct Draft {
     #[serde(rename = "_csrf")]
     _csrf: String,
+    request_key: Uuid,
     audience: Audience,
     subject_pl: String,
     body_pl: String,
@@ -168,23 +174,49 @@ impl Staff {
 
 impl Newsletters {
     async fn create(&self, staff: &Staff, draft: Draft) -> Result<Uuid, Error> {
+        if draft.request_key.is_nil() {
+            return Err(Error::Invalid);
+        }
         let pl = Copy::new(&draft.subject_pl, &draft.body_pl).map_err(|_| Error::Invalid)?;
         let en = Copy::new(&draft.subject_en, &draft.body_en).map_err(|_| Error::Invalid)?;
         let mut tx = self.pool.begin().await?;
         rbac::mutation_budget(&mut tx).await?;
         staff.check(&mut tx, Permission::NewsletterCompose).await?;
-        let id: Uuid = sqlx::query_scalar(
-            "INSERT INTO newsletter_campaigns
-                (created_by, audience_locale, subject_pl, body_pl, subject_en, body_en)
-             VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+        let id = match create_requests::claim(
+            &mut tx,
+            Operation::Newsletter,
+            staff.context.account,
+            draft.request_key,
+            &json!([
+                draft.audience.locale(),
+                pl.subject(),
+                draft.body_pl,
+                en.subject(),
+                draft.body_en
+            ]),
         )
+        .await?
+        {
+            Claim::New(id) => id,
+            Claim::Replay(id) => {
+                tx.commit().await?;
+                return Ok(id);
+            }
+            Claim::Conflict => return Err(Error::Conflict),
+        };
+        sqlx::query(
+            "INSERT INTO newsletter_campaigns
+                (id, created_by, audience_locale, subject_pl, body_pl, subject_en, body_en)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(id)
         .bind(staff.context.account)
         .bind(draft.audience.locale())
         .bind(pl.subject())
         .bind(&draft.body_pl)
         .bind(en.subject())
         .bind(&draft.body_en)
-        .fetch_one(&mut *tx)
+        .execute(&mut *tx)
         .await?;
         staff
             .audit(

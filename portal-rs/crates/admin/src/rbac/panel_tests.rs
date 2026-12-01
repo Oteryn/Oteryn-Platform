@@ -146,6 +146,13 @@ async fn role_page(
     crate::test_staff::browser(&db.pool, actor, &cookie).await?;
     Ok((cookie, csrf, html))
 }
+fn request_key_field(html: &str) -> String {
+    html.split("name=\"request_key\" value=\"")
+        .nth(1)
+        .and_then(|value| value.split('"').next())
+        .map_or_else(String::new, |key| format!("&request_key={key}"))
+}
+
 async fn post(db: &Fixture, cookie: &str, csrf: &str, body: String) -> TestResult<StatusCode> {
     post_role(app(db), cookie, csrf, body).await
 }
@@ -1115,7 +1122,18 @@ async fn incident_case_and_response_history_follow_assignment() -> TestResult {
     )
     .fetch_one(&db.pool)
     .await?;
-    let create = |world: &str, alarm: Uuid, authorized: bool| {
+    let get = |path: &str| {
+        Request::get(path)
+            .header("host", "staff.test")
+            .header("cookie", &cookie)
+            .header("accept-language", "en")
+            .body(Body::empty())
+    };
+    let index = app(&db).oneshot(get("/admin/incidents")?).await?;
+    assert_eq!(index.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(index.into_body(), 100_000).await?.to_vec())?;
+    let key = request_key_field(&html);
+    let create = |world: &str, alarm: Uuid, authorized: bool, key: &str| {
         let mut request = Request::post("/admin/incidents")
             .header("host", "staff.test")
             .header("cookie", &cookie)
@@ -1125,21 +1143,35 @@ async fn incident_case_and_response_history_follow_assignment() -> TestResult {
             request = request.header("x-csrf-token", &csrf);
         }
         request.body(Body::from(format!(
-            "investigator={}&world_id={world}&node_id=&character_id=hero-1&account_ref=&alarm_id={alarm}",
+            "investigator={}&world_id={world}&node_id=&character_id=hero-1&account_ref=&alarm_id={alarm}{key}",
             db.actor.account,
         )))
     };
-    let missing_token = app(&db).oneshot(create("world-1", alarm, false)?).await?;
+    let missing_token = app(&db)
+        .oneshot(create("world-1", alarm, false, &key)?)
+        .await?;
     assert_eq!(missing_token.status(), StatusCode::FORBIDDEN);
-    let bad_scope = app(&db).oneshot(create("world%2F1", alarm, true)?).await?;
+    let bad_scope = app(&db)
+        .oneshot(create("world%2F1", alarm, true, &key)?)
+        .await?;
     assert_eq!(bad_scope.status(), StatusCode::BAD_REQUEST);
     let unknown_alarm = app(&db)
-        .oneshot(create("world-1", Uuid::now_v7(), true)?)
+        .oneshot(create("world-1", Uuid::now_v7(), true, &key)?)
         .await?;
     assert_eq!(unknown_alarm.status(), StatusCode::BAD_REQUEST);
-    let opened = app(&db).oneshot(create("world-1", alarm, true)?).await?;
+    let opened = app(&db)
+        .oneshot(create("world-1", alarm, true, &key)?)
+        .await?;
     assert_eq!(opened.status(), StatusCode::SEE_OTHER);
-    let duplicate = app(&db).oneshot(create("world-1", alarm, true)?).await?;
+    let replay = app(&db)
+        .oneshot(create("world-1", alarm, true, &key)?)
+        .await?;
+    assert_eq!(replay.status(), StatusCode::SEE_OTHER);
+    assert_eq!(replay.headers()["location"], opened.headers()["location"]);
+    let new_key = format!("&request_key={}", Uuid::now_v7());
+    let duplicate = app(&db)
+        .oneshot(create("world-1", alarm, true, &new_key)?)
+        .await?;
     assert_eq!(duplicate.status(), StatusCode::CONFLICT);
     let path = opened
         .headers()
@@ -1193,13 +1225,6 @@ async fn incident_case_and_response_history_follow_assignment() -> TestResult {
     .execute(&db.pool)
     .await?;
 
-    let get = |path: &str| {
-        Request::get(path)
-            .header("host", "staff.test")
-            .header("cookie", &cookie)
-            .header("accept-language", "en")
-            .body(Body::empty())
-    };
     let detail = app(&db).oneshot(get(path)?).await?;
     assert_eq!(detail.status(), StatusCode::OK);
     let html = String::from_utf8(to_bytes(detail.into_body(), 100_000).await?.to_vec())?;
@@ -1265,7 +1290,7 @@ async fn incident_case_and_response_history_follow_assignment() -> TestResult {
     for request in [
         get("/admin/incidents")?,
         get(path)?,
-        create("world-1", alarm, true)?,
+        create("world-1", alarm, true, &key)?,
     ] {
         let response = app(&db).oneshot(request).await?;
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -1298,8 +1323,24 @@ async fn panel_protected_grant_requires_independent_live_approval() -> TestResul
         |actor| app_for(&db, actor).layer(axum::Extension(crate::web::PrivilegedGrantsEnabled));
     let requester_app = enabled(requester);
     let approver_app = enabled(approver);
-    let (cookie, csrf, _) = role_page(&db, requester_app.clone(), requester).await?;
-    let submit = |action| format!("action={action}&account={target}&role={role}");
+    let (_, _, disabled_html) = role_page(&db, app(&db), requester).await?;
+    assert!(!disabled_html.contains("value=\"request-grant\""));
+    assert!(request_key_field(&disabled_html).is_empty());
+    let (cookie, csrf, html) = role_page(&db, requester_app.clone(), requester).await?;
+    let key = request_key_field(&html);
+    assert!(html.contains("Poproś o nadanie roli uprzywilejowanej"));
+    let english = enabled(requester)
+        .oneshot(
+            Request::get("/admin/roles")
+                .header("host", "staff.test")
+                .header("cookie", &cookie)
+                .header("accept-language", "en")
+                .body(Body::empty())?,
+        )
+        .await?;
+    let english = String::from_utf8(to_bytes(english.into_body(), 100_000).await?.to_vec())?;
+    assert!(english.contains("Request privileged grant"));
+    let submit = |action| format!("action={action}&account={target}&role={role}{key}");
     assert_eq!(
         post_role(
             requester_app.clone(),
@@ -1324,15 +1365,36 @@ async fn panel_protected_grant_requires_independent_live_approval() -> TestResul
         .await?,
         StatusCode::UNPROCESSABLE_ENTITY
     );
+    let request_body = format!("{}&reason=role_assignment", submit("request-grant"));
+    let submit_grant = || post_role(enabled(requester), &cookie, &csrf, request_body.clone());
+    assert_eq!(
+        post_role(requester_app.clone(), &cookie, "bad", request_body.clone()).await?,
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("ALTER TABLE audit_log ADD CONSTRAINT refuse_grant_request_audit CHECK (action <> 'rbac.role.grant_requested') NOT VALID")
+        .execute(&db.pool).await?;
+    assert_eq!(submit_grant().await?, StatusCode::SERVICE_UNAVAILABLE);
+    sqlx::query("ALTER TABLE audit_log DROP CONSTRAINT refuse_grant_request_audit")
+        .execute(&db.pool)
+        .await?;
+    let (first, second) = tokio::join!(submit_grant(), submit_grant());
+    assert_eq!(first?, StatusCode::SEE_OTHER);
+    assert_eq!(second?, StatusCode::SEE_OTHER);
+    let requested: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM privileged_role_grants),
+                (SELECT count(*) FROM audit_log WHERE action='rbac.role.grant_requested')",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(requested, (1, 1));
+    let other_target = Uuid::now_v7();
+    insert_account(&db, other_target, "active").await?;
     assert_eq!(
         post_role(
-            requester_app.clone(),
-            &cookie,
-            &csrf,
-            format!("{}&reason=role_assignment", submit("request-grant"))
-        )
-        .await?,
-        StatusCode::SEE_OTHER
+            enabled(requester), &cookie, &csrf,
+            format!("action=request-grant&account={other_target}&role={role}&reason=role_assignment{key}")
+        ).await?,
+        StatusCode::CONFLICT,
     );
     let assigned = || async {
         sqlx::query_scalar::<_, bool>(
@@ -1388,6 +1450,7 @@ async fn panel_protected_grant_requires_independent_live_approval() -> TestResul
         .execute(&db.pool)
         .await?;
     assert_eq!(approve_as_second(1).await?, StatusCode::FORBIDDEN);
+    assert_eq!(submit_grant().await?, StatusCode::FORBIDDEN);
     sqlx::query(assign)
         .bind(requester)
         .bind(role)
@@ -1421,6 +1484,7 @@ async fn panel_protected_grant_requires_independent_live_approval() -> TestResul
     assert!(outcomes.contains(&StatusCode::SEE_OTHER));
     assert!(outcomes.contains(&StatusCode::FORBIDDEN));
     assert!(assigned().await?);
+    assert_eq!(submit_grant().await?, StatusCode::SEE_OTHER);
     let count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_log WHERE action='rbac.role.granted' AND actor=$1 AND target=$2 AND request_id=$3",
     )
@@ -1434,6 +1498,62 @@ async fn panel_protected_grant_requires_independent_live_approval() -> TestResul
         "SELECT staff_reason FROM audit_log WHERE request_id=$1 AND action IN ('rbac.role.granted','rbac.role.grant_requested') ORDER BY action",
     ).bind(request).fetch_all(&db.pool).await?;
     assert_eq!(reasons, ["role_assignment", "role_assignment"]);
+    // A receipt for an expired request cannot start a new approval window.
+    let (fresh_cookie, fresh_csrf, fresh_html) =
+        role_page(&db, enabled(requester), requester).await?;
+    let fresh_key = request_key_field(&fresh_html);
+    let expiring_body = format!(
+        "action=request-grant&account={other_target}&role={role}&reason=role_assignment{fresh_key}"
+    );
+    let submit_expiring = || {
+        post_role(
+            enabled(requester),
+            &fresh_cookie,
+            &fresh_csrf,
+            expiring_body.clone(),
+        )
+    };
+    assert_eq!(submit_expiring().await?, StatusCode::SEE_OTHER);
+    let expired: Uuid = sqlx::query_scalar(
+        "UPDATE privileged_role_grants SET expires_at=clock_timestamp()-interval '1 second'
+         WHERE target=$1 RETURNING id",
+    )
+    .bind(other_target)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(submit_expiring().await?, StatusCode::SEE_OTHER);
+    let pending: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM privileged_role_grants WHERE target=$1 AND expires_at>clock_timestamp())",
+    ).bind(other_target).fetch_one(&db.pool).await?;
+    assert!(!pending);
+    assert_eq!(
+        post_role(
+            enabled(approver),
+            &second_cookie,
+            &second_csrf,
+            format!(
+                "action=approve-grant&grant_request={expired}&version=1&reason=role_assignment"
+            )
+        )
+        .await?,
+        StatusCode::FORBIDDEN
+    );
+    let (replacement_cookie, replacement_csrf, replacement_html) =
+        role_page(&db, enabled(requester), requester).await?;
+    let replacement_key = request_key_field(&replacement_html);
+    assert_eq!(
+        post_role(enabled(requester), &replacement_cookie, &replacement_csrf,
+            format!("action=request-grant&account={other_target}&role={role}&reason=role_assignment{replacement_key}")
+        ).await?,
+        StatusCode::SEE_OTHER
+    );
+    let pending: Uuid = sqlx::query_scalar(
+        "SELECT id FROM privileged_role_grants WHERE target=$1 AND expires_at>clock_timestamp()",
+    )
+    .bind(other_target)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_ne!(pending, expired);
     db.close().await
 }
 
@@ -1456,7 +1576,8 @@ async fn panel_grant_only_role_requires_independent_approval() -> TestResult {
     let enabled =
         |actor| app_for(&db, actor).layer(axum::Extension(crate::web::PrivilegedGrantsEnabled));
     let requester_app = enabled(requester);
-    let (cookie, csrf, _) = role_page(&db, requester_app.clone(), requester).await?;
+    let (cookie, csrf, html) = role_page(&db, requester_app.clone(), requester).await?;
+    let key = request_key_field(&html);
     crate::test_staff::recent_password(&db.pool, &cookie).await?;
     let request_as_manager = |body| post_role(requester_app.clone(), &cookie, &csrf, body);
     assert_eq!(
@@ -1470,8 +1591,9 @@ async fn panel_grant_only_role_requires_independent_approval() -> TestResult {
     let role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='grant_only'")
         .fetch_one(&db.pool)
         .await?;
-    let assignment =
-        |action| format!("action={action}&account={target}&role={role}&reason=role_assignment");
+    let assignment = |action| {
+        format!("action={action}&account={target}&role={role}&reason=role_assignment{key}")
+    };
     assert_eq!(
         request_as_manager(assignment("grant")).await?,
         StatusCode::FORBIDDEN
@@ -1480,6 +1602,19 @@ async fn panel_grant_only_role_requires_independent_approval() -> TestResult {
         request_as_manager(assignment("request-grant")).await?,
         StatusCode::SEE_OTHER
     );
+
+    assert_eq!(
+        request_as_manager(assignment("request-grant")).await?,
+        StatusCode::SEE_OTHER
+    );
+    let requests: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM privileged_role_grants WHERE target=$1 AND role=$2",
+    )
+    .bind(target)
+    .bind(role)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(requests, 1);
 
     let approver_app = enabled(approver);
     let (second_cookie, second_csrf, html) = role_page(&db, approver_app.clone(), approver).await?;
@@ -1714,5 +1849,305 @@ async fn narrowing_a_held_role_commits_before_revoking_the_staff_session() -> Te
     .fetch_one(&db.pool)
     .await?;
     assert_eq!(remaining, (0, 0, 0));
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_incident_create_replays_without_alarm() -> TestResult {
+    let db = Fixture::open(5).await?;
+    let actor = db.actor.account;
+    let investigator = Uuid::now_v7();
+    for account in [actor, investigator] {
+        insert_account(&db, account, "active").await?;
+    }
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(investigator).execute(&db.pool).await?;
+    // The migration does not require keys on any pre-existing case.
+    let old_case: Uuid = sqlx::query_scalar(
+        "INSERT INTO admin_incident_cases(investigator,world_id) VALUES($1,'old-case') RETURNING id",
+    )
+    .bind(investigator)
+    .fetch_one(&db.pool)
+    .await?;
+    let (cookie, csrf) = browser(&db).await?;
+    let get = |path: &str, language: &str, cookie: &str| {
+        Request::get(path)
+            .header("host", "staff.test")
+            .header("cookie", cookie)
+            .header("accept-language", language)
+            .body(Body::empty())
+    };
+    let disabled = panel_router_with_confirmation(
+        db.pool.clone(),
+        PanelConfig {
+            admin_panel: false,
+            host: "staff.test".into(),
+        },
+        Session(actor, db.pool.clone()),
+        PortalIdentity::configured(db.pool.clone()),
+        false,
+        true,
+    );
+    for path in ["/admin", "/admin/incidents"] {
+        assert_eq!(
+            disabled
+                .clone()
+                .oneshot(get(path, "en", &cookie)?)
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    let index = app(&db)
+        .oneshot(get("/admin/incidents", "pl", &cookie)?)
+        .await?;
+    let html = String::from_utf8(to_bytes(index.into_body(), 100_000).await?.to_vec())?;
+    assert!(html.contains("<html lang=\"pl\">"));
+    let key = request_key_field(&html);
+    let post = |world: &str, csrf: &str, cookie: &str| {
+        Request::post("/admin/incidents")
+            .header("host", "staff.test")
+            .header("cookie", cookie)
+            .header("x-csrf-token", csrf)
+            .header("origin", "https://staff.test")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "investigator={investigator}&world_id={world}&node_id=&character_id=&account_ref=&alarm_id={key}"
+            )))
+    };
+    assert_eq!(
+        disabled
+            .oneshot(post("new-case", &csrf, &cookie)?)
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let submit = async || -> TestResult<_> {
+        Ok(app(&db).oneshot(post("new-case", &csrf, &cookie)?).await?)
+    };
+    assert_eq!(
+        app(&db)
+            .oneshot(post("new-case", "bad", &cookie)?)
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("ALTER TABLE audit_log ADD CONSTRAINT refuse_incident_audit CHECK (action <> 'incident.created') NOT VALID")
+        .execute(&db.pool).await?;
+    assert_eq!(submit().await?.status(), StatusCode::SERVICE_UNAVAILABLE);
+    sqlx::query("ALTER TABLE audit_log DROP CONSTRAINT refuse_incident_audit")
+        .execute(&db.pool)
+        .await?;
+    let (first, second) = tokio::join!(submit(), submit());
+    let first = first?;
+    let second = second?;
+    assert_eq!(first.status(), StatusCode::SEE_OTHER);
+    assert_eq!(second.status(), StatusCode::SEE_OTHER);
+    let receipt = first.headers()["location"].to_str()?;
+    assert_eq!(second.headers()["location"], receipt);
+    let id: Uuid = receipt
+        .split_once("receipt=")
+        .ok_or("missing receipt")?
+        .1
+        .parse()?;
+    assert_eq!(
+        app(&db)
+            .oneshot(post("different", &csrf, &cookie)?)
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let durable: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM admin_incident_cases WHERE alarm_id IS NULL),
+                (SELECT count(*) FROM audit_log WHERE action='incident.created')",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(durable, (2, 1));
+
+    let receipt_page = app(&db).oneshot(get(receipt, "en", &cookie)?).await?;
+    assert_eq!(receipt_page.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(receipt_page.into_body(), 100_000).await?.to_vec())?;
+    assert!(html.contains("<html lang=\"en\">"));
+    assert!(html.contains(&id.to_string()));
+    let path = format!("/admin/incidents/{id}");
+    assert_eq!(
+        app(&db).oneshot(get(&path, "en", &cookie)?).await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    let (owner_cookie, owner_csrf, _) =
+        role_page(&db, app_for(&db, investigator), investigator).await?;
+    let assigned = app_for(&db, investigator)
+        .oneshot(get("/admin/incidents", "en", &owner_cookie)?)
+        .await?;
+    let html = String::from_utf8(to_bytes(assigned.into_body(), 100_000).await?.to_vec())?;
+    for case in [old_case, id] {
+        assert!(html.contains(&case.to_string()));
+    }
+    assert_eq!(
+        app_for(&db, investigator)
+            .oneshot(get(&path, "en", &owner_cookie)?)
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        app_for(&db, investigator)
+            .oneshot(get(receipt, "en", &owner_cookie)?)
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // A different actor can use the same key without resolving the original result.
+    let independent = app_for(&db, investigator)
+        .oneshot(post("new-case", &owner_csrf, &owner_cookie)?)
+        .await?;
+    assert_eq!(independent.status(), StatusCode::SEE_OTHER);
+    assert!(
+        !independent.headers()["location"]
+            .to_str()?
+            .ends_with(&id.to_string())
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_newsletter_create_replays_through_compose_form() -> TestResult {
+    let db = Fixture::open(5).await?;
+    let actor = db.actor.account;
+    insert_account(&db, actor, "active").await?;
+    let (_, cookie) = crate::test_staff::proof_with_cookie(&db.pool, actor).await?;
+    let router = |pool: PgPool, enabled| {
+        crate::newsletter::configured_router_from(pool, &|key| match key {
+            "OTERYN_ADMIN_PANEL" if enabled => Some("true".into()),
+            "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+            "OTERYN_MFA_KEY" => Some("17".repeat(32)),
+            _ => None,
+        })
+        .map_err(|e| e.to_string())
+    };
+    let app = |enabled| router(db.pool.clone(), enabled);
+    use oteryn_web::Language;
+    let get = |path: &str, language: Language| {
+        Request::get(path)
+            .header("host", "staff.test")
+            .header("cookie", &cookie)
+            .header("accept-language", language.code())
+            .extension(language)
+            .body(Body::empty())
+    };
+    assert_eq!(
+        app(false)?
+            .oneshot(get("/admin/newsletter", Language::En)?)
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let page = app(true)?
+        .oneshot(get("/admin/newsletter", Language::Pl)?)
+        .await?;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(page.into_body(), 100_000).await?.to_vec())?;
+    assert!(html.contains("<html lang=\"pl\">"));
+    let key = request_key_field(&html);
+    let csrf = html
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .and_then(|value| value.split('"').next())
+        .ok_or("missing CSRF")?;
+    let request = |subject: &str, csrf: &str| -> TestResult<Request<Body>> {
+        Ok(Request::post("/admin/newsletter")
+            .header("host", "staff.test")
+            .header("cookie", &cookie)
+            .header("origin", "https://staff.test")
+            .header("accept-language", "en")
+            .extension(Language::En)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .extension(axum::extract::ConnectInfo("127.0.0.1:12345".parse::<std::net::SocketAddr>()?))
+            .body(Body::from(format!(
+                "_csrf={csrf}&audience=pl&subject_en={subject}&body_en=Hello&subject_pl=Wiesci&body_pl=Witaj{key}"
+            )))?)
+    };
+    assert_eq!(
+        app(false)?.oneshot(request("News", csrf)?).await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        app(true)?.oneshot(request("News", "bad")?).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app(true)?.oneshot(request("", csrf)?).await?.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    sqlx::query("ALTER TABLE audit_log ADD CONSTRAINT refuse_newsletter_audit CHECK (action <> 'newsletter.campaign.saved') NOT VALID")
+        .execute(&db.pool).await?;
+    assert_eq!(
+        app(true)?.oneshot(request("News", csrf)?).await?.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    sqlx::query("ALTER TABLE audit_log DROP CONSTRAINT refuse_newsletter_audit")
+        .execute(&db.pool)
+        .await?;
+    let (first, second) = tokio::join!(
+        app(true)?.oneshot(request("News", csrf)?),
+        app(true)?.oneshot(request("News", csrf)?)
+    );
+    let first = first?;
+    let second = second?;
+    assert_eq!(first.status(), StatusCode::SEE_OTHER);
+    assert_eq!(second.status(), StatusCode::SEE_OTHER);
+    let location = first.headers()["location"].to_str()?;
+    assert_eq!(second.headers()["location"], location);
+    assert_eq!(
+        app(true)?
+            .oneshot(request("Different", csrf)?)
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let restarted = PgPoolOptions::new()
+        .connect_with(
+            db.pool
+                .connect_options()
+                .as_ref()
+                .clone()
+                .options([("search_path", db.schema.as_str())]),
+        )
+        .await?;
+    let replay = router(restarted.clone(), true)?
+        .oneshot(request("News", csrf)?)
+        .await?;
+    assert_eq!(replay.status(), StatusCode::SEE_OTHER);
+    assert_eq!(replay.headers()["location"], location);
+    restarted.close().await;
+    let durable: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM newsletter_campaigns),
+                (SELECT count(*) FROM audit_log WHERE action='newsletter.campaign.saved'),
+                (SELECT count(*) FROM newsletter_campaign_recipients)",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(durable, (1, 1, 0));
+    let index = app(true)?
+        .oneshot(get("/admin/newsletter", Language::En)?)
+        .await?;
+    let index = String::from_utf8(to_bytes(index.into_body(), 100_000).await?.to_vec())?;
+    assert_eq!(index.matches(location).count(), 1);
+    let preview = app(true)?.oneshot(get(location, Language::En)?).await?;
+    assert_eq!(preview.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(preview.into_body(), 100_000).await?.to_vec())?;
+    assert!(html.contains("<html lang=\"en\">"));
+    for copy in ["News", "Hello", "Wiesci", "Witaj"] {
+        assert!(html.contains(copy));
+    }
+    sqlx::query("DELETE FROM role_permissions WHERE permission='newsletter.compose'")
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(
+        app(true)?.oneshot(request("News", csrf)?).await?.status(),
+        StatusCode::FORBIDDEN
+    );
     db.close().await
 }

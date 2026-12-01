@@ -1,6 +1,9 @@
 //! Four-eyes grants share the account and RBAC locks of ordinary role changes.
 use super::{AccountStateReader, Authorizer, Change, CheckContext, Error, Permission};
-use crate::audit::{self, AuditContext, Entry};
+use crate::{
+    audit::{self, AuditContext, Entry},
+    create_requests::{self, Claim, Operation},
+};
 use serde_json::json;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -69,8 +72,9 @@ impl<A: AccountStateReader> Authorizer<A> {
         target: Uuid,
         role: Uuid,
         reason: &'static str,
-    ) -> Result<(), Error> {
-        if target.is_nil() || role.is_nil() {
+        request_key: Uuid,
+    ) -> Result<Uuid, Error> {
+        if target.is_nil() || role.is_nil() || request_key.is_nil() {
             return Err(Error::InvalidInput);
         }
         if target == context.account {
@@ -80,13 +84,28 @@ impl<A: AccountStateReader> Authorizer<A> {
         super::mutation_budget(&mut tx).await?;
         super::lock_accounts_and_mutation(&mut tx, &[context.account, target]).await?;
         self.check_grant_manager(&mut tx, context).await?;
+        let id = match create_requests::claim(
+            &mut tx,
+            Operation::PrivilegedGrant,
+            context.account,
+            request_key,
+            &json!([target, role, reason]),
+        )
+        .await?
+        {
+            Claim::New(id) => id,
+            Claim::Replay(id) => {
+                tx.commit().await?;
+                return Ok(id);
+            }
+            Claim::Conflict => return Err(Error::Conflict),
+        };
         if !self.account_active_in(&mut tx, target).await
             || !super::requires_grant_approval(&mut tx, &[role]).await?
         {
             return Err(Error::Denied);
         }
         let (role_key, permissions) = protected_role_snapshot(&mut tx, role).await?;
-        let id = Uuid::now_v7();
         let created = sqlx::query(
             "INSERT INTO privileged_role_grants (id, target, role, requester, role_key, permissions)
              SELECT $1,$2,$3,$4,$5,$6
@@ -120,7 +139,7 @@ impl<A: AccountStateReader> Authorizer<A> {
         .await?;
         self.check_grant_manager(&mut tx, context).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(id)
     }
 
     pub(crate) async fn approve_privileged_grant(

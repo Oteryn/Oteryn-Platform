@@ -16,6 +16,7 @@
     <h2>{{ self.text("compose") }}</h2>
     <form class="op-stack" method="post" action="/admin/newsletter">
       <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <input type="hidden" name="request_key" value="{{ request_key }}">
       <label class="op-field">{{ self.text("audience") }}
         <select class="op-input" name="audience">
           <option value="all">{{ self.text("all-languages") }}</option>

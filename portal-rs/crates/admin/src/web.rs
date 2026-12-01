@@ -1104,6 +1104,7 @@ struct Page {
     editorial_links: Vec<(&'static str, String)>,
     section_links: Vec<(&'static str, String)>,
     privileged_grants: Option<Vec<PendingGrant>>,
+    grant_request_key: Option<Uuid>,
     grant_viewer: Uuid,
     next_grant: Option<Uuid>,
     enforcement_link: Option<String>,
@@ -1516,6 +1517,7 @@ async fn page<I: StaffSession, A: AccountStateReader>(
     let tr = |key| message(&translations, key);
     oteryn_web::render(&Page {
         section_links,
+        grant_request_key: privileged_grants.as_ref().map(|_| Uuid::now_v7()),
         privileged_grants,
         grant_viewer: context.account,
         next_grant,
@@ -1661,6 +1663,8 @@ struct RoleForm {
     #[serde(default)]
     grant_request: Uuid,
     #[serde(default)]
+    request_key: Uuid,
+    #[serde(default)]
     version: i32,
 }
 async fn change<I: StaffSession, A: AccountStateReader + 'static>(
@@ -1723,8 +1727,15 @@ async fn change<I: StaffSession, A: AccountStateReader + 'static>(
                 };
             if form.action == "request-grant" {
                 s.auth
-                    .request_privileged_grant(context, form.account, form.role, reason)
+                    .request_privileged_grant(
+                        context,
+                        form.account,
+                        form.role,
+                        reason,
+                        form.request_key,
+                    )
                     .await
+                    .map(|_| ())
             } else {
                 s.auth
                     .approve_privileged_grant(context, form.grant_request, form.version, reason)
