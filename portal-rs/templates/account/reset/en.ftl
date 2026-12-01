@@ -6,6 +6,7 @@ reset-policy = Use at least 10 characters (maximum 256 bytes).
 reset-submit = Continue
 reset-login = Sign in
 reset-notice = If an account exists for that email, a password reset link has been sent.
+reset-completed = Your password has been reset.
 reset-error = This password reset link is invalid or expired, or the passwords do not match. Request a new link if needed.
 reset-breached = This new password appears in known data breaches. Choose a different password. If your reset link has expired, request a new one.
 reset-mail-subject = Reset your Oteryn password

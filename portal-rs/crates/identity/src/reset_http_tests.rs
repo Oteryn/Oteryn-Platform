@@ -13,6 +13,7 @@ async fn browser_forms_csrf_and_limits() -> Result<(), Box<dyn std::error::Error
         SessionLayer::new(db.pool.clone()),
         Enabled(false),
         true,
+        true,
     )
     .layer(Extension(ConnectInfo(
         "127.0.0.1:1234".parse::<SocketAddr>()?,
@@ -128,6 +129,7 @@ async fn browser_reset_success_and_bad_input() -> TestResult {
         key.clone(),
         SessionLayer::new(db.pool.clone()),
         Enabled(false),
+        true,
         true,
     )
     .layer(Extension(ConnectInfo(
@@ -265,6 +267,7 @@ async fn missing_source_and_cross_origin_deny() -> TestResult {
         SessionLayer::new(db.pool.clone()),
         Enabled(false),
         true,
+        true,
     );
     let response = app
         .clone()
@@ -325,6 +328,7 @@ async fn reset_and_source_limits_and_authenticated_refusal() -> TestResult {
         DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?,
         SessionLayer::new(db.pool.clone()),
         Enabled(false),
+        true,
         true,
     );
     for (source, path, limit) in [
@@ -438,6 +442,7 @@ async fn r9_bare_forgot_password_redirects() -> Result<(), Box<dyn std::error::E
         SessionLayer::new(db.pool.clone()),
         Enabled(false),
         true,
+        true,
     )
     .fallback(oteryn_web::redirects::redirect);
     let response = app
@@ -502,6 +507,7 @@ async fn browser_backup_key_reissue() -> TestResult {
             key,
             SessionLayer::new(db.pool.clone()),
             Enabled(case != "disabled"),
+            true,
             true,
         )
         .layer(Extension(ConnectInfo(
@@ -714,6 +720,7 @@ impl ForgotBrowser {
             SessionLayer::new(pool.clone()),
             Enabled(false),
             true,
+            true,
         )
         .layer(Extension(ConnectInfo(
             "127.0.0.2:2345".parse::<SocketAddr>()?,
@@ -894,3 +901,6 @@ async fn forgot_password_replaces_primary_link_through_verified_backup() -> Test
     assert_replacement_is_single_use(&db.pool, &key, &original, backup).await?;
     db.close().await
 }
+
+#[path = "reset_http_configured_tests.rs"]
+mod configured;

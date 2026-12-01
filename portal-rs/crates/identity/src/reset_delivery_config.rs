@@ -24,6 +24,32 @@ impl DeliveryConfig {
         Self::from_lookup(|key| std::env::var(key))
     }
 
+    /// The reset browser needs the same origin even when email cannot be sent.
+    pub fn configured_origin() -> Result<String, &'static str> {
+        Self::origin_from_lookup(&|key| std::env::var(key))
+    }
+
+    fn origin_from_lookup(
+        get: &impl Fn(&str) -> Result<String, VarError>,
+    ) -> Result<String, &'static str> {
+        let origin = get("OTERYN_PUBLIC_ORIGIN")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or("reset delivery configuration unavailable")?;
+        let uri: axum::http::Uri = origin.parse().map_err(|_| "invalid reset origin")?;
+        if uri.scheme_str() != Some("https")
+            || uri
+                .authority()
+                .is_none_or(|authority| authority.as_str().contains('@'))
+            || uri.path() != "/"
+            || uri.query().is_some()
+            || origin.contains('#')
+        {
+            return Err("reset origin must be an HTTPS origin");
+        }
+        Ok(origin.trim_end_matches('/').to_owned())
+    }
+
     pub(super) fn key_from_lookup(
         get: &impl Fn(&str) -> Result<String, VarError>,
     ) -> Result<Option<DeliveryKey>, &'static str> {
@@ -54,18 +80,7 @@ impl DeliveryConfig {
             Err(VarError::NotPresent) => Ok(None),
             Err(_) => Err("invalid SMTP configuration encoding"),
         };
-        let origin = required("OTERYN_PUBLIC_ORIGIN")?;
-        let uri: axum::http::Uri = origin.parse().map_err(|_| "invalid reset origin")?;
-        if uri.scheme_str() != Some("https")
-            || uri
-                .authority()
-                .is_none_or(|authority| authority.as_str().contains('@'))
-            || uri.path() != "/"
-            || uri.query().is_some()
-            || origin.contains('#')
-        {
-            return Err("reset origin must be an HTTPS origin");
-        }
+        let origin = Self::origin_from_lookup(&get)?;
         let smtp = TransportConfig::parse(
             optional("OTERYN_SMTP_TLS_MODE")?.as_deref(),
             optional("OTERYN_SMTP_PORT")?.as_deref(),
@@ -85,7 +100,7 @@ impl DeliveryConfig {
             key,
             smtp,
             from,
-            origin: origin.trim_end_matches('/').to_owned(),
+            origin,
         }))
     }
 }

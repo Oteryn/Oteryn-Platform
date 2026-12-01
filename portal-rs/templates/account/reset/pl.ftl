@@ -6,6 +6,7 @@ reset-policy = Użyj co najmniej 10 znaków (maksymalnie 256 bajtów).
 reset-submit = Kontynuuj
 reset-login = Zaloguj się
 reset-notice = Jeśli konto z tym adresem istnieje, wysłaliśmy link do zresetowania hasła.
+reset-completed = Twoje hasło zostało zresetowane.
 reset-error = Link jest nieprawidłowy lub wygasł albo hasła nie są identyczne. W razie potrzeby poproś o nowy link.
 reset-breached = To nowe hasło występuje w znanych wyciekach danych. Wybierz inne hasło. Jeśli link resetujący wygasł, poproś o nowy.
 reset-mail-subject = Zresetuj hasło do Oteryn

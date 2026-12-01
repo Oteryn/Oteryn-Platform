@@ -10,8 +10,9 @@ use axum::{
 };
 use oteryn_identity::{
     abuse::turnstile::Widget,
+    login,
     recovery_key::{Enabled, Error as KeyError},
-    reset::{self, DeliveryKey, Input},
+    reset::{self, DeliveryConfig, DeliveryKey, Input},
 };
 use oteryn_web::{
     Language,
@@ -32,17 +33,22 @@ pub fn configured_router(pool: PgPool) -> Router {
     let Some(key) = DeliveryKey::configured_for_completion() else {
         return Router::new();
     };
-    let delivery = oteryn_identity::reset::DeliveryConfig::configured()
-        .ok()
-        .flatten();
+    let delivery = DeliveryConfig::configured().ok().flatten();
     let mut sessions = SessionLayer::new(pool.clone());
     let origin = delivery
         .as_ref()
         .map(|config| config.origin.clone())
-        .or_else(|| std::env::var("OTERYN_PUBLIC_ORIGIN").ok());
+        .or_else(|| DeliveryConfig::configured_origin().ok());
     sessions.csrf.trusted_origins = origin.into_iter().collect();
     let reissue = Enabled(std::env::var("OTERYN_ACCOUNT_RECOVERY_KEYS").as_deref() == Ok("true"));
-    router(pool, key, sessions, reissue, delivery.is_some())
+    router(
+        pool,
+        key,
+        sessions,
+        reissue,
+        delivery.is_some(),
+        login::enabled(),
+    )
 }
 fn router(
     pool: PgPool,
@@ -50,6 +56,7 @@ fn router(
     sessions: SessionLayer,
     reissue: Enabled,
     request_enabled: bool,
+    login_enabled: bool,
 ) -> Router {
     let limiter = RateLimiter::new(pool.clone());
     let mut routes = Router::new().route("/reset-password", get(show_reset).post(submit_reset));
@@ -98,6 +105,7 @@ fn router(
             key,
             reissue,
             request_enabled,
+            login_enabled,
         }))
         .layer(axum::middleware::from_fn_with_state(
             limiter,
@@ -106,12 +114,11 @@ fn router(
         .layer(tower_http::limit::RequestBodyLimitLayer::new(16 * 1024))
         .layer(axum::middleware::from_fn_with_state(
             RefusalAudit {
-                pool: pool.clone(),
+                pool,
                 last_sample: Arc::default(),
             },
             audit_refusals,
-        ))
-        .with_state(pool);
+        ));
     let routes = if request_enabled {
         routes.route("/forgot-password", get(oteryn_web::redirects::redirect))
     } else {
@@ -135,6 +142,7 @@ struct Page {
     notice: bool,
     failed: bool,
     breached: bool,
+    login_enabled: bool,
     turnstile: Widget,
 }
 impl Page {
@@ -177,7 +185,7 @@ async fn page(
     reset: bool,
     token: String,
     email: String,
-    reissue: Enabled,
+    state: &RecoveryState,
     turnstile: Widget,
 ) -> Result<Response, StatusCode> {
     let (notice, failed, breached) = if turnstile.error.is_empty() {
@@ -207,13 +215,14 @@ async fn page(
         lang: language.code(),
         language,
         csrf: session.csrf_token().await.map_err(unavailable)?,
-        reissue: reissue.0 && reset::valid_token(&token),
+        reissue: state.reissue.0 && reset::valid_token(&token),
         token,
         email,
         reset,
         notice,
         failed,
         breached,
+        login_enabled: state.login_enabled,
         turnstile,
     };
     let mut response = private_response(oteryn_web::render(&page));
@@ -238,6 +247,7 @@ fn unavailable(_: sqlx::Error) -> StatusCode {
     StatusCode::SERVICE_UNAVAILABLE
 }
 async fn forgot(
+    Extension(state): Extension<RecoveryState>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     (Extension(nonce), verifier, rejection): TurnstileForm,
@@ -248,7 +258,7 @@ async fn forgot(
         false,
         String::new(),
         String::new(),
-        Enabled(false),
+        &state,
         Widget::new(
             verifier.as_deref(),
             Some(&nonce.0),
@@ -276,7 +286,7 @@ async fn show_reset(
         true,
         link.token,
         link.email,
-        state.reissue,
+        &state,
         Widget::default(),
     )
     .await
@@ -294,7 +304,7 @@ async fn show_link(
         true,
         token,
         link.email,
-        state.reissue,
+        &state,
         Widget::default(),
     )
     .await
@@ -334,6 +344,7 @@ struct RecoveryState {
     key: DeliveryKey,
     reissue: Enabled,
     request_enabled: bool,
+    login_enabled: bool,
 }
 async fn submit_forgot(
     Extension(state): Extension<RecoveryState>,
@@ -348,7 +359,13 @@ async fn submit_forgot(
     form: Result<Form<Input>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
     if turnstile.2.is_some() {
-        return forgot(Extension(language), Extension(session), turnstile).await;
+        return forgot(
+            Extension(state),
+            Extension(language),
+            Extension(session),
+            turnstile,
+        )
+        .await;
     }
     let RecoveryState { pool, key, .. } = state;
     let input = form.ok().map(|Form(i)| i);
@@ -383,7 +400,7 @@ async fn submit_forgot(
     Ok(redirect(language, "forgot-password"))
 }
 async fn submit_reset(
-    State(pool): State<PgPool>,
+    Extension(state): Extension<RecoveryState>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     Extension(limiter): Extension<RateLimiter>,
@@ -405,7 +422,7 @@ async fn submit_reset(
         return Ok(e.response(language, false));
     }
     if let Some(id) = session.account_id().await {
-        let mut tx = pool.begin().await.map_err(unavailable)?;
+        let mut tx = state.pool.begin().await.map_err(unavailable)?;
         reset::audit(
             &mut tx,
             Some(id),
@@ -421,12 +438,22 @@ async fn submit_reset(
     } else {
         "reset-password".to_owned()
     };
-    match reset::complete(&pool, input).await.map_err(unavailable)? {
+    match reset::complete(&state.pool, input)
+        .await
+        .map_err(unavailable)?
+    {
         reset::Completion::Completed => {
             session::rotate(&session, session::PrivilegeChange::Logout)
                 .await
                 .map_err(unavailable)?;
-            return Ok(redirect(language, "login"));
+            return Ok(if state.login_enabled {
+                redirect(language, "login")
+            } else {
+                private_response(oteryn_web::render(&CompletedPage {
+                    lang: language.code(),
+                    language,
+                }))
+            });
         }
         reset::Completion::Refused => {}
         reset::Completion::Breached => session.set(BREACHED, &true).await.map_err(unavailable)?,
@@ -434,6 +461,20 @@ async fn submit_reset(
     }
     session.set(FAILED, &true).await.map_err(unavailable)?;
     Ok(redirect(language, &retry))
+}
+#[derive(Template)]
+#[template(
+    path = "account/reset/completed.html",
+    config = "../../templates/account/reset/askama.toml"
+)]
+struct CompletedPage {
+    lang: &'static str,
+    language: Language,
+}
+impl CompletedPage {
+    fn text(&self, key: &str) -> String {
+        text(self.language, key)
+    }
 }
 #[derive(Template)]
 #[template(
@@ -449,6 +490,7 @@ struct ReissuePage<'a> {
     failed: bool,
     confirmed: bool,
     request_enabled: bool,
+    login_enabled: bool,
 }
 impl ReissuePage<'_> {
     fn text(&self, key: &str) -> String {
@@ -460,7 +502,7 @@ async fn reissue_page(
     session: &BrowserSession,
     result: Result<Option<reset::KeyReissue>, KeyError>,
     retry_grant: &str,
-    request_enabled: bool,
+    state: &RecoveryState,
 ) -> Result<Response, StatusCode> {
     let (grant, raw, status, confirmed) = match &result {
         Ok(Some(issued)) => (
@@ -489,7 +531,8 @@ async fn reissue_page(
         raw,
         failed: !status.is_success(),
         confirmed,
-        request_enabled,
+        request_enabled: state.request_enabled,
+        login_enabled: state.login_enabled,
     };
     let mut response = oteryn_web::render(&page);
     if response.status().is_success() {
@@ -531,14 +574,7 @@ async fn start_reissue(
         &browser,
     )
     .await;
-    reissue_page(
-        language,
-        &session,
-        issued.map(Some),
-        "",
-        state.request_enabled,
-    )
-    .await
+    reissue_page(language, &session, issued.map(Some), "", &state).await
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -585,7 +621,7 @@ async fn confirm_reissue(
         &session,
         confirmed.map(|()| None),
         &input.grant,
-        state.request_enabled,
+        &state,
     )
     .await
 }
