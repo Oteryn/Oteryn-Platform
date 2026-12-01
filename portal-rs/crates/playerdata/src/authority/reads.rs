@@ -2,8 +2,8 @@
 //! and the G-10 item-read evidence. Each re-proves ownership in its own
 //! transaction with [`super::ownership`]; journal rows are never ownership.
 use super::{
-    LiveFeed, Ownership, OwnershipCut, account, account_epoch_with_feed, live_feed, ownership,
-    ownership_with_feed, restore_generation, shared_fences, shared_issuance_fence,
+    LiveFeed, Ownership, OwnershipCut, account_epoch_with_feed, account_fences, live_feed,
+    ownership, ownership_with_feed, restore_generation, shared_issuance_fence,
     shared_restore_fence,
 };
 use crate::items::{
@@ -68,9 +68,7 @@ impl JournalLoginAuthority {
         feed: Option<&LiveFeed>,
     ) -> Result<Option<Cut>, Error> {
         // Match restore disposition and receipt publication before taking the feed.
-        shared_restore_fence(tx).await?;
-        account(tx, account_id).await?;
-        shared_issuance_fence(tx).await?;
+        account_fences(tx, account_id).await?;
         let restored = restore_generation(tx).await?;
         let checked_feed;
         let feed = match feed {
@@ -303,8 +301,7 @@ impl JournalEvidence {
         character: Option<Uuid>,
         family: &str,
     ) -> Result<ItemScope, Error> {
-        account(db, actor).await?;
-        shared_fences(db).await?;
+        account_fences(db, actor).await?;
         let restored = restore_generation(db).await?;
         let cut = match character {
             None => None,
@@ -432,8 +429,9 @@ impl CollectionEvidence {
         actor: Uuid,
     ) -> Result<Vec<(Uuid, String, Uuid)>, Error> {
         store::lock_account(&mut tx, &actor.to_string()).await?;
+        shared_restore_fence(&mut tx).await?;
         collection_account(&mut tx, actor).await?;
-        shared_fences(&mut tx).await?;
+        shared_issuance_fence(&mut tx).await?;
         restore_generation(&mut tx).await?;
         let feed = live_feed(&mut tx).await?;
         account_epoch_with_feed(&mut tx, actor, &feed).await?;
@@ -455,15 +453,16 @@ impl CollectionEvidence {
         Ok(owned)
     }
 
-    /// Acquire the journal locks before any account row lock. They are held
-    /// through commit, including when called from a collection mutation.
+    /// Acquire the journal and restore locks before the account row lock.
+    /// They are held through commit, including in a collection mutation.
     pub async fn lock_bestiary(
         tx: &mut Transaction<'_, Postgres>,
         actor: Uuid,
         source: &str,
     ) -> Result<(), Error> {
         store::lock_account(tx, &actor.to_string()).await?;
-        store::shared_authority(tx, source).await
+        store::shared_authority(tx, source).await?;
+        shared_restore_fence(tx).await
     }
 
     /// Read only the latest published bestiary values from the current
@@ -480,7 +479,7 @@ impl CollectionEvidence {
         }
         Self::lock_bestiary(tx, actor, source).await?;
         collection_account(tx, actor).await?;
-        shared_fences(tx).await?;
+        shared_issuance_fence(tx).await?;
         let restored = restore_generation(tx).await?;
         let feed = live_feed(tx).await?;
         let cut = listed_collection_cut(tx, actor, character, &feed).await?;
@@ -589,8 +588,9 @@ impl CollectionEvidence {
             return Err(Error::Invalid);
         }
         store::lock_account(&mut tx, &actor.to_string()).await?;
+        shared_restore_fence(&mut tx).await?;
         collection_account(&mut tx, actor).await?;
-        shared_fences(&mut tx).await?;
+        shared_issuance_fence(&mut tx).await?;
         let restored = restore_generation(&mut tx).await?;
         let feed = live_feed(&mut tx).await?;
         let cut = listed_collection_cut(&mut tx, actor, character, &feed).await?;

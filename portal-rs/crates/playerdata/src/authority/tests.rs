@@ -1016,6 +1016,8 @@ async fn restore_test_waiter(pool: &PgPool, blocker: i32) -> i32 {
     .expect("expected a PostgreSQL lock waiter")
 }
 
+mod disposition;
+
 #[tokio::test]
 async fn postgres_login_watermark_waits_for_restore_disposition_and_commits() {
     use oteryn_characters::restore::operator::{Decision, Operator, Recorded};

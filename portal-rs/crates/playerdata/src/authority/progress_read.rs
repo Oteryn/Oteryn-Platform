@@ -44,8 +44,7 @@ pub(crate) async fn read_character_progress(
     let character_id = character.to_string();
     crate::store::lock_account(&mut tx, &account_id).await?;
     crate::store::shared_authority(&mut tx, source).await?;
-    account(&mut tx, actor).await?;
-    shared_fences(&mut tx).await?;
+    account_fences(&mut tx, actor).await?;
     let feed = live_feed(&mut tx).await?;
     let epoch = account_epoch_with_feed(&mut tx, actor, &feed).await?;
     let Ownership::Owner(cut) = ownership_with_feed(&mut tx, actor, character, &feed).await? else {
