@@ -343,6 +343,130 @@ async fn postgres_signed_out_email_recovery_uses_key_and_confirms_without_wait()
 }
 
 #[tokio::test]
+async fn postgres_localized_legacy_email_recovery_renews_and_confirms() -> TestResult {
+    let mut db = database::Database::before_email_retry().await?;
+    let key = "test-legacy-key";
+    let digest = oteryn_identity::password::hash(&oteryn_identity::recovery_key::normalize(key))?;
+    let cases = [
+        ("pl", "old-pl@example.invalid", "new-pl@example.invalid"),
+        ("en", "old-en@example.invalid", "new-en@example.invalid"),
+    ];
+    for (locale, old, new) in cases {
+        let (account, _) = database::legacy_recovery(&db.pool, old, new, locale, &digest).await?;
+        if locale == "pl" {
+            sqlx::query(
+                "INSERT INTO account_roles(account_id,role_id)
+                 SELECT $1,id FROM roles WHERE key='platform_admin'",
+            )
+            .bind(account)
+            .execute(&db.pool)
+            .await?;
+        }
+    }
+    sqlx::query(
+        "UPDATE account_email_changes SET expires_at=clock_timestamp()-interval '1 second'",
+    )
+    .execute(&db.pool)
+    .await?;
+    oteryn_db::migrate(&db.pool).await?;
+    db.restart_pool().await?;
+    let service = Service {
+        pool: db.pool.clone(),
+        enabled: true,
+        origin: "https://portal.example.invalid".into(),
+        security: Arc::new(TransactionalSecurity(oteryn_identity::mfa::Mfa::new(
+            db.pool.clone(),
+            [9; 32],
+        ))),
+    };
+    let sessions = SessionLayer::new(db.pool.clone());
+    let mut disabled = service.clone();
+    disabled.enabled = false;
+    let disabled = test_router(disabled, sessions.clone(), true);
+    let app = test_router(service, sessions, true);
+    for (locale, old, new) in cases {
+        let path = format!("/{locale}/email-change/recover");
+        for method in ["GET", "POST"] {
+            let response = disabled
+                .clone()
+                .oneshot(req(method, &path, "", "")?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+        let page = app.clone().oneshot(req("GET", &path, "", "")?).await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let cookie = page.headers()[header::SET_COOKIE]
+            .to_str()?
+            .split(';')
+            .next()
+            .ok_or("missing session cookie")?
+            .to_owned();
+        let html = String::from_utf8(to_bytes(page.into_body(), 100_000).await?.to_vec())?;
+        assert!(html.contains(&format!("lang=\"{locale}\"")));
+        let csrf = html
+            .split("name=\"_csrf\" value=\"")
+            .nth(1)
+            .and_then(|value| value.split('"').next())
+            .ok_or("missing CSRF")?;
+        let form = format!("current_email={old}&email={new}&email_confirmation={new}");
+        let no_csrf = app
+            .clone()
+            .oneshot(req("POST", &path, &cookie, &format!("{form}&proof={key}"))?)
+            .await?;
+        assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+        let submit = |proof| {
+            req(
+                "POST",
+                &path,
+                &cookie,
+                &format!("{form}&_csrf={csrf}&proof={proof}"),
+            )
+        };
+        let bad = app.clone().oneshot(submit("wrong-key")?).await?;
+        assert_eq!(bad.status(), StatusCode::FOUND);
+        let pending: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM account_email_changes WHERE old_email=$1")
+                .bind(old)
+                .fetch_one(&db.pool)
+                .await?;
+        assert_eq!(pending, 1);
+
+        let response = app.clone().oneshot(submit(key)?).await?;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(response.headers()[header::LOCATION], path);
+        let mail: String = sqlx::query_scalar(
+            "SELECT m.body FROM account_email_change_mail m JOIN account_email_changes c ON c.id=m.change_id
+             WHERE c.old_email=$1 AND c.cancelled_at IS NULL AND m.recipient=$2",
+        ).bind(old).bind(new).fetch_one(&db.pool).await?;
+        let token = mail
+            .rsplit('/')
+            .next()
+            .filter(|token| valid_token(token))
+            .ok_or("missing renewed confirmation token")?;
+        let response = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                &format!("/{locale}/email-change/confirm/{token}"),
+                &cookie,
+                &format!("_csrf={csrf}"),
+            )?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            format!("/{locale}/login")
+        );
+        let installed: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM accounts a JOIN account_email_changes c ON c.account_id=a.id
+             WHERE c.old_email=$1 AND c.applied_at IS NOT NULL AND a.email=$2)",
+        ).bind(old).bind(new).fetch_one(&db.pool).await?;
+        assert!(installed);
+    }
+    db.close().await
+}
+
+#[tokio::test]
 async fn backup_confirmation_and_removal_preserve_authenticated_settings_flow() -> TestResult {
     let db = database::Database::open()
         .await?

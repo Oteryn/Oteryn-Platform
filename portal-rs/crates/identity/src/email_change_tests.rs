@@ -1561,6 +1561,199 @@ async fn signed_out_email_recovery_retries_only_expired_unapplied_proposal() -> 
 }
 
 #[tokio::test]
+async fn legacy_email_recovery_retries_original_target_and_preserves_fences() -> TestResult {
+    let mut db = database::Database::before_email_retry().await?;
+    let (raw, digest) = crate::recovery_key::generate_candidate().await?;
+    let old = "old@example.invalid";
+    let target = "original@example.invalid";
+    let (account, proposal) =
+        database::legacy_recovery(&db.pool, old, target, "en", &digest).await?;
+    let (unrelated, old_unrelated_proposal) = database::legacy_recovery(
+        &db.pool,
+        "another@example.invalid",
+        "another-target@example.invalid",
+        "en",
+        &digest,
+    )
+    .await?;
+    let (_, stale_proposal) = database::legacy_recovery(
+        &db.pool,
+        "fenced@example.invalid",
+        "fenced-target@example.invalid",
+        "en",
+        &digest,
+    )
+    .await?;
+    // A consumed key and a matching generation alone cannot prove this proposal.
+    sqlx::query("UPDATE account_email_change_mail SET created_at=created_at+interval '1 second' WHERE change_id=$1")
+        .bind(old_unrelated_proposal).execute(&db.pool).await?;
+    sqlx::query(
+        "UPDATE accounts SET native_security_generation=native_security_generation+1
+                 WHERE id=(SELECT account_id FROM account_email_changes WHERE id=$1)",
+    )
+    .bind(stale_proposal)
+    .execute(&db.pool)
+    .await?;
+    oteryn_db::migrate(&db.pool).await?;
+    db.restart_pool().await?;
+
+    let service = Service {
+        pool: db.pool.clone(),
+        enabled: true,
+        security: Arc::new(TransactionalSecurity(crate::mfa::Mfa::new(
+            db.pool.clone(),
+            [42; 32],
+        ))),
+        origin: "https://portal.example.invalid".into(),
+    };
+    let recovery = |current: &str, email: &str, key: &str| RecoveryRequest {
+        current_email: current.into(),
+        email: email.into(),
+        email_confirmation: email.into(),
+        proof: key.into(),
+    };
+    let deadline: OffsetDateTime =
+        sqlx::query_scalar("SELECT revert_until FROM account_email_changes WHERE id=$1")
+            .bind(proposal)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(
+        service.recover(recovery(old, target, &raw)).await?,
+        Outcome::Refused
+    );
+    sqlx::query(
+        "UPDATE account_email_changes SET expires_at=clock_timestamp()-interval '1 second'",
+    )
+    .execute(&db.pool)
+    .await?;
+    for (current, address, key) in [
+        (old, target, "wrong key"),
+        (old, "different@example.invalid", raw.as_str()),
+        (
+            "another@example.invalid",
+            "another-target@example.invalid",
+            raw.as_str(),
+        ),
+        (
+            "fenced@example.invalid",
+            "fenced-target@example.invalid",
+            raw.as_str(),
+        ),
+    ] {
+        assert_eq!(
+            service.recover(recovery(current, address, key)).await?,
+            Outcome::Refused
+        );
+    }
+    let mut disabled = service.clone();
+    disabled.enabled = false;
+    assert_eq!(
+        disabled.recover(recovery(old, target, &raw)).await?,
+        Outcome::Refused
+    );
+
+    // Address ownership can change after the lease expires. A refusal must
+    // leave the original retry available if the address becomes available again.
+    sqlx::query("UPDATE accounts SET email=$2 WHERE id=$1")
+        .bind(unrelated)
+        .bind(target)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(
+        service.recover(recovery(old, target, &raw)).await?,
+        Outcome::Refused
+    );
+    sqlx::query("UPDATE accounts SET email='another@example.invalid' WHERE id=$1")
+        .bind(unrelated)
+        .execute(&db.pool)
+        .await?;
+
+    let (first, second) = tokio::join!(
+        service.recover(recovery(old, target, &raw)),
+        service.recover(recovery(old, target, &raw)),
+    );
+    assert!(matches!(
+        (first?, second?),
+        (Outcome::Requested, Outcome::Refused) | (Outcome::Refused, Outcome::Requested)
+    ));
+    let (renewed, until): (Uuid, OffsetDateTime) = sqlx::query_as(
+        "SELECT id,retry_until FROM account_email_changes WHERE account_id=$1 AND cancelled_at IS NULL",
+    ).bind(account).fetch_one(&db.pool).await?;
+    assert_ne!(renewed, proposal);
+    assert_eq!(until, deadline);
+    let accepted_by_old_binary: bool = sqlx::query_scalar(
+        "SELECT c.retry_key_fingerprint=sha256(convert_to(k.key_hash,'UTF8'))
+         FROM account_email_changes c JOIN account_recovery_keys k USING (account_id) WHERE c.id=$1",
+    )
+    .bind(renewed)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(!accepted_by_old_binary);
+
+    sqlx::query("UPDATE account_email_changes SET expires_at=clock_timestamp()-interval '1 second' WHERE id=$1")
+        .bind(renewed).execute(&db.pool).await?;
+    assert_eq!(
+        service
+            .recover(recovery(old, "different@example.invalid", &raw))
+            .await?,
+        Outcome::Refused
+    );
+    assert_eq!(
+        service.recover(recovery(old, target, &raw)).await?,
+        Outcome::Requested
+    );
+    let (mail_id, confirmation): (Uuid, String) = sqlx::query_as(
+        "SELECT m.id,m.body FROM account_email_change_mail m JOIN account_email_changes c ON c.id=m.change_id
+         WHERE c.account_id=$1 AND c.cancelled_at IS NULL AND m.recipient=$2",
+    ).bind(account).bind(target).fetch_one(&db.pool).await?;
+    let worker = Worker {
+        service: service.clone(),
+        sender: Arc::new(RejectOld),
+    };
+    worker.tick().await?;
+    let delivered: bool = sqlx::query_scalar(
+        "SELECT delivered_at IS NOT NULL FROM account_email_change_mail WHERE id=$1",
+    )
+    .bind(mail_id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(delivered);
+    let token = confirmation
+        .rsplit('/')
+        .next()
+        .ok_or("missing confirmation")?;
+    assert_eq!(service.confirm(token).await?, Outcome::Changed);
+    assert_eq!(service.confirm(token).await?, Outcome::Refused);
+    let state: (String, i64) = sqlx::query_as(
+        "SELECT email,(SELECT count(*) FROM account_recovery_key_events WHERE account_id=$1 AND kind='used')
+         FROM accounts WHERE id=$1",
+    ).bind(account).fetch_one(&db.pool).await?;
+    assert_eq!(state, (target.into(), 1));
+
+    let revert: String = sqlx::query_scalar(
+        "SELECT m.body FROM account_email_change_mail m JOIN account_email_changes c ON c.id=m.change_id
+         WHERE c.account_id=$1 AND c.applied_at IS NOT NULL AND m.recipient=$2",
+    )
+    .bind(account)
+    .bind(old)
+    .fetch_one(&db.pool)
+    .await?;
+    let token = revert.rsplit('/').next().ok_or("missing revert token")?;
+    assert_eq!(service.revert(token).await?, Outcome::Reverted);
+    assert_eq!(service.revert(token).await?, Outcome::Refused);
+    let restored: String = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1")
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(restored, old);
+    assert_eq!(
+        service.recover(recovery(old, target, &raw)).await?,
+        Outcome::Refused
+    );
+    db.close().await
+}
+
+#[tokio::test]
 async fn blocked_email_application_leaves_time_for_unrelated_mail() -> TestResult {
     let (db, service, first) = setup().await?.ok_or("PostgreSQL required")?;
     assert_eq!(
