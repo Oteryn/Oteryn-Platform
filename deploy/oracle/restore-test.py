@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Prove PostgreSQL PITR from the local spool and verify the corresponding R2 bytes."""
 import datetime as dt
+import gzip
 import importlib.util
 import json
 from pathlib import Path
@@ -42,6 +43,7 @@ hot_standby = off
 logging_collector = off
 restore_command = '/bin/bash /var/lib/postgresql/restore-wal.sh "%f" "%p"'
 recovery_target_time = '{target}'
+recovery_target_timeline = '{timeline:d}'
 recovery_target_action = 'promote'
 '''
 SETUP = backup.UNPACK_BASE + '''
@@ -63,12 +65,64 @@ done
 '''
 
 
-def newest_base(cluster, root, target):
+def parse_lsn(value):
+    if not re.fullmatch(r'[0-9A-Fa-f]{1,8}/[0-9A-Fa-f]{1,8}', value):
+        raise ValueError('invalid WAL location')
+    high, low = value.split('/')
+    return (int(high, 16) << 32) | int(low, 16)
+
+
+def timeline_lineage(tip, path):
+    lineage = {}
+    previous, start = 0, 0
+    try:
+        with gzip.open(path, 'rt', encoding='ascii', errors='replace') as history:
+            for line in history:
+                fields = line.split()
+                if not fields or fields[0].startswith('#'):
+                    continue
+                if not re.fullmatch(r'[0-9]{1,10}', fields[0]):
+                    raise ValueError('invalid ancestor timeline')
+                parent, fork = int(fields[0]), parse_lsn(fields[1])
+                if not previous < parent < tip or fork < start or fork == 0:
+                    raise ValueError('invalid timeline or fork order')
+                lineage[parent] = (start, fork)
+                previous, start = parent, fork
+        if not lineage or next(iter(lineage)) != 1:
+            raise ValueError('missing root timeline')
+    except (OSError, EOFError, ValueError, IndexError) as error:
+        raise backup.BackupError(f'invalid timeline history {path.name}') from error
+    lineage[tip] = (start, None)
+    return lineage
+
+
+def base_on_lineage(group, lineage):
+    # The manifest covers all the WAL required to make the base consistent.
+    # A checkpoint before a fork is insufficient if the backup runs past it.
+    try:
+        ranges = json.loads((group.directory / 'backup_manifest').read_bytes())['WAL-Ranges']
+        if not isinstance(ranges, list) or not ranges:
+            raise ValueError('missing WAL ranges')
+        compatible = True
+        for entry in ranges:
+            timeline = entry['Timeline']
+            start, end = parse_lsn(entry['Start-LSN']), parse_lsn(entry['End-LSN'])
+            if type(timeline) is not int or not 0 < timeline <= 0xFFFFFFFF or not start < end:
+                raise ValueError('invalid manifest WAL range')
+            lower, upper = lineage.get(timeline, (None, None))
+            compatible &= lower is not None and lower <= start and (upper is None or end <= upper)
+        return compatible
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        raise backup.BackupError(f'invalid backup manifest WAL ranges for {group.identity}') from error
+
+
+def newest_base(cluster, root, target, lineage):
     candidates = [group for group in backup.backup_groups(cluster, root, 'base')
                   if backup.backup_end(group) < target]
-    if candidates:
-        return max(candidates, key=lambda group: (group.stamp, group.name))
-    raise backup.BackupError(f'no completed {cluster} base backup before the restore target')
+    for group in sorted(candidates, key=lambda group: (group.stamp, group.name), reverse=True):
+        if base_on_lineage(group, lineage):
+            return group
+    raise backup.BackupError(f'no compatible completed {cluster} base backup before the restore target')
 
 
 def start_wal(group):
@@ -80,11 +134,11 @@ def start_wal(group):
     return match[1].decode('ascii')
 
 
-def stage_wal(cluster, root, scratch, first):
+def stage_wal(archive, scratch, first):
     wal = scratch / 'wal'
     wal.mkdir()
     staged = {}
-    for group in backup.wal_groups(cluster, root):
+    for group in archive.values():
         if not group.name.endswith('.history.gz') and group.name[8:24] < first[8:]:
             continue
         for name in group.names:
@@ -151,10 +205,10 @@ def sql_check(container, cluster, connection=None):
             'latest_migration': int(fields[-1])}
 
 
-def recover(cluster, source, target):
+def recover(cluster, source, target, timeline):
     database, role = probe_connection(cluster)
     name = f'oteryn-restore-test-{uuid.uuid4().hex}'
-    (source / 'drill.conf').write_text(CONFIG.format(target=target.isoformat()))
+    (source / 'drill.conf').write_text(CONFIG.format(target=target.isoformat(), timeline=timeline))
     (source / 'drill-hba.conf').write_text(f'local "{database}" "{role}" peer map=drill\n')
     (source / 'drill-ident.conf').write_text(f'drill postgres "{role}"\n')
     (source / 'restore-wal.sh').write_text(RESTORE_WAL)
@@ -190,13 +244,28 @@ def drill(scratch, receipts, result):
     inventory = remote.inventory()
     clusters = result['clusters'] = {}
     for cluster, root in backup.spools().items():
-        group = newest_base(cluster, root, target)
+        archive = {group.name: group for group in backup.wal_groups(cluster, root)}
+        # Select the target timeline independently of any candidate base.
+        timeline = max((int(name[:8], 16) for name in archive), default=1)
+        lineage = {1: (0, None)}
+        if timeline > 1:
+            history = archive.get(f'{timeline:08X}.history.gz')
+            if history is None:
+                raise backup.BackupError(f'missing {cluster} timeline {timeline} history')
+            plain = backup.fingerprint(history)
+            item = receipts.verify(history.identity, plain, inventory)
+            remote.verify(item, scratch)
+            with backup.staged(history, scratch, plain) as copy:
+                lineage = timeline_lineage(timeline, copy.directory / copy.name)
+        group = newest_base(cluster, root, target, lineage)
         plain = backup.fingerprint(group)
         base = receipts.verify(group.identity, plain, inventory)
         remote.verify(base, scratch)
         with backup.staged(group, scratch, plain) as source:
-            wal = stage_wal(cluster, root, source.directory, start_wal(source))
-            checks, replayed = recover(cluster, source.directory, target)
+            if not base_on_lineage(source, lineage):
+                raise backup.BackupError(f'incompatible staged base backup {group.identity}')
+            wal = stage_wal(archive, source.directory, start_wal(source))
+            checks, replayed = recover(cluster, source.directory, target, timeline)
             # History files alone cannot prove replay of archived WAL beyond the base.
             if not any(re.fullmatch(r'[0-9A-F]{24}\.gz', name) for name in replayed):
                 raise backup.BackupError(f'{cluster} reached the target without archived WAL')
