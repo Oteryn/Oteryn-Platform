@@ -97,6 +97,8 @@ WITH owned_listings AS (
             ORDER BY d.created_at LIMIT 1
         ) decision ON true
         WHERE r.outcome = 'REJECTED'
+          AND (command.command <> 'BindBazaarCharacterTransfer'
+               OR r.receipt::jsonb->>'result_code' IS DISTINCT FROM 'CHAR_CMD_INTENT_EXPIRED')
           AND NOT EXISTS (SELECT 1 FROM bazaar_authority_conflicts c WHERE c.operation_id = r.operation_id)
         ORDER BY (command.command = 'PayoutBazaarGold') DESC
         LIMIT 1
