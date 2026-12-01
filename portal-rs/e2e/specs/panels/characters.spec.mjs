@@ -130,6 +130,25 @@ async function signedInPlayer(browser, info) {
   }
 }
 
+function characterCreateLink(page, href) {
+  return page.locator(`section[aria-labelledby="characters"] a[href="${href}"]`);
+}
+
+test('the create link comes from the Characters section', async ({page}, info) => {
+  const href = `/${info.project.metadata.locale}/account/characters/new`;
+  await page.setContent(`
+    <main>
+      <section aria-labelledby="characters">
+        <h2 id="characters">Characters</h2>
+        <p><a href="${href}">Create a character</a></p>
+      </section>
+      <nav><a href="${href}">Create shortcut</a></nav>
+    </main>
+  `);
+
+  await expect(characterCreateLink(page, href)).toHaveText('Create a character');
+});
+
 test('owner creates a character, sees Game results and reads their outfit', async ({browser, page}, info) => {
   test.setTimeout(240_000);
   const lang = info.project.metadata.locale;
@@ -141,7 +160,7 @@ test('owner creates a character, sees Game results and reads their outfit', asyn
     const create = `/${lang}/account/characters/new`;
     await expectLoginRedirect(page, create, lang);
     expect((await owner.page.goto('/account')).status()).toBe(200);
-    await owner.page.locator(`#characters ~ a[href="${create}"]`).click();
+    await characterCreateLink(owner.page, create).click();
     const form = owner.page.locator('main form[method=post]');
     await expect(form).toBeVisible();
     const world = await form.locator('select[name=world] option').evaluateAll(options => options.find(option => option.value)?.value);
