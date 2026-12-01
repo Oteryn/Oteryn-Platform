@@ -356,22 +356,48 @@ async fn postgres_mfa_login_survives_verification_winning() -> Result<(), Box<dy
             Mfa::new(other_pool.clone(), [7; 32]),
             SessionLayer::new(other_pool.clone()),
         );
-        let page = worker
-            .clone()
-            .oneshot(
-                axum::http::Request::get(challenge_path.as_str())
-                    .header(header::COOKIE, challenge_cookie)
-                    .body(axum::body::Body::empty())?,
-            )
-            .await?;
-        assert_eq!(page.status(), StatusCode::OK);
-        let html = axum::body::to_bytes(page.into_body(), 32768).await?;
-        let html = std::str::from_utf8(&html)?;
-        assert!(html.contains(&format!("action=\"{challenge_path}\"")));
-        assert!(html.contains(&format!("name=\"_csrf\" value=\"{new_csrf}\"")));
+        // Apply both responses to the same browser jar in each possible order.
+        // The browser replaces a cookie with the same name regardless of
+        // which response changed the database first.
+        let verification_cookie = verified.headers()[header::SET_COOKIE]
+            .to_str()?
+            .split(';')
+            .next()
+            .ok_or("verification cookie")?;
+        let challenge_request = |cookies: String| {
+            axum::http::Request::get(challenge_path.as_str())
+                .header(header::COOKIE, cookies)
+                .body(axum::body::Body::empty())
+        };
+        for responses in [
+            [verification_cookie, challenge_cookie],
+            [challenge_cookie, verification_cookie],
+        ] {
+            let mut jar = std::collections::BTreeMap::new();
+            for pair in responses {
+                let (name, _) = pair.split_once('=').ok_or("session cookie pair")?;
+                jar.insert(name, pair);
+            }
+            let browser_cookies = jar.into_values().collect::<Vec<_>>().join("; ");
+            let page = worker
+                .clone()
+                .oneshot(challenge_request(browser_cookies)?)
+                .await?;
+            assert_eq!(
+                page.status(),
+                StatusCode::OK,
+                "challenge must survive either response order"
+            );
+            assert!(!page.headers().contains_key(header::SET_COOKIE));
+            let html = axum::body::to_bytes(page.into_body(), 32768).await?;
+            let html = std::str::from_utf8(&html)?;
+            assert!(html.contains(&format!("action=\"{challenge_path}\"")));
+            assert!(html.contains(&format!("name=\"_csrf\" value=\"{new_csrf}\"")));
+        }
 
+        let browser_cookies = format!("{challenge_cookie}; {verification_cookie}");
         let answer = |token: &str, code: &str| {
-            post(&challenge_path, challenge_cookie, token)
+            post(&challenge_path, &browser_cookies, token)
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                 .body(axum::body::Body::from(format!("code={code}")))
         };
@@ -401,6 +427,18 @@ async fn postgres_mfa_login_survives_verification_winning() -> Result<(), Box<dy
             .await?;
         assert_eq!(accepted.status(), StatusCode::FOUND);
         assert_eq!(accepted.headers()[header::LOCATION], format!("/{lang}/"));
+        let (verification_name, _) = verification_cookie
+            .split_once('=')
+            .ok_or("guest cookie pair")?;
+        let expired_guest =
+            format!("{verification_name}=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
+        assert!(
+            accepted
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .any(|cookie| cookie == expired_guest.as_str())
+        );
         let signed_in: Option<uuid::Uuid> =
             sqlx::query_scalar("SELECT account_id FROM web_sessions WHERE session_id=$1")
                 .bind(new_id)

@@ -85,6 +85,120 @@ async fn verification_preserves_concurrent_sign_in_cookie() -> Result<(), Box<dy
     verify_session_ownership(SessionCase::ConcurrentSignIn).await
 }
 
+#[tokio::test]
+async fn verification_guest_cookie_yields_to_live_session_and_requires_csrf()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::session::COOKIE_NAME;
+    use axum::http::header;
+
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let account: AccountId = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,locale)
+         VALUES('verify-guest@example.test','unused','en') RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let old_id = "a".repeat(64);
+    let old_csrf = "b".repeat(64);
+    let live_id = "c".repeat(64);
+    let live_csrf = "d".repeat(64);
+    let email_token = "e".repeat(64);
+    sqlx::query(
+        "INSERT INTO account_email_tokens(account_id,token_hash,purpose,expires_at)
+         VALUES($1,$2,'verify_email',now()+interval '1 hour')",
+    )
+    .bind(account)
+    .bind(verify::token_hash(&email_token))
+    .execute(&db.pool)
+    .await?;
+    for (id, csrf) in [(&old_id, &old_csrf), (&live_id, &live_csrf)] {
+        sqlx::query(
+            "INSERT INTO web_sessions(id_hash,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+             VALUES($1,$2,'regression',now()+interval '1 hour',now()+interval '1 day')",
+        )
+        .bind(verify::token_hash(id))
+        .bind(csrf)
+        .execute(&db.pool)
+        .await?;
+    }
+    let app = crate::router(
+        AppState {
+            db: db.pool.clone(),
+        },
+        "static",
+    )
+    .layer(Extension(ConnectInfo(
+        "192.0.2.82:1234".parse::<std::net::SocketAddr>()?,
+    )));
+    let request = |cookies: &str, csrf: &str| {
+        Request::post(format!("/en/verify-email?token={email_token}"))
+            .header(header::COOKIE, cookies)
+            .header("x-csrf-token", csrf)
+            .body(Body::empty())
+    };
+    let old_cookie = format!("{COOKIE_NAME}={old_id}");
+    let verified = app
+        .clone()
+        .oneshot(request(&old_cookie, &old_csrf)?)
+        .await?;
+    assert_eq!(verified.status(), StatusCode::OK);
+    let (activated, consumed, old_revoked): (bool, bool, bool) = sqlx::query_as(
+        "SELECT a.status='active' AND a.email_verified_at IS NOT NULL, t.used_at IS NOT NULL,
+                NOT EXISTS(SELECT 1 FROM web_sessions WHERE id_hash=$2)
+         FROM accounts a JOIN account_email_tokens t ON t.account_id=a.id WHERE a.id=$1",
+    )
+    .bind(account)
+    .bind(verify::token_hash(&old_id))
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(activated && consumed && old_revoked);
+    let guest_cookie = verified.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("verification guest cookie")?;
+    let (guest_name, guest_id) = guest_cookie.split_once('=').ok_or("session cookie pair")?;
+    assert_ne!(guest_name, COOKIE_NAME);
+    let guest_csrf: String = sqlx::query_scalar(
+        "SELECT csrf_token FROM web_sessions WHERE id_hash=$1 AND account_id IS NULL",
+    )
+    .bind(verify::token_hash(guest_id))
+    .fetch_one(&db.pool)
+    .await?;
+    let stale_primary = format!("{old_cookie}; {guest_cookie}");
+    let live_primary = format!("{guest_cookie}; {COOKIE_NAME}={live_id}");
+    let duplicate_primary = format!("{live_primary}; {old_cookie}");
+    for (cookies, csrf, expected) in [
+        (&stale_primary, &old_csrf, StatusCode::FORBIDDEN),
+        (
+            &stale_primary,
+            &guest_csrf,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (&live_primary, &guest_csrf, StatusCode::FORBIDDEN),
+        (&live_primary, &live_csrf, StatusCode::UNPROCESSABLE_ENTITY),
+        (&duplicate_primary, &guest_csrf, StatusCode::BAD_REQUEST),
+    ] {
+        let response = app.clone().oneshot(request(cookies, csrf)?).await?;
+        assert_eq!(response.status(), expected);
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+    }
+    // An authenticated primary token cannot be resolved through the guest cookie.
+    sqlx::query("UPDATE web_sessions SET account_id=$2 WHERE id_hash=$1")
+        .bind(verify::token_hash(&live_id))
+        .bind(account)
+        .execute(&db.pool)
+        .await?;
+    let renamed = app
+        .oneshot(request(&format!("{guest_name}={live_id}"), &live_csrf)?)
+        .await?;
+    assert_eq!(renamed.status(), StatusCode::FORBIDDEN);
+    assert!(!renamed.headers().contains_key(header::SET_COOKIE));
+    db.close().await
+}
+
 #[derive(PartialEq)]
 enum SessionCase {
     SignedIn,

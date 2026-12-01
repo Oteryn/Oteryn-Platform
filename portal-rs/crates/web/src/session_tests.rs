@@ -8,6 +8,29 @@ use axum::{
 use tower::ServiceExt;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+#[test]
+fn session_cookie_names_are_validated_independently() -> TestResult {
+    let primary = "a".repeat(64);
+    let guest = "b".repeat(64);
+    let mut headers = HeaderMap::new();
+    headers.append(
+        header::COOKIE,
+        format!("{VERIFICATION_COOKIE_NAME}={guest}; {COOKIE_NAME}={primary}").parse()?,
+    );
+    assert_eq!(cookie_id(&headers, COOKIE_NAME)?, Some(primary.as_str()));
+    assert_eq!(
+        cookie_id(&headers, VERIFICATION_COOKIE_NAME)?,
+        Some(guest.as_str())
+    );
+    headers.append(
+        header::COOKIE,
+        format!("{VERIFICATION_COOKIE_NAME}={guest}").parse()?,
+    );
+    assert!(cookie_id(&headers, VERIFICATION_COOKIE_NAME).is_err());
+    assert_eq!(cookie_id(&headers, COOKIE_NAME)?, Some(primary.as_str()));
+    Ok(())
+}
+
 pub(crate) struct Database {
     pub(crate) pool: PgPool,
     admin: PgPool,

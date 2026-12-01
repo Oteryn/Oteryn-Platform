@@ -181,7 +181,7 @@ async fn verification(
             .get(REFERRAL)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        if !crate::session::logout_for_verification(&session, id)
+        if !crate::session::reset_for_verification(&session, id)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         {

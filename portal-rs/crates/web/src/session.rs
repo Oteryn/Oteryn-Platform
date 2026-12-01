@@ -19,6 +19,7 @@ use std::{
 use tokio::sync::Mutex;
 
 pub const COOKIE_NAME: &str = "__Host-oteryn_session";
+const VERIFICATION_COOKIE_NAME: &str = "__Host-oteryn_verified_guest";
 
 fn referral_activity_enabled() -> bool {
     std::env::var("PORTAL_REFERRALS_ENABLED").as_deref() == Ok("true")
@@ -153,14 +154,14 @@ impl BrowserSession {
             })),
         }
     }
-    async fn ensure(&self, inner: &mut Inner) -> Result<(), sqlx::Error> {
+    async fn ensure(&self, inner: &mut Inner, cookie_name: &str) -> Result<(), sqlx::Error> {
         if inner.record.is_some() {
             return Ok(());
         }
         let id = random_token()?;
         let csrf = random_token()?;
         let session_id = self.insert_anonymous(&self.pool, &id, &csrf, None).await?;
-        inner.cookie = Some(cookie(&id));
+        inner.cookie = Some(session_cookie(cookie_name, &id));
         inner.record = Some(Record {
             session_id,
             id,
@@ -196,7 +197,7 @@ impl BrowserSession {
     /// Creates an anonymous session only when a form or pending state needs one.
     pub async fn csrf_token(&self) -> Result<String, sqlx::Error> {
         let mut inner = self.inner.lock().await;
-        self.ensure(&mut inner).await?;
+        self.ensure(&mut inner, COOKIE_NAME).await?;
         inner
             .record
             .as_ref()
@@ -303,7 +304,7 @@ impl BrowserSession {
             return Err(sqlx::Error::Protocol("session value too large".into()));
         }
         let mut inner = self.inner.lock().await;
-        self.ensure(&mut inner).await?;
+        self.ensure(&mut inner, COOKIE_NAME).await?;
         let record = inner.record.as_ref().ok_or(sqlx::Error::RowNotFound)?;
         let result = sqlx::query("UPDATE web_sessions SET data=jsonb_set(data,ARRAY[$2],$3::text::jsonb), updated_at=now() WHERE id_hash=$1 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()")
             .bind(hash(&record.id)).bind(key.name).bind(value).execute(&self.pool).await?;
@@ -360,7 +361,7 @@ pub async fn rotate_in_transaction(
 }
 pub async fn apply_rotation(session: &BrowserSession, rotation: CommittedRotation) {
     let mut inner = session.inner.lock().await;
-    inner.cookie = Some(cookie(&rotation.id));
+    inner.cookie = Some(session_cookie(COOKIE_NAME, &rotation.id));
     inner.record = Some(Record {
         session_id: rotation.session_id,
         id: rotation.id,
@@ -379,9 +380,9 @@ impl BrowserSession {
             .map(|record| hash(&record.id))
     }
 }
-/// Reset only the browser token that authorized verification. A concurrent
-/// sign-in rotates that token, so its session and response cookie take precedence.
-pub(crate) async fn logout_for_verification(
+/// Reset only the browser token that authorized verification. The replacement is
+/// a guest cookie so it cannot overwrite a concurrent sign-in's session cookie.
+pub(crate) async fn reset_for_verification(
     session: &BrowserSession,
     verified_account: Uuid,
 ) -> Result<bool, sqlx::Error> {
@@ -412,6 +413,7 @@ pub(crate) async fn logout_for_verification(
         return Ok(false);
     }
     inner.record = None;
+    session.ensure(&mut inner, VERIFICATION_COOKIE_NAME).await?;
     Ok(true)
 }
 
@@ -423,9 +425,7 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
     ) {
         // Sign-in preserves the stable row ID. Revoke the token this request resolved.
         let previous = inner.record.take();
-        inner.cookie = Some(format!(
-            "{COOKIE_NAME}=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
-        ));
+        inner.cookie = Some(session_cookie(COOKIE_NAME, ""));
         let Some(previous) = previous else {
             return Ok(());
         };
@@ -449,7 +449,7 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
         }
         return Ok(());
     }
-    session.ensure(&mut inner).await?;
+    session.ensure(&mut inner, COOKIE_NAME).await?;
     let record = inner.record.as_ref().ok_or(sqlx::Error::RowNotFound)?;
     if matches!(change, PrivilegeChange::ResetAnonymous) && record.account_id.is_some() {
         return Err(sqlx::Error::RowNotFound);
@@ -519,7 +519,7 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
         return Err(sqlx::Error::RowNotFound);
     };
     tx.commit().await?;
-    inner.cookie = Some(cookie(&id));
+    inner.cookie = Some(session_cookie(COOKIE_NAME, &id));
     inner.record = Some(Record {
         session_id,
         id,
@@ -528,8 +528,9 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
     });
     Ok(())
 }
-fn cookie(id: &str) -> String {
-    format!("{COOKIE_NAME}={id}; Secure; HttpOnly; SameSite=Lax; Path=/")
+fn session_cookie(name: &str, id: &str) -> String {
+    let expiry = if id.is_empty() { "; Max-Age=0" } else { "" };
+    format!("{name}={id}; Secure; HttpOnly; SameSite=Lax; Path=/{expiry}")
 }
 
 #[derive(Clone, Debug)]
@@ -607,8 +608,13 @@ async fn with_session(
         csrf,
         pool: layer.pool,
     };
-    let stale_cookie_must_not_rotate =
-        !refresh && matches!(cookie_id(request.headers()), Ok(Some(_)));
+    let has_verification_cookie = matches!(
+        cookie_id(request.headers(), VERIFICATION_COOKIE_NAME),
+        Ok(Some(_))
+    );
+    let stale_cookie_must_not_rotate = !refresh
+        && (has_verification_cookie
+            || matches!(cookie_id(request.headers(), COOKIE_NAME), Ok(Some(_))));
     match run(&layer, &mut request, refresh).await {
         Ok(session) => {
             if stale_cookie_must_not_rotate && session.existing_csrf_token().await.is_none() {
@@ -627,6 +633,15 @@ async fn with_session(
                 && let Ok(value) = HeaderValue::from_str(&cookie)
             {
                 response.headers_mut().append(header::SET_COOKIE, value);
+                if has_verification_cookie
+                    && cookie
+                        .split_once('=')
+                        .is_some_and(|(name, _)| name == COOKIE_NAME)
+                    && let Ok(expired) =
+                        HeaderValue::from_str(&session_cookie(VERIFICATION_COOKIE_NAME, ""))
+                {
+                    response.headers_mut().append(header::SET_COOKIE, expired);
+                }
             }
             response
         }
@@ -654,49 +669,66 @@ async fn run(
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
     let session = BrowserSession::new(layer.pool.clone(), layer.config, ip, agent);
-    if let Some(id) = cookie_id(request.headers())? {
-        let row: Option<(Uuid, String, Option<Uuid>)> = if refresh {
-            sqlx::query_as(
-                "UPDATE web_sessions SET last_seen_at=now(), updated_at=now(),
-                idle_expires_at=LEAST(absolute_expires_at,now()+make_interval(secs=>$2))
-             WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
-                AND absolute_expires_at>clock_timestamp()
-             RETURNING session_id,csrf_token,account_id",
-            )
-            .bind(hash(id))
-            .bind(f64::from(layer.config.idle_seconds))
-            .fetch_optional(&layer.pool)
-            .await?
-        } else {
-            sqlx::query_as(
-                "SELECT session_id,csrf_token,account_id FROM web_sessions
-                 WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
-                 AND absolute_expires_at>clock_timestamp()",
-            )
-            .bind(hash(id))
-            .fetch_optional(&layer.pool)
-            .await?
-        };
-        if let Some((session_id, csrf, account_id)) = row {
-            session.inner.lock().await.record = Some(Record {
-                session_id,
-                id: id.into(),
-                csrf,
-                account_id,
-            });
-        }
+    if let Some(id) = cookie_id(request.headers(), COOKIE_NAME)?
+        && let Some(record) = load_record(layer, id, refresh, false).await?
+    {
+        session.inner.lock().await.record = Some(record);
+    } else if let Some(id) = cookie_id(request.headers(), VERIFICATION_COOKIE_NAME)? {
+        // A live primary session always wins, including a pending MFA challenge.
+        session.inner.lock().await.record = load_record(layer, id, refresh, true).await?;
     }
     Ok(session)
 }
 
-fn cookie_id(headers: &HeaderMap) -> Result<Option<&str>, sqlx::Error> {
+async fn load_record(
+    layer: &SessionLayer,
+    id: &str,
+    refresh: bool,
+    guest_only: bool,
+) -> Result<Option<Record>, sqlx::Error> {
+    let row: Option<(Uuid, String, Option<Uuid>)> = if refresh {
+        sqlx::query_as(
+            "UPDATE web_sessions SET last_seen_at=now(), updated_at=now(),
+                idle_expires_at=LEAST(absolute_expires_at,now()+make_interval(secs=>$2))
+             WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
+                AND absolute_expires_at>clock_timestamp() AND (NOT $3 OR account_id IS NULL)
+             RETURNING session_id,csrf_token,account_id",
+        )
+        .bind(hash(id))
+        .bind(f64::from(layer.config.idle_seconds))
+        .bind(guest_only)
+        .fetch_optional(&layer.pool)
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT session_id,csrf_token,account_id FROM web_sessions
+             WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
+                AND absolute_expires_at>clock_timestamp() AND (NOT $2 OR account_id IS NULL)",
+        )
+        .bind(hash(id))
+        .bind(guest_only)
+        .fetch_optional(&layer.pool)
+        .await?
+    };
+    Ok(row.map(|(session_id, csrf, account_id)| Record {
+        session_id,
+        id: id.into(),
+        csrf,
+        account_id,
+    }))
+}
+
+fn cookie_id<'a>(
+    headers: &'a HeaderMap,
+    cookie_name: &str,
+) -> Result<Option<&'a str>, sqlx::Error> {
     let mut identifiers = headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .filter_map(|v| v.trim().split_once('='))
-        .filter(|(name, _)| *name == COOKIE_NAME)
+        .filter(|(name, _)| *name == cookie_name)
         .map(|(_, value)| value);
     let id = identifiers.next();
     if id.is_some_and(|id| !valid_id(id)) || identifiers.next().is_some() {
@@ -727,7 +759,7 @@ async fn read_signed_in(
         .copied()
         .unwrap_or(layer.config)
         .validate()?;
-    let Some(id) = cookie_id(request.headers())? else {
+    let Some(id) = cookie_id(request.headers(), COOKIE_NAME)? else {
         return Ok(None);
     };
     let row: Option<(Uuid, String)> = sqlx::query_as(
