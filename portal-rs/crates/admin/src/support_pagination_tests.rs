@@ -58,13 +58,43 @@ impl Backend for Queue {
     }
     async fn apply(
         &self,
-        _: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         _: crate::rbac::CheckContext,
-        _: Uuid,
-        _: i64,
-        _: &Command,
+        id: Uuid,
+        version: i64,
+        command: &Command,
     ) -> Result<(serde_json::Value, serde_json::Value), Error> {
-        Err(Error::Unavailable)
+        let Command::Appeal {
+            appeal_status,
+            appeal_outcome,
+        } = command
+        else {
+            return Err(Error::Unavailable);
+        };
+        let record = self.load(Area::Enforcement, id, None).await?;
+        let current = record.appeal_status.as_deref().ok_or(Error::Conflict)?;
+        if version != record.version {
+            return Err(Error::Conflict);
+        }
+        command.transition(current)?;
+        let updated = sqlx::query(
+            "UPDATE support_appeal_workflows SET status=$2,outcome=NULLIF($3,''),version=version+1
+             WHERE sanction_id=$1 AND status=$4",
+        )
+        .bind(id)
+        .bind(appeal_status)
+        .bind(appeal_outcome)
+        .bind(current)
+        .execute(&mut **tx)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+        if updated.rows_affected() != 1 {
+            return Err(Error::Conflict);
+        }
+        Ok((
+            serde_json::json!({"appeal_status": current}),
+            serde_json::json!({"appeal_status": appeal_status}),
+        ))
     }
 }
 #[tokio::test]
@@ -208,11 +238,15 @@ async fn postgres_staff_appeal_queue_pages_only_open_owned_workflows()
         .execute(&pool)
         .await?;
     }
-    let (appeal_id, title) = rows
+    let reviewing = rows
         .iter()
         .find(|(_, title)| title == "Appeal 31")
         .ok_or("missing reviewing appeal")?;
-    let make_app = |actor| {
+    let requested = rows
+        .iter()
+        .find(|(_, title)| title == "Appeal 1")
+        .ok_or("missing requested appeal")?;
+    let make_app = |actor, (id, title): &(Uuid, String), appeal_status: &str| {
         router(
             pool.clone(),
             PanelConfig {
@@ -222,11 +256,11 @@ async fn postgres_staff_appeal_queue_pages_only_open_owned_workflows()
             Staff(actor, pool.clone()),
             Active,
             Queue(Some(Record {
-                id: *appeal_id,
+                id: *id,
                 version: 4,
                 title: title.clone(),
                 status: "active".into(),
-                appeal_status: Some("reviewing".into()),
+                appeal_status: Some(appeal_status.into()),
                 messages: vec![],
                 next_message: None,
                 forum_post: None,
@@ -242,7 +276,7 @@ async fn postgres_staff_appeal_queue_pages_only_open_owned_workflows()
     };
     let path = "/admin/moderation/enforcement/appeals";
     let results = async {
-        let app = make_app(staff);
+        let app = make_app(staff, reviewing, "reviewing");
         let list = app
             .clone()
             .oneshot(get("/admin/moderation/enforcement")?)
@@ -287,6 +321,7 @@ async fn postgres_staff_appeal_queue_pages_only_open_owned_workflows()
         assert!(second.contains("Appeal under review"));
         assert!(!second.contains("?page=3"));
 
+        let appeal_id = reviewing.0;
         let detail = app
             .clone()
             .oneshot(get(&format!("/admin/moderation/enforcement/{appeal_id}"))?)
@@ -304,8 +339,18 @@ async fn postgres_staff_appeal_queue_pages_only_open_owned_workflows()
             .oneshot(get("/admin/moderation/enforcement/appeals?page=10001")?)
             .await?;
         assert_eq!(beyond.status(), StatusCode::UNPROCESSABLE_ENTITY);
-        let refused = make_app(visitor).oneshot(get(path)?).await?;
+        let refused = make_app(visitor, reviewing, "reviewing")
+            .oneshot(get(path)?)
+            .await?;
         assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        browser_takes_appeal_under_review(
+            &pool,
+            make_app(staff, requested, "requested"),
+            staff,
+            requested.0,
+        )
+        .await?;
+        assert!(detail.contains("<option value=\"reviewing\">Under review</option>"));
         Ok::<_, Box<dyn std::error::Error>>(())
     }
     .await;
@@ -314,4 +359,81 @@ async fn postgres_staff_appeal_queue_pages_only_open_owned_workflows()
         .execute(&root)
         .await?;
     results
+}
+
+async fn browser_takes_appeal_under_review(
+    pool: &PgPool,
+    app: Router,
+    staff: Uuid,
+    appeal_id: Uuid,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let (_, cookie) = crate::test_staff::proof_with_cookie(pool, staff).await?;
+    let path = format!("/admin/moderation/enforcement/{appeal_id}");
+    let page = app
+        .clone()
+        .oneshot(
+            Request::get(&path)
+                .header("host", "staff.test")
+                .header("accept-language", "en")
+                .header("cookie", &cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(page.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(page.into_body(), 100_000).await?;
+    let (_, form) = std::str::from_utf8(&body)?
+        .split("</form>")
+        .find(|form| form.contains("name=\"action\" value=\"appeal\""))
+        .and_then(|form| form.rsplit_once("<form "))
+        .ok_or("missing appeal form")?;
+    assert!(form.contains("<option value=\"reviewing\">Under review</option>"));
+    assert!(form.contains("name=\"appeal_outcome\""));
+    let field = |name: &str| {
+        form.split_once(&format!("name=\"{name}\" value=\""))
+            .and_then(|(_, value)| value.split_once('"'))
+            .map(|(value, _)| value)
+            .ok_or("missing appeal form field")
+    };
+    let csrf = field("_csrf")?;
+    let version = field("lock_version")?;
+    let post = |csrf: &str, status: &str| {
+        Request::post(&path)
+            .header("host", "staff.test")
+            .header("origin", "https://staff.test")
+            .header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "_csrf={csrf}&lock_version={version}&action=appeal&appeal_status={status}&appeal_outcome="
+            )))
+    };
+    for (token, status, expected) in [
+        ("bad-token", "reviewing", StatusCode::FORBIDDEN),
+        (csrf, "requested", StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        let refused = app.clone().oneshot(post(token, status)?).await?;
+        assert_eq!(refused.status(), expected);
+    }
+    let response = app.oneshot(post(csrf, "reviewing")?).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()["location"], path);
+    let workflow: (String, Option<String>, i64) = sqlx::query_as(
+        "SELECT status,outcome,version FROM support_appeal_workflows WHERE sanction_id=$1",
+    )
+    .bind(appeal_id)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(workflow, ("reviewing".into(), None, 2));
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log
+         WHERE actor=$1 AND target=$2 AND action='support.enforcement_appeal_updated'",
+    )
+    .bind(staff)
+    .bind(appeal_id.to_string())
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(audit_count, 1);
+    Ok(())
 }
