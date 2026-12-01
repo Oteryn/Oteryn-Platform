@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { inventoryDigest, ledgerInventory, validateCapture } from './capture.mjs';
 
 const inventory = ledgerInventory();
 const forms = JSON.parse(readFileSync(new URL('./forms.json', import.meta.url)));
@@ -9,13 +10,23 @@ const hitDirectory = process.env.PORTAL_E2E_LEDGER_HITS ??
   fileURLToPath(new URL('../test-results/ledger/', import.meta.url));
 const reportDirectory = process.env.PORTAL_E2E_LEDGER_REPORT_DIR ??
   fileURLToPath(new URL('./', import.meta.url));
-const refusals = new Set([400, 401, 403, 404, 422]);
+const selectedClientErrors = new Set([400, 401, 403, 404, 422]);
 const rows = new Map();
 const ids = new Set();
 const key = (...parts) => JSON.stringify(parts);
 
 const evidenceRules = 3;
-const results = JSON.parse(readFileSync(join(resultsDirectory, 'results.json')));
+const resultsFile = process.env.PLAYWRIGHT_JSON_OUTPUT_FILE ||
+  fileURLToPath(new URL('../test-results/results.json', import.meta.url));
+let results;
+try {
+  results = JSON.parse(readFileSync(resultsFile, 'utf8'));
+} catch (error) {
+  if (error.code === 'ENOENT') {
+    throw new Error(`No Playwright JSON results at ${resultsFile}. Rerun Playwright.`);
+  }
+  throw error;
+}
 const capture = validateCapture(results.config.metadata?.ledger);
 if (capture.inventory !== inventoryDigest()) {
   throw new Error('The route and form inventory does not match the Playwright capture.');
