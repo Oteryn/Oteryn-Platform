@@ -467,7 +467,7 @@ impl Store {
     }
     pub async fn ingest(&self, r: Record, time: TrustedTime) -> Result<Vec<u8>> {
         let r = if r.progress {
-            playerdata::progress(&r.bytes)?
+            playerdata::progress_for_fenced_replay(&r.bytes)?
         } else {
             playerdata::items(&r.bytes)?
         };
@@ -516,12 +516,20 @@ impl Store {
         let c = stream(&mut tx, &r.scope, r.progress).await?;
         let digest = hash(&r.bytes);
         let existing=sqlx::query("SELECT stream_key,source_revision::text,digest,kind,record_id,authority,(payload IS NULL OR expires_ms <= $6) AS expired FROM pd_records WHERE (stream_key=$1 AND source_revision=$2::numeric) OR (authority=$3 AND recovery_generation=$4 AND record_id=$5)").bind(&key).bind(r.revision.to_string()).bind(&r.scope.authority).bind(if r.progress{""}else{&r.scope.recovery}).bind(&r.id).bind(now as i64).fetch_all(&mut *tx).await?;
+        let exact_replay = if let [row] = existing.as_slice() {
+            row.try_get::<String, _>("stream_key")? == key
+                && decimal_row(row, "source_revision")? == r.revision
+                && row.try_get::<Vec<u8>, _>("digest")? == digest
+        } else {
+            false
+        };
+        if !exact_replay {
+            // Older codecs accepted generic keys on achievement removals.
+            // Only the exact durable binding can bypass today's key rule.
+            playerdata::validate_progress_remove_key(&r)?;
+        }
         if !existing.is_empty() {
-            if existing.len() != 1
-                || existing[0].try_get::<String, _>("stream_key")? != key
-                || decimal_row(&existing[0], "source_revision")? != r.revision
-                || existing[0].try_get::<Vec<u8>, _>("digest")? != digest
-            {
+            if !exact_replay {
                 sqlx::query("INSERT INTO pd_conflicts(reference,reason,expires_ms) VALUES($1,'IMMUTABLE_BINDING',$2) ON CONFLICT DO NOTHING")
                     .bind(&digest).bind(now.saturating_add(7*86400000) as i64).execute(&mut *tx).await?;
                 // One durable operator alarm per accepted binding per UTC week.

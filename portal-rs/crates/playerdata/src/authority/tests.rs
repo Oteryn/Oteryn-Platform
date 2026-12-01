@@ -371,6 +371,215 @@ async fn postgres_owner_is_admitted_replay_is_idempotent_and_conflict_is_409() {
     db.close().await;
 }
 
+#[derive(Debug)]
+struct AcceptedAchievementCatalog;
+
+impl Authority for AcceptedAchievementCatalog {
+    fn acquire<'a>(&'a self, _: &'a Scope) -> LeaseFuture<'a> {
+        Box::pin(async { Ok(Box::new(Self) as Box<dyn Lease>) })
+    }
+}
+
+impl Lease for AcceptedAchievementCatalog {
+    fn fence<'a>(&'a self, tx: &'a mut PgConnection, scope: &'a Scope) -> FenceFuture<'a> {
+        DbLease.fence(tx, scope)
+    }
+
+    fn validate(&self, record: &Record) -> Result<()> {
+        if record.scope.family == "achievement" && record.kind == "REMOVE" {
+            Ok(())
+        } else {
+            DbLease.validate(record)
+        }
+    }
+}
+
+fn achievement_app(db: &Db, on: bool) -> Router {
+    let mut settings = settings(on);
+    settings.families.insert("achievement".into());
+    crate::journal::router(
+        db.pool.clone(),
+        Arc::new(AcceptedAchievementCatalog),
+        Arc::new(FixedClock(PROGRESS_NOW)),
+        &settings,
+        identities(),
+    )
+}
+
+fn achievement_remove(account_scope: bool) -> String {
+    let mut body = progress("record-stamina.valid.json")
+        .replace(r#""family":"stamina""#, r#""family":"achievement""#)
+        .replace(
+            r#""entity_key":"stamina""#,
+            r#""entity_key":"oteryn:achievement/example""#,
+        )
+        .replace(r#""record_kind":"UPSERT""#, r#""record_kind":"REMOVE""#);
+    let payload = body.find(r#""payload":"#).unwrap();
+    body.replace_range(payload.., r#""payload":null}"#);
+    if account_scope {
+        for (key, value) in [
+            ("character_id", CHARACTER),
+            ("world_id", WORLD),
+            ("character_revision", "9"),
+            ("projection_revision", "12"),
+        ] {
+            body = body.replace(
+                &format!(r#""{key}":"{value}""#),
+                &format!(r#""{key}":null"#),
+            );
+        }
+    }
+    body
+}
+
+async fn legacy_achievement_binding(db: &Db, current: &str) -> String {
+    let legacy = current.replace("oteryn:achievement/example", "example");
+    // Recreate the durable binding the old codec wrote. The canonical request
+    // is retained only by the producer, including for a content-free refusal.
+    db.exec(
+        "UPDATE pd_records SET digest=sha256(convert_to($1,'UTF8')),
+         entity_key=CASE WHEN kind='REMOVE' THEN 'example' ELSE entity_key END",
+        &[&legacy],
+    )
+    .await;
+    legacy
+}
+
+#[tokio::test]
+async fn postgres_legacy_account_achievement_remove_replays_concurrently_after_restart() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Db::open().await else { return };
+    seller(&db).await;
+    let current = achievement_remove(true);
+    let legacy = current.replace("oteryn:achievement/example", "example");
+    let app = achievement_app(&db, true);
+    assert_eq!(record(&app, &legacy).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(db.count("SELECT count(*) FROM pd_streams").await, 0);
+    let accepted = (StatusCode::OK, progress("response-accepted.valid.json"));
+    assert_eq!(record(&app, &current).await, accepted);
+    let legacy = legacy_achievement_binding(&db, &current).await;
+    drop(app);
+
+    let restarted = achievement_app(&db, true);
+    let worker = achievement_app(&db, true);
+    let (first, second) = tokio::join!(record(&restarted, &legacy), record(&worker, &legacy));
+    assert_eq!(first, accepted);
+    assert_eq!(second, accepted);
+    let changed_legacy = legacy.replace(r#""entity_key":"example""#, r#""entity_key":"other""#);
+    assert_eq!(
+        record(&restarted, &changed_legacy).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(record(&restarted, &current).await.0, StatusCode::CONFLICT);
+    let next = legacy
+        .replace(r#""source_revision":"1""#, r#""source_revision":"2""#)
+        .replace("805b-3b1122334403", "805b-3b11223344b3");
+    assert_eq!(record(&restarted, &next).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(db.count("SELECT count(*) FROM pd_records").await, 1);
+    assert_eq!(
+        db.count("SELECT applied_through::bigint FROM pd_streams")
+            .await,
+        1
+    );
+    assert_eq!(db.count("SELECT count(*) FROM pd_conflicts").await, 1);
+    assert_eq!(
+        record(
+            &restarted,
+            &next.replace(
+                r#""entity_key":"example""#,
+                r#""entity_key":"oteryn:achievement/example""#
+            )
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_legacy_character_achievement_remove_replays_after_expiry_with_fences() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Db::open().await else { return };
+    seller(&db).await;
+    let current = achievement_remove(false);
+    let app = achievement_app(&db, true);
+    let accepted = record(&app, &current).await;
+    assert_eq!(
+        accepted,
+        (StatusCode::OK, progress("response-accepted.valid.json"))
+    );
+    let legacy = legacy_achievement_binding(&db, &current).await;
+    db.exec("UPDATE pd_records SET expires_ms=1", &[]).await;
+    crate::retention::Retention(db.pool.clone())
+        .expire_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        db.count("SELECT count(*) FROM pd_records WHERE entity_key='' AND character_id IS NULL AND payload IS NULL AND occurred_ms=0").await,
+        1
+    );
+    assert_eq!(
+        record(&achievement_app(&db, false), &legacy).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        post(&app, ITEMS_SAN, http::PROGRESS_RECORD_PATH, &legacy)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(record(&app, &legacy).await, accepted);
+    let wrong_owner = legacy.replace(SELLER, BUYER);
+    assert_eq!(record(&app, &wrong_owner).await.0, StatusCode::CONFLICT);
+
+    db.exec("INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation,acknowledged_at) VALUES(gen_random_uuid(),'{}','00000000000000000004',now())",&[]).await;
+    assert_eq!(record(&app, &legacy).await.0, StatusCode::CONFLICT);
+    assert_eq!(db.count("SELECT count(*) FROM pd_records").await, 1);
+    assert_eq!(
+        db.count("SELECT recovery_high_water::bigint FROM pd_streams")
+            .await,
+        3
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_legacy_achievement_remove_replays_terminal_refusal() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Db::open().await else { return };
+    seller(&db).await;
+    db.exec("INSERT INTO character_service_states(account_id,character_id,epoch,revision,character_revision,snapshot_json) VALUES($1::uuid,$2::uuid,1,1,'10','{\"lifecycle\":\"DELETED\"}')", &[SELLER, CHARACTER]).await;
+    db.exec(
+        "DELETE FROM account_characters WHERE character_id=$1::uuid",
+        &[CHARACTER],
+    )
+    .await;
+    let app = achievement_app(&db, true);
+    let current = achievement_remove(false);
+    let refused = (
+        StatusCode::OK,
+        progress("response-character-scope-deleted.json"),
+    );
+    assert_eq!(record(&app, &current).await, refused);
+    let legacy = legacy_achievement_binding(&db, &current).await;
+    assert_eq!(record(&app, &legacy).await, refused);
+    let legacy_next = legacy
+        .replace(r#""source_revision":"1""#, r#""source_revision":"2""#)
+        .replace("805b-3b1122334403", "805b-3b11223344b3");
+    assert_eq!(record(&app, &legacy_next).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        db.count("SELECT count(*) FROM pd_records WHERE kind='CHARACTER_SCOPE_DELETED' AND entity_key='' AND payload IS NULL").await,
+        1
+    );
+    assert_eq!(
+        db.count("SELECT stored_through::bigint FROM pd_streams")
+            .await,
+        1
+    );
+    db.close().await;
+}
+
 #[tokio::test]
 async fn postgres_wrong_owner_unproven_owner_and_closed_account_are_refused() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
