@@ -173,6 +173,22 @@ impl Backend for StaffSupport {
             .map(|issuer| issuer as &dyn GameSanctionIssuer)
     }
 
+    fn game_appeal_profile_enabled(
+        &self,
+        profile: oteryn_admin::support::EnforcementProfile,
+    ) -> bool {
+        use crate::sanctions::enforcement::Profile;
+        let profile = match profile {
+            oteryn_admin::support::EnforcementProfile::Mute => Profile::Mute,
+            oteryn_admin::support::EnforcementProfile::Jail => Profile::Jail,
+        };
+        self.sanctions.staff_game_profile_enabled(profile)
+            && self
+                .issuer
+                .as_ref()
+                .is_none_or(|issuer| issuer.profiles.enabled(profile))
+    }
+
     async fn prepare(
         &self,
         tx: &mut Transaction<'_, Postgres>,

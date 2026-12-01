@@ -77,6 +77,10 @@ impl Service {
         self
     }
 
+    pub(crate) fn staff_game_profile_enabled(&self, profile: enforcement::Profile) -> bool {
+        self.staff_enforcement.reader_enabled && self.staff_enforcement.profiles.enabled(profile)
+    }
+
     fn staff_input(&self, context: CheckContext, request: Uuid) -> Result<(), Error> {
         if !self.features.sanctions {
             return Err(Error::Disabled);
@@ -1095,7 +1099,7 @@ impl Service {
         use enforcement::Intent;
         let profile = decision.profile()?;
         let settings = self.staff_enforcement;
-        if !settings.reader_enabled || !settings.profiles.enabled(profile) {
+        if !self.staff_game_profile_enabled(profile) {
             return Err(StaffError::Unavailable);
         }
         let operation_id = Uuid::now_v7();

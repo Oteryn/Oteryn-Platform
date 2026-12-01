@@ -542,6 +542,11 @@ pub trait Backend: Clone + Send + Sync + 'static {
         None
     }
 
+    /// Whether a console-managed appeal may request a Game revocation for this profile.
+    fn game_appeal_profile_enabled(&self, _profile: EnforcementProfile) -> bool {
+        false
+    }
+
     /// Acquire domain account locks before the RBAC fence and its actor SHARE lock.
     /// For game issuance the ID is a submission key, and the command names the target.
     fn prepare(

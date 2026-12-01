@@ -11,6 +11,15 @@ pub(crate) async fn verify(
     code: &str,
 ) -> Result<(), Refusal> {
     let mfa = Mfa::configured(pool.clone()).map_err(|_| Refusal::Unavailable)?;
+    verify_with_mfa(pool, mfa, session, code).await
+}
+
+pub(crate) async fn verify_with_mfa(
+    pool: &PgPool,
+    mfa: Mfa,
+    session: &BrowserSession,
+    code: &str,
+) -> Result<(), Refusal> {
     Controls::new(
         pool.clone(),
         SessionAuthority {

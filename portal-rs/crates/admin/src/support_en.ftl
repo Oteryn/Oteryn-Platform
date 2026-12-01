@@ -114,3 +114,9 @@ moderator_reason = Private reason
 
 enforcement-profile = Character restriction
 game-request = Latest Game request
+appeal-step-up-required = Confirm with a fresh TOTP code to accept this Game sanction appeal.
+appeal-totp-code = Fresh TOTP code
+appeal-confirm-totp = Confirm TOTP code
+appeal-totp-refused = The code was refused. Try a fresh TOTP code.
+appeal-totp-rate-limited = Too many attempts. Try again in one minute.
+appeal-back = Return to the appeal

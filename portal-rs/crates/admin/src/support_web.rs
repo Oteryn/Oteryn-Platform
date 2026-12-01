@@ -1,15 +1,21 @@
 //! Guarded SSR support routes composed with an authoritative support domain adapter.
 use super::*;
 use crate::console::enforcement::{Language as GameLanguage, StateLabel};
+use crate::control::controls::{Refusal, http::enforcement_step_up};
+use crate::rbac::GamePermissionFlags;
 use crate::web::{self, PanelConfig, StaffSession};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
-    extract::{FromRequest, Path, Query, Request, State, rejection::QueryRejection},
+    extract::{
+        DefaultBodyLimit, FromRequest, Path, Query, Request, State,
+        rejection::{FormRejection, QueryRejection},
+    },
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Redirect, Response},
-    routing::get,
+    routing::{get, post},
 };
+use oteryn_identity::mfa::Mfa;
 use oteryn_web::session::{BrowserSession, SessionMutationDeadline, with_post_deadline};
 use std::sync::Arc;
 
@@ -18,6 +24,7 @@ struct Panel<A, B> {
     auth: Authorizer<A>,
     backend: B,
     game_enforcement: bool,
+    appeal_mfa: Option<Mfa>,
 }
 impl<A, B: Backend> Panel<A, B> {
     fn game_profiles(&self) -> &[GameSanctionProfile] {
@@ -38,6 +45,7 @@ pub fn game_sanction_confirmation_path(lang: &str) -> String {
     format!("/{lang}/admin/moderation/enforcement/confirm")
 }
 
+const APPEAL_STEP_UP: &str = "/appeal-step-up";
 const APPEALS_PATH: &str = "/admin/moderation/enforcement/appeals";
 const CHARACTER_ENFORCEMENT_FLAG: &str = "PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED";
 
@@ -54,6 +62,8 @@ struct RecordView {
     character_enabled: bool,
     can_verify: bool,
     can_link: bool,
+    can_accept_appeal: bool,
+    appeal_step_up: bool,
     character: Option<CharacterEnforcement>,
 }
 
@@ -100,6 +110,7 @@ pub fn configured_router_from<B: Backend>(
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Router, Box<dyn std::error::Error>> {
     let mut routes = Router::new();
+    let game_enforcement = lookup("PORTAL_GAME_ENFORCEMENT_ENABLED").as_deref() == Some("true");
     let character_enabled = lookup(CHARACTER_ENFORCEMENT_FLAG).as_deref() == Some("true");
     for area in [Area::Tickets, Area::Reports, Area::Enforcement] {
         // Fence disabled surfaces before staff authorization and form extraction.
@@ -115,9 +126,16 @@ pub fn configured_router_from<B: Backend>(
             auth: Authorizer::new(
                 pool.clone(),
                 web::PortalIdentity::configured_from(pool.clone(), lookup),
-            ),
+            )
+            .with_game_flags(GamePermissionFlags {
+                enabled: game_enforcement,
+                deploy: false,
+            }),
             backend: backend.clone(),
-            game_enforcement: lookup("PORTAL_GAME_ENFORCEMENT_ENABLED").as_deref() == Some("true"),
+            game_enforcement,
+            appeal_mfa: (area == Area::Enforcement && game_enforcement)
+                .then(|| Mfa::configured_from(pool.clone(), lookup).ok())
+                .flatten(),
         });
         routes = routes.merge(web::configured_guard_any_from(
             area_routes(area, state, character_enabled),
@@ -140,10 +158,18 @@ pub fn router<I: StaffSession, A: AccountStateReader + Clone + 'static, B: Backe
     for area in [Area::Tickets, Area::Reports, Area::Enforcement] {
         let state = Arc::new(Panel {
             pool: pool.clone(),
-            auth: Authorizer::new(pool.clone(), accounts.clone()),
+            auth: Authorizer::new(pool.clone(), accounts.clone()).with_game_flags(
+                GamePermissionFlags {
+                    enabled: true,
+                    deploy: false,
+                },
+            ),
             backend: backend.clone(),
             // The injected issuer supplies the configured profiles for this constructor.
             game_enforcement: true,
+            appeal_mfa: (area == Area::Enforcement)
+                .then(|| Mfa::configured(pool.clone()).ok())
+                .flatten(),
         });
         routes = routes.merge(web::guarded_any(
             area_routes(area, state, false),
@@ -169,7 +195,10 @@ pub fn with_browser_deadline(app: Router) -> Router {
     with_post_deadline(app, |path| {
         path.strip_prefix(base(Area::Enforcement))
             .and_then(|tail| tail.strip_prefix('/'))
-            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+            .is_some_and(|tail| {
+                let id = tail.strip_suffix(APPEAL_STEP_UP).unwrap_or(tail);
+                !id.is_empty() && !id.contains('/')
+            })
     })
 }
 
@@ -183,6 +212,14 @@ fn area_routes<A: AccountStateReader + 'static, B: Backend>(
         routes
             .route(CREATE_PATH, get(create_page::<A, B>))
             .route(APPEALS_PATH, get(appeal_queue::<A, B>))
+    } else {
+        routes
+    };
+    let routes = if area == Area::Enforcement && state.appeal_mfa.is_some() {
+        routes.route(
+            &format!("{}/{{id}}{APPEAL_STEP_UP}", base(area)),
+            post(appeal_step_up::<A, B>).layer(DefaultBodyLimit::max(4096)),
+        )
     } else {
         routes
     };
@@ -538,6 +575,124 @@ async fn appeal_queue<A: AccountStateReader, B: Backend>(
     }
 }
 
+fn open_appeal(record: &Record) -> bool {
+    record.status != "pending"
+        && matches!(
+            record.appeal_status.as_deref(),
+            Some("requested" | "reviewing")
+        )
+}
+
+async fn game_appeal_authorized<A: AccountStateReader, B: Backend>(
+    panel: &Panel<A, B>,
+    context: CheckContext,
+) -> Result<(), Error> {
+    for permission in [
+        Permission::GameSanctionRead,
+        Permission::GameSanctionEnforce,
+    ] {
+        panel
+            .auth
+            .check(context, permission)
+            .await
+            .map_err(authorization_error)?;
+    }
+    Ok(())
+}
+
+fn appeal_detail(id: Uuid) -> String {
+    format!("{}/{id}", base(Area::Enforcement))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppealStepUp {
+    _csrf: String,
+    code: String,
+}
+
+fn appeal_step_up_form(lang: &str, id: Uuid, csrf: &str) -> String {
+    let path = appeal_detail(id);
+    format!(
+        r#"<form class="op-stack" method="post" action="{path}{APPEAL_STEP_UP}">
+        <input type="hidden" name="_csrf" value="{}">
+        <p>{}</p>
+        <label for="appeal-code">{}</label>
+        <input class="op-input" id="appeal-code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{{6}}" required>
+        <button class="op-button" type="submit">{}</button>
+        </form>"#,
+        escape(csrf),
+        text(lang, "appeal-step-up-required"),
+        text(lang, "appeal-totp-code"),
+        text(lang, "appeal-confirm-totp"),
+    )
+}
+
+async fn appeal_step_up<A: AccountStateReader, B: Backend>(
+    State(panel): State<Arc<Panel<A, B>>>,
+    Extension(context): Extension<CheckContext>,
+    Extension(session): Extension<BrowserSession>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    form: Result<Form<AppealStepUp>, FormRejection>,
+) -> Response {
+    let lang = language(&headers);
+    let Some(mfa) = panel.appeal_mfa.as_ref() else {
+        return status(Error::NotFound, lang);
+    };
+    if id.is_nil() {
+        return status(Error::Invalid, lang);
+    }
+    if let Err(error) = game_appeal_authorized(&panel, context).await {
+        return status(error, lang);
+    }
+    let (record, character) = match panel.backend.load_enforcement(id, None).await {
+        Ok(record) => record,
+        Err(error) => return status(error, lang),
+    };
+    if record.id != id
+        || !open_appeal(&record)
+        || !character.is_some_and(|character| {
+            character.managed_by_console
+                && panel.backend.game_appeal_profile_enabled(character.profile)
+        })
+    {
+        return status(Error::NotFound, lang);
+    }
+
+    let confirmation = match form {
+        Ok(Form(input)) => {
+            enforcement_step_up::verify_with_mfa(&panel.pool, mfa.clone(), &session, &input.code)
+                .await
+        }
+        Err(_) => Err(Refusal::InvalidInput),
+    };
+    let (code, message) = match confirmation {
+        Ok(()) => return Redirect::to(&appeal_detail(id)).into_response(),
+        Err(Refusal::Denied) => (StatusCode::FORBIDDEN, "appeal-totp-refused"),
+        Err(Refusal::InvalidInput) => (StatusCode::UNPROCESSABLE_ENTITY, "error-invalid"),
+        Err(Refusal::RateLimited) => (StatusCode::TOO_MANY_REQUESTS, "appeal-totp-rate-limited"),
+        Err(_) => return status(Error::Unavailable, lang),
+    };
+    let Ok(csrf) = session.csrf_token().await else {
+        return status(Error::Unavailable, lang);
+    };
+    (
+        code,
+        shell(
+            lang,
+            format!(
+                r#"<p role="alert">{}</p>{}<p><a href="{}">{}</a></p>"#,
+                text(lang, message),
+                appeal_step_up_form(lang, id, &csrf),
+                appeal_detail(id),
+                text(lang, "appeal-back"),
+            ),
+        ),
+    )
+        .into_response()
+}
+
 async fn show<A: AccountStateReader, B: Backend>(
     State(s): State<Arc<Panel<A, B>>>,
     Extension(session): Extension<BrowserSession>,
@@ -609,6 +764,34 @@ async fn show<A: AccountStateReader, B: Backend>(
             .check(context, Permission::ManageSupportEnforcement)
             .await
             .is_ok();
+    let game_appeal = character
+        .as_ref()
+        .filter(|character| character.managed_by_console);
+    let (can_accept_appeal, appeal_step_up) = match game_appeal {
+        _ if !open_appeal(&record) => (false, false),
+        None => (true, false),
+        Some(character)
+            if s.appeal_mfa.is_some()
+                && s.backend.game_appeal_profile_enabled(character.profile) =>
+        {
+            match game_appeal_authorized(&s, context).await {
+                Ok(()) => {
+                    let Ok(mut connection) = s.pool.acquire().await else {
+                        return status(Error::Unavailable, lang);
+                    };
+                    match enforcement_step_up::confirmed(&mut connection, &session, context.account)
+                        .await
+                    {
+                        Ok(current) => (current, !current),
+                        Err(_) => return status(Error::Unavailable, lang),
+                    }
+                }
+                Err(Error::Denied) => (false, false),
+                Err(error) => return status(error, lang),
+            }
+        }
+        Some(_) => (false, false),
+    };
     render_record(
         area,
         record,
@@ -620,6 +803,8 @@ async fn show<A: AccountStateReader, B: Backend>(
             character_enabled,
             can_verify,
             can_link,
+            can_accept_appeal,
+            appeal_step_up,
             character,
             ..Default::default()
         },
@@ -677,6 +862,8 @@ async fn render_record(
         character_enabled,
         can_verify,
         can_link,
+        can_accept_appeal,
+        appeal_step_up,
         character,
     } = view;
     let lang = language(&headers);
@@ -841,12 +1028,7 @@ async fn render_record(
             {
                 actions.push(("character_sanction", CHARACTER_SANCTION_FIELDS));
             }
-            if record.status != "pending"
-                && record
-                    .appeal_status
-                    .as_deref()
-                    .is_some_and(|status| matches!(status, "requested" | "reviewing"))
-            {
+            if open_appeal(&record) {
                 actions.push(("appeal", &["appeal_status", "appeal_outcome"]));
             }
             actions
@@ -865,6 +1047,9 @@ async fn render_record(
     }
     if can_link {
         actions.push(("link_sanction", &["sanction", "public_outcome", "reason"]));
+    }
+    if appeal_step_up {
+        body.push_str(&appeal_step_up_form(lang, record.id, &csrf));
     }
     for (action, fields) in &actions {
         if *action == "character_sanction" && create {
@@ -896,7 +1081,8 @@ async fn render_record(
                     "revoked" => &["revoked"],
                     _ => &["active", "expired", "revoked"],
                 },
-                ("appeal_status", _) => &["accepted", "rejected"],
+                ("appeal_status", _) if can_accept_appeal => &["accepted", "rejected"],
+                ("appeal_status", _) => &["rejected"],
                 ("category", _) => &["warning", "restriction", "suspension"],
                 ("profile", _) => &["MUTE", "JAIL"],
                 _ => &[],
@@ -1158,6 +1344,26 @@ async fn change<A: AccountStateReader, B: Backend>(
     } else {
         format!("{}/{id}", base(area))
     };
+    let mut game_accept = false;
+    if let Command::Appeal { appeal_status, .. } = &input.command
+        && appeal_status == "accepted"
+        && !id.is_nil()
+        && input.lock_version > 0
+        && input.command.validate().is_ok()
+    {
+        let (_, character) =
+            match web::read_request(deadline, s.backend.load_enforcement(id, None)).await {
+                Ok(Ok(record)) => record,
+                Ok(Err(e)) => return status(e, lang),
+                Err(code) => return code.into_response(),
+            };
+        if let Some(character) = character.filter(|character| character.managed_by_console) {
+            if !s.game_enforcement || !s.backend.game_appeal_profile_enabled(character.profile) {
+                return status(Error::NotFound, lang);
+            }
+            game_accept = s.appeal_mfa.is_some();
+        }
+    }
     match execute_with_deadline(
         &s.pool,
         &s.auth,
@@ -1170,6 +1376,18 @@ async fn change<A: AccountStateReader, B: Backend>(
     .await
     {
         Ok(()) => Redirect::to(&destination).into_response(),
+        Err(Error::Denied) if game_accept => (
+            StatusCode::FORBIDDEN,
+            shell(
+                lang,
+                format!(
+                    r#"<p>{}</p><p><a href="{destination}">{}</a></p>"#,
+                    text(lang, "error-denied"),
+                    text(lang, "appeal-back"),
+                ),
+            ),
+        )
+            .into_response(),
         Err(e) => status(e, lang),
     }
 }

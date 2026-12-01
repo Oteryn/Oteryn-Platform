@@ -114,3 +114,9 @@ moderator_reason = Prywatne uzasadnienie
 
 enforcement-profile = Sankcja postaci
 game-request = Ostatnie żądanie do gry
+appeal-step-up-required = Aby uwzględnić odwołanie od sankcji w grze, potwierdź to nowym kodem TOTP.
+appeal-totp-code = Nowy kod TOTP
+appeal-confirm-totp = Potwierdź kod TOTP
+appeal-totp-refused = Kod został odrzucony. Użyj nowego kodu TOTP.
+appeal-totp-rate-limited = Zbyt wiele prób. Spróbuj ponownie za minutę.
+appeal-back = Wróć do odwołania
