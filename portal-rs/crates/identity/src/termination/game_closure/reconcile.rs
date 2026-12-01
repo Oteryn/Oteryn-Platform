@@ -187,7 +187,19 @@ impl GameBoundary {
         .ok_or(Error::UnknownState)?;
         let intent = Intent::parse(&retained.intent)?;
         let receipt = Receipt::parse(&retained.receipt)?;
-        receipt.bind(&intent, current)?;
+        let decided_generation = wire::number(&receipt.recovery_generation, true)?;
+        let historical_close = work.resolution.is_none()
+            && intent.command == "CloseAccount"
+            && receipt.outcome == "COMMITTED"
+            && decided_generation < current;
+        receipt.bind(
+            &intent,
+            if historical_close {
+                decided_generation
+            } else {
+                current
+            },
+        )?;
         let result = receipt.result_data.as_ref().ok_or(Error::UnknownState)?;
         if digest(&retained.intent) != retained.intent_sha256
             || digest(&retained.receipt) != retained.receipt_sha256
@@ -225,8 +237,21 @@ impl GameBoundary {
         let projection = Projection::parse(&raw)?;
         require_matching_projection(&projection, &wm, &receipt, result, &retained.receipt_sha256)?;
         if work.resolution.is_none() {
-            self.require_detached_portfolio(tx, work.account_id, &receipt, result, now, false)
-                .await?;
+            if historical_close
+                && wire::number(&projection.projection_epoch, true)?
+                    <= wire::number(&result.projection_epoch, true)?
+            {
+                return Err(Error::UnknownState);
+            }
+            self.require_detached_portfolio(
+                tx,
+                work.account_id,
+                &receipt,
+                result,
+                now,
+                historical_close,
+            )
+            .await?;
         }
         Ok(json!({
             "operation_id": operation,
