@@ -286,7 +286,8 @@ impl Dispatch {
         {
             return Err(Refusal::UnavailablePurchase);
         }
-        if let Some(merchant) = self.stripe.as_ref().and_then(StripeProvider::merchant)
+        let merchant = self.stripe.as_ref().and_then(StripeProvider::merchant);
+        if let Some(merchant) = merchant
             && payer.is_none()
             && coins.is_none()
         {
@@ -324,6 +325,14 @@ impl Dispatch {
                 if state != "succeeded" || purchase.state != "paid" || purchase.review_required {
                     return Err(Refusal::UnavailablePurchase);
                 }
+                if let Some(merchant) = merchant
+                    && self
+                        .refund_capture(&mut *tx, purchase.id, intent, merchant)
+                        .await?
+                        .is_none()
+                {
+                    return Err(Refusal::UnavailablePurchase);
+                }
                 check_in(tx, purchase.payer_account_id, purchase.id, coins).await?;
             }
         }
@@ -352,7 +361,9 @@ impl Dispatch {
         oteryn_db::mutation_budget(&mut tx).await?;
         let purchase = lock_delivery_in(&mut tx, &refund, &self.environment).await?;
         if let Some(merchant) = self.stripe.as_ref().and_then(StripeProvider::merchant) {
-            self.refund_capture(&mut *tx, &refund, merchant).await?;
+            self.refund_capture(&mut *tx, refund.order, refund.intent, merchant)
+                .await?
+                .ok_or(Error::Unavailable)?;
         }
         if payout_in(&mut tx, refund.request_id).await?.is_some() {
             return Ok(());
@@ -429,9 +440,10 @@ impl Dispatch {
     async fn refund_capture<'e>(
         &self,
         db: impl sqlx::PgExecutor<'e>,
-        refund: &Refund,
+        order: Uuid,
+        intent: Uuid,
         merchant: &str,
-    ) -> Result<RefundReadback, Error> {
+    ) -> Result<Option<RefundReadback>, sqlx::Error> {
         sqlx::query_as(
             "SELECT c.capture_id,c.payment_intent,c.minor_units AS principal
              FROM stripe_capture_evidence c
@@ -443,13 +455,12 @@ impl Dispatch {
                AND c.environment=$3 AND o.environment=$3 AND c.merchant=$4
                AND i.currency=c.currency AND i.amount=c.minor_units",
         )
-        .bind(refund.order)
-        .bind(refund.intent)
+        .bind(order)
+        .bind(intent)
         .bind(&self.environment)
         .bind(merchant)
         .fetch_optional(db)
-        .await?
-        .ok_or(Error::Unavailable)
+        .await
     }
 
     async fn recover_stripe(
@@ -459,7 +470,10 @@ impl Dispatch {
         tagged: bool,
     ) -> Result<(), Error> {
         let merchant = stripe.merchant().ok_or(Error::Unavailable)?;
-        let capture = self.refund_capture(&self.pool, refund, merchant).await?;
+        let capture = self
+            .refund_capture(&self.pool, refund.order, refund.intent, merchant)
+            .await?
+            .ok_or(Error::Unavailable)?;
         let (refunded, outcome) = stripe.read_refund(&capture, refund, tagged).await?;
         let payout_minor = if matches!(outcome, RefundOutcome::Paid(_)) {
             refund.amount.minor_units

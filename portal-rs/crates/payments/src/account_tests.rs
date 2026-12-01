@@ -680,34 +680,63 @@ async fn db_round_two_history_only_links_matching_refund_surface() -> TestResult
     let flags = Flags {
         panel_premium_payments: true,
     };
-    for (surface, cookie, visible) in [
-        (Some(("stripe:testing".into(), "stripe")), &own_cookie, true),
-        (None, &own_cookie, false),
-        (Some(("testing".into(), "test")), &own_cookie, false),
-        (
-            Some(("stripe:preprod".into(), "stripe")),
-            &own_cookie,
-            false,
-        ),
-        (
+    for lang in ["pl", "en"] {
+        for (surface, cookie, visible) in [
+            (Some(("stripe:testing".into(), "stripe")), &own_cookie, true),
+            (None, &own_cookie, false),
+            (Some(("testing".into(), "test")), &own_cookie, false),
+            (
+                Some(("stripe:preprod".into(), "stripe")),
+                &own_cookie,
+                false,
+            ),
+            (
+                Some(("stripe:testing".into(), "stripe")),
+                &foreign_cookie,
+                false,
+            ),
+        ] {
+            let response = router_with_refunds(pool.pool.clone(), flags, surface)
+                .oneshot(
+                    Request::get(format!("/{lang}/panel/payments"))
+                        .header(header::COOKIE, cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+            assert_eq!(
+                html.contains(&format!(
+                    "{}?lang={lang}",
+                    crate::coin::checkout_path(order)
+                )),
+                visible
+            );
+        }
+    }
+
+    sqlx::query("UPDATE coin_purchase_orders SET code=$2 WHERE id=$1")
+        .bind(order)
+        .bind(crate::refund_policy::QUEUED_CODE)
+        .execute(&*pool)
+        .await?;
+    for lang in ["pl", "en"] {
+        let response = router_with_refunds(
+            pool.pool.clone(),
+            flags,
             Some(("stripe:testing".into(), "stripe")),
-            &foreign_cookie,
-            false,
-        ),
-    ] {
-        let response = router_with_refunds(pool.pool.clone(), flags, surface)
-            .oneshot(
-                Request::get("/pl/panel/payments")
-                    .header(header::COOKIE, cookie)
-                    .body(Body::empty())?,
-            )
-            .await?;
+        )
+        .oneshot(
+            Request::get(format!("/{lang}/panel/payments"))
+                .header(header::COOKIE, &own_cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
         assert_eq!(response.status(), StatusCode::OK);
         let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
-        assert_eq!(
-            html.contains(&format!("{}?lang=pl", crate::coin::checkout_path(order))),
-            visible
-        );
+        assert!(html.contains(&Locale(lang).text("coin-refund-queued")));
+        assert!(!html.contains(&crate::coin::checkout_path(order)));
+        assert!(html.contains(&format!("/{lang}/panel/payments/receipts/")));
     }
     pool.finish().await
 }
