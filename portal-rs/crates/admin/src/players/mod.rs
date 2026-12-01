@@ -42,6 +42,7 @@ pub struct Flags {
     pub players: bool,
     pub characters: bool,
     /// The existing default-off Game revocation export flag.
+    /// Qualified internal listener and dedicated revocation export identity.
     pub game_revocation_export: bool,
     /// The coin-native purchase flag; coin purchase holds exist only with it.
     pub coin_holds: bool,
@@ -301,7 +302,7 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
     /// The kick view for staff who may only kick: it proves the target exists
     /// and discloses nothing else about the account or its tickets.
     pub async fn kick_view(&self, context: CheckContext, id: Uuid) -> Result<(), Error> {
-        self.check(context, Permission::KickAccountSessions).await?;
+        self.check_kick(context, id).await?;
         self.target(id).await?;
         self.record(context, "players.kick.view", id).await
     }

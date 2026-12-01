@@ -585,15 +585,15 @@ async fn character_enforcement_requests(pool: &PgPool, actor: Uuid) {
             result_digest: Sha256::digest(b"test result").into(),
         })
     };
-    let confirmed = "Decision confirmed by Game";
+    let applied = "Game applied the sanction";
     for (outcome, label) in [
         (EnforcementOutcome::PlatformLocal, "Platform only"),
         (EnforcementOutcome::Pending, "Awaiting Game confirmation"),
         (
             receipt(EnforcementResultState::AcceptedPending),
-            "Awaiting Game confirmation",
+            "Game accepted the command and is processing it",
         ),
-        (receipt(EnforcementResultState::Applied), confirmed),
+        (receipt(EnforcementResultState::Applied), applied),
         (
             receipt(EnforcementResultState::Rejected),
             "Game rejected the command",
@@ -604,7 +604,7 @@ async fn character_enforcement_requests(pool: &PgPool, actor: Uuid) {
         let bytes = axum::body::to_bytes(page.into_body(), 65536).await.unwrap();
         let html = std::str::from_utf8(&bytes).unwrap();
         assert!(html.contains(label));
-        assert_eq!(html.contains(confirmed), label == confirmed);
+        assert_eq!(html.contains(applied), label == applied);
     }
     sqlx::query(
         "UPDATE account_mfa_tokens SET expires_at=now()-interval '1 second' WHERE account_id=$1",

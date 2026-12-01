@@ -23,7 +23,15 @@ fn review_lifecycle_requires_current_revision_and_independent_approval() {
     let requester = Uuid::now_v7();
     let reviewer = Uuid::now_v7();
     let advance = |stage, revision, action, actor, eligible| {
-        transition(stage, revision, action, requester, actor, eligible)
+        transition(
+            stage,
+            i64::from(stage),
+            revision,
+            action,
+            requester,
+            actor,
+            eligible,
+        )
     };
     assert_eq!(advance(1, 1, Action::Approve, reviewer, true), Ok(2));
     assert_eq!(advance(2, 2, Action::Lift, requester, true), Ok(3));
@@ -51,7 +59,18 @@ fn review_lifecycle_requires_current_revision_and_independent_approval() {
 }
 
 #[tokio::test]
-async fn persists_scoped_reviews_and_audits() -> Result<(), Box<dyn std::error::Error>> {
+async fn persists_scoped_reviews_and_audits() -> TestResult {
+    review_fixture(false).await
+}
+
+#[tokio::test]
+async fn postgres_expired_lift_retry_preserves_history_and_fences_stale_approvals() -> TestResult {
+    review_fixture(true).await
+}
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+async fn review_fixture(retry: bool) -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
     let root = PgPool::connect(&url).await?;
@@ -73,7 +92,11 @@ async fn persists_scoped_reviews_and_audits() -> Result<(), Box<dyn std::error::
         })
         .connect(&url)
         .await?;
-    let result = exercise_review(&pool).await;
+    let result = if retry {
+        exercise_expired_lift(&pool).await
+    } else {
+        exercise_review(&pool).await
+    };
     pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&root)
@@ -91,11 +114,15 @@ async fn account(pool: &PgPool) -> Result<Uuid, sqlx::Error> {
     .await
 }
 
+fn review_bearer(seed: u8) -> String {
+    format!("{seed:02x}").repeat(32)
+}
+
 async fn staff(pool: &PgPool, seed: u8) -> Result<CheckContext, sqlx::Error> {
     let actor = account(pool).await?;
-    let session_hash = [seed; 32];
-    let grant = format!("grant-{seed}");
     use sha2::{Digest, Sha256};
+    let session_hash: [u8; 32] = Sha256::digest(review_bearer(seed)).into();
+    let grant = oteryn_identity::mfa::random_token()?;
     let grant_hash: [u8; 32] = Sha256::digest(grant.as_bytes()).into();
     sqlx::query(
         "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_master_senior'",
@@ -222,5 +249,261 @@ async fn exercise_review(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>
         "SELECT (SELECT count(*) FROM support_enforcement_commands) + (SELECT count(*) FROM admin_control_requests)",
     ).fetch_one(pool).await?;
     assert_eq!(game_commands, 0);
+    Ok(())
+}
+
+async fn exercise_expired_lift(pool: &PgPool) -> TestResult {
+    use super::super::access::{self, Flags, StoredMetadata};
+    use crate::web::{PanelConfig, PortalIdentity};
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+
+    // Seed a genuine pre-migration row with the old version-3 form outstanding.
+    oteryn_db::MIGRATOR.run_to(20261206103040, pool).await?;
+    let proposer = staff(pool, 3).await?;
+    let reviewer = staff(pool, 4).await?;
+    staff(pool, 5).await?;
+    let subject = account(pool).await?;
+    let (target, report): (Uuid, Uuid) = sqlx::query_as(
+        "WITH w AS (INSERT INTO world_status(id,name) VALUES(uuidv7(),'Retry world') RETURNING id),
+          t AS (INSERT INTO admin_sanction_review_targets(world_id,account_id,character_id)
+                SELECT id,$1,uuidv7() FROM w RETURNING id),
+          r AS (INSERT INTO player_reports(reporter_account_id,request_key,report_type,category,target_reference)
+                VALUES($1,uuidv7(),'player','conduct',($1::uuid)::text) RETURNING id)
+         SELECT t.id,r.id FROM t,r",
+    ).bind(subject).fetch_one(pool).await?;
+    for actor in [proposer, reviewer] {
+        sqlx::query("INSERT INTO admin_sanction_review_grants(staff_id,target_id) VALUES($1,$2)")
+            .bind(actor.account)
+            .bind(target)
+            .execute(pool)
+            .await?;
+    }
+    let (id, expired_at): (Uuid, OffsetDateTime) = sqlx::query_as(
+        "INSERT INTO admin_sanction_reviews
+         (target_id,report_id,kind,reason,requested_by,created_at,apply_approved_by,apply_approved_at,
+          lift_requested_by,lift_requested_at,lift_reason)
+         VALUES($1,$2,'ban','conduct',$3,now()-interval '1 hour',$4,now()-interval '50 minutes',
+                $3,now()-interval '31 minutes','correction')
+         RETURNING id,lift_requested_at",
+    ).bind(target).bind(report).bind(proposer.account).bind(reviewer.account).fetch_one(pool).await?;
+    let timed: Uuid = sqlx::query_scalar(
+        "INSERT INTO admin_sanction_reviews
+         (target_id,report_id,kind,reason,expires_at,requested_by,created_at,apply_approved_by,
+          apply_approved_at,lift_requested_by,lift_requested_at,lift_reason)
+         VALUES($1,$2,'mute','conduct',now()-interval '1 minute',$3,now()-interval '1 hour',
+                $4,now()-interval '50 minutes',$3,now()-interval '31 minutes','correction')
+         RETURNING id",
+    )
+    .bind(target)
+    .bind(report)
+    .bind(proposer.account)
+    .bind(reviewer.account)
+    .fetch_one(pool)
+    .await?;
+    oteryn_db::migrate(pool).await?;
+
+    let app = |console| {
+        let flags = Flags { console };
+        let identity = PortalIdentity::configured_from(pool.clone(), &|key| {
+            (key == "OTERYN_MFA_KEY").then(|| "ab".repeat(32))
+        });
+        access::router(
+            pool.clone(),
+            flags,
+            PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            identity.clone(),
+            identity.clone(),
+            StoredMetadata::new(pool.clone(), flags, identity, Default::default()),
+        )
+    };
+    let get = async |app: Router, path: String, seed| -> TestResult<Response> {
+        let request = Request::get(path)
+            .header("host", "staff.test")
+            .header(
+                "cookie",
+                format!("__Host-oteryn_session={}", review_bearer(seed)),
+            )
+            .body(Body::empty())?;
+        Ok(app.oneshot(request).await?)
+    };
+    let post = async |app: Router, id, seed, fields: &str, csrf: &str| -> TestResult<StatusCode> {
+        let request = Request::post(format!("{PATH}/{id}"))
+            .header("host", "staff.test")
+            .header(
+                "cookie",
+                format!("__Host-oteryn_session={}", review_bearer(seed)),
+            )
+            .header("origin", "https://staff.test")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!("_csrf={csrf}&{fields}")))?;
+        Ok(app.oneshot(request).await?.status())
+    };
+    let csrf = "a".repeat(64);
+    let retry = "lang=en&revision=3&action=lift&reason=appeal";
+    let old_approval = "lang=pl&revision=3&action=approve";
+    let active = app(true);
+    assert_eq!(
+        get(app(false), review_url("en", id), 3).await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        post(app(false), id, 3, retry, &csrf).await?,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get(active.clone(), review_url("en", id), 5).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    for lang in ["pl", "en"] {
+        let list = get(active.clone(), format!("{PATH}?lang={lang}"), 3).await?;
+        assert_eq!(list.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(list.into_body(), 100000).await?.to_vec())?;
+        assert!(html.contains(&format!("{PATH}?lang={lang}&amp;id={id}")));
+        let expired = tr(lang, "sanctions-lift-window-expired");
+        assert!(html.contains(&expired));
+        let detail = get(active.clone(), review_url(lang, id), 3).await?;
+        assert_eq!(detail.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(detail.into_body(), 100000).await?.to_vec())?;
+        assert!(html.contains(&expired));
+        assert!(html.contains("name=\"action\" value=\"lift\""));
+        assert!(html.contains("name=\"revision\" value=\"3\""));
+        assert!(!html.contains("name=\"action\" value=\"approve\""));
+        let timed = get(active.clone(), review_url(lang, timed), 3).await?;
+        let html = String::from_utf8(to_bytes(timed.into_body(), 100000).await?.to_vec())?;
+        assert!(!html.contains("name=\"action\" value=\"lift\""));
+    }
+    assert_eq!(
+        post(active.clone(), id, 4, old_approval, &csrf).await?,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        post(active.clone(), timed, 3, retry, &csrf).await?,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        post(active.clone(), id, 5, retry, &csrf).await?,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(active.clone(), id, 3, retry, "invalid").await?,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(
+            active.clone(),
+            id,
+            3,
+            "lang=en&revision=3&action=lift",
+            &csrf
+        )
+        .await?,
+        StatusCode::BAD_REQUEST
+    );
+
+    // An audit failure must roll back both the archive and the new attempt.
+    sqlx::raw_sql(
+        "CREATE FUNCTION reject_lift_audit() RETURNS trigger LANGUAGE plpgsql
+                   AS 'BEGIN RAISE EXCEPTION ''test audit failure''; END';
+                   CREATE TRIGGER reject_lift_audit BEFORE INSERT ON audit_log
+                   FOR EACH ROW EXECUTE FUNCTION reject_lift_audit()",
+    )
+    .execute(pool)
+    .await?;
+    assert_eq!(
+        post(active.clone(), id, 3, retry, &csrf).await?,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let rollback: (i64, i64) = sqlx::query_as(
+        "SELECT lift_retry_count,(SELECT count(*) FROM admin_sanction_expired_lifts)
+         FROM admin_sanction_reviews WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(rollback, (0, 0));
+    sqlx::query("DROP TRIGGER reject_lift_audit ON audit_log")
+        .execute(pool)
+        .await?;
+
+    let (left, right) = tokio::join!(
+        post(active.clone(), id, 3, retry, &csrf),
+        post(active.clone(), id, 3, retry, &csrf),
+    );
+    assert!(matches!(
+        (left?, right?),
+        (StatusCode::SEE_OTHER, StatusCode::CONFLICT)
+            | (StatusCode::CONFLICT, StatusCode::SEE_OTHER)
+    ));
+    let restarted = app(true);
+    assert_eq!(
+        post(restarted.clone(), id, 4, old_approval, &csrf).await?,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        post(restarted.clone(), id, 3, retry, &csrf).await?,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        post(
+            restarted.clone(),
+            id,
+            3,
+            "lang=pl&revision=4&action=lift&reason=review",
+            &csrf
+        )
+        .await?,
+        StatusCode::CONFLICT
+    );
+    let approval = "lang=pl&revision=4&action=approve";
+    assert_eq!(
+        post(restarted.clone(), id, 3, approval, &csrf).await?,
+        StatusCode::FORBIDDEN
+    );
+    let detail = get(restarted.clone(), review_url("pl", id), 4).await?;
+    assert_eq!(detail.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(detail.into_body(), 100000).await?.to_vec())?;
+    assert!(html.contains("name=\"action\" value=\"approve\""));
+    assert!(html.contains("name=\"revision\" value=\"4\""));
+    assert!(html.contains(&tr("pl", "sanctions-lift-window-expired")));
+    assert!(html.contains(&tr("pl", "sanctions-lift-correction")));
+    assert_eq!(
+        post(restarted.clone(), id, 4, approval, &csrf).await?,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        post(restarted, id, 4, approval, &csrf).await?,
+        StatusCode::CONFLICT
+    );
+
+    let history: Vec<(i64, Uuid, OffsetDateTime, String)> = sqlx::query_as(
+        "SELECT revision,requested_by,requested_at,reason FROM admin_sanction_expired_lifts WHERE review_id=$1"
+    ).bind(id).fetch_all(pool).await?;
+    assert_eq!(
+        history,
+        [(3, proposer.account, expired_at, "correction".into())]
+    );
+    let row: Review = sqlx::query_as("SELECT * FROM admin_sanction_reviews WHERE id=$1")
+        .bind(id)
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(row.stage(), 4);
+    assert_eq!(row.revision(), 5);
+    assert_eq!(row.lift_approved_by, Some(reviewer.account));
+    assert_eq!(row.lift_reason.as_deref(), Some("appeal"));
+    let audits: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT (before->>'revision')::bigint,(after->>'revision')::bigint FROM audit_log
+         WHERE target=$1 ORDER BY (after->>'revision')::bigint",
+    )
+    .bind(id.to_string())
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(audits, [(3, 4), (4, 5)]);
     Ok(())
 }

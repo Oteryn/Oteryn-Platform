@@ -69,7 +69,11 @@ character_id = Target character UUID
 platform-decision = Platform decision
 platform-local = Platform only · Not enforced in Game
 game-pending = Awaiting Game confirmation
-game-confirmed = Decision confirmed by Game
+game-accepted-pending = Game accepted the command and is processing it
+game-applied = Game applied the sanction
+game-replaced = Game replaced the sanction
+game-revoked = Game revoked the sanction
+game-expired = Game confirmed sanction expiry
 game-rejected = Game rejected the command
 
 map-publication = Map publication

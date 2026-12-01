@@ -5,7 +5,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 use tower::ServiceExt;
-type TestResult = std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
+type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[tokio::test]
 async fn postgres_configured_staff_support_domain_actions() -> TestResult {
@@ -43,6 +43,15 @@ async fn postgres_configured_character_issuance_and_typed_appeals() -> TestResul
     configured_staff_fixture(
         "postgres_configured_character_issuance_and_typed_appeals",
         Some("typed"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn postgres_registered_staff_sanction_shows_only_current_game_receipt() -> TestResult {
+    configured_staff_fixture(
+        "postgres_registered_staff_sanction_shows_only_current_game_receipt",
+        Some("registered"),
     )
     .await
 }
@@ -165,7 +174,7 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         configured_staff_router_from(pool.clone(), &lookup).map_err(|error| error.to_string())?;
     if matches!(
         scenario,
-        Some("notes" | "typed" | "report-review" | "suspended-ticket")
+        Some("notes" | "typed" | "registered" | "report-review" | "suspended-ticket")
     ) {
         match scenario {
             Some("notes") => {
@@ -173,6 +182,9 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
             }
             Some("typed") => {
                 typed_issuance_and_appeals(&pool, app, &host, &cookie, &csrf, staff, owner).await?
+            }
+            Some("registered") => {
+                registered_sanction_outcomes(&pool, app, (&host, &cookie), &lookup, owner).await?;
             }
             Some("report-review") => {
                 let disabled = configured_staff_router_from(pool.clone(), &|key| {
@@ -1065,6 +1077,17 @@ async fn typed_issuance_and_appeals(
         1
     );
 
+    assert_staff_game_outcome(
+        &app,
+        (host, cookie),
+        id,
+        character,
+        [
+            "Awaiting Game confirmation",
+            "Oczekiwanie na potwierdzenie z gry",
+        ],
+    )
+    .await?;
     let staff_detail = get_staff(&format!("/admin/moderation/enforcement/{id}"))?.await?;
     assert_eq!(staff_detail.status(), StatusCode::OK);
     let staff_detail =
@@ -1132,6 +1155,24 @@ async fn typed_issuance_and_appeals(
         body.as_bytes(),
     )
     .await?;
+    assert_staff_game_outcome(
+        &app,
+        (host, cookie),
+        id,
+        character,
+        ["Game rejected the command", "Gra odrzuciła polecenie"],
+    )
+    .await?;
+    let denial = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/admin/moderation/enforcement/{id}"))
+                .header("host", host)
+                .header("cookie", &owner_cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(denial.status(), StatusCode::FORBIDDEN);
     for (app, allow_appeal) in [(&player, true), (&disabled, false)] {
         let response = app
             .clone()
@@ -1416,5 +1457,240 @@ async fn postgres_ticket_preparation_and_player_note_share_account_order() -> Te
         "postgres_ticket_preparation_and_player_note_share_account_order duration={:?}",
         started.elapsed()
     );
+    Ok(())
+}
+
+async fn assert_staff_game_outcome(
+    app: &Router,
+    (host, cookie): (&str, &str),
+    id: Uuid,
+    character: Uuid,
+    outcomes: [&str; 2],
+) -> TestResult {
+    for (lang, platform, outcome) in [
+        ("en", "Platform decision", outcomes[0]),
+        ("pl", "Decyzja platformy", outcomes[1]),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/admin/moderation/enforcement/{id}"))
+                    .header("host", host)
+                    .header("cookie", cookie)
+                    .header("accept-language", lang)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 100000).await?.to_vec())?;
+        assert!(html.contains(&format!("<code>{character}</code>")));
+        assert!(html.contains(&format!("<p>{platform} · ")));
+        assert!(html.contains(&format!("<p>{outcome}</p>")));
+        if !outcome.starts_with("Awaiting") && !outcome.starts_with("Oczekiwanie") {
+            assert!(!html.contains("Awaiting Game confirmation"));
+            assert!(!html.contains("Oczekiwanie na potwierdzenie z gry"));
+        }
+    }
+    Ok(())
+}
+
+async fn registered_sanction_outcomes(
+    pool: &PgPool,
+    app: Router,
+    auth: (&str, &str),
+    lookup: &dyn Fn(&str) -> Option<String>,
+    owner: Uuid,
+) -> TestResult {
+    use crate::sanctions::enforcement::{self, Command, Intent, Profile, Profiles};
+    use oteryn_internal_api::guard::{Binding, Identity, IdentityMap, VerifiedClient};
+    let id = Uuid::now_v7();
+    let character = Uuid::now_v7();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp() * 1000;
+    let until = now + 3_600_000;
+    let mut command = Command {
+        operation_id: Uuid::now_v7(),
+        sanction_stream_id: id,
+        intent: Intent::Apply,
+        profile: Profile::Jail,
+        decision_revision: 1,
+        prior_decision_revision: None,
+        policy_revision: 1,
+        account_id: owner,
+        character_id: character,
+        effective_at_ms: Some(now),
+        expires_at_ms: Some(until),
+        reason_code: Some(42),
+        decided_at_ms: now,
+        audit_ref: Uuid::now_v7(),
+        correlation_id: Uuid::now_v7(),
+    };
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT support_sanction_export_append($1,$2,$3,2::smallint,42,'Registered legacy decision',$4,$5,false)")
+        .bind(id).bind(owner).bind(character).bind(now).bind(until).execute(&mut *tx).await?;
+    crate::appeals::Appeals { enabled: true }
+        .register(&mut tx, id, owner)
+        .await?;
+    tx.commit().await?;
+    assert_staff_game_outcome(
+        &app,
+        auth,
+        id,
+        character,
+        [
+            "Platform only · Not enforced in Game",
+            "Tylko na platformie · Kara nie jest egzekwowana w grze",
+        ],
+    )
+    .await?;
+
+    let profiles = Profiles::parse(Some(r#"["JAIL"]"#))?;
+    let mut tx = pool.begin().await?;
+    let recorded = enforcement::record(&mut tx, &profiles, &command)
+        .await?
+        .ok_or("missing apply")?;
+    tx.commit().await?;
+    let result_identity = Identity::san("enforcement-results.example.invalid")?;
+    let identities = Arc::new(IdentityMap::new(vec![Binding {
+        identity: result_identity.clone(),
+        group: enforcement::RESULTS_GROUP.into(),
+    }])?);
+    let game = enforcement::router(
+        pool.clone(),
+        enforcement::Settings {
+            reader_enabled: false,
+            results_enabled: true,
+            profiles,
+            ..Default::default()
+        },
+        identities,
+    );
+    let result = async |body: &str| -> TestResult<StatusCode> {
+        let request = Request::post(enforcement::RESULTS_PATH)
+            .header("content-type", "application/json")
+            .extension(VerifiedClient::from_verified_tls13_http11(
+                result_identity.clone(),
+            ))
+            .body(Body::from(body.to_owned()))?;
+        Ok(game.clone().oneshot(request).await?.status())
+    };
+    let applied = format!(
+        concat!(
+            r#"{{"schema":"oteryn.enforcement_result.v1","operation_id":"{}","sanction_stream_id":"{id}","#,
+            r#""command_digest":"{}","receipt_revision":1,"state":"APPLIED","result_code":"OK","#,
+            r#""accepted_decision_revision":1,"stream_state":"ACTIVE","effective_until_ms":{until},"runtime_effect":"ONLINE_APPLIED","#,
+            r#""capability_revision":"fixture-1","recovery_generation":1,"decided_at_ms":{now}}}"#
+        ),
+        command.operation_id,
+        recorded.command_digest,
+        id = id,
+        until = until,
+        now = now,
+    );
+    assert_eq!(
+        result(&applied.replace(&recorded.command_digest, &"0".repeat(64))).await?,
+        StatusCode::CONFLICT
+    );
+    for _ in 0..2 {
+        assert_eq!(result(&applied).await?, StatusCode::OK);
+    }
+    assert_staff_game_outcome(
+        &app,
+        auth,
+        id,
+        character,
+        ["Game applied the sanction", "Gra nałożyła sankcję"],
+    )
+    .await?;
+
+    command.operation_id = Uuid::now_v7();
+    command.intent = Intent::Revoke;
+    command.decision_revision = 2;
+    command.prior_decision_revision = Some(1);
+    command.effective_at_ms = None;
+    command.expires_at_ms = None;
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT support_sanction_export_append($1,$2,$3,2::smallint,42,'Registered legacy decision',$4,$5,true)")
+        .bind(id).bind(owner).bind(character).bind(now).bind(until).execute(&mut *tx).await?;
+    let recorded = enforcement::record(&mut tx, &profiles, &command)
+        .await?
+        .ok_or("missing revoke")?;
+    tx.commit().await?;
+    // Rebuilt staff router, with Game issuance off. The old APPLY receipt must not fill the gap.
+    let restarted =
+        configured_staff_router_from(pool.clone(), lookup).map_err(|error| error.to_string())?;
+    let pending = [
+        "Awaiting Game confirmation",
+        "Oczekiwanie na potwierdzenie z gry",
+    ];
+    assert_staff_game_outcome(&restarted, auth, id, character, pending).await?;
+    let create = restarted
+        .clone()
+        .oneshot(
+            Request::get("/admin/moderation/enforcement/create")
+                .header("host", auth.0)
+                .header("cookie", auth.1)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(create.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(create.into_body(), 100000).await?.to_vec())?;
+    assert!(!html.contains("issue_game_sanction"));
+    let list = restarted
+        .clone()
+        .oneshot(
+            Request::get("/admin/moderation/enforcement")
+                .header("host", auth.0)
+                .header("cookie", auth.1)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(list.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(list.into_body(), 100000).await?.to_vec())?;
+    assert!(html.contains(&format!("/admin/moderation/enforcement/{id}")));
+    let revoked = format!(
+        concat!(
+            r#"{{"schema":"oteryn.enforcement_result.v1","operation_id":"{}","sanction_stream_id":"{id}","#,
+            r#""command_digest":"{}","receipt_revision":1,"state":"REVOKED","result_code":"OK","#,
+            r#""accepted_decision_revision":2,"stream_state":"REVOKED","effective_until_ms":null,"runtime_effect":"ONLINE_APPLIED","#,
+            r#""capability_revision":"fixture-1","recovery_generation":1,"decided_at_ms":{now}}}"#
+        ),
+        command.operation_id,
+        recorded.command_digest,
+        id = id,
+        now = now,
+    );
+    assert_eq!(result(&revoked).await?, StatusCode::OK);
+    let labels = ["Game revoked the sanction", "Gra uchyliła sankcję"];
+    assert_staff_game_outcome(&restarted, auth, id, character, labels).await?;
+    for rollback in [true, false] {
+        let mut tx = pool.begin().await?;
+        sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR UPDATE")
+            .fetch_one(&mut *tx)
+            .await?;
+        let event = Uuid::now_v7();
+        let notice = format!(
+            r#"{{"contract_version":1,"operation":"PublishGameRestoreNoticeV1","source_authority":"oteryn-game/restore","restore_event_id":"{event}","restored_generation":"1","new_recovery_generation":"2","restore_point":"1792757050","backup_label":"fixture"}}"#
+        );
+        sqlx::query("INSERT INTO character_restore_notices(restore_event_id, notice_json, new_recovery_generation) VALUES ($1,$2,$3)")
+            .bind(event).bind(notice).bind(format!("{:020}", 2)).execute(&mut *tx).await?;
+        assert_eq!(enforcement::reopen_in(&mut tx, event, 1).await?, 2);
+        if rollback {
+            tx.rollback().await?;
+            assert_staff_game_outcome(&restarted, auth, id, character, labels).await?;
+        } else {
+            tx.commit().await?;
+            assert_staff_game_outcome(&restarted, auth, id, character, pending).await?;
+        }
+    }
+    assert_eq!(result(&revoked).await?, StatusCode::CONFLICT);
+    let replacement = revoked
+        .replacen(r#""receipt_revision":1"#, r#""receipt_revision":2"#, 1)
+        .replacen(
+            r#""recovery_generation":1"#,
+            r#""recovery_generation":2"#,
+            1,
+        );
+    assert_eq!(result(&replacement).await?, StatusCode::OK);
+    assert_staff_game_outcome(&restarted, auth, id, character, labels).await?;
     Ok(())
 }

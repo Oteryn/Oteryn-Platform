@@ -9,24 +9,25 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
-use oteryn_identity::{
-    security_revocations::{RecentRevocation, Settings},
-    staff_account::Field,
-};
+use oteryn_identity::{security_revocations::RecentRevocation, staff_account::Field};
 use oteryn_web::session::BrowserSession;
 use serde::Deserialize;
 use std::sync::Arc;
 
-pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
-    configured_router_from(pool, &|key| std::env::var(key).ok())
+pub fn configured_router(
+    pool: PgPool,
+    game_revocation_export: bool,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    configured_router_from(pool, &|key| std::env::var(key).ok(), game_revocation_export)
 }
 
 /// [`configured_router`] reading its configuration through `lookup`.
 pub(crate) fn configured_router_from(
     pool: PgPool,
     lookup: &dyn Fn(&str) -> Option<String>,
+    game_revocation_export: bool,
 ) -> Result<Router, Box<dyn std::error::Error>> {
-    let flags = flags_from_lookup(lookup);
+    let flags = flags_from_lookup(lookup, game_revocation_export);
     if !flags.players {
         return Ok(Router::new());
     }
@@ -48,12 +49,15 @@ pub(crate) fn configured_router_from(
     // so a kick-only moderator reaches the kick view.
     web::configured_guard_from(routes, pool, Permission::Access, lookup)
 }
-pub(super) fn flags_from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Flags {
+pub(super) fn flags_from_lookup(
+    lookup: &dyn Fn(&str) -> Option<String>,
+    game_revocation_export: bool,
+) -> Flags {
     let players = lookup("OTERYN_ADMIN_PLAYERS").as_deref() == Some("true");
     Flags {
         players,
         characters: lookup("OTERYN_ADMIN_PLAYER_CHARACTERS").as_deref() == Some("true"),
-        game_revocation_export: Settings::from_lookup(lookup).enabled,
+        game_revocation_export,
         // The staff player flag and release permission gate retained obligations.
         coin_holds: players,
     }

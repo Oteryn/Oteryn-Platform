@@ -1,8 +1,10 @@
 //! Production staff queue adapter. Domain writes share the admin authorization/audit transaction.
 use super::*;
 use oteryn_admin::support::{
-    Area, Backend, Command, EnforcementDetails, Error as StaffError, GameSanction,
+    Area, Backend, CharacterEnforcement, Command, EnforcementDetails, EnforcementOutcome,
+    EnforcementProfile, EnforcementResultState, Error as StaffError, GameSanction,
     GameSanctionIssuer, GameSanctionProfile, Message as StaffMessage, Record, ReportDetails,
+    StoredEnforcementResult,
 };
 use oteryn_notify::EmailTemplate;
 use sqlx::Row;
@@ -110,6 +112,149 @@ impl StaffSupport {
             game_policy_revision,
         })
     }
+    async fn load_record(
+        &self,
+        area: Area,
+        id: Uuid,
+        after: Option<Uuid>,
+    ) -> std::result::Result<(Record, Option<CharacterEnforcement>), StaffError> {
+        self.available(area)?;
+        if area == Area::Tickets {
+            let tickets = self.tickets.as_ref().ok_or(StaffError::NotFound)?;
+            let (t, messages) = tickets
+                .show_page(id, true, id, after)
+                .await
+                .map_err(ticket_error)?;
+            let next_message = (messages.len() == 50)
+                .then(|| messages.last().map(|m| m.id))
+                .flatten();
+            return Ok((
+                Record {
+                    next_message,
+                    forum_post: None,
+                    report: None,
+                    enforcement: None,
+                    id: t.id,
+                    version: t.lock_version,
+                    title: t.subject,
+                    status: t.status,
+                    appeal_status: None,
+                    messages: messages
+                        .into_iter()
+                        .map(|m| StaffMessage {
+                            id: Some(m.id),
+                            body: m.body,
+                            internal: m.internal,
+                        })
+                        .collect(),
+                },
+                None,
+            ));
+        }
+        let query = match area {
+            Area::Reports => {
+                "SELECT q.id,q.lock_version,q.target_reference AS title,q.status,q.evidence_summary AS public_message,q.public_outcome,q.moderator_notes AS private_message,NULL::text AS appeal_status,
+                    p.forum_post_id,q.category,a.world_version_id
+                 FROM support_report_queue q
+                 LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas'
+                 LEFT JOIN atlas_map_reports a ON a.id=q.id AND q.report_type='atlas'
+                 WHERE q.id=$1 AND ($2 OR q.report_type='atlas' OR p.forum_post_id IS NOT NULL)"
+            }
+            _ => {
+                "SELECT q.id,lock_version,q.public_reason AS title,status,message AS public_message,outcome AS public_outcome,
+                    coalesce(d.moderator_notes,q.moderator_notes) AS private_message,
+                    q.account_id,category,effective_at,expires_at,appeal_status,q.character_id,q.profile,
+                    command.operation_id, receipt.state AS game_state, receipt.receipt_revision,
+                    decode(receipt.result_digest,'hex') AS result_digest
+                 FROM support_staff_sanction_queue q
+                 LEFT JOIN support_enforcement_decisions d
+                    ON d.id=q.id AND d.account_id=q.account_id AND d.profile=q.profile
+                 LEFT JOIN LATERAL (
+                    SELECT c.operation_id FROM support_enforcement_commands c
+                    WHERE c.sanction_stream_id=q.id AND c.account_id=q.account_id
+                      AND c.character_id=q.character_id AND c.profile=q.profile
+                    ORDER BY c.decision_revision DESC,c.position DESC LIMIT 1
+                 ) command ON true
+                 LEFT JOIN LATERAL (
+                    SELECT r.state,r.receipt_revision,r.result_digest
+                    FROM support_enforcement_current_results r
+                    WHERE r.operation_id=command.operation_id
+                    ORDER BY r.receipt_revision DESC LIMIT 1
+                 ) receipt ON true
+                 WHERE q.id=$1"
+            }
+        };
+        let row_query = sqlx::query(sqlx::AssertSqlSafe(query)).bind(id);
+        let row_query = if area == Area::Reports {
+            row_query.bind(self.reports_enabled)
+        } else {
+            row_query
+        };
+        let row = row_query
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|_| StaffError::Unavailable)?
+            .ok_or(StaffError::NotFound)?;
+        let decode = || -> std::result::Result<_, sqlx::Error> {
+            let mut messages = vec![];
+            for (column, internal) in [
+                ("public_message", false),
+                ("public_outcome", false),
+                ("private_message", true),
+            ] {
+                if let Some(body) = row.try_get::<Option<String>, _>(column)? {
+                    messages.push(StaffMessage {
+                        id: None,
+                        body,
+                        internal,
+                    });
+                }
+            }
+            let enforcement = if area == Area::Enforcement {
+                Some(EnforcementDetails {
+                    target: row.try_get("account_id")?,
+                    category: row.try_get("category")?,
+                    effective_at: row.try_get("effective_at")?,
+                    expires_at: row.try_get("expires_at")?,
+                })
+            } else {
+                None
+            };
+            let character = if enforcement.is_some() {
+                character_enforcement(&row)?
+            } else {
+                None
+            };
+            Ok((
+                Record {
+                    enforcement,
+                    report: if area == Area::Reports {
+                        Some(ReportDetails {
+                            category: row.try_get("category")?,
+                            map_publication: row.try_get("world_version_id")?,
+                        })
+                    } else {
+                        None
+                    },
+                    id: row.try_get("id")?,
+                    version: row.try_get("lock_version")?,
+                    title: row.try_get("title")?,
+                    status: row.try_get("status")?,
+                    appeal_status: row.try_get("appeal_status")?,
+                    messages,
+                    next_message: None,
+                    forum_post: if area == Area::Reports {
+                        row.try_get("forum_post_id")?
+                    } else {
+                        None
+                    },
+                },
+                character,
+            ))
+        };
+        decode().map_err(|_| StaffError::Unavailable)
+    }
+
     fn available(&self, area: Area) -> std::result::Result<(), StaffError> {
         if match area {
             Area::Tickets => self.tickets.is_some(),
@@ -122,6 +267,56 @@ impl StaffSupport {
         }
     }
 }
+// The ingest transaction validates the command digest before persisting a receipt.
+fn character_enforcement(
+    row: &sqlx::postgres::PgRow,
+) -> std::result::Result<Option<CharacterEnforcement>, sqlx::Error> {
+    let Some(character_id) = row.try_get("character_id")? else {
+        return Ok(None);
+    };
+    let invalid = || sqlx::Error::Protocol("invalid stored character enforcement".into());
+    let profile = match row.try_get("profile")? {
+        "MUTE" => EnforcementProfile::Mute,
+        "JAIL" => EnforcementProfile::Jail,
+        _ => return Err(invalid()),
+    };
+    let outcome = match row.try_get::<Option<&str>, _>("game_state")? {
+        None if row.try_get::<Option<Uuid>, _>("operation_id")?.is_none() => {
+            EnforcementOutcome::PlatformLocal
+        }
+        None => EnforcementOutcome::Pending,
+        Some(state) => {
+            let state = match state {
+                "ACCEPTED_PENDING" => EnforcementResultState::AcceptedPending,
+                "APPLIED" => EnforcementResultState::Applied,
+                "REPLACED" => EnforcementResultState::Replaced,
+                "REVOKED" => EnforcementResultState::Revoked,
+                "EXPIRED" => EnforcementResultState::Expired,
+                "REJECTED" => EnforcementResultState::Rejected,
+                _ => return Err(invalid()),
+            };
+            let receipt_revision = u16::try_from(row.try_get::<i32, _>("receipt_revision")?)
+                .ok()
+                .and_then(std::num::NonZeroU16::new)
+                .ok_or_else(invalid)?;
+            let result_digest = row
+                .try_get::<&[u8], _>("result_digest")?
+                .try_into()
+                .map_err(|_| invalid())?;
+            EnforcementOutcome::StoredResult(StoredEnforcementResult {
+                receipt_revision,
+                result_digest,
+                state,
+            })
+        }
+    };
+    Ok(Some(CharacterEnforcement {
+        character_id,
+        profile,
+        outcome,
+    }))
+}
+
 /// The same composition used by the portal binary; admin supplies guards, support supplies services.
 pub fn configured_staff_router(
     pool: PgPool,
@@ -381,125 +576,19 @@ impl Backend for StaffSupport {
         id: Uuid,
         after: Option<Uuid>,
     ) -> std::result::Result<Record, StaffError> {
-        self.available(area)?;
-        if area == Area::Tickets {
-            let tickets = self.tickets.as_ref().ok_or(StaffError::NotFound)?;
-            let (t, messages) = tickets
-                .show_page(id, true, id, after)
-                .await
-                .map_err(ticket_error)?;
-            let next_message = (messages.len() == 50)
-                .then(|| messages.last().map(|m| m.id))
-                .flatten();
-            return Ok(Record {
-                next_message,
-                forum_post: None,
-                report: None,
-                enforcement: None,
-                id: t.id,
-                version: t.lock_version,
-                title: t.subject,
-                status: t.status,
-                appeal_status: None,
-                messages: messages
-                    .into_iter()
-                    .map(|m| StaffMessage {
-                        id: Some(m.id),
-                        body: m.body,
-                        internal: m.internal,
-                    })
-                    .collect(),
-            });
-        }
-        let query = match area {
-            Area::Reports => {
-                "SELECT q.id,q.lock_version,q.target_reference AS title,q.status,q.evidence_summary AS public_message,q.public_outcome,q.moderator_notes AS private_message,NULL::text AS appeal_status,
-                    p.forum_post_id,q.category,a.world_version_id
-                 FROM support_report_queue q
-                 LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas'
-                 LEFT JOIN atlas_map_reports a ON a.id=q.id AND q.report_type='atlas'
-                 WHERE q.id=$1 AND ($2 OR q.report_type='atlas' OR p.forum_post_id IS NOT NULL)"
-            }
-            _ => {
-                "SELECT q.id,lock_version,q.public_reason AS title,status,message AS public_message,outcome AS public_outcome,
-                    coalesce(d.moderator_notes,q.moderator_notes) AS private_message,
-                    q.account_id,category,effective_at,expires_at,appeal_status,q.character_id,q.profile
-                 FROM support_staff_sanction_queue q LEFT JOIN support_enforcement_decisions d
-                    ON d.id=q.id AND d.account_id=q.account_id AND d.profile=q.profile WHERE q.id=$1"
-            }
-        };
-        let row_query = sqlx::query(sqlx::AssertSqlSafe(query)).bind(id);
-        let row_query = if area == Area::Reports {
-            row_query.bind(self.reports_enabled)
-        } else {
-            row_query
-        };
-        let row = row_query
-            .fetch_optional(&self.pool)
+        self.load_record(area, id, after)
             .await
-            .map_err(|_| StaffError::Unavailable)?
-            .ok_or(StaffError::NotFound)?;
-        let decode = || -> std::result::Result<Record, sqlx::Error> {
-            let mut messages = vec![];
-            for (column, internal) in [
-                ("public_message", false),
-                ("public_outcome", false),
-                ("private_message", true),
-            ] {
-                if let Some(body) = row.try_get::<Option<String>, _>(column)? {
-                    messages.push(StaffMessage {
-                        id: None,
-                        body,
-                        internal,
-                    });
-                }
-            }
-            let enforcement = if area == Area::Enforcement {
-                if let (Some(character), Some(profile)) = (
-                    row.try_get::<Option<Uuid>, _>("character_id")?,
-                    row.try_get::<Option<String>, _>("profile")?,
-                ) {
-                    messages.push(StaffMessage {
-                        id: None,
-                        body: format!("{profile} · {character}"),
-                        internal: false,
-                    });
-                }
-                Some(EnforcementDetails {
-                    target: row.try_get("account_id")?,
-                    category: row.try_get("category")?,
-                    effective_at: row.try_get("effective_at")?,
-                    expires_at: row.try_get("expires_at")?,
-                })
-            } else {
-                None
-            };
-            Ok(Record {
-                enforcement,
-                report: if area == Area::Reports {
-                    Some(ReportDetails {
-                        category: row.try_get("category")?,
-                        map_publication: row.try_get("world_version_id")?,
-                    })
-                } else {
-                    None
-                },
-                id: row.try_get("id")?,
-                version: row.try_get("lock_version")?,
-                title: row.try_get("title")?,
-                status: row.try_get("status")?,
-                appeal_status: row.try_get("appeal_status")?,
-                messages,
-                next_message: None,
-                forum_post: if area == Area::Reports {
-                    row.try_get("forum_post_id")?
-                } else {
-                    None
-                },
-            })
-        };
-        decode().map_err(|_| StaffError::Unavailable)
+            .map(|(record, _)| record)
     }
+
+    async fn load_enforcement(
+        &self,
+        id: Uuid,
+        after: Option<Uuid>,
+    ) -> std::result::Result<(Record, Option<CharacterEnforcement>), StaffError> {
+        self.load_record(Area::Enforcement, id, after).await
+    }
+
     async fn apply(
         &self,
         tx: &mut Transaction<'_, Postgres>,

@@ -85,6 +85,7 @@ sanctions-apply-approved = Apply review approved
 sanctions-lift-pending = Lift review pending
 sanctions-lift-approved = Lift review approved
 sanctions-expired = Review window or proposed term expired
+sanctions-lift-window-expired = Lift approval window expired
 sanctions-history = Platform decision history
 sanctions-dossier = Open the Game dossier
 sanctions-list = Scoped Platform reviews

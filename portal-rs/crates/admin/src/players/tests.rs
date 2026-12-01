@@ -1377,10 +1377,13 @@ async fn postgres_http_coin_hold_release_csrf_permission_mfa_and_result() {
     let app = |account: Uuid, mfa: bool| {
         http::router(
             db.pool.clone(),
-            http::flags_from_lookup(&|key| match key {
-                "OTERYN_ADMIN_PLAYERS" | "OTERYN_STRIPE_ENABLED" => Some("true".into()),
-                _ => None,
-            }),
+            http::flags_from_lookup(
+                &|key| match key {
+                    "OTERYN_ADMIN_PLAYERS" | "OTERYN_STRIPE_ENABLED" => Some("true".into()),
+                    _ => None,
+                },
+                false,
+            ),
             PanelConfig {
                 admin_panel: true,
                 host: "staff.test".into(),
@@ -1624,7 +1627,7 @@ async fn postgres_identity_adapter_sessions_logout_and_two_person_reset() {
         "OTERYN_MFA_KEY" => Some("ab".repeat(32)),
         _ => None,
     };
-    let app = http::configured_router_from(db.pool.clone(), &lookup).unwrap();
+    let app = http::configured_router_from(db.pool.clone(), &lookup, false).unwrap();
     let staff_cookie = staff_security_cookie(&db.pool, db.support, 'b').await;
     let approver_cookie = staff_security_cookie(&db.pool, db.approver, 'c').await;
     let path = format!("/admin/players/{}", db.target);
@@ -2713,5 +2716,219 @@ async fn backlog_pg_mfa_approval_rolls_back_when_evidence_expires_during_audit()
         .approve_reset(context(db.approver), db.target, request)
         .await
         .unwrap();
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_configured_kick_requires_qualified_revocation_export() {
+    use oteryn_identity::security_revocations::{ExportConfig, PATH};
+    use oteryn_internal_api::guard::{Identity, VerifiedClient};
+
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open().await.expect("PORTAL_TEST_DATABASE_URL required");
+    let kicker = kick_fixture(&db).await;
+    let moderator = Uuid::now_v7();
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='moderator'")
+        .bind(moderator).execute(&db.pool).await.unwrap();
+    for actor in [kicker, moderator, db.support] {
+        sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'synthetic-hash','active','en',now())")
+            .bind(actor).bind(format!("{actor}@example.invalid")).execute(&db.pool).await.unwrap();
+    }
+    let staff_cookie = staff_security_cookie(&db.pool, kicker, 'a').await;
+    let moderator_cookie = staff_security_cookie(&db.pool, moderator, 'b').await;
+    let support_cookie = staff_security_cookie(&db.pool, db.support, 'c').await;
+    let csrf = "a".repeat(64);
+    let host = "staff.test";
+    let path = format!("/admin/players/{}", db.target);
+    let san = "revocations.example.invalid";
+    let get = async |app: &axum::Router, url: &str, cookie: &str, lang: &str| {
+        app.clone()
+            .oneshot(
+                Request::get(url)
+                    .header("host", host)
+                    .header("cookie", cookie)
+                    .header("accept-language", lang)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    };
+    let poll = |peer: &str| {
+        Request::post(PATH)
+            .header("content-type", "application/json")
+            .extension(VerifiedClient::from_verified_tls13_http11(Identity::san(peer).unwrap()))
+            .body(Body::from(r#"{"schema":"oteryn.security_revocation_stream_request.v1","after":null,"limit":10}"#))
+            .unwrap()
+    };
+    let attempted = "action=kick&reason=Reviewed+session";
+    for (switch, identity, overlap, tls) in [
+        (false, Some(san), None, true),
+        (true, None, None, true),
+        (true, Some("invalid name"), None, true),
+        (true, Some(san), Some(("OTERYN_GATEWAY_SAN", san)), true),
+        (
+            true,
+            Some(san),
+            Some((
+                "PORTAL_GAME_COINS_IDENTITIES",
+                r#"{"revocations.example.invalid":[]}"#,
+            )),
+            true,
+        ),
+        (true, Some(san), None, false),
+        (true, Some(san), None, true),
+    ] {
+        let export = ExportConfig::from_vars(
+            [
+                (
+                    "PORTAL_SECURITY_REVOCATION_EXPORT_ENABLED",
+                    Some(if switch { "true" } else { "false" }),
+                ),
+                ("PORTAL_SECURITY_REVOCATION_EXPORT_IDENTITY", identity),
+                overlap.map_or(("", None), |(key, value)| (key, Some(value))),
+            ]
+            .into_iter()
+            .filter_map(|(key, value)| Some((key.into(), value?.into())))
+            .collect(),
+        );
+        let available = switch && identity == Some(san) && overlap.is_none() && tls;
+        let app = http::configured_router_from(
+            db.pool.clone(),
+            &|key| match key {
+                "OTERYN_ADMIN_PLAYERS" | "OTERYN_ADMIN_PANEL" => Some("true".into()),
+                "OTERYN_ADMIN_HOST" => Some(host.into()),
+                "OTERYN_MFA_KEY" => Some("ab".repeat(32)),
+                _ => None,
+            },
+            tls && export.enabled(),
+        )
+        .unwrap();
+        for lang in ["pl", "en"] {
+            let player = get(&app, &path, &staff_cookie, lang).await;
+            assert_eq!(player.status(), StatusCode::OK);
+            let html =
+                String::from_utf8(to_bytes(player.into_body(), 100000).await.unwrap().to_vec())
+                    .unwrap();
+            assert!(html.contains("value=\"note\""));
+            assert_eq!(html.contains("value=\"kick\""), available);
+            let search = get(&app, "/admin/players", &staff_cookie, lang).await;
+            assert_eq!(search.status(), StatusCode::OK);
+            let html =
+                String::from_utf8(to_bytes(search.into_body(), 100000).await.unwrap().to_vec())
+                    .unwrap();
+            let label = match (lang, available) {
+                ("pl", true) => "Włączony",
+                ("pl", false) => "Wyłączony",
+                (_, true) => "Enabled",
+                (_, false) => "Disabled",
+            };
+            assert!(html.contains(&format!("<dd>{label}</dd>")));
+            let kick_only = get(&app, &path, &moderator_cookie, lang).await;
+            assert_eq!(
+                kick_only.status(),
+                if available {
+                    StatusCode::OK
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            );
+            let html = String::from_utf8(
+                to_bytes(kick_only.into_body(), 100000)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert_eq!(html.contains("value=\"kick\""), available);
+            assert!(!html.contains("value=\"note\""));
+        }
+        if !available {
+            for cookie in [&staff_cookie, &moderator_cookie] {
+                assert_eq!(
+                    staff_security_post(&app, &path, host, cookie, &csrf, attempted).await,
+                    StatusCode::SERVICE_UNAVAILABLE
+                );
+            }
+            assert_eq!(
+                kick_state(&db).await,
+                (1, "active".into(), "synthetic-hash".into(), 0)
+            );
+            if tls {
+                assert_eq!(
+                    export
+                        .router(db.pool.clone())
+                        .oneshot(poll(san))
+                        .await
+                        .unwrap()
+                        .status(),
+                    StatusCode::SERVICE_UNAVAILABLE
+                );
+            }
+            continue;
+        }
+        for (cookie, token, action, expected) in [
+            (
+                &support_cookie,
+                csrf.as_str(),
+                attempted,
+                StatusCode::FORBIDDEN,
+            ),
+            (&moderator_cookie, "wrong", attempted, StatusCode::FORBIDDEN),
+            (
+                &moderator_cookie,
+                csrf.as_str(),
+                "action=kick&reason=",
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            assert_eq!(
+                staff_security_post(&app, &path, host, cookie, token, action).await,
+                expected
+            );
+        }
+        assert_eq!(kick_state(&db).await.0, 1);
+        assert_eq!(
+            staff_security_post(&app, &path, host, &moderator_cookie, &csrf, attempted).await,
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(
+            kick_state(&db).await,
+            (2, "active".into(), "synthetic-hash".into(), 1)
+        );
+        let reader = export.router(db.pool.clone());
+        assert_eq!(
+            reader
+                .clone()
+                .oneshot(poll("other.example.invalid"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        for _ in 0..2 {
+            let page = reader.clone().oneshot(poll(san)).await.unwrap();
+            assert_eq!(page.status(), StatusCode::OK);
+            let page: serde_json::Value =
+                serde_json::from_slice(&to_bytes(page.into_body(), 100000).await.unwrap()).unwrap();
+            let kicks: Vec<_> = page["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| item["cause"] == 4)
+                .collect();
+            assert_eq!(kicks.len(), 1);
+            assert_eq!(kicks[0]["account_id"], db.target.to_string());
+            assert_eq!(kicks[0]["native_security_generation"], 2);
+        }
+        let audits: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE action='players.kick' AND target=$1",
+        )
+        .bind(db.target.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(audits, 1);
+    }
     db.close().await;
 }

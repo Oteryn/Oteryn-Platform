@@ -93,11 +93,34 @@ fn dns_name(name: &str) -> bool {
         })
 }
 
+/// The export is enabled only when its switch and dedicated identity qualify.
+#[derive(Debug)]
+pub struct ExportConfig(Option<IdentityMap>);
+
+impl ExportConfig {
+    pub fn from_vars(vars: Vec<(String, String)>) -> Self {
+        let settings = Settings::from_lookup(|key| {
+            vars.iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.clone())
+        });
+        Self(settings.enabled.then(|| identities(vars).ok()).flatten())
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub fn router(self, pool: PgPool) -> Router {
+        let settings = Settings {
+            enabled: self.enabled(),
+        };
+        router(pool, settings, Arc::new(self.0.unwrap_or_default()))
+    }
+}
+
 pub fn configured_router(pool: PgPool) -> Router {
-    let identities = identities(std::env::vars().collect());
-    let mut settings = Settings::from_lookup(|key| std::env::var(key).ok());
-    settings.enabled &= identities.is_ok();
-    router(pool, settings, Arc::new(identities.unwrap_or_default()))
+    ExportConfig::from_vars(std::env::vars().collect()).router(pool)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

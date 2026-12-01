@@ -844,12 +844,12 @@ fn enforcement_outcome_key(outcome: &EnforcementOutcome) -> &'static str {
         EnforcementOutcome::PlatformLocal => "platform-local",
         EnforcementOutcome::Pending => "game-pending",
         EnforcementOutcome::StoredResult(receipt) => match receipt.state {
-            EnforcementResultState::AcceptedPending => "game-pending",
+            EnforcementResultState::AcceptedPending => "game-accepted-pending",
             EnforcementResultState::Rejected => "game-rejected",
-            EnforcementResultState::Applied
-            | EnforcementResultState::Replaced
-            | EnforcementResultState::Revoked
-            | EnforcementResultState::Expired => "game-confirmed",
+            EnforcementResultState::Applied => "game-applied",
+            EnforcementResultState::Replaced => "game-replaced",
+            EnforcementResultState::Revoked => "game-revoked",
+            EnforcementResultState::Expired => "game-expired",
         },
     }
 }

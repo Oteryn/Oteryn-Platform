@@ -69,7 +69,11 @@ character_id = UUID postaci gracza
 platform-decision = Decyzja platformy
 platform-local = Tylko na platformie · Kara nie jest egzekwowana w grze
 game-pending = Oczekiwanie na potwierdzenie z gry
-game-confirmed = Decyzja potwierdzona przez grę
+game-accepted-pending = Gra przyjęła polecenie i je przetwarza
+game-applied = Gra nałożyła sankcję
+game-replaced = Gra zastąpiła sankcję
+game-revoked = Gra uchyliła sankcję
+game-expired = Gra potwierdziła wygaśnięcie sankcji
 game-rejected = Gra odrzuciła polecenie
 
 map-publication = Publikacja mapy

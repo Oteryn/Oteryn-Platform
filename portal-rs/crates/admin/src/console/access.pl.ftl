@@ -87,6 +87,7 @@ sanctions-apply-approved = Zatwierdzono nałożenie na Platformie
 sanctions-lift-pending = Zniesienie oczekuje na weryfikację
 sanctions-lift-approved = Zatwierdzono zniesienie na Platformie
 sanctions-expired = Upłynął termin weryfikacji lub proponowany okres sankcji
+sanctions-lift-window-expired = Upłynął termin zatwierdzenia uchylenia
 sanctions-history = Historia decyzji Platformy
 sanctions-dossier = Otwórz kartę postaci z gry
 sanctions-list = Przypisane decyzje Platformy
