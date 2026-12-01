@@ -18,6 +18,9 @@ use tower::ServiceExt;
 #[path = "shared_origin_tests.rs"]
 mod shared_origin_tests;
 
+#[path = "shared_return_tests.rs"]
+mod shared_return_tests;
+
 const STAFF: &str = "staff.example.test";
 const PUBLIC: &str = "public.example.test";
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -261,6 +264,30 @@ async fn finish_mfa(
     Ok(authenticated_cookie)
 }
 
+async fn staff_recovery_codes(pool: &PgPool) -> TestResult<Vec<String>> {
+    let account: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES('operator@example.test',$1,'active','en',now()) RETURNING id",
+    )
+    .bind(oteryn_identity::password::hash("test password")?)
+    .fetch_one(pool).await?;
+    let mfa = Mfa::new(pool.clone(), [7; 32]);
+    let enrollment = mfa
+        .enroll(account, "test password")
+        .await?
+        .ok_or("enrollment")?;
+    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
+    let code = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?
+        .generate(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
+    let codes = mfa
+        .confirm(account, "test password", &code)
+        .await?
+        .ok_or("confirmation")?;
+    let grant = sqlx::query("INSERT INTO account_roles(account_id, role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(account).execute(pool).await?;
+    assert_eq!(grant.rows_affected(), 1);
+    Ok(codes)
+}
+
 #[tokio::test]
 async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() -> TestResult {
     const CHILD: &str = "STAFF_HOST_BROWSER_TEST_CHILD";
@@ -285,26 +312,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         .await?
         .ok_or("PostgreSQL required")?;
     let pool = &db.pool;
-    let account: uuid::Uuid = sqlx::query_scalar(
-        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES('operator@example.test',$1,'active','en',now()) RETURNING id",
-    )
-    .bind(oteryn_identity::password::hash("test password")?)
-    .fetch_one(pool).await?;
-    let mfa = Mfa::new(pool.clone(), [7; 32]);
-    let enrollment = mfa
-        .enroll(account, "test password")
-        .await?
-        .ok_or("enrollment")?;
-    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
-    let code = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?
-        .generate(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
-    let codes = mfa
-        .confirm(account, "test password", &code)
-        .await?
-        .ok_or("confirmation")?;
-    let grant = sqlx::query("INSERT INTO account_roles(account_id, role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
-        .bind(account).execute(pool).await?;
-    assert_eq!(grant.rows_affected(), 1);
+    let codes = staff_recovery_codes(pool).await?;
 
     let identity = PortalIdentity::configured(pool.clone());
     let app = public_routes(pool.clone())

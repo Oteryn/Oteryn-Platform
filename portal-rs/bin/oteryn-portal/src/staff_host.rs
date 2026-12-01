@@ -1,4 +1,4 @@
-//! The dedicated browser host exposes only the staff console and its dependencies.
+//! Routing and post-login destinations for staff browser hosts.
 use axum::{
     Router,
     extract::{Request, State},
@@ -29,6 +29,11 @@ struct LoginQuery {
     next: String,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct SharedStaffHost {
+    pub(crate) login_get: bool,
+}
+
 pub(crate) fn configured(app: Router) -> Result<Router, Box<dyn std::error::Error>> {
     let config = PanelConfig::configured()?;
     let public = std::env::var("OTERYN_PUBLIC_ORIGIN").ok();
@@ -53,10 +58,47 @@ fn shares_public_host(host: &str, public_origin: Option<&str>) -> bool {
 }
 
 fn layer(app: Router, config: PanelConfig, public_origin: Option<&str>) -> Router {
-    if !config.admin_panel || shares_public_host(&config.host, public_origin) {
+    if !config.admin_panel {
         return app;
     }
+    if shares_public_host(&config.host, public_origin) {
+        return app.layer(middleware::from_fn_with_state(config, shared_host));
+    }
     app.layer(middleware::from_fn_with_state(config, boundary))
+}
+
+async fn shared_host(
+    State(config): State<PanelConfig>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path();
+    let is_login = login_path(path);
+    if (is_login || unlocalized(path) == "/mfa/challenge") && config.matches_host(request.headers())
+    {
+        let login_get = request.method() == Method::GET && is_login;
+        request
+            .extensions_mut()
+            .insert(SharedStaffHost { login_get });
+    }
+    next.run(request).await
+}
+
+fn requested_return(query: &str) -> Option<String> {
+    let input = serde_urlencoded::from_str::<LoginQuery>(query).ok()?;
+    oteryn_admin::web::admin_return_path(&input.next).map(str::to_owned)
+}
+
+pub(crate) async fn remember_shared_return(
+    session: &BrowserSession,
+    uri: &Uri,
+) -> Result<(), sqlx::Error> {
+    let target = uri.query().and_then(requested_return);
+    // A plain or invalid sign-in URL supersedes any abandoned admin sign-in.
+    if target.is_some() || pending_return(session).await?.is_some() {
+        session.set(RETURN, &target).await?;
+    }
+    Ok(())
 }
 
 async fn boundary(State(config): State<PanelConfig>, mut request: Request, next: Next) -> Response {
@@ -71,14 +113,10 @@ async fn boundary(State(config): State<PanelConfig>, mut request: Request, next:
     }
     if auth_path(path) {
         let destination = if login_path(path) && request.method() == Method::GET {
-            request.uri().query().map(|query| {
-                serde_urlencoded::from_str::<LoginQuery>(query)
-                    .ok()
-                    .and_then(|input| {
-                        oteryn_admin::web::admin_return_path(&input.next).map(str::to_owned)
-                    })
-                    .unwrap_or_else(|| "/admin".to_owned())
-            })
+            request
+                .uri()
+                .query()
+                .map(|query| requested_return(query).unwrap_or_else(|| "/admin".to_owned()))
         } else {
             None
         };
@@ -181,23 +219,19 @@ pub(crate) async fn keep_return(
     Ok(())
 }
 
+pub(crate) async fn take_return(session: &BrowserSession) -> Result<Option<String>, sqlx::Error> {
+    let target = pending_return(session).await?;
+    if target.is_some() {
+        session.set(RETURN, &None).await?;
+    }
+    Ok(target.filter(|path| oteryn_admin::web::admin_return_path(path).is_some()))
+}
+
 pub(crate) async fn return_after_login(session: &BrowserSession) -> Result<Response, StatusCode> {
-    let target = pending_return(session)
+    let target = take_return(session)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    if target.is_some() {
-        session
-            .set(RETURN, &None)
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    }
-    Ok(Redirect::to(
-        target
-            .as_deref()
-            .and_then(oteryn_admin::web::admin_return_path)
-            .unwrap_or("/admin"),
-    )
-    .into_response())
+    Ok(Redirect::to(target.as_deref().unwrap_or("/admin")).into_response())
 }
 
 pub(crate) fn title(language: Language) -> String {
