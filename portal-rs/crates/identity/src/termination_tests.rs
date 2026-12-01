@@ -1218,6 +1218,115 @@ async fn make_disposal_due(db: &Database, closure: Uuid) -> TestResult {
 }
 
 #[tokio::test]
+async fn postgres_disposal_erases_invite_issued_while_finalization_waits() -> TestResult {
+    use oteryn_db::outbox::Cleanup;
+    use std::time::Duration;
+
+    for locale in ["en", "pl"] {
+        let db = Database::new().await?.ok_or("PostgreSQL required")?;
+        let subject = db.account().await?;
+        let issuer = db.account().await?;
+        let address: String =
+            sqlx::query_scalar("UPDATE accounts SET locale=$2 WHERE id=$1 RETURNING email")
+                .bind(subject)
+                .bind(locale)
+                .fetch_one(&db.pool)
+                .await?;
+        let service = service(&db, Arc::new(BoundaryFixture::default()))?;
+        let closure = request(&service, subject).await?;
+        db.due(closure.id).await?;
+
+        let mut issuance = db.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(71010)")
+            .execute(&mut *issuance)
+            .await?;
+        let issuer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *issuance)
+            .await?;
+        let finalizer = tokio::spawn(async move { service.run_worker(10).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT FROM pg_stat_activity
+                     WHERE wait_event='advisory' AND $1=ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(issuer_pid)
+                .fetch_one(&db.pool)
+                .await?;
+                if waiting {
+                    return Ok::<(), sqlx::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+
+        // Model the issuer's fenced writes with the production INSERT clock.
+        let invite = Uuid::now_v7();
+        let owner: Option<Uuid> = sqlx::query_scalar(
+            "INSERT INTO staff_invites
+                (id,email,role_ids,invited_by,token_hash,locale,created_at,expires_at,request_key)
+             VALUES ($1,$2,ARRAY[uuidv7()],$3,sha256(uuid_send($1)),$4,
+                     statement_timestamp(),statement_timestamp()+interval '48 hours',uuidv7())
+             RETURNING recipient_at_issuance",
+        )
+        .bind(invite)
+        .bind(address)
+        .bind(issuer)
+        .bind(locale)
+        .fetch_one(&mut *issuance)
+        .await?;
+        assert_eq!(owner, Some(subject));
+        oteryn_db::outbox::enqueue(
+            &mut issuance,
+            "email.staff-invite",
+            &serde_json::json!({"invite": invite, "ciphertext": [0]}).to_string(),
+            &invite.to_string(),
+            OffsetDateTime::now_utc(),
+            5,
+        )
+        .await?;
+        issuance.commit().await?;
+        assert_eq!(finalizer.await??.finalized, 1);
+        assert_staff_invites(&db, &[invite], true).await?;
+
+        // Age both clocks equally so the retention sweep sees the original ordering.
+        sqlx::query(
+            "WITH aged_invite AS (
+                 UPDATE staff_invites SET created_at=created_at-interval '744 hours',
+                                          expires_at=expires_at-interval '744 hours' WHERE id=$1
+             )
+             UPDATE account_terminations SET finalized_at=finalized_at-interval '744 hours'
+             WHERE id=$2",
+        )
+        .bind(invite)
+        .bind(closure.id)
+        .execute(&db.pool)
+        .await?;
+        let options = (*db.pool.connect_options())
+            .clone()
+            .options([("search_path", db.schema.as_str())]);
+        let worker_pool = PgPool::connect_with(options).await?;
+        let retention = retention::Retention(worker_pool.clone());
+        retention.clean().await?;
+        assert!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT a.status='closed' AND t.disposed_at IS NOT NULL
+                    AND t.disposal_audit_id IS NOT NULL AND t.disposal_addresses IS NULL
+             FROM account_terminations t JOIN accounts a ON a.id=t.account_id WHERE t.id=$1",
+            )
+            .bind(closure.id)
+            .fetch_one(&worker_pool)
+            .await?
+        );
+        assert_staff_invites(&db, &[invite], false).await?;
+        worker_pool.close().await;
+        db.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn postgres_disposal_erases_attributable_staff_invites() -> TestResult {
     let db = Database::new().await?.ok_or("PostgreSQL required")?;
     let subject = db.account().await?;
