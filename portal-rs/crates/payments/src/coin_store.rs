@@ -1865,8 +1865,9 @@ impl CoinPurchases {
     /// - Credited order: unwind cancellable holds, debit available coins up to
     ///   the original credit and hold the payer for any shortfall. A chargeback
     ///   after a refund advances the state without a new money effect.
-    /// - Not yet credited: the reversal is recorded, the order is held in
-    ///   `processing` for review and a later settlement is fenced.
+    /// - Not yet credited: a full Stripe refund closes a held capture when
+    ///   there is no local refund booking. Other reversals stay in review.
+    ///   The reversal record fences later settlement in both cases.
     async fn reverse(
         &self,
         tx: &mut Transaction<'static, Postgres>,
@@ -1895,15 +1896,40 @@ impl CoinPurchases {
             {
                 return Err(Error::IllegalTransition);
             }
+            let closes_held_capture = reversal.is_none()
+                && event.state == EventState::Refunded
+                && self.provider.merchant().is_some()
+                && current == "succeeded"
+                && order.order.state == OrderState::Processing
+                && order.order.review_required
+                && !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT FROM stripe_pre_credit_refunds
+                     WHERE order_id=$1 AND outcome IS DISTINCT FROM 'refused')",
+                )
+                .bind(order.order.order_id)
+                .fetch_one(&mut **tx)
+                .await?;
             sqlx::query("UPDATE payment_intents SET state=$2, updated_at=now() WHERE id=$1 AND state NOT IN ($2,'chargeback')")
                 .bind(event.intent_id).bind(event.state.as_str())
                 .execute(&mut **tx).await?;
             if reversal.is_none() {
                 self.record_reversal(tx, key, event, order, kind, ("fenced", 0))
                     .await?;
-                sqlx::query("UPDATE coin_purchase_orders SET state='processing', revision=revision+1, checkout_url=NULL, code=$2, review_required=true, updated_at=now() WHERE id=$1")
-                    .bind(order.order.order_id).bind(REVERSAL_REVIEW_CODE)
-                    .execute(&mut **tx).await?;
+                let (state, code) = if closes_held_capture {
+                    (OrderState::Refunded, "COIN_ORDER_REFUNDED_BEFORE_CREDIT")
+                } else {
+                    (OrderState::Processing, REVERSAL_REVIEW_CODE)
+                };
+                sqlx::query(
+                    "UPDATE coin_purchase_orders SET state=$2, revision=revision+1,
+                        checkout_url=NULL, code=$3, review_required=$4, updated_at=now() WHERE id=$1",
+                )
+                .bind(order.order.order_id)
+                .bind(state.as_str())
+                .bind(code)
+                .bind(!closes_held_capture)
+                .execute(&mut **tx)
+                .await?;
             }
             return Ok(());
         }
