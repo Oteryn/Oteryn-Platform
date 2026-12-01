@@ -255,9 +255,17 @@ fn correction_app(
 }
 
 async fn correction_form(app: &Router) -> Result<(String, String), Box<dyn std::error::Error>> {
+    let (cookie, csrf, _) = verification_form(app, "/en/verify-email/correct").await?;
+    Ok((cookie, csrf))
+}
+
+async fn verification_form(
+    app: &Router,
+    path: &str,
+) -> Result<(String, String, String), Box<dyn std::error::Error>> {
     let response = app
         .clone()
-        .oneshot(Request::get("/en/verify-email/correct").body(Body::empty())?)
+        .oneshot(Request::get(path).body(Body::empty())?)
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
     let cookie = response.headers()["set-cookie"]
@@ -267,17 +275,36 @@ async fn correction_form(app: &Router) -> Result<(String, String), Box<dyn std::
         .ok_or("missing session cookie")?
         .to_owned();
     let body = axum::body::to_bytes(response.into_body(), 65536).await?;
-    let csrf = std::str::from_utf8(&body)?
+    let html = String::from_utf8(body.to_vec())?;
+    let csrf = html
         .split_once("name=\"_csrf\" value=\"")
         .and_then(|(_, rest)| rest.split_once('"'))
         .ok_or("missing correction form CSRF token")?
         .0
         .to_owned();
-    Ok((cookie, csrf))
+    Ok((cookie, csrf, html))
 }
 
 fn correction_request(
     locale: &str,
+    cookie: &str,
+    csrf: &str,
+    email: &str,
+    new_email: &str,
+    password: &str,
+) -> Result<Request<Body>, Box<dyn std::error::Error>> {
+    send_correction(
+        &format!("/{locale}/verify-email/correct"),
+        cookie,
+        csrf,
+        email,
+        new_email,
+        password,
+    )
+}
+
+fn send_correction(
+    path: &str,
     cookie: &str,
     csrf: &str,
     email: &str,
@@ -290,7 +317,7 @@ fn correction_request(
         ("new_email", new_email),
         ("password", password),
     ])?;
-    Ok(Request::post(format!("/{locale}/verify-email/correct"))
+    Ok(Request::post(path)
         .header("cookie", cookie)
         .header("content-type", "application/x-www-form-urlencoded")
         .body(Body::from(body))?)
@@ -809,6 +836,300 @@ async fn expired_verification_link_allows_resend_for_a_different_account_while_s
             .fetch_one(&db.pool)
             .await?,
         signed_in
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn legacy_signup_recovery_is_reachable_in_both_locales_and_keeps_general_correction_gated()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (locale, flag, action) in [
+        ("pl", false, "recover"),
+        ("en", false, "recover"),
+        ("pl", true, "correct"),
+        ("en", true, "correct"),
+    ] {
+        let db = database::Database::open()
+            .await?
+            .ok_or("PostgreSQL required")?;
+        let original = "owner@[192.0.2.1]";
+        let replacement = "owner@example.test";
+        let password = "A pending signup password";
+        let hash = password::hash(password)?;
+        let id: AccountId = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,locale) VALUES($1,$2,$3) RETURNING id",
+        )
+        .bind(original)
+        .bind(&hash)
+        .bind(locale)
+        .fetch_one(&db.pool)
+        .await?;
+        let ordinary: AccountId = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,locale) VALUES('ordinary@example.test',$1,$2) RETURNING id",
+        )
+        .bind(&hash)
+        .bind(locale)
+        .fetch_one(&db.pool)
+        .await?;
+
+        // Persist a pre-fix token without running the current issuance path.
+        let old_token = "a".repeat(64);
+        sqlx::query("INSERT INTO account_email_tokens(account_id,token_hash,purpose,expires_at) VALUES($1,$2,'verify_email',now()+interval '1 hour')")
+            .bind(id).bind(verify::token_hash(&old_token)).execute(&db.pool).await?;
+        let app = correction_app(&db, flag)?;
+        let inbox = app
+            .clone()
+            .oneshot(Request::get(format!("/{locale}/register/check-inbox")).body(Body::empty())?)
+            .await?;
+        let html = String::from_utf8(
+            axum::body::to_bytes(inbox.into_body(), 65536)
+                .await?
+                .to_vec(),
+        )?;
+        let optional = format!("/{locale}/verify-email/correct");
+        let resend = format!("/{locale}/verify-email/resend");
+        assert_eq!(html.contains(&format!("href=\"{optional}\"")), flag);
+        assert!(html.contains(&format!("href=\"{resend}\"")));
+        let (_, _, html) = verification_form(&app, &resend).await?;
+        let recovery = format!("/{locale}/verify-email/recover");
+        assert!(html.contains(&format!("href=\"{recovery}\"")));
+        let path = format!("/{locale}/verify-email/{action}");
+        let (cookie, csrf, html) = verification_form(&app, &path).await?;
+        assert!(html.contains(&format!("action=\"{path}\"")));
+        assert!(html.contains("name=\"email\" type=\"text\""));
+        assert!(html.contains("name=\"new_email\" type=\"email\""));
+        let title = match (locale, flag) {
+            ("pl", false) => "Odzyskaj konto z nieobsługiwanym adresem e-mail",
+            ("pl", true) => "Popraw adres e-mail podany przy rejestracji",
+            ("en", false) => "Recover a signup with an unsupported email address",
+            _ => "Correct your signup email",
+        };
+        assert!(html.contains(title));
+        if !flag {
+            for request in [
+                Request::get(&optional).body(Body::empty())?,
+                send_correction(&optional, &cookie, &csrf, original, replacement, password)?,
+            ] {
+                assert_eq!(
+                    app.clone().oneshot(request).await?.status(),
+                    StatusCode::NOT_FOUND
+                );
+            }
+        }
+        for (path, csrf, email, target, proof, status) in [
+            (
+                path.as_str(),
+                "",
+                original,
+                replacement,
+                password,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                &path,
+                &csrf,
+                original,
+                replacement,
+                "wrong password",
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                &path,
+                &csrf,
+                original,
+                "new@[192.0.2.2]",
+                password,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                &recovery,
+                &csrf,
+                "ordinary@example.test",
+                replacement,
+                password,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(send_correction(path, &cookie, csrf, email, target, proof)?)
+                .await?;
+            assert_eq!(response.status(), status);
+        }
+        let accounts = oteryn_identity::accounts::Accounts {
+            pool: db.pool.clone(),
+        };
+        assert_eq!(
+            accounts.find_by_email(original).await?.map(|a| a.id),
+            Some(id)
+        );
+        assert_eq!(
+            accounts
+                .find_by_email("ordinary@example.test")
+                .await?
+                .map(|a| a.id),
+            Some(ordinary)
+        );
+        assert!(verify::available(&db.pool, &old_token).await?);
+
+        if locale == "pl" && !flag {
+            for (email, has_mfa, prior_change) in [
+                ("staff@[192.0.2.1]", true, false),
+                ("reverify@[192.0.2.1]", false, true),
+            ] {
+                sqlx::query("INSERT INTO accounts(email,password_hash,locale,login_mfa_required,email_change_blocked_until)
+                             VALUES($1,$2,$3,$4,CASE WHEN $5 THEN now()-interval '1 day' ELSE '-infinity' END)")
+                    .bind(email).bind(&hash).bind(locale).bind(has_mfa).bind(prior_change)
+                    .execute(&db.pool).await?;
+                let response = app
+                    .clone()
+                    .oneshot(send_correction(
+                        &recovery,
+                        &cookie,
+                        &csrf,
+                        email,
+                        replacement,
+                        password,
+                    )?)
+                    .await?;
+                assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+                assert!(accounts.find_by_email(email).await?.is_some());
+            }
+        }
+
+        let request = || {
+            send_correction(
+                &path,
+                &cookie,
+                &csrf,
+                " OWNER@[192.0.2.1] ",
+                replacement,
+                password,
+            )
+        };
+        let (a, b) = tokio::try_join!(
+            app.clone().oneshot(request()?),
+            app.clone().oneshot(request()?),
+        )?;
+        let mut statuses = [a.status(), b.status()];
+        statuses.sort_unstable();
+        assert_eq!(
+            statuses,
+            [StatusCode::SEE_OTHER, StatusCode::UNPROCESSABLE_ENTITY]
+        );
+        for response in [a, b] {
+            if response.status() == StatusCode::SEE_OTHER {
+                assert_eq!(
+                    response.headers()["location"],
+                    format!("/{locale}/register/check-inbox")
+                );
+                assert!(!response.headers().contains_key("set-cookie"));
+            }
+        }
+        assert_eq!(
+            app.clone().oneshot(request()?).await?.status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert!(accounts.find_by_email(original).await?.is_none());
+        let pending = accounts
+            .find_by_email(replacement)
+            .await?
+            .ok_or("missing corrected account")?;
+        assert_eq!(pending.id, id);
+        assert!(pending.email_verified_at.is_none());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM outbox WHERE kind='email.verify'")
+                .fetch_one(&db.pool)
+                .await?,
+            1
+        );
+        let token = latest_verification_token(&db, id).await?;
+        // A new router sees only the committed account, token and session state.
+        drop(app);
+        let app = correction_app(&db, flag)?;
+        for (token, status) in [
+            (&old_token, StatusCode::UNPROCESSABLE_ENTITY),
+            (&token, StatusCode::OK),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post(format!("/{locale}/verify-email?token={token}"))
+                        .header("cookie", &cookie)
+                        .header("x-csrf-token", &csrf)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), status);
+        }
+        let account = accounts
+            .find_by_email(replacement)
+            .await?
+            .ok_or("missing verified account")?;
+        assert_eq!(account.id, id);
+        assert_eq!(account.status, "active");
+        assert!(account.email_verified_at.is_some());
+        db.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_signup_resend_suppresses_both_anonymous_and_signed_in_delivery()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let original = "owner@[192.0.2.1]";
+    let id: AccountId = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,locale) VALUES($1,'unused','pl') RETURNING id",
+    )
+    .bind(original)
+    .fetch_one(&db.pool)
+    .await?;
+    let app = correction_app(&db, false)?;
+    let path = "/pl/verify-email/resend";
+    let (cookie, csrf, _) = verification_form(&app, path).await?;
+    let request = || -> Result<Request<Body>, Box<dyn std::error::Error>> {
+        Ok(Request::post(path)
+            .header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(serde_urlencoded::to_string([
+                ("_csrf", csrf.as_str()),
+                ("email", original),
+            ])?))?)
+    };
+    let count = || {
+        sqlx::query_as::<_, (i64, i64)>(
+        "SELECT (SELECT count(*) FROM account_email_tokens), (SELECT count(*) FROM outbox WHERE kind='email.verify')",
+    ).fetch_one(&db.pool)
+    };
+    assert_eq!(
+        app.clone().oneshot(request()?).await?.status(),
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        count().await?,
+        (0, 0),
+        "anonymous resend queued legacy mail"
+    );
+
+    let raw = "c".repeat(64);
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at) VALUES($1,$2,'fixture',$3,now()+interval '1 hour',now()+interval '1 day')")
+        .bind(Sha256::digest(raw.as_bytes()).to_vec()).bind(id).bind(&csrf).execute(&db.pool).await?;
+    let response = app
+        .oneshot(
+            Request::post(path)
+                .header("cookie", format!("{}={raw}", crate::session::COOKIE_NAME))
+                .header("x-csrf-token", &csrf)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        count().await?,
+        (0, 0),
+        "signed-in resend queued legacy mail"
     );
     db.close().await
 }

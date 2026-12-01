@@ -1,5 +1,8 @@
 //! One-use verification tokens, persisted only as SHA-256 digests.
-use crate::accounts::{AccountId, Accounts};
+use crate::{
+    accounts::{AccountId, Accounts},
+    register::valid_verification_email,
+};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 pub fn token_hash(token: &str) -> Vec<u8> {
@@ -12,7 +15,15 @@ pub async fn issue(
     locale: &str,
 ) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE account_email_tokens SET used_at=now(),updated_at=now() WHERE account_id=$1 AND purpose='verify_email' AND used_at IS NULL").bind(id).execute(&mut **tx).await?;
-    queue_new_token(tx, id, locale).await
+    // Older pending accounts may predate SMTP recipient validation.
+    let email: String = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1")
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await?;
+    if valid_verification_email(&email) {
+        queue_new_token(tx, id, locale).await?;
+    }
+    Ok(())
 }
 
 async fn queue_new_token(
@@ -82,37 +93,47 @@ pub async fn resend(
     let actor = id.into();
     let id = actor.account;
     let mut tx = pool.begin().await?;
-    let locale:Option<String>=sqlx::query_scalar("SELECT locale FROM accounts WHERE id=$1 AND status='pending_verification' AND email_verified_at IS NULL FOR UPDATE").bind(id).fetch_optional(&mut *tx).await?;
-    let Some(locale) = locale else {
+    let account: Option<(String, String)> = sqlx::query_as(
+        "SELECT email,locale FROM accounts WHERE id=$1
+         AND status='pending_verification' AND email_verified_at IS NULL FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((email, locale)) = account else {
         return Ok(false);
     };
     if !actor.live(&mut tx).await? {
         return Ok(false);
     }
-    resend_locked(tx, id, &locale).await
+    resend_locked(tx, id, &email, &locale).await
 }
 
 /// Public resend targets the submitted address, including after concurrent corrections.
 pub async fn resend_to_email(pool: &PgPool, email: &str) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    let account: Option<(AccountId, String)> = sqlx::query_as(
-        "SELECT id,locale FROM accounts WHERE lower(email)=$1
+    let account: Option<(AccountId, String, String)> = sqlx::query_as(
+        "SELECT id,email,locale FROM accounts WHERE lower(email)=$1
          AND status='pending_verification' AND email_verified_at IS NULL FOR UPDATE",
     )
     .bind(email)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((id, locale)) = account else {
+    let Some((id, email, locale)) = account else {
         return Ok(false);
     };
-    resend_locked(tx, id, &locale).await
+    resend_locked(tx, id, &email, &locale).await
 }
 
 async fn resend_locked(
     mut tx: Transaction<'_, Postgres>,
     id: AccountId,
+    email: &str,
     locale: &str,
 ) -> Result<bool, sqlx::Error> {
+    if !valid_verification_email(email) {
+        return Ok(false);
+    }
     let recent: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM account_email_tokens WHERE account_id=$1 AND purpose='verify_email' AND updated_at>clock_timestamp()-interval '60 seconds')").bind(id).fetch_one(&mut *tx).await?;
     if recent {
         return Ok(false);

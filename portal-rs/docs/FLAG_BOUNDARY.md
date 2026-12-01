@@ -32,6 +32,11 @@ POST returns 405. Native ticket issuance returns its 401 protocol refusal. Nativ
 lookup returns 503. Internal 503 responses are the disabled guard response.
 Browser and API 503 entries cover explicitly unavailable feature surfaces.
 
+The signup resend page links to `/verify-email/recover` for legacy pending
+signups with unsupported original addresses. Its POST requires configured
+verification delivery and the signup password. General pending signup email
+correction has its own flag.
+
 | Flag | Routes | Worker or cleanup | Database writes |
 | --- | --- | --- | --- |
 | `GAME_AUTH_CHARACTER_BOOTSTRAP_INTENT_ENABLED` | `P503@internal:/internal/v1/game-auth/character-bootstrap-intents/read` | — | Operator issuance only. character_bootstrap_intents, character_bootstrap_intent_authority, audit_log |

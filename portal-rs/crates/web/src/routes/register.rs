@@ -375,8 +375,16 @@ async fn submit(
 async fn inbox(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
+    flags: Option<Extension<oteryn_identity::consents::FeatureFlags>>,
 ) -> Result<Response, StatusCode> {
-    Ok(super::verify::message(language, &session, "verify-inbox", StatusCode::OK).await)
+    Ok(super::verify::message(
+        language,
+        &session,
+        "verify-inbox",
+        StatusCode::OK,
+        flags.as_deref(),
+    )
+    .await)
 }
 
 fn allows_placeholder_editions() -> bool {

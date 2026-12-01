@@ -139,6 +139,9 @@ async fn fixture(name: &str, mode: &str) -> Result {
         .env("OTERYN_ACCOUNT_SESSIONS", "false")
         .env("OTERYN_ACCOUNT_LOGIN", "false")
         .env("OTERYN_ACCOUNT_PASSKEYS", "false");
+    if name == "legacy_signup_recovery_delivers_only_the_replacement_link" {
+        command.env("OTERYN_PENDING_SIGNUP_EMAIL_CORRECTION_ENABLED", "false");
+    }
     if matches!(
         name,
         "production_registration_account_exists" | "production_legal_signup_refusals"
@@ -224,6 +227,13 @@ async fn fixture(name: &str, mode: &str) -> Result {
 
     if name.contains("registration") || name.contains("credentials") || name.contains("suspended") {
         assert_eq!(count, 1);
+    }
+    if name == "legacy_signup_recovery_delivers_only_the_replacement_link" {
+        assert_eq!(count, 1);
+        let mail = emails[0].replace("=\r\n", "").replace("=3D", "=");
+        assert!(mail.contains("To: repaired@example.test"));
+        assert!(mail.contains("/pl/verify-email?token="));
+        assert!(!mail.contains(&"a".repeat(64)));
     }
     if name == "production_smtp_senders_both_tls_modes" {
         assert_eq!(count, 4);
@@ -1116,4 +1126,109 @@ async fn browser_account_source_budgets_separate_proxy_clients() -> Result {
         start.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+async fn run_signup_recovery_worker(schema: &str) -> Result {
+    let mut worker = std::process::Command::new(std::env::current_exe()?);
+    worker
+        .args([
+            "--exact",
+            "audit_l9_tests::legacy_signup_recovery_delivers_only_the_replacement_link",
+        ])
+        .env("LEGACY_SIGNUP_WORKER_SCHEMA", schema);
+    let output = tokio::task::spawn_blocking(move || worker.output()).await??;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_signup_recovery_delivers_only_the_replacement_link() -> Result {
+    if let Ok(schema) = std::env::var("LEGACY_SIGNUP_WORKER_SCHEMA") {
+        let options = std::env::var("PORTAL_TEST_DATABASE_URL")?
+            .parse::<sqlx::postgres::PgConnectOptions>()?
+            .options([("search_path", schema)]);
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_with(options)
+            .await?;
+        return drain(&pool).await;
+    }
+    if std::env::var("L9_CHILD").is_err() {
+        return fixture(
+            "legacy_signup_recovery_delivers_only_the_replacement_link",
+            "starttls",
+        )
+        .await;
+    }
+    let db = empty_database().await?;
+    let schema: String = sqlx::query_scalar("SELECT current_schema()")
+        .fetch_one(&db.pool)
+        .await?;
+    let original = "owner@[192.0.2.1]";
+    let replacement = "repaired@example.test";
+    let password = "legacy signup password";
+    let id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,locale) VALUES($1,$2,'pl') RETURNING id",
+    )
+    .bind(original)
+    .bind(oteryn_identity::password::hash(password)?)
+    .fetch_one(&db.pool)
+    .await?;
+    let old_token = "a".repeat(64);
+    sqlx::query("INSERT INTO account_email_tokens(account_id,token_hash,purpose,expires_at) VALUES($1,$2,'verify_email',now()+interval '1 hour')")
+        .bind(id).bind(oteryn_identity::verify::token_hash(&old_token)).execute(&db.pool).await?;
+    // Reclaim a pre-fix worker's expired lease against the still-legacy account.
+    sqlx::query(
+        "INSERT INTO outbox(kind,payload,idempotency_key,state,attempts,leased_until)
+         VALUES ('email.verify',$1,'legacy-claim','running',1,now()-interval '1 second')",
+    )
+    .bind(serde_json::json!({"account_id": id, "locale": "pl", "token": old_token}))
+    .execute(&db.pool)
+    .await?;
+    run_signup_recovery_worker(&schema).await?;
+
+    let router = || crate::registration_delivery::admission(app(db.pool.clone()));
+    let browser = browser(&db.pool, None).await?;
+    let post = |path: &str, body: &str| {
+        request("POST", path, &browser, "10.0.0.1:1234", "192.0.2.90", body)
+    };
+    let body = serde_urlencoded::to_string([
+        ("email", original),
+        ("new_email", replacement),
+        ("password", password),
+    ])?;
+    let recovered = router()
+        .oneshot(post("/pl/verify-email/recover", &body)?)
+        .await?;
+    assert_eq!(recovered.status(), StatusCode::SEE_OTHER);
+
+    // Replay a restored copy of the old job alongside the replacement. A fresh
+    // worker must send only the replacement link to the replacement mailbox.
+    sqlx::query("INSERT INTO outbox(kind,payload,idempotency_key)
+                 SELECT kind,payload,'restored-legacy-claim' FROM outbox WHERE idempotency_key='legacy-claim'")
+        .execute(&db.pool).await?;
+    run_signup_recovery_worker(&schema).await?;
+    let new_token: String = sqlx::query_scalar(
+        "SELECT payload->>'token' FROM outbox WHERE kind='email.verify'
+         AND idempotency_key NOT IN ('legacy-claim','restored-legacy-claim')",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    for (token, expected) in [
+        (&old_token, StatusCode::UNPROCESSABLE_ENTITY),
+        (&new_token, StatusCode::OK),
+    ] {
+        let response = router()
+            .oneshot(post(&format!("/pl/verify-email?token={token}"), "")?)
+            .await?;
+        assert_eq!(response.status(), expected);
+    }
+    let active: bool = sqlx::query_scalar(
+        "SELECT email=$2 AND status='active' AND email_verified_at IS NOT NULL FROM accounts WHERE id=$1",
+    ).bind(id).bind(replacement).fetch_one(&db.pool).await?;
+    assert!(active);
+    db.close().await
 }

@@ -1281,3 +1281,39 @@ async fn disposal_removes_queued_and_terminal_mail_from_duplicate_signup() -> Re
     );
     db.close().await
 }
+
+#[tokio::test]
+async fn staff_locale_edit_queues_verification_only_for_a_deliverable_address() -> Result {
+    use oteryn_identity::staff_account::{self, Edit, Field};
+
+    let db = Database::empty_legal()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    for (email, expected_jobs) in [("owner@[192.0.2.1]", 0), ("owner@example.test", 1)] {
+        let id: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,locale) VALUES($1,'unused','en') RETURNING id",
+        ).bind(email).fetch_one(&db.pool).await?;
+        let mut tx = db.pool.begin().await?;
+        sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        let current = staff_account::details(&mut tx, id)
+            .await?
+            .ok_or("missing pending account")?;
+        assert!(
+            Edit::parse(Field::Locale, "pl")?
+                .apply(&mut tx, id, &current)
+                .await?
+        );
+        tx.commit().await?;
+        let state: (String, i64, i64) = sqlx::query_as(
+            "SELECT locale,
+                    (SELECT count(*) FROM outbox WHERE kind='email.verify' AND payload->>'account_id'=a.id::text AND payload->>'locale'='pl'),
+                    (SELECT count(*) FROM account_email_tokens WHERE account_id=a.id AND used_at IS NULL)
+             FROM accounts a WHERE id=$1",
+        ).bind(id).fetch_one(&db.pool).await?;
+        assert_eq!(state, ("pl".into(), expected_jobs, expected_jobs));
+    }
+    db.close().await
+}

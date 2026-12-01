@@ -3,7 +3,7 @@
 use crate::worker::{Handler, HandlerFuture, Registry};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor, message::SinglePart};
 use oteryn_admin::rbac::staff::{self, InvitationKey};
-use oteryn_identity::verify::token_hash;
+use oteryn_identity::{register::valid_verification_email, verify::token_hash};
 use oteryn_notify::smtp::AccountMail;
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -157,6 +157,11 @@ impl Mailer {
         let Some((email, locale)) = account else {
             return Ok(None);
         };
+        // Retire jobs queued before recipient validation. Recovery issues a new
+        // token and job once the account has a usable address.
+        if !valid_verification_email(&email) {
+            return Ok(None);
+        }
         if locale != payload.locale || !matches!(locale.as_str(), "en" | "pl") {
             return Err("invalid verification locale".into());
         }
@@ -247,6 +252,7 @@ mod tests {
                     "/register",
                     "/verify-email/resend",
                     "/verify-email/correct",
+                    "/verify-email/recover",
                     "/verify-email",
                 ] {
                     let response = app
@@ -600,6 +606,9 @@ fn admission_with_readiness(app: axum::Router, ready: bool, login: bool) -> axum
                                 | "/verify-email/correct"
                                 | "/pl/verify-email/correct"
                                 | "/en/verify-email/correct"
+                                | "/verify-email/recover"
+                                | "/pl/verify-email/recover"
+                                | "/en/verify-email/recover"
                         )))
             {
                 return (

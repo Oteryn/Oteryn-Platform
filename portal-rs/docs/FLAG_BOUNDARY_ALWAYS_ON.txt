@@ -82,6 +82,7 @@ public G /en/start
 public G /en/support
 public G /en/support/report-a-bug
 public G /en/verify-email
+public G /en/verify-email/recover
 public G /en/verify-email/resend
 public G /events
 public G /events/calendar.css
@@ -115,6 +116,7 @@ public G /pl/start
 public G /pl/support
 public G /pl/support/report-a-bug
 public G /pl/verify-email
+public G /pl/verify-email/recover
 public G /pl/verify-email/resend
 public G /readyz
 public G /register
@@ -129,6 +131,7 @@ public G /static/thais/shop-en.html
 public G /static/thais/shop-pl.html
 public G /today
 public G /verify-email
+public G /verify-email/recover
 public G /verify-email/resend
 public G /wiki
 public G /wiki/articles/{slug}
@@ -215,6 +218,7 @@ public P /en/account/security/native-devices
 public P /en/register
 public P /en/register/abuse/challenge
 public P /en/verify-email
+public P /en/verify-email/recover
 public P /en/verify-email/resend
 public P /internal/v1/game-public/house
 public P /internal/v1/game-public/world-online
@@ -222,10 +226,12 @@ public P /pl/account/security/native-devices
 public P /pl/register
 public P /pl/register/abuse/challenge
 public P /pl/verify-email
+public P /pl/verify-email/recover
 public P /pl/verify-email/resend
 public P /register
 public P /register/abuse/challenge
 public P /verify-email
+public P /verify-email/recover
 public P /verify-email/resend
 public P /{lang}/account/bazaar/history
 public P /{lang}/account/display

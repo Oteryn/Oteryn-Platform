@@ -16,7 +16,9 @@ use oteryn_identity::{
     AccountId,
     accounts::{address_available, claim_lock, normalize_email},
     consents::FeatureFlags,
-    password, reset, verify,
+    password,
+    register::valid_verification_email,
+    reset, verify,
 };
 use serde::Deserialize;
 const FLASH: SessionKey<String> = SessionKey::new("identity.verification_flash");
@@ -39,6 +41,19 @@ pub fn routes() -> Router<AppState> {
         )
         .merge(
             Router::new()
+                .route("/verify-email/recover", get(correction_form).post(correct))
+                .route(
+                    "/pl/verify-email/recover",
+                    get(correction_form).post(correct),
+                )
+                .route(
+                    "/en/verify-email/recover",
+                    get(correction_form).post(correct),
+                )
+                .layer(Extension(CorrectionScope::Legacy)),
+        )
+        .merge(
+            Router::new()
                 .route("/verify-email/correct", get(correction_form).post(correct))
                 .route(
                     "/pl/verify-email/correct",
@@ -48,6 +63,7 @@ pub fn routes() -> Router<AppState> {
                     "/en/verify-email/correct",
                     get(correction_form).post(correct),
                 )
+                .layer(Extension(CorrectionScope::General))
                 .route_layer(axum::middleware::from_fn(gate_correction)),
         )
 }
@@ -77,8 +93,15 @@ pub(crate) async fn message(
     session: &BrowserSession,
     key: &'static str,
     status: StatusCode,
+    flags: Option<&FeatureFlags>,
 ) -> Response {
-    render_message(language, key, status, session.account_id().await.is_some())
+    render_message(
+        language,
+        key,
+        status,
+        session.account_id().await.is_some(),
+        correction_enabled(flags),
+    )
 }
 
 fn render_message(
@@ -86,13 +109,14 @@ fn render_message(
     key: &'static str,
     status: StatusCode,
     authenticated: bool,
+    correction_enabled: bool,
 ) -> Response {
     let page = VerifyPage {
         lang: language.code(),
         language,
         key,
         authenticated,
-        correction_enabled: correction_enabled(),
+        correction_enabled,
     };
     let mut response = crate::render(&page);
     *response.status_mut() = status;
@@ -127,7 +151,7 @@ async fn verification(
     Extension(limiter): Extension<crate::ratelimit::RateLimiter>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
-    Extension(query): Extension<Token>,
+    (Extension(query), flags): (Extension<Token>, Option<Extension<FeatureFlags>>),
     peer: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     (method, headers): (axum::http::Method, axum::http::HeaderMap),
 ) -> Result<Response, StatusCode> {
@@ -173,6 +197,7 @@ async fn verification(
             &session,
             "verify-invalid",
             StatusCode::UNPROCESSABLE_ENTITY,
+            flags.as_deref(),
         )
         .await);
     }
@@ -185,6 +210,7 @@ async fn verification(
             &session,
             "verify-invalid",
             StatusCode::UNPROCESSABLE_ENTITY,
+            flags.as_deref(),
         )
         .await);
     };
@@ -194,6 +220,7 @@ async fn verification(
         language,
         "verify-success",
         StatusCode::OK,
+        false,
         false,
     ))
 }
@@ -255,6 +282,7 @@ async fn refresh_verified_session(session: &BrowserSession, id: AccountId, langu
 <label>{{ self.text("register-email") }} <input type="email" name="email" autocomplete="email" maxlength="254" required></label>
 <button type="submit">{{ self.text("verify-resend") }}</button>
 </form>
+<a href="/{{ lang }}/verify-email/recover">{{ self.recovery_title() }}</a>
 {% endblock %}"#
 )]
 struct ResendPage {
@@ -263,6 +291,10 @@ struct ResendPage {
     csrf: String,
 }
 impl ResendPage {
+    fn recovery_title(&self) -> &'static str {
+        CorrectionScope::Legacy.title(self.language)
+    }
+
     fn text(&self, key: &str) -> String {
         self.language.text(key)
     }
@@ -354,23 +386,42 @@ async fn resend(
     Ok(Redirect::to(&format!("/{}/register/check-inbox", language.code())).into_response())
 }
 
-fn correction_enabled() -> bool {
+fn correction_enabled(flags: Option<&FeatureFlags>) -> bool {
     std::env::var("OTERYN_PENDING_SIGNUP_EMAIL_CORRECTION_ENABLED").as_deref() == Ok("true")
+        || flags.is_some_and(|flags| flags.contains(CORRECTION_FEATURE))
 }
 
 async fn gate_correction(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if correction_enabled()
-        || request
-            .extensions()
-            .get::<FeatureFlags>()
-            .is_some_and(|flags| flags.contains(CORRECTION_FEATURE))
-    {
+    if correction_enabled(request.extensions().get::<FeatureFlags>()) {
         next.run(request).await
     } else {
         StatusCode::NOT_FOUND.into_response()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CorrectionScope {
+    Legacy,
+    General,
+}
+
+impl CorrectionScope {
+    fn action(self) -> &'static str {
+        match self {
+            Self::Legacy => "recover",
+            Self::General => "correct",
+        }
+    }
+
+    fn title(self, language: Language) -> &'static str {
+        match (self, language) {
+            (Self::Legacy, Language::En) => "Recover a signup with an unsupported email address",
+            (Self::Legacy, Language::Pl) => "Odzyskaj konto z nieobsługiwanym adresem e-mail",
+            (Self::General, language) => correction_title(language),
+        }
     }
 }
 
@@ -391,6 +442,7 @@ struct CorrectionPage {
     title: &'static str,
     old_email_label: &'static str,
     new_email_label: &'static str,
+    action: &'static str,
     error: &'static str,
 }
 
@@ -411,6 +463,7 @@ async fn correction_page(
     language: Language,
     session: &BrowserSession,
     failed: bool,
+    scope: CorrectionScope,
 ) -> Result<Response, StatusCode> {
     let (old_email_label, new_email_label, error) = match language {
         Language::En => (
@@ -432,7 +485,8 @@ async fn correction_page(
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         failed,
-        title: correction_title(language),
+        title: scope.title(language),
+        action: scope.action(),
         old_email_label,
         new_email_label,
         error,
@@ -446,8 +500,9 @@ async fn correction_page(
 async fn correction_form(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
+    Extension(scope): Extension<CorrectionScope>,
 ) -> Result<Response, StatusCode> {
-    correction_page(language, &session, false).await
+    correction_page(language, &session, false, scope).await
 }
 
 async fn correct(
@@ -455,6 +510,7 @@ async fn correct(
     Extension(limiter): Extension<RateLimiter>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
+    Extension(scope): Extension<CorrectionScope>,
     source: Result<ClientSource, StatusCode>,
     form: Result<axum::Form<CorrectionForm>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
@@ -472,12 +528,13 @@ async fn correct(
     let email = normalize_email(&form.email);
     let new_email = normalize_email(&form.new_email);
     if !reset::valid_email(&email)
-        || !oteryn_identity::register::valid_verification_email(&new_email)
+        || (matches!(scope, CorrectionScope::Legacy) && valid_verification_email(&email))
+        || !valid_verification_email(&new_email)
         || email == new_email
         || form.password.is_empty()
         || form.password.len() > 256
     {
-        return correction_page(language, &session, true).await;
+        return correction_page(language, &session, true, scope).await;
     }
     // Login and correction both check the same password without an authenticated session.
     keys.email = Some(email.clone());
@@ -488,7 +545,7 @@ async fn correct(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     {
-        return correction_page(language, &session, true).await;
+        return correction_page(language, &session, true, scope).await;
     }
     Ok(Redirect::to(&format!("/{}/register/check-inbox", language.code())).into_response())
 }
