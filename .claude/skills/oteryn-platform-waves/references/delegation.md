@@ -115,8 +115,9 @@ that cover the change, and those tests run in GitHub CI.
 **Watch every Codex Cloud task every 5 minutes** with `poll <thread>` and the
 age of the branch head on GitHub (`git ls-remote`).
 
-- Real progress is a new commit or a new diff, never `IN_PROGRESS` or a step
-  count.
+- Real progress for an implementation task is a new commit or a new diff,
+  never `IN_PROGRESS` or a step count. A read-only review task cannot
+  commit: its progress is a growing step count in `poll`.
 - No progress for 30 minutes, or 0 steps after 15 minutes, means stalled:
   report it and relaunch from the same packet.
 - Read a finished task at once.
@@ -156,9 +157,10 @@ Before a returned diff goes onto a branch:
 
 0. Check the report carries the consumer map, the literal sweep and either
    the PostgreSQL test names that reached assertions or `PG: NOT_RUN (no
-   route)` / `PG: NOT_APPLICABLE` with a reason; a report without them goes
-   back to the worker. On `NOT_RUN (no route)` the coordinator runs the PG
-   tests itself; it never bounces that back.
+   route)` / `PG: NOT_RUN (Codex Cloud)` / `PG: NOT_APPLICABLE` with a
+   reason; a report without them goes back to the worker. On `NOT_RUN (no
+   route)` the coordinator runs the PG tests itself; on `NOT_RUN (Codex
+   Cloud)` the named PG tests run in GitHub CI; neither is bounced back.
 1. Check it applies on the packet's base, then against current `main` with
    `git merge-tree --write-tree origin/main HEAD`; merge only on a conflict.
 2. Read the full diff. Reject or trim: files outside the allowed paths,
