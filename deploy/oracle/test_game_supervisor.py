@@ -1,6 +1,8 @@
 """Focused custody/registration-gap tests; never contact a Docker daemon."""
+import fcntl
 import importlib.util
 import os
+import runpy
 import shutil
 from pathlib import Path
 import subprocess
@@ -163,6 +165,34 @@ class CustodyTests(unittest.TestCase):
 
     def result(self, text='', code=0):
         return subprocess.CompletedProcess([], code, text)
+
+    def test_lock_contender_never_stops_the_running_game(self):
+        lock = self.root / 'lock'
+        with lock.open('w') as owner:
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            real_open = os.open
+
+            def open_lock(_path, flags, mode):
+                return real_open(lock, flags, mode)
+
+            with patch.object(SUP.os, 'geteuid', return_value=0), \
+                 patch.object(SUP.os, 'open', side_effect=open_lock), \
+                 patch.object(Path, 'mkdir'), patch.object(SUP.subprocess, 'run') as docker, \
+                 patch.object(SUP.sys, 'argv', ['game-supervisor.py']), \
+                 self.assertRaises(SystemExit) as exit_code:
+                runpy.run_path(SPEC.origin, run_name='__main__')
+            self.assertEqual(exit_code.exception.code, 78)
+            docker.assert_not_called()
+
+    def test_locked_controller_stops_game_on_startup_failure(self):
+        (self.root / 'reconciliation-required').touch()
+        with patch.object(SUP.os, 'geteuid', return_value=0), \
+             patch.object(SUP.sys, 'argv', ['game-supervisor.py']), \
+             patch.object(SUP.subprocess, 'run') as docker, \
+             self.assertRaisesRegex(RuntimeError, 'retained operation'):
+            SUP.main()
+        docker.assert_called_once()
+        self.assertEqual(docker.call_args.args[0], ['docker', 'stop', '-t', '60', SUP.CONTAINER])
 
     def test_atomic_never_follows_destination_symlink(self):
         protected = self.root / 'protected'

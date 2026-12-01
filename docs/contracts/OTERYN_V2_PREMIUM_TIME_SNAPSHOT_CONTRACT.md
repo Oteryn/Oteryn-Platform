@@ -105,12 +105,18 @@ The endpoint is served only on Platform's private internal route group. It is ne
 
 The existing Platform mTLS peer pattern applies. It is the same pattern used for character-bootstrap intents and native evidence:
 
-- the trusted TLS terminator on the private network must report `SSL_CLIENT_VERIFY=SUCCESS` and `SSL_PROTOCOL=TLSv1.3`;
-- the verified client-certificate subject (`SSL_CLIENT_S_DN`) must match `PRODUCTS_ENTITLEMENTS_PREMIUM_SNAPSHOT_MTLS_CLIENT_IDENTITY` exactly, using a constant-time comparison;
+- Platform's private listener verifies the client certificate chain against its configured trust anchor and requires TLS 1.3;
+- the verified leaf certificate must have exactly one DNS SAN. Platform compares that name to `PRODUCTS_ENTITLEMENTS_PREMIUM_SNAPSHOT_MTLS_CLIENT_IDENTITY` byte for byte in constant time;
 - that identity is **dedicated to this one read**. It must not equal any other configured Platform peer identity, and no other internal endpoint accepts it. A misconfiguration that reuses another endpoint's identity is treated as unavailable (`503`);
-- configuration is required and has no default. A missing, empty or malformed value (non-printable ASCII or over 128 bytes) returns `503`.
+- configuration is required and has no default. Use a DNS name with labels of 1–63 ASCII bytes and at most 253 bytes total. Missing or malformed configuration leaves the surface unavailable (`503`).
 
-Platform owns which subject is authorized. Issuing and custody of the Game server's client certificate and private key, and configuration of the terminator's trust anchor, are deployment and operations tasks. This contract does not perform or authorize them.
+For example, provision the Premium reader certificate with `DNS:premium-reader.oteryn.internal` and configure:
+
+```sh
+export PRODUCTS_ENTITLEMENTS_PREMIUM_SNAPSHOT_MTLS_CLIENT_IDENTITY=premium-reader.oteryn.internal
+```
+
+Platform authorizes the DNS SAN. Certificate issuance, private-key custody, and trust anchor configuration remain deployment and operations tasks.
 
 ### 4.3 Activation
 
@@ -286,7 +292,7 @@ Game may pull at any time within the rate limit, and should pull on login or rec
 | D1 | Profile B account entitlement, operator/test grants only, no payment (Game D69) | **Accepted.** Consistent with #322, which keeps commercial activation blocked on #1236. |
 | D2 | Several grants merge into one account-level interval | **Accepted** with the extend-or-restart rule in 2.2 and the 3660-day cap. |
 | D3 | Expiry and revocation are Platform's | **Accepted.** Revocation removes all remaining time (2.3). Removing a single grant is not supported in v1. |
-| D4 | mTLS on the private network with a Platform-issued service identity scoped to this one read | **Accepted as the existing trusted-terminator mTLS peer pattern with a dedicated configured subject (4.2).** Certificate issuance is deployment work and out of scope. |
+| D4 | mTLS on the private network with a Platform-issued service identity scoped to this one read | **Accepted as the private-listener mTLS peer pattern with a dedicated configured DNS SAN (4.2).** Certificate issuance is deployment work and out of scope. |
 | D5 | Request carries `account_id` and a fresh 128-bit nonce | **Accepted.** The wire encoding is 32 lower-case hex characters inside a versioned request `schema` member (4.4). |
 | D6 | Response of at most 1,024 bytes with exactly the listed fields | **Accepted.** The field set and names are unchanged, including `producer_profile` (constant `oteryn.entitlement.profile_b.v1`), which the consumer requires. |
 | D7 | `effective_from` / `effective_until` as absolute RFC 3339 UTC | **Amended:** both are `null` when `entitlement_state = NONE`, because there is no interval. Whole-second `Z` format. |
