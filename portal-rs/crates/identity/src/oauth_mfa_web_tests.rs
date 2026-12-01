@@ -1,8 +1,6 @@
 //! OAuth authorize through the full `oteryn_web::router` for an MFA-enrolled account.
 //!
-//! The router reads `OTERYN_MFA_KEY` and `PORTAL_OAUTH_CONFIG` from the environment and the
-//! workspace forbids `unsafe` (`std::env::set_var`), so the parent test runs `router_flow` in a
-//! child test process that carries those variables; nothing else in this run sees them.
+//! Child test processes isolate the router's OAuth, MFA and game-ticket environment settings.
 use crate::{AccountId, login::Credentials, mfa::Mfa, verify::token_hash};
 use axum::{
     body::{Body, to_bytes},
@@ -43,46 +41,52 @@ fn postgres_web_oauth_authorize_requires_account_bound_mfa() -> Result {
     }
     let key: String = KEY.iter().map(|b| format!("{b:02x}")).collect();
     let config = serde_json::json!({"enabled": true, "clients": [{"client_id": "native-test", "redirect_uris": [REDIRECT]}]});
-    let output = std::process::Command::new(std::env::current_exe()?)
-        .args([
-            "--exact",
-            "oauth_mfa_web_tests::router_flow",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD, "1")
-        .env("OTERYN_MFA_KEY", key)
-        .env("PORTAL_OAUTH_CONFIG", config.to_string())
-        .output()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{stdout}\n{stderr}");
-    assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
-    assert!(!stderr.contains("SKIPPED"), "{stderr}");
+    for (mode, flag) in [("enabled", "true"), ("disabled", "false")] {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "oauth_mfa_web_tests::router_flow",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, mode)
+            .env("OTERYN_MFA_KEY", &key)
+            .env("PORTAL_OAUTH_CONFIG", config.to_string())
+            .env("OTERYN_ENV", "testing")
+            .env("PORTAL_GAME_TICKETS_ENABLED", flag)
+            .env("OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED", "false")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{mode}: {stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "{mode}: {stdout}\n{stderr}");
+        assert!(!stderr.contains("SKIPPED"), "{mode}: {stderr}");
+    }
     Ok(())
 }
 
 /// Runs only inside the child process started above.
 #[tokio::test]
 async fn router_flow() -> Result {
-    if std::env::var_os(CHILD).is_none() {
+    let Ok(mode) = std::env::var(CHILD) else {
         return Ok(());
-    }
+    };
     // Schema creation and migrations are setup, not the guarded flow; in a full
     // parallel test binary they contend with every other migrating test.
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
-    tokio::time::timeout(std::time::Duration::from_secs(60), flow(&db)).await??;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        flow(&db, mode == "enabled"),
+    )
+    .await??;
     db.close().await
 }
 
-async fn flow(db: &Database) -> Result {
+async fn flow(db: &Database, tickets_enabled: bool) -> Result {
     let mfa = Mfa::new(db.pool.clone(), KEY);
     let (owner, grant) = db.mfa_login(&mfa, "owner@example.test").await?;
-    let (other, other_grant) = db.mfa_login(&mfa, "other@example.test").await?;
-    assert!(mfa.satisfied(other, &other_grant).await?);
-    assert!(!mfa.satisfied(owner, &other_grant).await?);
     let app = oteryn_web::router(
         oteryn_web::AppState {
             db: db.pool.clone(),
@@ -92,64 +96,91 @@ async fn flow(db: &Database) -> Result {
     .layer(axum::Extension(axum::extract::ConnectInfo(
         std::net::SocketAddr::from(([127, 0, 0, 1], 4321)),
     )));
-    // A password-only session and a session holding another account's grant are refused.
+    let proven = db.session(owner, Some(&grant)).await?;
+    if !tickets_enabled {
+        for language in ["en", "pl"] {
+            for response in [
+                app.clone().oneshot(show(&proven, language)?).await?,
+                app.clone().oneshot(approve(&proven, language)?).await?,
+            ] {
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                assert!(response.headers().get(header::LOCATION).is_none());
+                let body: serde_json::Value =
+                    serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+                assert_eq!(body["error"], "invalid_request");
+            }
+        }
+        assert_eq!(db.codes().await?, 0);
+        return Ok(());
+    }
+
+    let (other, other_grant) = db.mfa_login(&mfa, "other@example.test").await?;
+    assert!(mfa.satisfied(other, &other_grant).await?);
+    assert!(!mfa.satisfied(owner, &other_grant).await?);
     let password_only = db.session(owner, None).await?;
     let foreign = db.session(owner, Some(&other_grant)).await?;
-    for cookie in [&password_only, &foreign] {
-        for response in [
-            app.clone().oneshot(show(cookie)?).await?,
-            app.clone().oneshot(approve(cookie)?).await?,
-        ] {
-            assert_eq!(response.status(), StatusCode::SEE_OTHER);
-            assert_eq!(
-                response.headers().get(header::LOCATION).ok_or("location")?,
-                "/en/login"
-            );
+    for (language, codes) in [("en", 1), ("pl", 2)] {
+        // A password-only session and a session holding another account's grant are refused.
+        for cookie in [&password_only, &foreign] {
+            for response in [
+                app.clone().oneshot(show(cookie, language)?).await?,
+                app.clone().oneshot(approve(cookie, language)?).await?,
+            ] {
+                assert_eq!(response.status(), StatusCode::SEE_OTHER);
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(header::LOCATION)
+                        .ok_or("location")?
+                        .to_str()?,
+                    format!("/{language}/login")
+                );
+            }
         }
+        assert_eq!(db.codes().await?, codes - 1);
+        // The owner's session with the grant from the real MFA completion gets consent and a code.
+        let response = app.clone().oneshot(show(&proven, language)?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        assert!(body.contains(&format!("<html lang=\"{language}\">")));
+        assert!(body.contains("name=\"decision\" value=\"approve\""));
+        assert!(body.contains(CSRF));
+        let response = app.clone().oneshot(approve(&proven, language)?).await?;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        let location = response
+            .headers()
+            .get(header::LOCATION)
+            .ok_or("location")?
+            .to_str()?;
+        assert!(
+            location.starts_with(&format!("{REDIRECT}?code=")),
+            "{location}"
+        );
+        assert!(
+            location.ends_with("&state=random-state-for-test"),
+            "{location}"
+        );
+        assert_eq!(db.codes().await?, codes);
     }
-    assert_eq!(db.codes().await?, 0);
-    // The owner's session with the grant from the real MFA completion gets consent and a code.
-    let proven = db.session(owner, Some(&grant)).await?;
-    let response = app.clone().oneshot(show(&proven)?).await?;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
-    assert!(body.contains("name=\"decision\" value=\"approve\""));
-    assert!(body.contains(CSRF));
-    let response = app.clone().oneshot(approve(&proven)?).await?;
-    assert_eq!(response.status(), StatusCode::FOUND);
-    let location = response
-        .headers()
-        .get(header::LOCATION)
-        .ok_or("location")?
-        .to_str()?;
-    assert!(
-        location.starts_with(&format!("{REDIRECT}?code=")),
-        "{location}"
-    );
-    assert!(
-        location.ends_with("&state=random-state-for-test"),
-        "{location}"
-    );
-    assert_eq!(db.codes().await?, 1);
     Ok(())
 }
 
-fn show(cookie: &str) -> Result<Request<Body>> {
+fn show(cookie: &str, language: &str) -> Result<Request<Body>> {
     Ok(Request::get(format!(
         "/oauth/authorize?{}",
         serde_urlencoded::to_string(AUTHORIZATION)?
     ))
     .header(header::COOKIE, cookie)
-    .header(header::ACCEPT_LANGUAGE, "en")
+    .header(header::ACCEPT_LANGUAGE, language)
     .body(Body::empty())?)
 }
 
-fn approve(cookie: &str) -> Result<Request<Body>> {
+fn approve(cookie: &str, language: &str) -> Result<Request<Body>> {
     let mut form = AUTHORIZATION.to_vec();
     form.extend([("_csrf", CSRF), ("decision", "approve")]);
     Ok(Request::post("/oauth/authorize")
         .header(header::COOKIE, cookie)
-        .header(header::ACCEPT_LANGUAGE, "en")
+        .header(header::ACCEPT_LANGUAGE, language)
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .body(Body::from(serde_urlencoded::to_string(form)?))?)
 }
@@ -289,6 +320,9 @@ fn postgres_web_native_challenge_completes_through_the_router() -> Result {
         ])
         .env(CHALLENGE_CHILD, "1")
         .env("PORTAL_OAUTH_CONFIG", config.to_string())
+        .env("OTERYN_ENV", "testing")
+        .env("PORTAL_GAME_TICKETS_ENABLED", "true")
+        .env("OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED", "false")
         .env("PORTAL_NATIVE_LOGIN_CHALLENGE", r#"{"enabled":true}"#)
         .env(
             "PORTAL_NATIVE_LOGIN_CHALLENGE_KEYS",
@@ -413,10 +447,10 @@ async fn challenge_flow(db: &Database) -> Result {
         std::net::SocketAddr::from(([127, 0, 0, 1], 4321)),
     )));
     assert_eq!(
-        app.clone().oneshot(show(&cookie)?).await?.status(),
+        app.clone().oneshot(show(&cookie, "en")?).await?.status(),
         StatusCode::OK
     );
-    let response = app.clone().oneshot(approve(&cookie)?).await?;
+    let response = app.clone().oneshot(approve(&cookie, "en")?).await?;
     assert_eq!(response.status(), StatusCode::FOUND);
     let code = query_value(
         response

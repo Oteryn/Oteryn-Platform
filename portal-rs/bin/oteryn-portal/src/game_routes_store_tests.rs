@@ -1956,7 +1956,10 @@ const NATIVE_OAUTH: &str = r#"{"enabled":true,"clients":[{"client_id":"native-co
 async fn native_token(db: &Database, scope: &str) -> String {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use oteryn_gameauth::oauth;
-    let config = serde_json::from_str(NATIVE_OAUTH).unwrap();
+    let config = oauth::Config {
+        game_ticket_enabled: scope == oauth::TICKET_SCOPE,
+        ..serde_json::from_str(NATIVE_OAUTH).unwrap()
+    };
     let verifier = "n".repeat(43);
     let code = oauth::authorize(
         &db.pool,
