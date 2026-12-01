@@ -196,6 +196,8 @@ async fn browser_session(
         account,
         csrf: "a".repeat(64),
         language: "en".into(),
+        sign_in_available: true,
+        step_up_available: true,
     }));
     let session_hash = hash(&Uuid::now_v7().to_string());
     let Some(account) = account else {
@@ -393,6 +395,8 @@ async fn flag_off_challenge_page_is_not_routed_and_touches_no_database() -> Test
         account: None,
         csrf: String::new(),
         language: "en".into(),
+        sign_in_available: true,
+        step_up_available: true,
     };
     let off = browser_routes_with(pool.clone(), oauth(), ChallengeConfig::default())
         .layer(Extension(browser.clone()));

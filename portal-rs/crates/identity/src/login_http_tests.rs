@@ -331,8 +331,12 @@ pub(crate) fn run_oauth_return_test(test: &str, mode: &str) -> TestResult {
         .env("PORTAL_OAUTH_CONFIG", config.to_string())
         .env(
             "PORTAL_NATIVE_LOGIN_CHALLENGE",
-            serde_json::json!({"enabled": mode == "challenge"}).to_string(),
+            serde_json::json!({"enabled": matches!(mode, "challenge" | "challenge-restart"),
+                "source_attempts": if mode == "challenge-restart" { 1 } else { 20 },
+                "policy_version": if mode == "challenge-restart" { 2 } else { 1 }})
+            .to_string(),
         )
+        .env("OTERYN_ACCOUNT_LOGIN", "true")
         .env(
             "PORTAL_NATIVE_LOGIN_CHALLENGE_KEYS",
             "test=BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
@@ -513,6 +517,274 @@ async fn postgres_login_returns_to_the_stored_challenge_page() -> TestResult {
     assert_eq!(left, None);
     database.close().await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn postgres_native_challenge_restart_after_real_login() -> TestResult {
+    if std::env::var_os(OAUTH_RETURN_TEST_CHILD).is_none() {
+        return run_oauth_return_test(
+            "login_http::tests::postgres_native_challenge_restart_after_real_login",
+            "challenge-restart",
+        );
+    }
+    let Some(db) = database::Database::open().await? else {
+        return Ok(());
+    };
+    let password = oteryn_identity::password::hash("test password")?;
+    let account: uuid::Uuid = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES('owner@example.test',$1,'active','en',now()) RETURNING id").bind(&password).fetch_one(&db.pool).await?;
+    sqlx::query("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES('other@example.test',$1,'active','pl',now())").bind(&password).execute(&db.pool).await?;
+    let build = || {
+        oteryn_web::router(
+            oteryn_web::AppState {
+                db: db.pool.clone(),
+            },
+            "static",
+        )
+        .merge(configured_router(db.pool.clone()))
+    };
+    let app = build();
+    let owner = native_challenge_login(&app, "en", "", "owner@example.test").await?;
+    let owner_cookie = cookie(&owner)?;
+    let owner_csrf: String =
+        sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE account_id=$1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await?;
+    let authorize_query = OAUTH_RETURN_TARGET
+        .split_once('?')
+        .ok_or("authorize query")?
+        .1;
+    for (condition, lang) in [
+        ("live", "en"),
+        ("expired", "pl"),
+        ("completed", "en"),
+        ("policy", "pl"),
+        ("foreign", "pl"),
+    ] {
+        let approved = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/oauth/authorize",
+                &owner_cookie,
+                &format!("{authorize_query}&_csrf={owner_csrf}&decision=approve"),
+            )?)
+            .await?;
+        assert_eq!(approved.status(), StatusCode::FOUND);
+        let redirect: Vec<(String, String)> = serde_urlencoded::from_str(
+            approved.headers()[header::LOCATION]
+                .to_str()?
+                .split_once('?')
+                .ok_or("redirect query")?
+                .1,
+        )?;
+        let code = redirect
+            .iter()
+            .find(|(key, _)| key == "code")
+            .ok_or("OAuth code")?
+            .1
+            .as_str();
+        let exchanged = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/oauth/token",
+                "",
+                &serde_urlencoded::to_string([
+                    ("grant_type", "authorization_code"),
+                    ("client_id", "native-test"),
+                    ("redirect_uri", "http://127.0.0.1:50123/callback"),
+                    ("code", code),
+                    (
+                        "code_verifier",
+                        "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+                    ),
+                ])?,
+            )?)
+            .await?;
+        assert_eq!(exchanged.status(), StatusCode::FORBIDDEN);
+        let challenge: serde_json::Value = serde_json::from_str(&body(exchanged).await?)?;
+        let id: uuid::Uuid = challenge["challenge_id"]
+            .as_str()
+            .ok_or("challenge id")?
+            .parse()?;
+        let query = format!(
+            "client_id=native-test&challenge_id={id}&redirect_uri=http%3A%2F%2F127.0.0.1%3A50124%2Fcallback&state=random-state-for-test"
+        );
+        let target = format!("/oauth/challenge?{query}");
+        let guest = app
+            .clone()
+            .oneshot(native_challenge_request("GET", &target, "", "", lang)?)
+            .await?;
+        assert_eq!(guest.status(), StatusCode::SEE_OTHER);
+        assert_eq!(guest.headers()[header::LOCATION], format!("/{lang}/login"));
+        let guest = cookie(&guest)?;
+
+        let prompt = app
+            .clone()
+            .oneshot(native_challenge_request(
+                "GET",
+                &target,
+                &owner_cookie,
+                "",
+                lang,
+            )?)
+            .await?;
+        assert_eq!(prompt.status(), StatusCode::OK);
+        let prompt = body(prompt).await?;
+        let answer: String = prompt
+            .split_once("aria-describedby=\"challenge-alternative\">")
+            .and_then(|(_, rest)| rest.split_once("</strong>"))
+            .ok_or("challenge answer")?
+            .0
+            .chars()
+            .filter(char::is_ascii_digit)
+            .collect();
+        if condition == "completed" {
+            let result = app
+                .clone()
+                .oneshot(native_challenge_request(
+                    "POST",
+                    "/oauth/challenge",
+                    &owner_cookie,
+                    &format!("{query}&_csrf={owner_csrf}&answer={answer}"),
+                    lang,
+                )?)
+                .await?;
+            assert_eq!(result.status(), StatusCode::FOUND);
+        } else if condition == "expired" {
+            sqlx::query(
+                "UPDATE native_login_challenges SET expires_at=clock_timestamp() WHERE id=$1",
+            )
+            .bind(id)
+            .execute(&db.pool)
+            .await?;
+        } else if condition == "policy" {
+            sqlx::query("UPDATE native_login_challenges SET policy_version=1 WHERE id=$1")
+                .bind(id)
+                .execute(&db.pool)
+                .await?;
+        }
+        let email = if condition == "foreign" {
+            "other@example.test"
+        } else {
+            "owner@example.test"
+        };
+        let worker = build();
+        let signed_in = native_challenge_login(&worker, lang, &guest, email).await?;
+        assert_eq!(signed_in.headers()[header::LOCATION], target);
+        let signed_in = cookie(&signed_in)?;
+        let resumed = worker
+            .clone()
+            .oneshot(native_challenge_request(
+                "GET", &target, &signed_in, "", lang,
+            )?)
+            .await?;
+        let resumed_status = resumed.status();
+        assert_eq!(
+            resumed_status,
+            if condition == "live" {
+                StatusCode::OK
+            } else {
+                StatusCode::BAD_REQUEST
+            },
+            "{condition}"
+        );
+        let resumed_html = body(resumed).await?;
+        let restart = if lang == "en" {
+            "start sign-in again from the game client"
+        } else {
+            "rozpocznij logowanie ponownie w kliencie gry"
+        };
+        if condition != "live" {
+            assert!(resumed_html.contains(restart), "{condition}");
+            assert!(!resumed_html.contains("name=\"answer\""));
+        }
+        let (csrf_token, pending): (String, Option<String>) = sqlx::query_as(
+            "SELECT csrf_token,data->>'oauth_return' FROM web_sessions WHERE id_hash=$1",
+        )
+        .bind(oteryn_identity::verify::token_hash(
+            signed_in.split_once('=').ok_or("session cookie")?.1,
+        ))
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(pending, None);
+        let result = worker
+            .oneshot(native_challenge_request(
+                "POST",
+                "/oauth/challenge",
+                &signed_in,
+                &format!("{query}&_csrf={csrf_token}&answer={answer}"),
+                lang,
+            )?)
+            .await?;
+        assert_eq!(
+            result.status(),
+            if condition == "live" {
+                StatusCode::FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            },
+            "{condition}"
+        );
+        if condition != "live" {
+            assert!(!result.headers().contains_key(header::LOCATION));
+            assert!(body(result).await?.contains(restart), "{condition}");
+        }
+        let state: (bool, i32) = sqlx::query_as("SELECT completed_at IS NOT NULL,answer_attempts FROM native_login_challenges WHERE id=$1")
+            .bind(id).fetch_one(&db.pool).await?;
+        assert_eq!(state, (matches!(condition, "live" | "completed"), 0));
+    }
+    db.close().await?;
+    Ok(())
+}
+
+async fn native_challenge_login(
+    app: &Router,
+    lang: &str,
+    guest: &str,
+    email: &str,
+) -> Result<Response, Box<dyn std::error::Error>> {
+    let path = format!("/{lang}/login");
+    let response = app
+        .clone()
+        .oneshot(request("GET", &path, guest, "")?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let guest = if guest.is_empty() {
+        cookie(&response)?
+    } else {
+        guest.to_owned()
+    };
+    let html = body(response).await?;
+    let result = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &path,
+            &guest,
+            &format!(
+                "_csrf={}&email={email}&password=test+password",
+                csrf(&html)?
+            ),
+        )?)
+        .await?;
+    assert_eq!(result.status(), StatusCode::FOUND);
+    Ok(result)
+}
+
+fn native_challenge_request(
+    method: &str,
+    path: &str,
+    cookie: &str,
+    body: &str,
+    lang: &str,
+) -> Result<Request<Body>, Box<dyn std::error::Error>> {
+    let mut request = request(method, path, cookie, body)?;
+    request
+        .headers_mut()
+        .insert(header::ACCEPT_LANGUAGE, lang.parse()?);
+    Ok(request)
 }
 
 #[tokio::test]

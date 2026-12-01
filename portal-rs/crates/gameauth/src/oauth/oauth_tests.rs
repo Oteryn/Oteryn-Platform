@@ -540,6 +540,8 @@ async fn postgres_http_consent_and_oauth_envelopes() -> TestResult {
         account: Some(account),
         csrf: "a".repeat(64),
         language: "en".into(),
+        sign_in_available: true,
+        step_up_available: true,
     };
     let app = browser_routes(db.pool.clone(), config())
         .layer(Extension(browser.clone()))
@@ -700,6 +702,8 @@ async fn disabled_oauth_denies_without_database_access() -> TestResult {
             account: None,
             csrf: String::new(),
             language: "pl".into(),
+            sign_in_available: true,
+            step_up_available: true,
         }))
         .oneshot(Request::get("/oauth/authorize").body(Body::empty())?)
         .await?;
@@ -814,6 +818,8 @@ async fn browser_app(
         account: Some(account),
         csrf: "a".repeat(64),
         language: language.into(),
+        sign_in_available: true,
+        step_up_available: true,
     }));
     let app = app.layer(Extension(browser_proof(db, account, mfa).await?));
     Ok(match mfa {
@@ -902,21 +908,27 @@ async fn postgres_mfa_account_without_mfa_session_steps_up_without_a_code() -> T
     let other = db.account().await?;
     let fields = authorize_query();
     for (language, mfa, expected) in [
-        ("en", None, "/en/login"),
-        ("pl", Some(other), "/pl/login"),
-        ("//evil.example/x", None, "/pl/login"),
+        ("en", None, "en"),
+        ("pl", Some(other), "pl"),
+        ("//evil.example/x", None, "pl"),
     ] {
         let app = browser_app(&db, account, language, mfa).await?;
         let r = app
             .clone()
             .oneshot(Request::get(format!("/oauth/authorize?{fields}")).body(Body::empty())?)
             .await?;
-        assert_eq!(r.status(), StatusCode::SEE_OTHER, "{language}");
-        assert_eq!(r.headers()["location"], expected);
+        assert_eq!(r.status(), StatusCode::OK, "{language}");
         assert_eq!(r.headers()["cache-control"], "no-store");
+        let html = String::from_utf8(to_bytes(r.into_body(), 65536).await?.to_vec())?;
+        assert!(html.contains(&format!("<html lang=\"{expected}\">")));
+        assert!(html.contains("action=\"/oauth/step-up\""));
+        assert!(!html.contains("value=\"approve\""));
         let r = approve_post(&app, &fields).await?;
         assert_eq!(r.status(), StatusCode::SEE_OTHER, "{language}");
-        assert_eq!(r.headers()["location"], expected);
+        assert_eq!(
+            r.headers()["location"],
+            format!("/oauth/authorize?{fields}")
+        );
     }
     // A client-supplied MFA or return claim is never accepted.
     let app = browser_app(&db, account, "en", None).await?;
@@ -1164,6 +1176,8 @@ async fn consent_response(
         account: Some(db.account().await?),
         csrf: "a".repeat(64),
         language: language.into(),
+        sign_in_available: true,
+        step_up_available: true,
     };
     let app = browser_routes(db.pool.clone(), config())
         .layer(Extension(browser))

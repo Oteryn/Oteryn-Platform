@@ -316,13 +316,36 @@ pub async fn rotate_in_transaction(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     until: OffsetDateTime,
 ) -> Result<CommittedRotation, sqlx::Error> {
+    rotate_authenticated_in_transaction(session, tx, Some(until), None).await
+}
+
+/// The caller holds the account lock and commits the new grant with this rotation.
+pub(crate) async fn rotate_for_mfa(
+    session: &BrowserSession,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    grant: &str,
+) -> Result<CommittedRotation, sqlx::Error> {
+    rotate_authenticated_in_transaction(session, tx, None, Some(grant)).await
+}
+
+async fn rotate_authenticated_in_transaction(
+    session: &BrowserSession,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    sudo_until: Option<OffsetDateTime>,
+    grant: Option<&str>,
+) -> Result<CommittedRotation, sqlx::Error> {
     let inner = session.inner.lock().await;
     let record = inner.record.as_ref().ok_or(sqlx::Error::RowNotFound)?;
     let account = record.account_id.ok_or(sqlx::Error::RowNotFound)?;
     let id = random_token()?;
     let csrf = random_token()?;
-    let changed = sqlx::query("UPDATE web_sessions SET id_hash=$2,csrf_token=$3,sudo_until=$4,updated_at=clock_timestamp() WHERE id_hash=$1 AND account_id=$5 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()")
-        .bind(hash(&record.id)).bind(hash(&id)).bind(&csrf).bind(until).bind(account).execute(&mut **tx).await?;
+    let changed = if let Some(grant) = grant {
+        sqlx::query("UPDATE web_sessions s SET id_hash=$2,csrf_token=$3,data=jsonb_set(s.data,ARRAY[$4],to_jsonb($5::text)),authorization_generation=a.native_security_generation,updated_at=clock_timestamp() FROM accounts a WHERE s.id_hash=$1 AND s.account_id=$6 AND a.id=s.account_id AND (s.authorization_generation IS NULL OR s.authorization_generation=a.native_security_generation) AND s.idle_expires_at>clock_timestamp() AND s.absolute_expires_at>clock_timestamp()")
+            .bind(hash(&record.id)).bind(hash(&id)).bind(&csrf).bind(oteryn_identity::mfa::SESSION_GRANT_KEY).bind(grant).bind(account).execute(&mut **tx).await?
+    } else {
+        sqlx::query("UPDATE web_sessions SET id_hash=$2,csrf_token=$3,sudo_until=$4,updated_at=clock_timestamp() WHERE id_hash=$1 AND account_id=$5 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()")
+            .bind(hash(&record.id)).bind(hash(&id)).bind(&csrf).bind(sudo_until).bind(account).execute(&mut **tx).await?
+    };
     if changed.rows_affected() != 1 {
         return Err(sqlx::Error::RowNotFound);
     }

@@ -17,7 +17,12 @@ pub struct Browser {
     pub account: Option<Uuid>,
     pub csrf: String,
     pub language: String,
+    pub sign_in_available: bool,
+    pub step_up_available: bool,
 }
+/// Only a validated guest entry delegates saving a return target to web.
+#[derive(Clone, Copy, Debug)]
+pub struct SignInReturn;
 /// Supplied exclusively by the web session adapter, next to [`Browser`], when the
 /// browser session held a live web MFA grant for `account`. Used for rendering only;
 /// code issuance revalidates [`BrowserProof`]. Never built from request input.
@@ -186,14 +191,22 @@ fn texts(language: &str, scope: &str) -> Result<[String; 5], Error> {
     }
     output.try_into().map_err(|_| Error::Unavailable)
 }
-/// The existing sign-in page; the language is one of the two fixed site prefixes.
-fn sign_in(language: &str) -> Response {
-    let path = if language == "en" {
+fn sign_in(browser: &Browser) -> Response {
+    if !browser.sign_in_available {
+        return notice(
+            browser,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "oauth-sign-in-unavailable",
+        );
+    }
+    let path = if browser.language == "en" {
         "/en/login"
     } else {
         "/pl/login"
     };
-    no_store(Redirect::to(path).into_response())
+    let mut response = no_store(Redirect::to(path).into_response());
+    response.extensions_mut().insert(SignInReturn);
+    response
 }
 /// True only for a server-supplied proof bound to the same account.
 fn mfa_proven(mfa: Option<Extension<MfaSession>>, account: Uuid) -> bool {
@@ -215,10 +228,10 @@ async fn show(
         return refused(&state, browser.account, Error::InvalidRequest).await;
     }
     let Some(account) = browser.account else {
-        return sign_in(&browser.language);
+        return sign_in(&browser);
     };
     let mfa = mfa_proven(mfa, account);
-    let language = browser.language.clone();
+    let target = authorize_target(&request);
     let result = async {
         let mut tx = state.pool.begin().await?;
         if step_up(&mut tx, account, mfa).await?.is_none() {
@@ -233,12 +246,12 @@ async fn show(
             .origin()
             .ascii_serialization();
         let page = ConsentPage {
-            lang: browser.language,
+            lang: browser.language.clone(),
             title,
             description,
             approve,
             deny,
-            csrf: browser.csrf,
+            csrf: browser.csrf.clone(),
             skip,
             request,
         };
@@ -249,7 +262,7 @@ async fn show(
     .await;
     match result {
         Ok(Some(response)) => no_store(response),
-        Ok(None) => sign_in(&language),
+        Ok(None) => step_up_page(&browser, &target, false),
         Err(e) => refused(&state, Some(account), e).await,
     }
 }
@@ -305,7 +318,16 @@ async fn consent(
             return refused(&state, Some(account), Error::InvalidGrant).await;
         };
         match approve_browser(&state.pool, &state.config, account, &proof, &request).await {
-            Ok(None) => return sign_in(&browser.language),
+            Ok(None) if browser.step_up_available => {
+                return no_store(Redirect::to(&authorize_target(&request)).into_response());
+            }
+            Ok(None) => {
+                return notice(
+                    &browser,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "oauth-mfa-unavailable",
+                );
+            }
             Ok(Some(code)) => {
                 redirect
                     .query_pairs_mut()
@@ -318,6 +340,113 @@ async fn consent(
     let mut r = Redirect::to(redirect.as_str()).into_response();
     *r.status_mut() = StatusCode::FOUND;
     no_store(r)
+}
+
+fn authorize_target(request: &Authorization) -> String {
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs([
+            ("response_type", &request.response_type),
+            ("client_id", &request.client_id),
+            ("redirect_uri", &request.redirect_uri),
+            ("scope", &request.scope),
+            ("state", &request.state),
+            ("code_challenge", &request.code_challenge),
+            ("code_challenge_method", &request.code_challenge_method),
+        ])
+        .finish();
+    format!("/oauth/authorize?{query}")
+}
+
+#[derive(Template)]
+#[template(
+    path = "oauth/notice.html",
+    config = "../../templates/oauth/askama.toml"
+)]
+struct Notice<'a> {
+    lang: &'a str,
+    title: String,
+    description: String,
+    skip: String,
+    step_up: Option<StepUpForm<'a>>,
+}
+
+struct StepUpForm<'a> {
+    target: &'a str,
+    csrf: &'a str,
+    label: String,
+    submit: String,
+    error: Option<String>,
+}
+
+fn notice(browser: &Browser, status: StatusCode, message: &str) -> Response {
+    let lang = if browser.language == "en" { "en" } else { "pl" };
+    let Ok([title, description, skip]) = messages(lang, ["oauth-title", message, "oauth-skip"])
+    else {
+        return response(Error::Unavailable);
+    };
+    render_notice(
+        status,
+        Notice {
+            lang,
+            title,
+            description,
+            skip,
+            step_up: None,
+        },
+    )
+}
+
+fn render_notice(status: StatusCode, page: Notice<'_>) -> Response {
+    match page.render() {
+        Ok(html) => no_store((status, Html(html)).into_response()),
+        Err(_) => response(Error::Unavailable),
+    }
+}
+
+/// Render the account-bound MFA prompt for a validated OAuth authorize target.
+pub fn step_up_page(browser: &Browser, target: &str, failed: bool) -> Response {
+    if !browser.step_up_available {
+        return notice(
+            browser,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "oauth-mfa-unavailable",
+        );
+    }
+    let lang = if browser.language == "en" { "en" } else { "pl" };
+    let Ok([title, description, skip, label, submit, error]) = messages(
+        lang,
+        [
+            "oauth-mfa-title",
+            "oauth-mfa-description",
+            "oauth-skip",
+            "oauth-mfa-code",
+            "oauth-mfa-submit",
+            "oauth-mfa-error",
+        ],
+    ) else {
+        return response(Error::Unavailable);
+    };
+    let status = if failed {
+        StatusCode::UNAUTHORIZED
+    } else {
+        StatusCode::OK
+    };
+    render_notice(
+        status,
+        Notice {
+            lang,
+            title,
+            description,
+            skip,
+            step_up: Some(StepUpForm {
+                target,
+                csrf: &browser.csrf,
+                label,
+                submit,
+                error: failed.then_some(error),
+            }),
+        },
+    )
 }
 async fn token(
     State(state): State<HttpState>,
@@ -549,13 +678,13 @@ async fn show_challenge(
         return refused(&state, browser.account, Error::Unavailable).await;
     }
     let Ok(Query(attempt)) = query else {
-        return refused(&state, browser.account, Error::InvalidRequest).await;
+        return challenge_refusal(&state, &browser, Error::InvalidRequest).await;
     };
     let Some(id) = attempt.valid(&state.config) else {
-        return refused(&state, browser.account, Error::InvalidRequest).await;
+        return challenge_refusal(&state, &browser, Error::InvalidRequest).await;
     };
     let Some(account) = browser.account else {
-        return sign_in(&browser.language);
+        return sign_in(&browser);
     };
     let Some(Extension(proof)) = proof else {
         return refused(&state, Some(account), Error::InvalidRequest).await;
@@ -565,7 +694,7 @@ async fn show_challenge(
             Ok(page) => page,
             Err(e) => refused(&state, Some(account), e).await,
         },
-        Err(e) => refused(&state, Some(account), e).await,
+        Err(e) => challenge_refusal(&state, &browser, e).await,
     }
 }
 async fn complete_challenge(
@@ -629,8 +758,21 @@ async fn complete_challenge(
                 Err(e) => refused(&state, Some(account), e).await,
             }
         }
-        Err(e) => refused(&state, Some(account), e).await,
+        Err(e) => challenge_refusal(&state, &browser, e).await,
     }
+}
+
+async fn challenge_refusal(state: &HttpState, browser: &Browser, error: Error) -> Response {
+    if browser.account.is_none() || !matches!(error, Error::InvalidRequest) {
+        return refused(state, browser.account, error).await;
+    }
+    if audit(&state.pool, browser.account, "oauth_refused")
+        .await
+        .is_err()
+    {
+        return response(Error::Unavailable);
+    }
+    notice(browser, StatusCode::BAD_REQUEST, "challenge-restart")
 }
 
 #[derive(Clone)]

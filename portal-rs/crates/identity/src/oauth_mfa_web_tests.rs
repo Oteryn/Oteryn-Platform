@@ -37,6 +37,20 @@ const AUTHORIZATION: [(&str, &str); 7] = [
 
 #[test]
 fn postgres_web_oauth_authorize_requires_account_bound_mfa() -> Result {
+    run_router_flow("mfa-on")
+}
+
+#[test]
+fn postgres_web_oauth_disabled_mfa_offers_no_step_up() -> Result {
+    run_router_flow("mfa-off")
+}
+
+#[test]
+fn postgres_web_oauth_guest_entry_reports_disabled_sign_in() -> Result {
+    run_router_flow("login-off")
+}
+
+fn run_router_flow(mode: &str) -> Result {
     if std::env::var_os("PORTAL_TEST_DATABASE_URL").is_none() {
         eprintln!("SKIPPED OAuth MFA web PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
         return Ok(());
@@ -50,9 +64,19 @@ fn postgres_web_oauth_authorize_requires_account_bound_mfa() -> Result {
             "--nocapture",
             "--test-threads=1",
         ])
-        .env(CHILD, "1")
+        .env(CHILD, mode)
         .env("OTERYN_MFA_KEY", key)
+        .env(
+            "OTERYN_ACCOUNT_LOGIN",
+            if mode == "login-off" { "false" } else { "true" },
+        )
+        .env(
+            "OTERYN_ACCOUNT_MFA",
+            if mode == "mfa-off" { "false" } else { "true" },
+        )
         .env("PORTAL_OAUTH_CONFIG", config.to_string())
+        .env("PORTAL_NATIVE_LOGIN_CHALLENGE", r#"{"enabled":true}"#)
+        .env("PORTAL_NATIVE_LOGIN_CHALLENGE_KEYS", CHALLENGE_KEYS)
         .output()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -65,57 +89,128 @@ fn postgres_web_oauth_authorize_requires_account_bound_mfa() -> Result {
 /// Runs only inside the child process started above.
 #[tokio::test]
 async fn router_flow() -> Result {
-    if std::env::var_os(CHILD).is_none() {
+    let Ok(mode) = std::env::var(CHILD) else {
         return Ok(());
-    }
+    };
     // Schema creation and migrations are setup, not the guarded flow; in a full
     // parallel test binary they contend with every other migrating test.
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
-    tokio::time::timeout(std::time::Duration::from_secs(60), flow(&db)).await??;
+    tokio::time::timeout(std::time::Duration::from_secs(60), flow(&db, &mode)).await??;
     db.close().await
 }
 
-async fn flow(db: &Database) -> Result {
-    let mfa = Mfa::new(db.pool.clone(), KEY);
-    let (owner, grant) = db.mfa_login(&mfa, "owner@example.test").await?;
-    let (other, other_grant) = db.mfa_login(&mfa, "other@example.test").await?;
-    assert!(mfa.satisfied(other, &other_grant).await?);
-    assert!(!mfa.satisfied(owner, &other_grant).await?);
-    let app = oteryn_web::router(
+fn app(db: &Database) -> axum::Router {
+    app_on_source(db, 1)
+}
+
+fn app_on_source(db: &Database, source: u8) -> axum::Router {
+    oteryn_web::router(
         oteryn_web::AppState {
             db: db.pool.clone(),
         },
         "static",
     )
     .layer(axum::Extension(axum::extract::ConnectInfo(
-        std::net::SocketAddr::from(([127, 0, 0, 1], 4321)),
-    )));
-    // A password-only session and a session holding another account's grant are refused.
+        std::net::SocketAddr::from(([127, 0, 0, source], 4321)),
+    )))
+}
+
+async fn flow(db: &Database, mode: &str) -> Result {
+    let router = app(db);
+    let target = format!(
+        "/oauth/authorize?{}",
+        serde_urlencoded::to_string(AUTHORIZATION)?
+    );
+    if mode == "login-off" {
+        let challenge = format!(
+            "/oauth/challenge?{}",
+            serde_urlencoded::to_string([
+                ("client_id", "native-test"),
+                ("challenge_id", "019ad000-0000-7000-8000-000000000001"),
+                ("redirect_uri", RETURN),
+                ("state", RETURN_STATE),
+            ])?
+        );
+        for (lang, message) in [
+            ("en", "Portal sign-in is currently unavailable"),
+            ("pl", "Logowanie do portalu jest obecnie niedostępne"),
+        ] {
+            for path in [&target, &challenge] {
+                let response = router
+                    .clone()
+                    .oneshot(
+                        Request::get(path)
+                            .header(header::ACCEPT_LANGUAGE, lang)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert!(!response.headers().contains_key(header::LOCATION));
+                assert!(!response.headers().contains_key(header::SET_COOKIE));
+                let html = html(response).await?;
+                assert!(html.contains(message), "{path} ({lang}) returned {html}");
+                assert!(!html.contains("/login\""));
+            }
+        }
+        let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM web_sessions")
+            .fetch_one(&db.pool)
+            .await?;
+        assert_eq!(stored, 0);
+        return Ok(());
+    }
+    let mfa = Mfa::new(db.pool.clone(), KEY);
+    let (owner, grant, authenticator) = db.mfa_login(&mfa, "owner@example.test").await?;
+    let (other, other_grant, _) = db.mfa_login(&mfa, "other@example.test").await?;
+    assert!(mfa.satisfied(other, &other_grant).await?);
+    assert!(!mfa.satisfied(owner, &other_grant).await?);
     let password_only = db.session(owner, None).await?;
     let foreign = db.session(owner, Some(&other_grant)).await?;
-    for cookie in [&password_only, &foreign] {
-        for response in [
-            app.clone().oneshot(show(cookie)?).await?,
-            app.clone().oneshot(approve(cookie)?).await?,
-        ] {
-            assert_eq!(response.status(), StatusCode::SEE_OTHER);
-            assert_eq!(
-                response.headers().get(header::LOCATION).ok_or("location")?,
-                "/en/login"
-            );
+    for (cookie, lang) in [(&password_only, "en"), (&foreign, "pl")] {
+        let mut request = show(cookie)?;
+        request
+            .headers_mut()
+            .insert(header::ACCEPT_LANGUAGE, lang.parse()?);
+        let response = router.clone().oneshot(request).await?;
+        let post = router.clone().oneshot(approve(cookie)?).await?;
+        if mode == "mfa-off" {
+            for response in [response, post] {
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert!(!response.headers().contains_key(header::LOCATION));
+                assert!(!html(response).await?.contains("/oauth/step-up"));
+            }
+        } else {
+            assert_eq!(response.status(), StatusCode::OK);
+            let page = html(response).await?;
+            assert!(page.contains(&format!("<html lang=\"{lang}\">")));
+            assert!(page.contains("action=\"/oauth/step-up\""));
+            assert!(!page.contains("value=\"approve\""));
+            assert_eq!(post.status(), StatusCode::SEE_OTHER);
+            assert_eq!(post.headers()[header::LOCATION], target);
         }
     }
     assert_eq!(db.codes().await?, 0);
-    // The owner's session with the grant from the real MFA completion gets consent and a code.
+    if mode == "mfa-off" {
+        let response = router
+            .clone()
+            .oneshot(step_up(&password_only, CSRF, &target, "000000")?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
     let proven = db.session(owner, Some(&grant)).await?;
-    let response = app.clone().oneshot(show(&proven)?).await?;
+    let response = router.clone().oneshot(show(&proven)?).await?;
     assert_eq!(response.status(), StatusCode::OK);
     let body = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
     assert!(body.contains("name=\"decision\" value=\"approve\""));
     assert!(body.contains(CSRF));
-    let response = app.clone().oneshot(approve(&proven)?).await?;
+    let (cookie, csrf) = if mode == "mfa-on" {
+        expire_and_step_up(db, owner, &proven, &grant, &target, &authenticator).await?
+    } else {
+        (proven, CSRF.to_owned())
+    };
+    let response = router.clone().oneshot(consent(&cookie, &csrf)?).await?;
     assert_eq!(response.status(), StatusCode::FOUND);
     let location = response
         .headers()
@@ -131,7 +226,199 @@ async fn flow(db: &Database) -> Result {
         "{location}"
     );
     assert_eq!(db.codes().await?, 1);
+    let (issued_for, scope): (AccountId, String) =
+        sqlx::query_as("SELECT account_id,scope FROM oauth_authorization_codes")
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(issued_for, owner);
+    assert_eq!(scope, "game:ticket");
     Ok(())
+}
+
+async fn expire_and_step_up(
+    db: &Database,
+    owner: AccountId,
+    cookie: &str,
+    old_grant: &str,
+    target: &str,
+    authenticator: &totp_rs::TOTP,
+) -> Result<(String, String)> {
+    sqlx::query("UPDATE account_mfa_tokens SET expires_at=clock_timestamp() WHERE token_hash=$1")
+        .bind(crate::mfa::digest(old_grant))
+        .execute(&db.pool)
+        .await?;
+    let router = app(db);
+    let response = router.clone().oneshot(approve(cookie)?).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[header::LOCATION], target);
+    let prompt = router.clone().oneshot(show(cookie)?).await?;
+    assert!(html(prompt).await?.contains("action=\"/oauth/step-up\""));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let code = authenticator.generate(now + 30);
+    let mut cross_origin = step_up(cookie, CSRF, target, &code)?;
+    cross_origin
+        .headers_mut()
+        .insert(header::ORIGIN, "https://untrusted.example.test".parse()?);
+    assert_eq!(
+        router.clone().oneshot(cross_origin).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    for (csrf, attempted_target, answer, expected) in [
+        ("wrong", target, code.as_str(), StatusCode::FORBIDDEN),
+        (
+            CSRF,
+            "//example.test/oauth/authorize",
+            code.as_str(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (CSRF, target, "bad", StatusCode::UNAUTHORIZED),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(step_up(cookie, csrf, attempted_target, answer)?)
+            .await?;
+        assert_eq!(response.status(), expected);
+        assert!(!response.headers().contains_key(header::LOCATION));
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+    }
+    assert_eq!(db.codes().await?, 0);
+    let grants = "SELECT count(*) FROM account_mfa_tokens WHERE account_id=$1 AND purpose='grant'";
+    let before: i64 = sqlx::query_scalar(grants)
+        .bind(owner)
+        .fetch_one(&db.pool)
+        .await?;
+    let old_hash = token_hash(cookie.split_once('=').ok_or("cookie")?.1);
+    let stable_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT session_id FROM web_sessions WHERE id_hash=$1")
+            .bind(&old_hash)
+            .fetch_one(&db.pool)
+            .await?;
+    sqlx::raw_sql("CREATE FUNCTION reject_session_rotation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'rotation failed'; END $$;
+        CREATE TRIGGER reject_rotation BEFORE UPDATE OF id_hash ON web_sessions FOR EACH ROW EXECUTE FUNCTION reject_session_rotation();").execute(&db.pool).await?;
+    let failed = router
+        .clone()
+        .oneshot(step_up(cookie, CSRF, target, &code)?)
+        .await?;
+    assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!failed.headers().contains_key(header::SET_COOKIE));
+    let after: i64 = sqlx::query_scalar(grants)
+        .bind(owner)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(before, after);
+    sqlx::query("DROP TRIGGER reject_rotation ON web_sessions")
+        .execute(&db.pool)
+        .await?;
+
+    // A fresh router resumes from durable session state. The failed rotation
+    // rolled back both the grant and the consumption of this TOTP code.
+    let router = app(db);
+    let (first, second) = tokio::join!(
+        router
+            .clone()
+            .oneshot(step_up(cookie, CSRF, target, &code)?),
+        app_on_source(db, 2).oneshot(step_up(cookie, CSRF, target, &code)?),
+    );
+    let (first, second) = (first?, second?);
+    let (accepted, refused) = if first.status() == StatusCode::SEE_OTHER {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert!(matches!(
+        refused.status(),
+        StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED
+    ));
+    assert!(!refused.headers().contains_key(header::SET_COOKIE));
+    assert_eq!(accepted.status(), StatusCode::SEE_OTHER);
+    assert_eq!(accepted.headers()[header::LOCATION], target);
+    assert_eq!(db.codes().await?, 0);
+    let fresh_cookie = set_cookie(&accepted)?;
+    assert_ne!(fresh_cookie, cookie);
+    let response = router.clone().oneshot(show(&fresh_cookie)?).await?;
+    let body = html(response).await?;
+    assert!(body.contains("value=\"approve\""));
+    let (_, after) = body
+        .split_once("name=\"_csrf\" value=\"")
+        .ok_or("CSRF input")?;
+    let (fresh_csrf, _) = after.split_once('"').ok_or("CSRF value")?;
+    assert_ne!(fresh_csrf, CSRF);
+    let stale = router
+        .clone()
+        .oneshot(step_up(cookie, CSRF, target, &code)?)
+        .await?;
+    assert_eq!(stale.status(), StatusCode::FORBIDDEN);
+    let replay = router
+        .oneshot(step_up(&fresh_cookie, fresh_csrf, target, &code)?)
+        .await?;
+    assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+    let fresh_hash = token_hash(fresh_cookie.split_once('=').ok_or("cookie")?.1);
+    let (live, sudo, generation): (String, bool, bool) = sqlx::query_as(
+        "SELECT s.data->>'mfa_grant', s.sudo_until IS NOT NULL, s.authorization_generation=a.native_security_generation
+         FROM web_sessions s JOIN accounts a ON a.id=s.account_id WHERE s.id_hash=$1 AND s.account_id=$2",
+    )
+    .bind(&fresh_hash)
+    .bind(owner)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_ne!(live, old_grant);
+    assert!(!sudo);
+    assert!(generation);
+    let after: i64 = sqlx::query_scalar(grants)
+        .bind(owner)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(after, before + 1);
+    let sessions = crate::sessions::Sessions {
+        pool: db.pool.clone(),
+    };
+    let (listed, _) = sessions
+        .list(&crate::sessions::Actor {
+            account: owner,
+            hash: fresh_hash,
+        })
+        .await
+        .map_err(io::Error::other)?;
+    assert!(
+        listed
+            .iter()
+            .any(|session| session.current && session.session_id == stable_id)
+    );
+    assert!(
+        sessions
+            .list(&crate::sessions::Actor {
+                account: owner,
+                hash: old_hash
+            })
+            .await
+            .is_err()
+    );
+    assert!(
+        Mfa::new(db.pool.clone(), KEY)
+            .satisfied(owner, &live)
+            .await?
+    );
+    Ok((fresh_cookie, fresh_csrf.to_owned()))
+}
+
+async fn html(response: axum::response::Response) -> Result<String> {
+    Ok(String::from_utf8(
+        to_bytes(response.into_body(), 65536).await?.to_vec(),
+    )?)
+}
+
+fn step_up(cookie: &str, csrf: &str, target: &str, code: &str) -> Result<Request<Body>> {
+    Ok(Request::post("/oauth/step-up")
+        .header(header::COOKIE, cookie)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(serde_urlencoded::to_string([
+            ("_csrf", csrf),
+            ("target", target),
+            ("code", code),
+        ])?))?)
 }
 
 fn show(cookie: &str) -> Result<Request<Body>> {
@@ -145,8 +432,12 @@ fn show(cookie: &str) -> Result<Request<Body>> {
 }
 
 fn approve(cookie: &str) -> Result<Request<Body>> {
+    consent(cookie, CSRF)
+}
+
+fn consent(cookie: &str, csrf: &str) -> Result<Request<Body>> {
     let mut form = AUTHORIZATION.to_vec();
-    form.extend([("_csrf", CSRF), ("decision", "approve")]);
+    form.extend([("_csrf", csrf), ("decision", "approve")]);
     Ok(Request::post("/oauth/authorize")
         .header(header::COOKIE, cookie)
         .header(header::ACCEPT_LANGUAGE, "en")
@@ -193,7 +484,11 @@ impl Database {
         }))
     }
     /// Enrolls TOTP, then signs in with password and a recovery code; returns the web grant.
-    async fn mfa_login(&self, mfa: &Mfa, email: &str) -> Result<(AccountId, String)> {
+    async fn mfa_login(
+        &self,
+        mfa: &Mfa,
+        email: &str,
+    ) -> Result<(AccountId, String, totp_rs::TOTP)> {
         let id: AccountId = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'active','en',now()) RETURNING id")
             .bind(email).bind(crate::password::hash(PASSWORD)?).fetch_one(&self.pool).await?;
         let enrollment = mfa.enroll(id, PASSWORD).await?.ok_or("enrollment")?;
@@ -201,7 +496,8 @@ impl Database {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs();
-        let code = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?.generate(now);
+        let authenticator = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?;
+        let code = authenticator.generate(now);
         let codes = mfa.confirm(id, PASSWORD, &code).await?.ok_or("confirm")?;
         let required: bool =
             sqlx::query_scalar("SELECT login_mfa_required FROM accounts WHERE id=$1")
@@ -221,7 +517,7 @@ impl Database {
             .await?
             .ok_or("complete")?;
         assert_eq!(auth.account, id);
-        Ok((id, auth.grant))
+        Ok((id, auth.grant, authenticator))
     }
     /// A signed-in web session row, holding `grant` under the session key the MFA flow uses.
     async fn session(&self, id: AccountId, grant: Option<&str>) -> Result<String> {
@@ -258,6 +554,7 @@ impl Database {
 }
 
 const CHALLENGE_CHILD: &str = "PORTAL_NATIVE_CHALLENGE_WEB_CHILD";
+const CHALLENGE_KEYS: &str = "k1=CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk";
 const RETURN: &str = "http://127.0.0.1:50123/callback";
 const RETURN_STATE: &str = "Zm9yLXRoZS1uYXRpdmUtbG9naW4tY2hhbGxlbmdlLXRlc3Q";
 // SOURCE: RFC 7636 Appendix B, public PKCE S256 test vector.
@@ -288,12 +585,10 @@ fn postgres_web_native_challenge_completes_through_the_router() -> Result {
             "--test-threads=1",
         ])
         .env(CHALLENGE_CHILD, "1")
+        .env("OTERYN_ACCOUNT_LOGIN", "true")
         .env("PORTAL_OAUTH_CONFIG", config.to_string())
         .env("PORTAL_NATIVE_LOGIN_CHALLENGE", r#"{"enabled":true}"#)
-        .env(
-            "PORTAL_NATIVE_LOGIN_CHALLENGE_KEYS",
-            "k1=CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk",
-        )
+        .env("PORTAL_NATIVE_LOGIN_CHALLENGE_KEYS", CHALLENGE_KEYS)
         .output()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
