@@ -1818,7 +1818,7 @@ mod flag_boundary {
         "PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED",
     ];
 
-    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
     struct Probe {
         listener: Listener,
         method: char,
@@ -2496,6 +2496,58 @@ mod flag_boundary {
             routes.extend(route_snapshot(&profile?.path())?);
         }
         Ok(routes)
+    }
+
+    #[tokio::test]
+    async fn staff_puzzle_publication_has_disabled_route_contract() -> TestResult {
+        use axum::{
+            Router,
+            body::Body,
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+
+        let path = "/admin/puzzles/publish";
+        let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
+        let mount = |puzzles_enabled: &str| {
+            crate::operator_routes::mount_configured(Router::new(), pool.clone(), &|key| {
+                match key {
+                    "OTERYN_ADMIN_PANEL" | "OTERYN_WORLD_ENABLED" => Some("true".into()),
+                    "OTERYN_DAILY_PUZZLES_ENABLED" => Some(puzzles_enabled.into()),
+                    "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+                    _ => None,
+                }
+            })
+        };
+        let enabled = mount("true")?;
+        let routes = registered_routes(&format!("{enabled:?}"))?
+            .into_iter()
+            .map(|(method, path)| (Listener::Public, method, path))
+            .collect();
+        let mut documented = route_probes()?;
+        documented.retain(|probe| probe.path == path);
+        let (probes, failures) = classify_routes(&documented, &routes)?;
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(
+            probes,
+            BTreeSet::from([Probe {
+                listener: Listener::Public,
+                method: 'P',
+                path: path.into(),
+                status: 404,
+                location: None,
+                fallback: false,
+            }])
+        );
+        let response = mount("false")?
+            .oneshot(
+                Request::post(path)
+                    .header("host", "staff.test")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        Ok(())
     }
 
     fn check_route_classifier(documented: &BTreeSet<Probe>, routes: &Registrations) -> TestResult {
