@@ -24,7 +24,7 @@ use oteryn_ui::Chrome;
 use oteryn_web::session::BrowserSession;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
+use sqlx::{Connection, PgConnection, PgPool};
 use uuid::Uuid;
 
 pub fn routes(pool: PgPool) -> Router {
@@ -76,7 +76,7 @@ struct Payment {
     refund_settled: bool,
     refund_refused: bool,
     updated_at: String,
-    review_version: String,
+    evidence_version: String,
     refund_state: Option<String>,
     refund_delivery: Option<String>,
     refund_attempts: Option<i32>,
@@ -134,9 +134,23 @@ impl Payment {
         )
     }
 
+    // Bind the policy result when the ledger alone cannot determine the
+    // refund status. The queue also reads the ledger digest from old reviews.
+    fn form_version(&self, refund_key: &str) -> String {
+        if self.refund_status().is_some()
+            || (self.order_coins.is_none() && (self.credited || self.provider != "test"))
+        {
+            return self.evidence_version.clone();
+        }
+        let mut digest = Sha256::new();
+        digest.update(self.evidence_version.as_bytes());
+        digest.update(refund_key.as_bytes());
+        format!("{:x}", digest.finalize())
+    }
+
     async fn refund_key(
         &self,
-        pool: &PgPool,
+        conn: &mut PgConnection,
         legacy: bool,
         native: Option<&Dispatch>,
     ) -> Result<&'static str, Error> {
@@ -158,13 +172,12 @@ impl Payment {
         if !legacy && native.is_none() {
             return Ok(DISABLED);
         }
-        let mut tx = pool.begin().await?;
-        crate::rbac::mutation_budget(&mut tx).await?;
+        crate::rbac::mutation_budget(conn).await?;
         sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
             .bind(self.account_id)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
-        let route = refund_route_in(&mut tx, self.id, &Command::Refund)
+        let route = refund_route_in(conn, self.id, &Command::Refund)
             .await
             .map_err(|_| Error::Unavailable)?;
         let key = match route {
@@ -173,24 +186,21 @@ impl Payment {
                 Some(policy) => {
                     // Start at the smallest lot debit worth one currency minor unit.
                     let minimum = (coins - 1) / self.amount + 1;
-                    if policy
-                        .preview_in(&mut tx, self.id, Some(minimum))
+                    // Preview can provision an empty Wallet row. Keep any
+                    // preview writes out of the review transaction.
+                    let mut preview = conn.begin().await?;
+                    let eligible = policy
+                        .preview_in(&mut preview, self.id, Some(minimum))
                         .await
-                        .is_ok()
-                    {
-                        ELIGIBLE
-                    } else {
-                        INELIGIBLE
-                    }
+                        .is_ok();
+                    preview.rollback().await?;
+                    if eligible { ELIGIBLE } else { INELIGIBLE }
                 }
                 None => DISABLED,
             },
             RefundRoute::SandboxPreCredit => DISABLED,
             RefundRoute::Legacy => INELIGIBLE,
         };
-        // Preview acquires the domain ledger locks and can provision an empty
-        // Wallet row. A GET never persists any write made by the preview.
-        tx.rollback().await?;
         Ok(key)
     }
 
@@ -249,7 +259,7 @@ pub(in crate::commerce) const PAYMENTS: &str = "
     SELECT p.id,p.account_id,p.provider,p.currency,p.amount,p.state,o.exponent,o.coins AS order_coins,
         evidence.refund_settled,evidence.refund_refused,
         to_char(p.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS') AS updated_at,
-        version.observed AS review_version,
+        version.observed AS evidence_version,
         COALESCE(f.state, CASE WHEN o.code='COIN_ORDER_REFUND_QUEUED' THEN 'pending' END) AS refund_state,
         COALESCE(coin_job.state, job.state) AS refund_delivery,
         COALESCE(coin_job.attempts, job.attempts) AS refund_attempts,
@@ -293,13 +303,24 @@ pub(in crate::commerce) const PAYMENTS: &str = "
         FROM commerce_operations
         WHERE o.id IS NOT NULL AND target_id=p.id AND command->>'kind' IN ('refund','refund_coins')
     ) native_approvals ON true
+    LEFT JOIN LATERAL (
+        SELECT bool_or(a.action='coin_purchase.refund_dispatched') AS paid,
+               bool_or(a.action='coin_purchase.refund_refused') AS refused
+        FROM wallet_lot_allocations allocation
+        JOIN wallet_operations w ON w.id=allocation.operation_id
+        JOIN audit_log a ON a.request_id=w.id AND a.target=o.id::text
+        WHERE allocation.purchase_id=o.id AND w.reference_id=o.id AND w.account_id=p.account_id
+          AND w.reason='coin-purchase-refund' AND w.amount=-allocation.coins
+          AND a.action IN ('coin_purchase.refund_dispatched','coin_purchase.refund_refused')
+    ) payout ON o.id IS NOT NULL
     CROSS JOIN LATERAL (
         SELECT
-            (p.state='refunded' OR COALESCE(o.code='COIN_ORDER_PARTIALLY_REFUNDED',false)
+            (p.state='refunded' OR COALESCE(payout.paid,false)
+                OR COALESCE(o.code='COIN_ORDER_PARTIALLY_REFUNDED',false)
                 OR (p.state='chargeback' AND EXISTS(
                 SELECT 1 FROM payment_events WHERE intent_id=p.id AND state='refunded'
             ))) AS refund_settled,
-            (COALESCE(refund.result->>'refund_outcome'='refused',false)
+            (COALESCE(refund.result->>'refund_outcome'='refused',false) OR COALESCE(payout.refused,false)
                 OR COALESCE(o.code='COIN_ORDER_REFUND_REFUSED',false)) AS refund_refused,
             CASE WHEN o.id IS NOT NULL THEN native_approvals.pending ELSE
                 EXISTS(SELECT 1 FROM commerce_operations
@@ -322,7 +343,8 @@ pub(in crate::commerce) const PAYMENTS: &str = "
         ) END)::text,'UTF8')),'hex') AS observed
     ) version
     LEFT JOIN LATERAL (
-        SELECT updated_at,result->>'review_version' AS observed FROM commerce_operations
+        SELECT updated_at,COALESCE(result->>'evidence_version',result->>'review_version') AS observed
+        FROM commerce_operations
         WHERE target_id=p.id AND command->>'kind'='reconcile' AND result->>'resolution_code'='reviewed_no_payment_state_change'
         ORDER BY updated_at DESC,id DESC LIMIT 1
     ) review ON true
@@ -373,6 +395,53 @@ async fn lock_evidence(conn: &mut sqlx::PgConnection, id: Uuid, payer: Uuid) -> 
     Ok(())
 }
 
+async fn load_payments(
+    conn: &mut PgConnection,
+    filter: &Filter,
+    queue: bool,
+) -> Result<Vec<Payment>, Error> {
+    Ok(sqlx::query_as(PAYMENTS)
+        .bind(filter.id)
+        .bind(filter.account)
+        .bind(queue)
+        .bind(filter.before)
+        .fetch_all(conn)
+        .await?)
+}
+
+async fn read_review(
+    pool: &PgPool,
+    filter: &Filter,
+    queue: bool,
+    legacy: bool,
+    native: Option<&Dispatch>,
+) -> Result<(Vec<Payment>, &'static str), Error> {
+    if filter.id.is_none() {
+        return Ok((
+            load_payments(&mut *pool.acquire().await?, filter, queue).await?,
+            "",
+        ));
+    }
+
+    // Derive the token and displayed eligibility from the same snapshot.
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *tx)
+        .await?;
+    let rows = load_payments(&mut tx, filter, queue).await?;
+    let key = if let Some(row) = rows.first() {
+        row.refund_key(&mut tx, legacy, native).await?
+    } else {
+        ""
+    };
+    tx.rollback().await?;
+    Ok((rows, key))
+}
+
+fn legacy_refunds_enabled() -> bool {
+    payment_actions_enabled() && enabled("OTERYN_REFUNDS_ENABLED")
+}
+
 #[derive(Template)]
 #[template(
     path = "commerce/panels/payments.html",
@@ -391,6 +460,7 @@ struct Page {
     refunds: bool,
     refund_label: String,
     refund_key: &'static str,
+    version: String,
 }
 
 pub(in crate::commerce) async fn review(
@@ -409,16 +479,11 @@ pub(in crate::commerce) async fn review(
     let chrome = localized(chrome, filter.lang.as_deref());
     let queue = filter.queue.unwrap_or(false);
     let detail = filter.id.is_some();
-    let mut rows: Vec<Payment> = match sqlx::query_as(PAYMENTS)
-        .bind(filter.id)
-        .bind(filter.account)
-        .bind(queue)
-        .bind(filter.before)
-        .fetch_all(&pool)
-        .await
-    {
-        Ok(rows) => rows,
-        Err(_) => return oteryn_ui::error(&chrome, StatusCode::SERVICE_UNAVAILABLE),
+    let legacy = legacy_refunds_enabled();
+    let native = native.as_ref().map(|policy| &policy.0);
+    let (mut rows, refund_key) = match read_review(&pool, &filter, queue, legacy, native).await {
+        Ok(review) => review,
+        Err(error) => return error.response(&chrome),
     };
     if detail && rows.is_empty() {
         return oteryn_ui::error(&chrome, StatusCode::NOT_FOUND);
@@ -437,21 +502,14 @@ pub(in crate::commerce) async fn review(
     } else {
         String::new()
     };
-    let legacy = payment_actions_enabled() && enabled("OTERYN_REFUNDS_ENABLED");
-    let native = native.as_ref().map(|policy| &policy.0);
-    let mut refund_key = "";
-    let mut refund_label = chrome.text("commerce-refund");
-    if let Some(row) = rows.first().filter(|_| detail) {
-        refund_key = match row.refund_key(&pool, legacy, native).await {
-            Ok(key) => key,
-            Err(error) => return error.response(&chrome),
-        };
-        if row.order_coins.is_some() {
-            refund_label =
-                super::super::http::Locale(if chrome.lang == "en" { "en" } else { "pl" })
-                    .text("refund-coins");
-        }
-    }
+    let row = rows.first().filter(|_| detail);
+    let version = row.map_or_else(String::new, |row| row.form_version(refund_key));
+    let refund_label = if row.is_some_and(|row| row.order_coins.is_some()) {
+        super::super::http::Locale(if chrome.lang == "en" { "en" } else { "pl" })
+            .text("refund-coins")
+    } else {
+        chrome.text("commerce-refund")
+    };
     render(&Page {
         chrome,
         rows,
@@ -465,6 +523,7 @@ pub(in crate::commerce) async fn review(
         refunds: (legacy || native.is_some()) && refund_key != "commerce-refund-disabled",
         refund_label,
         refund_key,
+        version,
     })
 }
 
@@ -479,7 +538,7 @@ pub(in crate::commerce) struct ReviewForm {
 pub(in crate::commerce) async fn record_review(
     State(pool): State<PgPool>,
     uri: OriginalUri,
-    chrome: Option<Extension<Chrome>>,
+    (chrome, native): (Option<Extension<Chrome>>, Option<Extension<Dispatch>>),
     headers: HeaderMap,
     (Extension(actor), Extension(authority), csrf): StaffMutation,
     Query(query): Query<Language>,
@@ -515,17 +574,19 @@ pub(in crate::commerce) async fn record_review(
         Err(error) => return Error::from(error).response(&chrome),
     };
     let hash = format!("{:x}", Sha256::digest(REVIEWED.as_bytes()));
+    let legacy = legacy_refunds_enabled();
     let result = staff_actions::run(
         &pool,
         Guard { actor, authority: &authority, csrf: csrf.map(|value| value.0) },
         Action { permission: Permission::ReconcilePayments, reason: &reason, reason_codes: &[REVIEWED], step_up: StepUp::SessionMfa },
         || Ok((vec![payer], (hash, version))),
-        |conn, (hash, version)| Box::pin(async move {
+        move |conn, (hash, version)| Box::pin(async move {
             lock_evidence(conn, id, payer).await?;
             let observed: Payment = sqlx::query_as(PAYMENTS)
                 .bind(id).bind(payer).bind(false).bind(None::<Uuid>)
                 .fetch_optional(&mut *conn).await?.ok_or(Error::Conflict)?;
-            if observed.review_version != version {
+            let refund_key = observed.refund_key(conn, legacy, native.as_ref().map(|policy| &policy.0)).await?;
+            if observed.form_version(refund_key) != version {
                 return Err(Error::Conflict);
             }
             let state: IntentState = serde_json::from_value(serde_json::Value::String(observed.state.clone()))
@@ -533,9 +594,12 @@ pub(in crate::commerce) async fn record_review(
             let inserted = sqlx::query(
                 "INSERT INTO commerce_operations(id,actor_id,target_id,command,reason_sha256,requires_approval,result,created_at,updated_at)
                  VALUES($1,$2,$3,'{\"kind\":\"reconcile\"}',$4,false,
-                        jsonb_build_object('resolution_code','reviewed_no_payment_state_change','state',$5::text,'intent',$3::uuid,'review_version',$6::text),statement_timestamp(),statement_timestamp())
+                        jsonb_strip_nulls(jsonb_build_object(
+                            'resolution_code','reviewed_no_payment_state_change','state',$5::text,'intent',$3::uuid,
+                            'review_version',$6::text,'evidence_version',NULLIF($7::text,$6::text)
+                        )),statement_timestamp(),statement_timestamp())
                  ON CONFLICT DO NOTHING"
-            ).bind(request_id).bind(actor.account).bind(id).bind(&hash).bind(observed.state).bind(&version)
+            ).bind(request_id).bind(actor.account).bind(id).bind(&hash).bind(observed.state).bind(&version).bind(observed.evidence_version)
                 .execute(&mut *conn).await?.rows_affected();
             if inserted == 0 {
                 let replay: bool = sqlx::query_scalar(
