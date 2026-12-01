@@ -174,6 +174,20 @@ impl Service {
         self.staff_preflight(context, request).await?;
         let mut tx = self.pool.begin().await?;
         rbac::mutation_budget(&mut tx).await?;
+        let version = self
+            .decide_enforcement_in(&mut tx, context, request, action)
+            .await?;
+        tx.commit().await?;
+        Ok(version)
+    }
+
+    pub(crate) async fn decide_enforcement_in(
+        &self,
+        tx: &mut Transaction<'_, sqlx::Postgres>,
+        context: CheckContext,
+        request: Uuid,
+        action: EnforcementAction<'_>,
+    ) -> Result<EnforcementVersion, Error> {
         let (id, owner, intent, terms) = match action {
             EnforcementAction::Apply { target, terms } => {
                 valid_id(target.account)?;
@@ -182,7 +196,7 @@ impl Service {
             }
             EnforcementAction::Replace { current, terms } => (
                 current.sanction_stream_id,
-                enforcement_owner(&mut tx, current.sanction_stream_id)
+                enforcement_owner(tx, current.sanction_stream_id)
                     .await?
                     .ok_or(Error::NotFound)?,
                 Intent::Replace,
@@ -190,14 +204,14 @@ impl Service {
             ),
             EnforcementAction::Revoke { current } => (
                 current.sanction_stream_id,
-                enforcement_owner(&mut tx, current.sanction_stream_id)
+                enforcement_owner(tx, current.sanction_stream_id)
                     .await?
                     .ok_or(Error::NotFound)?,
                 Intent::Revoke,
                 None,
             ),
         };
-        self.authorize_enforcement(&mut tx, context, request, owner)
+        self.authorize_enforcement(tx, context, request, owner)
             .await?;
         let (mut state, before) = match action {
             EnforcementAction::Apply { target, terms } => (
@@ -219,7 +233,7 @@ impl Service {
                 Value::Null,
             ),
             EnforcementAction::Replace { current, .. } | EnforcementAction::Revoke { current } => {
-                let state = Decision::lock(&mut tx, id).await?;
+                let state = Decision::lock(tx, id).await?;
                 if state.revision != current.revision || state.revoked {
                     return Err(Error::Conflict);
                 }
@@ -227,7 +241,7 @@ impl Service {
                 (state, before)
             }
         };
-        let decided_at_ms = decision_time(&mut tx).await?;
+        let decided_at_ms = decision_time(tx).await?;
         if let Some(terms) = terms {
             let reason = terms.public_reason.trim();
             if reason.is_empty()
@@ -242,7 +256,7 @@ impl Service {
             {
                 return Err(Error::InvalidInput);
             }
-            require_character(&mut tx, owner, state.character_id).await?;
+            require_character(tx, owner, state.character_id).await?;
             state.effective_at_ms = terms.effective_at_ms;
             state.expires_at_ms = terms.expires_at_ms;
             state.policy_revision = terms.policy_revision;
@@ -251,7 +265,7 @@ impl Service {
         }
         state.revoked = intent == Intent::Revoke;
         self.record_enforcement(
-            &mut tx,
+            tx,
             &mut state,
             AuditContext {
                 actor: Some(context.account),
@@ -264,10 +278,9 @@ impl Service {
         .await?;
         if intent == Intent::Apply {
             sqlx::query("INSERT INTO support_appeal_workflows (sanction_id,owner_id,typed_enforcement) VALUES ($1,$2,true)")
-                .bind(id).bind(owner).execute(&mut *tx).await?;
+                .bind(id).bind(owner).execute(&mut **tx).await?;
         }
-        self.staff(&mut tx, context, request).await?;
-        tx.commit().await?;
+        self.staff(tx, context, request).await?;
         Ok(EnforcementVersion {
             sanction_stream_id: id,
             revision: state.revision,

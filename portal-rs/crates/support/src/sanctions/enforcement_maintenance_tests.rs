@@ -347,3 +347,39 @@ async fn overdue_alarm_at_five_minutes_for_resultless_operations_only() -> TestR
     assert_eq!((commands, results, candidates), (3, 2, 0));
     db.cleanup().await
 }
+
+#[tokio::test]
+async fn overdue_alarm_is_durable_across_worker_restarts() -> TestResult {
+    use crate::enforcement_overdue::Scan;
+
+    let db = Database::new().await?.ok_or("PostgreSQL is required")?;
+    sqlx::query(
+        "ALTER TABLE support_enforcement_commands
+                 ALTER COLUMN created_at SET DEFAULT clock_timestamp() - interval '5 minutes'",
+    )
+    .execute(&db.pool)
+    .await?;
+    let old = timed(Profile::Mute);
+    db.record(&old).await?;
+    sqlx::query(
+        "ALTER TABLE support_enforcement_commands
+                 ALTER COLUMN created_at SET DEFAULT clock_timestamp()",
+    )
+    .execute(&db.pool)
+    .await?;
+    db.record(&timed(Profile::Mute)).await?;
+
+    let first_worker = Scan::new(db.pool.clone());
+    let second_worker = Scan::new(db.pool.clone());
+    let (first, second) = tokio::join!(first_worker.overdue(), second_worker.overdue());
+    let mut emitted = first?;
+    emitted.extend(second?);
+    assert_eq!(emitted, [old.operation_id]);
+    assert!(Scan::new(db.pool.clone()).overdue().await?.is_empty());
+
+    let alarms: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT request_id, target FROM audit_log WHERE action='support.enforcement_result_overdue'",
+    ).fetch_all(&db.pool).await?;
+    assert_eq!(alarms, [(old.operation_id, old.operation_id.to_string())]);
+    db.cleanup().await
+}
