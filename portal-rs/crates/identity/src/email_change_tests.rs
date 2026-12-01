@@ -721,6 +721,120 @@ async fn email_change_mail_quarantines_invalid_links_and_retries_other_origins()
 }
 
 #[tokio::test]
+async fn rollback_worker_delivers_pending_staff_email_notices() -> TestResult {
+    #[derive(Debug, Default)]
+    struct Deliveries(std::sync::Mutex<Vec<(String, String)>>);
+
+    impl oteryn_notify::EmailSender for Deliveries {
+        fn send<'a>(
+            &'a self,
+            email: &'a oteryn_notify::Email,
+        ) -> oteryn_notify::NotifyFuture<'a, ()> {
+            Box::pin(async move {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((email.recipient.clone(), email.text.clone()));
+                Ok(())
+            })
+        }
+    }
+
+    let (db, service, account) = setup().await?.ok_or("PostgreSQL is required")?;
+    // Model the columns retained by a database that has run integration-19.
+    sqlx::query(
+        "ALTER TABLE account_email_changes
+         ADD COLUMN initiated_by_staff boolean NOT NULL DEFAULT false,
+         ADD COLUMN owner_approved_at timestamptz CHECK (owner_approved_at IS NULL OR initiated_by_staff)",
+    )
+    .execute(&db.pool)
+    .await?;
+    let change: Uuid = sqlx::query_scalar(
+        "INSERT INTO account_email_changes(account_id,kind,old_email,new_email,
+            confirmation_hash,revert_hash,immediate,apply_after,expires_at,revert_until,
+            initiated_by_staff)
+         VALUES ($1,'primary','old@example.invalid','new@example.invalid',
+            sha256('confirm'::bytea),sha256('revert'::bytea),false,
+            now()+interval '7 days',now()+interval '8 days',now()+interval '30 days',true)
+         RETURNING id",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    let sender = Arc::new(Deliveries::default());
+    let worker = Worker {
+        service,
+        sender: sender.clone(),
+    };
+    let token_route = format!("/email-change/confirm/{}", "a".repeat(64));
+    let cases = [
+        (
+            "old@example.invalid",
+            "/en/account/security/email",
+            true,
+            false,
+        ),
+        (
+            "old@example.invalid",
+            "/pl/account/security/email",
+            true,
+            false,
+        ),
+        (
+            "old@example.invalid",
+            "/en/account/security/email?extra=1",
+            false,
+            true,
+        ),
+        ("old@example.invalid", token_route.as_str(), false, true),
+        (
+            "new@example.invalid",
+            "/en/account/security/email",
+            false,
+            false,
+        ),
+    ];
+    for (recipient, route, delivered, quarantined) in cases {
+        let body = format!(
+            "Review the requested change.\n\nnew@example.invalid\n\n{}{route}",
+            worker.service.origin
+        );
+        let mail: Uuid = sqlx::query_scalar(
+            "INSERT INTO account_email_change_mail(change_id,recipient,subject,body)
+             VALUES($1,$2,'Email security',$3) RETURNING id",
+        )
+        .bind(change)
+        .bind(recipient)
+        .bind(&body)
+        .fetch_one(&db.pool)
+        .await?;
+        worker.tick().await?;
+        let state: (bool, bool, bool) = sqlx::query_as(
+            "SELECT delivered_at IS NOT NULL, next_attempt_at='infinity', body=''
+             FROM account_email_change_mail WHERE id=$1",
+        )
+        .bind(mail)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(
+            state,
+            (delivered, quarantined, delivered || quarantined),
+            "{recipient} {route}"
+        );
+        assert_eq!(
+            sender
+                .0
+                .lock()
+                .unwrap()
+                .contains(&(recipient.to_owned(), body)),
+            delivered
+        );
+    }
+    assert_eq!(sender.0.lock().unwrap().len(), 2);
+    db.close().await
+}
+
+#[tokio::test]
 async fn bzb_failed_email_does_not_starve_later_delivery() -> TestResult {
     let started = std::time::Instant::now();
     let Some((db, service, account)) = setup().await? else {
