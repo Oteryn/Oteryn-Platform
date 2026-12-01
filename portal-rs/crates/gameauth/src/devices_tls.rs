@@ -11,34 +11,56 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 #[derive(Debug, Clone, Copy)]
 pub struct VerifiedHttps(());
 
+const BIND: &str = "OTERYN_NATIVE_TLS_BIND";
+const CERT_FILE: &str = "OTERYN_NATIVE_TLS_CERT_FILE";
+const KEY_FILE: &str = "OTERYN_NATIVE_TLS_KEY_FILE";
+
+struct Settings {
+    bind: SocketAddr,
+    cert_file: PathBuf,
+    key_file: String,
+}
+
+impl Settings {
+    fn configured(
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Option<Self>, Box<dyn std::error::Error>> {
+        let values =
+            [BIND, CERT_FILE, KEY_FILE].map(|key| lookup(key).filter(|v| !v.trim().is_empty()));
+        match values {
+            [None, None, None] => Ok(None),
+            [Some(bind), Some(cert_file), Some(key_file)] => Ok(Some(Self {
+                bind: bind.parse()?,
+                cert_file: cert_file.into(),
+                key_file,
+            })),
+            _ => Err("incomplete native TLS configuration".into()),
+        }
+    }
+}
+
+// Startup validates the key, certificate and listener bind before serving the public app.
+pub(super) fn is_configured(lookup: impl Fn(&str) -> Option<String>) -> bool {
+    matches!(Settings::configured(lookup), Ok(Some(_)))
+}
+
 /// All three settings must be supplied together. No configuration means no listener.
 /// Activation of the routes remains a separate, default-off feature gate.
 pub async fn start(
     app: Router,
 ) -> Result<Option<tokio::task::JoinHandle<()>>, Box<dyn std::error::Error>> {
-    let keys = [
-        "OTERYN_NATIVE_TLS_BIND",
-        "OTERYN_NATIVE_TLS_CERT_FILE",
-        "OTERYN_NATIVE_TLS_KEY_FILE",
-    ];
-    let values: Vec<_> = keys
-        .iter()
-        .map(|key| std::env::var(key).ok().filter(|v| !v.trim().is_empty()))
-        .collect();
-    if values.iter().all(Option::is_none) {
+    let Some(settings) = Settings::configured(|key| std::env::var(key).ok())? else {
         return Ok(None);
-    }
-    let values = values
-        .into_iter()
-        .collect::<Option<Vec<_>>>()
-        .ok_or("incomplete native TLS configuration")?;
-    let bind: SocketAddr = values[0].parse()?;
-    let key = PrivateKeyDer::from_pem_reader(oteryn_core::secret_file::open(keys[2], &values[2])?)
-        .map_err(|_| "invalid PEM in OTERYN_NATIVE_TLS_KEY_FILE")?;
+    };
+    let key = PrivateKeyDer::from_pem_reader(oteryn_core::secret_file::open(
+        KEY_FILE,
+        &settings.key_file,
+    )?)
+    .map_err(|_| "invalid PEM in OTERYN_NATIVE_TLS_KEY_FILE")?;
     let chain =
-        CertificateDer::pem_file_iter(PathBuf::from(&values[1]))?.collect::<Result<Vec<_>, _>>()?;
+        CertificateDer::pem_file_iter(settings.cert_file)?.collect::<Result<Vec<_>, _>>()?;
     let config = server_config(chain, key)?;
-    let listener = tokio::net::TcpListener::bind(bind).await?;
+    let listener = tokio::net::TcpListener::bind(settings.bind).await?;
     Ok(Some(tokio::spawn(serve(listener, config, app))))
 }
 fn server_config(
