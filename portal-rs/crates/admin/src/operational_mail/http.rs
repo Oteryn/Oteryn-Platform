@@ -11,7 +11,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
-use oteryn_notify::{Locale, SmtpSender, Unsubscribe, operational};
+use oteryn_notify::{Locale, Unsubscribe, operational, smtp::AccountMail};
 use oteryn_web::session::BrowserSession;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -86,7 +86,8 @@ pub(crate) async fn visible<A: rbac::AccountStateReader>(
 
 fn configured_delivery() -> Option<Unsubscribe> {
     let unsubscribe = Unsubscribe::configured().ok()?;
-    (unsubscribe.operational_ready() && SmtpSender::configured().is_ok()).then_some(unsubscribe)
+    // Worker startup validates account mail before registering notification delivery.
+    (unsubscribe.operational_ready() && AccountMail::configured().is_ok()).then_some(unsubscribe)
 }
 
 async fn charge<A: rbac::AccountStateReader>(

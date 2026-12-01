@@ -12,6 +12,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
+use oteryn_notify::smtp::AccountMail;
 use oteryn_web::{
     Language,
     ratelimit::{ClientSource, Denial, Keys, NamedPolicy, RateLimiter},
@@ -128,16 +129,8 @@ pub(super) struct CreateForm {
 }
 
 fn issuance_key() -> Option<InvitationKey> {
-    let mail_configured = [
-        "OTERYN_SMTP_HOST",
-        "OTERYN_SMTP_USERNAME",
-        "OTERYN_SMTP_PASSWORD",
-        "OTERYN_MAIL_FROM",
-        "OTERYN_PUBLIC_ORIGIN",
-    ]
-    .into_iter()
-    .all(|setting| std::env::var_os(setting).is_some_and(|value| !value.is_empty()));
-    mail_configured.then(InvitationKey::configured).flatten()
+    AccountMail::configured().ok()?;
+    InvitationKey::configured()
 }
 
 pub(super) async fn create<I: StaffSession, A: AccountStateReader>(

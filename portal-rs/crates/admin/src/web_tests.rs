@@ -1273,3 +1273,6 @@ fn db_console_url_accepts_only_absolute_https() {
     }
     assert_eq!(db_console_url(None), None);
 }
+
+#[path = "web_mail_readiness_tests.rs"]
+mod mail_readiness;
