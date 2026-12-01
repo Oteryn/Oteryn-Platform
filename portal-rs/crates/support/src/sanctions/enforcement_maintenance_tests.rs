@@ -347,3 +347,93 @@ async fn overdue_alarm_at_five_minutes_for_resultless_operations_only() -> TestR
     assert_eq!((commands, results, candidates), (3, 2, 0));
     db.cleanup().await
 }
+
+#[tokio::test]
+async fn overdue_alarm_uses_current_restore_epoch_and_retires_on_replacement_receipt() -> TestResult
+{
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.ok_or("PostgreSQL is required")?;
+    db.migrate_maintenance().await?;
+    let missing = timed(Profile::Mute);
+    let replaced = timed(Profile::Mute);
+    let receipt = async |command: &Command, command_digest: &str, generation| {
+        let body = format!(
+            concat!(
+                r#"{{"schema":"oteryn.enforcement_result.v1","operation_id":"{}","sanction_stream_id":"{}","#,
+                r#""command_digest":"{}","receipt_revision":1,"state":"APPLIED","result_code":"OK","#,
+                r#""accepted_decision_revision":{},"stream_state":"ACTIVE","effective_until_ms":{},"#,
+                r#""runtime_effect":"ONLINE_APPLIED","capability_revision":"test","recovery_generation":{},"decided_at_ms":{}}}"#
+            ),
+            command.operation_id,
+            command.sanction_stream_id,
+            command_digest,
+            command.decision_revision,
+            END_MS,
+            generation,
+            command.decided_at_ms,
+        );
+        let value = canonical::decode(body.as_bytes(), 1024, 4).expect("valid receipt bytes");
+        let receipt = Receipt::decode(&value).expect("valid receipt");
+        enforcement::ingest(&db.pool, &receipt, body.as_bytes()).await
+    };
+    let missing_stored = db.record(&missing).await?;
+    let replaced_stored = db.record(&replaced).await?;
+    receipt(&missing, &missing_stored.command_digest, 1).await?;
+    receipt(&replaced, &replaced_stored.command_digest, 1).await?;
+
+    let now: OffsetDateTime =
+        sqlx::query_scalar("SELECT statement_timestamp() + interval '5 minutes'")
+            .fetch_one(&db.pool)
+            .await?;
+    let worker = Maintenance::new(db.pool.clone(), settings("[]"));
+    assert_eq!(worker.alarm_overdue(now).await?, 0);
+
+    for (restored, generation) in [(1, 2), (2, 3)] {
+        let event = Uuid::now_v7();
+        let notice = format!(
+            r#"{{"contract_version":1,"operation":"PublishGameRestoreNoticeV1","source_authority":"oteryn-game/restore","restore_event_id":"{event}","restored_generation":"{restored}","new_recovery_generation":"{generation}","restore_point":"1792757050","backup_label":"test"}}"#
+        );
+        let mut tx = db.pool.begin().await?;
+        sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR UPDATE")
+            .fetch_one(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO character_restore_notices(restore_event_id, notice_json, new_recovery_generation) VALUES ($1, $2, $3)")
+            .bind(event)
+            .bind(notice)
+            .bind(format!("{generation:020}"))
+            .execute(&mut *tx)
+            .await?;
+        assert_eq!(
+            enforcement::reopen_in_tx(&mut tx, event, restored, generation).await?,
+            2
+        );
+        tx.commit().await?;
+
+        if generation == 2 {
+            // Apply the fix to a database that already has a restored epoch.
+            let mut tx = db.pool.begin().await?;
+            sqlx::raw_sql(include_str!(
+                "../../../../migrations/20261207100660_enforcement_alarm_epochs.sql"
+            ))
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+        }
+
+        assert!(matches!(
+            receipt(&missing, &missing_stored.command_digest, generation - 1).await,
+            Err(enforcement::Error::Conflict)
+        ));
+        receipt(&replaced, &replaced_stored.command_digest, generation).await?;
+        assert_eq!(worker.alarm_overdue(now).await?, 1);
+        assert_eq!(worker.alarm_overdue(now).await?, 0);
+    }
+
+    let alarms: Vec<String> = sqlx::query_scalar(
+        "SELECT target FROM audit_log WHERE action = 'support.enforcement_result_overdue'",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(alarms, vec![missing.operation_id.to_string(); 2]);
+    db.cleanup().await
+}
