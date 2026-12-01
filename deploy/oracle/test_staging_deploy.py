@@ -7,7 +7,9 @@ import ipaddress
 import json
 import os
 from pathlib import Path
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
+import select
+import signal
 import stat
 import subprocess
 import tempfile
@@ -18,8 +20,8 @@ HERE = Path(__file__).resolve().parent
 SHA = 'a' * 40
 
 
-def load_helper():
-    spec = importlib.util.spec_from_file_location('staging_deploy', HERE / 'staging-deploy.py')
+def load_helper(name='staging-deploy'):
+    spec = importlib.util.spec_from_file_location(name, HERE / f'{name}.py')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -34,6 +36,270 @@ class StagingDeploy(unittest.TestCase):
         staging_root = patch.object(self.staging, 'ROOT', self.root)
         staging_root.start()
         self.addCleanup(staging_root.stop)
+
+    def run_ssh(self, command):
+        staging = self.staging
+        ssh = load_helper('staging-ssh')
+
+        def cli(argv, capture=False):
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                code = staging.main(argv)
+            if not capture:
+                print(stdout.getvalue(), end='')
+            return subprocess.CompletedProcess(argv, code, stdout=stdout.getvalue())
+
+        output = io.StringIO()
+        with patch.object(ssh, 'cli', side_effect=cli), redirect_stdout(output):
+            result = ssh.main({'SSH_ORIGINAL_COMMAND': command})
+        return result, output.getvalue()
+
+    def fake_staging(self, **overrides):
+        """Keep host state, CLI dispatch, and locking real. Replace external services."""
+        staging = self.staging
+        methods = dict.fromkeys(('qualify', 'production_idle', 'source', 'build_context',
+                                 'require_capacity', 'build', 'install_tls', 'seed_accounts'))
+        methods.update(git=lambda *args: 'sample SQL',
+                       tunnel_environment=dict,
+                       test_accounts=dict,
+                       compose=lambda *args, **kwargs: '',
+                       run=lambda *args, **kwargs: subprocess.CompletedProcess([], 1),
+                       ready=lambda _: True,
+                       run_qualification=lambda *args: True)
+        methods.update(overrides)
+        self.enterContext(patch.object(staging.os, 'geteuid', return_value=0))
+        for name, method in methods.items():
+            self.enterContext(patch.object(staging, name, side_effect=method))
+
+    def track_children(self):
+        pids = set()
+        fork, waitpid = os.fork, os.waitpid
+
+        def start():
+            pid = fork()
+            if pid:
+                pids.add(pid)
+            return pid
+
+        def wait(pid, options=0):
+            result = waitpid(pid, options)
+            if result[0]:
+                pids.discard(pid)
+            return result
+
+        def cleanup():
+            for pid in pids.copy():
+                os.kill(pid, signal.SIGKILL)
+                wait(pid)
+
+        self.addCleanup(cleanup)
+        self.enterContext(patch.object(os, 'fork', side_effect=start))
+        self.enterContext(patch.object(os, 'waitpid', side_effect=wait))
+        return pids, wait
+
+    def test_failed_dispatch_stays_failed_after_same_sha_deploy_and_retry(self):
+        staging = self.staging
+        self.fake_staging(run_qualification=lambda *args: False)
+        pids, wait = self.track_children()
+        operator = io.StringIO()
+
+        def deploy_same_sha_before_final_report(pid, options):
+            result = wait(pid, options)
+            with redirect_stdout(operator):
+                self.assertEqual(staging.main(['deploy', SHA, '--deploy-only']), 0)
+            _, status = wait(next(iter(pids)))
+            self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+            return result
+
+        with patch.object(os, 'waitpid', side_effect=deploy_same_sha_before_final_report):
+            code, output = self.run_ssh(f'deploy {SHA} --full-suite')
+        self.assertEqual(code, 1)
+        accepted = json.loads(output.splitlines()[0])['attempt']
+        replacement = json.loads(operator.getvalue().splitlines()[0])['attempt']
+        self.assertNotEqual(accepted, replacement)
+        self.assertIn('"phase": "failed"', output)
+        for command in ('status', 'logs'):
+            self.assertEqual(self.run_ssh(f'{command} {SHA}')[0], 1)
+        self.assertEqual(self.run_ssh(f'logs {SHA} {replacement}')[0], 0)
+        self.assertEqual(self.run_ssh(f'logs {SHA} {accepted}')[0], 1)
+
+        with patch.object(staging, 'run_qualification', return_value=True):
+            code, output = self.run_ssh(f'deploy {SHA} --full-suite')
+        self.assertEqual(code, 0)
+        retry = json.loads(output.splitlines()[0])['attempt']
+        self.assertNotIn(retry, (accepted, replacement))
+        self.assertEqual(self.run_ssh(f'report {SHA} {retry}')[0], 0)
+        self.assertEqual(self.run_ssh(f'logs {SHA} {accepted}')[0], 1)
+        self.assertEqual(self.run_ssh(f'report {SHA} {replacement}')[0], 1)
+        self.assertEqual(self.run_ssh(f'report {"b" * 40} {retry}')[0], 1)
+
+    def test_runner_final_report_refuses_replacement_after_status(self):
+        staging = self.staging
+        other = 'b' * 40
+        reached_read, reached_write = os.pipe()
+        release_read, release_write = os.pipe()
+        for descriptor in (reached_read, reached_write, release_read, release_write):
+            self.addCleanup(os.close, descriptor)
+
+        def compose(directory, *args, **kwargs):
+            if args[0] == 'down' and other in directory.parts:
+                os.write(reached_write, b'1')
+                os.read(release_read, 1)
+            return ''
+
+        self.fake_staging(compose=compose)
+        pids, wait = self.track_children()
+        code, launch = self.run_ssh(f'deploy {SHA} --deploy-only')
+        self.assertEqual(code, 0)
+        for pid in pids.copy():
+            wait(pid)
+        self.assertEqual(self.run_ssh(f'status {SHA}')[0], 0)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(staging.main(['deploy', other, '--deploy-only']), 0)
+        self.assertTrue(select.select([reached_read], [], [], 5)[0], 'replacement did not reach teardown')
+        os.read(reached_read, 1)
+        try:
+            code, output = self.run_ssh(f'logs {SHA}')
+            self.assertEqual(code, 1)
+            self.assertIn('"ready": false', output)
+            self.assertIn('Deployed without test runs', output)
+            attempt = json.loads(launch.splitlines()[0])['attempt']
+            self.assertEqual(self.run_ssh(f'logs {SHA} {attempt}')[0], 0)
+        finally:
+            os.write(release_write, b'1')
+        _, status = wait(next(iter(pids)))
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+        self.assertEqual(self.run_ssh(f'logs {SHA}')[0], 1)
+
+    def test_orphaned_qualification_does_not_block_next_dispatch(self):
+        staging = self.staging
+        other = 'b' * 40
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.addCleanup(os.close, write_fd)
+
+        def hold_qualification(directory, checkout, sha, *args):
+            staging.progress(directory, sha, 'running Playwright')
+            os.write(write_fd, b'1')
+            signal.pause()
+
+        self.fake_staging(run_qualification=hold_qualification)
+        pids, wait = self.track_children()
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(staging.main(['deploy', SHA, '--full-suite']), 0)
+        self.assertTrue(select.select([read_fd], [], [], 5)[0], 'qualification did not start')
+        os.read(read_fd, 1)
+        self.assertEqual(self.run_ssh('status')[0], 2)
+        self.assertEqual(self.run_ssh(f'deploy {other} --deploy-only')[0], 75)
+        pid = next(iter(pids))
+        os.kill(pid, signal.SIGKILL)
+        wait(pid)
+
+        attempt_output = output.getvalue()
+        code, output = self.run_ssh('status')
+        self.assertEqual(code, 1)
+        self.assertIn('"phase": "abandoned"', output)
+        self.assertIn('"last_phase": "running Playwright"', output)
+        self.assertEqual(self.run_ssh(f'deploy {other} --deploy-only')[0], 0)
+        attempt = json.loads(attempt_output.splitlines()[0])['attempt']
+        self.assertEqual(self.run_ssh(f'report {SHA} {attempt}')[0], 1)
+        receipt = self.root / 'run' / SHA / 'attempts' / attempt / 'status.json'
+        self.assertEqual(json.loads(receipt.read_text())['phase'], 'running Playwright')
+
+    def test_orphaned_legacy_receipt_releases_preflight(self):
+        staging = self.staging
+        directory = self.root / 'run' / SHA
+        directory.mkdir(parents=True)
+        staging.progress(directory, SHA, 'building runtime')
+        staging.write(directory.parent / 'latest', SHA + '\n')
+        self.fake_staging()
+        self.assertEqual(self.run_ssh('status')[0], 1)
+        self.assertEqual(self.run_ssh(f'deploy {"b" * 40} --deploy-only')[0], 0)
+        code, output = self.run_ssh(f'logs {SHA}')
+        self.assertEqual(code, 1)
+        self.assertIn('No retained runner attempt', output)
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(staging.main(['logs', SHA]), 1)
+        self.assertIn('building runtime', output.getvalue())
+
+    def test_runner_report_checks_live_connector_after_startup(self):
+        staging = self.staging
+        worker, connector = '1' * 64, '2' * 64
+        started = '2026-11-29T00:00:00Z'
+        tunnel = {'COMPOSE_PROFILES': 'edge-tunnel'}
+        state = 'connected'
+
+        def compose(directory, *args, **kwargs):
+            if args[-1] == 'cloudflared':
+                self.assertEqual(kwargs['env'], tunnel)
+                if args[0] == 'ps':
+                    return '' if state == 'missing' else connector
+            if args[-1] == 'worker' and args[0] == 'ps':
+                return worker
+            return ''
+
+        def run(args, **kwargs):
+            if args[:3] == ['docker', 'exec', connector]:
+                self.assertEqual(args[3:], ['cloudflared', 'tunnel', '--metrics',
+                                            '127.0.0.1:20241', 'ready'])
+                if state != 'connected':
+                    raise subprocess.CalledProcessError(1, args)
+            if args[:2] == ['docker', 'inspect']:
+                return started
+            return subprocess.CompletedProcess([], 1)
+
+        ready = staging.ready
+        self.fake_staging(tunnel_environment=lambda: tunnel, compose=compose, run=run, ready=ready)
+        http = self.enterContext(patch.object(staging.http.client, 'HTTPConnection'))
+        http.return_value.getresponse.return_value.status = 200
+        pids, wait = self.track_children()
+        code, output = self.run_ssh(f'deploy {SHA} --deploy-only')
+        self.assertEqual(code, 0)
+        for pid in pids.copy():
+            wait(pid)
+        for state in ('missing', 'stopped', 'disconnected'):
+            self.assertEqual(self.run_ssh(f'status {SHA}')[0], 1, state)
+            self.assertEqual(self.run_ssh(f'logs {SHA}')[0], 1, state)
+        attempt = json.loads(output.splitlines()[0])['attempt']
+        self.assertEqual(self.run_ssh(f'logs {SHA} {attempt}')[0], 0)
+        state = 'connected'
+        self.assertEqual(self.run_ssh(f'logs {SHA}')[0], 0)
+
+    def test_retained_legacy_stack_checks_its_original_tunnel_profile(self):
+        staging = self.staging
+        directory = self.root / 'run' / SHA
+        directory.mkdir(parents=True)
+        staging.progress(directory, SHA, 'passed')
+        staging.write(directory.parent / 'current', SHA + '\n')
+        staging.write(directory.parent / 'latest', SHA + '\n')
+        ids = {'worker': '1' * 64, 'portal-public': '2' * 64}
+
+        def inspect(args, **kwargs):
+            if args[-1] == ids['portal-public']:
+                self.assertIn('OTERYN_TRUSTED_PROXY_MODE=cloudflare-tunnel', args[-2])
+                return setting
+            return 'worker-started'
+
+        http = self.enterContext(patch.object(staging.http.client, 'HTTPConnection'))
+        http.return_value.getresponse.return_value.status = 200
+        self.enterContext(patch.object(staging.os, 'geteuid', return_value=0))
+        with patch.object(staging, 'compose', side_effect=lambda *args, **kw: ids.get(args[-1], '')) as compose, \
+                patch.object(staging, 'run', side_effect=inspect), redirect_stdout(io.StringIO()):
+            setting = 'enabled'
+            self.assertEqual(staging.main(['status', SHA]), 1)
+            self.assertEqual(compose.call_args.args[-1], 'cloudflared')
+            compose.reset_mock()
+            setting = ''
+            self.assertEqual(staging.main(['status', SHA]), 0)
+            self.assertNotIn('cloudflared', [item.args[-1] for item in compose.call_args_list])
+
+    def test_cli_refuses_an_older_forced_command_adapter(self):
+        staging = self.staging
+        with patch.dict(os.environ, {'SSH_ORIGINAL_COMMAND': f'deploy {SHA}'}), \
+                patch.object(staging.os, 'geteuid', return_value=0), \
+                patch.object(staging, 'launch', return_value=0) as launch, redirect_stderr(io.StringIO()):
+            self.assertEqual(staging.main(['deploy', SHA]), 1)
+        launch.assert_not_called()
 
     def test_cli_rejects_bad_inputs_before_host_access(self):
         staging = self.staging
@@ -55,9 +321,7 @@ class StagingDeploy(unittest.TestCase):
             self.assertEqual(list(self.root.iterdir()), [])
 
     def test_default_and_explicit_qualification_modes_through_ssh_adapter(self):
-        spec = importlib.util.spec_from_file_location('staging_ssh', HERE / 'staging-ssh.py')
-        adapter = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(adapter)
+        adapter = load_helper('staging-ssh')
         for options, expected in (
             ('', ('', [])),
             ('--full-suite --pg-tests oteryn-db', ('', ['oteryn-db'])),
@@ -82,12 +346,18 @@ class StagingDeploy(unittest.TestCase):
     def test_exact_sha_status_and_logs_survive_a_new_latest_deploy(self):
         staging = self.staging
         other = 'b' * 40
-        for sha, phase in ((SHA, 'failed'), (other, 'building')):
-            directory = self.root / 'run' / sha
-            directory.mkdir(parents=True)
-            staging.progress(directory, sha, phase)
-            (directory / 'summary.txt').write_text(sha + '\n')
-        staging.write(self.root / 'run' / 'latest', other + '\n')
+        old = self.root / 'run' / SHA
+        old.mkdir(parents=True)
+        staging.progress(old, SHA, 'failed')
+        (old / 'summary.txt').write_text(SHA + '\n')
+        attempt = '1' * 32
+        directory = old.parent / other / 'attempts' / attempt
+        directory.mkdir(parents=True)
+        staging.progress(directory, other, 'building')
+        (directory / 'summary.txt').write_text(other + '\n')
+        staging.write(old.parent / 'latest', f'{other} {attempt}\n')
+        owner = self.enterContext((directory / 'owner.lock').open('xb'))
+        fcntl.flock(owner, fcntl.LOCK_EX)
         for command in ('status', 'logs'):
             with self.subTest(command=command), patch.object(staging.os, 'geteuid', return_value=0), \
                     patch('sys.stdout', new=io.StringIO()) as output:
@@ -279,13 +549,18 @@ class StagingDeploy(unittest.TestCase):
 
     def test_daemon_queues_before_parent_returns_and_preserves_pending_status(self):
         staging = self.staging
-        with patch.object(staging, 'production_idle'), patch.object(staging.os, 'fork', return_value=123), \
+        pids, wait = self.track_children()
+        with patch.object(staging, 'production_idle'), \
+                patch.object(staging, 'deploy', side_effect=lambda *args: signal.pause()), \
                 patch('sys.stdout', new=io.StringIO()) as stdout:
             self.assertEqual(staging.launch(SHA, '', []), 0)
             self.assertIn(SHA, stdout.getvalue())
             self.assertEqual(staging.observe('status'), 2)
             self.assertIn('"phase": "queued"', stdout.getvalue())
             self.assertEqual(staging.pointer('latest'), SHA)
+            pid = next(iter(pids))
+            os.kill(pid, signal.SIGKILL)
+            wait(pid)
         with staging.deploy_lock():
             pass
 
@@ -301,8 +576,9 @@ class StagingDeploy(unittest.TestCase):
         detach.assert_called_once()
         move.assert_called_once_with(self.root)
         self.assertEqual([item.args[1] for item in redirect.call_args_list], [0, 1, 2])
-        deploy.assert_called_once_with(self.root / 'run' / SHA, SHA, 'spec', ['oteryn-db'],
-                                       deploy.call_args.args[-1])
+        attempt = staging.attempt_for(SHA, 'latest-attempt')
+        deploy.assert_called_once_with(self.root / 'run' / SHA / 'attempts' / attempt,
+                                       SHA, 'spec', ['oteryn-db'], deploy.call_args.args[-1])
         self.assertEqual(Path(deploy.call_args.args[-1].name), self.root / 'deployment.lock')
         self.assertEqual(exit_process.call_args_list[0], call(0))
 
@@ -698,6 +974,7 @@ class StagingDeploy(unittest.TestCase):
         directory = self.root / 'run' / SHA
         directory.mkdir(parents=True)
         staging.progress(directory, SHA, 'passed')
+        staging.write(directory / 'tunnel-profile', 'disabled\n')
         staging.write(directory.parent / 'current', SHA + '\n')
         worker = 'a' * 64
         started = '2026-11-29T00:00:00Z'

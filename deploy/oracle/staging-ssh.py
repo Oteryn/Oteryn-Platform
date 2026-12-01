@@ -14,6 +14,8 @@ import sys
 
 CLI = '/opt/oteryn-staging/staging-deploy.py'
 SHA_RE = re.compile(r'[0-9a-f]{40}')
+ATTEMPT_RE = re.compile(r'[0-9a-f]{32}')
+PROTOCOL = 'staging-attempt-v1'
 SPEC_RE = re.compile(r'specs/[A-Za-z0-9_-][A-Za-z0-9._/-]{0,199}\.spec\.mjs')
 CRATES_RE = re.compile(r'[a-z0-9_-]{1,64}(,[a-z0-9_-]{1,64}){0,19}')
 PENDING = 2
@@ -25,12 +27,18 @@ class Refusal(ValueError):
 
 def parse(command):
     words = command.split()
-    if words and words[0] in ('status', 'logs'):
-        if len(words) == 1 or (len(words) == 2 and SHA_RE.fullmatch(words[1])):
+    if words == ['protocol']:
+        return words
+    if words and words[0] in ('status', 'logs', 'report'):
+        if (len(words) == 3 and SHA_RE.fullmatch(words[1])
+                and ATTEMPT_RE.fullmatch(words[2])):
             return words
-        raise Refusal('status and logs accept only a full lowercase SHA')
+        if words[0] != 'report' and (
+                len(words) == 1 or (len(words) == 2 and SHA_RE.fullmatch(words[1]))):
+            return words
+        raise Refusal('expected status or logs [sha [attempt]], or report <sha> <attempt>')
     if not words or words[0] != 'deploy' or len(words) not in (2, 3, 4, 5):
-        raise Refusal('allowed: status [sha] | logs [sha] | deploy <sha> '
+        raise Refusal('allowed: protocol | status | logs | report | deploy <sha> '
                       '[--deploy-only | --full-suite | specs/<file>.spec.mjs] [--pg-tests a,b]')
     argv, rest = ['deploy'], words[1:]
     sha = rest.pop(0)
@@ -53,8 +61,19 @@ def parse(command):
 
 
 def cli(argv, capture=False):
+    environment = os.environ.copy()
+    environment.pop('SSH_ORIGINAL_COMMAND', None)
     return subprocess.run([sys.executable, CLI, *argv], stdin=subprocess.DEVNULL,
-                          stdout=subprocess.PIPE if capture else None, text=True, check=False)
+                          stdout=subprocess.PIPE if capture else None, text=True, check=False,
+                          env=environment)
+
+
+def verify_protocol():
+    result = cli(['protocol'], capture=True)
+    if result.returncode != 0 or result.stdout.strip() != PROTOCOL:
+        print(f'refused: install the reviewed {PROTOCOL} host helpers', file=sys.stderr)
+        return False
+    return True
 
 
 def pending_other(sha):
@@ -77,11 +96,21 @@ def main(environ=os.environ):
     except Refusal as error:
         print(f'refused: {error}', file=sys.stderr)
         return 64
+    if not verify_protocol():
+        return 78
+    if argv == ['protocol']:
+        print(PROTOCOL)
+        return 0
     if argv[0] == 'deploy':
         other = pending_other(argv[1])
         if other:
             print(f'refused: deploy of {other} is still pending', file=sys.stderr)
             return 75
+        argv[0] = 'runner-deploy'
+    elif len(argv) == 2:
+        # Compatibility for the workflow's SHA-only calls. Operator deploys
+        # cannot repoint the runner's receipt. Its final logs are a live report.
+        argv[0] = 'runner-status' if argv[0] == 'status' else 'runner-report'
     return cli(argv).returncode
 
 

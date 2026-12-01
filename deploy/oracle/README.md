@@ -897,12 +897,16 @@ Privacy for disposition.
 
 Oracle staging runs from a root shell on the host. It accepts the current
 full SHA of a `codex/*` or `staging/*` branch in
-`Oteryn/Oteryn-Platform`. Install all three files from the same reviewed
-revision once, then use the installed copies for every branch build.
+`Oteryn/Oteryn-Platform`. Install the host files from the same reviewed
+revision. Before dispatching with the attempt-aware protocol, pause staging
+dispatches and operator deploys, and let any running deployment or qualification
+finish. Upgrade both Python helpers as well as the Dockerfile and Compose file.
+The installed files govern every branch build and result.
 
 ```sh
 install -d -m 0700 /opt/oteryn-staging
 install -m 0755 deploy/oracle/staging-deploy.py /opt/oteryn-staging/
+install -m 0755 deploy/oracle/staging-ssh.py /opt/oteryn-staging/staging-ssh-attempt-v1.py
 install -m 0644 deploy/oracle/staging.Dockerfile deploy/oracle/staging.compose.yml /opt/oteryn-staging/
 ```
 
@@ -931,14 +935,24 @@ project. Use `--deploy-only` to deploy without tests. `--pg-tests` requires
 full-suite or single-spec qualification and runs the requested crates after
 Playwright.
 
-A successful launch returns as soon as the deploy is queued. `status` shows the
-serving SHA and live readiness, plus the latest deploy phase and summary.
-`logs` prints that deploy's phase history and summary. Bare `status` and
-`logs [sha]` return 0 for a passed run, 1 for a failed run and 2 when the run
-is pending or unavailable. `status <sha>` also requires the requested SHA
-to be current and ready before returning 0. It returns 1 if a passed run
-fails that live check and still prints the recorded phase and summary.
-The detailed state is under `/opt/oteryn-staging/run/<sha>/`.
+A successful local launch returns the SHA and an attempt ID as JSON as soon
+as the deploy is queued. Bare `status` shows the serving SHA and live readiness,
+plus the latest deploy phase and summary. Bare `logs` prints the latest phase
+history and summary. Specify a SHA and attempt ID to read that exact receipt
+across retries. With only a SHA, the local commands use the latest attempt for
+that SHA. An exact `status` or `report <sha> <attempt>` returns 0 only if that
+attempt passed and its stack is still current and ready. `report` includes the
+phase history and summary in the live observation. Explicit historical `logs`
+return the recorded result. Exit 1 indicates failure, including abandoned
+attempts, missing exact receipts and failed live checks. Exit 2 indicates a
+live pending attempt or an empty bare query.
+
+Attempt receipts and their private configuration are under
+`/opt/oteryn-staging/run/<sha>/attempts/<attempt>/`. Older SHA-only receipts
+remain readable from the host CLI. Live readiness checks the loopback portal,
+the current worker incarnation and, when configured at deployment, a live
+Cloudflare connector probe. A lost connector fails readiness even if the
+loopback origin still responds.
 Keep the generated environment files and captured mail private.
 
 Each replacement recreates PostgreSQL, migrates it, installs the testing legal
@@ -1059,23 +1073,34 @@ runner group `staging-runners` with labels `oteryn-staging` and
 `oteryn-oracle-staging`. That runner volume holds one key,
 `/home/runner/.ssh/oracle-staging`, and no production key; branch code never
 runs on the production runners. Root's `authorized_keys` binds the key with
-`restrict,command="/usr/bin/python3 /opt/oteryn-staging/staging-ssh.py"`.
-The adapter accepts `status [sha]`, `logs [sha]` and
-`deploy <sha> [--deploy-only | --full-suite | specs/<file>.spec.mjs] [--pg-tests a,b]`. It passes an argument
-list to the installed staging CLI, and refuses a deploy while another SHA is
-still pending. Install it next to the CLI:
+`restrict,command="/usr/bin/python3 /opt/oteryn-staging/staging-ssh-attempt-v1.py"`.
+Set this versioned forced command as part of the host upgrade. The adapter
+checks the installed CLI protocol before forwarding any command. Before
+accepting any dispatch results, run the following preflight using the staging
+runner key and pinned known-hosts file. Require exit 0 and the exact output
+`staging-attempt-v1`. Repeat this check after restoring the host or changing
+any helper or SSH binding. Keep dispatches paused if the check fails. An
+older pair cannot qualify dispatches under this contract.
 
 ```sh
-install -m 0755 deploy/oracle/staging-ssh.py /opt/oteryn-staging/
+ssh -F /dev/null -i /home/runner/.ssh/oracle-staging \
+  -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+  -o UserKnownHostsFile=/home/runner/.ssh/known_hosts \
+  -o ConnectTimeout=10 root@oteryn-deploy-host protocol
 ```
 
-The workflow polls unqualified `status` while waiting for an earlier deployment.
-It then queues its own SHA, polls `status <sha>` until the run leaves the pending
-state, and prints `logs <sha>`. The workflow succeeds only when both commands
-return 0.
+The workflow uses bare `status` to wait for earlier work. Its SSH `deploy`
+prints the accepted attempt ID, waits for that attempt to finish, and prints its
+report. A failure ends the workflow at that step with the report already
+included. For a successful launch, the workflow's SHA-only `status` and
+`logs` use the runner's receipt, even if a local operator deploys the same SHA.
+The final SSH `logs <sha>` includes live readiness and can fail if another
+attempt replaced the stack. Use `logs <sha> <attempt>` for historical
+diagnostics and `report <sha> <attempt>` for a live report on a specified
+attempt. Only the root operator CLI queues a deploy without waiting for it.
 
 Optional PostgreSQL tests run one crate at a time in the staging builder image,
 each with a fresh database and a role that cannot connect to the portal database.
 The stack stays available after testing. The next deployment replaces it and
-removes staging images and checkouts beyond the last three distinct attempted
-SHAs, while preserving the serving checkout if a replacement never starts.
+removes staging images, checkouts and receipts beyond the last three distinct
+attempted SHAs, while preserving the serving checkout if a replacement never starts.

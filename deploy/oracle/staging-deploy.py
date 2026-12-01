@@ -30,6 +30,8 @@ REPO = 'https://github.com/Oteryn/Oteryn-Platform.git'
 REVISION = 'org.opencontainers.image.revision'
 PLAYWRIGHT_VERSION = '1.58.2'
 SHA_RE = re.compile(r'[0-9a-f]{40}')
+ATTEMPT_RE = re.compile(r'[0-9a-f]{32}')
+PROTOCOL = 'staging-attempt-v1'
 DEPLOY_ONLY = '--deploy-only'
 SPEC_RE = re.compile(r'specs/[A-Za-z0-9_-][A-Za-z0-9._/-]{0,199}\.spec\.mjs')
 CRATE_RE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_-]{0,99}')
@@ -132,21 +134,32 @@ class Refusal(ValueError):
 def parse(argv):
     parser = argparse.ArgumentParser(allow_abbrev=False)
     commands = parser.add_subparsers(dest='command', required=True)
-    deploy = commands.add_parser('deploy', allow_abbrev=False)
-    deploy.add_argument('sha')
-    deploy.add_argument('spec', nargs='?', default='')
-    mode = deploy.add_mutually_exclusive_group()
-    mode.add_argument('--deploy-only', action='store_true')
-    mode.add_argument('--full-suite', action='store_true')
-    deploy.add_argument('--pg-tests', default=None)
-    for command in ('status', 'logs'):
-        commands.add_parser(command).add_argument('sha', nargs='?')
+    for command in ('deploy', 'runner-deploy'):
+        deploy = commands.add_parser(command, allow_abbrev=False)
+        deploy.add_argument('sha')
+        deploy.add_argument('spec', nargs='?', default='')
+        mode = deploy.add_mutually_exclusive_group()
+        mode.add_argument('--deploy-only', action='store_true')
+        mode.add_argument('--full-suite', action='store_true')
+        deploy.add_argument('--pg-tests', default=None)
+    for command in ('status', 'logs', 'report'):
+        observation = commands.add_parser(command)
+        observation.add_argument('sha', nargs='?' if command != 'report' else None)
+        observation.add_argument('attempt', nargs='?' if command != 'report' else None)
+    for command in ('runner-status', 'runner-report'):
+        commands.add_parser(command).add_argument('sha')
+    commands.add_parser('protocol')
     args = parser.parse_args(argv)
+    if args.command == 'protocol':
+        return args.command, None, '', []
     sha = args.sha.lower() if args.sha is not None else None
     if sha is not None and not SHA_RE.fullmatch(sha):
         parser.error(f'{args.command} requires a full hexadecimal SHA')
-    if args.command != 'deploy':
-        return args.command, sha, '', []
+    if args.command not in ('deploy', 'runner-deploy'):
+        attempt = getattr(args, 'attempt', None)
+        if attempt is not None and not ATTEMPT_RE.fullmatch(attempt):
+            parser.error(f'{args.command} requires a lowercase attempt ID')
+        return args.command, sha, attempt or '', []
     if args.spec and (args.deploy_only or args.full_suite or '..' in args.spec.split('/')
                       or not SPEC_RE.fullmatch(args.spec)):
         parser.error('choose --deploy-only, --full-suite or one specs/<file>.spec.mjs path')
@@ -197,11 +210,11 @@ def production_idle():
             lock.close()
 
 
-def host_lock(name, busy):
+def host_lock(name, busy=None, *, mode=fcntl.LOCK_EX):
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock = (ROOT / name).open('ab')
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(lock, mode | (fcntl.LOCK_NB if busy else 0))
     except BaseException as error:
         lock.close()
         if isinstance(error, BlockingIOError):
@@ -553,6 +566,42 @@ def install_tls(directory, smtp_password):
         compose(directory, 'run', '--rm', '--no-deps', '-T', 'tls-install', data=payload.getvalue())
 
 
+def container_id(directory, service, **kwargs):
+    container = compose(directory, 'ps', '--all', '--quiet', '--no-trunc', service,
+                        output=True, timeout=2, **kwargs).strip()
+    return container if re.fullmatch(r'[a-f0-9]{64}', container) else None
+
+
+def tunnel_enabled(directory):
+    try:
+        setting = (directory / 'tunnel-profile').read_text().strip()
+    except FileNotFoundError:
+        # A pre-upgrade stack never recorded its profile on disk. Read only the
+        # running portal's proxy-mode bit, even if its token has since been removed.
+        portal = container_id(directory, 'portal-public')
+        if not portal:
+            raise Refusal('cannot determine the retained staging tunnel profile')
+        setting = run(['docker', 'inspect', '--type', 'container', '--format',
+                       '{{range .Config.Env}}{{if eq . "OTERYN_TRUSTED_PROXY_MODE=cloudflare-tunnel"}}'
+                       'enabled{{end}}{{end}}', portal], output=True, timeout=2).strip() or 'disabled'
+    if setting not in ('enabled', 'disabled'):
+        raise Refusal('invalid staging tunnel profile')
+    return setting == 'enabled'
+
+
+def tunnel_ready(directory):
+    if not tunnel_enabled(directory):
+        return True
+    connector = container_id(directory, 'cloudflared', env={'COMPOSE_PROFILES': 'edge-tunnel'})
+    if not connector:
+        return False
+    # The startup healthcheck can remain green across several failed probes.
+    # Run the same readiness command against the connector's live metrics.
+    run(['docker', 'exec', connector, 'cloudflared', 'tunnel',
+         '--metrics', '127.0.0.1:20241', 'ready'], timeout=3)
+    return True
+
+
 def ready(directory):
     connection = http.client.HTTPConnection('127.0.0.1', 18080, timeout=2)
     try:
@@ -565,9 +614,8 @@ def ready(directory):
         connection.close()
 
     try:
-        worker = compose(directory, 'ps', '--all', '--quiet', '--no-trunc', 'worker',
-                         output=True, timeout=2).strip()
-        if not re.fullmatch(r'[a-f0-9]{64}', worker):
+        worker = container_id(directory, 'worker')
+        if not worker:
             return False
         inspect = ['docker', 'inspect', '--type', 'container', '--format',
                    '{{if and .State.Running (not .State.Restarting)}}{{.State.StartedAt}}{{end}}',
@@ -578,8 +626,8 @@ def ready(directory):
             return False
         run(['docker', 'exec', worker, '/app/oteryn-portal', 'check-readiness',
              'worker', started], timeout=3)
-        return run(inspect, output=True, timeout=2).strip() == started
-    except (OSError, subprocess.SubprocessError):
+        return tunnel_ready(directory) and run(inspect, output=True, timeout=2).strip() == started
+    except (OSError, Refusal, subprocess.SubprocessError):
         return False
 
 
@@ -589,7 +637,7 @@ def wait_ready(directory, timeout=90):
         if ready(directory):
             return
         time.sleep(1)
-    raise Refusal('portal or worker readiness deadline expired')
+    raise Refusal('portal, worker or configured tunnel readiness deadline expired')
 
 
 def seed_accounts(directory, accounts):
@@ -615,6 +663,14 @@ def replace_stack(directory, sha, smtp_password, accounts, sample_sql):
     tunnel = tunnel_environment()
     if tunnel:
         compose(directory, 'pull', 'cloudflared', env=tunnel)
+    with host_lock('stack.lock'):
+        replace_live_stack(directory, sha, smtp_password, accounts, sample_sql, tunnel)
+
+
+def replace_live_stack(directory, sha, smtp_password, accounts, sample_sql, tunnel):
+    current = ROOT / 'run' / 'current'
+    current.unlink(missing_ok=True)
+    write(directory / 'tunnel-profile', 'enabled\n' if tunnel else 'disabled\n')
     # Include cloudflared in teardown even when the operator removed the token.
     compose(directory, 'down', '--remove-orphans', '--timeout', '15',
             env={'COMPOSE_PROFILES': 'edge-tunnel'})
@@ -622,7 +678,6 @@ def replace_stack(directory, sha, smtp_password, accounts, sample_sql):
         volume = f'{PROJECT}_{suffix}'
         if run(['docker', 'volume', 'inspect', volume], check=False).returncode == 0:
             run(['docker', 'volume', 'rm', volume])
-    write(ROOT / 'run' / 'current', sha + '\n')
     install_tls(directory, smtp_password)
     compose(directory, 'up', '-d', '--wait', '--wait-timeout', '90', 'postgres', 'mail')
     oneoff = ('run', '--rm', '--no-deps', '-T', 'portal')
@@ -643,6 +698,8 @@ def replace_stack(directory, sha, smtp_password, accounts, sample_sql):
     else:
         compose(directory, 'up', '-d', *services)
     wait_ready(directory)
+    attempt = directory.name if directory.parent.name == 'attempts' else None
+    write(current, receipt_pointer(sha, attempt))
 
 
 # Use the CI launcher on a disposable PostgreSQL cluster in the browser's
@@ -892,21 +949,56 @@ def pg_tests(directory, crates, password, sensitive):
     return passed, lines
 
 
-def pointer(name):
-    path = ROOT / 'run' / name
+def read_pointer(path):
     try:
-        sha = path.read_text().strip()
+        return path.read_text().strip()
     except FileNotFoundError:
         return None
-    if not SHA_RE.fullmatch(sha):
+
+
+def receipt_pointer(sha, attempt):
+    return f'{sha} {attempt}\n' if attempt else f'{sha}\n'
+
+
+def selected(name):
+    value = read_pointer(ROOT / 'run' / name)
+    if value is None:
+        return None, None
+    sha, _, attempt = value.partition(' ')
+    if not SHA_RE.fullmatch(sha) or (attempt and not ATTEMPT_RE.fullmatch(attempt)):
         raise Refusal('invalid staging run pointer')
-    return sha
+    return sha, attempt or None
+
+
+def pointer(name):
+    return selected(name)[0]
+
+
+def attempt_for(sha, name):
+    attempt = read_pointer(ROOT / 'run' / sha / name)
+    if attempt is not None and not ATTEMPT_RE.fullmatch(attempt):
+        raise Refusal('invalid staging attempt pointer')
+    return attempt
+
+
+def receipt_directory(sha, attempt):
+    directory = ROOT / 'run' / sha
+    return directory / 'attempts' / attempt if attempt else directory
+
+
+def receipt_mtime(path):
+    attempt = attempt_for(path.name, 'latest-attempt')
+    try:
+        return (receipt_directory(path.name, attempt) / 'status.json').stat().st_mtime
+    except FileNotFoundError:
+        # A process can die before publishing the first receipt for a SHA.
+        return path.stat().st_mtime
 
 
 def retain(sha):
     parent = ROOT / 'run'
     runs = sorted((path for path in parent.iterdir() if SHA_RE.fullmatch(path.name)),
-                  key=lambda path: (path / 'status.json').stat().st_mtime, reverse=True)
+                  key=receipt_mtime, reverse=True)
     keep = {path.name for path in runs[:3]} | {sha, pointer('current'), active_qualification()}
     for directory in runs:
         old = directory.name
@@ -924,9 +1016,9 @@ def retain(sha):
 
 
 def progress(directory, sha, phase):
-    write(directory / 'status.json', json.dumps({'sha': sha, 'phase': phase}) + '\n')
     with (directory / 'progress.log').open('a') as stream:
         stream.write(phase + '\n')
+    write(directory / 'status.json', json.dumps({'sha': sha, 'phase': phase}) + '\n')
 
 
 def run_qualification(directory, checkout, sha, spec, crates, password, sensitive, summary):
@@ -1004,37 +1096,102 @@ def deploy(directory, sha, spec, crates, lock):
     return outcome == 'passed'
 
 
-def observe(command, sha=None):
-    exact_sha = sha is not None
-    sha = sha or pointer('latest')
+def receipt_status(directory, attempt):
+    path = directory / 'status.json'
+    status = json.loads(path.read_text())
+    terminal = ('passed', 'failed')
+    if status['phase'] in terminal:
+        return status
+
+    if attempt:
+        # The launcher holds this flock before publishing queued, and the
+        # detached child inherits it for its whole lifetime, including qualification.
+        with (directory / 'owner.lock').open('rb') as owner:
+            try:
+                fcntl.flock(owner, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return status
+            status = json.loads(path.read_text())
+    # The rollout drains all pre-upgrade writers. Legacy terminal receipts
+    # remain readable, but a legacy pending receipt has no surviving owner.
+    if status['phase'] not in terminal:
+        status = {**status, 'phase': 'abandoned', 'last_phase': status['phase']}
+    return status
+
+
+def live_state():
+    active = selected('current')
+    return active, bool(active[0] and ready(receipt_directory(*active))
+                        and selected('current') == active)
+
+
+def observe(command, sha=None, attempt=None):
+    exact = sha is not None
+    if command.startswith('runner-'):
+        attempt = attempt_for(sha, 'runner-attempt')
+        if attempt is None:
+            print(f'No retained runner attempt for {sha}')
+            return 1
+        command = command.removeprefix('runner-')
+    elif not exact:
+        sha, attempt = selected('latest')
+    elif not attempt:
+        attempt = attempt_for(sha, 'latest-attempt')
     if sha is None:
         print('No staging deployment')
         return 2
-    directory = ROOT / 'run' / sha
+
+    directory = receipt_directory(sha, attempt)
     try:
-        status = (directory / 'status.json').read_text()
+        status = receipt_status(directory, attempt)
     except FileNotFoundError:
         print(f'No retained staging deployment for {sha}')
-        return 2
-    result = {'passed': 0, 'failed': 1}.get(json.loads(status)['phase'], 2)
-    if command == 'status':
-        active = pointer('current')
-        active_ready = bool(active and ready(ROOT / 'run' / active)
-                            and pointer('current') == active)
-        print(json.dumps({'current_sha': active, 'ready': active_ready}))
-        print(status, end='')
-        if exact_sha and result == 0 and (active != sha or not active_ready):
-            result = 1
-    else:
-        print((directory / 'progress.log').read_text(), end='')
+        return 1 if exact else 2
+    if status.get('sha') != sha:
+        raise Refusal('staging receipt SHA does not match its identity')
+    if attempt:
+        status['attempt'] = attempt
+    result = {'passed': 0, 'failed': 1, 'abandoned': 1}.get(status['phase'], 2)
+
+    if command == 'report' and result == 2:
+        return result
+    # Read the diagnostics before taking the live snapshot. Any successful
+    # report prints the receipt and readiness together while replacement is fenced.
+    history = (directory / 'progress.log').read_text() if command != 'status' else ''
     try:
-        print((directory / 'summary.txt').read_text(), end='')
+        summary = (directory / 'summary.txt').read_text()
     except FileNotFoundError:
-        pass
+        summary = ''
+    if command == 'logs':
+        if status['phase'] == 'abandoned':
+            print(json.dumps(status))
+        print(history + summary, end='')
+        return result
+
+    try:
+        lock = host_lock('stack.lock', 'stack replacement in progress', mode=fcntl.LOCK_SH)
+    except Refusal:
+        return print_observation((sha, attempt), exact, status, result,
+                                 (None, None), False, history, summary)
+    with lock:
+        active, active_ready = live_state()
+        return print_observation((sha, attempt), exact, status, result,
+                                 active, active_ready, history, summary)
+
+
+def print_observation(receipt, exact, status, result, active, active_ready, history, summary):
+    live = {'current_sha': active[0], 'ready': active_ready}
+    if active[1]:
+        live['current_attempt'] = active[1]
+    print(json.dumps(live))
+    print(json.dumps(status))
+    print(history + summary, end='', flush=True)
+    if exact and result == 0 and (active != receipt or not active_ready):
+        return 1
     return result
 
 
-def launch(sha, spec, crates):
+def launch(sha, spec, crates, *, runner=False):
     production_idle()
     qualification = qualification_lock() if spec != DEPLOY_ONLY else nullcontext()
     with qualification, deploy_lock() as lock:
@@ -1046,35 +1203,55 @@ def launch(sha, spec, crates):
             (parent / 'qualifying').unlink(missing_ok=True)
         if any(path.name != sha and SHA_RE.fullmatch(path.name) for path in parent.glob(sha[:8] + '*')):
             raise Refusal('staging image tag collides with a retained SHA')
-        directory = parent / sha
-        directory.mkdir(exist_ok=True)
-        for filename in ('summary.txt', 'progress.log'):
-            (directory / filename).unlink(missing_ok=True)
-        progress(directory, sha, 'queued')
-        write(parent / 'latest', sha + '\n')
-        if os.fork() != 0:
-            # Closing the parent's descriptor leaves the child's flock held.
-            print(f'Staging deployment queued for {sha}', flush=True)
-            return 0
-        try:
-            os.setsid()
-            os.chdir(ROOT)
-            with open(os.devnull, 'r+b') as null:
-                for descriptor in (0, 1, 2):
-                    os.dup2(null.fileno(), descriptor)
-            os._exit(0 if deploy(directory, sha, spec, crates, lock) else 1)
-        finally:
-            os._exit(1)
+
+        attempt = secrets.token_hex(16)
+        directory = receipt_directory(sha, attempt)
+        directory.mkdir(parents=True)
+        with (directory / 'owner.lock').open('xb') as owner:
+            fcntl.flock(owner, fcntl.LOCK_EX)
+            progress(directory, sha, 'queued')
+            write(parent / sha / 'latest-attempt', attempt + '\n')
+            if runner:
+                write(parent / sha / 'runner-attempt', attempt + '\n')
+            write(parent / 'latest', receipt_pointer(sha, attempt))
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    os.setsid()
+                    os.chdir(ROOT)
+                    with open(os.devnull, 'r+b') as null:
+                        for descriptor in (0, 1, 2):
+                            os.dup2(null.fileno(), descriptor)
+                    os._exit(0 if deploy(directory, sha, spec, crates, lock) else 1)
+                finally:
+                    os._exit(1)
+            print(json.dumps({'sha': sha, 'attempt': attempt, 'phase': 'queued'}), flush=True)
+    if runner:
+        # The existing workflow sends only a SHA on later SSH calls. Bind
+        # success to this launch before giving that caller its first exit code.
+        os.waitpid(pid, 0)
+        return observe('report', sha, attempt)
+    return 0
 
 
 def main(argv=None):
     command, sha, spec, crates = parse(sys.argv[1:] if argv is None else argv)
+    if os.environ.get('SSH_ORIGINAL_COMMAND'):
+        print('use the reviewed staging SSH adapter', file=sys.stderr)
+        return 1
     if os.geteuid() != 0:
         print('host root required', file=sys.stderr)
         return 1
     os.umask(0o077)
     try:
-        return launch(sha, spec, crates) if command == 'deploy' else observe(command, sha)
+        if command == 'protocol':
+            print(PROTOCOL)
+            return 0
+        if command == 'deploy':
+            return launch(sha, spec, crates)
+        if command == 'runner-deploy':
+            return launch(sha, spec, crates, runner=True)
+        return observe(command, sha, spec or None)
     except Refusal as error:
         print(str(error), file=sys.stderr)
         return 1
