@@ -922,10 +922,10 @@ python3 /opt/oteryn-staging/staging-deploy.py status <full-sha>
 python3 /opt/oteryn-staging/staging-deploy.py logs <full-sha>
 ```
 
-A bare `deploy <full-sha>` runs the full Playwright suite, including when
-the dispatch workflow omits its empty spec argument. Use `--deploy-only`
-to deploy without tests. `--pg-tests` requires full-suite or single-spec
-qualification and runs the requested crates after Playwright.
+A bare `deploy <full-sha>` or `--full-suite` runs the full `pl-1440` Playwright
+project. Use `--deploy-only` to deploy without tests. `--pg-tests` requires
+full-suite or single-spec qualification and runs the requested crates after
+Playwright.
 
 A successful launch returns as soon as the deploy is queued. `status` shows the
 serving SHA and live readiness, plus the latest deploy phase and summary.
@@ -984,7 +984,7 @@ to your fallback and remove the staging token file before redeploying.
 ### Staging test accounts
 
 Use `<name>@staging.invalid` on the player portal or, for staff, on the
-configured staff host (`staging-admin.oteryn.com`). The deploy creates
+configured staff host. The deploy creates
 `/opt/oteryn-staging/test-accounts.json` once as `root:root` with mode `0600`.
 It contains the passwords and, where applicable, the Base32 TOTP secrets
 (SHA-1, six digits, 30 seconds). The next deploy reuses the file and restores
@@ -1023,10 +1023,10 @@ compare form, paste the character IDs
 The sample feed refreshes short-lived read-model watermarks while staging is up.
 World registry status remains unknown without a Game server.
 
-Default deploys build the serving image and finish once staging is ready. An
-explicit qualification releases the deployment lock after readiness and uses
-its own lock and Compose project so another branch can reach staging while
-tests run. The qualification summary stays in the run directory for its SHA.
+Deploy-only runs build the serving image and finish once staging is ready.
+Qualification releases the deployment lock after readiness and uses its own
+lock and Compose project so another branch can reach staging while tests run.
+The qualification summary stays in the run directory for its SHA.
 
 Browser qualification runs the deployed revision's portal binary in a disposable
 CI fixture stack via `portal-rs/e2e/local.mjs` and `run.mjs`. The browser and its
@@ -1038,17 +1038,16 @@ the staging password-range fixture for password changes and recovery on the
 offline network. A read of the sandbox admin page once a minute keeps the
 shared staff fixture active during the full project. The character creation
 harness runs generated scripts from the browser's private executable tmpfs.
-A default deploy builds
-and starts the runtime without a test job. On the host CLI an explicit empty spec
-argument requests the full `pl-1440` project, and a spec path requests that file.
-The separate Portal RS E2E workflow covers all four projects. The staging
-report retains counts, test names and failure types.
+A spec path runs just that file in `pl-1440`. The separate Portal RS E2E workflow
+covers all four projects. The staging report retains counts, test names and
+failure types.
 
 ### Staging from GitHub Actions
 
-`oracle-staging.yml` deploys every push to a `staging/**` branch (and, by
-dispatch, any eligible `codex/*` or `staging/*` head) and waits for the
-deployment result. A dispatch that supplies a spec also waits for that spec. It runs only on the third runner service in
+`oracle-staging.yml` deploys pushes to `staging/**` with `--deploy-only` and
+waits for readiness. A manual dispatch accepts any eligible `codex/*` or
+`staging/*` head and waits for `pl-1440`, limited to one spec if supplied.
+The workflow runs only on the third runner service in
 `runners.compose.yml`, `oteryn-oracle-staging`, registered in its own org
 runner group `staging-runners` with labels `oteryn-staging` and
 `oteryn-oracle-staging`. That runner volume holds one key,
@@ -1064,10 +1063,9 @@ still pending. Install it next to the CLI:
 install -m 0755 deploy/oracle/staging-ssh.py /opt/oteryn-staging/
 ```
 
-The workflow waits for any pending deploy, queues its own SHA, polls `status`
-until that SHA leaves the pending state, prints `logs` and fails with the run.
-Workflow polling should pass the queued SHA to both commands. Poll the
-unqualified `status` only while waiting for an earlier deployment.
+The workflow polls unqualified `status` while waiting for an earlier deployment.
+It then queues its own SHA, polls `status <sha>` until the run leaves the pending
+state, prints `logs <sha>` and exits with the run's result.
 
 Optional PostgreSQL tests run one crate at a time in the staging builder image,
 each with a fresh database and a role that cannot connect to the portal database.
