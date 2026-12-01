@@ -5,7 +5,7 @@
 //! as a one-off `docker compose run` on the host; there is no HTTP surface.
 //! The test-only `seed` role keeps its `OTERYN_ENV=testing` guard.
 //!
-//! Input keys: `worldId`, `name`, `region` (default `local`), `channelId`,
+//! Input keys: `worldId`, `name`, `region` (default `local`), `channelId`, optional `channelKey`,
 //! `host`, `port`, `tlsServerName`, `version`, `nativeLoginEnabled`
 //! (default true). The route rules are the `seed route` rules: the revision is
 //! computed, never taken from input; a higher `version` rotates the record;
@@ -104,6 +104,7 @@ pub async fn execute(pool: &PgPool, actor: Uuid, input: &Value) -> Result<Value,
         "name",
         "region",
         "channelId",
+        "channelKey",
         "host",
         "port",
         "tlsServerName",

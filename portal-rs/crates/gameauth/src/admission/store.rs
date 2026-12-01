@@ -182,13 +182,6 @@ pub(super) async fn prepare_admission(
         if !bool::from(ticket.ct_eq(request.ticket_hash()) & digest.ct_eq(request.digest())) {
             return Err(Error::AttemptConflict.into());
         }
-        let body: Vec<u8> = row
-            .try_get("response_body")
-            .map_err(|_| Error::ReconciliationRequired)?;
-        let expires = row
-            .try_get("expires_at_ms")
-            .map_err(|_| Error::ReconciliationRequired)?;
-        let response = wire::replay(&body, expires, now(&mut tx).await?)?;
         let account: Uuid = row
             .try_get("account_id")
             .map_err(|_| Error::ReconciliationRequired)?;
@@ -212,6 +205,15 @@ pub(super) async fn prepare_admission(
         if committed.is_none() || committed != current {
             return Err(Error::SecurityDenied.into());
         }
+        // Generation changes also zero the stored expiry. A matching revoked
+        // attempt must report the security refusal before evaluating its lease.
+        let body: Vec<u8> = row
+            .try_get("response_body")
+            .map_err(|_| Error::ReconciliationRequired)?;
+        let expires = row
+            .try_get("expires_at_ms")
+            .map_err(|_| Error::ReconciliationRequired)?;
+        let response = wire::replay(&body, expires, now(&mut tx).await?)?;
         authority.validate_replay(&mut tx, request, &body).await?;
         // A signed grant is stored as its signing input only (contract §6.1);
         // Ed25519 is deterministic, so re-signing returns the same token.

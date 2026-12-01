@@ -548,6 +548,10 @@ async fn every_seed_action_refuses_outside_testing() -> TestResult {
     for args in [
         ["channel-directory".to_owned(), "{}".to_owned()],
         [
+            "route".to_owned(),
+            r#"{"channelKey":"antica"}"#.to_owned(),
+        ],
+        [
             "account-mfa".to_owned(),
             r#"{"accountId":"019a0000-0000-7000-8000-00000000a001","password":"x"}"#.to_owned(),
         ],
@@ -706,11 +710,24 @@ async fn channel_and_route_records_are_ensured_rotated_and_refused() -> TestResu
     .fetch_one(&db.pool)
     .await?;
     assert_eq!(stored, expected);
-    // `channel` reads a routed channel back without changing it.
-    assert_eq!(
-        db.seed("channel", scope).await?["routeRevision"],
-        json!(expected)
+    let mut keyed = route.clone();
+    keyed["channelKey"] = json!("antica");
+    let mut invalid = keyed.clone();
+    invalid["port"] = json!(7173);
+    assert!(is_conflict(db.seed("route", invalid).await));
+    assert!(
+        db.seed("channel", scope.clone())
+            .await?
+            .get("channelKey")
+            .is_none()
     );
+    let backfilled = db.twice("route", keyed).await?;
+    assert_eq!(backfilled["routeRevision"], out["routeRevision"]);
+    assert_eq!(backfilled["channelKey"], "antica");
+    // `channel` reads a routed channel back without changing it.
+    let read = db.seed("channel", scope).await?;
+    assert_eq!(read["routeRevision"], json!(expected));
+    assert_eq!(read["channelKey"], "antica");
     // The same version with other values, or a lower version, is a conflict.
     let mut moved = route.clone();
     moved["port"] = json!(7173);
@@ -721,6 +738,7 @@ async fn channel_and_route_records_are_ensured_rotated_and_refused() -> TestResu
     // A higher version rotates the record and its revision.
     moved["version"] = json!(2);
     let rotated = db.twice("route", moved).await?;
+    assert_eq!(rotated["channelKey"], "antica");
     assert_ne!(rotated["routeRevision"], out["routeRevision"]);
     assert!(
         rotated["routeRevision"]
@@ -740,6 +758,8 @@ async fn channel_and_route_records_are_ensured_rotated_and_refused() -> TestResu
         ("version", json!(0)),
         ("version", json!(-1)),
         ("nativeLoginEnabled", json!("yes")),
+        ("channelKey", json!("")),
+        ("channelKey", json!("not a slug")),
         ("channelId", json!(WORLD)),
         ("channelId", json!("5f0c6a52-2f8e-4c39-9a4d-0d3a1d0f0b11")),
         ("revision", json!("rt.1.00")),

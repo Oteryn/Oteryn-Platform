@@ -213,7 +213,18 @@ impl Database {
         .execute(&pool)
         .await?;
         sqlx::raw_sql("CREATE TABLE native_recovery_handles (handle_hash bytea PRIMARY KEY, account_id uuid NOT NULL, revoked_at bigint); CREATE TABLE native_recoveries (attempt_ref uuid PRIMARY KEY)").execute(&pool).await?;
-        sqlx::raw_sql("CREATE TABLE accounts (id uuid PRIMARY KEY, state text NOT NULL, native_security_generation bigint NOT NULL DEFAULT 1); CREATE TABLE fixture_tickets (hash bytea PRIMARY KEY, account_id uuid NOT NULL, used boolean NOT NULL DEFAULT false)").execute(&pool).await?;
+        sqlx::raw_sql("CREATE TABLE accounts (id uuid PRIMARY KEY, state text NOT NULL, native_security_generation bigint NOT NULL DEFAULT 1, password_hash text, status text, email text, login_mfa_required boolean); CREATE TABLE fixture_tickets (hash bytea PRIMARY KEY, account_id uuid NOT NULL, used boolean NOT NULL DEFAULT false)").execute(&pool).await?;
+        sqlx::raw_sql(include_str!(
+            "../../../../migrations/20261128120500_gap_id_6_retain_admission_attempts.sql"
+        ))
+        .execute(&pool)
+        .await?;
+        sqlx::raw_sql(
+            "CREATE TRIGGER account_mfa_credential_change AFTER UPDATE ON accounts
+             FOR EACH ROW EXECUTE FUNCTION invalidate_mfa_credentials()",
+        )
+        .execute(&pool)
+        .await?;
         sqlx::query("INSERT INTO accounts VALUES ($1, 'active')")
             .bind(Uuid::parse_str(ACCOUNT)?)
             .execute(&pool)
@@ -499,10 +510,25 @@ async fn db_retained_attempt_denies_stale_generation_and_preserves_conflict() ->
     assert_eq!(admitted.0, StatusCode::OK);
     assert_eq!(retry.0, StatusCode::OK);
     assert!(wire::token(&admitted.1)? == wire::token(&retry.1)?);
-    // Model the Identity writer advancing authorization while retaining the binding.
-    sqlx::query("UPDATE accounts SET native_security_generation=native_security_generation+1")
-        .execute(&db.pool)
-        .await?;
+    let advance = "UPDATE accounts SET native_security_generation=native_security_generation+1";
+    let mut tx = db.pool.begin().await?;
+    sqlx::query(advance).execute(&mut *tx).await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT expires_at_ms FROM native_admissions")
+            .fetch_one(&mut *tx)
+            .await?,
+        0
+    );
+    tx.rollback().await?;
+    assert_eq!(send(app.clone(), CURRENT, body()).await?.0, StatusCode::OK);
+    // The database trigger expires the grant in the same transaction as revocation.
+    sqlx::query(advance).execute(&db.pool).await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT expires_at_ms FROM native_admissions")
+            .fetch_one(&db.pool)
+            .await?,
+        0
+    );
     let changed = body().replace_bytes(TICKET.as_bytes(), b"another-synthetic-ticket");
     assert_eq!(
         send(app.clone(), CURRENT, changed).await?,
@@ -511,11 +537,17 @@ async fn db_retained_attempt_denies_stale_generation_and_preserves_conflict() ->
             Error::AttemptConflict.body(Some(ATTEMPT))
         )
     );
-    let stale = send(app, CURRENT, body()).await?;
+    let stale = send(app.clone(), CURRENT, body()).await?;
+    // Attempts persisted by a pre-generation issuer have no generation to trust.
+    sqlx::query("UPDATE native_admissions SET security_generation=NULL")
+        .execute(&db.pool)
+        .await?;
+    let legacy = send(app, CURRENT, body()).await?;
     assert_eq!(db.count().await?, 1);
     db.close().await?;
     assert_eq!(stale.0, StatusCode::UNAUTHORIZED);
     assert_eq!(stale.1, Error::SecurityDenied.body(Some(ATTEMPT)));
+    assert_eq!(legacy, stale);
     Ok(())
 }
 

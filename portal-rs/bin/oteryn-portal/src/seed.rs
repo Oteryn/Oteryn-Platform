@@ -16,7 +16,7 @@
 //! | `account-mfa` | `account_mfa_totp` (via `oteryn_identity::mfa`) | `accountId`, `totpSecret`, `algorithm`, `digits`, `period`, `recoveryCodes` |
 //! | `channel` | `game_channels` (no route, login disabled) | the channel's current record |
 //! | `channel-directory` | `game_channels` client directory metadata | `worldId`, `channelId`, `name`, `pvpType`, `region` (tagged `channelDirectory`) |
-//! | `route` | `game_channels` route record (gateway contract §7.3, mode 34a) | `worldId`, `channelId`, `host`, `port`, `tlsServerName`, `version`, `routeRevision`, `nativeLoginEnabled` |
+//! | `route` | `game_channels` route record (gateway contract §7.3, mode 34a) | `worldId`, `channelId`, `host`, `port`, `tlsServerName`, `version`, `routeRevision`, `nativeLoginEnabled`, and `channelKey` when set |
 //! | `signing-custody` | encrypted key custody files + `native_game_signing_trust_*` + retained witness | `issuer`, `profile`, `purpose`, `keyId`, `publicKey`, the file paths and the issuer's `env` |
 //! | `signing-key` | existing admission custody and its witnessed trust registry | `issuer`, `profile`, `purpose`, `keyId`, `publicKey`, `state` |
 //! | `store-catalog`, `coin-credit`, `loyalty` | store catalogue, wallet ledger, Premium ledger (see `seed_commerce.rs`) | the stored record |
@@ -32,6 +32,8 @@
 //! by `oteryn_gameauth::admission::route_revision`, never taken from input. A
 //! higher `version` replaces the record (rotation); the same version with other
 //! values, or a lower version, is a conflict.
+//! An optional Registry `channelKey` can also fill a keyless route at its
+//! current version. A published key is retained on subsequent runs.
 //! `signing-custody` provisions T19c grant issuance (gateway contract §9): an
 //! owner-only wrapping key, the encrypted custody snapshot with one Active
 //! Ed25519 key and its §9.2 trust publication. It also runs with
@@ -515,12 +517,12 @@ async fn channel_record(
     world: Uuid,
     channel: Uuid,
 ) -> Result<Value, SeedError> {
-    let row = sqlx::query("SELECT native_route_host, native_route_port, native_route_tls_server_name, native_route_version, native_route_revision, native_login_enabled FROM game_channels WHERE world_id=$1 AND channel_id=$2 FOR UPDATE")
+    let row = sqlx::query("SELECT channel_key, native_route_host, native_route_port, native_route_tls_server_name, native_route_version, native_route_revision, native_login_enabled FROM game_channels WHERE world_id=$1 AND channel_id=$2 FOR UPDATE")
         .bind(world)
         .bind(channel)
         .fetch_one(&mut *tx)
         .await?;
-    Ok(json!({
+    let mut record = json!({
         "worldId": world.to_string(),
         "channelId": channel.to_string(),
         "host": row.try_get::<Option<String>, _>("native_route_host")?,
@@ -529,7 +531,11 @@ async fn channel_record(
         "version": row.try_get::<Option<i64>, _>("native_route_version")?,
         "routeRevision": row.try_get::<Option<String>, _>("native_route_revision")?,
         "nativeLoginEnabled": row.try_get::<bool, _>("native_login_enabled")?,
-    }))
+    });
+    if let Some(key) = row.try_get::<Option<String>, _>("channel_key")? {
+        record["channelKey"] = json!(key);
+    }
+    Ok(record)
 }
 
 fn tagged(entity: &str, mut record: Value) -> Value {
@@ -617,6 +623,7 @@ async fn route(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
     args.only(&[
         "worldId",
         "channelId",
+        "channelKey",
         "host",
         "port",
         "tlsServerName",
@@ -667,10 +674,14 @@ pub(crate) async fn ensure_route(
         Some(Value::Bool(value)) => *value,
         Some(_) => return Err(bad("nativeLoginEnabled must be a boolean")),
     };
+    let channel_key = args.text("channelKey")?;
+    if channel_key.is_some_and(|key| !admission::channel_key_valid(key)) {
+        return Err(bad("channelKey must match [a-z0-9][a-z0-9-]{0,63}"));
+    }
     let channel = scope(&mut *tx, args, world).await?;
     let revision = route_revision(version, world, channel, host, port, tls)
         .map_err(|_| SeedError::Unavailable("route revision"))?;
-    let wanted = json!({
+    let mut wanted = json!({
         "worldId": world.to_string(),
         "channelId": channel.to_string(),
         "host": host,
@@ -681,18 +692,32 @@ pub(crate) async fn ensure_route(
         "nativeLoginEnabled": enabled,
     });
     let current = channel_record(&mut *tx, world, channel).await?;
-    if current == wanted {
-        return Ok((current, wanted));
+    let stored_key = current["channelKey"].as_str();
+    // Check the versioned route before applying a key-only backfill.
+    if let Some(key) = stored_key {
+        wanted["channelKey"] = json!(key);
     }
-    if current["version"]
-        .as_u64()
-        .is_some_and(|stored| stored >= version)
+    if current != wanted
+        && current["version"]
+            .as_u64()
+            .is_some_and(|stored| stored >= version)
     {
         return Err(SeedError::Conflict(
             "a route record with this or a higher version exists with other values".into(),
         ));
     }
-    sqlx::query("UPDATE game_channels SET native_route_host=$3, native_route_port=$4, native_route_tls_server_name=$5, native_route_version=$6, native_route_revision=$7, native_login_enabled=$8, updated_at=now() WHERE world_id=$1 AND channel_id=$2")
+    if let Some(key) = channel_key {
+        if stored_key.is_some_and(|stored| stored != key) {
+            return Err(SeedError::Conflict(
+                "channel already has a different key".into(),
+            ));
+        }
+        wanted["channelKey"] = json!(key);
+    }
+    if current == wanted {
+        return Ok((current, wanted));
+    }
+    sqlx::query("UPDATE game_channels SET native_route_host=$3, native_route_port=$4, native_route_tls_server_name=$5, native_route_version=$6, native_route_revision=$7, native_login_enabled=$8, channel_key=$9, updated_at=now() WHERE world_id=$1 AND channel_id=$2")
         .bind(world)
         .bind(channel)
         .bind(host)
@@ -701,8 +726,16 @@ pub(crate) async fn ensure_route(
         .bind(i64::try_from(version).map_err(|_| bad("version is too large"))?)
         .bind(&revision)
         .bind(enabled)
+        .bind(channel_key.or(stored_key))
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(|error| {
+            if error.as_database_error().and_then(|db| db.constraint()) == Some("game_channels_world_key") {
+                SeedError::Conflict("channelKey is already assigned in this world".into())
+            } else {
+                error.into()
+            }
+        })?;
     Ok((current, wanted))
 }
 

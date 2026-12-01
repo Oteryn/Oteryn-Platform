@@ -249,11 +249,15 @@ async fn refuses_actors_without_the_permission_and_bad_input() -> TestResult {
         .bind(db.actor)
         .execute(&db.pool)
         .await?;
+    let mut keyed = input();
+    keyed["channelKey"] = json!("antica");
     for actor in [stranger, closed, Uuid::now_v7()] {
-        assert_eq!(
-            execute(&db.pool, actor, &input()).await,
-            Err(PublishError::Denied)
-        );
+        for route in [&input(), &keyed] {
+            assert_eq!(
+                execute(&db.pool, actor, route).await,
+                Err(PublishError::Denied)
+            );
+        }
     }
     for (key, value) in [
         ("worldId", json!("not-a-uuid")),
@@ -264,6 +268,8 @@ async fn refuses_actors_without_the_permission_and_bad_input() -> TestResult {
         ("version", json!(0)),
         ("nativeLoginEnabled", json!("yes")),
         ("channelId", json!(WORLD)),
+        ("channelKey", json!("Upper-case")),
+        ("channelKey", json!(12)),
         ("routeRevision", json!("rt.1.00")),
     ] {
         let mut bad_input = input();
@@ -276,5 +282,53 @@ async fn refuses_actors_without_the_permission_and_bad_input() -> TestResult {
     assert_eq!(db.count("SELECT count(*) FROM world_status").await?, 0);
     assert_eq!(db.count("SELECT count(*) FROM game_channels").await?, 0);
     assert_eq!(db.audits().await?, 0);
+    db.close().await
+}
+
+#[tokio::test]
+async fn backfills_route_key_once_and_rolls_back_key_conflicts() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let first = execute(&db.pool, db.actor, &input()).await?;
+    let mut keyed = input();
+    keyed["channelKey"] = json!("antica");
+
+    // Concurrent publishers serialize the same-version backfill and audit it once.
+    let (a, b) = tokio::join!(
+        execute(&db.pool, db.actor, &keyed),
+        execute(&db.pool, db.actor, &keyed),
+    );
+    let published = a?;
+    assert_eq!(published, b?);
+    assert_eq!(published["channelKey"], "antica");
+    assert_eq!(published["routeRevision"], first["routeRevision"]);
+    assert_eq!(execute(&db.pool, db.actor, &input()).await?, published);
+    assert_eq!(db.audits().await?, 2);
+    assert_eq!(
+        db.count("SELECT count(*) FROM audit_log WHERE action='game.route.published' AND before->>'channelKey' IS NULL AND after->>'channelKey'='antica'").await?,
+        1
+    );
+
+    let mut reassigned = keyed.clone();
+    reassigned["version"] = json!(2);
+    reassigned["channelKey"] = json!("other");
+    let mut duplicate = keyed.clone();
+    duplicate["channelId"] = json!(Uuid::now_v7());
+    duplicate["name"] = json!("Other World Name");
+    for conflict in [reassigned, duplicate] {
+        assert!(matches!(
+            execute(&db.pool, db.actor, &conflict).await,
+            Err(PublishError::Seed(SeedError::Conflict(_)))
+        ));
+    }
+    assert_eq!(db.audits().await?, 2);
+    assert_eq!(db.count("SELECT count(*) FROM game_channels").await?, 1);
+    assert_eq!(
+        db.count("SELECT count(*) FROM world_status WHERE name='Oteryn'")
+            .await?,
+        1
+    );
+    assert_eq!(execute(&db.pool, db.actor, &keyed).await?, published);
     db.close().await
 }

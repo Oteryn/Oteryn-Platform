@@ -81,6 +81,15 @@ Operators can run `oteryn-portal catalog import <file> --actor <account-uuid>` (
 
 Operators can run `oteryn-portal game-route publish --actor <account-uuid> '<json>'` to publish a world, one channel in it and that channel's native route record (gateway contract §7.3) in any environment, for example as a one-off `docker compose run` on the host. The JSON keys are `worldId`, `name`, `region`, `channelId`, `host`, `port`, `tlsServerName`, `version` and `nativeLoginEnabled`. The command is idempotent: an identical rerun changes nothing. A higher `version` rotates the route; the same version with other values is a conflict. Each change is audited as `game.route.published`. The active account needs `game.world.admin`.
 
+To provision a channel for protocol 3, pass its Registry-assigned
+`channelKey` (1–64 characters matching `[a-z0-9][a-z0-9-]{0,63}`) to
+`game-route publish` or testing-only `seed route`. A key must be unique within
+its World. An existing keyless channel can be republished with the same
+route fields and version to add its key while retaining its route revision.
+Later publications may omit the key and keep the stored value. A different
+key for that channel is a conflict. Protocol 3 still requires its feature
+flags and fresh runtime evidence for the route.
+
 `oteryn-portal seed signing-custody` provisions grant signing custody in
 `OTERYN_ENV=testing` or `OTERYN_ENV=preprod`. All other seed entities require
 `OTERYN_ENV=testing`.

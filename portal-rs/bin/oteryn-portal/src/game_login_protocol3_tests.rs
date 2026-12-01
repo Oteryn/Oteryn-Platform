@@ -102,6 +102,169 @@ impl Database {
 }
 
 #[tokio::test]
+async fn pg_published_channel_keys_enable_protocol3_on_existing_world() -> TestResult {
+    let Some(db) = Database::open().await? else {
+        return Ok(());
+    };
+    let mut grants = db.grants().await?;
+    let account = db.account().await?;
+    db.publish(account).await?;
+    let operator = db.account().await?;
+    sqlx::query("INSERT INTO account_roles (account_id,role_id) SELECT $1,id FROM roles WHERE key='game_admin'")
+        .bind(operator)
+        .execute(&db.pool)
+        .await?;
+    let app_v2 = db.admission_with(grants.issuance.clone())?;
+    let v2_ticket = db.native_ticket(account).await?;
+    let raw_v2 = login_body(&v2_ticket, Uuid::now_v7(), CHARACTER);
+    let (status, body) = admit(app_v2.clone(), SERVICE, raw_v2.clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    let v2_request = serde_json::from_str(&raw_v2)?;
+    let v2 = oteryn_gateway::wire::parse_success(&body, &v2_request).expect("protocol 2 success");
+
+    let ticket = db.native_ticket(account).await?;
+    let attempt = Uuid::now_v7();
+    let raw = login3(&ticket, attempt, None);
+    let app_v3 = db.protocol3_app(&grants, admission::Handles::Off)?;
+    let (status, body) = admit(app_v3, SERVICE, raw.clone()).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        String::from_utf8(body)?,
+        refusal3(
+            "NATIVE_LOGIN_ROUTE_UNAVAILABLE",
+            "TEMPORARILY_UNAVAILABLE",
+            attempt,
+            &[]
+        )
+    );
+    assert!(!db.ticket_used(&ticket).await?);
+
+    let route = serde_json::json!({
+        "worldId": WORLD, "name": "Oteryn", "channelId": CHANNEL, "channelKey": "antica",
+        "host": ROUTE_HOST, "tlsServerName": ROUTE_HOST, "port": 7172, "version": 1,
+    });
+    let published = crate::game_route_cli::execute(&db.pool, operator, &route).await?;
+    assert_eq!(published["routeRevision"], grants.revision);
+    let (status, body) = admit(app_v2.clone(), SERVICE, raw.clone()).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body,
+        refusal(
+            "NATIVE_LOGIN_UNSUPPORTED_VERSION",
+            "CLIENT_UPDATE_REQUIRED",
+            attempt
+        )
+    );
+    let (status, body) = admit(app_v2, SERVICE, raw_v2).await?;
+    assert_eq!(status, StatusCode::OK);
+    let replay =
+        oteryn_gateway::wire::parse_success(&body, &v2_request).expect("protocol 2 replay");
+    assert_eq!(v2.grant.token, replay.grant.token);
+
+    let app_v3 = db.protocol3_app(&grants, admission::Handles::Off)?;
+    let (status, body) = admit(app_v3, SERVICE, raw.clone()).await?;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let issued = success3(&body, &raw)?;
+    assert_eq!(keys(&issued), ["antica"]);
+    assert!(db.ticket_used(&ticket).await?);
+
+    let seed_route = serde_json::json!({
+        "worldId": WORLD, "channelId": OBSCURA, "channelKey": "obscura",
+        "host": "obscura.example.test", "tlsServerName": "obscura.example.test",
+        "port": 7172, "version": 1,
+    });
+    let seeded = crate::seed::execute(&db.pool, &Default::default(), "route", &seed_route).await?;
+    let revision = seeded["routeRevision"]
+        .as_str()
+        .ok_or("seeded route revision")?;
+    sqlx::query("INSERT INTO native_scope_assignments (world_id,channel_id,assignment_epoch,ownership_generation,node_identity,assigned_at) VALUES ($1,$2,1,1,'node',0)")
+        .bind(WORLD.parse::<Uuid>()?)
+        .bind(OBSCURA.parse::<Uuid>()?)
+        .execute(&db.pool)
+        .await?;
+    grants.issuance.runtime.peers[0]
+        .scopes
+        .push((WORLD.parse()?, OBSCURA.parse()?));
+    db.report_with(
+        revision,
+        1,
+        &[("channel_id", Value::String(OBSCURA.into()))],
+    )
+    .await?;
+
+    let (status, body) = admit(
+        db.protocol3_app(&grants, admission::Handles::Off)?,
+        SERVICE,
+        raw.clone(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let replay = success3(&body, &raw)?;
+    assert_eq!(keys(&replay), ["antica", "obscura"]);
+    assert_eq!(replay.grant.token, issued.grant.token);
+    db.close().await
+}
+
+#[tokio::test]
+async fn pg_protocol3_revoked_replay_refuses_before_expiry() -> TestResult {
+    let Some(db) = Database::open().await? else {
+        return Ok(());
+    };
+    let mut grants = db.grants().await?;
+    db.three_channels(&mut grants).await?;
+    let account = db.account().await?;
+    db.publish(account).await?;
+    let ticket = db.native_ticket(account).await?;
+    let attempt = Uuid::now_v7();
+    let raw = login3(&ticket, attempt, None);
+    let app = db.protocol3_app(&grants, admission::Handles::Off)?;
+    let (status, body) = admit(app.clone(), SERVICE, raw.clone()).await?;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let (status, replay) = admit(app, SERVICE, raw.clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        success3(&body, &raw)?.grant.token,
+        success3(&replay, &raw)?.grant.token
+    );
+    sqlx::query(
+        "UPDATE accounts SET native_security_generation=native_security_generation+1 WHERE id=$1",
+    )
+    .bind(account)
+    .execute(&db.pool)
+    .await?;
+    let expiry: i64 =
+        sqlx::query_scalar("SELECT expires_at_ms FROM native_admissions WHERE attempt_ref=$1")
+            .bind(attempt)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(expiry, 0);
+    let restarted = db.protocol3_app(&grants, admission::Handles::Off)?;
+    let (status, body) = admit(
+        restarted.clone(),
+        SERVICE,
+        login3(&ticket, attempt, Some(OBSCURA)),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        String::from_utf8(body)?,
+        refusal3("NATIVE_LOGIN_ATTEMPT_CONFLICT", "RETRY_LOGIN", attempt, &[])
+    );
+    let (status, body) = admit(restarted, SERVICE, raw).await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        String::from_utf8(body)?,
+        refusal3(
+            "NATIVE_LOGIN_AUTHENTICATION_REQUIRED",
+            "AUTHENTICATION_REQUIRED",
+            attempt,
+            &[]
+        )
+    );
+    db.close().await
+}
+
+#[tokio::test]
 async fn pg_protocol3_lists_selects_and_refuses_channels() -> TestResult {
     let Some(db) = Database::open().await? else {
         return Ok(());
