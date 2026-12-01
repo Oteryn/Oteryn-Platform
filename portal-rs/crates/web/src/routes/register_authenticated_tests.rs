@@ -71,6 +71,116 @@ async fn authenticated_registration_redirects_without_creating_account()
 }
 
 #[tokio::test]
+async fn expired_native_signup_redirects_only_signed_in_browsers()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    sqlx::query("UPDATE registration_abuse_policy SET enabled=true")
+        .execute(&db.pool)
+        .await?;
+    let account: sqlx::types::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('stale-signup@example.test','unused','active','en',now()) RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let raw = "a".repeat(64);
+    let csrf = "b".repeat(64);
+    let proof = "c".repeat(64);
+    let selector = sqlx::types::Uuid::now_v7();
+    let session_id: sqlx::types::Uuid = sqlx::query_scalar(
+        "INSERT INTO web_sessions(id_hash,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,data)
+         VALUES($1,$2,'registration-test',now()+interval '1 hour',now()+interval '1 day',
+             jsonb_build_object('native_login_attempts',jsonb_build_array(
+                 $3::jsonb || jsonb_build_object('proof_expires',now()-interval '1 second'))))
+         RETURNING session_id",
+    )
+    .bind(Sha256::digest("d".repeat(64)).to_vec())
+    .bind(&csrf)
+    .bind(serde_json::json!({
+        "id": selector, "target": "/oauth/authorize?state=expired",
+        "proof": format!("{:x}", Sha256::digest(&proof)),
+    }))
+    .fetch_one(&db.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,authorization_generation,
+             csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+         SELECT $1,id,native_security_generation,$2,'registration-test',
+             now()+interval '1 hour',now()+interval '1 day'
+         FROM accounts WHERE id=$3",
+    )
+    .bind(Sha256::digest(&raw).to_vec())
+    .bind(&csrf)
+    .bind(account)
+    .execute(&db.pool)
+    .await?;
+    let app = crate::router(
+        AppState {
+            db: db.pool.clone(),
+        },
+        "../../static",
+    )
+    .layer(Extension(ConnectInfo(
+        "192.0.2.82:1234".parse::<SocketAddr>()?,
+    )));
+    let continuation = format!("__Host-oteryn_native_{selector}={session_id}.{proof}");
+    let signed_in = format!("{}={raw}; {continuation}", crate::session::COOKIE_NAME);
+    for (locale, overview) in [("en", true), ("pl", false)] {
+        let app = app.clone().layer(Extension(AccountOverview(overview)));
+        let path = format!("/{locale}/register?native_login={selector}");
+        let guest = app
+            .clone()
+            .oneshot(
+                Request::get(&path)
+                    .header("cookie", &continuation)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(guest.status(), StatusCode::BAD_REQUEST);
+        let forbidden = app
+            .clone()
+            .oneshot(
+                Request::post(&path)
+                    .header("cookie", &signed_in)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+        for method in ["GET", "POST"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(&path)
+                        .header("cookie", &signed_in)
+                        .header("x-csrf-token", &csrf)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            assert_eq!(
+                response.headers()["location"],
+                if overview { "/account" } else { "/pl" }
+            );
+            assert!(!response.headers().contains_key("set-cookie"));
+        }
+    }
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM accounts), (SELECT count(*) FROM outbox),
+                (SELECT count(*) FROM web_sessions WHERE id_hash=$1 AND account_id=$2)",
+    )
+    .bind(Sha256::digest(&raw).to_vec())
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(counts, (1, 0, 1));
+    db.close().await
+}
+
+#[tokio::test]
 async fn switching_account_with_previous_authorization_generation_is_refused()
 -> Result<(), Box<dyn std::error::Error>> {
     let Some(db) = database::Database::open().await? else {

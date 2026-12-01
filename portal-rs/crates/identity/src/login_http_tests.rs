@@ -34,6 +34,26 @@ fn cookie(response: &Response) -> Result<String, Box<dyn std::error::Error>> {
         .ok_or("empty cookie")?
         .to_owned())
 }
+fn named_cookie<'a>(
+    response: &'a Response,
+    name: &str,
+) -> Result<&'a str, Box<dyn std::error::Error>> {
+    response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok()?.split(';').next())
+        .find(|value| value.split_once('=').is_some_and(|(key, _)| key == name))
+        .ok_or_else(|| format!("missing {name} cookie").into())
+}
+
+fn attempt_cookie(response: &Response) -> Result<&str, Box<dyn std::error::Error>> {
+    let (_, id) = response.headers()[header::LOCATION]
+        .to_str()?
+        .split_once("?native_login=")
+        .ok_or("missing native login selector")?;
+    named_cookie(response, &format!("__Host-oteryn_native_{id}"))
+}
 async fn body(response: Response) -> Result<String, Box<dyn std::error::Error>> {
     Ok(String::from_utf8(
         to_bytes(response.into_body(), 100_000).await?.to_vec(),
@@ -952,12 +972,24 @@ async fn login_displays_recovery_confirmation_once() -> TestResult {
 
 #[test]
 fn r2_concurrent_native_login_forms_bind_their_own_attempts() -> TestResult {
+    run_native_login_test("native_login_attempts_child", true)
+}
+
+#[test]
+fn first_visit_native_sign_in_survives_rollback() -> TestResult {
+    for oauth_enabled in [false, true] {
+        run_native_login_test("first_visit_native_sign_in_child", oauth_enabled)?;
+    }
+    Ok(())
+}
+
+fn run_native_login_test(test: &str, oauth_enabled: bool) -> TestResult {
     let output = std::process::Command::new(std::env::current_exe()?)
-        .args(["--exact", "login_http::tests::native_login_attempts_child", "--nocapture"])
+        .args(["--exact", &format!("login_http::tests::{test}"), "--nocapture"])
         .env("OTERYN_R2_NATIVE_LOGIN_CHILD", "true")
         .env("OTERYN_ACCOUNT_LOGIN", "true")
         .env("PORTAL_OAUTH_CONFIG", serde_json::json!({
-            "enabled": true,
+            "enabled": oauth_enabled,
             "clients": [{"client_id":"native-test","redirect_uris":["http://127.0.0.1:1234/callback"]}]
         }).to_string())
         .output()?;
@@ -969,6 +1001,152 @@ fn r2_concurrent_native_login_forms_bind_their_own_attempts() -> TestResult {
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
     Ok(())
+}
+
+#[tokio::test]
+async fn first_visit_native_sign_in_child() -> TestResult {
+    if std::env::var_os("OTERYN_R2_NATIVE_LOGIN_CHILD").is_none() {
+        return Ok(());
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let app = || {
+        oteryn_web::router(
+            oteryn_web::AppState {
+                db: db.pool.clone(),
+            },
+            "static",
+        )
+        .merge(router(
+            db.pool.clone(),
+            true,
+            SessionLayer::new(db.pool.clone()),
+        ))
+    };
+    let query = concat!(
+        "response_type=code&client_id=native-test",
+        "&redirect_uri=http%3A%2F%2F127.0.0.1%3A40123%2Fcallback",
+        "&scope=game%3Aticket&state=first-visit-state",
+        "&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256",
+    );
+    let target = format!("/oauth/authorize?{query}");
+    if !oteryn_gameauth::oauth::Config::from_env().enabled {
+        let app = app();
+        let refused = app
+            .clone()
+            .oneshot(request("GET", &target, "", "")?)
+            .await?;
+        assert_eq!(refused.status(), StatusCode::NOT_FOUND);
+        assert!(!refused.headers().contains_key(header::LOCATION));
+        assert!(!refused.headers().contains_key(header::SET_COOKIE));
+        for path in ["/en/login", "/pl/login"] {
+            let page = app.clone().oneshot(request("GET", path, "", "")?).await?;
+            assert_eq!(page.status(), StatusCode::OK);
+            assert!(!body(page).await?.contains("native_login="));
+        }
+        return db.close().await;
+    }
+    let account: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts (email,password_hash,status,locale,email_verified_at)
+         VALUES('first-native@example.test',$1,'active','en',now()) RETURNING id",
+    )
+    .bind(oteryn_identity::password::hash("test password")?)
+    .fetch_one(&db.pool)
+    .await?;
+    for locale in ["en", "pl"] {
+        let mut begin = request("GET", &target, "", "")?;
+        begin
+            .headers_mut()
+            .insert(header::ACCEPT_LANGUAGE, locale.parse()?);
+        let started = app().oneshot(begin).await?;
+        assert_eq!(started.status(), StatusCode::SEE_OTHER);
+        let path = started.headers()[header::LOCATION].to_str()?;
+        assert!(path.starts_with(&format!("/{locale}/login?native_login=")));
+        let guest = named_cookie(&started, oteryn_web::session::COOKIE_NAME)?;
+        assert_ne!(guest, attempt_cookie(&started)?);
+
+        // The rollback reader accepts only this cookie name. Rebuild the
+        // router so continuation depends on the cookie and its PostgreSQL row.
+        let restarted = app();
+        let foreign = restarted
+            .clone()
+            .oneshot(request("GET", path, "", "")?)
+            .await?;
+        assert_eq!(foreign.status(), StatusCode::BAD_REQUEST);
+        let form = restarted
+            .clone()
+            .oneshot(request("GET", path, guest, "")?)
+            .await?;
+        assert_eq!(form.status(), StatusCode::OK);
+        assert!(!form.headers().contains_key(header::SET_COOKIE));
+        let html = body(form).await?;
+        let token = csrf(&html)?;
+        let password = "email=first-native%40example.test&password=test+password";
+        let denied = restarted
+            .clone()
+            .oneshot(request("POST", path, guest, password)?)
+            .await?;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let signed = restarted
+            .clone()
+            .oneshot(request(
+                "POST",
+                path,
+                guest,
+                &format!("_csrf={token}&{password}"),
+            )?)
+            .await?;
+        assert_eq!(signed.status(), StatusCode::FOUND);
+        assert_eq!(signed.headers()[header::LOCATION], target);
+        let signed = cookie(&signed)?;
+        let replay = restarted
+            .clone()
+            .oneshot(request(
+                "POST",
+                path,
+                guest,
+                &format!("_csrf={token}&{password}"),
+            )?)
+            .await?;
+        assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+        assert!(!replay.headers().contains_key(header::SET_COOKIE));
+        let consent = restarted
+            .clone()
+            .oneshot(request("GET", &target, &signed, "")?)
+            .await?;
+        assert_eq!(consent.status(), StatusCode::OK);
+        let html = body(consent).await?;
+        let approved = restarted
+            .oneshot(request(
+                "POST",
+                "/oauth/authorize",
+                &signed,
+                &format!("{query}&decision=approve&_csrf={}", csrf(&html)?),
+            )?)
+            .await?;
+        assert_eq!(approved.status(), StatusCode::FOUND);
+        let (callback, params) = approved.headers()[header::LOCATION]
+            .to_str()?
+            .split_once('?')
+            .ok_or("missing OAuth callback parameters")?;
+        assert_eq!(callback, "http://127.0.0.1:40123/callback");
+        let params: std::collections::BTreeMap<String, String> =
+            serde_urlencoded::from_str(params)?;
+        assert_eq!(
+            params.get("state").map(String::as_str),
+            Some("first-visit-state")
+        );
+        let owner: uuid::Uuid = sqlx::query_scalar(
+            "SELECT account_id FROM oauth_authorization_codes
+             WHERE code_hash=sha256(convert_to($1,'UTF8')) AND used_at IS NULL",
+        )
+        .bind(params.get("code").ok_or("missing OAuth code")?)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(owner, account);
+    }
+    db.close().await
 }
 
 #[tokio::test]
@@ -1106,18 +1284,6 @@ async fn native_login_attempts_child() -> TestResult {
         .await?;
     assert_eq!(resumed_second.status(), StatusCode::FOUND);
     assert_eq!(resumed_second.headers()[header::LOCATION], second_target);
-    let resumed_checkout = app
-        .clone()
-        .oneshot(request("GET", "/en/login", &authenticated, "")?)
-        .await?;
-    assert_eq!(resumed_checkout.headers()[header::LOCATION], checkout);
-    assert_eq!(
-        app.clone()
-            .oneshot(request("GET", "/en/login", &authenticated, "")?)
-            .await?
-            .headers()[header::LOCATION],
-        "/en/"
-    );
     let late_form = app
         .clone()
         .oneshot(request("GET", "/en/login", &guest, "")?)
@@ -1156,15 +1322,21 @@ async fn native_login_attempts_child() -> TestResult {
     assert_eq!(second.status(), StatusCode::SEE_OTHER);
     let first_login = first.headers()[header::LOCATION].to_str()?;
     let second_login = second.headers()[header::LOCATION].to_str()?;
-    let first_proof = cookie(&first)?;
-    let second_proof = cookie(&second)?;
+    let first_proof = attempt_cookie(&first)?;
+    let second_proof = attempt_cookie(&second)?;
+    let latest = named_cookie(&second, oteryn_web::session::COOKIE_NAME)?;
     let second_form = app
         .clone()
-        .oneshot(request("GET", second_login, &second_proof, "")?)
+        .oneshot(request(
+            "GET",
+            second_login,
+            &format!("{latest}; {second_proof}"),
+            "",
+        )?)
         .await?;
     assert_eq!(second_form.status(), StatusCode::OK);
-    let latest = cookie(&second_form)?;
-    let proof = &first_proof;
+    assert!(!second_form.headers().contains_key(header::SET_COOKIE));
+    let proof = first_proof;
     let tampered = format!(
         "{latest}; {}",
         proof.replace(
@@ -1201,15 +1373,13 @@ async fn native_login_attempts_child() -> TestResult {
         .oneshot(request("GET", second_login, &signed_cookie, "")?)
         .await?;
     assert_eq!(second_form.headers()[header::LOCATION], second_target);
-    let (proof_session, _) = proof
-        .split_once('=')
-        .and_then(|(_, value)| value.split_once('.'))
-        .ok_or("first proof session")?;
-    let legacy: Option<String> =
-        sqlx::query_scalar("SELECT data->>'oauth_return' FROM web_sessions WHERE session_id=$1")
-            .bind(uuid::Uuid::parse_str(proof_session)?)
-            .fetch_one(&db.pool)
-            .await?;
+    let first_guest = named_cookie(&first, oteryn_web::session::COOKIE_NAME)?;
+    let legacy: Option<String> = sqlx::query_scalar(
+        "SELECT data->>'oauth_return' FROM web_sessions WHERE id_hash=sha256(convert_to($1,'UTF8'))",
+    )
+    .bind(first_guest.split_once('=').ok_or("first guest cookie")?.1)
+    .fetch_one(&db.pool)
+    .await?;
     assert_eq!(
         legacy.as_deref(),
         Some(first_target.as_str()),
@@ -1225,30 +1395,28 @@ async fn native_login_attempts_child() -> TestResult {
         app.clone().oneshot(begin(&first_target)?),
         app.clone().oneshot(begin(&second_target)?),
     )?;
-    let first_cookie = cookie(&first)?;
-    let second_cookie = cookie(&second)?;
+    let first_cookie = attempt_cookie(&first)?;
+    let second_cookie = attempt_cookie(&second)?;
     assert_ne!(
         first_cookie.split_once('=').map(|pair| pair.0),
         second_cookie.split_once('=').map(|pair| pair.0)
     );
     for response in [&first, &second] {
-        assert!(
+        assert_eq!(
             response
                 .headers()
                 .get_all(header::SET_COOKIE)
                 .iter()
-                .all(|value| {
-                    value
-                        .to_str()
-                        .is_ok_and(|value| value.starts_with("__Host-oteryn_native_"))
-                })
+                .count(),
+            2
         );
+        named_cookie(response, oteryn_web::session::COOKIE_NAME)?;
     }
     let jar = format!("{first_cookie}; {second_cookie}");
     let second_path = second.headers()[header::LOCATION].to_str()?.to_owned();
     for (response, target, foreign_cookie) in [
-        (first, &first_target, &second_cookie),
-        (second, &second_target, &first_cookie),
+        (&first, &first_target, second_cookie),
+        (&second, &second_target, first_cookie),
     ] {
         let path = response.headers()[header::LOCATION].to_str()?;
         let refused = app

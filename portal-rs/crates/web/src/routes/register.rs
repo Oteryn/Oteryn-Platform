@@ -199,10 +199,10 @@ async fn show_form(
     turnstile: Widget,
     native: NativeSelection,
 ) -> Result<Response, StatusCode> {
-    native.target(&session).await?;
     if turnstile.error.is_empty() && session.account_id().await.is_some() {
         return Ok(signed_in_destination(language, overview));
     }
+    native.target(&session).await?;
     let config = value.map(|Extension(config)| config).unwrap_or_default();
     if config
         .check_publication(&state.db, language.code())

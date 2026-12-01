@@ -290,8 +290,8 @@ impl BrowserSession {
             .map(|v| serde_json::from_str(&v).map_err(|e| sqlx::Error::Decode(Box::new(e))))
             .transpose()
     }
-    /// Store each validated request. A first visit or step-up uses a separate,
-    /// short-lived proof so its response cannot replace the browser session cookie.
+    /// Store each validated request. A first visit gets a session cookie for
+    /// rollback and a short-lived proof for concurrent first visits.
     pub(crate) async fn store_native_login(
         &self,
         id: Uuid,
@@ -303,7 +303,7 @@ impl BrowserSession {
         // row. Keep its request on a separate guest row and issue only the
         // continuation proof. The browser's authentication cookie is unchanged.
         let mut detached = Inner::default();
-        let pending = if step_up.is_some() || inner.record.is_none() {
+        let pending = if step_up.is_some() {
             &mut detached
         } else {
             &mut inner
