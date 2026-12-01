@@ -1,6 +1,7 @@
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
+import importlib
 import importlib.util
 import inspect
 from pathlib import Path
@@ -234,7 +235,8 @@ class LivePortalDeployment(unittest.TestCase):
         return portal, state
 
     def deploy(self, portal, state, *, fail=None, reauthorize=None, ready=None, probe=None,
-               fail_backup=False, fail_restore=False, fail_activation=False, leftover='', through_main=False):
+               fail_backup=False, fail_restore=False, fail_activation=False, leftover='', through_main=False,
+               save_base=None, restore_base=None, on_migration=None):
         calls = []
         running = True
         compose = ['docker', 'compose', '-p', 'oteryn-portal', '-f', str(portal / 'compose.yml')]
@@ -247,6 +249,8 @@ class LivePortalDeployment(unittest.TestCase):
                     running = False
                 if 'up' in args:
                     running = True
+            if on_migration and args[-2:] == ['portal', 'migrate']:
+                on_migration()
             if fail and args[-len(fail):] == fail:
                 raise subprocess.CalledProcessError(1, args)
             if kwargs.get('output'):
@@ -261,12 +265,16 @@ class LivePortalDeployment(unittest.TestCase):
             self.assertFalse(running, 'physical backup started with writers running')
             if fail_backup:
                 raise ValueError('backup failed')
+            if save_base is not None:
+                save_base(path, publish)
 
         def restore(path, run, inspect):
             calls.append((['restore', path.name], {}))
             self.assertFalse(running, 'database restore started with writers running')
             if fail_restore:
                 raise ValueError('restore failed')
+            if restore_base is not None:
+                restore_base(path)
 
         def edge(run, enabled):
             calls.append((['edge', enabled], {}))
@@ -447,6 +455,29 @@ class LivePortalDeployment(unittest.TestCase):
             self.assertFalse((state / 'platform-current.json').exists())
             with patch.object(deploy, 'STATE', state), self.assertRaisesRegex(ValueError, 'reconciliation'):
                 deploy.status('platform')
+
+    def test_invalid_deploy_backup_never_reaches_spool_or_migration(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            portal, state = self.host(temporary)
+            spool = Path(temporary) / 'spool'
+            spool.mkdir()
+            offsite = importlib.import_module('offsite-backup')
+
+            def malformed(destination, publish):
+                archive = state / 'staged.tar'
+                with tarfile.open(archive, 'w') as stream:
+                    member = tarfile.TarInfo('../unexpected')
+                    stream.addfile(member)
+                publish(archive, destination)
+
+            with patch.object(offsite, 'spool', return_value=spool), \
+                    self.assertRaisesRegex(offsite.BackupError, 'invalid member') as raised:
+                self.deploy(portal, state, save_base=malformed)
+            argv = [args for args, _ in raised.exception.calls]
+            self.assertFalse(any('migrate' in args or args[0] == 'restore' for args in argv))
+            self.assertFalse(list((spool / 'base').iterdir()))
+            self.assertEqual((portal / 'compose.yml').read_text(), LIVE_COMPOSE)
+            self.assertEqual(json.loads((state / 'platform-pending.json').read_text())['phase'], 'rolled_back')
 
     def test_failed_readiness_restores_the_previous_release(self):
         with tempfile.TemporaryDirectory() as temporary:

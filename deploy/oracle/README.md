@@ -388,12 +388,16 @@ Object keys encode the cluster, artifact name, timestamps, and hashes.
 Bucket access remains private.
 
 Retention keeps every base backup and WAL in the last 35 days, one earlier base
-and the WAL needed to bridge into that window, and the newest base per UTC
-calendar month across the current and preceding eleven months. It keeps
-timeline history and retains logical dumps for 35 days. Older monthly bases
+on the archived timeline and the WAL needed to bridge into that window, and
+the newest base per UTC calendar month across the current and preceding eleven
+months. It keeps timeline history and retains logical dumps for 35 days. Older monthly bases
 include their streamed WAL and can be restored to the end of the base backup.
 The first run can seed only the history still available locally. Remote
-retention is independent of local spool pruning.
+retention is independent of local spool pruning. The publisher records the
+verified manifest WAL ranges and timeline history alongside the upload receipts.
+It backfills this information for legacy objects whose local files still match
+their receipts. If it cannot establish a compatible base before the window,
+it keeps the cluster's physical bases and WAL until a bridge can be established.
 
 Enable Cloudflare **Bucket Locks** for the backup prefix where available. Set
 minimum lock periods that support the retention policy. R2 measures
@@ -406,9 +410,11 @@ The weekly job runs Sunday at 04:10 UTC. It restores both databases to ten
 minutes before the run started in isolated PostgreSQL 18.6 containers using
 scratch volumes. It downloads and hashes the encrypted base and every archived
 WAL object used, comparing them with root-owned upload receipts and with
-checksums of the local artifacts used for recovery. It runs `pg_verifybackup`,
-requires promotion at the configured target, and records the table counts and
-latest migration versions before removing the scratch resources. Recovery
+checksums of the local artifacts used for recovery. If the local standalone
+timeline history has been pruned, the drill can use history from the streamed
+WAL of a base whose upload receipt and encrypted bytes it verifies. It runs
+`pg_verifybackup`, requires promotion at the configured target, and records the
+table counts and latest migration versions before removing the scratch resources. Recovery
 needs an archived transaction past the target. If the databases are idle or
 archiving or upload is delayed, the job can fail until sufficient WAL arrives
 and is copied. The Platform probe connects to `portal` as `oteryn_portal`.
@@ -425,28 +431,50 @@ uploaded ciphertext hashes and contain no R2 credentials or restore key.
 
 ### Recovery from R2
 
-Use an isolated operator machine with the offline age identity and separately
-configured bucket access. List `oteryn-pg-v1/` with rclone. For each database,
-choose the latest base completed before the incident target, then download its
-object and the required WAL objects and timeline history. Compare each
-download's SHA-256 with the second hash in its object filename, preferably
-against the preserved receipts. For each download, decrypt and extract into a
-private scratch directory.
+Use an isolated operator machine with the offline age identity, separately
+configured bucket access, and a reviewed copy of `offsite-backup.py`. For each
+cluster, record the target UTC timestamp and the intended PostgreSQL timeline
+from incident and rollback records before selecting a base. Use the target
+timeline's archived history to follow its ancestry. The highest timeline in the
+bucket can be different from the timeline intended for the incident.
+
+List `oteryn-pg-v1/` with rclone. Consider bases whose **completion timestamp**
+(the key component after the base name) is strictly before the target. Work
+from newest completion to oldest. Download each candidate into a separate
+private directory. Download the intended timeline's WAL history and the WAL
+segments along its ancestry. Compare each download's SHA-256 with the second
+hash in its object key and check it against the preserved receipts when available.
+Decrypt and extract each object in private scratch space.
 
 ```bash
 age --decrypt -i /secure/operator/oteryn-restore.agekey -o payload.tar download.tar.age
-tar -xf payload.tar -C /private/recovery/spool
+tar -xf payload.tar -C /private/recovery/candidate
 ```
 
-Extract base objects into separate directories and WAL objects into a common
-WAL directory for that database. Verify the archived WAL SHA-256 pairs and
-Platform `SHA256SUMS`. Unpack `base.tar.gz`, unpack `pg_wal.tar.gz` into
-`pg_wal/`, copy in `backup_manifest`, and run PostgreSQL 18.6
+Verify the archived WAL SHA-256 pairs and Platform `SHA256SUMS`. For timeline
+2, decompress the verified `00000002.history.gz` and check every WAL range in
+the candidate's manifest before accepting the base.
+
+```bash
+gzip -dc /private/recovery/wal/00000002.history.gz > /private/recovery/00000002.history
+python3 offsite-backup.py check-base --timeline 2 --history /private/recovery/00000002.history /private/recovery/candidate
+```
+
+Use the intended timeline number and corresponding history file. For timeline
+1, pass `--timeline 1` and omit `--history`. An incompatible candidate (exit 1)
+requires checking the next older candidate. An invalid manifest or history
+(exit 2) requires rechecking the evidence. Stop if no candidate is compatible
+or the necessary WAL is unavailable.
+
+Unpack the selected `base.tar.gz` and `pg_wal.tar.gz` (the latter into
+`pg_wal/`), copy in `backup_manifest`, and run PostgreSQL 18.6
 `pg_verifybackup`. Configure a network-isolated scratch instance with
-`recovery.signal`, a checksum-validating `restore_command`, and the intended
-recovery target. For a monthly base outside the WAL window, use
-`recovery_target = 'immediate'` to reach the end of that base. Confirm promotion,
-counts, and migration version before using the recovered data.
+`recovery.signal`, a checksum-validating `restore_command`,
+`recovery_target_timeline` set to the explicitly checked timeline, and the
+incident recovery target. For a monthly base outside the WAL window, use
+`recovery_target = 'immediate'` on the base's own timeline to reach the end of
+that base. Confirm promotion, counts, and migration version before using the
+recovered data.
 
 
 Oracle releases use root-private component candidate/current JSON journals in
@@ -479,7 +507,12 @@ For an incident, use the [Platform incident and recovery runbook](../../docs/ope
 for status, isolation, release-journal reconciliation, and the off-host
 handover. Before relying on the [R2 restore procedure](#recovery-from-r2),
 verify the Platform spool and WAL receipts against the live `portal-pg`
-cluster. The runner takes a separate verified physical restore point before each release.
+cluster. Before migrating, the runner preserves its verified physical restore
+point in both the private deploy state and the configured Platform off-site
+spool. Install `offsite-backup.py` alongside the deployment helper. The hourly
+publisher uploads this base and the archived WAL through its usual receipt and
+ciphertext checks. After a rollback, check that the publisher has copied the
+restore point and new timeline WAL before relying on off-host recovery.
 
 The `platform` branch of `actions-deploy.py` deploys the live portal layout on
 oteryn-vps. It operates on the installed layout and migrates its database during the
@@ -649,7 +682,8 @@ restore on representative data. Verify these host prerequisites.
   role must be able to switch WAL and inspect archive status files.
   Use a local HBA rule for this purpose with peer authentication and an
   ident map if the names differ. Allow space for a second database directory
-  under the volume and the private archive under `state/actions`.
+  under the volume, the private archive under `state/actions` and the
+  compressed deploy base in the Platform off-site spool.
 - The Portal and database containers need a restart policy that honors an
   explicit stop across Docker daemon restarts, such as `unless-stopped`.
   Suspend maintenance-time access through direct internal ingress and any

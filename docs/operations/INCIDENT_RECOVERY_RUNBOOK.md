@@ -160,12 +160,16 @@ Game integration owner through the applicable contract.
 ## PostgreSQL and retained witness recovery
 
 1. With writers fenced, have the DB owner identify the live Compose DB,
-   PostgreSQL major version, system identifier and desired UTC recovery point
-   before selecting backup artifacts. The Oracle [R2 procedure](../../deploy/oracle/README.md#recovery-from-r2)
-   starts from a base before the target and requires verified, contiguous WAL
-   and any timeline history. Confirm the Platform spool actually belongs to
-   `portal-pg`; a successful drill for a retained cluster does not qualify the
-   live DB. The release's `<sha>-platform.dump` is a separate logical backup.
+   PostgreSQL major version, system identifier, desired UTC recovery point and
+   intended PostgreSQL timeline before selecting backup artifacts. Use the Oracle
+   [R2 procedure](../../deploy/oracle/README.md#recovery-from-r2) to verify that
+   every manifest WAL range fits the intended timeline's lineage. If the latest
+   base before the target is incompatible, check older candidates until a
+   compatible base is found. Verify contiguous WAL and the required history,
+   and set `recovery_target_timeline` to the checked timeline. Confirm the
+   Platform spool actually belongs to `portal-pg`. A successful drill must cover
+   the live DB's cluster. The release's `<sha>-platform.dump` is a separate
+   logical backup.
    List it with `pg_restore --list` and fully restore it into a disposable DB
    before considering it as an alternative. It has no WAL coverage.
 2. Recover PostgreSQL 18.6 into a new network-isolated instance and volume

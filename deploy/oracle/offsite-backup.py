@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Publish verified PostgreSQL spool artifacts as immutable age archives."""
+import argparse
 import contextlib
 import datetime as dt
 import fcntl
+import gzip
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import signal
@@ -189,14 +191,18 @@ def spool(volume):
     return path
 
 
-def spools():
+def platform_spool():
     platform = 'oteryn-oracle_postgres_backup'
     if (CONFIG / 'platform-volume').exists():
         platform = config_value('platform-volume')
         if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]*', platform):
             raise BackupError('invalid Platform spool volume name')
+    return spool(platform)
+
+
+def spools():
     return {
-        'platform': spool(platform),
+        'platform': platform_spool(),
         'game': spool('oteryn-oracle-game_game_backup'),
     }
 
@@ -254,6 +260,131 @@ def backup_end(group):
     if not match:
         raise BackupError(f'missing backup end time for {group.identity}')
     return dt.datetime.fromtimestamp(int(match[1]), UTC)
+
+
+def parse_lsn(value):
+    if not re.fullmatch(r'[0-9A-Fa-f]{1,8}/[0-9A-Fa-f]{1,8}', value):
+        raise ValueError('invalid WAL location')
+    high, low = value.split('/')
+    return (int(high, 16) << 32) | int(low, 16)
+
+
+def timeline_lineage(tip, raw):
+    lineage = {}
+    previous, start = 0, 0
+    try:
+        for line in raw.decode('ascii', errors='replace').splitlines():
+            fields = line.split()
+            if not fields or fields[0].startswith('#'):
+                continue
+            if not re.fullmatch(r'[0-9]{1,10}', fields[0]):
+                raise ValueError('invalid ancestor timeline')
+            parent, fork = int(fields[0]), parse_lsn(fields[1])
+            if not previous < parent < tip or fork < start or fork == 0:
+                raise ValueError('invalid timeline or fork order')
+            lineage[parent] = (start, fork)
+            previous, start = parent, fork
+        if not lineage or next(iter(lineage)) != 1:
+            raise ValueError('missing root timeline')
+    except (ValueError, IndexError) as error:
+        raise BackupError(f'invalid timeline {tip} history') from error
+    lineage[tip] = (start, None)
+    return lineage
+
+
+def manifest_ranges(path):
+    # The full consistency range must fit, including WAL after the checkpoint.
+    try:
+        entries = json.loads(path.read_bytes())['WAL-Ranges']
+        if not isinstance(entries, list) or not entries:
+            raise ValueError('missing WAL ranges')
+        ranges = []
+        for entry in entries:
+            timeline = entry['Timeline']
+            start, end = parse_lsn(entry['Start-LSN']), parse_lsn(entry['End-LSN'])
+            if type(timeline) is not int or not 0 < timeline <= 0xFFFFFFFF or not start < end:
+                raise ValueError('invalid manifest WAL range')
+            ranges.append((timeline, start, end))
+        return ranges
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        raise BackupError(f'invalid backup manifest WAL ranges in {path.parent.name}') from error
+
+
+def ranges_on_lineage(ranges, lineage):
+    for timeline, start, end in ranges:
+        lower, upper = lineage.get(timeline, (None, None))
+        if lower is None or start < lower or (upper is not None and end > upper):
+            return False
+    return True
+
+
+def archive_tip(names):
+    return max((int(name[:8], 16) for name in names), default=1)
+
+
+def preserve_platform_base(archive, started, finished, durable_replace):
+    """Publish the exact verified deploy restore point in the normal base spool."""
+    parent = platform_spool() / 'base'
+    parent.mkdir(mode=0o700, exist_ok=True)
+    stamp = started.strftime(FORMAT)
+    destination = parent / stamp
+    if destination.exists() or destination.is_symlink():
+        raise BackupError(f'Platform base already exists at {stamp}')
+    with tempfile.TemporaryDirectory(prefix=f'.deploy-{stamp}-', dir=parent) as work:
+        source = Path(work) / 'base'
+        source.mkdir(mode=0o700)
+        with (tarfile.open(archive, 'r|') as snapshot,
+              tarfile.open(source / PHYSICAL[0], 'w:gz', compresslevel=3) as data,
+              tarfile.open(source / PHYSICAL[1], 'w:gz', compresslevel=3) as wal):
+            seen = set()
+            for member in snapshot:
+                path = PurePosixPath(member.name)
+                if (path.is_absolute() or '..' in path.parts or path in seen
+                        or not (member.isfile() or member.isdir())):
+                    raise BackupError('invalid member in the Platform deploy backup')
+                seen.add(path)
+                if not path.parts or path == PurePosixPath('pg_wal'):
+                    if not member.isdir():
+                        raise BackupError('invalid directory in the Platform deploy backup')
+                    continue
+                if path == PurePosixPath('backup_manifest'):
+                    if not member.isfile():
+                        raise BackupError('invalid Platform deploy backup manifest')
+                    with snapshot.extractfile(member) as manifest, (source / path.name).open('xb') as out:
+                        shutil.copyfileobj(manifest, out)
+                    continue
+                is_wal = path.parts[0] == 'pg_wal'
+                member.name = str(PurePosixPath(*path.parts[1:]) if is_wal else path)
+                (wal if is_wal else data).addfile(member, snapshot.extractfile(member) if member.isfile() else None)
+        manifest_ranges(source / 'backup_manifest')
+        (source / 'SHA256SUMS').write_text(''.join(f'{sha256(source / name)}  {name}\n' for name in PHYSICAL),
+                                          encoding='ascii')
+        (source / 'backup.info').write_text(f'end_epoch={int(finished.timestamp())}\n', encoding='ascii')
+        for file in source.iterdir():
+            with file.open('rb') as stream:
+                os.fsync(stream.fileno())
+        directory = os.open(source, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        durable_replace(source, destination)
+
+
+def archived_lineage(group):
+    try:
+        raw = gzip.decompress((group.directory / group.name).read_bytes())
+    except (OSError, EOFError) as error:
+        raise BackupError(f'invalid archived history for {group.identity}') from error
+    return timeline_lineage(int(group.name[:8], 16), raw)
+
+
+def recovery_metadata(group):
+    if group.kind == 'base':
+        return manifest_ranges(group.directory / 'backup_manifest')
+    if group.name.endswith('.history.gz'):
+        return archived_lineage(group)
+    return None
 
 
 def sha256(path):
@@ -330,7 +461,7 @@ def publish(group, plain, receipt, remote, scratch):
                     f'age encryption for {group.identity}', stdout=out)
         item = RemoteObject(group.identity, group.stamp, plain, sha256(encrypted))
         # Record the binding before PUT so a crash after PUT still has a trusted receipt.
-        receipt.record(item)
+        receipt.record(item, recovery_metadata(copy))
         remote.upload(item, encrypted)
     return item
 
@@ -340,14 +471,26 @@ class Receipts:
         self.db = db
         db.execute('CREATE TABLE IF NOT EXISTS receipts (identity TEXT PRIMARY KEY,'
                    ' stamp TEXT NOT NULL, plain TEXT NOT NULL, cipher TEXT NOT NULL)')
+        db.execute('CREATE TABLE IF NOT EXISTS recovery_metadata ('
+                   ' identity TEXT PRIMARY KEY, plain TEXT NOT NULL, data TEXT NOT NULL)')
 
     def get(self, identity):
         row = self.db.execute('SELECT * FROM receipts WHERE identity = ?', (identity,)).fetchone()
         return RemoteObject(*row) if row else None
 
-    def record(self, item):
+    def record(self, item, metadata=None):
         with self.db:
             self.db.execute('INSERT OR REPLACE INTO receipts VALUES (?, ?, ?, ?)', item)
+            if metadata is not None:
+                self.db.execute('INSERT OR REPLACE INTO recovery_metadata VALUES (?, ?, ?)',
+                                (item.identity, item.plain, json.dumps(metadata)))
+
+    def metadata(self, item):
+        if self.get(item.identity) != item:
+            return None
+        row = self.db.execute('SELECT data FROM recovery_metadata WHERE identity = ? AND plain = ?',
+                              (item.identity, item.plain)).fetchone()
+        return json.loads(row[0]) if row else None
 
     def verify(self, identity, plain, inventory):
         item = inventory.get(identity)
@@ -358,7 +501,7 @@ class Receipts:
         return item
 
 
-def retention(inventory, now):
+def retention(inventory, now, metadata):
     cutoff = now - dt.timedelta(days=35)
     # Compare calendar months, including year boundaries. Recent days are always kept.
     month_floor = now.year * 12 + now.month - 11
@@ -366,21 +509,35 @@ def retention(inventory, now):
         objects = [item for item in inventory.values() if item.identity.startswith(cluster + '/')]
         bases = sorted((item for item in objects if '/base/' in item.identity),
                        key=lambda item: item.stamp, reverse=True)
-        # Keep a base usable at the left edge of the window and the WAL after it.
-        anchor = next((item for item in bases if parse_stamp(item.stamp) < cutoff), None)
-        wal_cutoff = min(cutoff, parse_stamp(anchor.identity.rsplit('/', 1)[-1])) if anchor else cutoff
+        # A base on a discarded branch cannot bridge the window, regardless
+        # of its completion time. Legacy receipts can lack recovery metadata.
+        wal = {item.identity.rsplit('/', 1)[-1]: item for item in objects if '/wal/' in item.identity}
+        old = [base for base in bases if parse_stamp(base.stamp) < cutoff]
+        ranges = {base: metadata(base) for base in bases}
+        tip = max(archive_tip(wal), max((entry[0] for entries in ranges.values()
+                                       for entry in entries or ()), default=1))
+        history = wal.get(f'{tip:08X}.history.gz')
+        lineage = {1: (0, None)} if tip == 1 else {}
+        if history is not None:
+            lineage = {int(timeline): bounds for timeline, bounds in (metadata(history) or {}).items()}
+        anchor = next((base for base in old if ranges[base]
+                       and ranges_on_lineage(ranges[base], lineage)), None)
+        # Without a proven bridge, keep the physical recovery options. A
+        # subsequent run can backfill metadata or establish a newer bridge.
+        wal_cutoff = parse_stamp(anchor.identity.rsplit('/', 1)[-1]) if anchor else None
         months = set()
         for base in bases:
             when = parse_stamp(base.stamp)
             month = when.year * 12 + when.month
             monthly = month >= month_floor and month not in months
             months.add(month)
-            if when < cutoff and base != anchor and not monthly:
+            if anchor is not None and when < cutoff and base != anchor and not monthly:
                 yield base
         for item in objects:
             when = parse_stamp(item.stamp)
             if (('/dump/' in item.identity and when < cutoff)
-                    or ('/wal/' in item.identity and not item.identity.endswith('.history.gz')
+                    or (wal_cutoff is not None and '/wal/' in item.identity
+                        and not item.identity.endswith('.history.gz')
                         and when < wal_cutoff)):
                 yield item
 
@@ -406,11 +563,11 @@ def sync(scratch, receipts, result):
                 raise BackupError(f'no completed {cluster} {kind} backups found')
             groups.update(completed)
     projected = {
-        identity: RemoteObject(identity, group.stamp, '', '')
+        identity: receipts.get(identity) or RemoteObject(identity, group.stamp, '', '')
         for identity, group in groups.items()
     }
     projected.update(inventory)
-    expired = {item.identity for item in retention(projected, now)}
+    expired = {item.identity for item in retention(projected, now, receipts.metadata)}
     uploads = result['uploaded'] = {}
     uploads.update(dict.fromkeys(CLUSTERS, 0))
     for group in groups.values():
@@ -421,11 +578,14 @@ def sync(scratch, receipts, result):
         if previous and previous.plain != plain:
             raise BackupError(f'published plaintext changed for {group.identity}')
         if group.identity in inventory:
-            receipts.verify(group.identity, plain, inventory)
+            item = receipts.verify(group.identity, plain, inventory)
+            if (group.kind == 'base' or group.name.endswith('.history.gz')) and receipts.metadata(item) is None:
+                with staged(group, scratch, plain) as copy:
+                    receipts.record(item, recovery_metadata(copy))
         else:
             inventory[group.identity] = publish(group, plain, receipts, remote, scratch)
             uploads[group.cluster] += 1
-    deletions = list(retention(inventory, now))
+    deletions = list(retention(inventory, now, receipts.metadata))
     for item in deletions:
         receipts.verify(item.identity, item.plain, inventory)
     result['deleted'] = 0
@@ -474,5 +634,30 @@ def run_job(name, operation):
     return 0
 
 
+def check_base(args):
+    parser = argparse.ArgumentParser(description='Check a verified base against an explicit PostgreSQL timeline')
+    parser.add_argument('command', choices=['check-base'])
+    parser.add_argument('--timeline', type=int, required=True)
+    parser.add_argument('--history', type=Path, help='verified, uncompressed target timeline history')
+    parser.add_argument('base', type=Path, help='directory containing the verified backup_manifest')
+    options = parser.parse_args(args)
+    if not 0 < options.timeline <= 0xFFFFFFFF or (options.timeline > 1) != (options.history is not None):
+        parser.error('timeline 1 needs no history, and later timelines require --history')
+    try:
+        lineage = {1: (0, None)}
+        if options.history is not None:
+            if options.history.name != f'{options.timeline:08X}.history':
+                raise BackupError('history filename does not match the target timeline')
+            lineage = timeline_lineage(options.timeline, options.history.read_bytes())
+        if not ranges_on_lineage(manifest_ranges(options.base / 'backup_manifest'), lineage):
+            print('base is incompatible with the target timeline', file=sys.stderr)
+            return 1
+    except (BackupError, OSError) as error:
+        print(error, file=sys.stderr)
+        return 2
+    print('base is compatible with the target timeline')
+    return 0
+
+
 if __name__ == '__main__':
-    sys.exit(run_job('offsite-backup', sync))
+    sys.exit(check_base(sys.argv[1:]) if len(sys.argv) > 1 else run_job('offsite-backup', sync))

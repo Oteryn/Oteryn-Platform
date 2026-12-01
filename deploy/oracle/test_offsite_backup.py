@@ -1,12 +1,15 @@
 """Spool and R2 tests using stand-in age and rclone executables."""
 import contextlib
 import datetime as dt
+import gzip
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -51,6 +54,10 @@ elif args[0] == 'copyto':
     assert not remote.exists()
     remote.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(args[-2], remote)
+    lost_reply = home / 'lost-base-put-reply'
+    if lost_reply.exists() and '/base/' in args[-1]:
+        lost_reply.unlink()
+        sys.exit(1)
 elif args[0] == 'cat':
     sys.stdout.buffer.write(remote.read_bytes())
 elif args[0] == 'deletefile':
@@ -92,6 +99,12 @@ def sums(directory, destination, names):
         f'{backup.sha256(directory / name)}  {name}\n' for name in names))
 
 
+def write_ranges(directory, *ranges):
+    (directory / 'backup_manifest').write_text(json.dumps({'WAL-Ranges': [
+        {'Timeline': timeline, 'Start-LSN': start, 'End-LSN': end} for timeline, start, end in ranges
+    ]}))
+
+
 def fixture_group(root, cluster, kind, stamp):
     if kind == 'wal':
         parent = root / 'wal'
@@ -107,12 +120,15 @@ def fixture_group(root, cluster, kind, stamp):
         files = backup.PHYSICAL if kind == 'base' else ('oteryn_platform.dump', 'oteryn_platform.toc')
         for file in files:
             (parent / file).write_bytes(b'backup data')
+        if kind == 'base':
+            write_ranges(parent, (1, '0/1000000', '0/2000000'))
         sums(parent, 'SHA256SUMS', files)
         (parent / marker).write_text(f'end_epoch={int(backup.parse_stamp(stamp).timestamp())}\n')
     elif kind == 'base':
         (parent / 'physical').mkdir()
         for file in backup.PHYSICAL:
             (parent / 'physical' / file).write_bytes(b'backup data')
+        write_ranges(parent / 'physical', (1, '0/1000000', '0/2000000'))
     else:
         (parent / 'game.dump').write_bytes(b'dump data')
     return parent
@@ -160,6 +176,20 @@ class OffsiteBackup(unittest.TestCase):
         self.assertEqual(self.run_sync(0)['uploaded'], {'platform': 0, 'game': 0})
         self.assertEqual(self.validator.call_count, 2)
 
+    def test_restart_recovers_receipt_metadata_after_lost_base_upload_reply(self):
+        (self.bin / 'lost-base-put-reply').touch()
+        self.assertIn('R2 upload platform/base/', self.run_sync(1)['error'])
+        bucket = self.bin / 'bucket' / 'platform'
+        base, = (bucket / 'base').rglob('*.age')
+        with contextlib.closing(sqlite3.connect(self.state / 'receipts.sqlite3')) as db:
+            self.assertIsNotNone(db.execute(
+                "SELECT name FROM sqlite_master WHERE name = 'recovery_metadata'").fetchone())
+            row, = db.execute('SELECT data FROM recovery_metadata WHERE identity = ?',
+                              (f'platform/base/{self.stamp}',)).fetchone()
+            self.assertEqual(json.loads(row), [[1, 0x1000000, 0x2000000]])
+        self.assertEqual(self.run_sync(0)['uploaded'], {'platform': 1, 'game': 3})
+        self.assertEqual(list((bucket / 'base').rglob('*.age')), [base])
+
     def test_refuses_corrupt_wal_and_incomplete_platform_manifest(self):
         root = self.roots['platform']
         wal = root / 'wal' / '000000010000000000000007.gz'
@@ -196,6 +226,119 @@ class OffsiteBackup(unittest.TestCase):
         self.assertFalse(uploaded.exists())
         self.assertTrue(foreign.exists())
 
+    def test_sync_retains_compatible_remote_only_bridge_and_wal_after_rollback(self):
+        root = self.roots['platform']
+        now = backup.parse_stamp(self.stamp)
+        cutoff = now - dt.timedelta(days=35)
+        # Keep both older bases in the same month regardless of today's date.
+        start = cutoff.replace(day=1) - dt.timedelta(days=1)
+        predecessor = (start - dt.timedelta(days=4)).strftime(backup.FORMAT)
+        abandoned = (start - dt.timedelta(days=2)).strftime(backup.FORMAT)
+        good = fixture_group(root, 'platform', 'base', predecessor)
+        bad = fixture_group(root, 'platform', 'base', abandoned)
+        write_ranges(bad, (1, '0/2000000', '0/4000000'))
+        sums(bad, 'SHA256SUMS', backup.PHYSICAL)
+        write_ranges(root / 'base' / self.stamp, (2, '0/3000000', '0/6000000'))
+        sums(root / 'base' / self.stamp, 'SHA256SUMS', backup.PHYSICAL)
+
+        def wal(name, when, payload):
+            file = root / 'wal' / name
+            file.write_bytes(payload)
+            sums(file.parent, name + '.sha256', (name,))
+            os.utime(file, (when.timestamp(), when.timestamp()))
+            return file
+
+        bridge = wal('000000010000000000000002.gz', start - dt.timedelta(days=3), b'bridge')
+        obsolete = wal('000000010000000000000001.gz', start - dt.timedelta(days=5), b'obsolete')
+        history = wal('00000002.history.gz', start, gzip.compress(b'1\t0/3000000\trollback\n'))
+
+        # Seed the full remote inventory before either base passes the cutoff.
+        class SeedClock(dt.datetime):
+            @classmethod
+            def now(cls, tz):
+                return (start + dt.timedelta(days=15)).astimezone(tz)
+
+        with patch.object(backup.dt, 'datetime', SeedClock):
+            self.assertEqual(self.run_sync(0)['uploaded']['platform'], 8)
+        for path in (good, bad):
+            shutil.rmtree(path)
+        for path in (history, bridge):
+            path.unlink()
+            path.with_name(path.name + '.sha256').unlink()
+        bucket = self.bin / 'bucket' / 'platform'
+        for _ in range(2):
+            self.run_sync(0)
+            self.assertTrue(list((bucket / 'base' / predecessor).rglob('*.age')))
+            self.assertTrue(list((bucket / 'wal' / bridge.name).rglob('*.age')))
+            self.assertFalse(list((bucket / 'wal' / obsolete.name).rglob('*.age')))
+
+    def test_legacy_remote_only_receipts_preserve_bridge_until_metadata_can_be_backfilled(self):
+        root = self.roots['platform']
+        now = backup.parse_stamp(self.stamp)
+        end_of_month = (now - dt.timedelta(days=35)).replace(day=1) - dt.timedelta(days=1)
+        old = (end_of_month - dt.timedelta(days=5)).strftime(backup.FORMAT)
+        newer = (end_of_month - dt.timedelta(days=2)).strftime(backup.FORMAT)
+        base = fixture_group(root, 'platform', 'base', old)
+        abandoned = fixture_group(root, 'platform', 'base', newer)
+        write_ranges(abandoned, (1, '0/2000000', '0/4000000'))
+        sums(abandoned, 'SHA256SUMS', backup.PHYSICAL)
+        history = root / 'wal' / '00000002.history.gz'
+        history.write_bytes(gzip.compress(b'1\t0/3000000\trollback\n'))
+        sums(history.parent, history.name + '.sha256', (history.name,))
+
+        class SeedClock(dt.datetime):
+            @classmethod
+            def now(cls, tz):
+                return end_of_month.astimezone(tz)
+
+        with patch.object(backup.dt, 'datetime', SeedClock):
+            self.run_sync(0)
+        bucket = self.bin / 'bucket' / 'platform'
+        item, = (bucket / 'base' / old).rglob('*.age')
+        # Recreate a receipt database as written before the metadata table existed.
+        with sqlite3.connect(self.state / 'receipts.sqlite3') as db:
+            db.execute('DROP TABLE IF EXISTS recovery_metadata')
+        saved = base.with_name('.saved')
+        base.rename(saved)
+        self.run_sync(0)
+        self.assertTrue(item.exists())
+        saved.rename(base)
+        self.assertEqual(self.run_sync(0)['uploaded']['platform'], 0)
+        with contextlib.closing(sqlite3.connect(self.state / 'receipts.sqlite3')) as db:
+            receipts = backup.Receipts(db)
+            self.assertIsNotNone(receipts.metadata(receipts.get(f'platform/base/{old}')))
+            self.assertIsNotNone(receipts.metadata(receipts.get('platform/wal/00000002.history.gz')))
+
+
+class OperatorRecovery(unittest.TestCase):
+    def test_runbook_check_base_rejects_abandoned_ranges_and_accepts_older_base(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            history = root / '00000003.history'
+            history.write_text('1\t0/3000000\trollback\n')
+            command = ['python3', str(HERE / 'offsite-backup.py'), 'check-base',
+                       '--timeline', '3', '--history', str(history), str(root)]
+
+            def check():
+                return subprocess.run(command, capture_output=True, text=True, check=False)
+
+            write_ranges(root, (1, '0/2000000', '0/4000000'))
+            refused = check()
+            self.assertEqual(refused.returncode, 1, refused.stderr)
+            self.assertIn('incompatible', refused.stderr)
+            write_ranges(root, (1, '0/1000000', '0/2000000'))
+            accepted = check()
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            self.assertIn('is compatible', accepted.stdout)
+            write_ranges(root, (1, '0/1000000', '0/2000000'), (2, '0/2000000', '0/2500000'))
+            self.assertEqual(check().returncode, 1)
+            write_ranges(root, (1, '0/1000000', 'missing'))
+            self.assertEqual(check().returncode, 2)
+            write_ranges(root, (1, '0/1000000', '0/2000000'))
+            history.write_text('2\t0/3000000\tmissing root\n')
+            self.assertEqual(check().returncode, 2)
+
+
 
 class Retention(unittest.TestCase):
     def test_35_day_window_bridge_monthly_and_history_per_cluster(self):
@@ -220,7 +363,12 @@ class Retention(unittest.TestCase):
         history = add('wal', '20251101T000000Z', '00000002.history.gz')
         other_anchor = add('base', '20261020T000000Z', cluster='game')
         other_bridge = add('wal', '20261021T000000Z', '000000010000000000000001.gz', 'game')
-        deleted = {item.identity for item in backup.retention(inventory, now)}
+        def metadata(item):
+            if item.identity == history:
+                return {'1': (0, 0x3000000), '2': (0x3000000, None)}
+            return [(1, 0x1000000, 0x2000000)] if '/base/' in item.identity else None
+
+        deleted = {item.identity for item in backup.retention(inventory, now, metadata)}
         self.assertEqual(deleted, {expired_base, old_month, expired_dump, expired_wal})
         self.assertEqual(set(inventory) - deleted,
                          {recent, cutoff, anchor, monthly, bridge, history, other_anchor, other_bridge})

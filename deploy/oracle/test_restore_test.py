@@ -1,17 +1,20 @@
 """Real PostgreSQL 18.6 PITR drills with a stand-in R2 transport."""
 import datetime as dt
+import importlib
 import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import time
 import unittest
 from unittest.mock import patch
 import uuid
 
+import test_actions_deploy as actions_tests
 from test_maintenance import PostgresFixture
 from test_offsite_backup import fake_tools, fixture_group, sums
 
@@ -223,7 +226,7 @@ class RollbackRestoreTest(PostgresFixture, unittest.TestCase):
         sums(directory, 'SHA256SUMS', backup.PHYSICAL)
         (directory / 'backup.info').write_text(f'end_epoch={int(time.time())}\n')
 
-    def test_drill_skips_base_on_abandoned_timeline_after_deploy_rollback(self):
+    def configure_spool(self):
         root = self.path.parent
         config, bin_dir = fake_tools(root)
         self.enterContext(patch.object(backup, 'CONFIG', config))
@@ -244,6 +247,35 @@ class RollbackRestoreTest(PostgresFixture, unittest.TestCase):
             ' GRANT SELECT ON ALL TABLES IN SCHEMA public TO oteryn_portal;'
             ' INSERT INTO _sqlx_migrations VALUES (1, true)')
 
+        return root, bin_dir
+
+    def copy_archive(self, root, timeline):
+        wal = self.sql('SELECT pg_walfile_name(pg_switch_wal())')
+        self.assertEqual(wal[:8], timeline)
+        self.database.wait_archived(self.run_command, f'{timeline}.history', wal)
+        (root / 'wal').mkdir(exist_ok=True)
+        docker('cp', self.container + ':/var/lib/oteryn-postgres-backup/wal/.', str(root / 'wal'))
+        return root / 'wal' / f'{timeline}.history.gz'
+
+    def insert_around_target(self):
+        sql(self.container, 'portal', 'INSERT INTO accounts VALUES (1);'
+            ' INSERT INTO _sqlx_migrations VALUES (2, true)')
+        target = dt.datetime.fromisoformat(self.sql('SELECT clock_timestamp()'))
+        sql(self.container, 'portal', 'INSERT INTO accounts VALUES (2);'
+            ' INSERT INTO _sqlx_migrations VALUES (3, true)')
+        return target
+
+    def run_drill_at(self, target, expected=0):
+        def verify(scratch, receipts, status):
+            status['started_at'] = (target + dt.timedelta(minutes=10)).isoformat()
+            restore.drill(scratch, receipts, status)
+
+        status = backup.STATE / 'restore-test.json'
+        self.assertEqual(backup.run_job('restore-test', verify), expected, status.read_text())
+        return json.loads(status.read_text())
+
+    def test_drill_skips_base_on_abandoned_timeline_after_deploy_rollback(self):
+        root, _ = self.configure_spool()
         # Give the two completed backups distinct names even on a fast host.
         now = dt.datetime.now(backup.UTC)
         predecessor = (now - dt.timedelta(seconds=1)).strftime(backup.FORMAT)
@@ -255,36 +287,77 @@ class RollbackRestoreTest(PostgresFixture, unittest.TestCase):
         self.spool_base(root, candidate)
 
         self.database.restore(self.path, self.run_command, self.inspect)
-        sql(self.container, 'portal', 'INSERT INTO accounts VALUES (1);'
-            ' INSERT INTO _sqlx_migrations VALUES (2, true)')
-        target = dt.datetime.fromisoformat(self.sql('SELECT clock_timestamp()'))
-        sql(self.container, 'portal', 'INSERT INTO accounts VALUES (2);'
-            ' INSERT INTO _sqlx_migrations VALUES (3, true)')
-        wal = self.sql('SELECT pg_walfile_name(pg_switch_wal())')
-        self.assertEqual(wal[:8], '00000002')
-        self.database.wait_archived(self.run_command, '00000002.history', wal)
-        (root / 'wal').mkdir()
-        docker('cp', self.container + ':/var/lib/oteryn-postgres-backup/wal/.', str(root / 'wal'))
+        target = self.insert_around_target()
+        history = self.copy_archive(root, '00000002')
         fixture_group(root, 'platform', 'dump', predecessor)
         self.assertEqual(backup.run_job('offsite-backup', backup.sync), 0)
-
-        def verify(scratch, receipts, status):
-            status['started_at'] = (target + dt.timedelta(minutes=10)).isoformat()
-            restore.drill(scratch, receipts, status)
-
-        status = backup.STATE / 'restore-test.json'
-        self.assertEqual(backup.run_job('restore-test', verify), 0, status.read_text())
-        restored = json.loads(status.read_text())['clusters']['platform']
+        restored = self.run_drill_at(target)['clusters']['platform']
         self.assertEqual(restored['base'], predecessor)
         self.assertEqual(restored['row_counts']['public.accounts'], 1)
         self.assertEqual(restored['latest_migration'], 2)
 
-        history = root / 'wal' / '00000002.history.gz'
         history.write_bytes(history.read_bytes() + b'corruption')
         sums(history.parent, history.name + '.sha256', (history.name,))
-        self.assertEqual(backup.run_job('restore-test', verify), 1)
-        self.assertEqual(json.loads(status.read_text())['error'],
+        self.assertEqual(self.run_drill_at(target, expected=1)['error'],
                          'R2 receipt or plaintext checksum mismatch for platform/wal/00000002.history.gz')
+
+    def test_drill_uses_verified_streamed_history_after_local_archive_pruning(self):
+        root, bin_dir = self.configure_spool()
+        self.database.backup(self.path, os.replace)
+        self.database.restore(self.path, self.run_command, self.inspect)
+        stamp = dt.datetime.now(backup.UTC).strftime(backup.FORMAT)
+        self.spool_base(root, stamp)
+        base = root / 'base' / stamp
+        with tarfile.open(base / 'pg_wal.tar.gz') as stream:
+            self.assertIn('00000002.history', stream.getnames())
+        target = self.insert_around_target()
+        history = self.copy_archive(root, '00000002')
+        fixture_group(root, 'platform', 'dump', stamp)
+        self.assertEqual(backup.run_job('offsite-backup', backup.sync), 0)
+        self.assertTrue(list((bin_dir / 'bucket' / 'platform' / 'wal' / history.name).rglob('*.age')))
+        history.unlink()
+        history.with_name(history.name + '.sha256').unlink()
+        restored = self.run_drill_at(target)['clusters']['platform']
+        self.assertEqual(restored['base'], stamp)
+        self.assertEqual(restored['row_counts']['public.accounts'], 1)
+        self.assertEqual(restored['latest_migration'], 2)
+
+        wal_tar = base / 'pg_wal.tar.gz'
+        with wal_tar.open('ab') as stream:
+            stream.write(b'corrupt streamed WAL')
+        sums(base, 'SHA256SUMS', backup.PHYSICAL)
+        self.assertIn('receipt or plaintext checksum mismatch', self.run_drill_at(target, expected=1)['error'])
+
+    def test_failed_deploy_preserves_its_exact_restore_point_for_offsite_pitr(self):
+        root, bin_dir = self.configure_spool()
+        release = actions_tests.LivePortalDeployment()
+        portal, state = release.host(root)
+        offsite = importlib.import_module('offsite-backup')
+        abandoned = (dt.datetime.now(backup.UTC) - dt.timedelta(seconds=1)).strftime(backup.FORMAT)
+
+        def partial_migration():
+            sql(self.container, 'portal', 'INSERT INTO accounts VALUES (100), (101);'
+                ' INSERT INTO _sqlx_migrations VALUES (99, true)')
+            self.spool_base(root, abandoned)
+
+        with patch.object(offsite, 'spool', return_value=root), \
+                self.assertRaises(subprocess.CalledProcessError):
+            release.deploy(portal, state, fail=['portal', 'migrate'], save_base=self.database.backup,
+                           restore_base=lambda path: self.database.restore(path, self.run_command, self.inspect),
+                           on_migration=partial_migration)
+        self.assertEqual(json.loads((state / 'platform-pending.json').read_text())['phase'], 'rolled_back')
+        self.assertEqual(sql(self.container, 'portal', 'SELECT count(*) FROM accounts'), '0')
+        target = self.insert_around_target()
+        self.copy_archive(root, '00000002')
+        fixture_group(root, 'platform', 'dump', abandoned)
+        self.assertEqual(backup.run_job('offsite-backup', backup.sync), 0)
+        restored = self.run_drill_at(target)['clusters']['platform']
+        self.assertNotEqual(restored['base'], abandoned)
+        self.assertTrue(list((bin_dir / 'bucket' / 'platform' / 'base' / restored['base']).rglob('*.age')))
+        self.assertEqual(restored['row_counts']['public.accounts'], 1)
+        self.assertEqual(restored['latest_migration'], 2)
+        self.assertEqual(backup.run_job('offsite-backup', backup.sync), 0)
+        self.assertEqual(json.loads((backup.STATE / 'offsite-backup.json').read_text())['uploaded']['platform'], 0)
 
 
 if __name__ == '__main__':

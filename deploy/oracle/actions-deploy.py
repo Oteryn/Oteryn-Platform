@@ -8,8 +8,10 @@ the arm64 image artifact of the same qualified Game run on stdin. Host
 secrets/configuration, World content, custody and the incarnation controller
 remain separately installed.
 """
+import datetime as dt
 import fcntl
 import hashlib
+import importlib
 import ipaddress
 import json
 import os
@@ -523,7 +525,15 @@ def platform_deploy(directory, sha, run_id, attempt):
     try:
         stop_platform(current)
         journal('platform', sha, 'writers_stopped')
-        database.backup(backup, durable_replace)
+        backup_started = dt.datetime.now(dt.timezone.utc)
+
+        def publish_restore_point(source, destination):
+            durable_replace(source, destination)
+            offsite = importlib.import_module('offsite-backup')
+            offsite.preserve_platform_base(destination, backup_started, dt.datetime.now(dt.timezone.utc),
+                                           durable_replace)
+
+        database.backup(backup, publish_restore_point)
         journal('platform', sha, 'backed_up')
         reauthorize('platform', sha, run_id, attempt)
         for path, _, after in texts:
