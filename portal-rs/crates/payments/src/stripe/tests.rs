@@ -1658,6 +1658,112 @@ async fn postgres_stripe_recovery_replays_original_checkout_after_both_timeout_b
 }
 
 #[tokio::test]
+async fn postgres_sandbox_sales_keep_stripe_worker_recovery_registered() -> TestResult {
+    use oteryn_db::outbox::Cleanup;
+
+    let remote = Arc::new(QualifiedRemote {
+        sandbox: true,
+        fail_first: Some(Timeout::AfterCommit),
+        ..QualifiedRemote::default()
+    });
+    let (h, _) = Harness::qualified(remote.clone()).await?;
+    let order = h.new_order().await?;
+    assert!(matches!(
+        h.coins.checkout(h.payer, order.order_id).await,
+        Err(CoinError::Unavailable)
+    ));
+    sqlx::query("UPDATE coin_purchase_orders SET created_at=now()-interval '25 hours' WHERE id=$1")
+        .bind(order.order_id)
+        .execute(&h.pool)
+        .await?;
+    let mut expiry = qualified_event(
+        session(&order, "sandbox_overlap_recovery", "expired", "unpaid"),
+        webhook::now()?,
+    );
+    expiry["livemode"] = json!(false);
+    assert_eq!(
+        h.deliver(&expiry, StatusCode::ACCEPTED).await?["outcome"],
+        "pending"
+    );
+
+    let schema = h.schema.clone();
+    let worker_pool = PgPoolOptions::new()
+        .after_connect(move |connection, _| {
+            let schema = schema.clone();
+            Box::pin(async move {
+                sqlx::query("SELECT set_config('search_path',$1,false)")
+                    .bind(schema)
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&std::env::var("PORTAL_TEST_DATABASE_URL")?)
+        .await?;
+
+    let dir = std::env::temp_dir().join(format!("stripe-recovery-overlap-{}", Uuid::now_v7()));
+    std::fs::create_dir(&dir)?;
+    let key = dir.join("key");
+    let webhook = dir.join("webhook");
+    std::fs::write(&key, "sk_test_overlap_recovery_fixture")?;
+    std::fs::write(&webhook, SECRET)?;
+    let lookup = |stripe: bool| {
+        let key = &key;
+        let webhook = &webhook;
+        move |name: &str| match name {
+            "OTERYN_ENV" => Some("testing".into()),
+            "OTERYN_PUBLIC_ORIGIN" => Some(ORIGIN.into()),
+            "PORTAL_COIN_PURCHASES_ENABLED" | "OTERYN_PAYMENTS_ENABLED" => Some("true".into()),
+            "PORTAL_COIN_PACKAGES" => Some(PACKAGE.into()),
+            "OTERYN_STRIPE_ENABLED" => Some(stripe.to_string()),
+            "OTERYN_STRIPE_MERCHANT_ACCOUNT" => Some(MERCHANT.into()),
+            "OTERYN_STRIPE_SECRET_KEY_FILE" => Some(key.display().to_string()),
+            "OTERYN_STRIPE_WEBHOOK_SECRET_FILE" => Some(webhook.display().to_string()),
+            _ => None,
+        }
+    };
+    assert!(StripeProvider::configured_checkout(h.pool.clone(), lookup(true)).is_none());
+    assert!(Recovery::configured_with(worker_pool.clone(), lookup(false)).is_none());
+    assert_eq!(
+        h.journal_status("evt_sandbox_overlap_recovery").await?,
+        "pending"
+    );
+
+    // A separately constructed worker recovers the original Session and applies
+    // the journaled event without a second webhook delivery.
+    let mut recovery = Recovery::configured_with(worker_pool.clone(), lookup(true))
+        .ok_or("qualified Stripe recovery must register during sandbox sales")?;
+    recovery.0.provider.transport = remote.clone();
+    recovery.clean().await?;
+    assert_eq!(
+        h.journal_status("evt_sandbox_overlap_recovery").await?,
+        "applied"
+    );
+    assert_eq!(
+        h.coins
+            .order(h.payer, order.request_id)
+            .await?
+            .display_state(),
+        "cancelled"
+    );
+
+    let mut restarted = Recovery::configured_with(worker_pool.clone(), lookup(true))
+        .ok_or("Stripe recovery must register after restart")?;
+    restarted.0.provider.transport = remote.clone();
+    restarted.clean().await?;
+    {
+        let state = remote.state.lock().map_err(|_| "remote fixture lock")?;
+        assert_eq!(state.requests.len(), 2);
+        assert_eq!(state.requests[0], state.requests[1]);
+        assert_eq!(state.sessions.len(), 1);
+    }
+    assert_eq!(h.deliver(&expiry, StatusCode::OK).await?["replay"], true);
+    worker_pool.close().await;
+    std::fs::remove_dir_all(dir)?;
+    h.close().await
+}
+
+#[tokio::test]
 async fn postgres_stripe_early_capture_recovers_without_redelivery_and_binds_the_digest()
 -> TestResult {
     let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;

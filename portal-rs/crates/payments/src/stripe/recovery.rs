@@ -7,11 +7,7 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use super::{StripeProvider, webhook::Service};
-use crate::{
-    Amount, Error,
-    coin::{CoinSettings, REVIEW_CODE},
-    coin_store::CoinPurchases,
-};
+use crate::{Amount, Error, coin::REVIEW_CODE, coin_store::CoinPurchases};
 
 #[derive(sqlx::FromRow)]
 struct CheckoutRequest {
@@ -291,10 +287,13 @@ impl Recovery {
     pub const JOB: &str = "stripe.checkout-recovery";
 
     pub fn configured(pool: PgPool) -> Option<Self> {
-        let lookup = |key: &str| std::env::var(key).ok();
-        if CoinSettings::from_lookup(lookup).enabled {
-            return None;
-        }
+        Self::configured_with(pool, |key| std::env::var(key).ok())
+    }
+
+    pub(super) fn configured_with(
+        pool: PgPool,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Option<Self> {
         let (settings, provider) = StripeProvider::configured_settlement(pool.clone(), lookup)?;
         let host = Arc::new(super::settlement::Host(pool.clone()));
         let coins = Arc::new(CoinPurchases::with_stripe(

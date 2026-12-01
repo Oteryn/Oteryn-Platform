@@ -445,6 +445,348 @@ async fn postgres_round_three_stripe_pause_keeps_native_status_and_reconcile_mou
     db.close().await
 }
 
+#[test]
+fn sandbox_sales_navigation_respects_the_flag_in_pl_and_en() -> TestResult {
+    const CHILD: &str = "PORTAL_TEST_SANDBOX_NAVIGATION";
+    const FLAG: &str = "PORTAL_COIN_PURCHASES_ENABLED";
+    if std::env::var_os(CHILD).is_none() {
+        for enabled in ["false", "true"] {
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "coin_purchases::tests::sandbox_sales_navigation_respects_the_flag_in_pl_and_en"])
+                .env(CHILD, enabled)
+                .env(FLAG, enabled)
+                .env("OTERYN_ENV", "preprod")
+                .env("OTERYN_PUBLIC_ORIGIN", ORIGIN)
+                .env("PORTAL_COIN_PACKAGES", packages())
+                .output()?;
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+        }
+        return Ok(());
+    }
+
+    let enabled = std::env::var(CHILD)? == "true";
+    let mut navigation = oteryn_ui::Registry::default();
+    oteryn_payments::navigation::register(&mut navigation);
+    for locale in ["pl", "en"] {
+        let chrome = navigation.chrome(
+            locale,
+            "/",
+            oteryn_ui::Account::SignedIn {
+                csrf: String::new(),
+                passkeys_eligible: false,
+            },
+        );
+        let url = format!("/{locale}/panel/payments/coin-checkout");
+        assert_eq!(
+            chrome
+                .link("sandbox-coin-checkout")
+                .map(|link| link.url.as_str()),
+            enabled.then_some(url.as_str()),
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_sandbox_sales_keep_existing_stripe_webhook_settlement() -> TestResult {
+    let db = Database::open()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+    let account = db.account().await?;
+    let payer = db.token(account).await?;
+    let other = db.token(db.account().await?).await?;
+    let dir = tempfile::tempdir()?;
+    let key = dir.path().join("key");
+    let webhook = dir.path().join("webhook");
+    let stripe_secret = "whsec_sandbox_overlap_fixture";
+    std::fs::write(&key, "sk_test_sandbox_overlap_fixture")?;
+    std::fs::write(&webhook, stripe_secret)?;
+    let app = |sandbox: bool, stripe: bool| {
+        let host = Host {
+            pool: db.pool.clone(),
+            oauth: db.config.clone(),
+            projection: lcfa::Projection::new(
+                db.pool.clone(),
+                lcfa::Settings::default(),
+                Arc::new(lcfa::DenyAccounts),
+            ),
+        };
+        configured_router_with(
+            db.pool.clone(),
+            |name| match name {
+                "OTERYN_ENV" => Some("preprod".into()),
+                "OTERYN_PUBLIC_ORIGIN" => Some(ORIGIN.into()),
+                "OTERYN_PAYMENTS_ENABLED" => Some("true".into()),
+                "OTERYN_STRIPE_ENABLED" => Some(stripe.to_string()),
+                "PORTAL_COIN_PURCHASES_ENABLED" => Some(sandbox.to_string()),
+                "PORTAL_COIN_PACKAGES" => Some(packages().replace("EUR", "PLN")),
+                "PORTAL_PAYMENTS_PROVIDER_WEBHOOK_ENABLED" => Some("true".into()),
+                "PORTAL_PAYMENTS_PROVIDER_WEBHOOK_SECRET" => {
+                    Some(String::from_utf8(KEY.to_vec()).unwrap())
+                }
+                "OTERYN_STRIPE_MERCHANT_ACCOUNT" => Some("acct_sandbox_overlap".into()),
+                "OTERYN_STRIPE_SECRET_KEY_FILE" => Some(key.display().to_string()),
+                "OTERYN_STRIPE_WEBHOOK_SECRET_FILE" => Some(webhook.display().to_string()),
+                _ => None,
+            },
+            Arc::new(host),
+        )
+    };
+    let id = Uuid::now_v7();
+    // The Session was bound before enabling sandbox sales.
+    sqlx::query(
+        "WITH quote AS (
+             INSERT INTO coin_purchase_quotes
+                 (id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at,consumed_at)
+             VALUES (uuidv7(),$1,uuidv7(),100,499,'PLN',2,'stripe:preprod',now()+interval '1 minute',now())
+             RETURNING id,package_id
+         ), intent AS (
+             INSERT INTO payment_intents (id,account_id,provider,provider_reference,amount,currency,state)
+             VALUES ($2,$1,'stripe','cs_overlap',499,'PLN','pending')
+         ), purchase AS (
+             INSERT INTO coin_purchase_orders
+                 (id,payer_account_id,request_id,quote_id,package_id,coins,minor_units,currency,
+                  exponent,environment,payment_intent_id,state,checkout_url,code,created_at,stripe_checkout_started_at)
+             SELECT $2,$1,$2,id,package_id,100,499,'PLN',2,'stripe:preprod',$2,
+                    'awaiting_payment',$3,'COIN_ORDER_AWAITING_PAYMENT',now()-interval '25 hours',
+                    now()-interval '25 hours' FROM quote
+             RETURNING id
+         ), checkout AS (
+             INSERT INTO stripe_checkouts (order_id,session_id)
+             SELECT id,'cs_overlap' FROM purchase RETURNING order_id
+         )
+         INSERT INTO stripe_checkout_requests
+             (order_id,environment,merchant,request_key,minor_units,currency,request_body,status)
+         SELECT order_id,'stripe:preprod','acct_sandbox_overlap',$2,499,'PLN','fixture','bound'
+         FROM checkout",
+    )
+    .bind(account)
+    .bind(id)
+    .bind(format!("{ORIGIN}/native-account/coin-checkout/{id}"))
+    .execute(&db.pool)
+    .await?;
+
+    let timestamp = time::OffsetDateTime::now_utc().unix_timestamp();
+    let body = json!({
+        "id": "evt_overlap", "type": "checkout.session.expired", "livemode": false,
+        "account": "acct_sandbox_overlap", "created": timestamp,
+        "data": {"object": {
+            "id": "cs_overlap", "client_reference_id": id, "metadata": {"purchase_id": id},
+            "amount_total": 499, "currency": "pln", "payment_status": "unpaid"
+        }}
+    })
+    .to_string();
+    let signed = provider_webhook::sign(stripe_secret.as_bytes(), timestamp, body.as_bytes())
+        .ok_or("Stripe signature")?;
+    let signed = format!("t={timestamp},{signed}");
+    let stripe_request = |signature: &str| {
+        Request::post(provider_webhook::PATH)
+            .header("stripe-signature", signature)
+            .body(Body::from(body.clone()))
+            .unwrap()
+    };
+    let catalogue = format!("{API}/catalogue");
+    let detail = format!("{API}/requests/{id}");
+    let stripe_only = app(false, true);
+    assert_eq!(get(stripe_only, &detail, &payer).await.0, StatusCode::OK);
+    let overlap = app(true, true);
+    let (status, offers) = get(overlap.clone(), &catalogue, &payer).await;
+    assert_eq!(status, StatusCode::OK);
+    let offers = json(&offers);
+    let offer = &offers["packages"][0];
+    assert_eq!(offer["id"], PACKAGE);
+    let quote = Uuid::parse_str(offer["quote_id"].as_str().ok_or("sandbox quote")?)?;
+    let environment: String =
+        sqlx::query_scalar("SELECT environment FROM coin_purchase_quotes WHERE id=$1")
+            .bind(quote)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(environment, "preprod");
+    let (status, order) = get(overlap.clone(), &detail, &payer).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json(&order)["state"], "awaiting_payment");
+    assert!(json(&order)["checkout_url"].is_null());
+
+    assert_eq!(
+        overlap
+            .clone()
+            .oneshot(stripe_request("bad"))
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED,
+    );
+    assert_eq!(
+        app(true, false)
+            .oneshot(stripe_request(&signed))
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED,
+    );
+    assert_eq!(
+        app(false, false)
+            .oneshot(stripe_request(&signed))
+            .await?
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+    );
+    for locale in ["pl", "en"] {
+        let path = format!("/{locale}/panel/payments/coin-checkout");
+        assert_eq!(
+            app(false, false)
+                .oneshot(Request::get(path).body(Body::empty())?)
+                .await?
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
+    }
+    assert_eq!(
+        db.count("SELECT count(*) FROM stripe_verified_events")
+            .await?,
+        0
+    );
+    let response = overlap.oneshot(stripe_request(&signed)).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let result = to_bytes(response.into_body(), 8192).await?;
+    assert_eq!(json(&result)["outcome"], "applied");
+
+    // A fresh router reuses the settled state and idempotency record.
+    let restarted = app(true, true);
+    let (status, result) = send(restarted.clone(), stripe_request(&signed)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json(&result)["replay"], true);
+    let (status, order) = get(restarted.clone(), &detail, &payer).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json(&order)["state"], "failed");
+    assert_eq!(json(&order)["code"], "COIN_ORDER_CANCELLED");
+    assert!(json(&order)["checkout_url"].is_null());
+    assert_eq!(
+        get(restarted.clone(), &detail, &other).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let (_, offers) = get(restarted.clone(), &catalogue, &payer).await;
+    assert_eq!(
+        json(&offers)["recent_orders"][0]["code"],
+        "COIN_ORDER_CANCELLED"
+    );
+
+    let cookie = oteryn_identity::mfa::random_token()?;
+    let csrf = oteryn_identity::mfa::random_token()?;
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,csrf_token,account_id,user_agent_summary,
+                                  idle_expires_at,absolute_expires_at,authorization_generation,sudo_until)
+         SELECT $1,$2,id,'coin-overlap-test',now()+interval '10 minutes',
+                now()+interval '1 hour',native_security_generation,now()+interval '5 minutes'
+         FROM accounts WHERE id=$3",
+    )
+    .bind(Sha256::digest(cookie.as_bytes()).to_vec())
+    .bind(&csrf)
+    .bind(account)
+    .execute(&db.pool)
+    .await?;
+    let history = oteryn_payments::account::router(
+        db.pool.clone(),
+        oteryn_payments::account::Flags {
+            panel_premium_payments: true,
+        },
+    );
+    let export = crate::account_export_router(
+        db.pool.clone(),
+        oteryn_identity::export::ExportConfig { enabled: true },
+    );
+    for (locale, label) in [
+        ("pl", "Anulowano po 24 godzinach bez płatności"),
+        ("en", "Cancelled after 24 hours without payment"),
+    ] {
+        for (router, path) in [
+            (
+                restarted.clone(),
+                format!("/{locale}/panel/payments/coin-checkout"),
+            ),
+            (
+                restarted.clone(),
+                format!("/native-account/coin-checkout/{id}?lang={locale}"),
+            ),
+            (history.clone(), format!("/{locale}/panel/payments")),
+        ] {
+            let response = router
+                .oneshot(
+                    Request::get(path)
+                        .header(header::COOKIE, format!("__Host-oteryn_session={cookie}"))
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+            assert!(html.contains(label), "{locale}");
+            assert!(!html.contains("checkout.stripe.com"));
+        }
+        let download = export
+            .clone()
+            .oneshot(
+                Request::post(format!("/{locale}/account/privacy/export"))
+                    .header(header::COOKIE, format!("__Host-oteryn_session={cookie}"))
+                    .header("x-csrf-token", &csrf)
+                    .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                        [192, 0, 2, 1],
+                        1000,
+                    ))))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(download.status(), StatusCode::OK);
+        let data = json(&to_bytes(download.into_body(), 262_144).await?);
+        assert_eq!(
+            data["coin_purchase_orders"][0]["code"],
+            "COIN_ORDER_CANCELLED"
+        );
+        assert_eq!(data["payment_intents"][0]["state"], "failed");
+    }
+    assert_eq!(
+        db.count("SELECT count(*) FROM stripe_verified_events WHERE outcome='applied'")
+            .await?,
+        1
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM audit_log WHERE action='coin_purchase.cancelled'")
+            .await?,
+        1
+    );
+
+    let sandbox_body = r#"{"version":1,"event_id":"sandbox_overlap","type":"unhandled"}"#;
+    let sandbox_signature = provider_webhook::sign(KEY, timestamp, sandbox_body.as_bytes())
+        .ok_or("sandbox signature")?;
+    let sandbox_request = || {
+        Request::post(provider_webhook::PATH)
+            .header(provider_webhook::TIMESTAMP_HEADER, timestamp)
+            .header(provider_webhook::SIGNATURE_HEADER, &sandbox_signature)
+    };
+    let forged_stripe = sandbox_request()
+        .header("stripe-signature", "bad")
+        .body(Body::from(sandbox_body))?;
+    assert_eq!(
+        send(restarted.clone(), forged_stripe).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM payment_provider_webhook_events")
+            .await?,
+        0
+    );
+    let (status, result) = send(restarted, sandbox_request().body(Body::from(sandbox_body))?).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json(&result)["outcome"], "ignored");
+    assert_eq!(
+        db.count("SELECT count(*) FROM payment_provider_webhook_events WHERE outcome='ignored'")
+            .await?,
+        1
+    );
+    db.close().await
+}
+
 #[tokio::test]
 async fn catalogue_order_paid_credits_once() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;

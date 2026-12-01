@@ -19,6 +19,7 @@ use crate::{
     provider_webhook::{Delivery, Outcome, TOLERANCE_SECONDS, single, unhex},
 };
 
+pub(crate) const SIGNATURE_HEADER: &str = "stripe-signature";
 pub(crate) const MAX_BODY_BYTES: usize = 128 * 1024;
 
 pub(super) fn now() -> Result<i64, Error> {
@@ -367,7 +368,7 @@ impl Service {
         if body.len() > MAX_BODY_BYTES {
             return Delivery::TooLarge;
         }
-        let Some(signature) = single(headers, "stripe-signature") else {
+        let Some(signature) = single(headers, SIGNATURE_HEADER) else {
             return Delivery::Unauthenticated;
         };
         if self

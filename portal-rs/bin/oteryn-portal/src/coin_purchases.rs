@@ -42,33 +42,40 @@ fn configured_router_with(
     host: Arc<dyn CoinHost>,
 ) -> Router {
     let settings = CoinSettings::from_lookup(&lookup);
-    let service = if settings.enabled {
+    let sandbox_enabled = settings.enabled;
+    let sandbox = if sandbox_enabled {
         sandbox_provider().map(|provider| {
             let coins = Arc::new(CoinPurchases::new(
+                pool.clone(),
+                settings,
+                provider.clone(),
+                host.clone(),
+            ));
+            (coins, provider)
+        })
+    } else {
+        None
+    };
+    // Sale selection and settlement have independent configuration.
+    let stripe = StripeProvider::configured_coin_purchases(pool.clone(), &lookup)
+        .or_else(|| StripeProvider::configured_settlement(pool.clone(), &lookup))
+        .map(|(settings, provider)| {
+            let coins = Arc::new(CoinPurchases::with_stripe(
                 pool.clone(),
                 settings,
                 provider.clone(),
                 host,
             ));
             (coins, provider)
-        })
-    } else if let Some((settings, provider)) =
-        StripeProvider::configured_coin_purchases(pool.clone(), &lookup)
-            .or_else(|| StripeProvider::configured_settlement(pool.clone(), &lookup))
-    {
-        let coins = Arc::new(CoinPurchases::with_stripe(
-            pool.clone(),
-            settings,
-            provider.clone(),
-            host,
-        ));
-        let webhook = provider_webhook::stripe_router(coins.clone(), provider);
-        return coin_http::router(pool, Some(coins)).merge(webhook);
+        });
+    let purchases = if sandbox_enabled {
+        sandbox.as_ref().map(|(coins, _)| coins.clone())
     } else {
-        None
+        stripe.as_ref().map(|(coins, _)| coins.clone())
     };
-    let webhook = provider_webhook::configured_router(pool.clone(), service.clone());
-    coin_http::router(pool, service.map(|(coins, _)| coins)).merge(webhook)
+    let webhook =
+        provider_webhook::configured_router_with_stripe(pool.clone(), sandbox, stripe, lookup);
+    coin_http::router(pool, purchases).merge(webhook)
 }
 
 /// A fresh random signing key; only this process can sign sandbox events.

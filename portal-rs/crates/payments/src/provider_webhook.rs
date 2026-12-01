@@ -3,7 +3,7 @@
 //! is recorded once by its event ID and drives the existing coin purchase
 //! reversal through `CoinPurchases::webhook_in`, in the transaction that
 //! records the event. Stripe deliveries use their own authenticated adapter
-//! at the same route when Stripe coin purchases are selected.
+//! at the same route when Stripe settlement is configured.
 use std::{
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -26,6 +26,10 @@ use uuid::Uuid;
 
 use crate::coin::{CoinEvent, EventState};
 use crate::coin_store::CoinPurchases;
+use crate::stripe::{
+    StripeProvider,
+    webhook::{self, SIGNATURE_HEADER as STRIPE_SIGNATURE_HEADER},
+};
 use crate::{Amount, Error, PaymentProvider, TestProvider};
 
 pub const PATH: &str = "/api/v1/payments/provider-webhook";
@@ -482,20 +486,27 @@ fn respond(delivery: Delivery) -> Response {
     status.into_response()
 }
 
-#[derive(Clone)]
-enum Receiver {
-    Sandbox(Arc<ProviderWebhook>),
-    Stripe(Arc<crate::stripe::webhook::Service>),
+#[derive(Clone, Default)]
+struct Receivers {
+    sandbox: Option<Arc<ProviderWebhook>>,
+    stripe: Option<Arc<webhook::Service>>,
 }
 
-async fn receive(State(service): State<Option<Receiver>>, request: Request) -> Response {
-    // Off or unconfigured: 503 before the body is read.
-    let Some(service) = service else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    let limit = match service {
-        Receiver::Sandbox(_) => MAX_BODY_BYTES,
-        Receiver::Stripe(_) => crate::stripe::webhook::MAX_BODY_BYTES,
+enum Receiver {
+    Sandbox(Arc<ProviderWebhook>),
+    Stripe(Arc<webhook::Service>),
+}
+
+async fn receive(State(services): State<Receivers>, request: Request) -> Response {
+    // Select a single verifier before reading the body. An invalid Stripe
+    // signature cannot fall back to the sandbox verifier.
+    let (service, limit) = match (services.stripe, services.sandbox) {
+        (Some(stripe), None) => (Receiver::Stripe(stripe), webhook::MAX_BODY_BYTES),
+        (Some(stripe), Some(_)) if request.headers().contains_key(STRIPE_SIGNATURE_HEADER) => {
+            (Receiver::Stripe(stripe), webhook::MAX_BODY_BYTES)
+        }
+        (_, Some(sandbox)) => (Receiver::Sandbox(sandbox), MAX_BODY_BYTES),
+        (None, None) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
     let declared = request
         .headers()
@@ -528,29 +539,49 @@ async fn receive(State(service): State<Option<Receiver>>, request: Request) -> R
     response
 }
 
+fn receiver_router(services: Receivers) -> Router {
+    Router::new()
+        .route(PATH, post(receive))
+        .with_state(services)
+}
+
 /// The route; without a service (the default) it answers 503.
 pub fn router(service: Option<Arc<ProviderWebhook>>) -> Router {
-    Router::new()
-        .route(PATH, post(receive))
-        .with_state(service.map(Receiver::Sandbox))
+    receiver_router(Receivers {
+        sandbox: service,
+        ..Receivers::default()
+    })
 }
 
-pub fn stripe_router(coins: Arc<CoinPurchases>, provider: crate::stripe::StripeProvider) -> Router {
-    let service = crate::stripe::webhook::Service { coins, provider };
-    Router::new()
-        .route(PATH, post(receive))
-        .with_state(Some(Receiver::Stripe(Arc::new(service))))
+pub fn stripe_router(coins: Arc<CoinPurchases>, provider: StripeProvider) -> Router {
+    receiver_router(Receivers {
+        stripe: Some(Arc::new(webhook::Service { coins, provider })),
+        ..Receivers::default()
+    })
 }
 
-/// Composition from the environment: the coin purchase service and the
-/// provider it was built with, or `None` when coin purchases are off.
+/// Configure the sandbox webhook from the process environment.
 pub fn configured_router(
     pool: PgPool,
-    coins: Option<(Arc<CoinPurchases>, TestProvider)>,
+    sandbox: Option<(Arc<CoinPurchases>, TestProvider)>,
 ) -> Router {
-    let settings = WebhookSettings::from_lookup(|key| std::env::var(key).ok());
-    let service = coins.zip(settings).map(|((coins, signer), settings)| {
-        Arc::new(ProviderWebhook::new(pool, coins, signer, settings))
-    });
-    router(service)
+    configured_router_with_stripe(pool, sandbox, None, |key| std::env::var(key).ok())
+}
+
+/// Compose independently configured settlement services on the provider webhook path.
+pub fn configured_router_with_stripe(
+    pool: PgPool,
+    sandbox: Option<(Arc<CoinPurchases>, TestProvider)>,
+    stripe: Option<(Arc<CoinPurchases>, StripeProvider)>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Router {
+    receiver_router(Receivers {
+        sandbox: sandbox.and_then(|(coins, signer)| {
+            let settings = WebhookSettings::from_lookup(lookup)?;
+            Some(Arc::new(ProviderWebhook::new(
+                pool, coins, signer, settings,
+            )))
+        }),
+        stripe: stripe.map(|(coins, provider)| Arc::new(webhook::Service { coins, provider })),
+    })
 }
