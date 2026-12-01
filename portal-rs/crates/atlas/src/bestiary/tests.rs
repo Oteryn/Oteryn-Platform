@@ -691,16 +691,18 @@ async fn postgres_owner_map_marks_progress_only_for_matching_publication()
         eprintln!("SKIPPED PostgreSQL bestiary overlay: PORTAL_TEST_DATABASE_URL is unset");
         return Ok(());
     };
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await?;
+    let admin = sqlx::PgPool::connect(&url).await?;
     let schema = format!("bestiary_overlay_{}", Uuid::now_v7().simple());
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&pool)
+        .execute(&admin)
         .await?;
-    sqlx::query(sqlx::AssertSqlSafe(format!("SET search_path TO {schema}")))
-        .execute(&pool)
+    // The migrator detaches its connection, so every new connection needs the schema.
+    let options = url
+        .parse::<sqlx::postgres::PgConnectOptions>()?
+        .options([("search_path", schema.as_str())]);
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
         .await?;
     oteryn_db::migrate(&pool).await?;
 
@@ -774,6 +776,14 @@ async fn postgres_owner_map_marks_progress_only_for_matching_publication()
         .execute(&pool)
         .await?;
     let different_commit = "b".repeat(40);
+    let request = |uri: &str, token: &str| {
+        Request::get(uri)
+            .header(
+                header::COOKIE,
+                format!("{}={token}", oteryn_web::session::COOKIE_NAME),
+            )
+            .body(Body::empty())
+    };
     for (token, complete, publication, source_commit, expected, overlay) in [
         (
             &owner_token,
@@ -816,23 +826,18 @@ async fn postgres_owner_map_marks_progress_only_for_matching_publication()
             false,
         ),
     ] {
-        let app = web::router(
-            pool.clone(),
-            true,
-            Arc::new(Fixture {
-                owner,
-                character,
-                complete,
-                publication,
-                commit: source_commit.clone(),
-            }),
-        )
-        .layer(Extension(viewer.clone()));
-        let response = app.oneshot(
-            Request::get(format!("/en/atlas/bestiary/{character}?class=&difficulty=&stars=&x=125&y=200&z=7&zoom=0"))
-                .header(header::COOKIE, format!("{}={token}", oteryn_web::session::COOKIE_NAME))
-                .body(Body::empty())?,
-        ).await?;
+        let source = Arc::new(Fixture {
+            owner,
+            character,
+            complete,
+            publication,
+            commit: source_commit.clone(),
+        });
+        let app = web::router(pool.clone(), true, source.clone()).layer(Extension(viewer.clone()));
+        let overlay_uri = format!(
+            "/en/atlas/bestiary/{character}?class=&difficulty=&stars=&x=125&y=200&z=7&zoom=0"
+        );
+        let response = app.clone().oneshot(request(&overlay_uri, token)?).await?;
         assert_eq!(response.status(), expected);
         assert_eq!(
             response.headers()[header::CACHE_CONTROL],
@@ -848,15 +853,82 @@ async fn postgres_owner_map_marks_progress_only_for_matching_publication()
         if overlay {
             assert!(has_nonce);
             qualified = Some(html);
+            let disabled = web::router(pool.clone(), false, source);
+            for (lang, any, completed) in
+                [("en", "Any", "Completed"), ("pl", "Dowolna", "Ukończono")]
+            {
+                let landing = format!("/{lang}/atlas/bestiary");
+                let detail = format!("{landing}/{character}");
+                let defaults = format!("{detail}?class=&difficulty=&stars=");
+                let response = disabled
+                    .clone()
+                    .oneshot(request(&defaults, &owner_token)?)
+                    .await?;
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+                let response = disabled
+                    .clone()
+                    .oneshot(request(&landing, &owner_token)?)
+                    .await?;
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let html =
+                    String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+                assert!(!html.contains(&format!("href=\"{detail}\"")));
+                assert!(!html.contains("<form"));
+
+                for (query, selected) in [
+                    ("class=&difficulty=&stars=", None),
+                    ("class=mammal&difficulty=&stars=", Some("mammal")),
+                    ("class=&difficulty=easy&stars=", Some("easy")),
+                ] {
+                    let response = app
+                        .clone()
+                        .oneshot(request(&format!("{detail}?{query}"), &owner_token)?)
+                        .await?;
+                    assert_eq!(response.status(), StatusCode::OK, "{lang}: {query}");
+                    let html =
+                        String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+                    assert_eq!(
+                        html.matches(&format!("<option value=\"\">{any}</option>"))
+                            .count(),
+                        2
+                    );
+                    assert!(html.contains(&format!("{completed} · 10 / 10")));
+                    assert!(html.contains("id=\"bestiary-overlay\""));
+                    assert!(html.contains(&format!(
+                        "href=\"/{lang}/atlas?x=100&amp;y=200&amp;z=7&amp;version={version_id}\""
+                    )));
+                    if let Some(value) = selected {
+                        assert!(html.contains(&format!("value=\"{value}\" selected")));
+                    }
+                }
+
+                for (uri, token, expected) in [
+                    (defaults, &other_token, StatusCode::FORBIDDEN),
+                    (
+                        format!("{detail}?class=%20&difficulty=&stars="),
+                        &owner_token,
+                        StatusCode::BAD_REQUEST,
+                    ),
+                    (
+                        format!("{detail}?class=&difficulty=%20&stars="),
+                        &owner_token,
+                        StatusCode::BAD_REQUEST,
+                    ),
+                ] {
+                    let response = app.clone().oneshot(request(&uri, token)?).await?;
+                    assert_eq!(response.status(), expected, "{uri}");
+                    assert!(to_bytes(response.into_body(), 100_000).await?.is_empty());
+                }
+            }
         } else {
             assert!(!html.contains("id=\"bestiary-overlay\""));
         }
     }
 
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&pool)
-        .await?;
     pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
     let html = qualified.ok_or("missing owner response")?;
     assert!(html.contains("/static/atlas/viewer.js"));
     assert!(html.contains("&#34;x&#34;:125"));
