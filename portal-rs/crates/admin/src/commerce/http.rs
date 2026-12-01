@@ -62,6 +62,12 @@ fn routes<A: rbac::AccountStateReader + 'static, E: Effects + 'static>(
                 post(payment_reconciliation::resolve::<A, E>),
             );
     }
+    if topup_recovery::enabled(service.flags) {
+        router = router.route(
+            "/admin/commerce/reconciliation/{id}/retry-top-up",
+            post(topup_recovery::requeue::<A, E>),
+        );
+    }
     router
         .route("/admin/commerce", get(page::<A, E>))
         .route("/admin/commerce/{action}", post(submit::<A, E>))
