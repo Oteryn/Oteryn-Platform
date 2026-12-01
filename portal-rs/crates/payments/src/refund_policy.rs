@@ -475,15 +475,21 @@ struct Payout {
     prior_capture_refunded_minor: i64,
 }
 
+const DISPOSITION_ACTIONS: &[&str] = &[
+    "coin_purchase.refund_dispatched",
+    "coin_purchase.refund_refused",
+    "coin_purchase.refund_superseded",
+];
+
 async fn payout_in(tx: &mut PgConnection, request: Uuid) -> Result<Option<Payout>, sqlx::Error> {
     sqlx::query_as(
         "SELECT action='coin_purchase.refund_dispatched' AS paid,
                 action='coin_purchase.refund_superseded' AS absorbed,
                 COALESCE((after->>'prior_capture_refunded_minor')::bigint,0) AS prior_capture_refunded_minor
-         FROM audit_log WHERE request_id=$1
-         AND action IN ('coin_purchase.refund_dispatched','coin_purchase.refund_refused','coin_purchase.refund_superseded')",
+         FROM audit_log WHERE request_id=$1 AND action=ANY($2)",
     )
     .bind(request)
+    .bind(DISPOSITION_ACTIONS)
     .fetch_optional(tx)
     .await
 }
@@ -671,8 +677,8 @@ impl Dispatch {
         let Some(stripe) = &self.stripe else {
             return Ok(());
         };
-        // Claim a bounded read-only recovery attempt. Never reset the POST
-        // budget or use a new provider key after an exhausted delivery.
+        // Settlement releases the reservation and records a durable disposition.
+        // Recover either state without resetting the POST budget.
         let job: Option<(Uuid, String)> = sqlx::query_as(
             "WITH due AS (
                  SELECT j.id FROM outbox j
@@ -680,9 +686,19 @@ impl Dispatch {
                  JOIN stripe_capture_evidence c ON c.order_id=o.id
                  WHERE j.kind=$1 AND j.state='dead' AND j.run_after<=clock_timestamp()
                    AND o.environment=$2 AND c.environment=$2 AND c.merchant=$3
-                   AND EXISTS (SELECT FROM wallet_incoming_capacity w
+                   AND (
+                       EXISTS (SELECT FROM wallet_incoming_capacity w
                                WHERE w.id::text=j.payload->>'request_id'
                                  AND w.account_id=o.payer_account_id)
+                       OR EXISTS (
+                           SELECT FROM audit_log a
+                           WHERE a.request_id=CASE
+                               WHEN pg_input_is_valid(j.payload->>'request_id','uuid')
+                               THEN (j.payload->>'request_id')::uuid
+                           END
+                             AND a.target=j.idempotency_key AND a.action=ANY($4)
+                       )
+                   )
                  ORDER BY j.run_after,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
              )
              UPDATE outbox j SET run_after=clock_timestamp()+interval '5 minutes'
@@ -691,6 +707,7 @@ impl Dispatch {
         .bind(JOB_KIND)
         .bind(&self.environment)
         .bind(stripe.merchant())
+        .bind(DISPOSITION_ACTIONS)
         .fetch_optional(&self.pool)
         .await?;
         let Some((job, payload)) = job else {
