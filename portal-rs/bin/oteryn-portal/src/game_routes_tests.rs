@@ -800,13 +800,13 @@ fn enforcement_expiry_requires_a_qualified_exchange() -> TestResult {
     );
     let wanted = enforcement::Profiles::parse(Some(r#"["MUTE"]"#))?;
     let config = Configuration::new(values.clone())?;
-    assert_eq!(config.enforcement_expiry_profiles()?, wanted);
+    assert_eq!(config.enforcement_expiry_profiles(), wanted);
     assert!(config.enforcement_browser_available());
 
     let mut without_restore = values.clone();
     without_restore.remove("PORTAL_GAME_RESTORE_NOTICE_ENABLED");
     let config = Configuration::new(without_restore)?;
-    assert_eq!(config.enforcement_expiry_profiles()?, wanted);
+    assert_eq!(config.enforcement_expiry_profiles(), wanted);
     assert!(config.enforcement_browser_available());
 
     for (key, value) in [
@@ -822,7 +822,7 @@ fn enforcement_expiry_requires_a_qualified_exchange() -> TestResult {
         let mut invalid = values.clone();
         invalid.insert(key.into(), value.into());
         assert_eq!(
-            Configuration::new(invalid)?.enforcement_expiry_profiles()?,
+            Configuration::new(invalid)?.enforcement_expiry_profiles(),
             enforcement::Profiles::default(),
             "{key}"
         );
@@ -831,14 +831,15 @@ fn enforcement_expiry_requires_a_qualified_exchange() -> TestResult {
     let mut no_tls = values.clone();
     no_tls.retain(|key, _| !key.starts_with("OTERYN_INTERNAL_TLS_"));
     assert_eq!(
-        Configuration::new(no_tls)?.enforcement_expiry_profiles()?,
-        enforcement::Profiles::default()
+        Configuration::new(no_tls.clone())?.enforcement_expiry_profiles(),
+        wanted
     );
+    assert!(crate::internal_tls::Config::from_lookup(|key| no_tls.get(key).cloned())?.is_none());
     values.remove("OTERYN_INTERNAL_TLS_BIND");
-    assert!(
-        Configuration::new(values)?
-            .enforcement_expiry_profiles()
-            .is_err()
+    assert!(crate::internal_tls::Config::from_lookup(|key| values.get(key).cloned()).is_err());
+    assert_eq!(
+        Configuration::new(values)?.enforcement_expiry_profiles(),
+        wanted
     );
     Ok(())
 }

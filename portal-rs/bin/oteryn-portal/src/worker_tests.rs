@@ -93,16 +93,24 @@ async fn postgres_confirmed_character_expiry_runs_with_qualified_restore() -> Te
             .connect_with(options.options([("search_path", schema)]))
             .await?;
         let mut registry = configured(pool.clone()).await?;
+        if std::env::var("PORTAL_GAME_ENFORCEMENT_ENABLED").as_deref() == Ok("false") {
+            assert!(!registry.schedules.contains_key(ENFORCEMENT_EXPIRY_JOB));
+            assert_eq!(registry.batch(&pool).await?, 0);
+            assert_eq!(outbox::counts(&pool).await?.pending, 1);
+            return Ok(());
+        }
         registry
             .schedules
             .retain(|kind, _| kind == ENFORCEMENT_EXPIRY_JOB);
         registry.schedule(&pool).await?;
-        assert_eq!(registry.batch(&pool).await?, 1);
-        let done: bool = query_scalar("SELECT state='done' FROM outbox WHERE kind=$1")
-            .bind(ENFORCEMENT_EXPIRY_JOB)
-            .fetch_one(&pool)
-            .await?;
-        assert!(done, "expiry job must complete");
+        let (jobs, scheduled): (i64, i64) =
+            outbox::query_as("SELECT count(*), count(schedule_slot) FROM outbox WHERE kind=$1")
+                .bind(ENFORCEMENT_EXPIRY_JOB)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(scheduled, 1);
+        assert_eq!(registry.batch(&pool).await? as i64, jobs);
+        assert_eq!(outbox::counts(&pool).await?.done, jobs);
         return Ok(());
     }
 
@@ -172,7 +180,14 @@ async fn postgres_confirmed_character_expiry_runs_with_qualified_restore() -> Te
             .await?;
     assert_eq!(armed, Some(expires));
 
-    for qualified in [false, true] {
+    db.enqueue(ENFORCEMENT_EXPIRY_JOB, "queued-before-disable", 1)
+        .await?;
+    for (enabled, qualified, expected) in [
+        ("false", true, 0),
+        ("true", false, 0),
+        ("true", true, 1),
+        ("true", true, 1),
+    ] {
         let mut child = std::process::Command::new(std::env::current_exe()?);
         child
             .args(["--exact", TEST, "--nocapture"])
@@ -180,13 +195,9 @@ async fn postgres_confirmed_character_expiry_runs_with_qualified_restore() -> Te
             .envs([
                 (SCHEMA, db.schema.as_str()),
                 ("OTERYN_ENV", "testing"),
-                ("OTERYN_INTERNAL_TLS_BIND", "127.0.0.1:0"),
-                ("OTERYN_INTERNAL_TLS_CERT_FILE", "test-cert.pem"),
-                ("OTERYN_INTERNAL_TLS_KEY_FILE", "test-key.pem"),
-                ("OTERYN_INTERNAL_TLS_CLIENT_CA_FILE", "test-ca.pem"),
                 ("PORTAL_GAME_RESTORE_NOTICE_ENABLED", "true"),
                 ("PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY", "oteryn-game"),
-                ("PORTAL_GAME_ENFORCEMENT_ENABLED", "true"),
+                ("PORTAL_GAME_ENFORCEMENT_ENABLED", enabled),
                 ("PORTAL_GAME_ENFORCEMENT_PROFILES", r#"["MUTE"]"#),
                 (enforcement::READER_IDENTITY, "reader.example.invalid"),
                 (enforcement::RESULTS_IDENTITY, "results.example.invalid"),
@@ -209,16 +220,17 @@ async fn postgres_confirmed_character_expiry_runs_with_qualified_restore() -> Te
             "SELECT (SELECT count(*) FROM support_enforcement_commands WHERE intent='EXPIRE'),
                     (SELECT count(*) FROM audit_log WHERE action='game.enforcement.expiry_requested')",
         ).fetch_one(&db.pool).await?;
-        let expected = i64::from(qualified);
         assert_eq!(
             effects,
             (expected, expected),
-            "restore identity qualified: {qualified}"
+            "enforcement enabled: {enabled}, restore identity qualified: {qualified}"
         );
-        query("DELETE FROM outbox WHERE kind=$1")
-            .bind(ENFORCEMENT_EXPIRY_JOB)
-            .execute(&db.pool)
-            .await?;
+        if enabled == "true" {
+            query("DELETE FROM outbox WHERE kind=$1")
+                .bind(ENFORCEMENT_EXPIRY_JOB)
+                .execute(&db.pool)
+                .await?;
+        }
     }
     db.close().await
 }
@@ -2829,17 +2841,13 @@ async fn token_retention_prunes_only_eligible_rows() -> TestResult {
     db.close().await
 }
 
-fn enforcement_test_exchange() -> [(&'static str, &'static str); 9] {
+fn enforcement_test_exchange() -> [(&'static str, &'static str); 5] {
     [
         ("OTERYN_ENV", "testing"),
         ("PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY", "oteryn:game:primary"),
         ("PORTAL_GAME_RESTORE_NOTICE_IDENTITY", "restore.fixture.test"),
         (enforcement::READER_IDENTITY, "reader.fixture.test"),
         (enforcement::RESULTS_IDENTITY, "results.fixture.test"),
-        ("OTERYN_INTERNAL_TLS_BIND", "127.0.0.1:0"),
-        ("OTERYN_INTERNAL_TLS_CERT_FILE", "fixture-cert.pem"),
-        ("OTERYN_INTERNAL_TLS_KEY_FILE", "fixture-key.pem"),
-        ("OTERYN_INTERNAL_TLS_CLIENT_CA_FILE", "fixture-ca.pem"),
     ]
 }
 
@@ -2853,13 +2861,18 @@ async fn configured_enforcement_maintenance_runs_due_work() -> TestResult {
 
     const TEST: &str = "worker::tests::configured_enforcement_maintenance_runs_due_work";
     if std::env::var_os("PORTAL_TEST_ENFORCEMENT_MAINTENANCE_CHILD").is_none() {
-        let output = std::process::Command::new(std::env::current_exe()?)
+        let mut child = std::process::Command::new(std::env::current_exe()?);
+        child
             .args(["--exact", TEST, "--nocapture"])
+            .env_clear()
             .env("PORTAL_TEST_ENFORCEMENT_MAINTENANCE_CHILD", "1")
             .env("PORTAL_GAME_ENFORCEMENT_ENABLED", "true")
             .env("PORTAL_GAME_ENFORCEMENT_PROFILES", r#"["MUTE"]"#)
-            .envs(enforcement_test_exchange())
-            .output()?;
+            .envs(enforcement_test_exchange());
+        if let Some(url) = std::env::var_os("PORTAL_TEST_DATABASE_URL") {
+            child.env("PORTAL_TEST_DATABASE_URL", url);
+        }
+        let output = child.output()?;
         assert!(
             output.status.success(),
             "{}",
@@ -3248,28 +3261,65 @@ async fn configured_typed_expiry_waits_for_restore_without_a_staff_listener() ->
 
 #[tokio::test]
 async fn worker_expires_confirmed_sanctions_after_restore() -> TestResult {
-    use oteryn_support::sanctions::enforcement::{Receipt, digest, ingest, record, reopen_in_tx};
+    use axum::{
+        Router,
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
+    };
+    use oteryn_characters::restore;
+    use oteryn_identity::export::{ExportConfig, stream_download};
+    use oteryn_internal_api::guard::{Identity, VerifiedClient};
+    use oteryn_support::sanctions::enforcement::{digest, record};
+    use tower::ServiceExt;
 
-    const TEST: &str =
-        "worker::tests::worker_expires_confirmed_sanctions_after_restore";
+    const TEST: &str = "worker::tests::worker_expires_confirmed_sanctions_after_restore";
     const CHILD: &str = "PORTAL_TEST_CHARACTER_EXPIRY_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe()?)
-            .args(["--exact", TEST, "--nocapture"])
-            .env(CHILD, "1")
-            .env("PORTAL_GAME_ENFORCEMENT_ENABLED", "true")
-            .env("PORTAL_GAME_ENFORCEMENT_PROFILES", r#"["MUTE"]"#)
-            .envs(enforcement_test_exchange())
-            .env("PORTAL_GAME_RESTORE_NOTICE_ENABLED", "true")
-            .output()?;
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return Ok(());
-    }
+    let (locale, profile) = match std::env::var(CHILD).as_deref() {
+        Ok("en") => ("en", Profile::Mute),
+        Ok("pl") => ("pl", Profile::Jail),
+        _ => {
+            let database = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+            for (locale, profiles) in [("en", r#"["MUTE"]"#), ("pl", r#"["JAIL"]"#)] {
+                let output = std::process::Command::new(std::env::current_exe()?)
+                    .args(["--exact", TEST, "--nocapture"])
+                    .env_clear()
+                    .env("PORTAL_TEST_DATABASE_URL", &database)
+                    .env(CHILD, locale)
+                    .env("PORTAL_GAME_ENFORCEMENT_ENABLED", "true")
+                    .env("PORTAL_GAME_ENFORCEMENT_PROFILES", profiles)
+                    .env("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION", "1")
+                    .envs(enforcement_test_exchange())
+                    .env("PORTAL_GAME_RESTORE_NOTICE_ENABLED", "true")
+                    .env("OTERYN_ADMIN_PANEL", "true")
+                    .env("OTERYN_ADMIN_CONSOLE", "true")
+                    .env("OTERYN_ADMIN_HOST", "staff.fixture.test")
+                    .env("OTERYN_MFA_KEY", "19".repeat(32))
+                    .env("OTERYN_NOTIFY_UNSUBSCRIBE_KEY", "ab".repeat(32))
+                    .env(
+                        "OTERYN_NOTIFY_UNSUBSCRIBE_URL",
+                        "https://portal.fixture.test/unsubscribe",
+                    )
+                    .env("OTERYN_LCFA_ENABLED", "true")
+                    .env("OTERYN_LCFA_SOURCE_AUTHORITY", "fixture")
+                    .env(
+                        "PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY",
+                        "oteryn:game:primary",
+                    )
+                    .env(
+                        crate::game_routes::CHARACTER_COMMAND_IDENTITIES,
+                        r#"{"characters.fixture.test":[]}"#,
+                    )
+                    .output()?;
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed;"),
+                    "{locale}: {stdout}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return Ok(());
+        }
+    };
 
     let db = Database::new()
         .await?
@@ -3281,9 +3331,10 @@ async fn worker_expires_confirmed_sanctions_after_restore() -> TestResult {
             .await?;
     let account = Uuid::now_v7();
     let mut tx = db.pool.begin().await?;
-    query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES($1,$2,'fixture','active','en')")
+    query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'fixture','active',$3,now())")
         .bind(account)
         .bind(format!("{account}@fixture.test"))
+        .bind(locale)
         .execute(&mut *tx)
         .await?;
     let mut commands = Vec::new();
@@ -3336,7 +3387,30 @@ async fn worker_expires_confirmed_sanctions_after_restore() -> TestResult {
     }
     tx.commit().await?;
 
-    let confirm = async |command: &Command, generation| -> TestResult {
+    let app = crate::game_routes::mount(
+        Router::new(),
+        db.pool.clone(),
+        oteryn_core::Environment::Testing,
+        crate::game_routes::Configuration::from_env()?,
+    )
+    .await;
+    let post = async |peer: &str,
+                      path: &str,
+                      body: String|
+           -> Result<_, Box<dyn std::error::Error>> {
+        let client = VerifiedClient::from_verified_tls13_http11(Identity::san(peer)?);
+        let app =
+            crate::internal_tls::scoped(app.clone(), Some(client), None, "127.0.0.1:9".parse()?);
+        let request = Request::post(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))?;
+        let response = app.oneshot(request).await?;
+        let status = response.status();
+        Ok((status, to_bytes(response.into_body(), 4096).await?))
+    };
+    let confirm = async |command: &Command,
+                         generation|
+           -> Result<StatusCode, Box<dyn std::error::Error>> {
         let bytes = format!(
             concat!(
                 r#"{{"schema":"oteryn.enforcement_result.v1","operation_id":"{}","sanction_stream_id":"{}","#,
@@ -3352,33 +3426,35 @@ async fn worker_expires_confirmed_sanctions_after_restore() -> TestResult {
             generation,
             due_at - 30_000,
         );
-        let receipt = Receipt::decode(&oteryn_internal_api::canonical::decode(
-            bytes.as_bytes(),
-            1024,
-            4,
-        )?)?;
-        ingest(&db.pool, &receipt, bytes.as_bytes()).await?;
-        Ok(())
+        Ok(
+            post("results.fixture.test", enforcement::RESULTS_PATH, bytes)
+                .await?
+                .0,
+        )
     };
     for command in &commands {
-        confirm(command, 1).await?;
+        assert_eq!(confirm(command, 1).await?, StatusCode::OK);
     }
 
     let event = Uuid::now_v7();
-    let mut tx = db.pool.begin().await?;
-    query("SELECT id FROM character_restore_locks WHERE id=1 FOR UPDATE")
-        .fetch_one(&mut *tx)
-        .await?;
-    query("INSERT INTO character_restore_notices
-           (restore_event_id,notice_json,new_recovery_generation) VALUES($1,$2,'00000000000000000002')")
-        .bind(event)
-        .bind(format!(
-            r#"{{"contract_version":1,"operation":"PublishGameRestoreNoticeV1","source_authority":"oteryn-game/restore","restore_event_id":"{event}","restored_generation":"1","new_recovery_generation":"2","restore_point":"1792757050","backup_label":"worker-test"}}"#
-        ))
-        .execute(&mut *tx)
-        .await?;
-    assert_eq!(reopen_in_tx(&mut tx, event, 1, 2).await?, 2);
-    tx.commit().await?;
+    let notice = format!(
+        r#"{{"contract_version":1,"operation":"PublishGameRestoreNoticeV1","source_authority":"oteryn:game:primary","restore_event_id":"{event}","restored_generation":"1","new_recovery_generation":"2","restore_point":"1792757050","backup_label":"worker-test"}}"#
+    );
+    let publish_notice = async |outstanding| -> TestResult {
+        let (status, body) = post("restore.fixture.test", restore::PATH, notice.clone()).await?;
+        assert_eq!(status, StatusCode::OK);
+        let result: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(result["reopened"], 2);
+        assert_eq!(result["outstanding"], outstanding);
+        let status = if outstanding == 0 {
+            "ACKNOWLEDGED"
+        } else {
+            "RECONCILING"
+        };
+        assert_eq!(result["status"], status);
+        Ok(())
+    };
+    publish_notice(2).await?;
 
     let registry = configured(db.pool.clone()).await?;
     let run_expiry = async |key| -> TestResult {
@@ -3397,12 +3473,102 @@ async fn worker_expires_confirmed_sanctions_after_restore() -> TestResult {
     run_expiry("awaiting-restored-receipts").await?;
     assert!(expired().await?.is_empty());
     for command in &commands {
-        confirm(command, 2).await?;
+        assert_eq!(confirm(command, 1).await?, StatusCode::CONFLICT);
+        assert_eq!(confirm(command, 2).await?, StatusCode::OK);
+        assert_eq!(confirm(command, 2).await?, StatusCode::OK);
     }
+    assert_eq!(
+        post("reader.fixture.test", restore::PATH, notice.clone())
+            .await?
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        post("restore.fixture.test", restore::PATH, "{}".into())
+            .await?
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    run_expiry("awaiting-restore-acknowledgement").await?;
+    assert!(expired().await?.is_empty());
+
+    publish_notice(0).await?;
+    assert!(query_scalar::<_, bool>(
+        "SELECT acknowledged_at IS NOT NULL FROM character_restore_notices WHERE restore_event_id=$1",
+    )
+    .bind(event)
+    .fetch_one(&db.pool)
+    .await?);
     run_expiry("confirmed-after-restore").await?;
+    publish_notice(0).await?;
     run_expiry("retry-after-expiry").await?;
-    assert_eq!(outbox::counts(&db.pool).await?.done, 3);
-    assert_eq!(expired().await?, [(commands[0].sanction_stream_id, 1)]);
+    assert_eq!(outbox::counts(&db.pool).await?.done, 4);
+    let selected = commands
+        .iter()
+        .find(|command| command.profile == profile)
+        .ok_or("missing selected profile")?;
+    assert_eq!(expired().await?, [(selected.sanction_stream_id, 1)]);
+    let (status, body) = post(
+        "reader.fixture.test",
+        enforcement::STREAM_PATH,
+        r#"{"schema":"oteryn.enforcement_command_stream_request.v1","after":"v1:2","limit":1}"#
+            .into(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let stream: serde_json::Value = serde_json::from_slice(&body)?;
+    let command = &stream["items"][0];
+    assert_eq!(command["intent"], "EXPIRE");
+    assert_eq!(
+        command["sanction_stream_id"],
+        selected.sanction_stream_id.to_string()
+    );
+    let operation = &command["operation_id"];
+    let (status, body) = post(
+        "reader.fixture.test",
+        enforcement::COMMAND_PATH,
+        format!(r#"{{"schema":"oteryn.enforcement_command_read_request.v1","operation_id":{operation}}}"#),
+    ).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body)?,
+        *command
+    );
+    let (status, body) = post(
+        "reader.fixture.test",
+        enforcement::RECONCILE_PATH,
+        r#"{"schema":"oteryn.enforcement_reconcile_request.v1","after":"v1:2","limit":1}"#.into(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let reconcile: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(reconcile["items"][0]["operation_id"], *operation);
+    assert_eq!(reconcile["items"][0]["state"], "PENDING");
+
+    let (_, cookie) = crate::test_staff::proof_with_cookie(&db.pool, account).await?;
+    assert_staff_expiry_views(&db.pool, locale, selected, operation, &cookie).await?;
+    let (_, session) = cookie.split_once('=').ok_or("missing session token")?;
+    let export = ExportConfig { enabled: true };
+    assert_eq!(
+        stream_download(&db.pool, &export, session).await.err(),
+        Some(StatusCode::FORBIDDEN)
+    );
+    crate::test_staff::recent_password(&db.pool, &cookie).await?;
+    let body = stream_download(&db.pool, &export, session)
+        .await
+        .map_err(|status| format!("account export returned {status}"))?;
+    let exported: serde_json::Value = serde_json::from_slice(&to_bytes(body, 128 * 1024).await?)?;
+    let exported_commands = exported["support_enforcement_commands"]
+        .as_array()
+        .ok_or("missing enforcement commands in account export")?;
+    assert_eq!(
+        exported_commands
+            .iter()
+            .filter(|row| row["intent"] == "EXPIRE")
+            .map(|row| &row["operation_id"])
+            .collect::<Vec<_>>(),
+        [operation]
+    );
     assert!(
         query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT 1 FROM support_enforcement_commands c
@@ -3410,11 +3576,131 @@ async fn worker_expires_confirmed_sanctions_after_restore() -> TestResult {
              WHERE c.sanction_stream_id=$1 AND c.intent='EXPIRE' AND a.actor IS NULL
                AND a.action='game.enforcement.expiry_requested' AND a.target=$1::uuid::text)",
         )
-        .bind(commands[0].sanction_stream_id)
+        .bind(selected.sanction_stream_id)
         .fetch_one(&db.pool)
         .await?
     );
     db.close().await
+}
+
+async fn assert_staff_expiry_views(
+    pool: &PgPool,
+    locale: &str,
+    selected: &Command,
+    operation: &serde_json::Value,
+    player_cookie: &str,
+) -> TestResult {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
+    };
+    use tower::ServiceExt;
+
+    let staff = Uuid::now_v7();
+    query(
+        "INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at)
+           VALUES($1,'expiry-staff@fixture.test','fixture','active',$2,now())",
+    )
+    .bind(staff)
+    .bind(locale)
+    .execute(pool)
+    .await?;
+    query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_viewer'")
+        .bind(staff)
+        .execute(pool)
+        .await?;
+    let (_, staff_cookie) = crate::test_staff::proof_with_cookie(pool, staff).await?;
+    let now: i64 = query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+        .fetch_one(pool)
+        .await?;
+    query(
+        "UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',
+                 source_authority='fixture',complete_through=$1,observed_at=$1 WHERE id=1",
+    )
+    .bind(now)
+    .execute(pool)
+    .await?;
+    query(
+        "INSERT INTO account_character_snapshots(account_id,source_authority,
+                 projection_epoch,projection_revision,source_observed_at,content_digest)
+                 VALUES($1,'fixture','1','1',$2,decode(repeat('00',32),'hex'))",
+    )
+    .bind(selected.account_id)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    query(
+        "INSERT INTO account_characters(account_id,character_id,world_id,name,availability)
+           VALUES($1,$2,uuidv7(),'Expiry Fixture','AVAILABLE')",
+    )
+    .bind(selected.account_id)
+    .bind(selected.character_id)
+    .execute(pool)
+    .await?;
+
+    let profiles = Profiles::parse(Some(r#"["MUTE","JAIL"]"#))?;
+    let app = enforcement::configured_browser(pool.clone(), profiles)?;
+    let request = |path: &str, cookie: &str| {
+        Request::get(path)
+            .header(header::HOST, "staff.fixture.test")
+            .header(header::ACCEPT_LANGUAGE, locale)
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+    };
+    let dossier = format!(
+        "/admin/console/enforcement?lang={locale}&character={}",
+        selected.character_id
+    );
+    let response = app.clone().oneshot(request(&dossier, player_cookie)?).await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = app.oneshot(request(&dossier, &staff_cookie)?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 64 * 1024).await?.to_vec())?;
+    assert!(html.contains(&format!("data-operation={operation}")));
+    let expiry_pending = match locale {
+        "pl" => "Potwierdzenie wygaśnięcia przez grę jest w toku.",
+        _ => "Expiry is awaiting Game confirmation.",
+    };
+    assert!(html.contains(expiry_pending));
+    assert!(
+        !html.contains("data-action="),
+        "read-only role offered a mutation"
+    );
+
+    let app = crate::support_routes(pool.clone(), "https://portal.fixture.test", profiles)?;
+    let detail = format!("/admin/moderation/enforcement/{}", selected.sanction_stream_id);
+    let response = app.clone().oneshot(request(&detail, &staff_cookie)?).await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='moderator'")
+        .bind(staff)
+        .execute(pool)
+        .await?;
+    let list = "/admin/moderation/enforcement";
+    let response = app.clone().oneshot(request(list, &staff_cookie)?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 64 * 1024).await?.to_vec())?;
+    assert!(html.contains(&format!(r#"href="{detail}""#)));
+    assert!(html.contains("#game-sanction"));
+    let unavailable = crate::support_routes(
+        pool.clone(),
+        "https://portal.fixture.test",
+        Profiles::default(),
+    )?;
+    let response = unavailable.oneshot(request(list, &staff_cookie)?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 64 * 1024).await?.to_vec())?;
+    assert!(html.contains(&format!(r#"href="{detail}""#)));
+    assert!(!html.contains("#game-sanction"));
+
+    let response = app.oneshot(request(&detail, &staff_cookie)?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 64 * 1024).await?.to_vec())?;
+    let pending = match locale {
+        "pl" => "Oczekiwanie na potwierdzenie z gry",
+        _ => "Awaiting Game confirmation",
+    };
+    assert!(html.contains(pending));
+    Ok(())
 }
 
 #[tokio::test]

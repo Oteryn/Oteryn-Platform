@@ -1103,12 +1103,11 @@ impl Configuration {
                 ))
     }
 
-    /// Confirmed timers can publish when the internal exchange can carry their results.
-    pub fn enforcement_expiry_profiles(
-        &self,
-    ) -> Result<enforcement::Profiles, Box<dyn std::error::Error>> {
+    /// Expiry publishes through the database. The qualified exchange may run
+    /// in a separate serve process that owns the internal TLS listener.
+    pub fn enforcement_expiry_profiles(&self) -> enforcement::Profiles {
         let Ok(bindings) = &self.registry else {
-            return Ok(enforcement::Profiles::default());
+            return enforcement::Profiles::default();
         };
         let get = |key: &str| self.values.get(key).cloned();
         let enforcement = enforcement::Settings::from_lookup(get);
@@ -1120,10 +1119,10 @@ impl Configuration {
         );
         let available = enforcement_exchange_configured(enforcement, bindings)
             && (!restore.enabled || restore_notice_qualified(&restore, bindings));
-        if available && crate::internal_tls::Config::from_lookup(get)?.is_some() {
-            Ok(enforcement.profiles)
+        if available {
+            enforcement.profiles
         } else {
-            Ok(enforcement::Profiles::default())
+            enforcement::Profiles::default()
         }
     }
 }
