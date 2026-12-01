@@ -58,4 +58,3 @@ SELECT 'dispute', d.dispute_id, d.minor_units, d.currency, d.capture_id, d.statu
               AND r.provider = 'stripe' AND NOT r.partial)
        ) END
 FROM disputes d
-LIMIT $8

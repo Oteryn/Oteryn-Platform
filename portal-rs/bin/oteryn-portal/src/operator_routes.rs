@@ -101,7 +101,13 @@ pub(crate) fn mount_configured(
             PUZZLE_PERMISSION,
         )
     });
-    mount(app, pool, puzzles, None, lookup)
+    let fixed_sets = enabled("OTERYN_COLLECTION_SETS_ENABLED")
+        .then(|| {
+            oteryn_minigames::collection_pvp::fixed_sets::configured_operator_routes(pool.clone())
+        })
+        .flatten()
+        .map(|routes| (routes, Permission::ActivateStoreCatalog));
+    mount(app, pool, puzzles, fixed_sets, lookup)
 }
 
 /// Each contribution supplies its staff-only routes and required permission.

@@ -139,7 +139,7 @@ impl TopUps for PaymentTopUps {
             };
             let mut intent = self
                 .payments
-                .intent(id)
+                .checkout_status(id, account)
                 .await
                 .map_err(|_| Error::Unavailable)?;
             if intent.account_id != account {
@@ -181,7 +181,7 @@ impl TopUps for PaymentTopUps {
                     let outcome = self.payments.webhook(&body, &signature).await;
                     intent = self
                         .payments
-                        .intent(id)
+                        .checkout_status(id, account)
                         .await
                         .map_err(|_| Error::Unavailable)?;
                     if outcome.is_err()
@@ -382,6 +382,8 @@ fn router_for(pool: PgPool, testing: bool, enabled: bool) -> axum::Router {
     // in testing. Production has no route, key or real-provider integration.
     if testing
         && enabled
+        && std::env::var("OTERYN_PAYMENTS_ENABLED").as_deref() == Ok("true")
+        && std::env::var("OTERYN_WALLET_ENABLED").as_deref() == Ok("true")
         && let Ok(key) = std::env::var("OTERYN_SHOP_TEST_PAYMENT_KEY")
         && let Ok(provider) = TestProvider::new(key.as_bytes())
     {

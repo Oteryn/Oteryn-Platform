@@ -963,6 +963,30 @@ mod browser_configuration_tests {
                 .is_some_and(|at| at > configuration)
         );
     }
+
+    #[test]
+    fn serve_mounts_both_staff_publication_routes_under_their_permissions()
+    -> Result<(), &'static str> {
+        let (_, serve) = include_str!("main.rs")
+            .split_once("async fn run(role: Role)")
+            .ok_or("missing serve composition")?;
+        let (serve, _) = serve
+            .split_once("\ntype ListenerCompletion")
+            .ok_or("missing listener boundary")?;
+        assert!(serve.contains("operator_routes::mount_configured(app, db.clone(),"));
+        let routes = include_str!("operator_routes.rs");
+        for (factory, permission) in [
+            ("puzzles::publication_router", "Permission::PublishWiki"),
+            (
+                "fixed_sets::configured_operator_routes",
+                "Permission::ActivateStoreCatalog",
+            ),
+        ] {
+            assert!(routes.contains(factory));
+            assert!(routes.contains(permission));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

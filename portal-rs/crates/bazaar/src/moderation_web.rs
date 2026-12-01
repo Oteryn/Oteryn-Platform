@@ -81,8 +81,10 @@ pub(crate) fn configured_router_from(
         PendingIntegration,
         Flags {
             enabled,
-            public_profiles: lookup("OTERYN_BAZAAR_PROFILES").as_deref() == Some("true"),
-            promotions: lookup("OTERYN_BAZAAR_PROMOTIONS").as_deref() == Some("true"),
+            // This runtime qualifies listing visibility for reports. Seller
+            // projections and the promotion ledger are still unavailable.
+            public_profiles: false,
+            promotions: false,
         },
     )
 }
@@ -96,25 +98,28 @@ pub fn router<A: Accounts + 'static, V: PublicViews + 'static, L: PromotionLedge
     if !flags.enabled {
         return Router::new();
     }
-    Router::new()
-        .route("/{lang}/bazaar/sellers/{seller}", get(seller::<A, V, L>))
-        .route(
-            "/{lang}/account/bazaar/{listing}/report",
-            get(report_form::<A, V, L>).post(report::<A, V, L>),
-        )
-        .route(
+    let mut app = Router::new().route(
+        "/{lang}/account/bazaar/{listing}/report",
+        get(report_form::<A, V, L>).post(report::<A, V, L>),
+    );
+    if flags.public_profiles {
+        app = app.route("/{lang}/bazaar/sellers/{seller}", get(seller::<A, V, L>));
+    }
+    if flags.promotions {
+        app = app.route(
             "/{lang}/account/bazaar/{listing}/promote",
             get(promotion_form::<A, V, L>).post(promote::<A, V, L>),
-        )
-        .route_layer(middleware::from_fn_with_state(
-            SessionLayer::new(pool.clone()),
-            oteryn_web::session::middleware,
-        ))
-        .layer(axum::extract::DefaultBodyLimit::max(8192))
-        .layer(middleware::from_fn(no_store))
-        .with_state(Arc::new(Moderation::new(
-            pool, accounts, views, ledger, flags,
-        )))
+        );
+    }
+    app.route_layer(middleware::from_fn_with_state(
+        SessionLayer::new(pool.clone()),
+        oteryn_web::session::middleware,
+    ))
+    .layer(axum::extract::DefaultBodyLimit::max(8192))
+    .layer(middleware::from_fn(no_store))
+    .with_state(Arc::new(Moderation::new(
+        pool, accounts, views, ledger, flags,
+    )))
 }
 async fn no_store(req: axum::extract::Request, next: middleware::Next) -> Response {
     let mut response = next.run(req).await;
@@ -319,4 +324,34 @@ mod tests {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn configured_bazaar_surfaces_require_qualified_adapters()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
+    let app = configured_router_from(pool, None, &|_| Some("true".into()));
+    let id = Uuid::now_v7();
+    for (method, path) in [
+        ("GET", format!("/en/account/bazaar/{id}/report")),
+        ("POST", format!("/pl/account/bazaar/{id}/report")),
+        ("GET", format!("/pl/account/bazaar/{id}/promote")),
+        ("GET", format!("/en/bazaar/sellers/{id}")),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    Ok(())
 }

@@ -321,20 +321,37 @@ impl Delivery {
         sqlx::query("SELECT pg_advisory_xact_lock(29,1)")
             .execute(&mut **tx)
             .await?;
-        let ambiguous: bool = sqlx::query_scalar(
+        let restored = restored.to_string();
+        let world = self
+            .settings
+            .selected_v2()
+            .map(|capability| capability.delivery_world())
+            .transpose()?;
+        let invalid_history: bool = sqlx::query_scalar(
             "SELECT EXISTS (
                 SELECT 1 FROM store_operations o
                 LEFT JOIN store_receipts r ON r.operation_id=o.operation_id AND r.superseded_by_restore_event_id IS NULL
                 WHERE (o.state IN ('COMMITTED','REJECTED')) IS DISTINCT FROM (r.receipt_id IS NOT NULL)
                    OR (r.receipt_id IS NOT NULL AND o.state<>r.outcome)
+                   OR ((r.recovery_generation >= $1::text::numeric OR o.state='REOPENED')
+                       AND (o.issuer_authority<>$2 OR NOT (
+                           o.wire_version=1 OR (o.wire_version=2 AND EXISTS (
+                               SELECT FROM store_fulfilment_units u
+                               JOIN store_order_lines l USING(line_id)
+                               JOIN store_orders s USING(order_id)
+                               WHERE u.entitlement_id=o.entitlement_id AND s.world_id=$3
+                           ))
+                       )))
             )",
         )
+        .bind(&restored)
+        .bind(ISSUER)
+        .bind(world)
         .fetch_one(&mut **tx)
         .await?;
-        if ambiguous {
+        if invalid_history {
             return Err(Error::Unavailable);
         }
-        let restored = restored.to_string();
         let generation = generation.to_string();
         let mut cursor = None;
         let mut reopened = 0;
