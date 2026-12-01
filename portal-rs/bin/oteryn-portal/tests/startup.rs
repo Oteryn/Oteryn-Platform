@@ -3,7 +3,8 @@
 //! modules only shows up as a panic here, not in per-crate tests.
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
+use std::path::Path;
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 struct Server(Child);
@@ -78,27 +79,86 @@ fn serve_starts_and_answers_health_and_legacy_redirects() -> Result<(), Box<dyn 
     Ok(())
 }
 
+fn check_image(directory: impl AsRef<Path>, oracle: bool) -> std::io::Result<Output> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_oteryn-portal"));
+    command
+        .env_clear()
+        .env("OTERYN_STATIC_DIR", directory.as_ref())
+        .arg("check-image");
+    if oracle {
+        command.env("OTERYN_ORACLE_DEPLOY_IMAGE", "1");
+    }
+    command.output()
+}
+
 #[test]
 fn oracle_candidate_accepts_predecessor_image_check() -> Result<(), Box<dyn std::error::Error>> {
-    let check = |directory: &str, oracle: bool| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_oteryn-portal"));
-        command
-            .env_clear()
-            .env("OTERYN_STATIC_DIR", directory)
-            .arg("check-image");
-        if oracle {
-            command.env("OTERYN_ORACLE_DEPLOY_IMAGE", "1");
-        }
-        command.output()
-    };
     let static_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../static");
-    assert!(check(static_dir, true)?.status.success());
-    assert!(check(static_dir, false)?.status.success());
+    assert!(check_image(static_dir, true)?.status.success());
+    assert!(check_image(static_dir, false)?.status.success());
     assert!(
-        !check(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"), true)?
+        !check_image(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"), true)?
             .status
             .success()
     );
+    Ok(())
+}
+
+#[test]
+fn oracle_candidate_refuses_missing_or_non_file_stylesheet() -> std::io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let stylesheet = directory.path().join("css/tokens.css");
+    std::fs::create_dir(directory.path().join("css"))?;
+    let assert_refused = || -> std::io::Result<()> {
+        let output = check_image(directory.path(), true)?;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("tokens.css"));
+        Ok(())
+    };
+    assert_refused()?;
+    std::fs::create_dir(&stylesheet)?;
+    assert_refused()
+}
+
+#[cfg(unix)]
+#[test]
+fn oracle_candidate_checks_stylesheet_access_as_runtime_user() -> std::io::Result<()> {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::create_dir(root.join("css"))?;
+    fs::create_dir(root.join("thais"))?;
+    for asset in [
+        "css/tokens.css",
+        "css/components.css",
+        "css/home.css",
+        "thais/shell.css",
+        "thais/interior.css",
+        "thais/home.css",
+    ] {
+        fs::write(root.join(asset), b":root {}")?;
+    }
+    assert!(check_image(root, true)?.status.success());
+
+    let stylesheet = root.join("css/tokens.css");
+    for (path, restricted_mode) in [(stylesheet.as_path(), 0o000), (root, 0o600)] {
+        let permissions = fs::metadata(path)?.permissions();
+        fs::set_permissions(path, Permissions::from_mode(restricted_mode))?;
+        let access = fs::File::open(&stylesheet);
+        let output = check_image(root, true);
+        fs::set_permissions(path, permissions)?;
+
+        // A privileged test process can legitimately bypass these mode bits.
+        let output = output?;
+        assert_eq!(output.status.success(), access.is_ok(), "{path:?}");
+        if let Err(error) = access {
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(String::from_utf8_lossy(&output.stderr).contains("tokens.css"));
+        }
+    }
     Ok(())
 }
 

@@ -1,6 +1,13 @@
 //! Oteryn portal binary with server roles and one-off operator commands.
 
-use std::{collections::HashMap, ffi::OsString, fs::File, io::Read, process::ExitCode};
+use std::{
+    collections::HashMap,
+    ffi::OsString,
+    fs::{self, File},
+    io::{self, Read},
+    path::Path,
+    process::ExitCode,
+};
 
 use oteryn_content::pages::{LegalEdition, legal, publish_legal_edition};
 use oteryn_core::Config;
@@ -43,6 +50,47 @@ fn legal_install_requires_an_explicit_disposable_profile() {
     }
 }
 
+fn check_image(directory: &Path) -> ExitCode {
+    if !directory.is_dir() {
+        eprintln!(
+            "image check failed: {} is not a static directory",
+            directory.display()
+        );
+        return ExitCode::FAILURE;
+    }
+
+    // The shared chrome and portal home use these packaged stylesheets.
+    for stylesheet in [
+        "css/tokens.css",
+        "css/components.css",
+        "css/home.css",
+        "thais/shell.css",
+        "thais/interior.css",
+        "thais/home.css",
+    ] {
+        let path = directory.join(stylesheet);
+        let result = fs::metadata(&path).and_then(|metadata| {
+            if !metadata.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "expected a regular file",
+                ));
+            }
+            fs::read(&path).map(|_| ())
+        });
+        if let Err(error) = result {
+            eprintln!("image check failed: {}: {error}", path.display());
+            return ExitCode::FAILURE;
+        }
+    }
+
+    println!(
+        "oteryn-portal {}: serve worker migrate gateway",
+        env!("CARGO_PKG_VERSION")
+    );
+    ExitCode::SUCCESS
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let arg = std::env::args().nth(1);
@@ -58,15 +106,7 @@ async fn main() -> ExitCode {
     }
     if arg.as_deref() == Some("check-image") {
         let directory = std::env::var("OTERYN_STATIC_DIR").unwrap_or_else(|_| "/app/static".into());
-        return if std::fs::metadata(directory).is_ok_and(|metadata| metadata.is_dir()) {
-            println!(
-                "oteryn-portal {}: serve worker migrate gateway",
-                env!("CARGO_PKG_VERSION")
-            );
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        };
+        return check_image(Path::new(&directory));
     }
     // Seed commands print one JSON object on stdout, so they run before logging starts.
     if std::env::args().nth(1).as_deref() == Some("seed") {
