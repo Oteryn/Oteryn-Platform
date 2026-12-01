@@ -573,38 +573,47 @@ async fn landing_exposes_the_signed_out_state_even_with_the_feed_disabled() {
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy("postgres://localhost/unused")
         .expect("lazy pool");
-    let chrome = oteryn_ui::Chrome {
-        login_mounted: true,
-        ..Default::default()
-    };
-    let response = web::router(
-        pool,
-        false,
-        Arc::new(Source {
-            owner: Uuid::now_v7(),
-            character: Uuid::now_v7(),
-            observed: 1000,
-            world_observed: 1000,
-        }),
-    )
-    .layer(axum::Extension(chrome))
-    .oneshot(
-        Request::builder()
-            .uri("/en/atlas/bestiary")
-            .body(Body::empty())
-            .expect("request"),
-    )
-    .await
-    .expect("landing");
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        response.headers()[header::CACHE_CONTROL],
-        "private, no-store"
-    );
-    let body = to_bytes(response.into_body(), 100_000).await.expect("body");
-    let html = std::str::from_utf8(&body).expect("html");
-    assert!(html.contains("href=\"/en/login\""));
-    assert!(html.contains("href=\"/en/wiki/places\""));
+    for places_enabled in [false, true] {
+        let mut registry = oteryn_ui::Registry::default();
+        registry.login = true;
+        registry.section(
+            places_enabled,
+            "wiki-places",
+            "shell-wiki-places",
+            "wiki/places",
+            oteryn_ui::Group::World,
+            false,
+        );
+        let chrome = registry.chrome("en", "/en/atlas/bestiary", oteryn_ui::Account::Anonymous);
+        let response = web::router(
+            pool.clone(),
+            false,
+            Arc::new(Source {
+                owner: Uuid::now_v7(),
+                character: Uuid::now_v7(),
+                observed: 1000,
+                world_observed: 1000,
+            }),
+        )
+        .layer(axum::Extension(chrome))
+        .oneshot(
+            Request::builder()
+                .uri("/en/atlas/bestiary")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("landing");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "private, no-store"
+        );
+        let body = to_bytes(response.into_body(), 100_000).await.expect("body");
+        let html = std::str::from_utf8(&body).expect("html");
+        assert!(html.contains("href=\"/en/login\""));
+        assert_eq!(html.contains("href=\"/en/wiki/places\""), places_enabled);
+    }
 }
 
 #[tokio::test]

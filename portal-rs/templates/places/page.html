@@ -11,6 +11,7 @@
 <body class="op-theme">
 <main id="main" class="op-stack wiki-places">
   <h1>{{ self.t("title")? }}</h1>
+  {% if enabled %}
   <form class="op-panel op-stack" method="get">
     <label class="op-field">{{ self.t("purpose")? }}
       <select class="op-input" name="purpose">
@@ -35,6 +36,7 @@
     </label>
     <button class="op-button" type="submit">{{ self.t("filter")? }}</button>
   </form>
+  {% endif %}
   {% if let Some(key) = state %}
   <p role="status">{{ self.t(key)? }}</p>
   {% endif %}
@@ -60,8 +62,10 @@
     </dl>
   </article>
   {% endfor %}
+  {% if enabled %}
   <p><a href="/{{ locale }}/atlas/bestiary">{{ self.t("my-bestiary")? }}</a></p>
   <p>{{ self.t("reports")? }}</p>
+  {% endif %}
 </main>
 </body>
 </html>

@@ -40,8 +40,9 @@ Targets use the default Polish locale. Unknown paths return 404. Only page, q, w
 | /online | /pl/online |
 | /servers | /pl/worlds |
 | /getting-started | /pl/start |
-| /wiki/{slug} | /pl/wiki/articles/{slug} |
 | /wiki/items/{slug} | /pl/wiki/items/{slug} |
 | /wiki/creatures/{slug} | /pl/wiki/creatures/{slug} |
+
+`/wiki/{slug}` is handled by Wiki. It redirects only when the slug belongs to a currently published translation.
 
 SEO configuration uses OTERYN_PUBLIC_ORIGIN and OTERYN_ENV=production. Nonproduction disallows all crawlers. Modules register published pages through Seo::register before router composition; the binary registers the home page; content modules supply further published URLs.
