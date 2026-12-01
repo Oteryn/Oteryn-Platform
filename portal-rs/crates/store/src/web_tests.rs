@@ -440,6 +440,7 @@ impl Access for Target {
         Box::pin(async { Ok(true) })
     }
 }
+const PREMIUM_CATALOG: &[u8] = br#"{"contract_version":1,"offers":[{"offer_key":"premium-time","currency":"COINS","unit_price":"25","max_quantity":1,"purchasable":true,"units":[{"product_id":"oteryn.premium_time","product_version":"1","unit_kind":"PREMIUM_TIME","grant_key":"premium_time","grant_revision":"1","quantity":5}]}]}"#;
 const CATALOG: &[u8] = br#"{"contract_version":1,"offers":[{"offer_key":"potion-pack-10","currency":"COINS","unit_price":"250","max_quantity":10,"purchasable":true,"units":[{"product_id":"oteryn.store.item_grant","product_version":"2","unit_kind":"ITEM","grant_key":"item:great_health_potion","grant_revision":"12","quantity":10}]}]}"#;
 async fn catalog(
     domain: &Domain<Policy, Policy, Policy>,
@@ -495,8 +496,10 @@ async fn configured_purchase(case: CheckoutCase) -> TestResult {
     .execute(&db.pool)
     .await?;
     let domain = domain(db.pool.clone());
-    let premium = br#"{"contract_version":1,"offers":[{"offer_key":"premium-time","currency":"COINS","unit_price":"25","max_quantity":1,"purchasable":true,"units":[{"product_id":"oteryn.premium_time","product_version":"1","unit_kind":"PREMIUM_TIME","grant_key":"premium_time","grant_revision":"1","quantity":5}]}]}"#;
-    let revision = domain.catalog.import(premium, buyer, &Policy).await?;
+    let revision = domain
+        .catalog
+        .import(PREMIUM_CATALOG, buyer, &Policy)
+        .await?;
     domain.catalog.activate(&revision, buyer, &Policy).await?;
     domain
         .wallet
@@ -1309,7 +1312,7 @@ async fn postgres_offer_filter_renders_matching_results_and_validation() -> Test
         return Ok(());
     };
     let d = domain(db.pool.clone());
-    let data = std::str::from_utf8(CATALOG)?.replace("ITEM", "PREMIUM_TIME");
+    let data = std::str::from_utf8(PREMIUM_CATALOG)?.replace("premium-time", "potion-pack-10");
     let actor = Uuid::now_v7();
     let revision = d.catalog.import(data.as_bytes(), actor, &Policy).await?;
     d.catalog.activate(&revision, actor, &Policy).await?;
@@ -1356,8 +1359,11 @@ fn offer_filter_normalizes_keys_and_rejects_bad_queries() {
     let unavailable = &catalogue.offers()[0];
     assert!(!OfferQuery::parse("").unwrap().matches(unavailable));
 
-    let mut available = unavailable.clone();
-    available.units[0].unit_kind = "PREMIUM_TIME".into();
+    let mut available = crate::catalog::Catalog::parse(PREMIUM_CATALOG)
+        .unwrap()
+        .offers()[0]
+        .clone();
+    available.offer_key = unavailable.offer_key.clone();
     for raw in ["", "q=", "q=+PACK-10+", "q=potion-pack-10", "q=-pack"] {
         assert!(OfferQuery::parse(raw).unwrap().matches(&available), "{raw}");
     }

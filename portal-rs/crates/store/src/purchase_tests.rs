@@ -25,6 +25,7 @@ const ACCOUNT: &str = "0192b6a0-4c00-7000-8000-000000000101";
 const PEER: &str = "store-test-peer";
 const SOURCE: &str = "oteryn-game/store-consumer";
 const PRICE_LIST: &str = r#"{"contract_version":1,"offers":[{"offer_key":"potion-pack-10","currency":"COINS","unit_price":"250","max_quantity":10,"purchasable":true,"units":[{"product_id":"oteryn.store.item_grant","product_version":"2","unit_kind":"ITEM","grant_key":"item:great_health_potion","grant_revision":"12","quantity":10}]}]}"#;
+const PREMIUM_CATALOG: &[u8] = br#"{"contract_version":1,"offers":[{"offer_key":"premium-30d","currency":"COINS","unit_price":"250","max_quantity":13,"purchasable":true,"units":[{"product_id":"oteryn.premium_time","product_version":"1","unit_kind":"PREMIUM_TIME","grant_key":"premium_time","grant_revision":"1","quantity":30}]}]}"#;
 fn settings() -> Settings {
     Settings {
         purchase_enabled: true,
@@ -1456,7 +1457,9 @@ async fn db_offer_bounds_and_unit_flags_follow_first_refusal_order() {
             vec!["PREMIUM_TIME"],
         ),
         (
-            PRICE_LIST.replace("ITEM", "PREMIUM_TIME"),
+            std::str::from_utf8(PREMIUM_CATALOG)
+                .unwrap()
+                .replace("premium-30d", "potion-pack-10"),
             "250",
             1,
             "PURCHASE_DISABLED",
@@ -2445,13 +2448,99 @@ async fn package_credit_and_provider_reversal_history() {
 }
 
 #[tokio::test]
+async fn r3_store_refuses_invalid_premium_tuples_at_import_and_checkout() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::new().await.expect("PostgreSQL required");
+    let account = uuid(ACCOUNT).unwrap();
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES($1,'premium@example.invalid','test','active','en')")
+        .bind(account).execute(&db.pool).await.unwrap();
+    db.fund(ACCOUNT, 1000).await;
+    let catalog = CatalogStore::new(db.pool.clone(), CatalogFlags { enabled: true });
+    let valid = catalog
+        .import(PREMIUM_CATALOG, account, &TestAccounts)
+        .await
+        .unwrap();
+    let mut settings = settings();
+    settings.enabled_unit_kinds = vec!["PREMIUM_TIME".into()];
+    let service = db.service(settings);
+    let mut bad_offer = Catalog::parse(PREMIUM_CATALOG).unwrap().offers()[0].clone();
+    bad_offer.units[0].product_version = "2".into();
+    let bad_bytes = format!(
+        r#"{{"contract_version":1,"offers":[{}]}}"#,
+        serde_json::to_string(&bad_offer).unwrap()
+    );
+    let bad_revision = format!("{:x}", Sha256::digest(bad_bytes.as_bytes()));
+    // Simulate an immutable revision imported before tuple validation existed.
+    sqlx::query("INSERT INTO store_price_list_imports (catalog_revision,canonical_bytes,imported_by) VALUES ($1,$2,$3)")
+        .bind(&bad_revision).bind(bad_bytes.as_bytes()).bind(account).execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO store_offers (catalog_revision,offer_key,currency,unit_price,max_quantity,purchasable,canonical_bytes)
+        VALUES ($1,'premium-30d','COINS',250,13,true,$2)")
+        .bind(&bad_revision).bind(serde_json::to_vec(&bad_offer).unwrap()).execute(&db.pool).await.unwrap();
+    catalog
+        .activate(&bad_revision, account, &TestAccounts)
+        .await
+        .unwrap();
+    let raw = unique(&change(
+        &request(&bad_revision),
+        "offer_key",
+        text("premium-30d"),
+    ));
+    let answer = service.purchase(&raw).await.unwrap();
+    assert_eq!(string(&value(&answer), "result"), "OFFER_UNAVAILABLE");
+    assert_eq!(db.wallet().balance(account).await.unwrap().available, 1000);
+    assert_eq!(db.count("store_orders").await, 0);
+    assert_eq!(db.count("store_operations").await, 0);
+    assert_eq!(db.count("premium_ledger").await, 0);
+    let active = catalog.active().await.unwrap().unwrap();
+    assert_eq!(active.revision(), bad_revision);
+    assert!(!active.offers()[0].available());
+
+    let good_bytes = std::str::from_utf8(PREMIUM_CATALOG).unwrap();
+    for (from, to) in [
+        (
+            r#""product_id":"oteryn.premium_time""#,
+            r#""product_id":"oteryn.premium_other""#,
+        ),
+        (r#""product_version":"1""#, r#""product_version":"2""#),
+        (
+            r#""grant_key":"premium_time""#,
+            r#""grant_key":"premium_other""#,
+        ),
+        (r#""grant_revision":"1""#, r#""grant_revision":"2""#),
+    ] {
+        let bytes = good_bytes.replace(from, to);
+        assert!(
+            matches!(
+                catalog
+                    .import(bytes.as_bytes(), account, &TestAccounts)
+                    .await,
+                Err(CatalogError::InvalidDocument)
+            ),
+            "{to}"
+        );
+    }
+
+    catalog
+        .activate(&valid, account, &TestAccounts)
+        .await
+        .unwrap();
+    let raw = unique(&change(&request(&valid), "offer_key", text("premium-30d")));
+    let answer = service.purchase(&raw).await.unwrap();
+    assert_eq!(string(&value(&answer), "result"), "ACCEPTED");
+    assert_eq!(service.purchase(&raw).await.unwrap(), answer);
+    assert_eq!(db.wallet().balance(account).await.unwrap().available, 750);
+    assert_eq!(db.count("store_orders").await, 1);
+    assert_eq!(db.count("premium_ledger").await, 1);
+    db.finish().await;
+}
+
+#[tokio::test]
 async fn premium_time_checkout_grants_extends_replays_and_enforces_limits() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let db = Database::new().await.expect("test database required");
     db.fund(ACCOUNT, 50000).await;
     let catalog = CatalogStore::new(db.pool.clone(), CatalogFlags { enabled: true });
     let actor = uuid(ACCOUNT).unwrap();
-    const PREMIUM_CATALOG: &[u8] = br#"{"contract_version":1,"offers":[{"offer_key":"premium-30d","currency":"COINS","unit_price":"250","max_quantity":13,"purchasable":true,"units":[{"product_id":"oteryn.premium_time","product_version":"1","unit_kind":"PREMIUM_TIME","grant_key":"premium_time","grant_revision":"1","quantity":30}]}]}"#;
     let revision = catalog
         .import(PREMIUM_CATALOG, actor, &TestAccounts)
         .await
@@ -2611,6 +2700,92 @@ async fn held_or_indebted_payer_cannot_purchase() {
 }
 
 #[tokio::test]
+async fn r3_store_rejected_claim_allows_next_purchase_but_partial_reversal_blocks() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::new().await.expect("PostgreSQL required");
+    db.fund(ACCOUNT, 1000).await;
+    let service = db.service(settings());
+    let raw = request(&db.revision);
+    let answer = service.purchase(&raw).await.unwrap();
+    assert_eq!(string(&value(&answer), "result"), "ACCEPTED");
+    let delivery = crate::delivery::Delivery::new(db.pool.clone(), settings());
+    for (kind, fixture_name) in [
+        ("DELIVER", "receipt.deliver-item.committed.json"),
+        ("CLAIM", "receipt.claim.committed.json"),
+    ] {
+        let row = sqlx::query(
+            "SELECT intent_bytes,binding_digest FROM store_operations WHERE operation_kind=$1",
+        )
+        .bind(kind)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        let intent = value(&row.get::<Vec<u8>, _>("intent_bytes"));
+        let mut receipt = value(&fixture(fixture_name));
+        for field in ["operation_id", "account_id", "entitlement_id"] {
+            set(&mut receipt, field, intent.get(field).unwrap().clone());
+        }
+        set(
+            &mut receipt,
+            "binding_digest",
+            text(row.get::<String, _>("binding_digest")),
+        );
+        if kind == "CLAIM" {
+            set(&mut receipt, "outcome", text("REJECTED"));
+            set(&mut receipt, "result_code", text("STORE_GRANT_UNKNOWN"));
+            if let Value::Object(fields) = &mut receipt {
+                fields.retain(|(key, _)| {
+                    !matches!(
+                        key.as_str(),
+                        "character_id" | "world_id" | "minted_quantity" | "minted_units_digest"
+                    )
+                });
+            }
+        }
+        delivery
+            .receipt(&canonical::encode(&receipt).unwrap())
+            .await
+            .unwrap();
+    }
+    let state: String = sqlx::query_scalar("SELECT state FROM store_fulfilment_units")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "MANUAL_REVIEW");
+    let answer = service.purchase(&unique(&raw)).await.unwrap();
+    assert_eq!(string(&value(&answer), "result"), "ACCEPTED");
+    assert_eq!(db.count("store_orders").await, 2);
+    let still_under_review: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM store_fulfilment_units WHERE state='MANUAL_REVIEW'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(still_under_review, 1);
+
+    // A persisted reversal shortfall still fences the account, even with the
+    // otherwise non-blocking claim receipt on the same unit.
+    sqlx::query(
+        "UPDATE store_fulfilment_units SET state='REVERSAL_PARTIAL' WHERE state='MANUAL_REVIEW'",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let answer = service.purchase(&unique(&raw)).await.unwrap();
+    assert_eq!(string(&value(&answer), "result"), "ACCOUNT_RESTRICTED");
+    assert_eq!(
+        db.wallet()
+            .balance(uuid(ACCOUNT).unwrap())
+            .await
+            .unwrap()
+            .available,
+        500
+    );
+    assert_eq!(db.count("store_orders").await, 2);
+    db.finish().await;
+}
+
+#[tokio::test]
 async fn rejected_delivery_allows_next_purchase() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let db = Database::new().await.unwrap();
@@ -2703,6 +2878,72 @@ async fn outgoing_guard_allows_store_self_purchases() -> Result<(), Box<dyn std:
 }
 
 #[tokio::test]
+async fn r3_store_legacy_checkout_with_maturity_preserves_replay_but_refuses_new_item_debits() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::new().await.expect("PostgreSQL required");
+    db.fund(ACCOUNT, 1000).await;
+    let make_router = |maturity| {
+        http::router(
+            Purchases::new_with_maturity(
+                db.pool.clone(),
+                settings(),
+                db.wallet(),
+                TestAccounts,
+                db.premium(true),
+                maturity,
+            ),
+            vec![],
+        )
+    };
+    let raw = request(&db.revision);
+    let committed = call(
+        make_router(false),
+        http_request(http::PURCHASE_PATH, raw.clone(), true),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(string(&value(&committed), "result"), "ACCEPTED");
+
+    let router = make_router(true);
+    let fresh = unique(&raw);
+    call(
+        router.clone(),
+        http_request(http::PURCHASE_PATH, fresh, true),
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await;
+    let replay = call(
+        router.clone(),
+        http_request(http::PURCHASE_PATH, raw.clone(), true),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(replay, committed);
+    call(
+        router,
+        http_request(
+            http::PURCHASE_PATH,
+            change(&raw, "quantity", number(2)),
+            true,
+        ),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(
+        db.wallet()
+            .balance(uuid(ACCOUNT).unwrap())
+            .await
+            .unwrap()
+            .available,
+        750
+    );
+    assert_eq!(db.count("store_purchase_requests").await, 1);
+    assert_eq!(db.count("store_orders").await, 1);
+    assert_eq!(db.count("store_operations").await, 1);
+    db.finish().await;
+}
+
+#[tokio::test]
 async fn postgres_maturity_store_purchase_classifies_grant_revisions_and_bundles() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let db = Database::new().await.expect("test database required");
@@ -2726,13 +2967,19 @@ async fn postgres_maturity_store_purchase_classifies_grant_revisions_and_bundles
     let mut settings = settings();
     settings.enabled_unit_kinds = vec!["ITEM".into(), "COSMETIC".into(), "PREMIUM_TIME".into()];
     settings.premium_snapshot_available = true;
+    enum Expected {
+        Accepted,
+        PendingMaturity,
+        Disabled,
+        InvalidDocument,
+    }
     let cases = [
-        (vec![premium.clone()], "ACCEPTED"),
-        (vec![item.clone()], "INSUFFICIENT_BALANCE"),
-        (vec![cosmetic.clone()], "PURCHASE_DISABLED"),
-        (vec![item.clone(), cosmetic], "PURCHASE_DISABLED"),
-        (vec![unknown], "INSUFFICIENT_BALANCE"),
-        (vec![premium, item], "INSUFFICIENT_BALANCE"),
+        (vec![premium.clone()], Expected::Accepted),
+        (vec![item.clone()], Expected::PendingMaturity),
+        (vec![cosmetic.clone()], Expected::Disabled),
+        (vec![item.clone(), cosmetic], Expected::Disabled),
+        (vec![unknown], Expected::InvalidDocument),
+        (vec![premium, item], Expected::PendingMaturity),
     ];
     let service = Purchases::new_with_maturity(
         db.pool.clone(),
@@ -2754,21 +3001,44 @@ async fn postgres_maturity_store_purchase_classifies_grant_revisions_and_bundles
             r#"{{"contract_version":1,"offers":[{}]}}"#,
             serde_json::to_string(&offer).unwrap()
         );
-        let revision = catalog
+        let imported = catalog
             .import(bytes.as_bytes(), account, &TestAccounts)
-            .await
-            .unwrap();
+            .await;
+        if matches!(expected, Expected::InvalidDocument) {
+            assert!(matches!(imported, Err(CatalogError::InvalidDocument)));
+            continue;
+        }
+        let revision = imported.unwrap();
         catalog
             .activate(&revision, account, &TestAccounts)
             .await
             .unwrap();
-        if expected == "ACCEPTED" {
-            own_use_revision = Some(revision.clone());
-        }
         let raw = unique(&request(&revision));
-        let answer = service.purchase(&raw).await.unwrap();
-        assert_eq!(string(&value(&answer), "result"), expected);
-        assert_eq!(service.purchase(&raw).await.unwrap(), answer);
+        if matches!(expected, Expected::Accepted) {
+            own_use_revision = Some(revision);
+            let answer = service.purchase(&raw).await.unwrap();
+            assert_eq!(string(&value(&answer), "result"), "ACCEPTED");
+            assert_eq!(service.purchase(&raw).await.unwrap(), answer);
+        } else if matches!(expected, Expected::Disabled) {
+            let answer = service.purchase(&raw).await.unwrap();
+            assert_eq!(string(&value(&answer), "result"), "PURCHASE_DISABLED");
+            assert_eq!(service.purchase(&raw).await.unwrap(), answer);
+        } else {
+            assert_eq!(service.purchase(&raw).await, Err(Error::Unavailable));
+            let target = crate::web::TestTarget {
+                character: uuid(string(&value(&raw), "character_id")).unwrap(),
+                world: uuid(string(&value(&raw), "world_id")).unwrap(),
+            };
+            assert!(matches!(
+                service.purchase_browser(&raw, &target).await,
+                Err(Error::Funding(
+                    oteryn_wallet::Refusal::CoinsPendingMaturity {
+                        transferable: 0,
+                        ..
+                    }
+                ))
+            ));
+        }
     }
     assert_eq!(
         db.wallet()
