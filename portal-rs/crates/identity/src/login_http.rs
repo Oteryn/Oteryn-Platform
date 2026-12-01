@@ -416,13 +416,11 @@ async fn establish(
     staff: bool,
 ) -> Result<Response, StatusCode> {
     let id = proof.account;
-    session
-        .set(LOGIN_FAILED, &false)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    session::rotate(
+    rotate_password_session(
         session,
-        PrivilegeChange::AuthorizedLogin(id, proof.generation),
+        id,
+        proof.generation,
+        session.set(LOGIN_FAILED, &false),
     )
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -447,6 +445,29 @@ async fn establish(
         &target.unwrap_or_else(|| format!("/{}/", language.code())),
     ))
 }
+
+/// Complete rotation from the guest session admitted by CSRF. Verification
+/// may delete it before either the local state write or the rotation.
+pub(super) async fn rotate_password_session(
+    session: &BrowserSession,
+    account: uuid::Uuid,
+    generation: i64,
+    clear: impl Future<Output = Result<(), sqlx::Error>>,
+) -> Result<(), sqlx::Error> {
+    let change = PrivilegeChange::AuthorizedLogin(account, generation);
+    let result = match clear.await {
+        Ok(()) => session::rotate(session, change).await,
+        Err(error) => Err(error),
+    };
+    if !matches!(result, Err(sqlx::Error::RowNotFound)) {
+        return result;
+    }
+    // ResetAnonymous checks that the old guest was deleted before starting
+    // fresh. A surviving rotated or expired row fails that check.
+    session::rotate(session, PrivilegeChange::ResetAnonymous).await?;
+    session::rotate(session, change).await
+}
+
 async fn logout(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,

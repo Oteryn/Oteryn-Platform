@@ -708,17 +708,14 @@ async fn login(
     record_password_submission(&pool, source, refused.then_some(email.as_str())).await?;
     if let Some(authorization) = authorization.map_err(unavailable)? {
         let account = authorization.account;
-        session
-            .set(GRANT, &String::new())
-            .await
-            .map_err(unavailable)?;
-        session
-            .set(PENDING, &String::new())
-            .await
-            .map_err(unavailable)?;
-        session::rotate(
+        crate::login_http::rotate_password_session(
             &session,
-            PrivilegeChange::AuthorizedLogin(account, authorization.generation()),
+            account,
+            authorization.generation(),
+            async {
+                session.set(GRANT, &String::new()).await?;
+                session.set(PENDING, &String::new()).await
+            },
         )
         .await
         .map_err(unavailable)?;
