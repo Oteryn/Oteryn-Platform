@@ -485,13 +485,15 @@ struct Refund {
 
 impl StripeProvider {
     /// Read the authenticated refund list for the captured charge. An
-    /// untagged historical request is attributable only by its original
-    /// idempotent POST, so a matching amount leaves that booking unresolved.
+    /// authenticated POST proves the payout ID even if the refund's metadata
+    /// changes. Without that proof, a matching amount alone is ambiguous for
+    /// an untagged historical request.
     pub(crate) async fn read_refund(
         &self,
         capture: &RefundReadback,
         refund: &crate::refund_policy::Refund,
         tagged: bool,
+        expected_paid: Option<&str>,
     ) -> Result<(i64, RefundOutcome), Error> {
         let merchant = self.merchant().ok_or(Error::Disabled)?;
         self.verify_merchant(merchant).await?;
@@ -538,7 +540,11 @@ impl StripeProvider {
                 {
                     return Err(Error::Unavailable);
                 }
-                if entry.metadata.get("oteryn_refund") == Some(&request) {
+                let attributed = match expected_paid {
+                    Some(reference) => row.id == reference,
+                    None => entry.metadata.get("oteryn_refund") == Some(&request),
+                };
+                if attributed {
                     if row.amount != refund.amount.minor_units || own.is_some() {
                         return Err(Error::Unavailable);
                     }
@@ -564,6 +570,9 @@ impl StripeProvider {
                 return Err(Error::Unavailable);
             }
             if !page.has_more {
+                if expected_paid.is_some() && !matches!(&own, Some(RefundOutcome::Paid(_))) {
+                    return Err(Error::Unavailable);
+                }
                 let full = succeeded == capture.principal;
                 let outcome = match (own, ambiguous, last_success) {
                     (Some(RefundOutcome::Refused(reference)), _, _) if full => {

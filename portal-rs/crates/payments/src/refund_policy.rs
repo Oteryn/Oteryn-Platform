@@ -313,7 +313,7 @@ impl Dispatch {
         let send = purchase.state == "paid" && !purchase.review_required;
         let mut tagged = true;
         let mut may_post = send && !matches!(post, StripePost::ReadOnly);
-        let mut recovery_replay = false;
+        let mut replay = false;
         if self.stripe.is_some() {
             // Recovery can retry attempts it started within the original key
             // window. Older audit rows lack that provenance. Preserve the
@@ -333,7 +333,7 @@ impl Dispatch {
                         && (matches!(post, StripePost::Retry)
                             || (matches!(post, StripePost::Recovery) && recovery_started));
                     tagged = recorded_tag;
-                    recovery_replay = may_post && matches!(post, StripePost::Recovery);
+                    replay = may_post;
                 }
                 None if may_post => {
                     audit_order(
@@ -350,9 +350,15 @@ impl Dispatch {
                 None => (),
             }
         }
+        let verified = verified_payout_in(&mut tx, refund).await?;
         tx.commit().await?;
 
         let outcome = match &self.stripe {
+            Some(stripe) if verified.is_some() => {
+                return self
+                    .recover_stripe(stripe, refund, tagged, verified.as_deref())
+                    .await;
+            }
             Some(stripe) if may_post => {
                 match stripe
                     .refund_outcome(
@@ -362,12 +368,18 @@ impl Dispatch {
                     )
                     .await
                 {
-                    // A cached success proves only this payout. Reconcile the
-                    // capture before closing a replayed recovery.
-                    Ok(RefundOutcome::Paid(reference)) if recovery_replay => {
-                        return self
-                            .recover_stripe(stripe, refund, tagged, Some(&reference))
-                            .await;
+                    Ok(RefundOutcome::Paid(reference)) if stripe.merchant().is_some() => {
+                        if !self.record_verified_payout(refund, &reference).await? {
+                            return Ok(());
+                        }
+                        // A cached success proves only this payout. Reconcile
+                        // the capture before closing a replay.
+                        if replay {
+                            return self
+                                .recover_stripe(stripe, refund, tagged, Some(&reference))
+                                .await;
+                        }
+                        RefundOutcome::Paid(reference)
                     }
                     Ok(outcome) => outcome,
                     Err(_) => return self.recover_stripe(stripe, refund, tagged, None).await,
@@ -381,6 +393,39 @@ impl Dispatch {
             None => return Err(Error::IllegalTransition),
         };
         self.finish(refund, outcome).await
+    }
+
+    async fn record_verified_payout(
+        &self,
+        refund: &Refund,
+        reference: &str,
+    ) -> Result<bool, Error> {
+        let mut tx = self.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
+        lock_delivery_in(&mut tx, refund, &self.environment).await?;
+        if payout_in(&mut tx, refund.request_id).await?.is_some() {
+            return Ok(false);
+        }
+        // Keep the proof if readback or settlement fails so a later worker
+        // can recover without Stripe's cached POST response or tag.
+        match verified_payout_in(&mut tx, refund).await? {
+            Some(existing) if existing != reference => return Err(Error::Unavailable),
+            Some(_) => (),
+            None => {
+                audit_order(
+                    &mut tx,
+                    None,
+                    "coin_purchase.refund_payout_verified",
+                    &refund.order.to_string(),
+                    refund.request_id,
+                    Value::Null,
+                    json!({"provider_reference": reference}),
+                )
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn recover_stripe(
@@ -408,12 +453,9 @@ impl Dispatch {
         .fetch_optional(&self.pool)
         .await?
         .ok_or(Error::Unavailable)?;
-        let (refunded, outcome) = stripe.read_refund(&capture, refund, tagged).await?;
-        if let Some(expected) = expected_paid
-            && !matches!(&outcome, RefundOutcome::Paid(reference) if reference == expected)
-        {
-            return Err(Error::Unavailable);
-        }
+        let (refunded, outcome) = stripe
+            .read_refund(&capture, refund, tagged, expected_paid)
+            .await?;
         let payout_minor = if matches!(outcome, RefundOutcome::Paid(_)) {
             refund.amount.minor_units
         } else {
@@ -516,12 +558,33 @@ async fn payout_in(tx: &mut PgConnection, request: Uuid) -> Result<Option<Payout
     .await
 }
 
+async fn verified_payout_in(
+    tx: &mut PgConnection,
+    refund: &Refund,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT after->>'provider_reference' FROM audit_log
+         WHERE request_id=$1 AND target=$2 AND action='coin_purchase.refund_payout_verified'",
+    )
+    .bind(refund.request_id)
+    .bind(refund.order.to_string())
+    .fetch_optional(tx)
+    .await
+}
+
 async fn settle_in(
     tx: &mut Transaction<'_, Postgres>,
     purchase: &Purchase,
     refund: &Refund,
     outcome: RefundOutcome,
 ) -> Result<(), Error> {
+    // A capture list may have been fetched by another worker before the POST
+    // proof was committed. Recheck under the intent lock before settling it.
+    if let Some(expected) = verified_payout_in(tx, refund).await?
+        && !matches!(&outcome, RefundOutcome::Paid(reference) if reference == &expected)
+    {
+        return Err(Error::Unavailable);
+    }
     let (reference, action, restore) = match outcome {
         RefundOutcome::Paid(reference) => (reference, "coin_purchase.refund_dispatched", false),
         RefundOutcome::Refused(reference) => (reference, "coin_purchase.refund_refused", true),
