@@ -1,5 +1,5 @@
 # Build with an immutable Oteryn-Game source archive as the context.
-FROM rust:1.94.0-bookworm@sha256:365468470075493dc4583f47387001854321c5a8583ea9604b297e67f01c5a4f AS build
+FROM rust:1.94.0-bookworm@sha256:365468470075493dc4583f47387001854321c5a8583ea9604b297e67f01c5a4f AS source
 RUN apt-get update \
     && apt-get install -y --no-install-recommends cmake pkg-config \
     && rm -rf /var/lib/apt/lists/*
@@ -7,18 +7,15 @@ ARG GAME_SOURCE_SHA=87f770c87ce17518ba69f5effdbd04725d8a7d06
 ENV OTERYN_BUILD_SHA=${GAME_SOURCE_SHA}
 WORKDIR /src
 COPY . .
+
+FROM source AS build
 RUN cargo build --locked --release --jobs 2 -p oteryn-game-server --bins
 
-FROM build AS world-bundle-build
-# Archive inputs have no Git metadata. Index only the compiler's documented
-# inputs; pin-check verifies their blob identities against the committed pin.
-# No synthetic commit or history is created.
+FROM source AS world-bundle-build
+# Reconstruct the archive's index before compiling, so new tracked inputs are
+# available to pin-check and generated build files never enter the index.
 RUN git init \
-    && git add --force -- content/world content/houses content/creatures/definitions \
-        content/items/definitions content/npcs/definitions content/dialogues/definitions \
-        content/services tools/world-bundle-compiler crates/world-bundle \
-        Cargo.toml Cargo.lock rust-toolchain.toml \
-    && if [ -d .cargo ]; then git add --force -- .cargo; fi \
+    && git add --force -- . \
     && cargo build --locked --release --jobs 2 -p oteryn-world-bundle-compiler \
     && target/release/oteryn-world-bundle-compiler pin-check . /world-bundle
 

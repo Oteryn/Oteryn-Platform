@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 import uuid
 
-from test_offsite_backup import fake_tools, sums
+from test_offsite_backup import fake_tools, platform_config, sums
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location('restore_test', HERE / 'restore-test.py')
@@ -74,6 +74,8 @@ class RestoreTest(unittest.TestCase):
                       'CREATE SCHEMA admin_read; CREATE TABLE admin_read.characters (id int);')
             sql(source, db, schema + ' CREATE TABLE _sqlx_migrations (version bigint, success bool);'
                 ' INSERT INTO _sqlx_migrations VALUES (1, true)')
+        sql(source, 'oteryn_platform', 'CREATE ROLE oteryn_portal LOGIN;'
+            ' GRANT SELECT ON ALL TABLES IN SCHEMA public TO oteryn_portal')
         docker('exec', '--user', 'postgres', source, 'pg_basebackup',
                '-D', '/physical', '-Ft', '-z', '-X', 'stream', '-c', 'fast',
                '--manifest-checksums=SHA256')
@@ -145,6 +147,45 @@ class RestoreTest(unittest.TestCase):
             self.assertEqual(database['row_counts'], rows)
             self.assertEqual(database['latest_migration'], 2)
             self.assertGreater(database['remote_wal_objects'], 0)
+        self.assertEqual(set(docker('volume', 'ls', '-q').splitlines()), volumes)
+
+    def test_platform_drill_restores_from_configured_copy_without_the_spool(self):
+        config = platform_config(self.root, backup.CONFIG)
+        database = config / 'database'
+        database.write_text('oteryn_platform\n')
+        database.chmod(0o600)
+        state = self.root / 'platform-state'
+        with patch.object(backup, 'PLATFORM_CONFIG', config), \
+             patch.object(backup, 'platform_spool', return_value=self.roots['platform']):
+            self.assertEqual(backup.run_job('offsite-backup', backup.sync_platform, state=state), 0)
+
+        def verify(scratch, receipts, result):
+            result['started_at'] = (self.target + dt.timedelta(seconds=300)).isoformat()
+            restore.drill_platform(scratch, receipts, result)
+
+        volumes = set(docker('volume', 'ls', '-q').splitlines())
+        with patch.object(backup, 'PLATFORM_CONFIG', config), \
+             patch.object(backup, 'platform_spool', side_effect=AssertionError('spool unavailable')), \
+             patch.object(backup, 'spools', side_effect=AssertionError('spool unavailable')):
+            status = state / 'restore-test.json'
+            self.assertEqual(backup.run_job('restore-test', verify, state=state, lock_name='restore.lock'), 0,
+                             status.read_text())
+            evidence = json.loads(status.read_text())
+            base = next((self.bin / 'external-copy' / 'platform' / 'base').rglob('*.age'))
+            base.write_bytes(base.read_bytes() + b'corruption')
+            self.assertEqual(backup.run_job('restore-test', verify, state=state, lock_name='restore.lock'), 1)
+            self.assertIn('off-NAS ciphertext checksum mismatch', status.read_text())
+        self.assertEqual(evidence['target_time'], self.target.isoformat())
+        self.assertEqual(evidence['rpo_seconds'], 300)
+        self.assertEqual(evidence['rto_seconds'], 14400)
+        self.assertLess(evidence['restore_seconds'], 14400)
+        self.assertEqual(list(evidence['clusters']), ['platform'])
+        platform = evidence['clusters']['platform']
+        self.assertEqual(platform['base'], self.stamp)
+        self.assertEqual(platform['dump'], self.stamp)
+        self.assertEqual(platform['row_counts'], {'public.accounts': 1, 'public.account_characters': 0})
+        self.assertEqual(platform['latest_migration'], 2)
+        self.assertGreater(platform['remote_wal_objects'], 0)
         self.assertEqual(set(docker('volume', 'ls', '-q').splitlines()), volumes)
 
     def test_refuses_corrupt_ciphertext_and_writes_failure_status(self):
