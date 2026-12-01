@@ -225,6 +225,8 @@ async fn checkout_posts_only_the_expected_form_fields() -> TestResult {
 
 #[tokio::test]
 async fn stripe_configuration_is_off_until_every_input_is_valid() -> TestResult {
+    use crate::refund_policy::Dispatch;
+
     let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
     let dir = std::env::temp_dir().join(format!("stripe-config-{}", Uuid::now_v7()));
     std::fs::create_dir(&dir)?;
@@ -254,6 +256,16 @@ async fn stripe_configuration_is_off_until_every_input_is_valid() -> TestResult 
         "OTERYN_STRIPE_MERCHANT_ACCOUNT",
         "acct_qualification".into(),
     );
+    for (flag, enabled) in [("false", false), ("true", true)] {
+        vars.insert("OTERYN_REFUNDS_ENABLED", flag.into());
+        assert_eq!(
+            Dispatch::configured(pool.clone(), |name| vars.get(name).cloned()).is_some(),
+            enabled
+        );
+        assert!(
+            Dispatch::configured_recovery(pool.clone(), |name| vars.get(name).cloned()).is_some()
+        );
+    }
     let (settings, stripe) =
         StripeProvider::configured(pool.clone(), |name| vars.get(name).cloned())
             .ok_or("valid Stripe settings")?;
@@ -2755,6 +2767,11 @@ async fn postgres_payers_see_exhausted_native_refunds() -> TestResult {
     )
     .await?;
     let payer = h.payer;
+    let receipt: Uuid =
+        sqlx::query_scalar("SELECT receipt_id FROM coin_purchase_orders WHERE id=$1")
+            .bind(order.order_id)
+            .fetch_one(&h.pool)
+            .await?;
     let stranger = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
@@ -2866,8 +2883,10 @@ async fn postgres_payers_see_exhausted_native_refunds() -> TestResult {
                 "_csrf={token}&action=refund&coins={coins}&refund_request={request}"
             )))
     };
-    let initial = get_html(app_with(configured.clone()), format!("{path}?lang=en")).await?;
-    assert_eq!(initial.contains("name=\"refund_request\""), refunds_enabled);
+    for lang in ["en", "pl"] {
+        let initial = get_html(app_with(configured.clone()), format!("{path}?lang={lang}")).await?;
+        assert_eq!(initial.contains("name=\"refund_request\""), refunds_enabled);
+    }
     if !refunds_enabled {
         assert_eq!(
             app_with(configured)
@@ -2904,14 +2923,14 @@ async fn postgres_payers_see_exhausted_native_refunds() -> TestResult {
         .bind(order.order_id.to_string())
         .execute(&h.pool)
         .await?;
+    let worker_options = h
+        .pool
+        .connect_options()
+        .as_ref()
+        .clone()
+        .options([("search_path", h.schema.as_str())]);
     let worker_pool = PgPoolOptions::new()
-        .connect_with(
-            h.pool
-                .connect_options()
-                .as_ref()
-                .clone()
-                .options([("search_path", h.schema.as_str())]),
-        )
+        .connect_with(worker_options.clone())
         .await?;
     let worker_stripe = StripeProvider {
         pool: worker_pool.clone(),
@@ -2944,7 +2963,6 @@ async fn postgres_payers_see_exhausted_native_refunds() -> TestResult {
                 .execute(&worker_pool)
                 .await?;
             expired_lease_history = Some(get_html(app.clone(), "/en/panel/payments".into()).await?);
-            assert!(outbox::claim(&worker_pool, 5, 60).await?.is_empty());
         } else {
             assert!(outbox::finish(&worker_pool, job, Some(&error.to_string()), false).await?);
         }
@@ -2960,6 +2978,23 @@ async fn postgres_payers_see_exhausted_native_refunds() -> TestResult {
                 .await?;
         }
     }
+    drop(dispatch);
+    worker_pool.close().await;
+    let worker_pool = PgPoolOptions::new().connect_with(worker_options).await?;
+    if !refunds_enabled {
+        // Match the configured worker's disabled-kind filter on restart.
+        assert!(
+            outbox::claim_excluding_with_deadline(
+                &worker_pool,
+                16,
+                60,
+                std::time::Duration::from_secs(30),
+                &[crate::refund_policy::JOB_KIND.into()],
+            )
+            .await?
+            .is_empty()
+        );
+    }
     let (state, order_code, dispositions): (String, String, i64) = sqlx::query_as(
         "SELECT j.state,o.code,(SELECT count(*) FROM audit_log
          WHERE request_id=$2 AND action IN ('coin_purchase.refund_dispatched',
@@ -2974,7 +3009,11 @@ async fn postgres_payers_see_exhausted_native_refunds() -> TestResult {
     .await?;
     assert_eq!(
         (state.as_str(), order_code.as_str(), dispositions),
-        ("dead", "COIN_ORDER_REFUND_QUEUED", 0)
+        (
+            if refunds_enabled { "dead" } else { "running" },
+            "COIN_ORDER_REFUND_QUEUED",
+            0
+        )
     );
     h.assert_state(&order, OrderState::Paid, 60).await?;
 
@@ -3053,24 +3092,37 @@ async fn postgres_payers_see_exhausted_native_refunds() -> TestResult {
         assert!(history.contains("Refund delivery exhausted. The refund remains unresolved."));
     }
 
+    let recovery = crate::refund_policy::Dispatch::for_checkout(
+        worker_pool.clone(),
+        stripe.environment.clone(),
+        Some(StripeProvider {
+            pool: worker_pool.clone(),
+            ..stripe.clone()
+        }),
+    );
     remote.external_refunded.store(true, Ordering::SeqCst);
     sqlx::query("UPDATE outbox SET run_after=now() WHERE kind=$1 AND idempotency_key=$2")
         .bind(crate::refund_policy::JOB_KIND)
         .bind(order.order_id.to_string())
         .execute(&worker_pool)
         .await?;
-    dispatch.clean().await?;
-    dispatch.clean().await?;
+    tokio::try_join!(recovery.clean(), recovery.clean())?;
+    recovery.clean().await?;
     h.assert_state(&order, OrderState::Refunded, 0).await?;
-    let (job_state, intent): (String, Uuid) = sqlx::query_as(
-        "SELECT j.state,o.payment_intent_id FROM outbox j JOIN coin_purchase_orders o
+    let (job_state, attempts, intent, dispositions): (String, i32, Uuid, i64) = sqlx::query_as(
+        "SELECT j.state,j.attempts,o.payment_intent_id,
+            (SELECT count(*) FROM audit_log WHERE request_id=$3 AND action IN (
+                'coin_purchase.refund_dispatched','coin_purchase.refund_refused',
+                'coin_purchase.refund_superseded'))
+         FROM outbox j JOIN coin_purchase_orders o
          ON j.idempotency_key=o.id::text WHERE j.kind=$1 AND o.id=$2",
     )
     .bind(crate::refund_policy::JOB_KIND)
     .bind(order.order_id)
+    .bind(Uuid::parse_str(request)?)
     .fetch_one(&h.pool)
     .await?;
-    assert_eq!(job_state, "done");
+    assert_eq!((job_state.as_str(), attempts, dispositions), ("done", 2, 1));
     assert_eq!(
         remote
             .state
@@ -3082,10 +3134,30 @@ async fn postgres_payers_see_exhausted_native_refunds() -> TestResult {
             (format!("refund:{intent}"), 199)
         ],
     );
-    for uri in [format!("{path}?lang=en"), "/en/panel/payments".into()] {
-        let settled = get_html(restarted.clone(), uri).await?;
-        assert!(settled.contains(">Refunded<"));
-        assert!(!settled.contains("remains unresolved"));
+    for (lang, status, exhausted) in [
+        ("en", "Refunded", "remains unresolved"),
+        ("pl", "Zwrócona", "pozostaje nierozstrzygnięta"),
+    ] {
+        let checkout = get_html(restarted.clone(), format!("{path}?lang={lang}")).await?;
+        let panel = get_html(restarted.clone(), format!("/{lang}/panel/payments")).await?;
+        let receipt_path = format!("/{lang}/panel/payments/receipts/{receipt}");
+        let printable = get_html(restarted.clone(), receipt_path.clone()).await?;
+        let orders = get_html(
+            sandbox.clone(),
+            format!("/{lang}/panel/payments/coin-checkout"),
+        )
+        .await?;
+        assert!(checkout.contains(&format!(">{status}<")));
+        assert!(panel.contains(&format!(">{status}<")));
+        assert!(panel.contains(&receipt_path));
+        assert!(printable.contains(&format!(">{status}<")));
+        assert!(orders.contains(&format!(">{status}<")));
+        assert!(
+            !checkout.contains(exhausted)
+                && !panel.contains(exhausted)
+                && !orders.contains(exhausted)
+        );
+        assert!(!checkout.contains("name=\"refund_request\""));
     }
     worker_pool.close().await;
     h.close().await
@@ -3179,10 +3251,10 @@ async fn postgres_stripe_refund_conflict_and_exhausted_job_use_authoritative_rea
 async fn postgres_refund_readback_applies_independent_loss_with_tagged_payout() -> TestResult {
     use oteryn_db::outbox::Cleanup;
 
-    for dead in [false, true] {
+    for (deferred, expired_lease) in [(false, false), (true, false), (true, true)] {
         let remote = Arc::new(QualifiedRemote {
             lose_refund_response: true,
-            external_refunded: AtomicBool::new(!dead),
+            external_refunded: AtomicBool::new(!deferred),
             external_refund_amount: Some(50),
             ..Default::default()
         });
@@ -3213,13 +3285,63 @@ async fn postgres_refund_readback_applies_independent_loss_with_tagged_payout() 
             provider.environment.clone(),
             Some(provider),
         );
-        if dead {
+        if deferred {
             assert!(matches!(
                 dispatch.deliver(job).await,
                 Err(Error::Unavailable)
             ));
-            sqlx::query("UPDATE outbox SET state='dead',attempts=max_attempts,leased_until=NULL WHERE id=$1")
-                .bind(job.id).execute(&h.pool).await?;
+            if expired_lease {
+                // A live final claim and an expired claim with a retry left
+                // both belong to delivery.
+                for (retry_budget, expired) in [(0, false), (1, true)] {
+                    sqlx::query(
+                        "UPDATE outbox SET max_attempts=attempts+$2,
+                         leased_until=CASE WHEN $3 THEN now() ELSE leased_until END WHERE id=$1",
+                    )
+                    .bind(job.id)
+                    .bind(retry_budget)
+                    .bind(expired)
+                    .execute(&h.pool)
+                    .await?;
+                    dispatch.clean().await?;
+                    assert!(
+                        sqlx::query_scalar::<_, bool>(
+                            "SELECT state='running' AND run_after<=now() FROM outbox WHERE id=$1",
+                        )
+                        .bind(job.id)
+                        .fetch_one(&h.pool)
+                        .await?
+                    );
+                }
+                sqlx::query("UPDATE outbox SET max_attempts=attempts WHERE id=$1")
+                    .bind(job.id)
+                    .execute(&h.pool)
+                    .await?;
+
+                // Stripe still has no visible disposition. Keep the booking
+                // reserved and apply the same cooldown as an already-dead job.
+                assert!(dispatch.clean().await.is_err());
+                let exhausted: (String, i32, bool, bool) = sqlx::query_as(
+                    "SELECT state,attempts,leased_until IS NULL,run_after>now()
+                     FROM outbox WHERE id=$1",
+                )
+                .bind(job.id)
+                .fetch_one(&h.pool)
+                .await?;
+                assert_eq!(exhausted, ("dead".into(), job.attempts, true, true));
+                h.assert_state(&order, OrderState::Paid, 60).await?;
+                assert!(!oteryn_db::outbox::finish(&h.pool, job, None, false).await?);
+                remote.external_refunded.store(true, Ordering::SeqCst);
+                dispatch.clean().await?;
+                h.assert_state(&order, OrderState::Paid, 60).await?;
+                sqlx::query("UPDATE outbox SET run_after=now() WHERE id=$1")
+                    .bind(job.id)
+                    .execute(&h.pool)
+                    .await?;
+            } else {
+                sqlx::query("UPDATE outbox SET state='dead',attempts=max_attempts,leased_until=NULL WHERE id=$1")
+                    .bind(job.id).execute(&h.pool).await?;
+            }
             remote.external_refunded.store(true, Ordering::SeqCst);
             dispatch.clean().await?;
             let state: String = sqlx::query_scalar("SELECT state FROM outbox WHERE id=$1")
@@ -3250,6 +3372,15 @@ async fn postgres_refund_readback_applies_independent_loss_with_tagged_payout() 
         ).bind(booking.request_id).fetch_one(&h.pool).await?;
         assert!(disposed);
         dispatch.deliver(job).await?;
+        assert_eq!(
+            remote
+                .state
+                .lock()
+                .map_err(|_| "remote fixture lock")?
+                .refunds
+                .len(),
+            1
+        );
         notice["id"] = json!("evt_readback_cumulative");
         notice["data"]["object"]["amount_refunded"] = json!(249);
         assert_eq!(

@@ -680,30 +680,45 @@ pub(crate) async fn resolve_reversal_refund_in(
 
 impl outbox::Cleanup for Dispatch {
     fn clean(&self) -> outbox::CleanupFuture<'_> {
-        Box::pin(async { self.recover_dead().await.map_err(|error| error.to_string()) })
+        Box::pin(async {
+            self.recover_exhausted()
+                .await
+                .map_err(|error| error.to_string())
+        })
     }
 }
 
 impl Dispatch {
-    async fn recover_dead(&self) -> Result<(), Error> {
+    async fn recover_exhausted(&self) -> Result<(), Error> {
         let Some(stripe) = &self.stripe else {
             return Ok(());
         };
         // Claim a bounded read-only recovery attempt. Never reset the POST
         // budget or use a new provider key after an exhausted delivery.
+        // A worker with refunds disabled leaves expired delivery leases alone.
+        // Retire a final lease under the same row lock that reserves readback.
         let job: Option<(Uuid, String)> = sqlx::query_as(
             "WITH due AS (
                  SELECT j.id FROM outbox j
                  JOIN coin_purchase_orders o ON o.id::text=j.idempotency_key
                  JOIN stripe_capture_evidence c ON c.order_id=o.id
-                 WHERE j.kind=$1 AND j.state='dead' AND j.run_after<=clock_timestamp()
+                 WHERE j.kind=$1 AND (
+                       (j.state='dead' AND j.run_after<=statement_timestamp())
+                    OR (j.state='running' AND j.attempts>=j.max_attempts
+                        AND j.leased_until<=statement_timestamp())
+                   )
                    AND o.environment=$2 AND c.environment=$2 AND c.merchant=$3
                    AND EXISTS (SELECT FROM wallet_incoming_capacity w
                                WHERE w.id::text=j.payload->>'request_id'
                                  AND w.account_id=o.payer_account_id)
                  ORDER BY j.run_after,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
              )
-             UPDATE outbox j SET run_after=clock_timestamp()+interval '5 minutes'
+             UPDATE outbox j SET state='dead', leased_until=NULL,
+                 last_error=CASE WHEN j.state='running' THEN 'lease expired on final attempt'
+                                 ELSE j.last_error END,
+                 updated_at=CASE WHEN j.state='running' THEN statement_timestamp()
+                                 ELSE j.updated_at END,
+                 run_after=clock_timestamp()+interval '5 minutes'
              FROM due WHERE j.id=due.id RETURNING j.id,j.payload::text",
         )
         .bind(JOB_KIND)
