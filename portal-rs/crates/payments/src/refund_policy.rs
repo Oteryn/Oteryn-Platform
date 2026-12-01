@@ -548,6 +548,20 @@ impl Dispatch {
                     )
                     .await
                 {
+                    Ok(outcome @ RefundOutcome::Paid(_)) if refund.coins == 0 => {
+                        let mut db = self.pool.acquire().await?;
+                        let capture = self.bound_capture(&mut db, stripe, refund).await?;
+                        drop(db);
+                        return self
+                            .settle_stripe_readback(
+                                stripe,
+                                capture,
+                                refund,
+                                refund.amount.minor_units,
+                                outcome,
+                            )
+                            .await;
+                    }
                     Ok(outcome) => outcome,
                     Err(_) => return self.recover_stripe(stripe, refund, tagged).await,
                 }
@@ -712,11 +726,14 @@ async fn booked_amount_in(
 
 async fn booking_uses_tag(tx: &mut PgConnection, refund: &Refund) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT COALESCE((after->>'stripe_refund_tagged')::bool,false) FROM audit_log
+        // Every pre-credit booking came from code that tagged its first POST.
+        // Older credited bookings still default to ambiguous without a marker.
+        "SELECT COALESCE((after->>'stripe_refund_tagged')::bool,$3) FROM audit_log
          WHERE request_id=$1 AND target=$2 AND action='coin_purchase.refund_queued'",
     )
     .bind(refund.request_id)
     .bind(refund.order.to_string())
+    .bind(refund.coins == 0)
     .fetch_one(tx)
     .await
 }
@@ -863,12 +880,16 @@ async fn settle_pre_credit_in(
     };
     if disposition != "refused" {
         // A verified full-refund webhook can close the order before the worker
-        // confirms the booking's provider disposition.
+        // confirms the booking's provider disposition. A later loss still
+        // owns the checkout state, even when the refund booking settles last.
         let updated = sqlx::query(
-            "UPDATE coin_purchase_orders SET state='refunded',review_required=false,
-                 code='COIN_ORDER_REFUNDED_BEFORE_CREDIT',revision=revision+1,updated_at=now()
+            "UPDATE coin_purchase_orders SET state=CASE WHEN state='chargeback' THEN state ELSE 'refunded' END,
+                 review_required=false,
+                 code=CASE WHEN state='chargeback' THEN code ELSE 'COIN_ORDER_REFUNDED_BEFORE_CREDIT' END,
+                 revision=revision+1,updated_at=now()
              WHERE id=$1 AND receipt_id IS NULL AND (state='processing'
-                 OR (state='refunded' AND code='COIN_ORDER_REFUNDED_BEFORE_CREDIT' AND NOT review_required))",
+                 OR (state='refunded' AND code='COIN_ORDER_REFUNDED_BEFORE_CREDIT' AND NOT review_required)
+                 OR (state='chargeback' AND code='COIN_ORDER_CHARGEBACK_BEFORE_CREDIT' AND NOT review_required))",
         )
         .bind(refund.order)
         .execute(&mut *tx)
@@ -1146,7 +1167,7 @@ pub(crate) async fn resolve_reversal_refund_in(
 impl outbox::Cleanup for Dispatch {
     fn clean(&self) -> outbox::CleanupFuture<'_> {
         Box::pin(async {
-            self.recover_dead(false)
+            self.recover_bookings(false)
                 .await
                 .map_err(|error| error.to_string())
         })
@@ -1157,7 +1178,7 @@ impl outbox::Cleanup for Recovery {
     fn clean(&self) -> outbox::CleanupFuture<'_> {
         Box::pin(async {
             self.dispatch
-                .recover_dead(self.allow_initial_post)
+                .recover_bookings(self.allow_initial_post)
                 .await
                 .map_err(|error| error.to_string())
         })
@@ -1209,41 +1230,64 @@ impl Dispatch {
         .await?)
     }
 
-    async fn recover_dead(&self, allow_initial_post: bool) -> Result<(), Error> {
+    async fn recover_bookings(&self, allow_initial_post: bool) -> Result<(), Error> {
         let Some(stripe) = &self.stripe else {
             return Ok(());
         };
         // Claim a bounded read-only recovery attempt. Never reset the POST
         // budget or use a new provider key after an exhausted delivery.
-        let job: Option<(Uuid, String, String)> = sqlx::query_as(
+        // A full provider refund can settle a paused booking with readback.
+        // Leave live delivery leases alone when taking over those jobs.
+        let job: Option<(Uuid, String, String, time::OffsetDateTime)> = sqlx::query_as(
             "WITH due AS (
                  SELECT j.id FROM outbox j
                  JOIN coin_purchase_orders o ON o.id::text=j.idempotency_key
                  JOIN stripe_capture_evidence c ON c.order_id=o.id
-                 WHERE j.kind=$1 AND j.state='dead' AND j.run_after<=clock_timestamp()
+                 LEFT JOIN LATERAL (
+                     SELECT true AS settled FROM audit_log a WHERE a.target=o.id::text
+                       AND a.request_id=CASE WHEN pg_input_is_valid(j.payload->>'request_id','uuid')
+                           THEN (j.payload->>'request_id')::uuid END
+                       AND a.action IN ('coin_purchase.refund_dispatched',
+                           'coin_purchase.refund_refused','coin_purchase.refund_superseded')
+                     LIMIT 1
+                 ) payout ON true
+                 WHERE j.kind=$1 AND j.run_after<=clock_timestamp()
+                   AND (j.state='dead' OR (
+                       NOT $4 AND (j.state='pending' OR
+                           (j.state='running' AND j.leased_until<=clock_timestamp()))
+                       AND (payout.settled OR EXISTS (
+                           SELECT FROM stripe_verified_events e
+                           WHERE e.environment=c.environment AND e.merchant=c.merchant
+                             AND e.effect->>'payment_intent'=c.payment_intent
+                             AND e.effect->'amount'->>'currency'=c.currency
+                             AND e.effect->'amount'->'minor_units'=to_jsonb(c.minor_units)
+                             AND e.effect->'action'->'Refund'->>'capture'=c.capture_id
+                             AND e.effect->'action'->'Refund'->'charge_amount'=to_jsonb(c.minor_units)
+                       ))
+                   ))
                    AND j.payload->>'order'=j.idempotency_key
                    AND o.environment=$2 AND c.environment=$2 AND c.merchant=$3
-                   AND (EXISTS (SELECT FROM audit_log a WHERE a.target=o.id::text
-                               AND a.request_id=CASE WHEN pg_input_is_valid(j.payload->>'request_id','uuid')
-                                   THEN (j.payload->>'request_id')::uuid END
-                               AND a.action IN ('coin_purchase.refund_dispatched',
-                                   'coin_purchase.refund_refused','coin_purchase.refund_superseded'))
+                   AND (payout.settled
                         OR EXISTS (SELECT FROM wallet_incoming_capacity w
                                WHERE w.id::text=j.payload->>'request_id'
                                  AND w.account_id=o.payer_account_id)
                         OR EXISTS (SELECT FROM stripe_pre_credit_refunds p
-                                   WHERE p.order_id=o.id AND p.outcome IS NULL))
+                                   WHERE p.order_id=o.id AND p.outcome IS NULL
+                                     AND p.request_id::text=j.payload->>'request_id'))
                  ORDER BY j.run_after,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
              )
-             UPDATE outbox j SET run_after=clock_timestamp()+interval '5 minutes'
-             FROM due WHERE j.id=due.id RETURNING j.id,j.idempotency_key,j.payload::text",
+             UPDATE outbox j SET run_after=clock_timestamp()+interval '5 minutes',
+                    state=CASE WHEN j.state='running' THEN 'pending' ELSE j.state END,
+                    leased_until=NULL, updated_at=now()
+             FROM due WHERE j.id=due.id RETURNING j.id,j.idempotency_key,j.payload::text,j.run_after",
         )
         .bind(JOB_KIND)
         .bind(&self.environment)
         .bind(stripe.merchant())
+        .bind(allow_initial_post)
         .fetch_optional(&self.pool)
         .await?;
-        let Some((job, order_key, payload)) = job else {
+        let Some((job, order_key, payload, retry_at)) = job else {
             return Ok(());
         };
         let refund = Refund::from_payload(&payload)?;
@@ -1303,8 +1347,14 @@ impl Dispatch {
         } else {
             tx.commit().await?;
         }
-        sqlx::query("UPDATE outbox SET state='done',last_error=NULL,updated_at=now() WHERE id=$1 AND state='dead'")
-            .bind(job).execute(&self.pool).await?;
+        sqlx::query(
+            "UPDATE outbox SET state='done',last_error=NULL,updated_at=now()
+             WHERE id=$1 AND state IN ('dead','pending') AND run_after=$2",
+        )
+        .bind(job)
+        .bind(retry_at)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 }

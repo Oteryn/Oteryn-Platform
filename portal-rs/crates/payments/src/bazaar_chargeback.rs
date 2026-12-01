@@ -11,7 +11,7 @@ use native::CoinProvider;
 
 use crate::{
     Error, PaymentProvider, TestProvider, WebhookOutcome,
-    coin::{CoinEvent, CoinSettings, EventState, OrderState, REVERSAL_REVIEW_CODE},
+    coin::{CoinEvent, CoinSettings, EventState, OrderState, REVERSAL_REVIEW_CODE, REVIEW_CODE},
     provider_webhook::Outcome,
 };
 use serde_json::{Value, json};
@@ -53,6 +53,7 @@ struct ReversalOrder {
     currency: String,
     order_minor_units: i64,
     order_currency: String,
+    pre_credit_refunded: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -408,10 +409,14 @@ impl CoinPurchases {
             Err(error) => return Err(error),
         };
         let voluntary_minor = voluntary.minor_units;
-        let known_refunded = voluntary
-            .prior_capture_refunded_minor
-            .saturating_add(voluntary_minor)
-            .min(order.minor_units);
+        let known_refunded = if qualified && order.pre_credit_refunded {
+            order.minor_units
+        } else {
+            voluntary
+                .prior_capture_refunded_minor
+                .saturating_add(voluntary_minor)
+                .min(order.minor_units)
+        };
         if matches!(phase, CapturePhase::Refund) && minor <= known_refunded && !voluntary.absorbed {
             return Ok(Some(Outcome::Ignored));
         }
@@ -580,21 +585,41 @@ impl CoinPurchases {
                 order.state.as_str()
             };
             let review = recovered.payer_short(delta) || recovered.seller_debt;
-            sqlx::query(
+            let payment_state = if full {
+                target.as_str()
+            } else {
+                event.state.as_str()
+            };
+            let recorded = sqlx::query(
                 "INSERT INTO payment_events(id,provider,provider_event_id,intent_id,state)
-                 VALUES($1,$2,$3,$4,$5)",
+                 VALUES($1,$2,$3,$4,$5) ON CONFLICT (provider,provider_event_id) DO NOTHING",
             )
             .bind(key)
             .bind(provider)
             .bind(&event.event_id)
             .bind(event.intent_id)
-            .bind(if full {
-                target.as_str()
-            } else {
-                event.state.as_str()
-            })
+            .bind(payment_state)
             .execute(&mut **tx)
-            .await?;
+            .await?
+            .rows_affected();
+            if recorded == 0
+                && !(terminal_before_credit
+                    && matches!(phase, CapturePhase::Lost(..))
+                    && sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS (
+                            SELECT FROM payment_events WHERE provider=$1 AND provider_event_id=$2
+                              AND intent_id=$3 AND state=$4
+                         )",
+                    )
+                    .bind(provider)
+                    .bind(&event.event_id)
+                    .bind(event.intent_id)
+                    .bind(payment_state)
+                    .fetch_one(&mut **tx)
+                    .await?)
+            {
+                return Err(Error::InvalidInput);
+            }
             if full {
                 sqlx::query("UPDATE payment_intents SET state=$2,updated_at=now() WHERE id=$1")
                     .bind(event.intent_id)
@@ -856,11 +881,15 @@ async fn reinstate_dispute(
         Err(error) => return Err(error),
     };
     let voluntary_minor = voluntary.minor_units;
-    let refunded = totals.refunded.max(
-        voluntary
-            .prior_capture_refunded_minor
-            .saturating_add(voluntary_minor),
-    );
+    let refunded = if order.pre_credit_refunded {
+        order.minor_units
+    } else {
+        totals.refunded.max(
+            voluntary
+                .prior_capture_refunded_minor
+                .saturating_add(voluntary_minor),
+        )
+    };
     let withheld: i64 = sqlx::query_scalar(
         "SELECT COALESCE((SELECT $2-credited FROM wallet_purchase_lots WHERE purchase_id=$1),0)",
     )
@@ -1009,6 +1038,31 @@ async fn reinstate_dispute(
         return Err(Error::InvalidInput);
     }
 
+    if order.receipt_id.is_none() {
+        // Retire only the legacy zero-debit fence for this reinstated
+        // dispute. Its signed revision, payment event, and capture journal
+        // remain available for audit and replay.
+        sqlx::query(
+            "DELETE FROM coin_purchase_reversals f
+             USING stripe_capture_evidence c, stripe_dispute_revisions d
+             WHERE f.order_id=$1 AND f.payer_account_id=$2 AND f.provider='stripe'
+               AND f.kind='chargeback' AND f.outcome='fenced' AND NOT f.partial AND f.debited=0
+               AND c.order_id=f.order_id AND c.environment=$3
+               AND d.order_id=c.order_id AND d.environment=c.environment AND d.merchant=c.merchant
+               AND d.capture_id=c.capture_id AND d.status='lost' AND d.dispute_id=$4
+               AND d.currency=c.currency AND d.minor_units=c.minor_units
+               AND f.provider_event_id='stripe:' || encode(sha256(convert_to(
+                   format('[%s,%s,%s]', to_json(d.environment), to_json(d.merchant),
+                          to_json(d.event_id)), 'UTF8')), 'hex')",
+        )
+        .bind(order.id)
+        .bind(order.payer)
+        .bind(&order.environment)
+        .bind(dispute)
+        .execute(&mut *tx)
+        .await?;
+    }
+
     let target = (order.intent_state == "chargeback").then_some(if refunded >= order.minor_units {
         OrderState::Refunded
     } else if covered == order.minor_units {
@@ -1021,11 +1075,18 @@ async fn reinstate_dispute(
     let code = match (target, order.receipt_id) {
         (Some(OrderState::Refunded), None) => Some("COIN_ORDER_REFUNDED_BEFORE_CREDIT"),
         (Some(OrderState::Chargeback), None) => Some("COIN_ORDER_CHARGEBACK_BEFORE_CREDIT"),
+        (Some(OrderState::Processing), None) => Some(REVIEW_CODE),
         (target, _) => target.map(OrderState::code),
     };
-    if target == Some(OrderState::Refunded) {
-        sqlx::query("UPDATE payment_intents SET state='refunded',updated_at=now() WHERE id=$1")
+    let intent_target = match target {
+        Some(OrderState::Refunded) => Some("refunded"),
+        Some(OrderState::Processing) => Some("succeeded"),
+        _ => None,
+    };
+    if let Some(state) = intent_target {
+        sqlx::query("UPDATE payment_intents SET state=$2,updated_at=now() WHERE id=$1")
             .bind(event.intent_id)
+            .bind(state)
             .execute(&mut *tx)
             .await?;
     }
@@ -1033,7 +1094,7 @@ async fn reinstate_dispute(
     // its payer and seller liabilities are all gone.
     sqlx::query(
         "WITH review AS (
-             SELECT o.review_required AND (o.code<>$2 OR EXISTS (
+             SELECT $5 OR (o.review_required AND (o.code<>$2 OR EXISTS (
                  SELECT FROM coin_outstanding_debts d WHERE d.owed>0 AND (
                      d.order_id=o.id OR EXISTS (
                          SELECT FROM coin_capture_reversals r
@@ -1041,10 +1102,10 @@ async fn reinstate_dispute(
                          WHERE r.order_id=o.id AND d.reversal_id IN (r.id,a.id)
                      )
                  )
-             )) AS required FROM coin_purchase_orders o WHERE o.id=$1
+             ))) AS required FROM coin_purchase_orders o WHERE o.id=$1
          )
          UPDATE coin_purchase_orders o SET state=COALESCE($3,state),
-                code=CASE WHEN review.required THEN o.code
+                code=CASE WHEN $5 THEN $4 WHEN review.required THEN o.code
                           WHEN $4 IS NOT NULL THEN $4
                           WHEN o.code=$2 THEN 'COIN_ORDER_PAID' ELSE o.code END,
                 review_required=review.required,revision=revision+1,updated_at=now()
@@ -1054,6 +1115,7 @@ async fn reinstate_dispute(
     .bind(REVERSAL_REVIEW_CODE)
     .bind(target.map(OrderState::as_str))
     .bind(code)
+    .bind(target == Some(OrderState::Processing))
     .execute(&mut *tx)
     .await?;
     audit(
@@ -1105,7 +1167,12 @@ async fn reversal_order(
         "SELECT o.id,o.payer_account_id AS payer,o.coins,o.state,o.receipt_id,o.environment,
                     o.sandbox_expired_at IS NOT NULL AS sandbox_expired,
                     i.state AS intent_state,i.provider_reference,i.amount AS minor_units,i.currency,
-                    o.minor_units AS order_minor_units,o.currency AS order_currency
+                    o.minor_units AS order_minor_units,o.currency AS order_currency,
+                    o.receipt_id IS NULL AND EXISTS (
+                        SELECT FROM coin_purchase_reversals r WHERE r.order_id=o.id
+                          AND r.kind='refund' AND r.provider='stripe' AND r.outcome='fenced'
+                          AND NOT r.partial AND r.debited=0
+                    ) AS pre_credit_refunded
              FROM payment_intents i JOIN coin_purchase_orders o ON o.payment_intent_id=i.id
              WHERE i.id=$1 AND i.provider=$2 FOR UPDATE OF i,o",
     )

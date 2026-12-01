@@ -433,6 +433,35 @@ impl Service {
                 SELECT e.event_id FROM stripe_verified_events e
                 WHERE environment=$1 AND merchant=$2 AND retry_at<=clock_timestamp()
                   AND (outcome='pending' OR (
+                       outcome='applied' AND e.effect->'action'->'Dispute'->>'status'='lost'
+                       AND EXISTS (
+                         SELECT FROM stripe_capture_evidence c
+                         JOIN stripe_dispute_revisions d
+                           ON d.environment=c.environment AND d.merchant=c.merchant
+                          AND d.order_id=c.order_id AND d.capture_id=c.capture_id
+                         JOIN coin_purchase_orders o ON o.id=c.order_id
+                         JOIN payment_events p ON p.intent_id=o.payment_intent_id
+                         WHERE c.environment=e.environment AND c.merchant=e.merchant
+                           AND d.event_id=e.event_id AND d.status='lost'
+                           AND d.minor_units=c.minor_units AND d.currency=c.currency
+                           AND e.effect->>'payment_intent'=c.payment_intent
+                           AND e.effect->'action'->'Dispute'->>'capture'=c.capture_id
+                           AND e.effect->'amount'->'minor_units'=to_jsonb(c.minor_units)
+                           AND e.effect->'amount'->>'currency'=c.currency
+                           AND o.receipt_id IS NULL AND o.state IN ('processing','refunded','chargeback')
+                           AND NOT EXISTS (SELECT FROM invoices WHERE intent_id=o.payment_intent_id)
+                           AND NOT EXISTS (SELECT FROM wallet_operations WHERE id=o.payment_intent_id)
+                           AND NOT EXISTS (SELECT FROM wallet_purchase_lots WHERE purchase_id=o.id)
+                           AND p.provider='stripe' AND p.state='chargeback'
+                           AND p.provider_event_id='stripe:' || encode(sha256(convert_to(
+                               format('[%s,%s,%s]', to_json(e.environment), to_json(e.merchant),
+                                      to_json(e.event_id)), 'UTF8')), 'hex')
+                           AND NOT EXISTS (
+                               SELECT FROM coin_capture_reversals r
+                               WHERE r.order_id=o.id AND r.dispute_id=d.dispute_id AND r.phase='lost'
+                           )
+                       )
+                  ) OR (
                        outcome IN ('review','rejected','illegal_transition','ignored') AND EXISTS (
                          SELECT FROM stripe_capture_evidence c
                          WHERE c.environment=e.environment AND c.merchant=e.merchant
@@ -501,7 +530,11 @@ impl Service {
         .bind(environment).bind(merchant).bind(id)
         .fetch_one(&mut *tx).await?;
         let event_id = id.to_owned();
+        // Recovery selects applied losses only when the old native route
+        // recorded a payment event without its capture reversal.
+        let legacy_loss = recover && status == "applied";
         if status != "pending"
+            && !legacy_loss
             && !(recover
                 && matches!(
                     status.as_str(),
@@ -521,7 +554,7 @@ impl Service {
         };
         let (outcome, missing_capture) = match &journal.effect {
             Some(effect) => {
-                self.apply_qualified(&mut tx, merchant, &journal, effect, expired)
+                self.apply_qualified(&mut tx, merchant, &journal, effect, expired, legacy_loss)
                     .await?
             }
             None => (Some(Outcome::Ignored), false),
@@ -604,6 +637,7 @@ impl Service {
         event: &Journal,
         effect: &Effect,
         expired: bool,
+        legacy_loss: bool,
     ) -> Result<(Option<Outcome>, bool), Error> {
         let environment = &self.provider.environment;
         let order_id = match effect.action {
@@ -766,7 +800,8 @@ impl Service {
                     .await?
                 {
                     Some(true) => {}
-                    Some(false) => return Ok((Some(Outcome::Ignored), false)),
+                    Some(false) if !legacy_loss => return Ok((Some(Outcome::Ignored), false)),
+                    Some(false) => {}
                     None => return Ok((None, false)),
                 }
                 EventState::Chargeback
@@ -809,7 +844,9 @@ impl Service {
                 || sqlx::query_scalar::<_, bool>(
                     "SELECT o.receipt_id IS NOT NULL OR EXISTS (
                          SELECT FROM coin_capture_reversals WHERE order_id=o.id
-                     ) FROM coin_purchase_orders o WHERE o.id=$1",
+                     ) OR i.state='chargeback'
+                     FROM coin_purchase_orders o JOIN payment_intents i ON i.id=o.payment_intent_id
+                     WHERE o.id=$1",
                 )
                 .bind(binding.order_id)
                 .fetch_one(&mut **tx)
@@ -828,9 +865,9 @@ impl Service {
             },
             state,
         };
-        if reversal
-            && (incremental || matches!(&effect.action, Action::Dispute(d) if d.status == "won"))
-        {
+        // Every qualified dispute needs a capture journal entry, including
+        // a full loss that occurs before any coins are credited.
+        if reversal && (incremental || matches!(&effect.action, Action::Dispute(_))) {
             let phase = match &effect.action {
                 Action::Refund { .. } => CapturePhase::Refund,
                 Action::Dispute(dispute) if dispute.status == "won" => {
