@@ -130,6 +130,12 @@ continue counting after the hour. Order allocation independently caps those
 unpaid states at 100 under the same payer lock. Identical request replays remain
 available without allocating quotes, orders, or payment intents.
 
+`GET /api/v1/native-account/coin-purchases/orders` returns the same recent-order
+array as the catalogue's `recent_orders` field (up to 20, newest first). It
+requires a `game:account-services` bearer token and accepts no query parameters.
+If the catalogue returns 503 at the quote cap, use this read to recover the
+request ID for an existing order and look it up through `requests/{request_id}`.
+
 Browser `store_web_topups` refunds are refused after coin delivery while
 reversal/debt handling is unavailable. Before delivery, refunds retain their
 existing behavior: webhook processing and the worker lock the same intent, so

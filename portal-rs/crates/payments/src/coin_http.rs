@@ -38,7 +38,7 @@ pub fn router(pool: PgPool, service: Service) -> Router {
                 .head(|| async { (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")]) }),
         )
         .route(&format!("{API}/balance"), get(balance))
-        .route(&format!("{API}/orders"), post(create))
+        .route(&format!("{API}/orders"), get(orders).post(create))
         .route(&format!("{API}/requests/{{request_id}}"), get(status))
         .route(
             &format!("{API}/requests/{{request_id}}/reconcile"),
@@ -186,6 +186,23 @@ async fn balance(
                 return Err(CoinError::Invalid);
             }
             service.balance(payer).await
+        }
+        .await,
+    )
+}
+
+async fn orders(
+    State(service): State<Service>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> Response {
+    reply(
+        async {
+            let (service, payer) = payer(&service, &headers).await?;
+            if query.is_some_and(|query| !query.is_empty()) {
+                return Err(CoinError::Invalid);
+            }
+            service.native_orders(payer).await
         }
         .await,
     )

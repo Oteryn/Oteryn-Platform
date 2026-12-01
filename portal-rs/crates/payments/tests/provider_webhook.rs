@@ -16,9 +16,13 @@ use axum::{
 };
 use oteryn_payments::{
     TestProvider,
-    coin::{CoinOrder, CoinOrderRequest, CoinSettings, OrderState, parse_packages},
+    coin::{
+        CoinOrder, CoinOrderRequest, CoinSettings, MAX_RECENT_ORDERS, OrderState, parse_packages,
+    },
+    coin_http,
     coin_store::{
-        CoinError, CoinHost, CoinPurchases, Debit, HostFuture, Ownership, WalletSnapshot,
+        CoinError, CoinHost, CoinPurchases, Debit, HostFuture, MAX_OUTSTANDING_QUOTES, Ownership,
+        WalletSnapshot,
     },
     provider_webhook::{
         MAX_BODY_BYTES, PATH, ProviderWebhook, SIGNATURE_HEADER, TIMESTAMP_HEADER, WebhookSettings,
@@ -50,6 +54,7 @@ const PACKAGE: &str = "01934f10-7c02-7001-805b-3b1122334402";
 struct Host {
     pool: PgPool,
     fail: Arc<AtomicU8>,
+    tokens: Vec<(&'static str, Uuid)>,
 }
 impl Host {
     fn ledger(&self) -> Ledger<Self, Self, Self> {
@@ -82,8 +87,13 @@ impl AuditHook for Host {
     }
 }
 impl CoinHost for Host {
-    fn payer<'a>(&'a self, _: &'a str) -> HostFuture<'a, Result<Uuid, CoinError>> {
-        Box::pin(async { Err(CoinError::Unauthorized) })
+    fn payer<'a>(&'a self, bearer: &'a str) -> HostFuture<'a, Result<Uuid, CoinError>> {
+        Box::pin(async move {
+            self.tokens
+                .iter()
+                .find_map(|(token, account)| (*token == bearer).then_some(*account))
+                .ok_or(CoinError::Unauthorized)
+        })
     }
     fn ownership(&self, _: Uuid, _: Uuid) -> HostFuture<'_, Ownership> {
         Box::pin(async { Ownership::Owned })
@@ -252,8 +262,8 @@ impl Harness {
             self.settings(enabled),
             self.provider.clone(),
             Arc::new(Host {
-                pool: self.pool.clone(),
                 fail: Arc::new(AtomicU8::new(fail)),
+                ..self.host()
             }),
         ))
     }
@@ -304,6 +314,7 @@ impl Harness {
         Host {
             pool: self.pool.clone(),
             fail: Arc::default(),
+            tokens: Vec::new(),
         }
     }
     async fn paid_order(&self) -> (Uuid, Uuid, String) {
@@ -1144,10 +1155,7 @@ async fn audit_09_01_ceiling_settlement_is_held_and_balance_readable() -> TestRe
         h.pool.clone(),
         settings,
         h.provider.clone(),
-        Arc::new(Host {
-            pool: h.pool.clone(),
-            fail: Arc::default(),
-        }),
+        Arc::new(h.host()),
     );
     h.host()
         .ledger()
@@ -1265,10 +1273,7 @@ async fn audit_09_05_catalogue_reuses_caps_and_prunes_quotes() -> TestResult {
         h.pool.clone(),
         settings,
         h.provider.clone(),
-        Arc::new(Host {
-            pool: h.pool.clone(),
-            fail: Arc::default(),
-        }),
+        Arc::new(h.host()),
     );
     assert_eq!(
         two_packages
@@ -1327,6 +1332,128 @@ async fn audit_09_05_catalogue_reuses_caps_and_prunes_quotes() -> TestResult {
         started.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn native_order_history_recovers_a_lost_response_at_the_quote_cap() -> TestResult {
+    const CATALOGUE: &str = "/api/v1/native-account/coin-purchases/catalogue";
+    const ORDERS: &str = "/api/v1/native-account/coin-purchases/orders";
+    const REQUESTS: &str = "/api/v1/native-account/coin-purchases/requests";
+    let h = Harness::new().await?.ok_or("PostgreSQL is required")?;
+    let payer = Uuid::now_v7();
+    let other = Uuid::now_v7();
+    let app = || {
+        let service = Arc::new(CoinPurchases::new(
+            h.pool.clone(),
+            h.settings(true),
+            TestProvider::new(&[9; 32]).unwrap(),
+            Arc::new(Host {
+                tokens: vec![("payer-token", payer), ("other-token", other)],
+                ..h.host()
+            }),
+        ));
+        coin_http::router(h.pool.clone(), Some(service))
+    };
+    let get = |path: &str, bearer: &str| {
+        Request::get(path)
+            .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let post = |body: &Value| {
+        Request::post(ORDERS)
+            .header(header::AUTHORIZATION, "Bearer payer-token")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+
+    let issuing_app = app();
+    let mut last_request = Value::Null;
+    for _ in 0..MAX_OUTSTANDING_QUOTES {
+        let (status, catalogue) = send(&issuing_app, get(CATALOGUE, "payer-token")).await;
+        assert_eq!(status, StatusCode::OK);
+        let catalogue: Value = serde_json::from_slice(&catalogue)?;
+        last_request = json!({
+            "version": 1,
+            "request_id": Uuid::now_v7(),
+            "package_id": PACKAGE,
+            "quote_id": catalogue["packages"][0]["quote_id"],
+            "character_id": null,
+        });
+        let response = issuing_app.clone().oneshot(post(&last_request)).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        // Simulate a caller that loses the response and then forgets its request ID.
+        drop(response);
+    }
+    drop(issuing_app);
+
+    // Older consumed quotes still count while their orders await payment.
+    sqlx::query(
+        "UPDATE coin_purchase_quotes SET created_at=now()-interval '2 hours',
+            consumed_at=now()-interval '2 hours', expires_at=now()-interval '2 hours'
+         WHERE payer_account_id=$1",
+    )
+    .bind(payer)
+    .execute(&h.pool)
+    .await?;
+    let pending = "SELECT count(*) FROM coin_purchase_quotes q JOIN coin_purchase_orders o
+                   ON o.quote_id=q.id WHERE q.consumed_at IS NOT NULL AND o.state='awaiting_payment'";
+    assert_eq!(h.count(pending).await, MAX_OUTSTANDING_QUOTES);
+
+    let recovery_app = app();
+    assert_eq!(
+        send(&recovery_app, get(CATALOGUE, "payer-token")).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let (status, history) = send(&recovery_app, get(ORDERS, "payer-token")).await;
+    assert_eq!(status, StatusCode::OK);
+    let history: Vec<Value> = serde_json::from_slice(&history)?;
+    assert_eq!(i64::try_from(history.len())?, MAX_RECENT_ORDERS);
+    let recovered = &history[0];
+    assert_eq!(recovered["request_id"], last_request["request_id"]);
+    assert_eq!(recovered["state"], "awaiting_payment");
+    let detail = format!("{REQUESTS}/{}", recovered["request_id"].as_str().unwrap());
+    for request in [get(&detail, "payer-token"), post(&last_request)] {
+        let (status, body) = send(&recovery_app, request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(serde_json::from_slice::<Value>(&body)?, *recovered);
+    }
+
+    assert_eq!(
+        send(&recovery_app, get(ORDERS, "other-token")).await,
+        (StatusCode::OK, b"[]".to_vec())
+    );
+    assert_eq!(
+        send(&recovery_app, get(&detail, "other-token")).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(&recovery_app, get(ORDERS, "invalid-token")).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send(
+            &recovery_app,
+            get(&format!("{ORDERS}?payer_account_id={payer}"), "other-token")
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    let off = coin_http::router(h.pool.clone(), None);
+    assert_eq!(
+        send(&off, get(ORDERS, "payer-token")).await,
+        (StatusCode::SERVICE_UNAVAILABLE, vec![])
+    );
+    assert_eq!(h.count(pending).await, MAX_OUTSTANDING_QUOTES);
+    for query in [
+        "SELECT count(*) FROM coin_purchase_quotes",
+        "SELECT count(*) FROM coin_purchase_orders",
+        "SELECT count(*) FROM payment_intents",
+    ] {
+        assert_eq!(h.count(query).await, MAX_OUTSTANDING_QUOTES);
+    }
+    h.finish().await
 }
 
 /// A coin event signed for `CoinPurchases::webhook` (the sandbox event shape).

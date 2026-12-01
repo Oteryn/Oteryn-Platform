@@ -706,6 +706,13 @@ impl CoinPurchases {
         self.recent_orders(&mut connection, payer, true).await
     }
 
+    /// Read the payer's recent orders independently of quote issuance.
+    pub(crate) async fn native_orders(&self, payer: Uuid) -> Result<Vec<CoinOrder>, CoinError> {
+        self.enabled()?;
+        let mut connection = self.pool.acquire().await?;
+        self.recent_orders(&mut connection, payer, false).await
+    }
+
     pub(crate) async fn browser_quote(
         &self,
         payer: Uuid,
