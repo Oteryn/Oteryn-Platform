@@ -171,7 +171,7 @@ pub(super) const CREATE_V2_MEMBERS: [&str; 15] = [
 ];
 /// Validate a create intent v2: canonical, exact ordered members, closed value sets.
 /// A v1 create (no sex or vocation) is refused: it is retired and never served.
-pub(super) fn create_intent(raw: &[u8]) -> Result<Value, Error> {
+pub(crate) fn create_intent(raw: &[u8]) -> Result<Value, Error> {
     let v = decode(raw, 4096)?;
     exact(&v, &CREATE_V2_MEMBERS)?;
     if v.get("contract_version") != Some(&Value::Unsigned(2))

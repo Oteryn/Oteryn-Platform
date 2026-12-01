@@ -14,6 +14,10 @@ use tower::ServiceExt;
 const NOTICE: &str = include_str!("fixtures/notice.json");
 const RECEIPT: &str = include_str!("../commands/fixtures/create-receipt.json");
 const OP: &str = "0192a000-0000-7000-8000-000000000001";
+const RETIRED_CREATE: &str = include_str!("../commands/fixtures/create-intent.json");
+pub(super) const CURRENT_CREATE: &str = include_str!(
+    "../../../../../docs/contracts/fixtures/character-create-v2/create-intent-knight.json"
+);
 fn settings() -> Settings {
     Settings {
         enabled: true,
@@ -236,6 +240,20 @@ async fn database_with_connections(
     apply_restore: bool,
     maximum: u32,
 ) -> Option<(PgPool, PgPool, String)> {
+    let (pool, admin, schema) = empty_database(maximum).await?;
+    sqlx::raw_sql(include_str!(
+        "../../../../migrations/20261105160001_t22_character_commands.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    if apply_restore {
+        sqlx::raw_sql(MIGRATIONS).execute(&pool).await.unwrap();
+    }
+    Some((pool, admin, schema))
+}
+
+async fn empty_database(maximum: u32) -> Option<(PgPool, PgPool, String)> {
     let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
         eprintln!("SKIPPED DB test: PORTAL_TEST_DATABASE_URL is unset");
         return None;
@@ -266,15 +284,6 @@ async fn database_with_connections(
         .connect(&url)
         .await
         .unwrap();
-    sqlx::raw_sql(include_str!(
-        "../../../../migrations/20261105160001_t22_character_commands.sql"
-    ))
-    .execute(&pool)
-    .await
-    .unwrap();
-    if apply_restore {
-        sqlx::raw_sql(MIGRATIONS).execute(&pool).await.unwrap();
-    }
     Some((pool, admin, schema))
 }
 async fn cleanup(pool: PgPool, admin: PgPool, schema: String) {
@@ -286,7 +295,10 @@ async fn cleanup(pool: PgPool, admin: PgPool, schema: String) {
     admin.close().await;
 }
 async fn seed(pool: &PgPool) {
-    let intent = include_str!("../commands/fixtures/create-intent.json");
+    seed_create(pool, CURRENT_CREATE).await;
+}
+
+async fn seed_create(pool: &PgPool, intent: &str) {
     let v: serde_json::Value = serde_json::from_str(intent).unwrap();
     let binding = format!(
         "{{\"account_id\":{},\"target_world_id\":{},\"requested_name\":{}}}",
@@ -355,6 +367,14 @@ async fn db_reopens_receipts_preserves_history_and_queues_reversed_outcome() {
     assert_eq!(
         response(app.clone(), PATH, NOTICE, Some(1)).await,
         (StatusCode::OK, expected)
+    );
+    let (status, pending) = game_create_request(&app, "pending").await;
+    assert_eq!(status, StatusCode::OK);
+    let pending: serde_json::Value = serde_json::from_str(&pending).unwrap();
+    assert_eq!(pending["pending"][0]["operation_id"], OP);
+    assert_eq!(
+        game_create_request(&app, "read").await,
+        (StatusCode::OK, CURRENT_CREATE.into())
     );
     let commands = Commands::new(pool.clone(), command_settings());
     assert!(
@@ -921,13 +941,219 @@ async fn fx_closure_at_restored_generation() {
     cleanup(pool, admin, schema).await;
 }
 
+async fn qualified_app(pool: &PgPool) -> axum::Router {
+    use crate::services::{Services, Settings as ServiceSettings, router_with_restore};
+    router_with_restore(
+        Services::new(
+            pool.clone(),
+            ServiceSettings {
+                exchange_enabled: true,
+                command_authority: settings().source_authority,
+                ..ServiceSettings::default()
+            },
+        ),
+        settings(),
+        None,
+        None,
+        command_settings(),
+        identities(true),
+    )
+    .await
+}
+
+async fn game_create_request(exchange: &axum::Router, endpoint: &str) -> (StatusCode, String) {
+    let raw = match endpoint {
+        "read" => include_str!("../commands/fixtures/read-request.json"),
+        "pending" => include_str!("../commands/fixtures/pending-request.json"),
+        _ => panic!("unexpected command endpoint"),
+    }
+    .replace("oteryn:character-authority:primary", "oteryn-game-eu1");
+    response(
+        exchange.clone(),
+        &format!("/internal/v1/game-auth/character-commands/{endpoint}"),
+        &raw,
+        Some(2),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn db_restore_refuses_retired_create_before_reopening() {
+    assert_restore_refuses_unreadable_create(RETIRED_CREATE).await;
+}
+
+#[tokio::test]
+async fn db_restore_refuses_invalid_current_create_before_reopening() {
+    assert_restore_refuses_unreadable_create(include_str!(
+        "../../../../../docs/contracts/fixtures/character-create-v2/rejected-vocation-lowercase.json"
+    ))
+    .await;
+}
+
+async fn assert_restore_refuses_unreadable_create(intent: &str) {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some((pool, admin, schema)) = database().await else {
+        return;
+    };
+    seed_create(&pool, intent).await;
+    let exchange = qualified_app(&pool).await;
+    let first = receipt(3);
+    assert_eq!(
+        response(exchange.clone(), RECEIPT_PATH, &first, Some(2))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        game_create_request(&exchange, "read").await,
+        (StatusCode::NOT_FOUND, String::new())
+    );
+    for (raw, peer, expected) in [
+        (NOTICE, Some(2), StatusCode::UNAUTHORIZED),
+        ("{}", Some(1), StatusCode::BAD_REQUEST),
+        (NOTICE, Some(1), StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        assert_eq!(
+            response(exchange.clone(), PATH, raw, peer).await,
+            (expected, String::new())
+        );
+    }
+    // Rebuild the router to prove the refusal and deduplication survive restart.
+    let exchange = qualified_app(&pool).await;
+    let (first_retry, concurrent_retry) = tokio::join!(
+        response(exchange.clone(), PATH, NOTICE, Some(1)),
+        response(exchange.clone(), PATH, NOTICE, Some(1)),
+    );
+    for result in [first_retry, concurrent_retry] {
+        assert_eq!(result, (StatusCode::SERVICE_UNAVAILABLE, String::new()));
+    }
+    let stored: (String, String, String, bool, i64, i64) = sqlx::query_as(
+        "SELECT c.state,c.intent_json,c.receipt_json,r.superseded_at IS NULL,
+                (SELECT count(*) FROM character_restore_notices),
+                (SELECT count(*) FROM character_restore_reopens)
+         FROM character_commands c JOIN character_restore_receipts r ON r.operation_id=c.id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stored,
+        ("TERMINAL".into(), intent.into(), first.clone(), true, 0, 0)
+    );
+    let alarms = Restore::new(pool.clone(), settings())
+        .queue()
+        .await
+        .unwrap();
+    assert_eq!(alarms.len(), 1);
+    assert_eq!(
+        alarms[0].event_id,
+        Some(wire::decode(NOTICE.as_bytes()).unwrap().id)
+    );
+    assert_eq!(
+        alarms[0].reason,
+        "character_authority.restore_notice_exchange_unavailable"
+    );
+
+    // A restore whose cut does not include the decision can still acknowledge.
+    let later_cut = notice(4, 5);
+    let event = wire::decode(later_cut.as_bytes()).unwrap().id;
+    assert_eq!(
+        response(exchange.clone(), PATH, &later_cut, Some(1)).await,
+        (StatusCode::OK, wire::status(event, 0, 0))
+    );
+    assert_eq!(
+        response(exchange, RECEIPT_PATH, &first, Some(2)).await.0,
+        StatusCode::OK
+    );
+    cleanup(pool, admin, schema).await;
+}
+
+async fn seed_historical_reopen(pool: &PgPool) {
+    // Reproduce a committed reopen from before validation of the intent version.
+    let notice = wire::decode(NOTICE.as_bytes()).unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation,reopened_count) VALUES ($1,$2,$3,1)")
+        .bind(notice.id).bind(NOTICE).bind(notice.new_generation).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO character_restore_reopens(restore_event_id,operation_id,superseded_receipt_id) SELECT $1,operation_id,id FROM character_restore_receipts WHERE operation_id=$2 AND superseded_at IS NULL")
+        .bind(notice.id).bind(Uuid::parse_str(OP).unwrap()).execute(&mut *tx).await.unwrap();
+    sqlx::query("UPDATE character_commands SET receipt_json=NULL,state='PENDING' WHERE id=$1")
+        .bind(Uuid::parse_str(OP).unwrap())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn db_restore_refuses_to_carry_retired_create_until_historical_reopen_settles() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some((pool, admin, schema)) = database().await else {
+        return;
+    };
+    seed_create(&pool, RETIRED_CREATE).await;
+    let exchange = qualified_app(&pool).await;
+    assert_eq!(
+        response(exchange.clone(), RECEIPT_PATH, &receipt(3), Some(2))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    seed_historical_reopen(&pool).await;
+    assert_eq!(
+        game_create_request(&exchange, "pending").await,
+        (
+            StatusCode::OK,
+            r#"{"contract_version":1,"pending":[]}"#.into()
+        )
+    );
+    assert_eq!(
+        game_create_request(&exchange, "read").await,
+        (StatusCode::NOT_FOUND, String::new())
+    );
+    let next = notice(5, 6);
+    assert_eq!(
+        response(exchange.clone(), PATH, &next, Some(1)).await,
+        (StatusCode::SERVICE_UNAVAILABLE, String::new())
+    );
+    let rows: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM character_restore_notices),
+                (SELECT count(*) FROM character_restore_reopens WHERE new_receipt_id IS NULL)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, (1, 1));
+    let historical_event = wire::decode(NOTICE.as_bytes()).unwrap().id;
+    assert_eq!(
+        response(exchange.clone(), PATH, NOTICE, Some(1)).await,
+        (StatusCode::OK, wire::status(historical_event, 1, 1))
+    );
+    // The refused notice did not advance the receipt generation floor.
+    assert_eq!(
+        response(exchange.clone(), RECEIPT_PATH, &receipt(4), Some(2))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        response(exchange.clone(), PATH, NOTICE, Some(1)).await,
+        (StatusCode::OK, wire::status(historical_event, 1, 0))
+    );
+    let event = wire::decode(next.as_bytes()).unwrap().id;
+    assert_eq!(
+        response(exchange, PATH, &next, Some(1)).await,
+        (StatusCode::OK, wire::status(event, 0, 0))
+    );
+    cleanup(pool, admin, schema).await;
+}
+
 #[tokio::test]
 async fn db_retired_create_leaves_room_for_v2_and_still_reconciles() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Some((pool, admin, schema)) = database().await else {
         return;
     };
-    seed(&pool).await;
+    seed_create(&pool, RETIRED_CREATE).await;
     let retired = Uuid::parse_str(OP).unwrap();
     let commands = Commands::new(
         pool.clone(),
@@ -976,6 +1202,7 @@ async fn db_retired_create_leaves_room_for_v2_and_still_reconciles() {
         StatusCode::OK
     );
     let event = wire::decode(NOTICE.as_bytes()).unwrap().id;
+    seed_historical_reopen(&pool).await;
     assert_eq!(
         response(app.clone(), PATH, NOTICE, Some(1)).await,
         (StatusCode::OK, wire::status(event, 1, 1))
@@ -1001,7 +1228,7 @@ async fn db_retired_create_leaves_room_for_v2_and_still_reconciles() {
     assert_eq!(history, [first, replacement]);
     assert_eq!(
         commands.status(retired).await.unwrap().intent_json,
-        include_str!("../commands/fixtures/create-intent.json")
+        RETIRED_CREATE
     );
     cleanup(pool, admin, schema).await;
 }
@@ -1010,22 +1237,15 @@ async fn db_retired_create_leaves_room_for_v2_and_still_reconciles() {
 async fn db_owner_sees_retired_create_awaiting_reconciliation() {
     use crate::create_web::{BrowserContext, Settings as WebSettings, router as web_router};
     use axum::Extension;
+    use oteryn_identity::export::{ExportConfig, stream_download};
+    use sha2::{Digest, Sha256};
 
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
-    let Some((pool, admin, schema)) = database().await else {
+    let Some((pool, admin, schema)) = empty_database(10).await else {
         return;
     };
-    seed(&pool).await;
-    sqlx::raw_sql(concat!(
-        include_str!("../../../../migrations/20261105155256_t03_accounts.sql"),
-        include_str!(
-            "../../../../migrations/20261105220209_accounts_native_security_generation.sql"
-        ),
-        include_str!("../../../../migrations/20261105220231_t22c_creation_policy.sql"),
-    ))
-    .execute(&pool)
-    .await
-    .unwrap();
+    oteryn_db::migrate(&pool).await.unwrap();
+    seed_create(&pool, RETIRED_CREATE).await;
     let account: Uuid = sqlx::query_scalar("SELECT account_id FROM character_commands WHERE id=$1")
         .bind(Uuid::parse_str(OP).unwrap())
         .fetch_one(&pool)
@@ -1033,22 +1253,25 @@ async fn db_owner_sees_retired_create_awaiting_reconciliation() {
         .unwrap();
     let other = Uuid::now_v7();
     for id in [account, other] {
-        sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES ($1,$2,'test-only','active','en')")
+        sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES ($1,$2,'test-only','active','en',now())")
             .bind(id).bind(format!("{id}@example.invalid")).execute(&pool).await.unwrap();
     }
-    let app = web_router::<_, _, _, ()>(
-        pool.clone(),
-        WebSettings {
-            enabled: true,
-            commands: command_settings(),
-        },
-        |account, _| async move {
-            Ok(BrowserContext {
-                account_id: Some(account),
-                ..Default::default()
-            })
-        },
-    );
+    let browser = |enabled| {
+        web_router::<_, _, _, ()>(
+            pool.clone(),
+            WebSettings {
+                enabled,
+                commands: command_settings(),
+            },
+            |account, _| async move {
+                Ok(BrowserContext {
+                    account_id: Some(account),
+                    ..Default::default()
+                })
+            },
+        )
+    };
+    let app = browser(true);
     for (lang, message) in [
         ("en", "awaiting reconciliation"),
         ("pl", "oczekuje na uzgodnienie"),
@@ -1075,6 +1298,84 @@ async fn db_owner_sees_retired_create_awaiting_reconciliation() {
                 .unwrap()
                 .status(),
             StatusCode::NOT_FOUND
+        );
+        let disabled = browser(false)
+            .layer(Extension(account))
+            .oneshot(request())
+            .await
+            .unwrap();
+        assert_eq!(disabled.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    let exchange = qualified_app(&pool).await;
+    assert_eq!(
+        response(exchange.clone(), RECEIPT_PATH, &receipt(3), Some(2))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        response(exchange, PATH, NOTICE, Some(1)).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    for (lang, message) in [
+        ("en", "Game confirmed that your character was created."),
+        ("pl", "Gra potwierdziła utworzenie postaci."),
+    ] {
+        let owner = app
+            .clone()
+            .layer(Extension(account))
+            .oneshot(
+                Request::get(format!("/{lang}/account/characters/requests/{OP}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(owner.status(), StatusCode::OK);
+        let body = to_bytes(owner.into_body(), 65536).await.unwrap();
+        assert!(std::str::from_utf8(&body).unwrap().contains(message));
+    }
+
+    let config = ExportConfig { enabled: true };
+    for (id, token, expected_commands) in [(account, "a".repeat(64), 1), (other, "b".repeat(64), 0)]
+    {
+        sqlx::query(
+            "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,
+                idle_expires_at,absolute_expires_at,sudo_until)
+             VALUES ($1,$2,$3,'restore test',now()+interval '1 hour',now()+interval '1 day',
+                now()+interval '5 minutes')",
+        )
+        .bind(Sha256::digest(token.as_bytes()).to_vec())
+        .bind(id)
+        .bind("c".repeat(64))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let body = stream_download(&pool, &config, &token).await.unwrap();
+        let bytes = to_bytes(body, 65536).await.unwrap();
+        let export: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let commands = export["character_commands"].as_array().unwrap();
+        assert_eq!(commands.len(), expected_commands);
+        if let Some(command) = commands.first() {
+            assert_eq!(command["id"], OP);
+            assert_eq!(command["state"], "TERMINAL");
+        }
+        assert_eq!(export["character_restore_queue"], serde_json::json!([]));
+        assert_eq!(
+            stream_download(&pool, &ExportConfig::default(), &token)
+                .await
+                .err(),
+            Some(StatusCode::NOT_FOUND)
+        );
+        sqlx::query("UPDATE web_sessions SET sudo_until=NULL WHERE account_id=$1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            stream_download(&pool, &config, &token).await.err(),
+            Some(StatusCode::FORBIDDEN)
         );
     }
     cleanup(pool, admin, schema).await;

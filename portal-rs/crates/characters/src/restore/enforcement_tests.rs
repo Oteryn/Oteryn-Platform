@@ -197,7 +197,7 @@ async fn notice_replays_wait_for_replacement_enforcement_evidence() -> TestResul
     };
     let (pool, admin, schema) = database(url.parse()?).await?;
     seed_result(&pool, 1).await?;
-    let intent = include_str!("../commands/fixtures/create-intent.json");
+    let intent = super::tests::CURRENT_CREATE;
     sqlx::query(
         "INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,binding_json,intent_json)
          SELECT operation_id,issuer_decision_id,'enforcement-mixed',command,account_id,$1,$1

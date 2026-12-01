@@ -160,6 +160,24 @@ impl Restore {
             {
                 return self.reject_unavailable_exchange(tx, notice.id, EXCHANGE_UNAVAILABLE).await;
             }
+            // A configured exchange may still refuse an intent. Validate new
+            // and carried creates with the same decoder as the exact Game read.
+            // A replacement receipt alone depends on evidence Game may have lost.
+            let creates: Vec<String> = sqlx::query_scalar(
+                "SELECT c.intent_json FROM character_restore_reopens r
+                 JOIN character_commands c ON c.id=r.operation_id
+                 WHERE r.restore_event_id=$1 AND c.command=$2",
+            )
+            .bind(notice.id)
+            .bind(crate::commands::CREATE)
+            .fetch_all(&mut *tx)
+            .await?;
+            if creates
+                .iter()
+                .any(|raw| crate::commands::create_intent(raw.as_bytes()).is_err())
+            {
+                return self.reject_unavailable_exchange(tx, notice.id, EXCHANGE_UNAVAILABLE).await;
+            }
             sqlx::query("UPDATE character_commands SET receipt_json=NULL,state='PENDING',updated_at=clock_timestamp() WHERE state='TERMINAL' AND id IN (SELECT operation_id FROM character_restore_reopens WHERE restore_event_id=$1)").bind(notice.id).execute(&mut *tx).await?;
             let reopened = add_count(add_count(count, store_count)?, enforcement_count)?;
             sqlx::query(
