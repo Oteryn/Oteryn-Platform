@@ -304,6 +304,8 @@ async fn statistics(
 }
 
 async fn rate_rows(pool: &PgPool) -> Result<Rows, StatusCode> {
+    const REGISTRATION_ATTEMPT: &str = "identity-registration-attempt";
+    const REGISTRATION_CHALLENGE: &str = "identity-registration-challenge";
     let registration = bounded(pool, |connection| {
         Box::pin(async {
             Ok(oteryn_identity::abuse::policy::read(connection)
@@ -315,12 +317,12 @@ async fn rate_rows(pool: &PgPool) -> Result<Rows, StatusCode> {
     let identity = [
         ("identity-consent-mutation", 10, 60),
         (
-            "identity-registration-attempt",
+            REGISTRATION_ATTEMPT,
             i64::from(registration.attempt_limit),
             i64::from(registration.rate_window_seconds),
         ),
         (
-            "identity-registration-challenge",
+            REGISTRATION_CHALLENGE,
             i64::from(registration.challenge_limit),
             i64::from(registration.rate_window_seconds),
         ),
@@ -332,22 +334,30 @@ async fn rate_rows(pool: &PgPool) -> Result<Rows, StatusCode> {
         .collect();
     policies.sort_unstable_by_key(|policy| policy.0);
     let names: Vec<_> = policies.iter().map(|policy| policy.0).collect();
-    let thresholds: Vec<_> = policies.iter().map(|policy| policy.1).collect();
+    // Legacy registration counters have no recorded threshold and the policy can
+    // change. Only fixed limits can classify those counters by their count.
+    let legacy_thresholds: Vec<_> = policies
+        .iter()
+        .map(|(name, limit, _)| match *name {
+            REGISTRATION_ATTEMPT | REGISTRATION_CHALLENGE => None,
+            _ => Some(*limit),
+        })
+        .collect();
     // The counter saturates at limit + 1. Each saturated window proves at least
     // one denied key charge, but cannot tell us how many later charges it denied.
     let counts = bounded(pool, |connection| {
         Box::pin(
             sqlx::query_scalar::<_, i64>(
                 "SELECT count(r.limiter_name)
-         FROM unnest($1::text[], $2::bigint[]) WITH ORDINALITY AS p(name, threshold, ord)
+         FROM unnest($1::text[], $2::bigint[]) WITH ORDINALITY AS p(name, legacy_threshold, ord)
          LEFT JOIN web_rate_limits r ON r.limiter_name = p.name
-           AND (r.denied OR (r.limit_threshold IS NULL AND r.count > p.threshold))
+           AND (r.denied OR (r.limit_threshold IS NULL AND r.count > p.legacy_threshold))
            AND r.window_start >= statement_timestamp() - interval '1 hour'
            AND r.window_start <= statement_timestamp()
          GROUP BY p.ord ORDER BY p.ord",
             )
             .bind(names)
-            .bind(thresholds)
+            .bind(legacy_thresholds)
             .fetch_all(connection),
         )
     })
