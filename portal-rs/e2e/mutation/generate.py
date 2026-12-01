@@ -280,7 +280,10 @@ def bindings(path, source, all_sources):
         choices = section(router, r"fn review_path\(.*?\) -> &'static str \{(.*?)\n\}")
         legacy, panel = section(choices, r"if uri.0.path\(\) == (\w+) \{\s*\1\s*\} else \{\s*(\w+)\s*\}")
         constants = dict(CONSTANT.findall(router))
-        return {"{{ path }}": [constants[name] for name in (legacy, panel)]}
+        return {
+            "{{ path }}": [constants[name] for name in (legacy, panel)],
+            "{{ field }}": re.findall(r'{% call review_form\("([^"]+)"', source),
+        }
     if path == COLLECTION_PVP:
         router = all_sources["crates/minigames/src/collection_pvp/http.rs"]
         route = section(router, r'\.route\(\s*"([^"]+)",\s*get\(page::<C, P>\).post\(action::<C, P>\),')
@@ -398,7 +401,11 @@ def forms(path, source, all_sources):
         if path == CATALOG_PANEL:
             router = all_sources[path.removesuffix(".html") + ".rs"]
             handler = "activate" if "revision" in fields else "stage" if "offer" in fields else None
-            destination = section(router, rf'\.route\("([^"]+)", get\(\w+\).post\({handler}\)\)')
+            [destination] = [
+                json.loads(expression)
+                for _, expression, tail in registrations(router)
+                if ("post", handler) in WRITE.findall(tail)
+            ]
             action_variants = [destination + target]
         location_key = location(path, source, start)
         row = dict(source=location_key, action=target, actionVariants=action_variants,
@@ -421,6 +428,22 @@ def source_files():
                 yield file
 
 
+def read_source(file):
+    source = file.read_text()
+    if file.suffix != ".rs":
+        return source
+    # The scanner reads rustfmt-formatted inline modules. Match the module's
+    # closing brace at its opening indentation and preserve source line numbers.
+    return re.sub(
+        r"^([ \t]*)#\[cfg\(test\)\][ \t]*\n"
+        r"(?:\1#\[[^\n]*\][ \t]*\n)*"
+        r"\1(?:pub(?:\([^)\n]*\))? )?mod \w+ \{\n.*?^\1\}[ \t]*$",
+        lambda match: "\n" * match[0].count("\n"),
+        source,
+        flags=re.M | re.S,
+    )
+
+
 def canonical(path):
     return re.sub(r"^/(?:pl|en|\{locale\})/", "/{lang}/", path)
 
@@ -436,6 +459,16 @@ def discovery_paths(source):
 def route_paths(path, expression, constants, source, sources):
     if path == SUPPORT_PANEL and expression == '&format!("{}/{{id}}", base(area))':
         return [base + "/{id}" for base in support_bases(source).values()]
+    if path == "crates/identity/src/staff_confirmation_http.rs":
+        sudo = re.fullmatch(r'&target\.sudo_path\("(\w+)"\)', expression)
+        if sudo:
+            navigation = sources["crates/identity/src/navigation.rs"]
+            targets = re.findall(r"confirmation_routes\(pool, SudoReturn::(\w+)\)", source)
+            return [
+                section(navigation, rf'Self::{target} => format!\("([^"]+)"\)')
+                .format(lang=sudo[1], **dict(CONSTANT.findall(navigation)))
+                for target in targets
+            ]
     if path == DISCOVERY_STAFF and expression == '&format!("/admin/discovery/{}/{{id}}", kind.name())':
         return discovery_paths(source)
     if path == "crates/admin/src/console/access.rs" and expression == "path":
@@ -489,14 +522,13 @@ def registrations(source):
 
 
 def inventory():
-    sources = {file.relative_to(PORTAL).as_posix(): file.read_text() for file in source_files()}
+    sources = {file.relative_to(PORTAL).as_posix(): read_source(file) for file in source_files()}
     routes = {}
     form_rows = []
     for path, source in sources.items():
         form_rows.extend(forms(path, source, sources))
         if not path.endswith(".rs"):
             continue
-        source = source.split("#[cfg(test)]\nmod tests {", 1)[0]
         if path.startswith(("crates/gateway/", "crates/internal-api/")):
             continue
         constants = dict(CONSTANT.findall(source))

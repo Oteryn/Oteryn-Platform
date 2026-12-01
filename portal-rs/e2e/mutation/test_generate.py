@@ -1,15 +1,73 @@
+import json
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 if __package__:
+    from . import generate
     from .generate import TAG, attributes, inventory
 else:
+    import generate
     from generate import TAG, attributes, inventory
 
 
 class InventoryTest(unittest.TestCase):
+    def test_checked_inventory_keeps_both_enforcement_confirmation_registrations(self):
+        script = Path(generate.__file__).resolve()
+        subprocess.run([sys.executable, str(script), "--check"], check=True)
+
+        generated = json.loads(script.with_name("forms.json").read_text())
+        [route] = [
+            row for row in generated["routes"]
+            if row["method"] == "POST" and row["route"] == "/{lang}/admin/moderation/enforcement/confirm"
+        ]
+        registrations = []
+        for entry in route["sources"]:
+            path, line = entry["source"].rsplit(":", 1)
+            self.assertEqual(path, "crates/identity/src/staff_confirmation_http.rs")
+            self.assertEqual(entry["handler"], "sudo")
+            lines = (generate.PORTAL / path).read_text().splitlines()
+            registrations.append(lines[int(line) - 1].strip())
+
+        self.assertCountEqual(registrations, [
+            '.route(&target.sudo_path("pl"), get(show_sudo).post(sudo))',
+            '.route(&target.sudo_path("en"), get(show_sudo).post(sudo)),',
+        ])
+
+    def test_inventory_excludes_inline_test_forms_and_routes(self):
+        with TemporaryDirectory() as temp:
+            portal = Path(temp)
+            source = portal / "crates/example/src/lib.rs"
+            source.parent.mkdir(parents=True)
+            source.write_text("""\
+#[cfg(test)]
+mod fixtures {
+    fn test_only() {
+        let router = Router::new().route("/test-only", post(save));
+        let form = r#"<form method="post" action="/test-only"></form>"#;
+    }
+}
+
+fn production() {
+    let router = Router::new().route("/production", post(save));
+    let form = r#"<form method="post" action="/production"></form>"#;
+}
+""")
+            with patch.object(generate, "PORTAL", portal):
+                generated = inventory()
+
+        [form] = generated["forms"]
+        self.assertEqual(form["action"], "/production")
+        self.assertEqual(form["source"], "crates/example/src/lib.rs:11")
+        self.assertEqual(generated["routes"], [{
+            "method": "POST",
+            "route": "/production",
+            "sources": [{"source": "crates/example/src/lib.rs:10", "handler": "save"}],
+        }])
+
     def test_template_delimiters_keep_quoted_attributes_together(self):
         match = TAG.search(
             """<form method="post" action="{% if a > b %}/{{ path("en") }}{% endif %}">"""
