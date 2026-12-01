@@ -588,6 +588,11 @@ journal, stop, migrate, image swap and supervisor start.
 
 ### Production Portal maintenance window
 
+Until final production the owner allows Portal deploys at any time (decision
+2026-12-01). While `/opt/oteryn-oracle/maintenance-anytime` exists (root-owned,
+empty) the helper does not wait for the window below; the backup, maintenance
+page and rollback still run. Remove the file to restore the scheduled window.
+
 The owner selected **04:00 Europe/Warsaw** for production Portal deploys on
 2026-11-29. Install the reviewed helpers and matching systemd units as root on
 Oracle. Install the updated Caddyfile in the edge Compose directory before

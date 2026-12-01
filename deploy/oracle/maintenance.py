@@ -11,6 +11,10 @@ import time
 from zoneinfo import ZoneInfo
 
 WINDOW = Path('/run/oteryn-portal-maintenance')
+# Until final production the owner wants deploys at any time (2026-12-01). While
+# this root-owned file exists the scheduled window is not waited for; the
+# backup, maintenance page and rollback still run.
+ANYTIME = Path('/opt/oteryn-oracle/maintenance-anytime')
 WARSAW = ZoneInfo('Europe/Warsaw')
 EDGE = 'oteryn-oracle-edge-edge-1'
 MARKER = '/config/portal-maintenance'
@@ -94,6 +98,8 @@ psql -XwAt -v ON_ERROR_STOP=1 -h /var/run/postgresql -U "$POSTGRES_USER" \
 
 
 def window_open():
+    if ANYTIME.exists():
+        return True
     now = datetime.now(WARSAW)
     try:
         stamp = datetime.fromtimestamp(WINDOW.stat().st_mtime, WARSAW)
@@ -106,6 +112,8 @@ def window_open():
 def await_window():
     # Waiting is bounded so a late or canceled workflow cannot survive until
     # the next day's timer. The caller rechecks workflow identity after waiting.
+    if ANYTIME.exists():
+        return
     now = datetime.now(WARSAW)
     if not (now.hour == 3 and now.minute >= 15 or now.hour == 4 and now.minute < 5):
         raise ValueError('Platform candidate must be ready for the 04:00 Europe/Warsaw window')
