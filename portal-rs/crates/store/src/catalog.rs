@@ -64,6 +64,16 @@ pub struct Unit {
     pub grant_revision: String,
     pub quantity: u16,
 }
+impl Unit {
+    fn is_premium_time_v1(&self) -> bool {
+        self.unit_kind == "PREMIUM_TIME"
+            && self.product_id == "oteryn.premium_time"
+            && self.product_version == "1"
+            && self.grant_key == "premium_time"
+            && self.grant_revision == "1"
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Offer {
@@ -79,32 +89,18 @@ impl Offer {
     /// snapshot fence. Account-wide Premium stays with the buyer on handoff.
     /// Other revision tuples require affirmative delivery evidence.
     pub(crate) fn allows_pending_coins(&self) -> bool {
-        !self.units.is_empty()
-            && self.units.iter().all(|unit| {
-                matches!(
-                    (
-                        unit.unit_kind.as_str(),
-                        unit.product_id.as_str(),
-                        unit.product_version.as_str(),
-                        unit.grant_key.as_str(),
-                        unit.grant_revision.as_str(),
-                    ),
-                    (
-                        "PREMIUM_TIME",
-                        "oteryn.premium_time",
-                        "1",
-                        "premium_time",
-                        "1"
-                    )
-                )
-            })
+        !self.units.is_empty() && self.units.iter().all(Unit::is_premium_time_v1)
+    }
+
+    pub(crate) fn has_supported_grants(&self) -> bool {
+        self.units
+            .iter()
+            .all(|unit| unit.unit_kind != "PREMIUM_TIME" || unit.is_premium_time_v1())
     }
 
     /// Owner-approved rollout kinds; importing provenance never enables purchases.
     pub fn available(&self) -> bool {
-        self.purchasable
-            && self.currency == "COINS"
-            && self.units.iter().all(|u| u.unit_kind == "PREMIUM_TIME")
+        self.purchasable && self.currency == "COINS" && self.allows_pending_coins()
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -299,6 +295,15 @@ impl CatalogStore {
             return Err(Error::Disabled);
         }
         let catalog = Catalog::parse(raw)?;
+        // Keep historical revisions readable. New imports may only describe
+        // Premium units that the account-wide v1 ledger can fulfill.
+        if catalog
+            .offers()
+            .iter()
+            .any(|offer| !offer.has_supported_grants())
+        {
+            return Err(Error::InvalidDocument);
+        }
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
         self.authorize(actor, Action::Import, access, &mut tx)

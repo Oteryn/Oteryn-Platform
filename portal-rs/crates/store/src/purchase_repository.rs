@@ -416,13 +416,15 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         sqlx::query("SELECT pg_advisory_xact_lock(29,1)")
             .execute(&mut *tx)
             .await?;
-        // A rejected delivery needs fulfilment review but caused no reversal
-        // shortfall. Preserve the lock for partial reversals and unknown evidence.
+        // Fulfilment rejections need unit review. A committed DELIVER is
+        // ordinary evidence for a rejected CLAIM. Require a current rejection
+        // and continue to fence unknown review causes and reversal evidence.
         let review: bool = sqlx::query_scalar(
             "SELECT EXISTS (
             SELECT 1 FROM store_fulfilment_units u WHERE u.account_id=$1 AND
             (u.state='REVERSAL_PARTIAL' OR (u.state='MANUAL_REVIEW' AND COALESCE((
-                SELECT bool_or(r.operation_kind <> 'DELIVER' OR r.outcome <> 'REJECTED')
+                SELECT bool_or(r.operation_kind NOT IN ('DELIVER','CLAIM') OR r.outcome <> 'REJECTED')
+                    FILTER (WHERE (r.operation_kind,r.outcome) <> ('DELIVER','COMMITTED'))
                 FROM store_operations o JOIN store_receipts r USING(operation_id)
                 WHERE o.entitlement_id=u.entitlement_id AND r.superseded_by_restore_event_id IS NULL
             ),true))))",
@@ -454,7 +456,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             return finish(tx, request, raw, "OFFER_UNAVAILABLE", vec![]).await;
         };
         let offer: Offer = serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
-        if !offer.purchasable || offer.units.is_empty() {
+        if !offer.purchasable || offer.units.is_empty() || !offer.has_supported_grants() {
             return finish(tx, request, raw, "OFFER_UNAVAILABLE", vec![]).await;
         }
         // Only explicit unit-kind flags authorize a purchase; an import alone does not.
@@ -478,6 +480,11 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         }
         let total = total.ok_or(Error::Unavailable)?;
         let allows_pending = offer.allows_pending_coins();
+        // When maturity is active, v1 Game checkout can still buy qualified
+        // own-use value. Other fresh Game effects require the scoped v2 route.
+        if self.coin_maturity && matches!(channel, PurchaseChannel::Legacy) && !allows_pending {
+            return Err(Error::Unavailable.into());
+        }
         let checkout =
             if native.is_none() && (self.native_wire || op_auth::enabled()) && !allows_pending {
                 if !matches!(channel, PurchaseChannel::Browser) {

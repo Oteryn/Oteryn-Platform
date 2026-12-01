@@ -74,7 +74,11 @@ async fn db_browser_store_refuses_fresh_checkout_without_effective_delivery() {
     // Only Premium Time has passed the browser offer rollout gate.
     let premium = PRICE_LIST
         .replace("oteryn.test_supply", "oteryn.premium_time")
-        .replace("ITEM", "PREMIUM_TIME");
+        .replace("ITEM", "PREMIUM_TIME")
+        .replace(
+            r#""grant_key":"test-supply""#,
+            r#""grant_key":"premium_time""#,
+        );
     let catalog = CatalogStore::new(db.pool.clone(), CatalogFlags { enabled: true });
     let actor = MODERATOR.parse().unwrap();
     db.revision = catalog

@@ -79,7 +79,7 @@ fn canonical_and_domain_boundaries() {
     }
     assert!(Catalog::parse(&[]).is_err());
     assert!(Catalog::parse(&vec![b' '; MAX_BYTES + 1]).is_err());
-    let premium = text.replace("ITEM", "PREMIUM_TIME");
+    let premium = premium_list(text);
     assert!(Catalog::parse(premium.as_bytes()).unwrap().offers()[0].available());
     for (from, to) in [("ITEM", "COSMETIC"), ("true", "false")] {
         assert!(
@@ -185,13 +185,19 @@ fn runtime_catalogue_rejects_invalid_source_and_fulfilment() {
 /// Regression (owner D1): a Game offer key keeps `:`; the import used to refuse it,
 /// so a purchase quoting it could only answer `OFFER_UNAVAILABLE`.
 fn game_key_premium() -> String {
-    std::str::from_utf8(VALID)
-        .unwrap()
-        .replace(
-            "\"offer_key\":\"test-supply\"",
-            "\"offer_key\":\"store:exercise-sword\"",
-        )
+    premium_list(std::str::from_utf8(VALID).unwrap()).replace(
+        r#""offer_key":"test-supply""#,
+        r#""offer_key":"store:exercise-sword""#,
+    )
+}
+
+fn premium_list(text: &str) -> String {
+    text.replace("oteryn.test_supply", "oteryn.premium_time")
         .replace("ITEM", "PREMIUM_TIME")
+        .replace(
+            r#""grant_key":"test-supply""#,
+            r#""grant_key":"premium_time""#,
+        )
 }
 #[test]
 fn game_colon_offer_key_is_available() {
