@@ -25,6 +25,8 @@ WITH owned_listings AS (
                     THEN 'cancel_requested'
                 WHEN h.listing_id IS NOT NULL AND l.state IN ('draft', 'active')
                     THEN 'suspended'
+                WHEN l.kind = 'item' AND l.state = 'active'
+                     AND bazaar_item_restricted(l.id, l.price) THEN 'suspended'
                 ELSE l.state::text END AS state,
            greatest(l.created_at, change.updated_at, h.updated_at,
                CASE WHEN a.cancel_requested AND l.state NOT IN ('completed', 'cancelled', 'expired')
