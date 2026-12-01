@@ -421,6 +421,25 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
     let Some((pool, schema)) = database().await else {
         return;
     };
+    let without_viewer = router(
+        pool.clone(),
+        Options { enabled: true },
+        oteryn_world::WorldOptions { enabled: true },
+    );
+    let response = without_viewer
+        .oneshot(
+            Request::get("/en/atlas/delivery?item=item%3Aore")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let html = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+    let html = std::str::from_utf8(&html).unwrap();
+    assert!(html.contains("<li>(10, 20, 7)</li>"));
+    assert!(!html.contains(r#"href="/en/atlas?"#));
+
     let directory = tempfile::tempdir().unwrap();
     let version = "a".repeat(40);
     let target = directory.path().join(&version).join("7");
@@ -451,10 +470,12 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
     )
     .unwrap();
     // Use the same route registrations merged by production dispatch.
-    let app = router(
+    let app = http::with_static(
         pool.clone(),
         Options { enabled: true },
         oteryn_world::WorldOptions { enabled: true },
+        "static".into(),
+        Some(directory.path().into()),
     )
     .merge(crate::web::router(crate::web::Viewer {
         enabled: true,
