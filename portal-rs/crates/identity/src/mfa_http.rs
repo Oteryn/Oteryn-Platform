@@ -237,22 +237,22 @@ async fn return_after_challenge(
     language: Language,
     session: &BrowserSession,
 ) -> Result<Response, StatusCode> {
-    let bound = session.get(CHALLENGE_RETURN).await.map_err(unavailable)?;
-    let legacy = crate::login_http::take_return(session)
+    let target = session
+        .get(CHALLENGE_RETURN)
+        .await
+        .map_err(unavailable)?
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    crate::login_http::take_return(session)
         .await
         .map_err(unavailable)?;
-    // Challenges issued before the dedicated session key still use the legacy slot.
-    let target = match bound {
-        Some(target) => {
-            session
-                .set(CHALLENGE_RETURN, &None)
-                .await
-                .map_err(unavailable)?;
-            target.filter(|target| crate::login_http::accepted(target))
-        }
-        None => legacy,
-    };
-    Ok(crate::login_http::login_destination(language, target))
+    session
+        .set(CHALLENGE_RETURN, &None)
+        .await
+        .map_err(unavailable)?;
+    Ok(crate::login_http::login_destination(
+        language,
+        target.filter(|target| crate::login_http::accepted(target)),
+    ))
 }
 fn unavailable(_: sqlx::Error) -> StatusCode {
     StatusCode::SERVICE_UNAVAILABLE
@@ -500,6 +500,30 @@ async fn pending(
         .map_err(unavailable)?
         .map(|_| token))
 }
+async fn restart_unbound_challenge(
+    session: &BrowserSession,
+    staff: bool,
+) -> Result<bool, StatusCode> {
+    // Older public challenges used oauth_return, which another tab can replace.
+    // A stored JSON null is a current challenge that started without a return.
+    if staff
+        || session
+            .get(CHALLENGE_RETURN)
+            .await
+            .map_err(unavailable)?
+            .is_some()
+    {
+        return Ok(false);
+    }
+    let mut data = serde_json::Map::new();
+    if let Some(code) = session.get(REFERRAL).await.map_err(unavailable)? {
+        data.insert("referral.code".into(), code.into());
+    }
+    session::rotate_anonymous(session, data)
+        .await
+        .map_err(unavailable)?;
+    Ok(true)
+}
 async fn show_challenge(
     State(context): State<Context>,
     Extension(language): Extension<Language>,
@@ -509,7 +533,9 @@ async fn show_challenge(
     if session.account_id().await.is_some() {
         return Ok(redirect(language, "/"));
     }
-    if pending(&context, &session).await?.is_none() {
+    if pending(&context, &session).await?.is_none()
+        || restart_unbound_challenge(&session, staff.is_some()).await?
+    {
         return Ok(redirect(language, "/login"));
     }
     render_page(Page::new(language, "challenge", staff.is_some()), &session).await
@@ -822,6 +848,9 @@ async fn challenge(
     {
         return Ok(*r);
     }
+    if restart_unbound_challenge(&session, staff.is_some()).await? {
+        return Ok(redirect(language, "/login"));
+    }
     let input = form.map(|v| v.0).unwrap_or_default();
     if let Some(auth) = context
         .mfa
@@ -844,6 +873,7 @@ async fn email(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    staff: Option<Extension<StaffHost>>,
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
     if session.account_id().await.is_some() {
@@ -887,6 +917,9 @@ async fn email(
     .await
     {
         return Ok(*r);
+    }
+    if restart_unbound_challenge(&session, staff.is_some()).await? {
+        return Ok(redirect(language, "/login"));
     }
     // SMTP must be configured before creating a fallback code; no browser response contains it.
     let host = std::env::var("OTERYN_SMTP_HOST").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
