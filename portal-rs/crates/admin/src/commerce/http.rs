@@ -584,7 +584,7 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
         {
             return Err(Error::Denied);
         }
-        let cancelled = json!({"status":"cancelled"});
+        let cancelled = cancellation_result();
         if let Some(result) = row.try_get::<Option<Value>, _>("result")? {
             if result != cancelled
                 || row.try_get::<Option<Uuid>, _>("approved_by")? != Some(context.account)

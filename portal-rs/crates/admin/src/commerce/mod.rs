@@ -415,8 +415,10 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
         {
             return Err(Error::Denied);
         }
-        if row.try_get::<Option<Value>, _>("result")?.is_some() {
-            if row.try_get::<Option<Uuid>, _>("approved_by")? != Some(context.account) {
+        if let Some(result) = row.try_get::<Option<Value>, _>("result")? {
+            if result == cancellation_result()
+                || row.try_get::<Option<Uuid>, _>("approved_by")? != Some(context.account)
+            {
                 return Err(Error::Conflict);
             }
             tx.commit().await?;
@@ -461,6 +463,10 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
         })
     }
 }
+fn cancellation_result() -> Value {
+    json!({"status":"cancelled"})
+}
+
 fn wallet_action_error(error: oteryn_wallet::Error) -> Error {
     use oteryn_wallet::{Error as WalletError, Refusal};
     match error {

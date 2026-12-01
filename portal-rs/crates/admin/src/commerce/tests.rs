@@ -722,6 +722,244 @@ async fn postgres_http_forms_localization_csrf_permissions_and_input() {
 }
 
 #[tokio::test]
+async fn postgres_cancelled_refund_rejects_stale_approval() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let h = Harness::new().await.expect("PostgreSQL required");
+    let app = |account, flags| {
+        router(
+            h.pool.clone(),
+            crate::web::PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            Session(account, h.pool.clone()),
+            Authority(h.pool.clone()),
+            h.effects(),
+            flags,
+        )
+    };
+    let get = async |app: &axum::Router, path: &str, cookie: &str| {
+        let response = app
+            .clone()
+            .oneshot(
+                HttpRequest::get(path)
+                    .header("host", "staff.test")
+                    .header("accept-language", "en")
+                    .header("cookie", cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response.headers().get("set-cookie").map(|header| {
+            header
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_owned()
+        });
+        let html = String::from_utf8(
+            to_bytes(response.into_body(), 200_000)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        (cookie, html)
+    };
+    let csrf = |html: &str| {
+        html.split("name=\"_csrf\" value=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    let post = async |app: &axum::Router, path: &str, cookie: &str, lang: &str, form: String| {
+        app.clone()
+            .oneshot(
+                HttpRequest::post(path)
+                    .header("host", "staff.test")
+                    .header("origin", "https://staff.test")
+                    .header("cookie", cookie)
+                    .header("accept-language", lang)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(form))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    };
+    let payment = Uuid::now_v7();
+    sqlx::query("INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state) VALUES ($1,$2,'test',$3,100,'PLN','succeeded')")
+        .bind(payment)
+        .bind(h.target)
+        .bind(payment.to_string())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let proposer = app(h.actor, flags());
+    let (proposer_cookie, html) = get(&proposer, "/admin/commerce", "").await;
+    let proposer_cookie = proposer_cookie.unwrap();
+    let proposer_csrf = csrf(&html);
+    let submit = async |operation: Uuid| {
+        let response = post(
+            &proposer,
+            "/admin/commerce/refund",
+            &proposer_cookie,
+            "en",
+            format!("_csrf={proposer_csrf}&request_id={operation}&target={payment}&reason=Reviewed+support+request"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    };
+    let cancelled = Uuid::now_v7();
+    submit(cancelled).await;
+    let approve_cancelled = format!("/admin/commerce/approvals/{cancelled}");
+    let cancel = format!("/admin/commerce/cancellations/{cancelled}");
+    let reviewer = app(h.second, flags());
+    let (reviewer_cookie, pending_html) = get(&reviewer, "/admin/commerce", "").await;
+    let reviewer_cookie = reviewer_cookie.unwrap();
+    let stale_form = format!("_csrf={}", csrf(&pending_html));
+    let review = async |app: &axum::Router, path: &str, lang: &str| {
+        post(app, path, &reviewer_cookie, lang, stale_form.clone()).await
+    };
+    for path in [&approve_cancelled, &cancel] {
+        assert!(pending_html.contains(path));
+    }
+
+    let refunds_off = app(
+        h.second,
+        Flags {
+            refunds: false,
+            ..flags()
+        },
+    );
+    let (_, off_html) = get(&refunds_off, "/admin/commerce", &reviewer_cookie).await;
+    assert!(off_html.contains("Grant premium"));
+    assert!(!off_html.contains("action=\"/admin/commerce/refund\""));
+    assert!(!off_html.contains("action=\"/admin/commerce/refund-coins\""));
+    assert!(!off_html.contains(&cancelled.to_string()));
+    for path in [&approve_cancelled, &cancel] {
+        assert_eq!(
+            review(&refunds_off, path, "en").await.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    let bad_csrf = post(
+        &reviewer,
+        &approve_cancelled,
+        &reviewer_cookie,
+        "en",
+        "_csrf=bad".into(),
+    )
+    .await;
+    assert_eq!(bad_csrf.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        review(&reviewer, "/admin/commerce/approvals/bad-id", "en")
+            .await
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let response = post(
+        &proposer,
+        &approve_cancelled,
+        &proposer_cookie,
+        "en",
+        format!("_csrf={proposer_csrf}"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        review(&reviewer, &cancel, "en").await.status(),
+        StatusCode::SEE_OTHER
+    );
+
+    // Rebuild the service before replaying the forms against the saved disposition.
+    drop(reviewer);
+    let reviewer = app(h.second, flags());
+    for (locale, message) in [
+        ("en", "The request conflicts with the current state."),
+        ("pl", "Żądanie jest sprzeczne z bieżącym stanem."),
+    ] {
+        let response = review(&reviewer, &approve_cancelled, locale).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::CONFLICT,
+            "stale approval in {locale}"
+        );
+        assert!(!response.headers().contains_key("location"));
+        let body = to_bytes(response.into_body(), 10_000).await.unwrap();
+        let html = std::str::from_utf8(&body).unwrap();
+        assert!(html.contains(&format!("<html lang=\"{locale}\">")));
+        assert!(html.contains(message));
+    }
+    assert_eq!(
+        review(&reviewer, &cancel, "en").await.status(),
+        StatusCode::SEE_OTHER
+    );
+    let intent_detail = format!("/admin/commerce?intent={payment}");
+    let (_, queue_html) = get(&reviewer, &intent_detail, &reviewer_cookie).await;
+    assert!(!queue_html.contains(&cancelled.to_string()));
+    assert!(queue_html.contains("<dt>Refund</dt><dd>No record</dd>"));
+    assert!(queue_html.contains("<dt>Refund delivery job</dt><dd>No record</dd>"));
+    let saved: (Uuid, Value) =
+        sqlx::query_as("SELECT approved_by,result FROM commerce_operations WHERE id=$1")
+            .bind(cancelled)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(saved, (h.second, json!({"status":"cancelled"})));
+    let audit_actions: Vec<String> =
+        sqlx::query_scalar("SELECT action FROM audit_log WHERE request_id=$1 ORDER BY action")
+            .bind(cancelled)
+            .fetch_all(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(audit_actions, ["commerce.cancelled", "commerce.requested"]);
+    assert_eq!(h.count("commerce_refunds").await, 0);
+    assert_eq!(h.count("outbox").await, 0);
+
+    let approved = Uuid::now_v7();
+    submit(approved).await;
+    let approve = format!("/admin/commerce/approvals/{approved}");
+    for _ in 0..2 {
+        let response = review(&reviewer, &approve, "en").await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()["location"], "/admin/commerce");
+    }
+    let saved: (Uuid, String) = sqlx::query_as(
+        "SELECT o.approved_by,r.state FROM commerce_operations o JOIN commerce_refunds r ON r.operation_id=o.id WHERE o.id=$1 AND r.intent_id=$2",
+    )
+    .bind(approved)
+    .bind(payment)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(saved, (h.second, "pending".into()));
+    assert_eq!(h.count("commerce_refunds").await, 1);
+    assert_eq!(h.count("outbox").await, 1);
+    let (_, detail_html) = get(&reviewer, &intent_detail, &reviewer_cookie).await;
+    assert!(!detail_html.contains(&approved.to_string()));
+    assert!(detail_html.contains("<dt>Refund</dt><dd>Pending</dd>"));
+    assert!(detail_html.contains("<dt>Refund delivery job</dt><dd>Pending</dd>"));
+    let approvals: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE request_id=$1 AND action='commerce.approved'",
+    )
+    .bind(approved)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(approvals, 1);
+    h.close().await;
+}
+
+#[tokio::test]
 async fn postgres_audit_failure_rolls_back_domain_effect_and_request() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Some(h) = Harness::new().await else {
