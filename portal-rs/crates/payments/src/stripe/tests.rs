@@ -4432,6 +4432,212 @@ async fn postgres_round_two_refund_job_waits_for_its_provider_environment() -> T
 }
 
 #[tokio::test]
+async fn postgres_history_refunds_existing_stripe_order_with_sales_paused() -> TestResult {
+    use crate::{account, refund_policy::Dispatch};
+    use oteryn_db::outbox::{claim_with_coin_refund_scope, finish};
+
+    let remote = Arc::new(QualifiedRemote::default());
+    let (h, _) = Harness::qualified(remote.clone()).await?;
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, true).await?;
+    h.deliver(
+        &charge_capture(
+            &order,
+            "history_capture",
+            webhook::now()?,
+            authenticated_card(),
+        ),
+        StatusCode::OK,
+    )
+    .await?;
+
+    let dir = std::env::temp_dir().join(format!("stripe-history-{}", Uuid::now_v7()));
+    std::fs::create_dir(&dir)?;
+    let key = dir.join("key");
+    let webhook = dir.join("webhook");
+    std::fs::write(&key, KEY)?;
+    std::fs::write(&webhook, SECRET)?;
+    let vars = BTreeMap::from([
+        ("OTERYN_ENV", "production".into()),
+        ("OTERYN_PUBLIC_ORIGIN", ORIGIN.into()),
+        ("OTERYN_PAYMENTS_ENABLED", "true".into()),
+        ("OTERYN_STRIPE_ENABLED", "true".into()),
+        ("OTERYN_REFUNDS_ENABLED", "true".into()),
+        ("OTERYN_STRIPE_MERCHANT_ACCOUNT", MERCHANT.into()),
+        ("OTERYN_STRIPE_SECRET_KEY_FILE", key.display().to_string()),
+        (
+            "OTERYN_STRIPE_WEBHOOK_SECRET_FILE",
+            webhook.display().to_string(),
+        ),
+    ]);
+    let lookup = |name: &str| vars.get(name).cloned();
+    assert!(StripeProvider::configured_checkout(h.pool.clone(), lookup).is_none());
+    let (settings, mut stripe) = StripeProvider::configured_settlement(h.pool.clone(), lookup)
+        .ok_or("settlement must remain configured without packages")?;
+    stripe.transport = remote.clone();
+    let checkout = || {
+        CoinPurchases::with_stripe(
+            h.pool.clone(),
+            settings.clone(),
+            stripe.clone(),
+            Arc::new(settlement::Host(h.pool.clone())),
+        )
+    };
+    let flags = account::Flags {
+        panel_premium_payments: true,
+    };
+    let history = account::router_with_lookup(h.pool.clone(), flags, lookup);
+    let csrf_config = oteryn_web::csrf::CsrfConfig {
+        trusted_origins: vec![ORIGIN.into()],
+        ..Default::default()
+    };
+    let app = history
+        .merge(crate::coin_http::router(
+            h.pool.clone(),
+            Some(Arc::new(
+                checkout().with_test_refunds(&settings.environment),
+            )),
+        ))
+        .layer(axum::Extension(csrf_config.clone()));
+    let cookie = account::test_session_cookie(&h.pool, h.payer).await?;
+    let other = account::test_session_cookie(&h.pool, Uuid::now_v7()).await?;
+    let get = |path: &str, session: &str| {
+        Request::get(path)
+            .header("cookie", session)
+            .body(Body::empty())
+    };
+    let order_path = checkout_path(order.order_id);
+    let mut form = None;
+    for (lang, label) in [("en", "Refund details"), ("pl", "Szczegóły zwrotu")] {
+        let path = format!("/{lang}/panel/payments");
+        let response = app.clone().oneshot(get(&path, &cookie)?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        let link = html
+            .split_once(&format!("href=\"{order_path}"))
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(suffix, _)| format!("{order_path}{suffix}"))
+            .ok_or_else(|| format!("{lang} payment history must link the existing Stripe order"))?;
+        assert_eq!(link, format!("{order_path}?lang={lang}"));
+        assert!(html.contains(label));
+        assert!(html.contains("/payments/receipts/"));
+        let response = app.clone().oneshot(get(&link, &other)?).await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let response = app.clone().oneshot(get(&link, &cookie)?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        assert!(html.contains(&format!("<html lang=\"{lang}\">")));
+        assert!(html.contains("max=\"100\""));
+        let field = |name| -> TestResult<String> {
+            Ok(html
+                .split_once(&format!("name=\"{name}\" value=\""))
+                .and_then(|(_, rest)| rest.split_once('"'))
+                .ok_or("refund form field")?
+                .0
+                .to_owned())
+        };
+        form = Some((link, field("_csrf")?, field("refund_request")?));
+
+        for (key, value) in [
+            ("OTERYN_REFUNDS_ENABLED", "false"),
+            ("OTERYN_STRIPE_ENABLED", "false"),
+            ("OTERYN_STRIPE_MERCHANT_ACCOUNT", "acct_other"),
+        ] {
+            let gated = account::router_with_lookup(h.pool.clone(), flags, |name| {
+                if name == key {
+                    Some(value.into())
+                } else {
+                    lookup(name)
+                }
+            });
+            let response = gated.oneshot(get(&path, &cookie)?).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+            assert!(!html.contains(&order_path));
+            assert!(html.contains("/payments/receipts/"));
+        }
+    }
+
+    let (link, csrf, request_id) = form.ok_or("localized refund form")?;
+    let post = |token: &str, coins| {
+        Request::post(&link)
+            .header("host", "oteryn.example")
+            .header("origin", ORIGIN)
+            .header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "_csrf={token}&action=refund&coins={coins}&refund_request={request_id}"
+            )))
+    };
+    let disabled = crate::coin_http::router(
+        h.pool.clone(),
+        Some(Arc::new(checkout().without_test_refunds())),
+    )
+    .layer(axum::Extension(csrf_config));
+    let response = disabled.clone().oneshot(get(&link, &cookie)?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+    assert!(!html.contains("name=\"refund_request\""));
+    assert_eq!(
+        disabled.oneshot(post(&csrf, 100)?).await?.status(),
+        StatusCode::NOT_FOUND
+    );
+
+    assert_eq!(
+        app.clone().oneshot(post("invalid", 100)?).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.clone().oneshot(post(&csrf, 101)?).await?.status(),
+        StatusCode::CONFLICT
+    );
+    h.assert_state(&order, OrderState::Paid, 100).await?;
+    for _ in 0..2 {
+        let response = app.clone().oneshot(post(&csrf, 100)?).await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()["location"], link);
+    }
+    drop(app);
+
+    // Recreate the worker from settlement settings and consume the persisted booking.
+    let dispatch = Dispatch::for_checkout(h.pool.clone(), settings.environment, Some(stripe));
+    let jobs = claim_with_coin_refund_scope(
+        &h.pool,
+        5,
+        60,
+        std::time::Duration::from_secs(5),
+        &[],
+        Some(&dispatch.claim_scope()),
+    )
+    .await?;
+    assert_eq!(jobs.len(), 1);
+    dispatch.deliver(&jobs[0]).await?;
+    dispatch.deliver(&jobs[0]).await?;
+    assert!(finish(&h.pool, &jobs[0], None, false).await?);
+    h.assert_state(&order, OrderState::Refunded, 0).await?;
+    assert_eq!(
+        remote
+            .state
+            .lock()
+            .map_err(|_| "remote fixture lock")?
+            .refunds
+            .len(),
+        1
+    );
+    let response = account::router_with_lookup(h.pool.clone(), flags, lookup)
+        .oneshot(get("/pl/panel/payments", &cookie)?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+    assert!(!html.contains(&order_path));
+    assert!(html.contains("/payments/receipts/"));
+
+    std::fs::remove_dir_all(dir)?;
+    h.close().await
+}
+
+#[tokio::test]
 async fn round_three_stripe_workers_service_existing_orders_without_a_catalogue() -> TestResult {
     use crate::{order_expiry::OrderExpiry, refund_policy::Dispatch};
 

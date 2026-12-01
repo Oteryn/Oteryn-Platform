@@ -205,7 +205,7 @@ impl Dispatch {
         })
     }
 
-    fn provider_name(&self) -> &'static str {
+    pub(crate) fn provider_name(&self) -> &'static str {
         if self.stripe.is_some() {
             crate::stripe::NAME
         } else {

@@ -35,13 +35,26 @@ pub struct Flags {
 
 /// Route construction keeps the feature absent by default, including receipts.
 pub fn router(pool: PgPool, flags: Flags) -> Router {
-    let refunds = refund_surface(&pool, |key| std::env::var(key).ok());
+    router_with_lookup(pool, flags, |key| std::env::var(key).ok())
+}
+
+pub(crate) fn router_with_lookup(
+    pool: PgPool,
+    flags: Flags,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Router {
+    let refunds = refund_surface(&pool, lookup);
     router_with_refunds(pool, flags, refunds)
 }
 
-type RefundSurface = Option<(String, &'static str)>;
+#[derive(Clone)]
+struct RefundSurface {
+    environment: String,
+    provider: &'static str,
+    merchant: Option<String>,
+}
 
-fn router_with_refunds(pool: PgPool, flags: Flags, refunds: RefundSurface) -> Router {
+fn router_with_refunds(pool: PgPool, flags: Flags, refunds: Option<RefundSurface>) -> Router {
     if !flags.panel_premium_payments {
         return Router::new();
     }
@@ -356,16 +369,15 @@ struct Entry {
     payment: Option<Uuid>,
     refund_checkout: Option<String>,
 }
-fn refund_surface(pool: &PgPool, lookup: impl Fn(&str) -> Option<String>) -> RefundSurface {
-    if lookup("OTERYN_REFUNDS_ENABLED").as_deref() != Some("true") {
-        return None;
-    }
-    let sandbox = crate::coin::CoinSettings::from_lookup(&lookup);
-    if sandbox.enabled {
-        return Some((sandbox.environment, "test"));
-    }
-    let (settings, _) = crate::stripe::StripeProvider::configured_checkout(pool.clone(), lookup)?;
-    Some((settings.environment, "stripe"))
+fn refund_surface(pool: &PgPool, lookup: impl Fn(&str) -> Option<String>) -> Option<RefundSurface> {
+    // Refunds for settled orders remain available when sales are paused.
+    let dispatch = crate::refund_policy::Dispatch::configured_delivery(pool.clone(), lookup)?;
+    let scope = dispatch.claim_scope();
+    Some(RefundSurface {
+        environment: scope.environment,
+        provider: dispatch.provider_name(),
+        merchant: scope.merchant,
+    })
 }
 
 async fn entries(
@@ -373,9 +385,8 @@ async fn entries(
     account: Uuid,
     page: u32,
     locale: Locale,
-    refunds: Option<(&str, &str)>,
+    refunds: Option<&RefundSurface>,
 ) -> Result<Vec<Entry>, sqlx::Error> {
-    let (environment, provider) = refunds.unzip();
     let rows = sqlx::query("SELECT p.id,p.amount,p.currency,
         CASE WHEN o.cancelled_at IS NOT NULL THEN 'cancelled'
              WHEN o.code='COIN_ORDER_REFUND_QUEUED' THEN 'coin-refund-queued'
@@ -383,12 +394,21 @@ async fn entries(
              WHEN o.code='COIN_ORDER_REFUND_REFUSED' THEN 'coin-refund-refused'
              ELSE p.state END AS state,p.created_at,i.id AS receipt,
         (SELECT l.order_id FROM refundable_coin_purchase_lots l
-         WHERE l.order_id=o.id AND l.environment=$3 AND l.provider=$4) AS refund_order
+         WHERE l.order_id=o.id AND l.environment=$3 AND l.provider=$4
+           AND (l.provider <> 'stripe' OR EXISTS (
+               SELECT FROM stripe_capture_evidence c JOIN stripe_checkouts s USING (order_id)
+               WHERE c.order_id=o.id AND c.environment=l.environment AND c.merchant=$5
+                 AND s.session_id=p.provider_reference AND s.payment_intent=c.payment_intent
+                 AND s.captured_at IS NOT NULL AND c.minor_units=p.amount AND c.currency=p.currency
+           ))) AS refund_order
         FROM payment_intents p
         LEFT JOIN coin_purchase_orders o ON o.payment_intent_id=p.id AND o.payer_account_id=p.account_id
         LEFT JOIN invoices i ON i.intent_id=p.id AND i.account_id=p.account_id AND i.amount=p.amount AND i.currency=p.currency AND p.state IN ('succeeded','refunded','chargeback') WHERE p.account_id=$1 ORDER BY p.created_at DESC,p.id DESC LIMIT 21 OFFSET $2")
         .bind(account).bind(i64::from(page - 1) * 20)
-        .bind(environment).bind(provider).fetch_all(pool).await?;
+        .bind(refunds.map(|surface| surface.environment.as_str()))
+        .bind(refunds.map(|surface| surface.provider))
+        .bind(refunds.and_then(|surface| surface.merchant.as_deref()))
+        .fetch_all(pool).await?;
     rows.into_iter()
         .map(|row| {
             Ok(Entry {
@@ -413,7 +433,7 @@ async fn entries(
 async fn history(
     State(pool): State<PgPool>,
     Extension(session): Extension<BrowserSession>,
-    Extension(refunds): Extension<RefundSurface>,
+    Extension(refunds): Extension<Option<RefundSurface>>,
     Path(lang): Path<String>,
     RawQuery(query): RawQuery,
 ) -> Result<Response, StatusCode> {
@@ -425,17 +445,9 @@ async fn history(
     let number = paging(query.as_deref())?;
     let mut page = Page::new(locale, "payments");
     page.sandbox_label = crate::coin_http::browser::enabled().then(|| locale.text("sandbox-title"));
-    page.rows = entries(
-        &pool,
-        account,
-        number,
-        locale,
-        refunds
-            .as_ref()
-            .map(|(environment, provider)| (environment.as_str(), *provider)),
-    )
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    page.rows = entries(&pool, account, number, locale, refunds.as_ref())
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if page.rows.len() > 20 {
         page.rows.truncate(20);
         page.next = next_page(number);

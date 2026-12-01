@@ -685,7 +685,14 @@ async fn db_round_two_history_only_links_matching_refund_surface() -> TestResult
                 q.environment,i.intent_id,'paid','COIN_ORDER_PAID',i.id FROM q,i RETURNING id",
     ).bind(account).fetch_one(&*pool).await?;
     // The paid order remains visible before its exact-lot inventory is available.
-    let surface = Some(("stripe:testing".into(), "stripe"));
+    let surface = |environment: &str, provider, merchant: &str| {
+        Some(RefundSurface {
+            environment: environment.into(),
+            provider,
+            merchant: Some(merchant.into()),
+        })
+    };
+    let stripe = surface("stripe:testing", "stripe", "acct_history");
     let request = || {
         Request::get("/pl/panel/payments")
             .header(header::COOKIE, &own_cookie)
@@ -700,7 +707,7 @@ async fn db_round_two_history_only_links_matching_refund_surface() -> TestResult
     let flags = Flags {
         panel_premium_payments: true,
     };
-    let response = router_with_refunds(pool.pool.clone(), flags, surface.clone())
+    let response = router_with_refunds(pool.pool.clone(), flags, stripe.clone())
         .oneshot(request()?)
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
@@ -723,20 +730,57 @@ async fn db_round_two_history_only_links_matching_refund_surface() -> TestResult
          SELECT $1,account_id,id,'stripe','ch_fixture','card',true,now(),now(),0,'fixture',amount,20
          FROM credit",
     ).bind(order).execute(&*pool).await?;
+    // A legacy lot with no verified capture is visible only as a payment.
+    let response = router_with_refunds(pool.pool.clone(), flags, stripe.clone())
+        .oneshot(request()?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_link(
+        &String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?,
+        false,
+    );
+    sqlx::query(
+        "WITH checkout AS (
+             INSERT INTO stripe_checkouts(order_id,session_id,payment_intent,captured_at)
+             VALUES ($1,'cs_history_fixture','pi_history_fixture',now()) RETURNING order_id
+         ), request AS (
+             INSERT INTO stripe_checkout_requests
+                 (order_id,environment,merchant,request_key,minor_units,currency,request_body,status)
+             SELECT order_id,'stripe:testing','acct_history',uuidv7(),499,'PLN','{}','bound'
+             FROM checkout RETURNING order_id
+         )
+         INSERT INTO stripe_capture_evidence
+             (order_id,environment,merchant,capture_id,payment_intent,captured_at,method,
+              market,authentication,minor_units,currency)
+         SELECT order_id,'stripe:testing','acct_history','ch_fixture','pi_history_fixture',now(),
+                'card','PL','authenticated',499,'PLN' FROM request",
+    )
+    .bind(order)
+    .execute(&*pool)
+    .await?;
     for (surface, cookie, visible) in [
-        (Some(("stripe:testing".into(), "stripe")), &own_cookie, true),
+        (stripe.clone(), &own_cookie, true),
         (None, &own_cookie, false),
-        (Some(("testing".into(), "test")), &own_cookie, false),
         (
-            Some(("stripe:preprod".into(), "stripe")),
+            Some(RefundSurface {
+                environment: "testing".into(),
+                provider: "test",
+                merchant: None,
+            }),
             &own_cookie,
             false,
         ),
         (
-            Some(("stripe:testing".into(), "stripe")),
-            &foreign_cookie,
+            surface("stripe:preprod", "stripe", "acct_history"),
+            &own_cookie,
             false,
         ),
+        (
+            surface("stripe:testing", "stripe", "acct_other"),
+            &own_cookie,
+            false,
+        ),
+        (stripe.clone(), &foreign_cookie, false),
     ] {
         let response = router_with_refunds(pool.pool.clone(), flags, surface)
             .oneshot(
@@ -756,7 +800,7 @@ async fn db_round_two_history_only_links_matching_refund_surface() -> TestResult
         .bind(order)
         .execute(&*pool)
         .await?;
-    let response = router_with_refunds(pool.pool.clone(), flags, surface)
+    let response = router_with_refunds(pool.pool.clone(), flags, stripe)
         .oneshot(request()?)
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
