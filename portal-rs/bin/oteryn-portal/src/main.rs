@@ -185,33 +185,6 @@ fn parse_legal_edition_args(
     Ok((actor, edition))
 }
 
-async fn check_signup_legal(
-    db: &sqlx::PgPool,
-    allow_empty_schema: bool,
-) -> Result<(), sqlx::Error> {
-    // A first installation must create the legal tables before editions can be published.
-    if allow_empty_schema
-        && sqlx::query_scalar::<_, bool>(
-            "SELECT current_schema() IS NOT NULL
-             AND to_regclass('_sqlx_migrations') IS NULL
-             AND to_regclass('pages') IS NULL
-             AND NOT EXISTS (
-               SELECT 1 FROM pg_catalog.pg_class c
-               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-               WHERE n.nspname = current_schema()
-             )",
-        )
-        .fetch_one(db)
-        .await?
-    {
-        tracing::info!("empty portal schema; first installation may proceed");
-        return Ok(());
-    }
-    oteryn_web::register::check_live_signup(db).await?;
-    tracing::info!("signup legal editions ready in both locales");
-    Ok(())
-}
-
 async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
     let legal_profile = std::env::var("OTERYN_ENV").ok();
     if role == Role::InstallLegalPages && !legal::permits_install(legal_profile.as_deref()) {
@@ -228,9 +201,10 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
         Role::Migrate => {
             // An installed predecessor helper can still call the same migrate command.
             if std::env::var_os("OTERYN_ORACLE_DEPLOY_IMAGE").is_some() {
-                check_signup_legal(&db, true).await?;
+                oracle_migrations::run(&db, true).await?;
+            } else {
+                oteryn_db::migrate(&db).await?;
             }
-            oteryn_db::migrate(&db).await?;
             tracing::info!("migrations applied");
         }
         Role::InstallLegalPages => {
@@ -242,8 +216,11 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             publish_legal_edition(&db, actor, edition).await?;
             tracing::info!(%actor, "legal edition published");
         }
-        Role::CheckSignupLegal | Role::CheckSignupLegalUpgrade => {
-            check_signup_legal(&db, role == Role::CheckSignupLegalUpgrade).await?;
+        Role::CheckSignupLegal => {
+            oracle_migrations::check_signup_legal(&db).await?;
+        }
+        Role::CheckSignupLegalUpgrade => {
+            oracle_migrations::run(&db, false).await?;
         }
         Role::Worker => {
             tracing::info!("worker started");
@@ -902,6 +879,7 @@ mod game_routes;
 mod gateway;
 mod internal_tls;
 mod operator_routes;
+mod oracle_migrations;
 mod owner_surfaces;
 mod readiness;
 mod seed;

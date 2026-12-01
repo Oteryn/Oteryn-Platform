@@ -263,3 +263,268 @@ async fn live_signup_preflight_requires_staged_bilingual_editions_before_migrati
         .await?;
     Ok(())
 }
+
+struct OracleInstall {
+    admin: sqlx::PgPool,
+    pool: sqlx::PgPool,
+    schema: String,
+    url: String,
+}
+
+impl OracleInstall {
+    async fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+        let admin = oteryn_db::lazy_pool(&url)?;
+        let schema = format!("signup_resume_{}", uuid::Uuid::now_v7().simple());
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&admin)
+            .await?;
+        let separator = if url.contains('?') { '&' } else { '?' };
+        let url = format!("{url}{separator}options=-csearch_path%3D{schema}");
+        let pool = oteryn_db::lazy_pool(&url)?;
+        Ok(Self {
+            admin,
+            pool,
+            schema,
+            url,
+        })
+    }
+
+    fn command(&self, role: &str, first_install: bool) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_oteryn-portal"));
+        command
+            .arg(role)
+            .env_clear()
+            .env("OTERYN_ENV", "production")
+            .env("OTERYN_DATABASE_URL", &self.url)
+            .env("OTERYN_ORACLE_DEPLOY_IMAGE", "1")
+            .env(
+                "OTERYN_ORACLE_FIRST_INSTALL",
+                if first_install { "1" } else { "0" },
+            );
+        command
+    }
+
+    fn succeeds(&self, role: &str, first_install: bool) -> Result<(), Box<dyn std::error::Error>> {
+        let output = self.command(role, first_install).output()?;
+        assert_oracle_success(output);
+        Ok(())
+    }
+
+    async fn ledger(&self) -> Result<Vec<(i64, bool, Vec<u8>, i64)>, sqlx::Error> {
+        sqlx::query_as("SELECT version, success, checksum, execution_time FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&self.pool)
+            .await
+    }
+
+    async fn cleanup(self) -> Result<(), sqlx::Error> {
+        self.pool.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP SCHEMA {} CASCADE",
+            self.schema
+        )))
+        .execute(&self.admin)
+        .await?;
+        Ok(())
+    }
+}
+
+fn assert_oracle_success(output: std::process::Output) {
+    assert!(
+        output.status.success(),
+        "Oracle command failed: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[tokio::test]
+async fn oracle_first_install_resumes_after_sqlx_creates_its_ledger()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sqlx::migrate::Migrate;
+
+    let install = OracleInstall::new().await?;
+    install
+        .pool
+        .acquire()
+        .await?
+        .ensure_migrations_table("_sqlx_migrations")
+        .await?;
+    assert!(install.ledger().await?.is_empty());
+
+    sqlx::query("CREATE TABLE unrelated (id integer)")
+        .execute(&install.pool)
+        .await?;
+    for role in ["check-signup-legal-upgrade", "migrate"] {
+        assert!(!install.command(role, true).status()?.success());
+    }
+    assert!(install.ledger().await?.is_empty());
+    sqlx::query("DROP TABLE unrelated")
+        .execute(&install.pool)
+        .await?;
+
+    // The predecessor helper can still resume the ledger-only case.
+    install.succeeds("check-signup-legal-upgrade", false)?;
+    install.succeeds("migrate", false)?;
+    assert_eq!(
+        install.ledger().await?.len(),
+        oteryn_db::MIGRATOR
+            .iter()
+            .filter(|m| !m.migration_type.is_down_migration())
+            .count(),
+    );
+    install.cleanup().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn oracle_first_install_replays_migration_without_legal_editions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let install = OracleInstall::new().await?;
+    install.succeeds("migrate", true)?;
+    let committed = install.ledger().await?;
+    assert!(!committed.is_empty());
+
+    // The worker uses an application role with read access to the ledger.
+    let reader = format!("signup_reader_{}", uuid::Uuid::now_v7().simple());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE ROLE {reader};
+         GRANT USAGE ON SCHEMA {schema} TO {reader};
+         GRANT SELECT ON _sqlx_migrations, accounts, page_legal_versions TO {reader};",
+        schema = install.schema,
+    )))
+    .execute(&install.pool)
+    .await?;
+    let worker_url = format!("{}%20-crole%3D{reader}", install.url);
+    let worker = install
+        .command("check-signup-legal-upgrade", true)
+        .env("OTERYN_DATABASE_URL", worker_url)
+        .output()?;
+    assert_oracle_success(worker);
+    install.succeeds("migrate", true)?;
+    assert_eq!(install.ledger().await?, committed);
+    for (role, first_install) in [
+        ("check-signup-legal", true),
+        ("check-signup-legal-upgrade", false),
+        ("migrate", false),
+    ] {
+        assert!(!install.command(role, first_install).status()?.success());
+    }
+
+    sqlx::query(
+        "INSERT INTO accounts(email,password_hash,locale) VALUES ('installed@example.invalid','test','en')",
+    )
+    .execute(&install.pool)
+    .await?;
+    for role in ["check-signup-legal-upgrade", "migrate"] {
+        assert!(!install.command(role, true).status()?.success());
+    }
+    assert_eq!(install.ledger().await?, committed);
+    sqlx::query("DELETE FROM accounts")
+        .execute(&install.pool)
+        .await?;
+
+    // Replaying an exact target cannot authorize a dirty ledger, a modified
+    // checksum, or a release with a pending migration.
+    for sql in [
+        "UPDATE _sqlx_migrations SET success=false WHERE version=(SELECT max(version) FROM _sqlx_migrations)",
+        "UPDATE _sqlx_migrations SET success=true, checksum='' WHERE version=(SELECT max(version) FROM _sqlx_migrations)",
+        "DELETE FROM _sqlx_migrations WHERE version=(SELECT max(version) FROM _sqlx_migrations)",
+    ] {
+        sqlx::query(sql).execute(&install.pool).await?;
+        let before = install.ledger().await?;
+        for role in ["check-signup-legal-upgrade", "migrate"] {
+            assert!(!install.command(role, true).status()?.success());
+        }
+        assert_eq!(install.ledger().await?, before);
+    }
+    let admin = install.admin.clone();
+    install.cleanup().await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP ROLE {reader}")))
+        .execute(&admin)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn oracle_first_install_restored_prefix_rolls_back_and_retries()
+-> Result<(), Box<dyn std::error::Error>> {
+    let install = OracleInstall::new().await?;
+    oteryn_db::MIGRATOR
+        .run_to(20261105220203, &install.pool)
+        .await?;
+    let prefix = install.ledger().await?;
+
+    sqlx::query(
+        "INSERT INTO accounts(email,password_hash,locale) VALUES ('older@example.invalid','test','pl')",
+    )
+    .execute(&install.pool)
+    .await?;
+    for role in ["check-signup-legal-upgrade", "migrate"] {
+        assert!(!install.command(role, true).status()?.success());
+    }
+    assert_eq!(install.ledger().await?, prefix);
+    sqlx::query("DELETE FROM accounts")
+        .execute(&install.pool)
+        .await?;
+
+    // An installation interrupted on the predecessor binary can leave a
+    // committed SQLx prefix. Force a failure after the legal tables are created.
+    sqlx::query("CREATE TABLE wiki_guides (id integer)")
+        .execute(&install.pool)
+        .await?;
+    install.succeeds("check-signup-legal-upgrade", true)?;
+    let failed = install.command("migrate", true).output()?;
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stdout).contains("wiki_guides"));
+    assert_eq!(install.ledger().await?, prefix);
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT to_regclass('pages') IS NULL")
+            .fetch_one(&install.pool)
+            .await?
+    );
+
+    sqlx::query("DROP TABLE wiki_guides")
+        .execute(&install.pool)
+        .await?;
+    install.succeeds("migrate", true)?;
+    assert!(install.ledger().await?.starts_with(&prefix));
+    install.cleanup().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn oracle_first_install_concurrent_migrations_confirm_one_result()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sqlx::migrate::Migrate;
+
+    let install = OracleInstall::new().await?;
+    install
+        .pool
+        .acquire()
+        .await?
+        .ensure_migrations_table("_sqlx_migrations")
+        .await?;
+    let mut first = install.command("migrate", true);
+    let mut second = install.command("migrate", true);
+    let first = first
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let second = second
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    assert_oracle_success(first.wait_with_output()?);
+    assert_oracle_success(second.wait_with_output()?);
+    let committed = install.ledger().await?;
+    assert_eq!(
+        committed.len(),
+        oteryn_db::MIGRATOR
+            .iter()
+            .filter(|m| !m.migration_type.is_down_migration())
+            .count(),
+    );
+    install.cleanup().await?;
+    Ok(())
+}

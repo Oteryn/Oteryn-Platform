@@ -1,4 +1,5 @@
 """Exercise the actual workflow shell before its host SSH boundary."""
+import fcntl
 import json
 import os
 import re
@@ -25,9 +26,74 @@ class RunnerBoundary(unittest.TestCase):
         self.assertLess(preflight, stop)
         self.assertLess(stop, migrate)
 
+    def test_manual_prepare_selects_first_install_and_serializes_writer_changes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            host = Path(temporary)
+            checkout = host / 'source'
+            oracle = checkout / 'deploy/oracle'
+            oracle.mkdir(parents=True)
+            (checkout / 'portal-rs').mkdir()
+            (checkout / 'portal-rs/Dockerfile').touch()
+            (oracle / 'public-platform.compose.yml').touch()
+            (oracle / 'prepare-platform-witness.sh').touch()
+            for name in ('platform.env', 'platform-migrate.env'):
+                path = host / name
+                path.touch(mode=0o600)
+            secrets = host / 'platform-secrets'
+            secrets.mkdir()
+            for name in ('gateway-token', 'gateway-token.sha256'):
+                (secrets / name).touch()
+
+            # Map the host prerequisites to the isolated fixture. The script
+            # still executes its real mode selection and stop/migrate/start logic.
+            script = Path(__file__).with_name('prepare-platform.sh').read_text()
+            script = (script.replace('[[ $EUID == 0 ]]', '[[ $EUID == "$UID" ]]')
+                      .replace("== '0 600'", '== "$UID 600"')
+                      .replace('ROOT=/opt/oteryn-oracle', 'ROOT="$TEST_HOST"'))
+            docker = host / 'docker'
+            docker.write_text("""#!/usr/bin/env bash
+printf '%s %s\\n' "${OTERYN_ORACLE_FIRST_INSTALL-unset}" "$*" >> "$TEST_HOST/calls"
+if [[ "$*" == *'ps --all --quiet platform' && "$TEST_INSTALLED" == yes ]]; then
+    echo platform-id
+fi
+if [[ "$*" == *'worker check-signup-legal' && "$TEST_INSTALLED" == yes ]]; then
+    exit 4
+fi
+""")
+            docker.chmod(0o700)
+
+            def prepare(installed):
+                calls = host / 'calls'
+                calls.write_text('')
+                environment = dict(os.environ, PATH=str(host) + ':' + os.environ['PATH'],
+                                   TEST_HOST=str(host), TEST_INSTALLED=installed,
+                                   OTERYN_ORACLE_FIRST_INSTALL='1')
+                output = subprocess.run(['bash', '-c', script, 'prepare-platform', str(checkout)],
+                                        env=environment, capture_output=True)
+                return output, calls.read_text().splitlines()
+
+            fresh, calls = prepare('no')
+            self.assertEqual(fresh.returncode, 0, fresh.stderr)
+            self.assertTrue(any(line.startswith('1 ') and line.endswith('worker check-signup-legal-upgrade')
+                                for line in calls))
+            self.assertTrue(any(line.startswith('1 ') and line.endswith('run --rm -T --no-deps migrate')
+                                for line in calls))
+            self.assertTrue(any(line.startswith('0 ') and line.endswith('up -d --no-deps platform worker gateway')
+                                for line in calls))
+            installed, calls = prepare('yes')
+            self.assertEqual(installed.returncode, 4, installed.stderr)
+            self.assertTrue(calls[-1].startswith('0 ') and calls[-1].endswith('worker check-signup-legal'))
+            with (host / 'prepare-platform.lock').open('a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                busy, calls = prepare('no')
+                self.assertEqual(busy.returncode, 1)
+                self.assertIn(b'Another Platform prepare is running.', busy.stderr)
+                self.assertEqual(calls, [])
+
     def test_platform_witness_uses_a_durable_writable_mount(self):
         compose = Path(__file__).with_name('public-platform.compose.yml')
-        environment = dict(os.environ, PLATFORM_IMAGE='platform:fixture', GATEWAY_IMAGE='gateway:fixture')
+        environment = dict(os.environ, PLATFORM_IMAGE='platform:fixture', GATEWAY_IMAGE='gateway:fixture',
+                           OTERYN_ORACLE_FIRST_INSTALL='1')
         with tempfile.TemporaryDirectory() as temporary:
             fixture = Path(temporary) / 'compose.yml'
             env_file = fixture.with_suffix('.env')
@@ -53,6 +119,10 @@ class RunnerBoundary(unittest.TestCase):
         self.assertIn('GAME_AUTH_NATIVE_EVIDENCE_HIGH_WATER_DIRECTORY', compose.with_name('README.md').read_text())
         for service in ('worker', 'migrate', 'gateway'):
             self.assertFalse(any(item['source'] == mount['source'] for item in services[service]['volumes']))
+        for service in ('worker', 'migrate'):
+            self.assertEqual(services[service]['environment']['OTERYN_ORACLE_FIRST_INSTALL'], '1')
+        for service in ('platform', 'gateway'):
+            self.assertNotIn('OTERYN_ORACLE_FIRST_INSTALL', services[service]['environment'])
 
     def test_reachable_alternative_docker_endpoint_stops_before_ssh(self):
         text = WORKFLOW.read_text()

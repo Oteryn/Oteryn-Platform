@@ -28,14 +28,22 @@ pub async fn migrate(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
     // the pool. SQLx still verifies and applies the original migration.
     let mut connection = pool.acquire().await?.detach();
     connection.lock().await?;
+    migrate_locked(&mut connection).await?;
+    connection.unlock().await
+}
+
+/// Applies pending migrations when the caller already holds the SQLx advisory lock.
+pub async fn migrate_locked(
+    connection: &mut PgConnection,
+) -> Result<(), sqlx::migrate::MigrateError> {
     let offers_exist: bool = sqlx::query_scalar("SELECT to_regclass('store_offers') IS NOT NULL")
-        .fetch_one(&mut connection)
+        .fetch_one(&mut *connection)
         .await?;
     let legacy_version = if offers_exist {
         sqlx::query_scalar(
             "SELECT NOT EXISTS (SELECT FROM _sqlx_migrations WHERE version=20261112100004)",
         )
-        .fetch_one(&mut connection)
+        .fetch_one(&mut *connection)
         .await?
     } else {
         false
@@ -57,12 +65,11 @@ pub async fn migrate(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
                 .await?;
             MIGRATOR.run_direct(None, &mut *tx, false).await?;
             tx.commit().await?;
-            return connection.unlock().await;
+            return Ok(());
         }
         tx.rollback().await?;
     }
-    MIGRATOR.run_direct(None, &mut connection, false).await?;
-    connection.unlock().await
+    MIGRATOR.run_direct(None, connection, false).await
 }
 
 /// Readiness probe: one round trip to PostgreSQL.

@@ -14,8 +14,12 @@ for file in platform.env platform-migrate.env; do
 done
 [[ -d "$ROOT/platform-secrets" && -f "$ROOT/platform-secrets/gateway-token" \
     && -f "$ROOT/platform-secrets/gateway-token.sha256" ]]
+# Keep another prepare from deciding this is a first install while we start the roles.
+exec 9>>"$ROOT/prepare-platform.lock"
+flock -n 9 || { echo 'Another Platform prepare is running.' >&2; exit 1; }
 bash "$SOURCE/deploy/oracle/prepare-platform-witness.sh"
 docker network inspect oteryn-oracle_private >/dev/null
+export OTERYN_ORACLE_FIRST_INSTALL=0
 compose=(docker compose --env-file "$ROOT/platform.env" -f "$SOURCE/deploy/oracle/public-platform.compose.yml")
 "${compose[@]}" config --quiet
 # The worker uses the application environment and a dynamic IP.
@@ -23,9 +27,12 @@ installed=$("${compose[@]}" ps --all --quiet platform)
 preflight=check-signup-legal-upgrade
 if [[ -n "$installed" ]]; then
     preflight=check-signup-legal
+else
+    OTERYN_ORACLE_FIRST_INSTALL=1
 fi
 "${compose[@]}" run --rm -T --no-deps worker "$preflight"
 "${compose[@]}" stop platform worker
 "${compose[@]}" run --rm -T --no-deps migrate
+OTERYN_ORACLE_FIRST_INSTALL=0
 "${compose[@]}" up -d --no-deps platform worker gateway
 "${compose[@]}" ps
