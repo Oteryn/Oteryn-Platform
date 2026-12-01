@@ -369,3 +369,32 @@ fn the_public_host_is_not_a_dedicated_staff_host() {
     assert!(!shares_public_host("staff.example", None));
     assert!(!shares_public_host("", Some("https://portal.example")));
 }
+
+#[tokio::test]
+async fn staff_host_admits_localized_mfa_code_replacement() -> TestResult {
+    let mut routes = Router::new();
+    for path in ["/en/mfa/recovery-codes", "/pl/mfa/recovery-codes"] {
+        routes = routes.route(
+            path,
+            axum::routing::post(
+                |axum::Extension(staff): axum::Extension<StaffHost>| async move {
+                    assert_eq!(staff.origin, format!("https://{STAFF}"));
+                    StatusCode::OK
+                },
+            ),
+        );
+    }
+    let app = layer(routes, panel(true));
+    for path in ["/en/mfa/recovery-codes", "/pl/mfa/recovery-codes"] {
+        let response = app
+            .clone()
+            .oneshot(
+                browser_request(path, STAFF)
+                    .method(Method::POST)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    Ok(())
+}

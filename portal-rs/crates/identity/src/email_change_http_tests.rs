@@ -488,3 +488,212 @@ async fn postgres_email_change_without_delivery_preserves_recovery_key_and_sessi
     db.close().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn postgres_email_recovery_can_correct_and_resend_after_expired_delivery() -> TestResult {
+    use oteryn_notify::{CaptureSender, Email, EmailSender, NotifyFuture};
+
+    #[derive(Debug)]
+    struct Offline;
+    impl EmailSender for Offline {
+        fn send<'a>(&'a self, _: &'a Email) -> NotifyFuture<'a, ()> {
+            Box::pin(async { Err("mail transport unavailable".into()) })
+        }
+    }
+
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let account: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('lost@example.invalid',$1,'active','pl',now()) RETURNING id",
+    )
+    .bind(oteryn_identity::password::hash("test-password")?)
+    .fetch_one(&db.pool)
+    .await?;
+    let mut keys = oteryn_identity::recovery_key::RecoveryKeys::new(db.pool.clone());
+    keys.enabled = oteryn_identity::recovery_key::Enabled(true);
+    let key = keys.generate(account, "test-password").await?;
+    keys.confirm(account, "test-password", &key).await?;
+    let service = || Service {
+        pool: db.pool.clone(),
+        enabled: true,
+        origin: "https://portal.example.invalid".into(),
+        security: Arc::new(TransactionalSecurity(oteryn_identity::mfa::Mfa::new(
+            db.pool.clone(),
+            [9; 32],
+        ))),
+    };
+    let browser = || router(service(), SessionLayer::new(db.pool.clone()), true);
+    let path = "/pl/email-change/recover";
+    let response = browser().oneshot(req("GET", path, "", "")?).await?;
+    let cookie = response.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("cookie")?
+        .to_owned();
+    let html = to_bytes(response.into_body(), 32768).await?;
+    let html = std::str::from_utf8(&html)?;
+    assert!(html.contains("w ciągu 30 dni"));
+    let csrf = html
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .and_then(|v| v.split('"').next())
+        .ok_or("CSRF")?;
+    let submit = |lang: &str, target: &str, proof: &str, csrf: &str| {
+        req(
+            "POST",
+            &format!("/{lang}/email-change/recover"),
+            &cookie,
+            &format!(
+                "_csrf={csrf}&current_email=lost%40example.invalid&email={target}%40example.invalid&email_confirmation={target}%40example.invalid&proof={proof}"
+            ),
+        )
+    };
+    let counts = || {
+        sqlx::query_as::<_, (i64, i64)>(
+        "SELECT count(*),count(*) FILTER (WHERE cancelled_at IS NULL) FROM account_email_changes WHERE account_id=$1",
+    ).bind(account).fetch_one(&db.pool)
+    };
+    assert_eq!(
+        browser()
+            .oneshot(submit("pl", "typo", &key, "wrong")?)
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        browser()
+            .oneshot(submit("pl", "typo", &key, csrf)?)
+            .await?
+            .status(),
+        StatusCode::FOUND
+    );
+    assert_eq!(counts().await?, (1, 1));
+    let used_at: sqlx::types::time::OffsetDateTime =
+        sqlx::query_scalar("SELECT used_at FROM account_recovery_keys WHERE account_id=$1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await?;
+    Worker {
+        service: service(),
+        sender: Arc::new(Offline),
+    }
+    .tick()
+    .await?;
+    let failed: i32 = sqlx::query_scalar(
+        "SELECT delivery_attempts FROM account_email_change_mail WHERE recipient='typo@example.invalid'",
+    ).fetch_one(&db.pool).await?;
+    assert_eq!(failed, 1);
+    sqlx::raw_sql(
+        "UPDATE account_email_changes SET expires_at=clock_timestamp()-interval '1 second';
+         UPDATE account_email_change_mail SET next_attempt_at=clock_timestamp()",
+    )
+    .execute(&db.pool)
+    .await?;
+
+    let sender = Arc::new(CaptureSender::default());
+    Worker {
+        service: service(),
+        sender: sender.clone(),
+    }
+    .tick()
+    .await?;
+    assert!(
+        sender
+            .emails
+            .lock()
+            .map_err(|_| "mail capture")?
+            .iter()
+            .all(|email| email.recipient != "typo@example.invalid")
+    );
+    let expired: String = sqlx::query_scalar(
+        "SELECT body FROM account_email_change_mail WHERE recipient='typo@example.invalid'",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let confirm = |lang: &str, body: &str| {
+        let token = body.rsplit('/').next().ok_or("confirmation token")?;
+        req(
+            "POST",
+            &format!("/{lang}/email-change/confirm/{token}"),
+            &cookie,
+            &format!("_csrf={csrf}"),
+        )
+    };
+    let response = browser().oneshot(confirm("pl", &expired)?).await?;
+    assert_ne!(response.headers()[header::LOCATION], "/pl/login");
+
+    assert_eq!(
+        browser()
+            .oneshot(submit("en", "corrected", "wrong", csrf)?)
+            .await?
+            .status(),
+        StatusCode::FOUND
+    );
+    assert_eq!(counts().await?, (1, 1));
+    assert_eq!(
+        browser()
+            .oneshot(submit("en", "corrected", &key, csrf)?)
+            .await?
+            .status(),
+        StatusCode::FOUND
+    );
+    assert_eq!(counts().await?, (2, 1));
+    assert_eq!(
+        browser()
+            .oneshot(submit("en", "corrected", &key, csrf)?)
+            .await?
+            .status(),
+        StatusCode::FOUND
+    );
+    assert_eq!(counts().await?, (2, 1));
+
+    let original_link: String = sqlx::query_scalar(
+        "SELECT body FROM account_email_change_mail WHERE recipient='corrected@example.invalid'",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    sqlx::query("UPDATE account_email_changes SET created_at=clock_timestamp()-interval '2 minutes' WHERE cancelled_at IS NULL")
+        .execute(&db.pool).await?;
+    assert_eq!(
+        browser()
+            .oneshot(submit("en", "corrected", &key, csrf)?)
+            .await?
+            .status(),
+        StatusCode::FOUND
+    );
+    assert_eq!(counts().await?, (3, 1));
+    let response = browser().oneshot(confirm("en", &original_link)?).await?;
+    assert_ne!(response.headers()[header::LOCATION], "/en/login");
+
+    Worker {
+        service: service(),
+        sender: sender.clone(),
+    }
+    .tick()
+    .await?;
+    let current = sender
+        .emails
+        .lock()
+        .map_err(|_| "mail capture")?
+        .iter()
+        .find(|email| email.recipient == "corrected@example.invalid")
+        .cloned()
+        .ok_or("corrected email")?;
+    assert!(current.text.contains("Potwierdź nowy adres"));
+    let response = browser().oneshot(confirm("pl", &current.text)?).await?;
+    assert_eq!(response.headers()[header::LOCATION], "/pl/login");
+    let response = browser().oneshot(confirm("pl", &current.text)?).await?;
+    assert_ne!(response.headers()[header::LOCATION], "/pl/login");
+    let (email, same_consumption, used_events): (String, bool, i64) = sqlx::query_as(
+        "SELECT a.email,k.used_at=$2,(SELECT count(*) FROM account_recovery_key_events WHERE account_id=$1 AND kind='used')
+         FROM accounts a JOIN account_recovery_keys k ON k.account_id=a.id WHERE a.id=$1",
+    ).bind(account).bind(used_at).fetch_one(&db.pool).await?;
+    assert_eq!(
+        (email.as_str(), same_consumption, used_events),
+        ("corrected@example.invalid", true, 1)
+    );
+    db.close().await
+}

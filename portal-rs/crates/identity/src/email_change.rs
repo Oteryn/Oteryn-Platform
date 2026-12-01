@@ -12,7 +12,7 @@ mod mail;
 pub use mail::{Worker, text};
 
 type FutureResult<'a, T> = Pin<Box<dyn Future<Output = Result<T, sqlx::Error>> + Send + 'a>>;
-/// Verify account-bound MFA or consume a recovery key in the supplied transaction.
+/// Verify account-bound MFA, consume a recovery key or continue its pending email change.
 /// A true result must be based on authoritative, replay-protected evidence.
 /// Revocation must cover OAuth families and device sessions, or return false.
 pub trait Security: Send + Sync {
@@ -57,18 +57,52 @@ impl Security for TransactionalSecurity {
             if !recovery {
                 return self.0.verify_totp_in_connection(db, account, proof).await;
             }
-            let stored: Option<String> = sqlx::query_scalar("SELECT key_hash FROM account_recovery_keys WHERE account_id=$1 AND confirmed_at IS NOT NULL AND used_at IS NULL AND revoked_at IS NULL FOR UPDATE").bind(account).fetch_optional(&mut *db).await?;
-            let valid = verify_recovery_key(stored, proof).await?;
-            if valid {
-                sqlx::query("UPDATE account_recovery_keys SET used_at=now(),updated_at=now() WHERE account_id=$1").bind(account).execute(&mut *db).await?;
-                sqlx::query(
-                    "INSERT INTO account_recovery_key_events(account_id,kind) VALUES($1,'used')",
+            let stored: Option<(String, Option<OffsetDateTime>)> = sqlx::query_as(
+                "SELECT key_hash,used_at FROM account_recovery_keys WHERE account_id=$1
+                 AND confirmed_at IS NOT NULL AND revoked_at IS NULL FOR UPDATE",
+            )
+            .bind(account)
+            .fetch_optional(&mut *db)
+            .await?;
+            let (hash, used_at) = match stored {
+                Some((hash, used_at)) => (Some(hash), used_at),
+                None => (None, None),
+            };
+            if !verify_recovery_key(hash, proof).await? {
+                return Ok(false);
+            }
+            if let Some(used_at) = used_at {
+                // Reuse of a consumed key is scoped to its still-unproven email
+                // change. Corrections cannot extend the original recovery window.
+                return sqlx::query_scalar(
+                    "SELECT EXISTS(
+                         SELECT FROM account_email_changes c JOIN accounts a ON a.id=c.account_id
+                         WHERE c.account_id=$1 AND c.recovery_key_used_at=$2
+                           AND c.recovery_generation=a.native_security_generation
+                           AND c.old_email=a.email AND c.confirmed_at IS NULL AND c.applied_at IS NULL
+                           AND c.cancelled_at IS NULL AND c.reverted_at IS NULL
+                           AND $2+interval '30 days'>clock_timestamp()
+                     )",
                 )
                 .bind(account)
-                .execute(db)
-                .await?;
+                .bind(used_at)
+                .fetch_one(db)
+                .await;
             }
-            Ok(valid)
+            sqlx::query(
+                "UPDATE account_recovery_keys SET used_at=clock_timestamp(),updated_at=clock_timestamp()
+                 WHERE account_id=$1",
+            )
+            .bind(account)
+            .execute(&mut *db)
+            .await?;
+            sqlx::query(
+                "INSERT INTO account_recovery_key_events(account_id,kind) VALUES($1,'used')",
+            )
+            .bind(account)
+            .execute(db)
+            .await?;
+            Ok(true)
         })
     }
     fn revoke<'a>(
@@ -303,6 +337,27 @@ impl Service {
         }
         let kind = if input.backup { "backup" } else { "primary" };
         if input.recovery {
+            // Refuse an exact replay while the first delivery is being queued.
+            // A later resend rotates the link, as does a corrected address.
+            let duplicate: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                     SELECT FROM account_email_changes c JOIN account_recovery_keys k USING (account_id)
+                     WHERE c.account_id=$1 AND c.kind=$2 AND c.new_email=$3
+                       AND c.recovery_key_used_at=k.used_at
+                       AND c.confirmed_at IS NULL AND c.applied_at IS NULL
+                       AND c.cancelled_at IS NULL AND c.reverted_at IS NULL
+                       AND c.expires_at>clock_timestamp()
+                       AND c.created_at>clock_timestamp()-interval '1 minute'
+                 )",
+            )
+            .bind(account)
+            .bind(kind)
+            .bind(&new)
+            .fetch_one(&mut *tx)
+            .await?;
+            if duplicate {
+                return Ok(Outcome::Refused);
+            }
             if !self.revoke_sessions(&mut tx, account).await? {
                 return Ok(Outcome::Refused);
             }
@@ -322,12 +377,16 @@ impl Service {
         sqlx::query(
             "INSERT INTO account_email_changes
                 (id,account_id,kind,old_email,new_email,confirmation_hash,revert_hash,immediate,
-                 apply_after,expires_at,revert_until,created_at,updated_at)
+                 apply_after,expires_at,revert_until,created_at,updated_at,
+                 recovery_key_used_at,recovery_generation)
              SELECT $1,$2,$3,$4,$5,$6,$7,$8,
                     requested_at+CASE WHEN $8 THEN interval '0' ELSE interval '7 days' END,
                     requested_at+interval '8 days',requested_at+interval '30 days',
-                    requested_at,requested_at
-             FROM (SELECT clock_timestamp() AS requested_at) stamp",
+                    requested_at,requested_at,k.used_at,
+                    CASE WHEN k.used_at IS NOT NULL THEN a.native_security_generation END
+             FROM (SELECT clock_timestamp() AS requested_at) stamp
+             JOIN accounts a ON a.id=$2
+             LEFT JOIN account_recovery_keys k ON k.account_id=a.id AND $9",
         )
         .bind(id)
         .bind(account)
@@ -337,6 +396,7 @@ impl Service {
         .bind(token_hash(&confirmation))
         .bind(token_hash(&revert))
         .bind(input.recovery || input.backup)
+        .bind(input.recovery)
         .execute(&mut *tx)
         .await?;
         mail::enqueue(

@@ -3,8 +3,8 @@ use fluent_bundle::{FluentBundle, FluentResource};
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 
-const EN: &str = "title = Email security\nrecover-title = Recover your email address\nrecover = Use your recovery key to request a new primary email address. You will need to confirm the new address.\ncurrent-email = Current email\nrecovery-key = Recovery key\nconfirm = Confirm your new email address. Without a recovery key the change takes seven days.\nrevert = This was not me: cancel or revert this email change. This link expires after 30 days.\nemail = New email\nrepeat = Repeat email\npassword = Current password\nproof = MFA code or recovery key\nrecovery = Use recovery key\nbackup = Set backup email\nbackup-confirmed = Backup email confirmed.\nbackup-removed = Backup email removed.\nsubmit = Continue\nfailed = Request refused or invalid input.\nrequested = Check your new email address for the confirmation link. We will send a cancellation link to the current address.\nconfirmed = Address confirmed. The change will take effect after the waiting period.\nchanged = Email updated. Sign in again. Trading and email changes are blocked for 72 hours. To change your primary address again, wait until the revert link expires.\ncancelled = Email change cancelled.\nreverted = Email change reverted. Sign in again.\n";
-const PL: &str = "title = Bezpieczeństwo adresu e-mail\nrecover-title = Odzyskaj adres e-mail\nrecover = Użyj klucza odzyskiwania, aby zmienić główny adres e-mail. Potwierdź nowy adres, aby dokończyć zmianę.\ncurrent-email = Obecny adres e-mail\nrecovery-key = Klucz odzyskiwania\nconfirm = Potwierdź nowy adres e-mail. Bez klucza odzyskiwania zmiana nastąpi po siedmiu dniach.\nrevert = To nie ja: anuluj lub cofnij zmianę adresu e-mail. Link wygasa po 30 dniach.\nemail = Nowy adres e-mail\nrepeat = Powtórz adres e-mail\npassword = Obecne hasło\nproof = Kod 2FA lub klucz odzyskiwania\nrecovery = Użyj klucza odzyskiwania\nbackup = Ustaw zapasowy e-mail\nbackup-confirmed = Zapasowy adres e-mail został potwierdzony.\nbackup-removed = Zapasowy adres e-mail został usunięty.\nsubmit = Kontynuuj\nfailed = Odmowa lub nieprawidłowe dane.\nrequested = Sprawdź nowy adres e-mail, aby potwierdzić zmianę. Link do anulowania wyślemy na obecny adres.\nconfirmed = Adres potwierdzony. Zmiana nastąpi po okresie oczekiwania.\nchanged = E-mail zmieniony. Zaloguj się ponownie. Handel i zmiany adresu są zablokowane przez 72 godziny. Aby ponownie zmienić główny adres, poczekaj, aż link do cofnięcia zmiany wygaśnie.\ncancelled = Zmiana adresu anulowana.\nreverted = Zmiana adresu cofnięta. Zaloguj się ponownie.\n";
+const EN: &str = "title = Email security\nrecover-title = Recover your email address\nrecover = Use your recovery key to request a new primary email address. You will need to confirm the new address. Until you confirm it, you can use the same key here to correct the address or request another link for 30 days after the first request. Wait a minute before resending to the same address.\ncurrent-email = Current email\nrecovery-key = Recovery key\nconfirm = Confirm your new email address. Without a recovery key the change takes seven days.\nrevert = This was not me: cancel or revert this email change. This link expires after 30 days.\nemail = New email\nrepeat = Repeat email\npassword = Current password\nproof = MFA code or recovery key\nrecovery = Use recovery key\nbackup = Set backup email\nbackup-confirmed = Backup email confirmed.\nbackup-removed = Backup email removed.\nsubmit = Continue\nfailed = Request refused or invalid input.\nrequested = Check your new email address for the confirmation link. We will send a cancellation link to the current address.\nconfirmed = Address confirmed. The change will take effect after the waiting period.\nchanged = Email updated. Sign in again. Trading and email changes are blocked for 72 hours. To change your primary address again, wait until the revert link expires.\ncancelled = Email change cancelled.\nreverted = Email change reverted. Sign in again.\n";
+const PL: &str = "title = Bezpieczeństwo adresu e-mail\nrecover-title = Odzyskaj adres e-mail\nrecover = Użyj klucza odzyskiwania, aby zmienić główny adres e-mail. Potwierdź nowy adres, aby dokończyć zmianę. Do czasu potwierdzenia możesz użyć tego samego klucza tutaj, aby poprawić adres lub poprosić o nowy link w ciągu 30 dni od pierwszego żądania. Przed ponowną wysyłką na ten sam adres odczekaj minutę.\ncurrent-email = Obecny adres e-mail\nrecovery-key = Klucz odzyskiwania\nconfirm = Potwierdź nowy adres e-mail. Bez klucza odzyskiwania zmiana nastąpi po siedmiu dniach.\nrevert = To nie ja: anuluj lub cofnij zmianę adresu e-mail. Link wygasa po 30 dniach.\nemail = Nowy adres e-mail\nrepeat = Powtórz adres e-mail\npassword = Obecne hasło\nproof = Kod 2FA lub klucz odzyskiwania\nrecovery = Użyj klucza odzyskiwania\nbackup = Ustaw zapasowy e-mail\nbackup-confirmed = Zapasowy adres e-mail został potwierdzony.\nbackup-removed = Zapasowy adres e-mail został usunięty.\nsubmit = Kontynuuj\nfailed = Odmowa lub nieprawidłowe dane.\nrequested = Sprawdź nowy adres e-mail, aby potwierdzić zmianę. Link do anulowania wyślemy na obecny adres.\nconfirmed = Adres potwierdzony. Zmiana nastąpi po okresie oczekiwania.\nchanged = E-mail zmieniony. Zaloguj się ponownie. Handel i zmiany adresu są zablokowane przez 72 godziny. Aby ponownie zmienić główny adres, poczekaj, aż link do cofnięcia zmiany wygaśnie.\ncancelled = Zmiana adresu anulowana.\nreverted = Zmiana adresu cofnięta. Zaloguj się ponownie.\n";
 pub fn text(locale: &str, key: &str) -> Result<String, sqlx::Error> {
     let invalid = || sqlx::Error::Protocol("email translation unavailable".into());
     let source = match locale {
@@ -77,6 +77,16 @@ pub struct Worker {
     pub service: Service,
     pub sender: Arc<dyn oteryn_notify::EmailSender>,
 }
+#[derive(sqlx::FromRow)]
+struct Delivery {
+    id: Uuid,
+    recipient: String,
+    subject: String,
+    body: String,
+    staff_notice: bool,
+    expires_at: OffsetDateTime,
+    claimed_at: OffsetDateTime,
+}
 impl std::fmt::Debug for Worker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("EmailChangeWorker { redacted }")
@@ -143,30 +153,41 @@ impl Worker {
             .map_err(|_| "email delivery unavailable".to_owned())?;
         // Read the staff markers by name so this worker can run before the
         // panels migration and after a rollback that leaves its columns in place.
-        let row: Option<(Uuid, String, String, String, bool)> = sqlx::query_as(
-            r#"SELECT m.id,m.recipient,m.subject,m.body,proposal.pending
+        let claim_started = Instant::now();
+        let row: Option<Delivery> = sqlx::query_as(
+            r#"SELECT m.id,m.recipient,m.subject,m.body,proposal.pending AS staff_notice,
+                      CASE WHEN proposal.pending OR m.recipient=c.new_email
+                           THEN c.expires_at ELSE c.revert_until END AS expires_at,
+                      clock_timestamp() AS claimed_at
                FROM account_email_change_mail m JOIN account_email_changes c ON c.id=m.change_id
                CROSS JOIN LATERAL (
                    SELECT to_jsonb(c) @> '{"initiated_by_staff":true,"owner_approved_at":null}'
                        AS pending
                ) proposal
                WHERE m.delivered_at IS NULL AND m.next_attempt_at<=clock_timestamp()
-                 AND c.revert_until>now() AND c.cancelled_at IS NULL AND c.reverted_at IS NULL
+                 AND c.revert_until>clock_timestamp() AND c.cancelled_at IS NULL AND c.reverted_at IS NULL
+                 AND (m.recipient<>c.new_email OR
+                      (c.confirmed_at IS NULL AND c.applied_at IS NULL
+                       AND c.expires_at>clock_timestamp()+interval '5 seconds'))
                  AND (NOT proposal.pending OR (c.expires_at>clock_timestamp() AND m.recipient=c.old_email))
                ORDER BY m.created_at,m.id LIMIT 1 FOR UPDATE OF m SKIP LOCKED"#,
         )
         .fetch_optional(&mut *tx)
         .await
         .map_err(|_| "email delivery unavailable".to_owned())?;
-        let Some((id, recipient, subject, text, staff_notice)) = row else {
+        let Some(mail) = row else {
             return Ok(false);
         };
-        if Instant::now() >= last_send {
+        let remaining = Duration::try_from(mail.expires_at - mail.claimed_at).unwrap_or_default();
+        let send_deadline = last_send.min(claim_started + remaining);
+        if Instant::now() >= send_deadline {
             return Ok(false);
         }
-        let Some((message, url, origin)) = text
+        let id = mail.id;
+        let Some((message, url, origin)) = mail
+            .body
             .rsplit_once("\n\n")
-            .and_then(|(message, url)| Some((message, url, link_origin(url, staff_notice)?)))
+            .and_then(|(message, url)| Some((message, url, link_origin(url, mail.staff_notice)?)))
         else {
             // An invalid stored payload cannot heal on retry. Keep the row
             // distinguishable from a successful send and remove its token.
@@ -195,13 +216,13 @@ impl Worker {
             let html = format!("<p><a href=\"{}\">{}</a></p>", escape(url), escape(message));
             let email = oteryn_notify::Email {
                 id,
-                recipient,
-                subject,
-                text,
+                recipient: mail.recipient,
+                subject: mail.subject,
+                text: mail.body,
                 html,
                 unsubscribe: None,
             };
-            let send_deadline = last_send.min(Instant::now() + Duration::from_secs(5));
+            let send_deadline = send_deadline.min(Instant::now() + Duration::from_secs(5));
             matches!(
                 timeout_at(send_deadline, self.sender.send(&email)).await,
                 Ok(Ok(()))

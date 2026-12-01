@@ -19,6 +19,7 @@ use oteryn_identity::{
     mfa::{Authenticated, Mfa},
     recovery_key::{FEATURE as RECOVERY_FEATURE, FeatureFlags},
 };
+use oteryn_notify::{Email, EmailSender, SmtpSender};
 use oteryn_web::{
     Language,
     chrome::TurnstileCsp,
@@ -27,7 +28,7 @@ use oteryn_web::{
 };
 use serde::Deserialize;
 use sqlx::PgPool;
-use std::net::SocketAddr;
+use std::{net::SocketAddr, sync::Arc};
 pub(crate) const PENDING: SessionKey<String> = SessionKey::new("mfa_pending");
 const REFERRAL: SessionKey<String> = SessionKey::new("referral.code");
 const FAILED: SessionKey<bool> = SessionKey::new("mfa_failed");
@@ -42,6 +43,7 @@ const TRUSTED: &str = "__Host-oteryn_mfa_device";
 struct Context {
     mfa: Mfa,
     limiter: RateLimiter,
+    email_sender: Option<Arc<dyn EmailSender>>,
 }
 /// Public adapter for future staff guards. Ambiguous state always denies.
 pub async fn session_satisfied(mfa: &Mfa, session: &BrowserSession) -> bool {
@@ -69,10 +71,18 @@ pub fn configured(app: Router, pool: PgPool) -> Result<Router, sqlx::Error> {
     Ok(compose(app, pool, mfa, sessions))
 }
 fn compose(app: Router, pool: PgPool, mfa: Mfa, sessions: SessionLayer) -> Router {
-    let context = Context {
-        mfa,
-        limiter: RateLimiter::new(pool),
-    };
+    compose_context(
+        app,
+        Context {
+            mfa,
+            limiter: RateLimiter::new(pool),
+            email_sender: None,
+        },
+        sessions,
+    )
+}
+
+fn compose_context(app: Router, context: Context, sessions: SessionLayer) -> Router {
     let mut routes = Router::new();
     for prefix in ["", "/pl", "/en"] {
         routes = routes
@@ -88,7 +98,14 @@ fn compose(app: Router, pool: PgPool, mfa: Mfa, sessions: SessionLayer) -> Route
             )
             .route(&format!("{prefix}/mfa"), get(settings))
             .route(&format!("{prefix}/mfa/enroll"), post(enroll))
-            .route(&format!("{prefix}/mfa/confirm"), post(confirm))
+            .route(
+                &format!("{prefix}/mfa/confirm"),
+                post(recovery_codes).layer(Extension(RecoveryAction::Confirm)),
+            )
+            .route(
+                &format!("{prefix}/mfa/recovery-codes"),
+                post(recovery_codes).layer(Extension(RecoveryAction::Regenerate)),
+            )
             .route(&format!("{prefix}/mfa/devices"), post(remove_device));
     }
     let admin_host = std::env::var("OTERYN_ADMIN_HOST").ok().filter(|host| {
@@ -859,24 +876,91 @@ async fn email(
     {
         return Ok(*r);
     }
-    // SMTP must be configured before creating a fallback code; no browser response contains it.
-    let host = std::env::var("OTERYN_SMTP_HOST").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let from = std::env::var("OTERYN_MAIL_FROM").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let Some((to, code)) = context.mfa.email_code(&token).await.map_err(unavailable)? else {
+    // Validate the transport before issuing a code.
+    let sender = match &context.email_sender {
+        Some(sender) => Arc::clone(sender),
+        None => {
+            let host =
+                std::env::var("OTERYN_SMTP_HOST").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            let from =
+                std::env::var("OTERYN_MAIL_FROM").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            Arc::new(smtp_sender(&host, from)?)
+        }
+    };
+    // Use a monotonic budget derived from the database clock and leave time to enter
+    // the code after SMTP accepts it. A slow inbox can still deliver after the deadline.
+    let started = tokio::time::Instant::now();
+    let Some(mail) = context.mfa.email_code(&token).await.map_err(unavailable)? else {
         return Ok(redirect(language, "/login"));
     };
-    let text = Page::new(language, "", false);
-    let subject = text.text("mfa-email-subject");
-    let body = format!("{}\n\n{code}", text.text("mfa-email-body"));
-    send_email(&host, &from, &to, subject, body).await?;
+    let (subject, body) = challenge_email(language, &mail)?;
+    let budget = mail
+        .remaining
+        .saturating_sub(std::time::Duration::from_secs(15));
+    let deadline = started + budget;
+    if tokio::time::Instant::now() >= deadline {
+        return Ok(redirect(language, "/login"));
+    }
+    let message = email_message(&mail.recipient, subject, body);
+    tokio::time::timeout_at(deadline, sender.send(&message))
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     context
         .mfa
-        .email_delivered(&token, &code)
+        .email_delivered(&token, &mail.code)
         .await
         .map_err(unavailable)?;
     Ok(redirect(language, CHALLENGE_PATH))
 }
 
+fn challenge_email(
+    language: Language,
+    mail: &oteryn_identity::mfa::EmailCode,
+) -> Result<(String, String), StatusCode> {
+    let text = Page::new(language, "", false);
+    let deadline = mail
+        .expires_at
+        .to_offset(time::UtcOffset::UTC)
+        .replace_nanosecond(0)
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok((
+        text.text("mfa-email-subject"),
+        format!(
+            "{} {}\n\n{}",
+            text.text("mfa-email-body"),
+            deadline,
+            mail.code
+        ),
+    ))
+}
+
+fn smtp_sender(host: &str, from: String) -> Result<SmtpSender, StatusCode> {
+    SmtpSender::new(
+        host,
+        std::env::var("OTERYN_SMTP_USERNAME").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+        std::env::var("OTERYN_SMTP_PASSWORD").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+        from,
+    )
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
+fn email_message(to: &str, subject: String, body: String) -> Email {
+    // The markup contains only static translations, a timestamp and a hexadecimal code.
+    let html = format!("<p>{}</p>", body.replace("\n\n", "</p><p>"));
+    Email {
+        id: uuid::Uuid::now_v7(),
+        recipient: to.to_owned(),
+        subject,
+        text: body,
+        html,
+        unsubscribe: None,
+    }
+}
+
+#[cfg(test)]
 pub(crate) async fn send_email(
     host: &str,
     from: &str,
@@ -884,23 +968,10 @@ pub(crate) async fn send_email(
     subject: String,
     body: String,
 ) -> Result<(), StatusCode> {
-    use lettre::AsyncTransport;
-    let smtp = oteryn_notify::smtp::transport(
-        host,
-        std::env::var("OTERYN_SMTP_USERNAME").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
-        std::env::var("OTERYN_SMTP_PASSWORD").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
-    )
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let message = lettre::Message::builder()
-        .from(from.parse().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?)
-        .to(to.parse().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?)
-        .subject(subject)
-        .body(body)
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    smtp.send(message)
+    smtp_sender(host, from.to_owned())?
+        .send(&email_message(to, subject, body))
         .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(())
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
 async fn settings_mode(mfa: &Mfa, id: uuid::Uuid) -> Result<&'static str, StatusCode> {
     Ok(if mfa.enrolled(id).await.map_err(unavailable)? {
@@ -994,7 +1065,13 @@ async fn enroll(
     }
     refusal(language, &session, "/mfa").await
 }
-async fn confirm(
+#[derive(Clone, Copy)]
+enum RecoveryAction {
+    Confirm,
+    Regenerate,
+}
+
+async fn recovery_codes(
     State(context): State<Context>,
     supplied: Option<Extension<RateLimiter>>,
     Extension(language): Extension<Language>,
@@ -1003,7 +1080,7 @@ async fn confirm(
         Option<Extension<StaffHost>>,
         Option<Extension<ConnectInfo<SocketAddr>>>,
     ),
-    headers: HeaderMap,
+    (headers, Extension(action)): (HeaderMap, Extension<RecoveryAction>),
     form: Result<Form<Input>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
     let limiter = supplied
@@ -1025,28 +1102,35 @@ async fn confirm(
         return Ok(*r);
     }
     let input = form.map(|v| v.0).unwrap_or_default();
-    if let Some(codes) = context
-        .mfa
-        .confirm(
-            oteryn_identity::mutation_actor::MutationActor::browser(
-                id,
-                session
-                    .csrf_token()
-                    .await
-                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
-            ),
-            &input.password,
-            &input.code,
-        )
-        .await
-        .map_err(unavailable)?
-    {
-        // Confirmation already revoked the session in the transaction. The
+    let actor = oteryn_identity::mutation_actor::MutationActor::browser(
+        id,
+        session.csrf_token().await.map_err(unavailable)?,
+    );
+    let codes = match action {
+        RecoveryAction::Confirm => {
+            context
+                .mfa
+                .confirm(actor, &input.password, &input.code)
+                .await
+        }
+        RecoveryAction::Regenerate => {
+            context
+                .mfa
+                .regenerate_recovery_codes(actor, &input.password, &input.code)
+                .await
+        }
+    }
+    .map_err(unavailable)?;
+    if let Some(codes) = codes {
+        // The mutation already revoked the session in the transaction. The
         // one-time recovery codes must reach the browser without a second write.
         let mut response = oteryn_web::render(&Page {
             codes,
             ..Page::new(language, "codes", staff.is_some())
         });
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         response.headers_mut().append(
             header::SET_COOKIE,
             HeaderValue::from_static(

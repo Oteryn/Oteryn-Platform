@@ -304,6 +304,13 @@ async fn begin_register(
     )
     .map_err(|_| Error::Refused)
 }
+fn sign_in_path(lang: &str) -> String {
+    if std::env::var("OTERYN_ACCOUNT_LOGIN").as_deref() == Ok("true") {
+        format!("/{lang}/login")
+    } else {
+        format!("/{lang}/account/passkeys")
+    }
+}
 async fn end_register(
     service: &Passkeys,
     session: &BrowserSession,
@@ -315,7 +322,7 @@ async fn end_register(
     service.finish_registration(binding, account, input).await?;
     session::rotate(session, PrivilegeChange::Logout).await?;
     let lang = path.get("lang").ok_or(Error::Refused)?;
-    Ok(serde_json::json!({"ok":true, "location":format!("/{lang}/login")}))
+    Ok(serde_json::json!({"ok":true, "location":sign_in_path(lang)}))
 }
 async fn begin_authenticate(
     service: &Passkeys,
@@ -421,7 +428,7 @@ async fn remove(
     }
     .await;
     if result.is_ok() && browser_form {
-        return Redirect::to(&format!("/{}/login", lang.code())).into_response();
+        return Redirect::to(&sign_in_path(lang.code())).into_response();
     }
     refused(&service, &session, result).await
 }

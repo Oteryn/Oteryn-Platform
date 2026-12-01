@@ -44,6 +44,13 @@
 <form class="op-stack" method="post" action="/{{ lang }}/mfa/enroll"><input type="hidden" name="_csrf" value="{{ csrf }}">
 <div class="op-field"><label for="password">{{ self.text("mfa-password") }}</label><input class="op-input" id="password" name="password" type="password" autocomplete="current-password" maxlength="1024" required></div>
 <button class="op-button op-button--primary">{{ self.text("mfa-enroll") }}</button></form>
+{% else if mode == "enabled" %}
+<form class="op-stack" method="post" action="/{{ lang }}/mfa/recovery-codes">
+<input type="hidden" name="_csrf" value="{{ csrf }}">
+<p>{{ self.text("mfa-regenerate-help") }}</p>
+<div class="op-field"><label for="password">{{ self.text("mfa-password") }}</label><input class="op-input" id="password" name="password" type="password" autocomplete="current-password" maxlength="1024" required></div>
+<div class="op-field"><label for="code">{{ self.text("mfa-authenticator-code") }}</label><input class="op-input" id="code" name="code" autocomplete="one-time-code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required></div>
+<button class="op-button op-button--primary">{{ self.text("mfa-regenerate") }}</button></form>
 {% endif %}
 <section aria-labelledby="remembered-devices">
 <h2 id="remembered-devices">{{ self.text("mfa-devices") }}</h2>

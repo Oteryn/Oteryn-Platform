@@ -40,18 +40,20 @@ pub fn configured_router(pool: PgPool) -> Router {
     }
     router(pool, enabled, sessions)
 }
-fn router(pool: PgPool, enabled: bool, sessions: SessionLayer) -> Router {
-    if !enabled {
-        return Router::new();
-    }
-    let limiter = RateLimiter::new(pool.clone());
-    let routes = Router::new()
-        .route("/login", get(show).post(submit))
-        .route("/pl/login", get(show).post(submit))
-        .route("/en/login", get(show).post(submit))
+pub(super) fn router(pool: PgPool, enabled: bool, sessions: SessionLayer) -> Router {
+    let mut routes = Router::new()
         .route("/logout", post(logout))
         .route("/pl/logout", post(logout))
         .route("/en/logout", post(logout))
+        .layer(Extension(PasswordLoginEnabled(enabled)));
+    if enabled {
+        routes = routes
+            .route("/login", get(show).post(submit))
+            .route("/pl/login", get(show).post(submit))
+            .route("/en/login", get(show).post(submit));
+    }
+    let limiter = RateLimiter::new(pool.clone());
+    let routes = routes
         .route_layer(axum::middleware::from_fn_with_state(
             pool.clone(),
             turnstile_submission,
@@ -447,18 +449,23 @@ async fn establish(
         &target.unwrap_or_else(|| format!("/{}/", language.code())),
     ))
 }
+#[derive(Clone, Copy)]
+struct PasswordLoginEnabled(bool);
+
 async fn logout(
+    Extension(PasswordLoginEnabled(password_login)): Extension<PasswordLoginEnabled>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     staff: Option<Extension<StaffHost>>,
 ) -> Result<Response, StatusCode> {
     if session.account_id().await.is_none() {
-        return Ok(redirect(&format!("/{}/login", language.code())));
+        let path = if password_login { "/login" } else { "/" };
+        return Ok(redirect(&format!("/{}{path}", language.code())));
     }
     session::rotate(&session, PrivilegeChange::LogoutUnlessRotated)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    if staff.is_some() {
+    if staff.is_some() && password_login {
         return Ok(redirect(&format!("/{}/login", language.code())));
     }
     Ok(redirect(&format!("/{}/", language.code())))

@@ -122,21 +122,31 @@ impl Passkeys {
         account: Uuid,
         password: String,
     ) -> Result<crate::login::Authorization, Error> {
-        let email: Option<String> = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1")
-            .bind(account)
-            .fetch_optional(&self.pool)
-            .await?;
-        let verified = crate::login::authenticate_authorized(
-            &self.pool,
-            crate::login::Credentials {
-                email: email.ok_or(Error::Refused)?,
-                password,
-            },
+        if password.is_empty() || password.len() > 1024 {
+            return Err(Error::Refused);
+        }
+        let (hash, generation): (String, i64) = sqlx::query_as(
+            "SELECT password_hash,native_security_generation FROM accounts WHERE id=$1
+             AND status='active' AND email_verified_at IS NOT NULL AND NOT login_mfa_required",
         )
-        .await?;
-        verified
-            .filter(|proof| proof.account == account)
-            .ok_or(Error::Refused)
+        .bind(account)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(Error::Refused)?;
+        // Login's opportunistic rehash revokes web sessions. A proof for an
+        // existing session must leave the credential and binding intact.
+        let verified =
+            tokio::task::spawn_blocking(move || crate::password::verify(&password, &hash))
+                .await
+                .map_err(|_| sqlx::Error::Protocol("password verification unavailable".into()))?;
+        if !verified {
+            return Err(Error::Refused);
+        }
+        // Both mutations recheck eligibility, generation and binding under the account lock.
+        Ok(crate::login::Authorization {
+            account,
+            generation,
+        })
     }
     pub async fn begin_registration_authorized(
         &self,

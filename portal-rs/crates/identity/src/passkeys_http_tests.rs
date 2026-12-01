@@ -314,7 +314,7 @@ async fn postgres_passkey_navigation_matches_route_eligibility() {
     db.close().await.unwrap();
 }
 
-async fn finish_browser_login(db: &database::Database) -> (Uuid, serde_json::Value) {
+async fn finish_browser_login(db: &database::Database) -> (Uuid, serde_json::Value, String) {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as b64};
     use serde_json::json;
     use sha2::{Digest, Sha256};
@@ -379,9 +379,21 @@ async fn finish_browser_login(db: &database::Database) -> (Uuid, serde_json::Val
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find(|value| value.starts_with(session::COOKIE_NAME) && !value.contains("Max-Age=0"))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
     (
         account,
         serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap(),
+        cookie,
     )
 }
 
@@ -393,7 +405,7 @@ async fn passkey_login_discards_pending_mfa_and_grant() {
         .await
         .unwrap()
         .expect("PostgreSQL required");
-    let (account, _) = finish_browser_login(&db).await;
+    let (account, _, _) = finish_browser_login(&db).await;
     let data: serde_json::Value =
         sqlx::query_scalar("SELECT data FROM web_sessions WHERE account_id=$1")
             .bind(account)
@@ -415,7 +427,7 @@ async fn passkey_login_consumes_oauth_return() {
         .await
         .unwrap()
         .expect("PostgreSQL required");
-    let (account, result) = finish_browser_login(&db).await;
+    let (account, result, _) = finish_browser_login(&db).await;
     assert_eq!(result["location"], RETURN_TARGET);
     let stored: Option<String> =
         sqlx::query_scalar("SELECT data->>'oauth_return' FROM web_sessions WHERE account_id=$1")
@@ -468,4 +480,196 @@ async fn passkey_management_distinguishes_storage_failure_from_refusal()
         StatusCode::SERVICE_UNAVAILABLE
     );
     db.close().await
+}
+
+#[tokio::test]
+async fn postgres_legacy_password_preserves_passkey_registration_and_removal_binding()
+-> Result<(), Box<dyn std::error::Error>> {
+    use oteryn_identity::password::{PasswordConfig, needs_rehash};
+
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let password = "legacy test password";
+    let legacy = PasswordConfig {
+        memory_kib: 4096,
+        ..PasswordConfig::default()
+    }
+    .hash(password)?;
+    assert!(needs_rehash(&legacy));
+    let owner: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+         VALUES('legacy@example.test',$1,'active',now(),'en') RETURNING id",
+    )
+    .bind(&legacy)
+    .fetch_one(&db.pool)
+    .await?;
+    let app = app(&db, Some(owner)).await;
+    let start = "register/start";
+    let proof = serde_json::json!({"password":password}).to_string();
+    for (body, csrf) in [(r#"{"password":"wrong"}"#, CSRF), (proof.as_str(), "wrong")] {
+        assert_eq!(
+            app.clone()
+                .oneshot(request(start, body, csrf, true))
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let response = app
+        .clone()
+        .oneshot(request(start, &proof, CSRF, true))
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let (hash, ceremony, live): (String, bool, bool) = sqlx::query_as(
+        "SELECT password_hash, EXISTS(SELECT FROM passkey_ceremonies WHERE account_id=$1),
+                EXISTS(SELECT FROM web_sessions WHERE account_id=$1)
+         FROM accounts WHERE id=$1",
+    )
+    .bind(owner)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(hash, legacy);
+    assert!(ceremony && live);
+
+    let (key, other): (Uuid, Uuid) = sqlx::query_as(
+        "WITH other_account AS (
+             INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+             VALUES('other@example.test','unused','active',now(),'pl') RETURNING id
+         ), owner_key AS (
+             INSERT INTO account_passkeys(account_id,credential_id,credential)
+             VALUES ($1,decode('01','hex'),'{}') RETURNING id
+         ), other_key AS (
+             INSERT INTO account_passkeys(account_id,credential_id,credential)
+             SELECT id,decode('02','hex'),'{}' FROM other_account RETURNING id
+         )
+         SELECT owner_key.id,other_key.id FROM owner_key,other_key",
+    )
+    .bind(owner)
+    .fetch_one(&db.pool)
+    .await?;
+    let own_path = format!("{key}/remove");
+    let other_path = format!("{other}/remove");
+    for (path, body) in [
+        (&own_path, r#"{"password":"wrong"}"#),
+        (&other_path, proof.as_str()),
+    ] {
+        assert_eq!(
+            app.clone()
+                .oneshot(request(path, body, CSRF, true))
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let mut removal = request(&own_path, "", CSRF, true);
+    *removal.uri_mut() = format!("/pl/account/passkeys/{own_path}").parse()?;
+    removal.headers_mut().insert(
+        header::CONTENT_TYPE,
+        "application/x-www-form-urlencoded".parse()?,
+    );
+    *removal.body_mut() = Body::from(format!("_csrf={CSRF}&password=legacy+test+password"));
+    let response = app.oneshot(removal).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let expected = if std::env::var("OTERYN_ACCOUNT_LOGIN").as_deref() == Ok("true") {
+        "/pl/login"
+    } else {
+        "/pl/account/passkeys"
+    };
+    assert_eq!(response.headers()[header::LOCATION], expected);
+    let (hash, own_exists, other_exists, live): (String, bool, bool, bool) = sqlx::query_as(
+        "SELECT password_hash, EXISTS(SELECT FROM account_passkeys WHERE id=$2),
+                EXISTS(SELECT FROM account_passkeys WHERE id=$3),
+                EXISTS(SELECT FROM web_sessions WHERE account_id=$1)
+         FROM accounts WHERE id=$1",
+    )
+    .bind(owner)
+    .bind(key)
+    .bind(other)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(hash, legacy);
+    assert!(!own_exists && other_exists && !live);
+    db.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_passkey_session_can_sign_out_with_password_login_off()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let (account, _, cookie) = finish_browser_login(&db).await;
+    let app = crate::login_http::router(db.pool.clone(), false, SessionLayer::new(db.pool.clone()));
+    for (lang, account_menu) in [("en", false), ("pl", true)] {
+        let mut registry = oteryn_ui::Registry::default();
+        registry.account = account_menu;
+        let shell = Router::new()
+            .route(
+                &format!("/{lang}/"),
+                get(
+                    |Extension(chrome): Extension<oteryn_ui::Chrome>| async move {
+                        oteryn_ui::home(&chrome, &oteryn_ui::HomeData::default())
+                    },
+                ),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                oteryn_web::chrome::Shell {
+                    registry,
+                    sessions: SessionLayer::new(db.pool.clone()),
+                },
+                oteryn_web::chrome::middleware,
+            ));
+        for signed_in in [false, true] {
+            let req = Request::get(format!("/{lang}/"))
+                .header(header::COOKIE, if signed_in { cookie.as_str() } else { "" })
+                .body(Body::empty())?;
+            let response = shell.clone().oneshot(req).await?;
+            let html = to_bytes(response.into_body(), 1024 * 1024).await?;
+            assert_eq!(
+                std::str::from_utf8(&html)?.contains(&format!("action=\"/{lang}/logout\"")),
+                signed_in
+            );
+        }
+    }
+    let csrf: String =
+        sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE account_id=$1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await?;
+    let post = |lang: &str, csrf: &str| {
+        Request::post(format!("/{lang}/logout"))
+            .header(header::COOKIE, &cookie)
+            .header("x-csrf-token", csrf)
+            .body(Body::empty())
+    };
+    for lang in ["en", "pl"] {
+        assert_eq!(
+            app.clone()
+                .oneshot(Request::get(format!("/{lang}/login")).body(Body::empty())?)
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            app.clone().oneshot(post(lang, "bad")?).await?.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let response = app.clone().oneshot(post("pl", &csrf)?).await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()[header::LOCATION], "/pl/");
+    let live: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM web_sessions WHERE account_id=$1)")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await?;
+    assert!(!live);
+    assert_eq!(
+        app.oneshot(post("en", &csrf)?).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    db.close().await?;
+    Ok(())
 }

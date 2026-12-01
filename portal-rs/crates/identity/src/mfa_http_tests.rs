@@ -516,6 +516,7 @@ async fn postgres_mfa_limits_and_missing_transport() -> Result<(), Box<dyn std::
     let context = Context {
         mfa: Mfa::new(db.pool.clone(), [7; 32]),
         limiter: RateLimiter::new(db.pool.clone()),
+        email_sender: None,
     };
     let peer = Some(Extension(ConnectInfo(
         "127.0.0.1:4321".parse::<SocketAddr>()?,
@@ -1350,4 +1351,425 @@ async fn mfa_login_displays_recovery_confirmation_once() -> Result<(), Box<dyn s
         assert!(html.contains("name=\"password\""));
     }
     db.close().await
+}
+
+type SecurityFlowResult = Result<(), Box<dyn std::error::Error>>;
+
+async fn security_flow_session(
+    pool: &PgPool,
+    account: Option<uuid::Uuid>,
+    pending: Option<String>,
+) -> Result<(String, String), sqlx::Error> {
+    use oteryn_identity::mfa::{digest, random_token};
+    let raw = random_token()?;
+    let csrf = random_token()?;
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,data,user_agent_summary,idle_expires_at,absolute_expires_at)
+         VALUES($1,$2,$3,jsonb_build_object('mfa_pending',$4::text),'test',now()+interval '1 hour',now()+interval '1 day')",
+    ).bind(digest(&raw)).bind(account).bind(&csrf).bind(pending).execute(pool).await?;
+    Ok((format!("{}={raw}", session::COOKIE_NAME), csrf))
+}
+
+fn security_flow_post(
+    path: &str,
+    cookie: &str,
+    csrf: &str,
+    fields: &str,
+) -> Result<Request, Box<dyn std::error::Error>> {
+    Ok(Request::post(path)
+        .header(header::COOKIE, cookie)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .extension(ConnectInfo("192.0.2.41:1234".parse::<SocketAddr>()?))
+        .body(axum::body::Body::from(format!("_csrf={csrf}&{fields}")))?)
+}
+
+#[tokio::test]
+async fn postgres_mfa_email_uses_the_challenge_deadline_in_both_locales() -> SecurityFlowResult {
+    use oteryn_identity::mfa::digest;
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let (id, _) = enroll_browser_account(&db, &mfa).await?;
+    let sender = Arc::new(oteryn_notify::CaptureSender::default());
+    let app = compose_context(
+        Router::new(),
+        Context {
+            mfa: mfa.clone(),
+            limiter: RateLimiter::new(db.pool.clone()),
+            email_sender: Some(sender.clone()),
+        },
+        SessionLayer::new(db.pool.clone()),
+    );
+    let credentials = Credentials {
+        email: "browser@example.test".into(),
+        password: "test password".into(),
+    };
+    let pending = mfa
+        .begin_login(&credentials)
+        .await?
+        .ok_or("password challenge")?;
+    let parent = digest(&pending.token);
+    let deadline: time::OffsetDateTime = sqlx::query_scalar(
+        "UPDATE account_mfa_tokens SET expires_at=date_trunc('second',clock_timestamp())+interval '75 seconds'
+         WHERE token_hash=$1 RETURNING expires_at",
+    ).bind(&parent).fetch_one(&db.pool).await?;
+    let (cookie, csrf) = security_flow_session(&db.pool, None, Some(pending.token)).await?;
+    let mut latest = String::new();
+    for (lang, copy) in [
+        ("en", "challenge both expire"),
+        ("pl", "żądanie logowania wygasają"),
+    ] {
+        let path = format!("/{lang}/mfa/email");
+        let response = app
+            .clone()
+            .oneshot(security_flow_post(&path, &cookie, "bad", "")?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = app
+            .clone()
+            .oneshot(security_flow_post(&path, &cookie, &csrf, "")?)
+            .await?;
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            format!("/{lang}/mfa/challenge")
+        );
+        let mail = sender
+            .emails
+            .lock()
+            .map_err(|_| "mail capture")?
+            .last()
+            .cloned()
+            .ok_or("email")?;
+        assert!(mail.text.contains(copy));
+        let formatted = deadline
+            .to_offset(time::UtcOffset::UTC)
+            .format(&time::format_description::well_known::Rfc3339)?;
+        assert!(mail.text.contains(&formatted));
+        latest = mail
+            .text
+            .rsplit_once("\n\n")
+            .ok_or("code body")?
+            .1
+            .to_owned();
+        let expires: time::OffsetDateTime = sqlx::query_scalar(
+            "SELECT expires_at FROM account_mfa_tokens WHERE token_hash=$1 AND parent_hash=$2",
+        )
+        .bind(digest(&latest))
+        .bind(&parent)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(expires, deadline);
+    }
+    let response = app
+        .clone()
+        .oneshot(security_flow_post(
+            "/en/mfa/challenge",
+            &cookie,
+            &csrf,
+            "code=bad",
+        )?)
+        .await?;
+    assert_eq!(response.headers()[header::LOCATION], "/en/mfa/challenge");
+    let response = app
+        .clone()
+        .oneshot(security_flow_post(
+            "/pl/mfa/challenge",
+            &cookie,
+            &csrf,
+            &format!("code={latest}"),
+        )?)
+        .await?;
+    assert_eq!(response.headers()[header::LOCATION], "/pl/");
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM web_sessions WHERE account_id=$1)"
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await?
+    );
+
+    let pending = mfa
+        .begin_login(&credentials)
+        .await?
+        .ok_or("second password challenge")?;
+    sqlx::query("UPDATE account_mfa_tokens SET expires_at=clock_timestamp()+interval '10 seconds' WHERE token_hash=$1")
+        .bind(digest(&pending.token)).execute(&db.pool).await?;
+    let parent = digest(&pending.token);
+    let (cookie, csrf) = security_flow_session(&db.pool, None, Some(pending.token)).await?;
+    let response = app
+        .clone()
+        .oneshot(security_flow_post("/en/mfa/email", &cookie, &csrf, "")?)
+        .await?;
+    assert_eq!(response.headers()[header::LOCATION], "/en/login");
+    assert_eq!(sender.emails.lock().map_err(|_| "mail capture")?.len(), 2);
+    let legacy_code = "ab".repeat(32);
+    sqlx::query(
+        "INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,parent_hash,expires_at)
+         SELECT $1,account_id,generation,credential_hash,'email',token_hash,clock_timestamp()+interval '5 minutes'
+         FROM account_mfa_tokens WHERE token_hash=$2",
+    ).bind(digest(&legacy_code)).bind(&parent).execute(&db.pool).await?;
+    sqlx::query("UPDATE account_mfa_tokens SET expires_at=clock_timestamp()-interval '1 second' WHERE token_hash=$1")
+        .bind(&parent).execute(&db.pool).await?;
+    let response = app
+        .oneshot(security_flow_post(
+            "/en/mfa/challenge",
+            &cookie,
+            &csrf,
+            &format!("code={legacy_code}"),
+        )?)
+        .await?;
+    assert_eq!(response.headers()[header::LOCATION], "/en/login");
+    db.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_mfa_lost_enrollment_response_can_replace_codes_with_fresh_proof()
+-> SecurityFlowResult {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('lost@example.test',$1,'active','en',now()) RETURNING id",
+    )
+    .bind(oteryn_identity::password::hash("test password")?)
+    .fetch_one(&db.pool)
+    .await?;
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let secret = [7; 20];
+    mfa.enroll_with_secret(id, "test password", secret)
+        .await?
+        .ok_or("enrollment")?;
+    let totp = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret.to_vec())?;
+    let app = || {
+        compose(
+            Router::new(),
+            db.pool.clone(),
+            mfa.clone(),
+            SessionLayer::new(db.pool.clone()),
+        )
+    };
+    let (cookie, csrf) = security_flow_session(&db.pool, Some(id), None).await?;
+    let epoch_seconds = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+    };
+    let now = epoch_seconds()?;
+    if now % 30 >= 27 {
+        tokio::time::sleep(std::time::Duration::from_secs(30 - now % 30)).await;
+    }
+    let now = epoch_seconds()?;
+    let confirm = app()
+        .oneshot(security_flow_post(
+            "/en/mfa/confirm",
+            &cookie,
+            &csrf,
+            &format!("password=test+password&code={}", totp.generate(now - 30)),
+        )?)
+        .await?;
+    assert_eq!(confirm.status(), StatusCode::OK);
+    drop(confirm);
+    let batch =
+        || {
+            sqlx::query_scalar::<_, Vec<u8>>(
+        "SELECT code_hash FROM account_recovery_codes WHERE account_id=$1 ORDER BY code_hash",
+    ).bind(id).fetch_all(&db.pool)
+        };
+    let old = batch().await?;
+    assert_eq!(old.len(), 8);
+    let stale = app()
+        .oneshot(security_flow_post(
+            "/en/mfa/recovery-codes",
+            &cookie,
+            &csrf,
+            "password=test+password&code=000000",
+        )?)
+        .await?;
+    assert_eq!(stale.status(), StatusCode::FORBIDDEN);
+
+    // Start a new browser sign-in and complete the challenge with a real TOTP.
+    let (guest, csrf) = security_flow_session(&db.pool, None, None).await?;
+    let login = app()
+        .oneshot(security_flow_post(
+            "/en/login",
+            &guest,
+            &csrf,
+            "email=lost%40example.test&password=test+password",
+        )?)
+        .await?;
+    let cookie = security_flow_cookie(&login)?;
+    let csrf: String = sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE data ? 'mfa_pending' AND data->>'mfa_pending'<>''")
+        .fetch_one(&db.pool).await?;
+    let login = app()
+        .oneshot(security_flow_post(
+            "/en/mfa/challenge",
+            &cookie,
+            &csrf,
+            &format!("code={}", totp.generate(now)),
+        )?)
+        .await?;
+    assert_eq!(login.headers()[header::LOCATION], "/en/");
+    let cookie = security_flow_cookie(&login)?;
+    let csrf: String =
+        sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE account_id=$1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await?;
+    for (lang, label) in [
+        ("en", "Replace recovery codes"),
+        ("pl", "Wymień kody odzyskiwania"),
+    ] {
+        let response = app()
+            .oneshot(
+                Request::get(format!("/{lang}/mfa"))
+                    .header(header::COOKIE, &cookie)
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        let html = axum::body::to_bytes(response.into_body(), 32768).await?;
+        let html = std::str::from_utf8(&html)?;
+        assert!(html.contains(label));
+        assert!(html.contains(&format!(r#"action="/{lang}/mfa/recovery-codes""#)));
+    }
+    for (csrf, password, code, status) in [
+        (
+            "bad",
+            "test+password",
+            totp.generate(now + 30),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            csrf.as_str(),
+            "wrong",
+            totp.generate(now + 30),
+            StatusCode::FOUND,
+        ),
+        (
+            csrf.as_str(),
+            "test+password",
+            totp.generate(now),
+            StatusCode::FOUND,
+        ),
+    ] {
+        let response = app()
+            .oneshot(security_flow_post(
+                "/pl/mfa/recovery-codes",
+                &cookie,
+                csrf,
+                &format!("password={password}&code={code}"),
+            )?)
+            .await?;
+        assert_eq!(response.status(), status);
+        assert_eq!(batch().await?, old);
+    }
+    sqlx::raw_sql(
+        "CREATE FUNCTION fail_regeneration() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'recovery-code test rollback'; END $$;
+         CREATE TRIGGER fail_regeneration BEFORE INSERT ON account_recovery_codes
+         FOR EACH STATEMENT EXECUTE FUNCTION fail_regeneration()",
+    )
+    .execute(&db.pool)
+    .await?;
+    let regenerate = || {
+        security_flow_post(
+            "/pl/mfa/recovery-codes",
+            &cookie,
+            &csrf,
+            &format!("password=test+password&code={}", totp.generate(now + 30)),
+        )
+    };
+    let failure = app().oneshot(regenerate()?).await?;
+    assert_eq!(failure.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(batch().await?, old);
+    sqlx::query("DROP TRIGGER fail_regeneration ON account_recovery_codes")
+        .execute(&db.pool)
+        .await?;
+    let response = app().oneshot(regenerate()?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "no-store, private"
+    );
+    let html = axum::body::to_bytes(response.into_body(), 32768).await?;
+    let html = std::str::from_utf8(&html)?;
+    let new = batch().await?;
+    assert_eq!(new.len(), 8);
+    assert!(new.iter().all(|hash| !old.contains(hash)));
+    let raw = html
+        .split(r#"rows="2">"#)
+        .nth(1)
+        .and_then(|tail| tail.split('<').next())
+        .ok_or("rendered code")?;
+    assert!(new.contains(&oteryn_identity::mfa::digest(raw)));
+    let live: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM web_sessions WHERE account_id=$1)")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await?;
+    assert!(!live);
+    let challenge = mfa
+        .begin_login(&Credentials {
+            email: "lost@example.test".into(),
+            password: "test password".into(),
+        })
+        .await?
+        .ok_or("new login")?;
+    assert!(mfa.complete(&challenge.token, raw, false).await?.is_some());
+    assert_eq!(batch().await?.len(), 7);
+    db.close().await?;
+    Ok(())
+}
+
+fn security_flow_cookie(response: &Response) -> Result<String, Box<dyn std::error::Error>> {
+    Ok(response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .rfind(|v| v.starts_with(session::COOKIE_NAME) && !v.contains("Max-Age=0"))
+        .and_then(|v| v.split(';').next())
+        .ok_or("session cookie")?
+        .into())
+}
+
+#[tokio::test]
+async fn mfa_replacement_routes_require_mfa_and_password_login_flags() -> SecurityFlowResult {
+    const CHILD: &str = "OTERYN_TEST_MFA_REPLACEMENT_FLAGS";
+    if std::env::var_os(CHILD).is_none() {
+        for (mfa, login) in [("false", "true"), ("true", "false")] {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "mfa_http::tests::mfa_replacement_routes_require_mfa_and_password_login_flags",
+                ])
+                .env(CHILD, "1")
+                .env("OTERYN_ACCOUNT_MFA", mfa)
+                .env("OTERYN_ACCOUNT_LOGIN", login)
+                .status()?;
+            assert!(status.success());
+        }
+        return Ok(());
+    }
+    let pool = oteryn_db::lazy_pool("postgres://localhost/unreachable")?;
+    let app = configured(Router::new(), pool)?;
+    for lang in ["en", "pl"] {
+        for (method, route) in [("GET", "mfa"), ("POST", "mfa/recovery-codes")] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(format!("/{lang}/{route}"))
+                        .body(axum::body::Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+    }
+    assert!(!oteryn_identity::navigation::mfa_enabled());
+    Ok(())
 }

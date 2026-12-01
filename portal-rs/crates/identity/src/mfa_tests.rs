@@ -208,8 +208,8 @@ async fn postgres_mfa_recovery_email_and_concurrent_consumption()
     );
     assert_eq!(usize::from(a?.is_some()) + usize::from(b?.is_some()), 1);
     let challenge = mfa.begin_login(&creds).await?.ok_or("challenge")?;
-    let (_, old) = mfa.email_code(&challenge.token).await?.ok_or("email")?;
-    let (_, email) = mfa.email_code(&challenge.token).await?.ok_or("email")?;
+    let old = mfa.email_code(&challenge.token).await?.ok_or("email")?.code;
+    let email = mfa.email_code(&challenge.token).await?.ok_or("email")?.code;
     mfa.email_delivered(&challenge.token, &email).await?;
     assert!(mfa.complete(&challenge.token, &old, false).await?.is_none());
     let other = mfa.begin_login(&creds).await?.ok_or("challenge")?;
@@ -239,7 +239,7 @@ async fn postgres_mfa_recovery_email_and_concurrent_consumption()
             .is_none()
     );
     let challenge = mfa.begin_login(&creds).await?.ok_or("challenge")?;
-    let (_, email) = mfa.email_code(&challenge.token).await?.ok_or("email")?;
+    let email = mfa.email_code(&challenge.token).await?.ok_or("email")?.code;
     sqlx::query(
         "UPDATE account_mfa_tokens SET expires_at=now()-interval '1 second' WHERE purpose='email'",
     )
@@ -721,11 +721,16 @@ async fn preparing_email_resend_preserves_delivered_code_until_acceptance()
         .begin_login(&credentials("resend@example.test", "test password"))
         .await?
         .ok_or("challenge")?;
-    let (_, delivered) = mfa
+    let delivered = mfa
         .email_code(&challenge.token)
         .await?
-        .ok_or("first email")?;
-    let (_, undelivered) = mfa.email_code(&challenge.token).await?.ok_or("resend")?;
+        .ok_or("first email")?
+        .code;
+    let undelivered = mfa
+        .email_code(&challenge.token)
+        .await?
+        .ok_or("resend")?
+        .code;
     assert!(
         mfa.complete(&challenge.token, &delivered, false)
             .await?

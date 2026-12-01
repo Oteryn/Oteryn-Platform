@@ -6,7 +6,7 @@ use aes_gcm::{
     aead::{Aead, Payload},
 };
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgPool, Postgres, Transaction, types::time::OffsetDateTime};
 use subtle::ConstantTimeEq;
 use totp_rs::{Algorithm, TOTP};
 use uuid::Uuid;
@@ -73,6 +73,17 @@ pub struct Enrollment {
 pub struct Challenge {
     pub token: String,
     pub account: AccountId,
+}
+pub struct EmailCode {
+    pub recipient: String,
+    pub code: String,
+    pub expires_at: OffsetDateTime,
+    pub remaining: std::time::Duration,
+}
+impl std::fmt::Debug for EmailCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EmailCode([redacted])")
+    }
 }
 pub struct Authenticated {
     pub account: AccountId,
@@ -354,24 +365,73 @@ impl Mfa {
             .bind(id)
             .execute(&mut *tx)
             .await?;
+        let codes = Self::replace_recovery_codes(&mut tx, id).await?;
+        Self::revoke(&mut tx, id).await?;
+        Self::audit(&mut tx, Some(id), "mfa.enrolled").await?;
+        tx.commit().await?;
+        Ok(Some(codes))
+    }
+
+    /// Replace a lost batch only with a live session and fresh password and TOTP proof.
+    pub async fn regenerate_recovery_codes(
+        &self,
+        actor: crate::mutation_actor::MutationActor,
+        password: &str,
+        code: &str,
+    ) -> Result<Option<Vec<String>>, sqlx::Error> {
+        let id = actor.account;
+        let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
+        let hash = Self::lock(&mut tx, id).await?;
+        let state = Self::state(&mut tx, id).await?;
+        let verified = match hash.as_deref() {
+            Some(hash) => Self::password(password, hash).await?,
+            None => false,
+        };
+        // Check the binding and TOTP after the blocking password verification.
+        let step = match state.as_ref() {
+            Some(state) if state.confirmed && verified && actor.live(&mut tx).await? => {
+                self.step(id, state, code, now()?)?
+            }
+            _ => None,
+        };
+        let Some(step) = step else {
+            Self::refuse(tx, Some(id)).await?;
+            return Ok(None);
+        };
+        sqlx::query(
+            "UPDATE account_mfa_totp SET last_step=$2, generation=uuidv7(),
+                     updated_at=clock_timestamp() WHERE account_id=$1",
+        )
+        .bind(id)
+        .bind(step)
+        .execute(&mut *tx)
+        .await?;
+        let codes = Self::replace_recovery_codes(&mut tx, id).await?;
+        Self::revoke(&mut tx, id).await?;
+        Self::audit(&mut tx, Some(id), "mfa.recovery_codes_regenerated").await?;
+        tx.commit().await?;
+        Ok(Some(codes))
+    }
+
+    async fn replace_recovery_codes(
+        tx: &mut Tx<'_>,
+        id: AccountId,
+    ) -> Result<Vec<String>, sqlx::Error> {
         let mut codes = Vec::new();
         sqlx::query("DELETE FROM account_recovery_codes WHERE account_id=$1")
             .bind(id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         for _ in 0..8 {
             let code = random_token()?;
             sqlx::query("INSERT INTO account_recovery_codes(account_id,code_hash) VALUES($1,$2)")
                 .bind(id)
                 .bind(digest(&code))
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
             codes.push(code);
         }
-        Self::revoke(&mut tx, id).await?;
-        Self::audit(&mut tx, Some(id), "mfa.enrolled").await?;
-        tx.commit().await?;
-        Ok(Some(codes))
+        Ok(codes)
     }
     async fn revoke(tx: &mut Tx<'_>, id: AccountId) -> Result<(), sqlx::Error> {
         sqlx::query("DELETE FROM account_mfa_tokens WHERE account_id=$1")
@@ -540,23 +600,45 @@ impl Mfa {
         Ok(Self::valid(&mut tx, token, "challenge").await?.map(|v| v.0))
     }
     /// Returns plaintext only to the mail adapter, never to the browser or an audit payload.
-    pub async fn email_code(
-        &self,
-        challenge: &str,
-    ) -> Result<Option<(String, String)>, sqlx::Error> {
+    pub async fn email_code(&self, challenge: &str) -> Result<Option<EmailCode>, sqlx::Error> {
         let mut tx = self.pool.begin().await?;
         let Some((id, state, hash)) = Self::valid(&mut tx, challenge, "challenge").await? else {
             Self::refuse(tx, None).await?;
             return Ok(None);
         };
-        let token = Self::token(&mut tx, id, &state, &hash, "email", Some(challenge), 300).await?;
-        let email: String = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1")
+        let code = random_token()?;
+        let window: Option<(OffsetDateTime, OffsetDateTime)> = sqlx::query_as(
+            "INSERT INTO account_mfa_tokens
+                 (token_hash,account_id,generation,credential_hash,purpose,parent_hash,expires_at,created_at)
+             SELECT $1,$2,$3,$4,'email',token_hash,expires_at,clock_timestamp()
+             FROM account_mfa_tokens
+             WHERE token_hash=$5 AND expires_at>clock_timestamp()+interval '30 seconds'
+             RETURNING expires_at,clock_timestamp()",
+        )
+        .bind(digest(&code))
+        .bind(id)
+        .bind(state.generation)
+        .bind(digest(&hash))
+        .bind(digest(challenge))
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((expires_at, issued_at)) = window else {
+            Self::refuse(tx, Some(id)).await?;
+            return Ok(None);
+        };
+        let remaining = (expires_at - issued_at).try_into().map_err(|_| error())?;
+        let recipient = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1")
             .bind(id)
             .fetch_one(&mut *tx)
             .await?;
         Self::audit(&mut tx, Some(id), "mfa.email_issued").await?;
         tx.commit().await?;
-        Ok(Some((email, token)))
+        Ok(Some(EmailCode {
+            recipient,
+            code,
+            expires_at,
+            remaining,
+        }))
     }
     /// Retire older codes for this challenge once the mail transport accepts
     /// the replacement. Delayed acknowledgements leave newer codes alone.
@@ -609,7 +691,8 @@ impl Mfa {
                 true
             } else {
                 factor = "email";
-                sqlx::query("DELETE FROM account_mfa_tokens WHERE token_hash=$1 AND parent_hash=$2 AND purpose='email' AND account_id=$3 AND generation=$4 AND credential_hash=$5 AND expires_at>clock_timestamp()").bind(digest(code)).bind(digest(challenge)).bind(id).bind(state.generation).bind(digest(&hash)).execute(&mut *tx).await?.rows_affected()==1
+                sqlx::query("DELETE FROM account_mfa_tokens WHERE token_hash=$1 AND parent_hash=$2 AND purpose='email' AND account_id=$3 AND generation=$4 AND credential_hash=$5 AND expires_at>clock_timestamp()
+                    AND EXISTS(SELECT FROM account_mfa_tokens WHERE token_hash=$2 AND expires_at>clock_timestamp())").bind(digest(code)).bind(digest(challenge)).bind(id).bind(state.generation).bind(digest(&hash)).execute(&mut *tx).await?.rows_affected()==1
             }
         } else {
             false
