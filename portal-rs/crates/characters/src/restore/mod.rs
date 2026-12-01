@@ -67,8 +67,17 @@ pub type ReconciliationCountFuture<'a> =
 pub type CountFuture<'a> = ReconciliationCountFuture<'a>;
 pub type ReopenFuture<'a> = ReconciliationCountFuture<'a>;
 
+pub type ReconciliationAvailabilityFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, Error>> + Send + 'a>>;
+
 /// Store supplies this adapter only when its receipt exchange is available.
 pub trait StoreReconciliation: std::fmt::Debug + Send + Sync {
+    fn outstanding_reachable<'a>(
+        &'a self,
+        tx: &'a mut Transaction<'_, Postgres>,
+        event: Uuid,
+    ) -> ReconciliationAvailabilityFuture<'a>;
+
     fn reopen<'a>(
         &'a self,
         tx: &'a mut Transaction<'_, Postgres>,

@@ -211,7 +211,7 @@ fn router_with_maturity(
         "/{lang}/shop/authorize-auction/{listing}",
         axum::routing::post(authorize_auction),
     );
-    if (flags.shop || op_auth::enabled()) && backend.test_checkout() {
+    if backend.test_checkout() {
         routes = routes.route(
             "/{lang}/shop/test-checkout/{intent}",
             get(checkout_page).post(checkout_post),
@@ -238,41 +238,48 @@ fn router_with_maturity(
         })
 }
 pub fn configured_router(pool: PgPool) -> Router {
-    configured_router_with_topups(pool, None)
+    configured_router_with_topups(pool, None, crate::purchase::Settings::default())
 }
 
-/// The binary supplies T31 here, avoiding a store/payments dependency cycle.
-pub fn configured_router_with_topups(pool: PgPool, topups: Option<Arc<dyn TopUps>>) -> Router {
-    configured_router_from_lookup(pool, topups, |name| std::env::var(name).ok())
-}
-
-fn configured_router_from_lookup(
+/// The binary supplies the top-up adapter and effective Game exchange settings.
+pub fn configured_router_with_topups(
     pool: PgPool,
     topups: Option<Arc<dyn TopUps>>,
+    settings: crate::purchase::Settings,
+) -> Router {
+    configured_router_with_topups_from(pool, topups, settings, |name| std::env::var(name).ok())
+}
+
+pub fn configured_router_with_topups_from(
+    pool: PgPool,
+    topups: Option<Arc<dyn TopUps>>,
+    settings: crate::purchase::Settings,
     get: impl Fn(&str) -> Option<String>,
 ) -> Router {
     let enabled = |name| get(name).as_deref() == Some("true");
-    let settings = crate::purchase::Settings::from_lookup(&get);
     let roster_authority = get("OTERYN_LCFA_SOURCE_AUTHORITY")
         .filter(|authority| enabled("OTERYN_LCFA_ENABLED") && !authority.is_empty());
+    let wallet_enabled = enabled("OTERYN_WALLET_ENABLED");
     let flags = Flags {
         shop: enabled("OTERYN_SHOP_ENABLED"),
         top_ups: topups.is_some()
             && enabled("OTERYN_SHOP_TOP_UPS_ENABLED")
             && enabled("OTERYN_PAYMENTS_ENABLED")
-            && enabled("OTERYN_WALLET_ENABLED"),
-        purchases: settings.valid(),
-        transfers: enabled("OTERYN_SHOP_TRANSFERS_ENABLED"),
+            && wallet_enabled,
+        purchases: settings.valid() && roster_authority.is_some(),
+        transfers: get("OTERYN_ENV").as_deref() == Some("testing")
+            && enabled("OTERYN_SHOP_TEST_PAYMENTS_ENABLED")
+            && enabled("OTERYN_SHOP_TRANSFERS_ENABLED")
+            && wallet_enabled,
     };
     let origins = get("OTERYN_PUBLIC_ORIGIN").into_iter().collect();
-    let purchases = settings.valid().then(|| {
+    let purchases = flags.purchases.then(|| {
         Arc::new(crate::purchase::database(
             pool.clone(),
             settings,
             enabled("OTERYN_PREMIUM_ENABLED"),
         )) as Arc<dyn Buy>
     });
-    let topups = topups.filter(|_| enabled("OTERYN_SHOP_TOP_UPS_ENABLED"));
     let routes = router(
         pool.clone(),
         flags,
@@ -508,6 +515,7 @@ fn amount(value: &str) -> Result<i64, Error> {
 }
 
 struct OfferView {
+    can_purchase: bool,
     offer_key: String,
     unit_price: String,
     max_quantity: u8,
@@ -532,7 +540,7 @@ struct PackageView {
 <html lang="{{ lang }}" data-theme="dark">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ title }} · Oteryn</title><link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"></head>
 <body class="op-theme op-stack">
-<div class="op-card op-stack"><a class="op-skip" href="#main">{{ skip }}</a><nav class="op-tabs" aria-label="{{ shop }}"><a href="/{{ lang }}/shop">{{ shop }}</a><a href="/{{ lang }}/shop/coins">{{ coins }}</a><a href="/{{ lang }}/shop/history">{{ history }}</a><a href="/{{ lang }}/shop/transfer">{{ transfer }}</a></nav></div>
+<div class="op-card op-stack"><a class="op-skip" href="#main">{{ skip }}</a>{% if shop_navigation %}<nav class="op-tabs" aria-label="{{ shop }}"><a href="/{{ lang }}/shop">{{ shop }}</a><a href="/{{ lang }}/shop/coins">{{ coins }}</a><a href="/{{ lang }}/shop/history">{{ history }}</a>{% if transfers_available %}<a href="/{{ lang }}/shop/transfer">{{ transfer }}</a>{% endif %}</nav>{% endif %}</div>
 <main id="main" tabindex="-1" class="op-card op-stack"><h1>{{ title }}</h1>
 {% if !message.is_empty() %}<p class="op-alert{% if message_role == "alert" %} op-alert--danger{% endif %}" role="{{ message_role }}"{% if focus_message %} tabindex="-1" autofocus{% endif %}>{{ message }}</p>{% endif %}
 {% if let Some(b) = maturity_balance %}<section class="op-panel"><dl>{% if section == "shop" %}<dt>{{ store_spendable }}</dt><dd>{{ b.transferable + b.pending }}</dd>{% endif %}<dt>{{ transferable }}</dt><dd>{{ b.transferable }}</dd><dt>{{ wallet_pending }}</dt><dd>{{ b.pending }}</dd><dt>{{ reserved }}</dt><dd>{{ b.reserved }}</dd>{% if let Some((date, _)) = b.pending_by_maturity.first() %}<dt>{{ next_maturity }}</dt><dd>{{ date }}</dd>{% endif %}</dl>{% if !b.pending_by_maturity.is_empty() %}<dl>{% for (date, amount) in b.pending_by_maturity %}<dt>{{ date }}</dt><dd>{{ amount }}</dd>{% endfor %}</dl>{% endif %}</section>{% else if let Some(b) = balance %}<section class="op-panel"><dl><dt>{{ available }}</dt><dd>{{ b.available }}</dd><dt>{{ reserved }}</dt><dd>{{ b.reserved }}</dd></dl></section>{% endif %}
@@ -540,7 +548,7 @@ struct PackageView {
 <p class="op-alert">{{ test_banner }}</p>
 {% if let Some(c) = checkout %}<dl><dt>{{ package_label }}</dt><dd>{{ c.package.key }}</dd><dt>{{ coins_label }}</dt><dd>{{ c.package.coins }}</dd><dt>{{ payment_amount }}</dt><dd>{{ checkout_price }}</dd></dl>{% if !checkout_quote.is_empty() %}<p>{{ checkout_quote }}</p>{% endif %}
 {% if enabled %}<form method="post" class="op-stack" action="/{{ lang }}/shop/test-checkout/{{ operation }}"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="op-button" name="action" value="pay">{{ test_pay }}</button><button class="op-button" name="action" value="reject">{{ test_reject }}</button><button class="op-button" name="action" value="cancel">{{ test_cancel }}</button></form>{% endif %}{% endif %}
-<a href="/{{ lang }}/shop/coins">{{ coins }}</a>
+{% if shop_navigation %}<a href="/{{ lang }}/shop/coins">{{ coins }}</a>{% endif %}
 {% else if section == "shop" %}
 {% if let Some(filter) = offer_filter %}
 <form class="op-stack" method="get" action="/{{ lang }}/shop" role="search" aria-label="{{ offer_filter_label }}">
@@ -554,7 +562,7 @@ struct PackageView {
 {% endif %}
 {% if let Some(label) = gift_codes %}<a href="/{{ lang }}/shop/codes">{{ label }}</a>{% endif %}
 {% for offer in offers %}<article class="op-card op-stack"><h2>{{ offer.offer_key }}</h2><p>{{ price }}: {{ offer.unit_price }}</p>
-{% if enabled %}<form method="post" class="op-stack" action="/{{ lang }}/shop"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="operation" value="{{ offer.operation }}"><input type="hidden" name="revision" value="{{ revision }}"><input type="hidden" name="offer" value="{{ offer.offer_key }}"><input type="hidden" name="price" value="{{ offer.unit_price }}"><label class="op-field">{{ quantity }}<input class="op-input" type="number" name="quantity" min="1" max="{{ offer.max_quantity }}" value="1" required></label><label class="op-field">{{ character }}<input class="op-input" name="character" required maxlength="36"></label><label class="op-field">{{ world }}<input class="op-input" name="world" required maxlength="36"></label><p>{{ confirm }}</p><button class="op-button"{% if authorize_purchase %} name="authorize" value="yes"{% endif %}>{{ submit }}</button></form>{% else %}<p>{{ unavailable }}</p>{% endif %}</article>{% endfor %}
+{% if offer.can_purchase %}<form method="post" class="op-stack" action="/{{ lang }}/shop"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="operation" value="{{ offer.operation }}"><input type="hidden" name="revision" value="{{ revision }}"><input type="hidden" name="offer" value="{{ offer.offer_key }}"><input type="hidden" name="price" value="{{ offer.unit_price }}"><label class="op-field">{{ quantity }}<input class="op-input" type="number" name="quantity" min="1" max="{{ offer.max_quantity }}" value="1" required></label><label class="op-field">{{ character }}<input class="op-input" name="character" required maxlength="36"></label><label class="op-field">{{ world }}<input class="op-input" name="world" required maxlength="36"></label><p>{{ confirm }}</p><button class="op-button"{% if authorize_purchase %} name="authorize" value="yes"{% endif %}>{{ submit }}</button></form>{% else %}<p>{{ unavailable }}</p>{% endif %}</article>{% endfor %}
 {% else if section == "transfer" %}
 <label class="op-field">{{ own_transfer_label }}<input class="op-input" value="{{ own_transfer_id }}" readonly aria-describedby="transfer-id-hint"></label><p id="transfer-id-hint">{{ transfer_hint }}</p>
 {% if enabled %}<form method="post" class="op-stack" action="/{{ lang }}/shop/transfer"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="operation" value="{{ operation }}"><label class="op-field">{{ recipient }}<input class="op-input" name="recipient" minlength="36" maxlength="36" pattern="[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}" required></label><label class="op-field">{{ amount }}<input class="op-input" name="amount" inputmode="numeric" pattern="[1-9][0-9]*" required></label><p>{{ confirm }}</p><button class="op-button"{% if authorize_transfer %} name="authorize" value="yes"{% endif %}>{{ submit }}</button></form>{% else %}<p>{{ unavailable }}</p>{% endif %}
@@ -569,6 +577,8 @@ struct PackageView {
     config = "src/web_askama.toml"
 )]
 struct Page {
+    shop_navigation: bool,
+    transfers_available: bool,
     checkout: Option<Checkout>,
     test_banner: String,
     test_pay: String,
@@ -638,6 +648,8 @@ struct Page {
 impl Page {
     fn new(l: Locale, section: &'static str) -> Self {
         Self {
+            shop_navigation: true,
+            transfers_available: false,
             checkout: None,
             test_banner: l.text("test-banner"),
             test_pay: l.text("test-pay"),
@@ -715,6 +727,7 @@ async fn page(
     let locale = Locale::parse(lang).map_err(|status| Box::new(status.into_response()))?;
     let account = account(shop, session, locale).await?;
     let mut page = Page::new(locale, section);
+    page.transfers_available = shop.flags.transfers;
     let snapshot = shop
         .backend
         .maturity_balance(account)
@@ -773,6 +786,7 @@ async fn offers(
                 .iter()
                 .filter(|offer| query.matches(offer))
                 .map(|o| OfferView {
+                    can_purchase: s.flags.purchases && s.backend.can_purchase_offer(o),
                     offer_key: o.offer_key.clone(),
                     unit_price: o.unit_price.clone(),
                     max_quantity: o.max_quantity,
@@ -791,7 +805,6 @@ async fn offers(
         Err(e) => return failure(l, e),
     }
     p.offer_filter = Some(query.q);
-    p.enabled = s.flags.purchases;
     oteryn_web::render(&p)
 }
 async fn coins(
@@ -1399,6 +1412,7 @@ mod maturity_browser_tests {
             ),
         ] {
             let mut page = Page::new(Locale(lang), "shop");
+            page.transfers_available = true;
             page.balance = Some(oteryn_wallet::Balance {
                 available: 175,
                 reserved: 20,

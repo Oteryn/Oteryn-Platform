@@ -50,6 +50,102 @@ fn values() -> Values {
     .collect()
 }
 
+#[tokio::test]
+async fn db_browser_store_refuses_fresh_checkout_without_effective_delivery() {
+    use axum::http::Request;
+    let db = Database::new().await.expect("PostgreSQL required");
+    db.fund(100).await;
+    let account: Uuid = ACCOUNT.parse().unwrap();
+    let character = Uuid::now_v7();
+    let world = Uuid::now_v7();
+    let roster = "fixture-roster";
+    let token = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
+    let csrf = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
+    let cookie = format!("{}={token}", oteryn_web::session::COOKIE_NAME);
+    sqlx::query("INSERT INTO web_sessions(id_hash,csrf_token,account_id,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES($1,$2,$3,'test',now()+interval '30 minutes',now()+interval '1 day')")
+        .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(&csrf).bind(account).execute(&db.pool).await.unwrap();
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority=$1,complete_through=floor(extract(epoch FROM clock_timestamp()))::bigint,observed_at=floor(extract(epoch FROM clock_timestamp()))::bigint WHERE id=1")
+        .bind(roster).execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,$2,'1','1',floor(extract(epoch FROM clock_timestamp()))::bigint,decode(repeat('00',32),'hex'))")
+        .bind(account).bind(roster).execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,'Store Buyer','AVAILABLE')")
+        .bind(account).bind(character).bind(world).execute(&db.pool).await.unwrap();
+    let operation = Uuid::now_v7();
+    let offer = Catalog::parse(PRICE_LIST.as_bytes()).unwrap().offers()[0].clone();
+    for (overlap, listener, checkout, committed) in [
+        (true, true, false, false),
+        (false, false, false, false),
+        (false, true, true, true),
+        (true, true, false, true),
+    ] {
+        let mut values = values();
+        if overlap {
+            values.insert(PREMIUM_IDENTITY.into(), STORE.into());
+        }
+        let config = Configuration::new(values).unwrap();
+        let settings = config.browser_store_settings(Environment::Testing, listener);
+        let app = oteryn_store::web::configured_router_with_topups_from(
+            db.pool.clone(),
+            None,
+            settings,
+            |key| match key {
+                "OTERYN_SHOP_ENABLED" | "OTERYN_LCFA_ENABLED" => Some("true".into()),
+                "OTERYN_LCFA_SOURCE_AUTHORITY" => Some(roster.into()),
+                "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.test".into()),
+                _ => None,
+            },
+        );
+        let read = app
+            .clone()
+            .oneshot(
+                Request::get("/en/shop")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read.status(), StatusCode::OK);
+        let html = to_bytes(read.into_body(), 100_000).await.unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&html).contains("name=\"offer\""),
+            checkout
+        );
+        for (token, expected) in [
+            ("bad-token", StatusCode::FORBIDDEN),
+            (
+                csrf.as_str(),
+                if committed {
+                    StatusCode::SEE_OTHER
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                },
+            ),
+        ] {
+            let form = format!(
+                "_csrf={token}&operation={operation}&character={character}&world={world}&revision={}&offer={}&price={}&quantity=1",
+                db.revision, offer.offer_key, offer.unit_price
+            );
+            let post = app
+                .clone()
+                .oneshot(
+                    Request::post("/en/shop")
+                        .header("cookie", &cookie)
+                        .header("origin", "https://portal.test")
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(Body::from(form))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(post.status(), expected);
+        }
+        assert_eq!(db.written().await, if committed { [1; 5] } else { [0; 5] });
+        assert_eq!(db.available().await, if committed { 75 } else { 100 });
+    }
+    db.finish().await;
+}
+
 fn fixture(name: &str) -> Value {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../docs/contracts/fixtures/store-wire-v1")
@@ -2048,7 +2144,7 @@ async fn assert_store_delivery_version(
     app: &Router,
     capability: &str,
     answer: &[u8],
-) {
+) -> Vec<u8> {
     use oteryn_store::delivery::http::{PENDING_PATH, READ_PATH, RECEIPT_PATH, RECONCILE_PATH};
     let answer = decode(answer);
     let Some(Value::Array(units)) = answer.get("units") else {
@@ -2180,6 +2276,7 @@ async fn assert_store_delivery_version(
         decode(&claim).get("contract_version"),
         Some(&Value::Unsigned(2))
     );
+    receipt
 }
 
 #[tokio::test]
@@ -2580,8 +2677,105 @@ async fn db_mounted_native_store_v2_requires_exact_live_capability() {
     assert_eq!(db.available().await, 75);
     assert_eq!(db.written().await, [1; 5]);
     assert_eq!(db.count("SELECT count(*) FROM wallet_coin_wire_intents WHERE route='store/purchases' AND consumed_at IS NOT NULL").await, 1);
-    assert_store_delivery_version(&db, &app, &capability, &accepted.1).await;
+    let receipt = assert_store_delivery_version(&db, &app, &capability, &accepted.1).await;
+    assert_restore_replay_checks_store_scope(&db, config, &capability, &receipt).await;
     db.finish().await;
+}
+
+async fn assert_restore_replay_checks_store_scope(
+    db: &Database,
+    mut config: Values,
+    capability: &str,
+    receipt: &[u8],
+) {
+    const CAPABILITY: &str = "PRODUCTS_ENTITLEMENTS_STORE_V2_CAPABILITY";
+    const RESTORE_PEER: &str = "restore.oteryn.internal";
+    config.insert("PORTAL_GAME_RESTORE_NOTICE_ENABLED".into(), "true".into());
+    config.insert(RESTORE_IDENTITY.into(), RESTORE_PEER.into());
+    config.insert(
+        "PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY".into(),
+        "oteryn-game-eu1".into(),
+    );
+    let notice = include_str!("../../../crates/characters/src/restore/fixtures/notice.json")
+        .replace(
+            r#""restored_generation":"3""#,
+            r#""restored_generation":"7""#,
+        )
+        .replace(
+            r#""new_recovery_generation":"4""#,
+            r#""new_recovery_generation":"8""#,
+        );
+    let notice = notice.as_bytes();
+    let app = db.app(&config).await;
+    let reply = call(&app, RESTORE_PEER, restore::PATH, notice).await;
+    assert_eq!(reply.0, StatusCode::OK);
+    let response: serde_json::Value = serde_json::from_slice(&reply.1).unwrap();
+    assert_eq!(response["outstanding"], 1);
+    let exact = config.remove(CAPABILITY).unwrap();
+    let mut other_world: serde_json::Value = serde_json::from_str(&exact).unwrap();
+    other_world["world_id"] = serde_json::json!(Uuid::now_v7());
+    for scope in [None, Some(other_world.to_string())] {
+        if let Some(scope) = scope {
+            config.insert(CAPABILITY.into(), scope);
+        }
+        let unreachable = db.app(&config).await;
+        assert_eq!(
+            call(&unreachable, RESTORE_PEER, restore::PATH, notice)
+                .await
+                .0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            db.count(
+                "SELECT count(*) FROM store_reconcile_state WHERE resolved_receipt_id IS NULL"
+            )
+            .await,
+            1
+        );
+    }
+    assert_eq!(
+        db.count(
+            "SELECT count(*) FROM character_restore_queue
+                  WHERE reason='character_authority.restore_notice_store_exchange_unavailable'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        call(&app, STRANGER, restore::PATH, notice).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(call(&app, RESTORE_PEER, restore::PATH, notice).await, reply);
+    let mut replacement = decode(receipt);
+    set(&mut replacement, "recovery_generation", text("9"));
+    let replacement = canonical::encode(&replacement).unwrap();
+    let receipt_path = delivery::http::RECEIPT_PATH.replacen("/v1/", "/v2/", 1);
+    for _ in 0..2 {
+        assert_eq!(
+            store_capability_call(
+                &app,
+                STORE,
+                &receipt_path,
+                &replacement,
+                None,
+                Some(capability)
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        db.count("SELECT count(*) FROM store_reconcile_state WHERE resolved_receipt_id IS NULL")
+            .await,
+        0
+    );
+    let closed = call(&app, RESTORE_PEER, restore::PATH, notice).await;
+    let response: serde_json::Value = serde_json::from_slice(&closed.1).unwrap();
+    assert_eq!(
+        (closed.0, &response["status"]),
+        (StatusCode::OK, &serde_json::json!("ACKNOWLEDGED"))
+    );
 }
 
 #[tokio::test]

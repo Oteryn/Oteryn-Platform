@@ -174,10 +174,17 @@ impl Restore {
         let mut outstanding: i64 = row.try_get("outstanding")?;
         if store_installed {
             let pending = store_outstanding(&mut tx, notice.id).await?;
-            if pending > 0 && self.store.is_none() {
-                return self
-                    .reject_unavailable_exchange(tx, notice.id, STORE_EXCHANGE_UNAVAILABLE)
-                    .await;
+            if pending > 0 {
+                let reachable = if let Some(store) = &self.store {
+                    store.outstanding_reachable(&mut tx, notice.id).await?
+                } else {
+                    false
+                };
+                if !reachable {
+                    return self
+                        .reject_unavailable_exchange(tx, notice.id, STORE_EXCHANGE_UNAVAILABLE)
+                        .await;
+                }
             }
             outstanding = outstanding.checked_add(pending).ok_or(Error::Unavailable)?;
         }

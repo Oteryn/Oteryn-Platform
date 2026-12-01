@@ -454,36 +454,92 @@ async fn postgres_configured_purchase_flag_controls_offer_form() -> TestResult {
         .wallet
         .adjust(Uuid::now_v7(), buyer, 50, Uuid::now_v7(), "fixture")
         .await?;
-    let (cookie, _) = session(&db.pool, buyer).await?;
+    let (cookie, csrf) = session(&db.pool, buyer).await?;
+    let roster_source = "roster-test";
+    let character = Uuid::now_v7();
+    let world = Uuid::now_v7();
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority=$1,
+                 complete_through=floor(extract(epoch FROM clock_timestamp()))::bigint,
+                 observed_at=floor(extract(epoch FROM clock_timestamp()))::bigint WHERE id=1")
+        .bind(roster_source).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,
+                 projection_revision,source_observed_at,content_digest)
+                 VALUES($1,$2,'1','1',floor(extract(epoch FROM clock_timestamp()))::bigint,decode(repeat('00',32),'hex'))")
+        .bind(buyer).bind(roster_source).execute(&db.pool).await?;
+    sqlx::query(
+        "INSERT INTO account_characters(account_id,character_id,world_id,name,availability)
+                 VALUES($1,$2,$3,'Store Buyer','AVAILABLE')",
+    )
+    .bind(buyer)
+    .bind(character)
+    .bind(world)
+    .execute(&db.pool)
+    .await?;
 
-    for (purchase_flag, delivery_flag) in [
-        (None, "true"),
-        (Some("false"), "true"),
-        (Some("true"), "false"),
-        (Some("true"), "true"),
+    for (purchase, delivery, kinds, premium, roster) in [
+        (false, true, true, true, true),
+        (true, false, true, true, true),
+        (true, true, false, true, true),
+        (true, true, true, false, true),
+        (true, true, true, true, false),
+        (true, true, true, true, true),
     ] {
-        let app = configured_router_from_lookup(db.pool.clone(), None, |key| match key {
-            "OTERYN_SHOP_ENABLED" => Some("true".into()),
-            "OTERYN_ENV" => Some("testing".into()),
-            "PRODUCTS_ENTITLEMENTS_STORE_SOURCE_AUTHORITY" => Some("shop-test".into()),
-            "PRODUCTS_ENTITLEMENTS_STORE_MTLS_CLIENT_IDENTITY" => Some("shop-test-peer".into()),
-            "PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED" => Some(delivery_flag.into()),
-            "PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED" => purchase_flag.map(str::to_owned),
-            _ => None,
-        });
+        let settings = crate::purchase::Settings {
+            purchase_enabled: purchase,
+            delivery_enabled: delivery,
+            environment: "testing".into(),
+            source_authority: "shop-test".into(),
+            peer_identity: "shop-test-peer".into(),
+            enabled_unit_kinds: kinds.then(|| "PREMIUM_TIME".into()).into_iter().collect(),
+            ..Default::default()
+        };
+        let app =
+            configured_router_with_topups_from(db.pool.clone(), None, settings, |key| match key {
+                "OTERYN_SHOP_ENABLED" => Some("true".into()),
+                "OTERYN_PREMIUM_ENABLED" => Some(premium.to_string()),
+                "OTERYN_LCFA_ENABLED" => Some(roster.to_string()),
+                "OTERYN_LCFA_SOURCE_AUTHORITY" => Some(roster_source.into()),
+                "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.test".into()),
+                _ => None,
+            });
+        let offered = purchase && delivery && kinds && premium && roster;
+        for lang in ["en", "pl"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    HttpRequest::get(format!("/{lang}/shop"))
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = body(response).await?;
+            assert!(html.contains("<h2>premium-time</h2>"));
+            assert_eq!(
+                html.contains("name=\"offer\" value=\"premium-time\""),
+                offered
+            );
+        }
+        let form = format!(
+            "_csrf={csrf}&operation={}&character={character}&world={world}&revision={revision}&offer=premium-time&price=25&quantity=1",
+            Uuid::now_v7(),
+        );
         let response = app
-            .oneshot(
-                HttpRequest::get("/en/shop")
-                    .header(header::COOKIE, &cookie)
-                    .body(Body::empty())?,
-            )
+            .oneshot(post_request("/en/shop", &cookie, form)?)
             .await?;
-        assert_eq!(response.status(), StatusCode::OK);
-        let html = body(response).await?;
-        assert!(html.contains("<h2>premium-time</h2>"));
         assert_eq!(
-            html.contains("name=\"offer\" value=\"premium-time\""),
-            purchase_flag == Some("true") && delivery_flag == "true"
+            response.status(),
+            if offered {
+                StatusCode::SEE_OTHER
+            } else if purchase && delivery && roster {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+        );
+        assert_eq!(
+            domain.wallet.balance(buyer).await?.available,
+            if offered { 25 } else { 50 }
         );
     }
     db.close().await
@@ -1726,19 +1782,26 @@ async fn postgres_sandbox_topup_requires_payments_and_wallet_and_keeps_checkout_
     let (cookie, csrf) = session(&db.pool, buyer).await?;
     let intent = Uuid::now_v7();
     let adapter = Arc::new(QuotedCheckout(CheckoutTransferability::Immediate));
-    for (payments, wallet) in [("false", "true"), ("true", "false"), ("true", "true")] {
-        let app =
-            configured_router_from_lookup(
-                db.pool.clone(),
-                Some(adapter.clone()),
-                |key| match key {
-                    "OTERYN_SHOP_ENABLED" | "OTERYN_SHOP_TOP_UPS_ENABLED" => Some("true".into()),
-                    "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.test".into()),
-                    "OTERYN_PAYMENTS_ENABLED" => Some(payments.into()),
-                    "OTERYN_WALLET_ENABLED" => Some(wallet.into()),
-                    _ => None,
-                },
-            );
+    for (shop, topups, payments, wallet) in [
+        ("true", "true", "false", "true"),
+        ("true", "true", "true", "false"),
+        ("true", "false", "true", "true"),
+        ("false", "true", "true", "true"),
+        ("true", "true", "true", "true"),
+    ] {
+        let app = configured_router_with_topups_from(
+            db.pool.clone(),
+            Some(adapter.clone()),
+            Default::default(),
+            |key| match key {
+                "OTERYN_SHOP_ENABLED" => Some(shop.into()),
+                "OTERYN_SHOP_TOP_UPS_ENABLED" => Some(topups.into()),
+                "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.test".into()),
+                "OTERYN_PAYMENTS_ENABLED" => Some(payments.into()),
+                "OTERYN_WALLET_ENABLED" => Some(wallet.into()),
+                _ => None,
+            },
+        );
         let path = format!("/en/shop/test-checkout/{intent}");
         let read = app
             .clone()
@@ -1749,8 +1812,12 @@ async fn postgres_sandbox_topup_requires_payments_and_wallet_and_keeps_checkout_
             )
             .await?;
         assert_eq!(read.status(), StatusCode::OK);
-        let ready = payments == "true" && wallet == "true";
-        assert_eq!(body(read).await?.contains("value=\"pay\""), ready);
+        let ready = [shop, topups, payments, wallet]
+            .into_iter()
+            .all(|flag| flag == "true");
+        let html = body(read).await?;
+        assert_eq!(html.contains("value=\"pay\""), ready);
+        assert_eq!(html.contains("href=\"/en/shop/coins\""), shop == "true");
         let response = app
             .oneshot(post_request(
                 &path,
@@ -1765,6 +1832,101 @@ async fn postgres_sandbox_topup_requires_payments_and_wallet_and_keeps_checkout_
             } else {
                 StatusCode::SERVICE_UNAVAILABLE
             }
+        );
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_configured_transfers_require_testing_and_wallet() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let sender = Uuid::now_v7();
+    let recipient = Uuid::now_v7();
+    for (account, email) in [
+        (sender, "sender@example.invalid"),
+        (recipient, "recipient@example.invalid"),
+    ] {
+        sqlx::query(
+            "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
+                     VALUES($1,$2,now(),'unused','active','en')",
+        )
+        .bind(account)
+        .bind(email)
+        .execute(&db.pool)
+        .await?;
+    }
+    let wallet = domain(db.pool.clone()).wallet;
+    wallet
+        .adjust(Uuid::now_v7(), sender, 50, sender, "fixture")
+        .await?;
+    let (cookie, csrf) = session(&db.pool, sender).await?;
+    let payment = |amount: &str| {
+        format!(
+            "_csrf={csrf}&operation={}&recipient={recipient}&amount={amount}",
+            Uuid::now_v7(),
+        )
+    };
+    for (environment, test_payments, wallet_enabled, transfer_flag) in [
+        ("production", true, true, true),
+        ("testing", false, true, true),
+        ("testing", true, false, true),
+        ("testing", true, true, false),
+        ("testing", true, true, true),
+    ] {
+        let app =
+            configured_router_with_topups_from(db.pool.clone(), None, Default::default(), |key| {
+                match key {
+                    "OTERYN_SHOP_ENABLED" => Some("true".into()),
+                    "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.test".into()),
+                    "OTERYN_ENV" => Some(environment.into()),
+                    "OTERYN_SHOP_TEST_PAYMENTS_ENABLED" => Some(test_payments.to_string()),
+                    "OTERYN_WALLET_ENABLED" => Some(wallet_enabled.to_string()),
+                    "OTERYN_SHOP_TRANSFERS_ENABLED" => Some(transfer_flag.to_string()),
+                    _ => None,
+                }
+            });
+        let enabled = environment == "testing" && test_payments && wallet_enabled && transfer_flag;
+        for lang in ["en", "pl"] {
+            let path = format!("/{lang}/shop/transfer");
+            let read = app
+                .clone()
+                .oneshot(
+                    HttpRequest::get(&path)
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(read.status(), StatusCode::OK);
+            let html = body(read).await?;
+            assert_eq!(html.contains(&format!("href=\"{path}\"")), enabled);
+            assert_eq!(html.contains("name=\"recipient\""), enabled);
+        }
+        if enabled {
+            let response = app
+                .clone()
+                .oneshot(post_request("/en/shop/transfer", &cookie, payment("0"))?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        let response = app
+            .oneshot(post_request("/en/shop/transfer", &cookie, payment("20"))?)
+            .await?;
+        assert_eq!(
+            response.status(),
+            if enabled {
+                StatusCode::SEE_OTHER
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+        );
+        assert_eq!(
+            wallet.balance(sender).await?.available,
+            if enabled { 30 } else { 50 }
+        );
+        assert_eq!(
+            wallet.balance(recipient).await?.available,
+            if enabled { 20 } else { 0 }
         );
     }
     db.close().await

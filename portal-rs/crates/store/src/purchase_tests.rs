@@ -2089,6 +2089,10 @@ async fn package_credit_and_provider_reversal_history() {
     let account = uuid(ACCOUNT).unwrap();
     let credit = Uuid::now_v7();
     let reversal = Uuid::now_v7();
+    let browser_reversal = Uuid::now_v7();
+    let browser_credit = Uuid::now_v7();
+    let browser_invoice = Uuid::now_v7();
+    let partial = Uuid::now_v7();
     db.fund(ACCOUNT, 1).await;
     let mut tx = db.pool.begin().await.unwrap();
     db.wallet()
@@ -2123,6 +2127,55 @@ async fn package_credit_and_provider_reversal_history() {
         .bind(order).bind(account).bind(Uuid::now_v7()).bind(quote).bind(package).bind(Uuid::now_v7()).execute(&mut *tx).await.unwrap();
     sqlx::query("INSERT INTO coin_purchase_reversals (id,order_id,payer_account_id,kind,provider,provider_event_id,coins,debited,outcome) VALUES ($1,$2,$3,'refund','test',$4,100,100,'debited')")
         .bind(reversal).bind(order).bind(account).bind(reversal.to_string()).execute(&mut *tx).await.unwrap();
+    db.wallet()
+        .with_adjustment_kind(oteryn_wallet::AdjustmentKind::TopUp)
+        .adjust_in(
+            &mut tx,
+            browser_credit,
+            account,
+            30,
+            account,
+            &format!("wallet-top-up:{browser_credit}"),
+        )
+        .await
+        .unwrap();
+    for (operation, debit) in [(partial, -10), (browser_reversal, -15)] {
+        db.wallet()
+            .adjust_in(
+                &mut tx,
+                operation,
+                account,
+                debit,
+                account,
+                "provider reversal",
+            )
+            .await
+            .unwrap();
+    }
+    let partial_quote = Uuid::now_v7();
+    let partial_order = Uuid::now_v7();
+    sqlx::query("INSERT INTO coin_purchase_quotes (id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at,consumed_at) VALUES ($1,$2,$3,20,20,'EUR',2,'testing',now(),now())")
+        .bind(partial_quote).bind(account).bind(package).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO coin_purchase_orders (id,payer_account_id,request_id,quote_id,package_id,coins,minor_units,currency,exponent,environment,payment_intent_id,state,code,review_required) VALUES ($1,$2,$3,$4,$5,20,20,'EUR',2,'testing',$6,'processing','processing',false)")
+        .bind(partial_order).bind(account).bind(Uuid::now_v7()).bind(partial_quote).bind(package).bind(Uuid::now_v7()).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO coin_purchase_reversals (id,order_id,payer_account_id,kind,provider,provider_event_id,coins,debited,outcome,partial) VALUES ($1,$2,$3,'chargeback','test',$4,20,10,'held',true)")
+        .bind(partial).bind(partial_order).bind(account).bind(partial.to_string()).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+                 VALUES($1,$2,'test',$1::uuid::text,30,'EUR','refunded')")
+        .bind(browser_credit).bind(account).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO payment_events(id,provider,provider_event_id,intent_id,state) VALUES($1,'test',$1::uuid::text,$2,'refunded')")
+        .bind(browser_reversal).bind(browser_credit).execute(&mut *tx).await.unwrap();
+    sqlx::query(
+        "INSERT INTO invoices(id,intent_id,account_id,amount,currency) VALUES($1,$2,$3,30,'EUR')",
+    )
+    .bind(browser_invoice)
+    .bind(browser_credit)
+    .bind(account)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO browser_topup_reversals(id,intent_id,receipt_id,payer,coins,debited) VALUES($1,$2,$3,$4,30,15)")
+        .bind(browser_reversal).bind(browser_credit).bind(browser_invoice).bind(account).execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
     let response = db
         .service(settings())
@@ -2137,6 +2190,9 @@ async fn package_credit_and_provider_reversal_history() {
     assert_eq!(
         kinds,
         [
+            "COIN_PACKAGE_REVERSAL",
+            "COIN_PACKAGE_REVERSAL",
+            "COIN_PACKAGE_CREDIT",
             "COIN_PACKAGE_REVERSAL",
             "COIN_PACKAGE_CREDIT",
             "OPERATOR_ADJUSTMENT"

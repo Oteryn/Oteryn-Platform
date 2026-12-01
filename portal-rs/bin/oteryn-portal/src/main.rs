@@ -406,7 +406,11 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(account_lifecycle_http::configured_operator_router(
                 db.clone(),
             )?);
-            let app = app.merge(shop_web::router(db.clone()));
+            let store_settings = internal_configuration.browser_store_settings(
+                config.environment,
+                internal_tls::Config::from_env()?.is_some(),
+            );
+            let app = app.merge(shop_web::router(db.clone(), store_settings));
             let account_oauth = oteryn_gameauth::oauth::Config::from_env();
             let account_reads = oteryn_admin::web::AccountReadStatus {
                 configured: account_oauth.has_registered_client(),

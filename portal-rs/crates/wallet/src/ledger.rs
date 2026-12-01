@@ -75,8 +75,12 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         self
     }
 
+    pub fn is_enabled(&self) -> bool {
+        self.flags.enabled
+    }
+
     fn enabled(&self) -> Result<(), Error> {
-        if !self.flags.enabled {
+        if !self.is_enabled() {
             return Err(Refusal::Disabled.into());
         }
         Ok(())
@@ -2455,11 +2459,12 @@ mod coin_wire_tests {
                 .0,
             StatusCode::CONFLICT
         );
+        let (status, fresh) =
+            call(&router, path, Some(&settlement(Uuid::now_v7(), 1)), true).await?;
+        assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(
-            call(&router, path, Some(&settlement(Uuid::now_v7(), 1)), true)
-                .await?
-                .0,
-            StatusCode::CONFLICT
+            canonical::decode(&fresh, 2048, 4)?.get("result"),
+            Some(&text("account_inactive"))
         );
         assert_eq!(
             call(&router, path, Some(&settlement(Uuid::now_v7(), 0)), true)

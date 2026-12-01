@@ -8,6 +8,7 @@ struct Database {
     admin: PgPool,
     schema: String,
     actor: Uuid,
+    approver: Uuid,
 }
 impl Database {
     async fn new() -> Result<Self, Box<dyn std::error::Error>> {
@@ -53,8 +54,11 @@ impl Database {
                 .execute(&pool)
                 .await?;
         }
-        sqlx::query("INSERT INTO account_roles (account_id,role_id) VALUES ($1,$2)")
+        let approver = Uuid::now_v7();
+        account(&pool, approver, "active").await?;
+        sqlx::query("INSERT INTO account_roles (account_id,role_id) VALUES ($1,$3),($2,$3)")
             .bind(actor)
+            .bind(approver)
             .bind(role)
             .execute(&pool)
             .await?;
@@ -63,6 +67,7 @@ impl Database {
             admin,
             schema,
             actor,
+            approver,
         })
     }
     async fn counts(&self) -> Result<(i64, i64, i64, i64), sqlx::Error> {
@@ -105,11 +110,18 @@ async fn import(db: &Database) -> Result<String, Box<dyn std::error::Error>> {
     )
     .await?)
 }
+async fn request_activation(db: &Database, revision: &str) -> Result<String, &'static str> {
+    execute(&db.pool, &command("activate", revision, db.actor)?).await
+}
+
 async fn activate(db: &Database, revision: &str) -> TestResult {
-    assert_eq!(
-        execute(&db.pool, &command("activate", revision, db.actor)?).await?,
-        revision
-    );
+    let request = request_activation(db, revision).await?;
+    if request != revision {
+        assert_eq!(
+            execute(&db.pool, &command("approve", &request, db.approver)?).await?,
+            revision
+        );
+    }
     Ok(())
 }
 
@@ -118,39 +130,101 @@ async fn catalog_cli_imports_activates_and_reads_active() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = Database::new().await?;
     let revision = import(&db).await?;
-    activate(&db, &revision).await?;
+    let request = request_activation(&db, &revision).await?;
+    assert_eq!(Uuid::parse_str(&request)?.get_version_num(), 7);
+    assert_eq!(request_activation(&db, &revision).await?, request);
     let store = CatalogStore::new(db.pool.clone(), CatalogFlags { enabled: true });
+    assert!(store.active().await?.is_none());
+    assert_eq!(db.counts().await?, (1, 0, 0, 2));
     assert_eq!(
-        store
-            .active()
-            .await?
-            .ok_or("missing active catalog")?
-            .revision(),
+        execute(&db.pool, &command("approve", &request, db.actor)?).await,
+        Err("Denied")
+    );
+    let outsider = Uuid::now_v7();
+    account(&db.pool, outsider, "active").await?;
+    assert_eq!(
+        execute(&db.pool, &command("approve", &request, outsider)?).await,
+        Err("Denied")
+    );
+    assert!(matches!(
+        command("approve", &revision, db.approver),
+        Err("InvalidRequest")
+    ));
+    let approval = command("approve", &request, db.approver)?;
+    for _ in 0..2 {
+        assert_eq!(execute(&db.pool, &approval).await?, revision);
+    }
+    assert_eq!(
+        store.active().await?.ok_or("missing catalog")?.revision(),
         revision
     );
-    assert_eq!(db.counts().await?, (1, 1, 1, 2));
+    assert_eq!(db.counts().await?, (1, 1, 1, 3));
     let entries: Vec<(String, Uuid, String, serde_json::Value)> =
         sqlx::query_as("SELECT action,actor,target,after FROM audit_log ORDER BY action")
             .fetch_all(&db.pool)
             .await?;
-    assert_eq!(entries.len(), 2);
+    assert_eq!(entries.len(), 3);
     assert_eq!(entries[0].0, "store.catalog.activated");
+    assert_eq!(entries[0].1, db.approver);
     assert_eq!(
         entries[0].3,
-        json!({"catalog_revision":revision,"previous_revision":null})
+        json!({
+            "catalog_revision": revision, "previous_revision": null, "previous_sequence": 0,
+            "request_id": request, "requested_by": db.actor,
+        })
     );
-    assert_eq!(entries[1].0, "store.catalog.imported");
+    assert_eq!(entries[1].0, "store.catalog.activation_requested");
+    assert_eq!(
+        entries[1].3,
+        json!({
+            "catalog_revision": revision, "previous_revision": null, "previous_sequence": 0,
+        })
+    );
+    assert_eq!(entries[2].0, "store.catalog.imported");
     let offers: i64 = sqlx::query_scalar("SELECT count(*) FROM store_offers")
         .fetch_one(&db.pool)
         .await?;
     assert_eq!(
-        entries[1].3,
-        json!({"catalog_revision":revision,"offers":offers})
+        entries[2].3,
+        json!({"catalog_revision": revision, "offers": offers})
     );
-    for (_, actor, target, _) in entries {
-        assert_eq!(actor, db.actor);
-        assert_eq!(target, revision);
+    for (_, actor, target, _) in &entries[1..] {
+        assert_eq!(*actor, db.actor);
+        assert_eq!(target, &revision);
     }
+    assert_eq!(entries[0].2, revision);
+    db.close().await
+}
+
+#[tokio::test]
+async fn catalog_cli_refuses_approval_after_catalog_generation_changes() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?;
+    let revision = import(&db).await?;
+    let old = request_activation(&db, &revision).await?;
+    let raw = std::fs::read_to_string(fixtures().join("price-list.valid.json"))?;
+    let mut value: serde_json::Value = serde_json::from_str(&raw)?;
+    value["offers"][0]["unit_price"] = json!("26");
+    let store = CatalogStore::new(db.pool.clone(), CatalogFlags { enabled: true });
+    let next = store
+        .import(&serde_json::to_vec(&value)?, db.actor, &Access)
+        .await?;
+    assert_ne!(revision, next);
+    activate(&db, &next).await?;
+    assert_eq!(
+        execute(&db.pool, &command("approve", &old, db.approver)?).await,
+        Err("Conflict")
+    );
+    assert_eq!(
+        store.active().await?.ok_or("missing catalog")?.revision(),
+        next
+    );
+    assert_eq!(db.counts().await?.2, 1);
+    activate(&db, &revision).await?;
+    assert_eq!(
+        store.active().await?.ok_or("missing catalog")?.revision(),
+        revision
+    );
     db.close().await
 }
 
@@ -226,12 +300,12 @@ async fn catalog_cli_is_idempotent() -> TestResult {
     assert_eq!(db.counts().await?, (1, 0, 0, 1));
     activate(&db, &revision).await?;
     activate(&db, &revision).await?;
-    assert_eq!(db.counts().await?, (1, 1, 1, 2));
+    assert_eq!(db.counts().await?, (1, 1, 1, 3));
     // Concurrent retries use the same immutable source events for audit identity.
     let (left, right) = tokio::join!(import(&db), import(&db));
     assert_eq!(left?, revision);
     assert_eq!(right?, revision);
-    assert_eq!(db.counts().await?, (1, 1, 1, 2));
+    assert_eq!(db.counts().await?, (1, 1, 1, 3));
     assert_eq!(
         execute(&db.pool, &command("activate", "invalid", db.actor)?).await,
         Err("InvalidRevision")
@@ -240,7 +314,7 @@ async fn catalog_cli_is_idempotent() -> TestResult {
         execute(&db.pool, &command("activate", &"0".repeat(64), db.actor)?).await,
         Err("NotImported")
     );
-    assert_eq!(db.counts().await?, (1, 1, 1, 2));
+    assert_eq!(db.counts().await?, (1, 1, 1, 3));
     db.close().await
 }
 
@@ -618,15 +692,16 @@ async fn failed_audit_rolls_back_activation() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = Database::new().await?;
     let revision = import(&db).await?;
+    let request = request_activation(&db, &revision).await?;
     sqlx::query("ALTER TABLE audit_log ADD CHECK (action <> 'store.catalog.activated')")
         .execute(&db.pool)
         .await?;
     assert_eq!(
-        execute(&db.pool, &command("activate", &revision, db.actor)?).await,
+        execute(&db.pool, &command("approve", &request, db.approver)?).await,
         Err("Database")
     );
     let counts = db.counts().await?;
     db.close().await?;
-    assert_eq!(counts, (1, 0, 0, 1), "activation survived audit failure");
+    assert_eq!(counts, (1, 0, 0, 2), "activation survived audit failure");
     Ok(())
 }

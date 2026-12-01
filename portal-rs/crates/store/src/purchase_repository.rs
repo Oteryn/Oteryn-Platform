@@ -111,6 +111,13 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
     pub fn settings(&self) -> &Settings {
         &self.settings
     }
+    pub(crate) fn unit_kinds_enabled(&self, offer: &crate::catalog::Offer) -> bool {
+        offer.units.iter().all(|unit| {
+            self.settings.enabled_unit_kinds.contains(&unit.unit_kind)
+                && (unit.unit_kind != "PREMIUM_TIME" || self.premium.enabled())
+        })
+    }
+
     fn enabled(&self) -> Result<(), Error> {
         if self.settings.valid() {
             Ok(())
@@ -359,6 +366,10 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             tx.commit().await?;
             return Ok(answer);
         }
+        if matches!(channel, PurchaseChannel::Browser) && !self.settings.browser_delivery_available
+        {
+            return Err(Error::Unavailable.into());
+        }
         // A retired catalog can replay an exact decision. Only the selected
         // capability may authorize a first decision.
         if native.is_some() {
@@ -447,10 +458,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             return finish(tx, request, raw, "OFFER_UNAVAILABLE", vec![]).await;
         }
         // Only explicit unit-kind flags authorize a purchase; an import alone does not.
-        if offer.units.iter().any(|u| {
-            !self.settings.enabled_unit_kinds.contains(&u.unit_kind)
-                || (u.unit_kind == "PREMIUM_TIME" && !self.premium.enabled())
-        }) {
+        if !self.unit_kinds_enabled(&offer) {
             return finish(tx, request, raw, "PURCHASE_DISABLED", vec![]).await;
         }
         if offer.currency != request.currency || offer.unit_price != request.unit_price {
@@ -811,7 +819,13 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                     "top_up" => "COIN_PACKAGE_CREDIT",
                     "adjustment" => {
                         let reversed: bool = sqlx::query_scalar(
-                            "SELECT EXISTS(SELECT 1 FROM coin_purchase_reversals WHERE id=$1 AND payer_account_id=$2 AND outcome='debited')",
+                            "SELECT EXISTS (
+                                SELECT FROM coin_purchase_reversals
+                                WHERE id=$1 AND payer_account_id=$2 AND debited > 0
+                                UNION ALL
+                                SELECT FROM browser_topup_reversals
+                                WHERE id=$1 AND payer=$2 AND debited > 0
+                            )",
                         )
                         .bind(entry.operation_id)
                         .bind(account)

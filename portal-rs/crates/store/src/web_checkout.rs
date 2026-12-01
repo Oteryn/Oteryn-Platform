@@ -41,6 +41,8 @@ pub(super) async fn checkout_page(
         Err(r) => return *r,
     };
     let mut p = Page::new(l, "checkout");
+    p.shop_navigation = s.flags.shop;
+    p.transfers_available = s.flags.transfers;
     p.csrf = match session.csrf_token().await {
         Ok(token) => token,
         Err(_) => return failure(l, Error::Unavailable),
@@ -48,9 +50,9 @@ pub(super) async fn checkout_page(
     match s.backend.checkout(a, intent, None).await {
         Ok(Some(c)) => {
             p.message = l.text(&c.status);
-            p.enabled = c.pending && s.flags.top_ups;
+            p.enabled = c.pending && s.flags.shop && s.flags.top_ups;
             p.checkout_price = l.currency(c.package.minor_units, &c.package.currency);
-            if s.coin_maturity && c.pending {
+            if s.coin_maturity && p.enabled {
                 p.checkout_quote = match c.transferability {
                     CheckoutTransferability::Immediate => l.text("transferable-immediately"),
                     CheckoutTransferability::On(date) => {
@@ -74,7 +76,7 @@ pub(super) async fn checkout_post(
     Path((lang, intent)): Path<(String, Uuid)>,
     request: Request,
 ) -> Response {
-    let (a, l) = match mutation(&s, &session, &lang, s.flags.top_ups).await {
+    let (a, l) = match mutation(&s, &session, &lang, s.flags.shop && s.flags.top_ups).await {
         Ok(v) => v,
         Err(r) => return *r,
     };

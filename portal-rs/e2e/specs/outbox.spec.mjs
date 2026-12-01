@@ -359,7 +359,12 @@ test('Store delivery receipts reconcile an item and premium entitlement without 
     await fs.writeFile(file, JSON.stringify(catalog));
     catalogRevision = await portalCommand(['catalog', 'import', file, '--actor', operator.id]);
     expect(catalogRevision).toMatch(/^[a-f0-9]{64}$/);
-    expect(await portalCommand(['catalog', 'activate', catalogRevision, '--actor', operator.id])).toBe(catalogRevision);
+    const approver = await seededAccount(lang);
+    await query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'", [approver.id]);
+    const request = await portalCommand(['catalog', 'activate', catalogRevision, '--actor', operator.id]);
+    if (request !== catalogRevision) {
+      expect(await portalCommand(['catalog', 'approve', request, '--actor', approver.id])).toBe(catalogRevision);
+    }
   } finally {
     await fs.rm(directory, { recursive: true, force: true });
   }

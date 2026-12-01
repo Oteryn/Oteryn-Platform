@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use super::{Error, FutureResult, Package, PurchaseForm};
 use crate::{
-    catalog::{Catalog, CatalogFlags, CatalogStore},
+    catalog::{Catalog, CatalogFlags, CatalogStore, Offer},
     purchase,
 };
 
@@ -39,6 +39,9 @@ pub trait TopUps: Send + Sync {
 pub trait Buy: Send + Sync {
     fn buy(&self, bytes: Vec<u8>) -> FutureResult<'_, Vec<u8>>;
     fn authority(&self) -> &str;
+    fn allows_browser_offer(&self, _offer: &Offer) -> bool {
+        true
+    }
 }
 impl<A, B, H, C> Buy for purchase::Purchases<A, B, H, C>
 where
@@ -50,6 +53,9 @@ where
     fn buy(&self, bytes: Vec<u8>) -> FutureResult<'_, Vec<u8>> {
         Box::pin(async move { self.purchase_browser(&bytes).await.map_err(Error::from) })
     }
+    fn allows_browser_offer(&self, offer: &Offer) -> bool {
+        self.settings().browser_delivery_available && self.unit_kinds_enabled(offer)
+    }
     fn authority(&self) -> &str {
         &self.settings().source_authority
     }
@@ -59,6 +65,9 @@ where
 pub trait Backend: Send + Sync {
     fn active(&self, account: Uuid) -> FutureResult<'_, bool>;
     fn catalog(&self) -> FutureResult<'_, Option<Catalog>>;
+    fn can_purchase_offer(&self, _offer: &Offer) -> bool {
+        true
+    }
     fn balance(&self, account: Uuid) -> FutureResult<'_, oteryn_wallet::Balance>;
     fn maturity_balance(
         &self,
@@ -129,6 +138,11 @@ where
     }
     fn catalog(&self) -> FutureResult<'_, Option<Catalog>> {
         Box::pin(async { self.catalog.active().await.map_err(|_| Error::Unavailable) })
+    }
+    fn can_purchase_offer(&self, offer: &Offer) -> bool {
+        self.purchases
+            .as_ref()
+            .is_some_and(|purchases| purchases.allows_browser_offer(offer))
     }
     fn balance(&self, account: Uuid) -> FutureResult<'_, oteryn_wallet::Balance> {
         Box::pin(async move { self.wallet.balance(account).await.map_err(Error::from) })
@@ -204,6 +218,9 @@ where
             else {
                 return Ok(None);
             };
+            if !self.can_purchase_offer(offer) {
+                return Err(Error::Unavailable);
+            }
             if offer.allows_pending_coins() {
                 return Ok(None);
             }
