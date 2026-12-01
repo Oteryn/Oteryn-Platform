@@ -1,12 +1,13 @@
+import json
 from pathlib import Path
 import subprocess
 import sys
 import unittest
 
 if __package__:
-    from .generate import TAG, attributes, inventory
+    from .generate import OUTPUT, TAG, attributes, inventory
 else:
-    from generate import TAG, attributes, inventory
+    from generate import OUTPUT, TAG, attributes, inventory
 
 
 class InventoryTest(unittest.TestCase):
@@ -98,6 +99,17 @@ print(perf_counter() - started)
         self.assertIn({"name": "status", "value": "closed"}, by_action["moderate"]["submits"])
         self.assertIn("character_id", by_action["character_sanction"]["fields"])
         self.assertIn({"name": "profile", "value": "JAIL"}, by_action["issue_game_sanction"]["submits"])
+
+    def test_checked_in_staff_appeal_form_includes_reviewing(self):
+        [form] = [
+            form for form in json.loads(OUTPUT.read_text())["forms"]
+            if form["actionVariants"] == ["/admin/moderation/enforcement/{id}"]
+            and {"name": "action", "value": "appeal"} in form["submits"]
+        ]
+        self.assertEqual(
+            [item["value"] for item in form["submits"] if item.get("name") == "appeal_status"],
+            ["reviewing", "accepted", "rejected"],
+        )
 
 
 if __name__ == "__main__":

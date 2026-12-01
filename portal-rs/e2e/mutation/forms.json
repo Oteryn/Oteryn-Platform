@@ -3702,6 +3702,10 @@
         },
         {
           "name": "appeal_status",
+          "value": "reviewing"
+        },
+        {
+          "name": "appeal_status",
           "value": "accepted"
         },
         {
