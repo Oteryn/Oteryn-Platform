@@ -380,7 +380,11 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 oteryn_wiki::entities::EntityState::configured(db.clone(), catalog_ready.clone()),
             );
             let app = app.merge(oteryn_support::tickets::configured_router(db.clone())?);
-            let app = app.merge(credentials_http::configured_router(db.clone()));
+            let app = app.merge(credentials_http::configured_router(
+                db.clone(),
+                closure.terminations.accepts_requests()
+                    && oteryn_identity::navigation::game_closure_enabled(),
+            ));
             let app = app.merge(export_http::router(
                 db.clone(),
                 export::ExportConfig::configured(),
@@ -534,9 +538,9 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_atlas::delivery::configured_router(db.clone()));
             let app = oteryn_community::today::configured_mount(app, db.clone())?;
             let mut navigation = oteryn_ui::Registry::default();
-            navigation.registration = true; // register::routes is always mounted.
-            navigation.login = std::env::var("OTERYN_ACCOUNT_LOGIN").as_deref() == Ok("true");
-            navigation.account = true; // /account is always mounted.
+            navigation.login = oteryn_identity::login::enabled();
+            navigation.registration = navigation.login;
+            navigation.account = true; // The account menu also serves the independent account routes.
             oteryn_identity::navigation::register(&mut navigation);
             oteryn_characters::navigation::register(&mut navigation);
             oteryn_store::navigation::register(&mut navigation);

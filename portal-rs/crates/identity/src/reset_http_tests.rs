@@ -813,7 +813,7 @@ pub(crate) async fn assert_replacement_is_single_use(
 }
 
 #[tokio::test]
-async fn forgot_password_replaces_undelivered_link_after_cooldown() -> TestResult {
+async fn forgot_password_replaces_unclaimed_link_after_cooldown() -> TestResult {
     let db = db::Database::open().await?.ok_or("PostgreSQL required")?;
     let id = resend_account(&db.pool).await?;
     let key = DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?;
@@ -830,8 +830,17 @@ async fn forgot_password_replaces_undelivered_link_after_cooldown() -> TestResul
         queued_reset_tokens(&db.pool, &key).await?,
         std::slice::from_ref(&original)
     );
-    sqlx::query("UPDATE account_password_resets SET created_at=clock_timestamp()-interval '61 seconds' WHERE account_id=$1")
-        .bind(id).execute(&db.pool).await?;
+    sqlx::query(
+        "WITH aged AS (
+            UPDATE account_password_resets SET created_at=clock_timestamp()-interval '61 seconds'
+            WHERE account_id=$1 RETURNING created_at
+         )
+         UPDATE outbox SET mail_reset_issued_at=aged.created_at
+         FROM aged WHERE kind='email.password-reset'",
+    )
+    .bind(id)
+    .execute(&db.pool)
+    .await?;
     browser.request(RESET_PRIMARY).await?;
     assert_replacement_is_single_use(&db.pool, &key, &original, RESET_PRIMARY).await?;
     db.close().await

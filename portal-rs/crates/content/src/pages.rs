@@ -94,12 +94,30 @@ struct Page {
     draft_notice: String,
     unpublished_notice: String,
     preview_notice: String,
-    help_links: bool,
     tickets_label: String,
     password_label: String,
     faq_label: String,
 }
+#[derive(Clone, Copy)]
+struct SupportActions {
+    tickets: bool,
+    password_reset: bool,
+}
+
+impl SupportActions {
+    fn configured() -> Self {
+        Self {
+            tickets: std::env::var("OTERYN_SUPPORT_TICKETS").as_deref() == Ok("true"),
+            password_reset: oteryn_identity::reset::DeliveryKey::configured_for_browser().is_some(),
+        }
+    }
+}
+
 pub fn router(pool: PgPool) -> Router {
+    router_with_support(pool, SupportActions::configured())
+}
+
+fn router_with_support(pool: PgPool, support: SupportActions) -> Router {
     let mut app = Router::new();
     for lang in ["pl", "en"] {
         app = app.route(&format!("/{lang}/pages/{{slug}}"), get(custom));
@@ -132,6 +150,7 @@ pub fn router(pool: PgPool) -> Router {
                             lang,
                             "getting-started",
                             chrome.map(|Extension(chrome)| chrome),
+                            support,
                         )
                         .await
                     },
@@ -149,7 +168,9 @@ pub fn router(pool: PgPool) -> Router {
         ] {
             app = app.route(
                 &format!("/{lang}/{route}"),
-                get(move |State(pool): State<PgPool>| async move { show(&pool, lang, slug).await }),
+                get(move |State(pool): State<PgPool>| async move {
+                    show_page(&pool, lang, slug, None, support).await
+                }),
             );
         }
     }
@@ -243,7 +264,15 @@ struct StartPage {
 }
 
 async fn show(pool: &PgPool, lang: &str, slug: &str) -> Response {
-    show_page(pool, lang, slug, None).await
+    show_page(pool, lang, slug, None, SupportActions::configured()).await
+}
+
+fn fallback_label(lang: &str, key: &str, available: bool) -> String {
+    if available {
+        text(lang, key)
+    } else {
+        String::new()
+    }
 }
 
 async fn show_page(
@@ -251,6 +280,7 @@ async fn show_page(
     lang: &str,
     slug: &str,
     chrome: Option<oteryn_ui::Chrome>,
+    support: SupportActions,
 ) -> Response {
     let result = sqlx::query("SELECT e.title,e.body,COALESCE(e.legal_version,'') AS version,COALESCE(e.legal_effective_date::text,'') AS effective FROM pages p JOIN editorial_pages e ON e.page_id=p.id JOIN editorial_pages source ON source.page_id=p.id AND source.locale='en' WHERE p.slug=$1 AND e.locale=$2 AND e.published_at<=now() AND source.published_at<=now() AND (e.expires_at IS NULL OR now()<e.expires_at) AND (source.expires_at IS NULL OR now()<source.expires_at) AND (e.locale='en' OR e.source_revision=source.revision) AND (p.slug NOT IN ('terms-of-service','privacy-policy','cookie-policy') OR (e.legal_version IS NOT NULL AND e.legal_effective_date IS NOT NULL))").bind(slug).bind(lang).fetch_optional(pool).await;
     let nav_title = match slug {
@@ -331,9 +361,8 @@ async fn show_page(
             String::new()
         },
         preview_notice: String::new(),
-        help_links,
-        tickets_label: text(lang, "help-tickets"),
-        password_label: text(lang, "help-password"),
+        tickets_label: fallback_label(lang, "help-tickets", help_links && support.tickets),
+        password_label: fallback_label(lang, "help-password", help_links && support.password_reset),
         faq_label: if slug.starts_with(FAQ_PREFIX) {
             text(lang, "faq-back")
         } else {
