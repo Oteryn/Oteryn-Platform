@@ -104,6 +104,11 @@ services:
       ingress: {}
   worker:
     <<: *app
+    env_file:
+      - portal.env
+      # A retained deployment can predate the worker origin override.
+      - path: worker.env
+        required: false
     cpus: 0.125
     mem_limit: 256m
     command: [worker]
