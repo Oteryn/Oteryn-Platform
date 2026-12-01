@@ -2015,6 +2015,64 @@ async fn staff_security_cookie(pool: &PgPool, account: Uuid, marker: char) -> St
     sqlx::query("INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token,data,authorization_generation) VALUES($1,$2,now()+interval '1 hour',now()+interval '1 hour','test',repeat('a',64),$3,(SELECT native_security_generation FROM accounts WHERE id=$2))").bind(oteryn_identity::mfa::digest(&bearer)).bind(account).bind(json!({"mfa_grant":grant})).execute(pool).await.unwrap();
     format!("__Host-oteryn_session={bearer}")
 }
+
+#[tokio::test]
+async fn postgres_staff_email_action_visibility_with_equivalent_public_origin() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open().await.expect("PORTAL_TEST_DATABASE_URL required");
+    for id in [db.target, db.support, db.approver] {
+        sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'synthetic-hash','active','en',now())")
+            .bind(id).bind(format!("{id}@example.invalid")).execute(&db.pool).await.unwrap();
+    }
+    let staff = staff_security_cookie(&db.pool, db.approver, 'a').await;
+    let support = staff_security_cookie(&db.pool, db.support, 'b').await;
+    let path = format!("/admin/players/{}", db.target);
+    for (enabled, cookie, visible) in [
+        (false, &staff, false),
+        (true, &support, false),
+        (true, &staff, true),
+    ] {
+        let app = http::configured_router_from(db.pool.clone(), &|key| {
+            match key {
+                "OTERYN_ADMIN_PANEL"
+                | "OTERYN_ADMIN_PLAYERS"
+                | "OTERYN_ADMIN_ACCOUNT_SECURITY_EDITS_ENABLED" => Some("true"),
+                "OTERYN_ACCOUNT_EMAIL_CHANGE" => Some(if enabled { "true" } else { "false" }),
+                "OTERYN_ADMIN_HOST" => Some("staff.example.test"),
+                "OTERYN_PUBLIC_ORIGIN" => Some("https://staff.example.test:443/"),
+                "OTERYN_MFA_KEY" => return Some("19".repeat(32)),
+                _ => None,
+            }
+            .map(str::to_owned)
+        })
+        .unwrap();
+        for lang in ["en", "pl"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(&path)
+                        .header("host", "staff.example.test")
+                        .header("cookie", cookie)
+                        .header("accept-language", lang)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(
+                to_bytes(response.into_body(), 100_000)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert_eq!(html.contains("value=\"account-email\""), visible);
+        }
+    }
+    db.close().await;
+}
+
 async fn staff_security_post(
     app: &axum::Router,
     path: &str,

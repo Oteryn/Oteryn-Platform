@@ -30,7 +30,7 @@ impl Settings {
         };
         Self {
             status: security_edits,
-            email_origin: email.ready().then_some(email.origin),
+            email_origin: email.public_origin(),
         }
     }
 }
@@ -327,6 +327,33 @@ async fn queue_email_change(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn staff_email_edit_requires_both_flags_and_a_valid_canonical_origin()
+    -> Result<(), sqlx::Error> {
+        let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+        for (security_edits, email_change, origin, expected) in [
+            (false, true, "https://staff.example.test:443/", None),
+            (true, false, "https://staff.example.test:443/", None),
+            (true, true, "https://user@staff.example.test", None),
+            (
+                true,
+                true,
+                "https://staff.example.test:443/",
+                Some("https://staff.example.test"),
+            ),
+        ] {
+            let settings = Settings::configured(pool.clone(), &|key| match key {
+                "OTERYN_ADMIN_ACCOUNT_SECURITY_EDITS_ENABLED" => Some(security_edits.to_string()),
+                "OTERYN_ACCOUNT_EMAIL_CHANGE" => Some(email_change.to_string()),
+                "OTERYN_PUBLIC_ORIGIN" => Some(origin.into()),
+                _ => None,
+            });
+            assert_eq!(settings.status, security_edits);
+            assert_eq!(settings.email_origin.as_deref(), expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn account_edit_validation_is_typed_and_fails_closed() {

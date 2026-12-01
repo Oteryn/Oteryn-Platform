@@ -122,7 +122,7 @@ pub struct Service {
     pub pool: PgPool,
     pub enabled: bool,
     pub security: Arc<dyn Security>,
-    /// Canonical HTTPS portal origin, supplied by deployment configuration.
+    /// HTTPS portal origin supplied by deployment configuration.
     pub origin: String,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,23 +208,48 @@ struct Change {
     expires_at: OffsetDateTime,
     revert_until: OffsetDateTime,
 }
-pub(crate) fn valid_origin(origin: &str) -> bool {
-    origin.starts_with("https://")
-        && origin.len() <= 2048
-        && !origin[8..].is_empty()
-        && !origin[8..].contains(['/', '?', '#', '<', '>', '"', '\'', ' ', '\r', '\n'])
+pub(crate) fn canonical_origin(origin: &str) -> Option<String> {
+    let (scheme, authority) = origin.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    // Check the raw authority before URL parsing can interpret or discard bytes.
+    if origin.len() > 2048
+        || authority.contains(['/', '\\', '?', '#', '@', '<', '>', '"', '\''])
+        || authority
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte == b' ')
+    {
+        return None;
+    }
+    let authority: axum::http::uri::Authority = authority.parse().ok()?;
+    if authority.host().is_empty()
+        || (authority.port().is_none() && authority.as_str() != authority.host())
+    {
+        return None;
+    }
+    Some(url::Url::parse(origin).ok()?.origin().ascii_serialization())
 }
 
 impl Service {
+    /// The browser-serialized HTTPS origin for this enabled service.
+    pub fn public_origin(&self) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        canonical_origin(&self.origin)
+    }
+
     pub fn ready(&self) -> bool {
-        self.enabled && valid_origin(&self.origin)
+        self.public_origin().is_some()
     }
     pub async fn request(
         &self,
         account: impl Into<crate::mutation_actor::MutationActor>,
         input: Request,
     ) -> Result<Outcome, sqlx::Error> {
-        if !self.ready() || !input.valid() {
+        if !input.valid() {
             return Ok(Outcome::Refused);
         }
         self.request_as(Requester::SignedIn(account.into()), input)
@@ -240,11 +265,7 @@ impl Service {
             recovery: true,
             ..Request::default()
         };
-        if !self.ready()
-            || !valid_email(&current)
-            || request.proof.len() > 160
-            || !request.valid_target()
-        {
+        if !valid_email(&current) || request.proof.len() > 160 || !request.valid_target() {
             return Ok(Outcome::Refused);
         }
         self.request_as(Requester::Recovery(current), request).await
@@ -255,6 +276,9 @@ impl Service {
         requester: Requester,
         input: Request,
     ) -> Result<Outcome, sqlx::Error> {
+        let Some(origin) = self.public_origin() else {
+            return Ok(Outcome::Refused);
+        };
         let new = normalize_email(&input.email);
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         // The address claim precedes the account row, as on registration.
@@ -342,7 +366,7 @@ impl Service {
             &new,
             &locale,
             "confirm",
-            &format!("{}/email-change/confirm/{confirmation}", self.origin),
+            &format!("{origin}/email-change/confirm/{confirmation}"),
         )
         .await?;
         mail::enqueue(
@@ -351,7 +375,7 @@ impl Service {
             &old,
             &locale,
             "revert",
-            &format!("{}/email-change/revert/{revert}", self.origin),
+            &format!("{origin}/email-change/revert/{revert}"),
         )
         .await?;
         tx.commit().await?;

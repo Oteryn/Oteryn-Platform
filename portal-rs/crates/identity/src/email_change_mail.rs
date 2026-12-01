@@ -44,22 +44,16 @@ pub(super) async fn enqueue(
     Ok(())
 }
 
-fn link_origin(link: &str) -> Option<&str> {
-    const HTTPS: &str = "https://";
-    let (authority, route) = link.strip_prefix(HTTPS)?.split_once('/')?;
-    if authority.contains('@') {
-        return None;
-    }
-    authority.parse::<axum::http::uri::Authority>().ok()?;
+fn link_origin(link: &str) -> Option<String> {
+    let (scheme, rest) = link.split_once("://")?;
+    let (authority, route) = rest.split_once('/')?;
     let token = route
         .strip_prefix("email-change/confirm/")
         .or_else(|| route.strip_prefix("email-change/revert/"))?;
     if !valid_token(token) {
         return None;
     }
-    let origin = &link[..HTTPS.len() + authority.len()];
-    url::Url::parse(origin).ok()?;
-    Some(origin)
+    canonical_origin(&link[..scheme.len() + "://".len() + authority.len()])
 }
 
 /// T36's sender is reused; its current account-only recipient policy cannot
@@ -101,9 +95,9 @@ impl Worker {
         }))
     }
     pub async fn tick(&self) -> Result<(), String> {
-        if !self.service.ready() {
+        let Some(public_origin) = self.service.public_origin() else {
             return Err("email changes disabled or misconfigured".into());
-        }
+        };
         // The outbox has 30 seconds for execution and acknowledgement.
         let deadline = Instant::now() + Duration::from_secs(25);
         timeout_at(deadline, self.service.apply_due())
@@ -113,7 +107,7 @@ impl Worker {
         let last_send = deadline - Duration::from_secs(3);
         for _ in 0..100 {
             if Instant::now() >= last_send
-                || !timeout_at(deadline, self.deliver_one(last_send))
+                || !timeout_at(deadline, self.deliver_one(last_send, &public_origin))
                     .await
                     .map_err(|_| "email delivery deadline exceeded".to_owned())??
             {
@@ -125,7 +119,7 @@ impl Worker {
 
     /// At-least-once SMTP with a stable Message-ID. The row lock
     /// prevents concurrent sends while a bounded delivery is in progress.
-    async fn deliver_one(&self, last_send: Instant) -> Result<bool, String> {
+    async fn deliver_one(&self, last_send: Instant, public_origin: &str) -> Result<bool, String> {
         let mut tx = self
             .service
             .pool
@@ -148,7 +142,7 @@ impl Worker {
         let Some((id, recipient, subject, text, owner_proposal)) = row else {
             return Ok(false);
         };
-        let link_origin: fn(&str) -> Option<&str> = if owner_proposal {
+        let link_origin = if owner_proposal {
             owner_notice_origin
         } else {
             link_origin
@@ -176,7 +170,7 @@ impl Worker {
                 .map_err(|_| "email delivery unavailable".to_owned())?;
             return Ok(true);
         };
-        let sent = if origin == self.service.origin {
+        let sent = if origin == public_origin {
             let escape = |value: &str| {
                 value
                     .replace('&', "&amp;")
@@ -215,13 +209,12 @@ impl Worker {
         Ok(true)
     }
 }
-fn owner_notice_origin(link: &str) -> Option<&str> {
+fn owner_notice_origin(link: &str) -> Option<String> {
     for suffix in ["/pl/account/security/email", "/en/account/security/email"] {
-        if let Some(origin) = link.strip_suffix(suffix) {
-            let authority = origin.strip_prefix("https://")?;
-            if !authority.contains('@') && authority.parse::<axum::http::uri::Authority>().is_ok() {
-                return Some(origin);
-            }
+        if let Some(origin) = link.strip_suffix(suffix)
+            && !origin.ends_with('/')
+        {
+            return canonical_origin(origin);
         }
     }
     None
@@ -242,8 +235,11 @@ mod tests {
         let origin = "https://portal.example.invalid";
         for lang in ["pl", "en"] {
             let url = format!("{origin}/{lang}/account/security/email");
-            assert_eq!(owner_notice_origin(&url), Some(origin));
+            assert_eq!(owner_notice_origin(&url).as_deref(), Some(origin));
             assert_eq!(link_origin(&url), None);
+            let legacy_url =
+                format!("https://Portal.example.invalid:443/{lang}/account/security/email");
+            assert_eq!(owner_notice_origin(&legacy_url).as_deref(), Some(origin));
         }
         for invalid in [
             "http://portal.example.invalid/en/account/security/email",
@@ -251,6 +247,7 @@ mod tests {
             "https://portal.example.invalid/en/account/security/email?return_to=roles",
             "https://portal.example.invalid/en/account/security/email#confirmation",
             "https://portal.example.invalid/de/account/security/email",
+            "https://portal.example.invalid//en/account/security/email",
         ] {
             assert_eq!(owner_notice_origin(invalid), None);
         }

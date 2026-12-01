@@ -210,26 +210,87 @@ async fn postgres_browser_confirmation_changes_address_and_rejects_replay() -> T
 
 #[tokio::test]
 async fn postgres_signed_out_email_recovery_uses_key_and_confirms_without_wait() -> TestResult {
-    let Some(db) = database::Database::open().await? else {
+    const CHILD: &str = "PORTAL_TEST_EMAIL_CHANGE_ORIGIN";
+    if std::env::var_os(CHILD).is_none() {
+        let test = format!(
+            "{}::postgres_signed_out_email_recovery_uses_key_and_confirms_without_wait",
+            module_path!()
+                .split_once("::")
+                .ok_or("missing test module")?
+                .1
+        );
+        for mode in ["off", "en", "pl"] {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", &test, "--nocapture"])
+                .env(CHILD, mode)
+                .env(
+                    "OTERYN_ACCOUNT_EMAIL_CHANGE",
+                    if mode == "off" { "false" } else { "true" },
+                )
+                .env("OTERYN_PUBLIC_ORIGIN", "https://staff.example.test:443/")
+                .env("OTERYN_MFA_KEY", "19".repeat(32))
+                .env("OTERYN_SMTP_HOST", "smtp.example.test")
+                .env("OTERYN_SMTP_TLS_MODE", "starttls")
+                .env("OTERYN_SMTP_PORT", "587")
+                .env("OTERYN_SMTP_USERNAME", "fixture")
+                .env("OTERYN_SMTP_PASSWORD", "fixture")
+                .env("OTERYN_SMTP_FROM", "sender@example.test")
+                .status()?;
+            assert!(status.success(), "{mode}");
+        }
         return Ok(());
-    };
+    }
+    let mode = std::env::var(CHILD)?;
+    let enabled = mode != "off";
+    let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+    let app = configured_router(pool.clone());
+    assert_eq!(app.has_routes(), enabled);
+    assert_eq!(Worker::configured(pool)?.is_some(), enabled);
+    for lang in ["en", "pl"] {
+        let settings = format!("/{lang}/account/security/email");
+        let actions = oteryn_identity::navigation::overview_actions(lang, false, false);
+        assert_eq!(actions.iter().any(|link| link.url == settings), enabled);
+        if !enabled {
+            for path in [
+                settings,
+                format!("/{lang}/email-change/recover"),
+                format!("/{lang}/email-change/confirm/{}", "a".repeat(64)),
+                format!("/{lang}/email-change/revert/{}", "b".repeat(64)),
+            ] {
+                assert_eq!(
+                    app.clone()
+                        .oneshot(req("GET", &path, "", "")?)
+                        .await?
+                        .status(),
+                    StatusCode::NOT_FOUND
+                );
+            }
+        }
+    }
+    if !enabled {
+        return Ok(());
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
     let account = Uuid::now_v7();
-    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,'old@example.invalid',$2,'active','en',now())").bind(account).bind(oteryn_identity::password::hash("test-password")?).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,'old@example.invalid',$2,'active',$3,now())").bind(account).bind(oteryn_identity::password::hash("test-password")?).bind(&mode).execute(&db.pool).await?;
     let mut keys = oteryn_identity::recovery_key::RecoveryKeys::new(db.pool.clone());
     keys.enabled = oteryn_identity::recovery_key::Enabled(true);
     let key = keys.generate(account, "test-password").await?;
     keys.confirm(account, "test-password", &key).await?;
-    let service = Service {
-        pool: db.pool.clone(),
-        enabled: true,
-        origin: "https://portal.example.invalid".into(),
-        security: Arc::new(TransactionalSecurity(oteryn_identity::mfa::Mfa::new(
-            db.pool.clone(),
-            [9; 32],
-        ))),
+    let app = configured_router(db.pool.clone());
+    let app = if mode == "pl" {
+        // The serve entry point also supplies Portal-wide CSRF configuration.
+        oteryn_web::register::configured(app)
+    } else {
+        app
     };
-    let app = router(service, SessionLayer::new(db.pool.clone()), true);
-    let path = "/en/email-change/recover";
+    let path = format!("/{mode}/email-change/recover");
+    let path = path.as_str();
+    let settings = format!("/{mode}/account/security/email");
+    let response = app.clone().oneshot(req("GET", &settings, "", "")?).await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
     let response = app.clone().oneshot(req("GET", path, "", "")?).await?;
     assert_eq!(response.status(), StatusCode::OK);
     let cookie = response
@@ -242,6 +303,7 @@ async fn postgres_signed_out_email_recovery_uses_key_and_confirms_without_wait()
         .ok_or("empty cookie")?
         .to_owned();
     let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+    assert!(html.contains(&format!("<html lang=\"{mode}\">")));
     assert!(html.contains("name=\"current_email\""));
     assert!(!html.contains("name=\"current_password\""));
     let csrf = html
@@ -259,29 +321,39 @@ async fn postgres_signed_out_email_recovery_uses_key_and_confirms_without_wait()
         .oneshot(req("POST", path, &cookie, &form(&key))?)
         .await?;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    let submit = |proof| {
-        req(
+    let submit = |proof, origin: &'static str| -> Result<_, Box<dyn std::error::Error>> {
+        let mut request = req(
             "POST",
             path,
             &cookie,
             &format!("_csrf={csrf}&{}", form(proof)),
-        )
+        )?;
+        request
+            .headers_mut()
+            .insert(header::ORIGIN, header::HeaderValue::from_static(origin));
+        Ok(request)
     };
-    let response = app.clone().oneshot(submit("incorrect")?).await?;
+    let origin = "https://staff.example.test";
+    let response = app
+        .clone()
+        .oneshot(submit(&key, "https://staff.example.test:8443")?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = app.clone().oneshot(submit("incorrect", origin)?).await?;
     assert_eq!(response.status(), StatusCode::FOUND);
     let pending: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM account_email_changes)")
         .fetch_one(&db.pool)
         .await?;
     assert!(!pending);
 
-    let response = app.clone().oneshot(submit(&key)?).await?;
+    let response = app.clone().oneshot(submit(&key, origin)?).await?;
     assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(response.headers()[header::LOCATION], path);
-    let response = app.clone().oneshot(submit(&key)?).await?;
+    let response = app.clone().oneshot(submit(&key, origin)?).await?;
     assert_eq!(response.status(), StatusCode::FOUND);
     let mut limited = false;
     for _ in 0..6 {
-        let response = app.clone().oneshot(submit("incorrect")?).await?;
+        let response = app.clone().oneshot(submit("incorrect", origin)?).await?;
         if response.status() == StatusCode::TOO_MANY_REQUESTS {
             limited = true;
             break;
@@ -303,25 +375,53 @@ async fn postgres_signed_out_email_recovery_uses_key_and_confirms_without_wait()
     )
     .fetch_one(&db.pool)
     .await?;
+    assert!(mail.contains("\n\nhttps://staff.example.test/email-change/confirm/"));
     let token = mail
         .rsplit('/')
         .next()
         .ok_or("missing confirmation token")?;
-    let response = app
-        .oneshot(req(
+    let token_action = |action: &str, token: &str| -> Result<_, Box<dyn std::error::Error>> {
+        let mut request = req(
             "POST",
-            &format!("/en/email-change/confirm/{token}"),
+            &format!("/{mode}/email-change/{action}/{token}"),
             &cookie,
             &format!("_csrf={csrf}"),
-        )?)
-        .await?;
+        )?;
+        request
+            .headers_mut()
+            .insert(header::ORIGIN, header::HeaderValue::from_static(origin));
+        Ok(request)
+    };
+    let response = app.clone().oneshot(token_action("confirm", token)?).await?;
     assert_eq!(response.status(), StatusCode::FOUND);
-    assert_eq!(response.headers()[header::LOCATION], "/en/login");
-    let email: String = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1")
-        .bind(account)
-        .fetch_one(&db.pool)
-        .await?;
-    assert_eq!(email, "new@example.invalid");
+    assert_eq!(
+        response.headers()[header::LOCATION].to_str()?,
+        format!("/{mode}/login")
+    );
+    let email = || {
+        sqlx::query_scalar::<_, String>("SELECT email FROM accounts WHERE id=$1")
+            .bind(account)
+            .fetch_one(&db.pool)
+    };
+    assert_eq!(email().await?, "new@example.invalid");
+    let mail: String = sqlx::query_scalar(
+        "SELECT body FROM account_email_change_mail WHERE recipient='old@example.invalid'",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(mail.contains("\n\nhttps://staff.example.test/email-change/revert/"));
+    let token = mail.rsplit('/').next().ok_or("missing revert token")?;
+    let response = app.clone().oneshot(token_action("revert", token)?).await?;
+    assert_eq!(
+        response.headers()[header::LOCATION].to_str()?,
+        format!("/{mode}/login")
+    );
+    assert_eq!(email().await?, "old@example.invalid");
+    let response = app.oneshot(token_action("revert", token)?).await?;
+    assert_eq!(
+        response.headers()[header::LOCATION].to_str()?,
+        format!("/{mode}/email-change/revert/{token}")
+    );
     db.close().await
 }
 

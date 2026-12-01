@@ -20,8 +20,7 @@ const FLASH: SessionKey<String> = SessionKey::new("email_change_status");
 pub fn configured_router(pool: PgPool) -> Router {
     let enabled = std::env::var("OTERYN_ACCOUNT_EMAIL_CHANGE").as_deref() == Ok("true");
     let origin = std::env::var("OTERYN_PUBLIC_ORIGIN").unwrap_or_default();
-    let mut sessions = SessionLayer::new(pool.clone());
-    sessions.csrf.trusted_origins = vec![origin.clone()];
+    let sessions = SessionLayer::new(pool.clone());
     let Ok(mfa) = oteryn_identity::mfa::Mfa::configured(pool.clone()) else {
         return Router::new();
     };
@@ -44,10 +43,11 @@ pub fn configured_router(pool: PgPool) -> Router {
 #[derive(Clone, Copy)]
 struct MailDeliveryReady(bool);
 
-fn router(service: Service, sessions: SessionLayer, mail_ready: bool) -> Router {
-    if !service.ready() {
+fn router(service: Service, mut sessions: SessionLayer, mail_ready: bool) -> Router {
+    let Some(origin) = service.public_origin() else {
         return Router::new();
-    }
+    };
+    sessions.csrf.trusted_origins = vec![origin];
     let mut routes = Router::new();
     for prefix in ["", "/pl", "/en"] {
         routes = routes

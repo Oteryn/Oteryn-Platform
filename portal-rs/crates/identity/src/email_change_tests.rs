@@ -60,6 +60,44 @@ async fn tokens(pool: &PgPool) -> Result<(String, String), sqlx::Error> {
     Ok((find("/confirm/"), find("/revert/")))
 }
 #[test]
+fn email_change_origin_serializes_only_https_origins() {
+    for (configured, expected) in [
+        (
+            "https://staff.example.test:443/",
+            "https://staff.example.test",
+        ),
+        (
+            "HTTPS://Staff.Example.test:443",
+            "https://staff.example.test",
+        ),
+        (
+            "https://staff.example.test:8443/",
+            "https://staff.example.test:8443",
+        ),
+        ("https://[0:0:0:0:0:0:0:1]:443/", "https://[::1]"),
+    ] {
+        assert_eq!(canonical_origin(configured).as_deref(), Some(expected));
+    }
+    for invalid in [
+        "http://staff.example.test",
+        "https://",
+        "https://staff.example.test:",
+        "https://staff.example.test:65536",
+        "https://user@staff.example.test",
+        "https://@staff.example.test",
+        "https://staff.example.test//",
+        "https://staff.example.test/. ",
+        "https://staff.example.test/a/..",
+        "https://staff.example.test/?query",
+        "https://staff.example.test/#fragment",
+        "https://staff.example.test\\evil.test",
+        "https://staff.example.test\t",
+    ] {
+        assert_eq!(canonical_origin(invalid), None, "{invalid:?}");
+    }
+}
+
+#[test]
 fn validation_and_translations() {
     assert!(input(false, false).valid());
     let mut r = input(false, false);
@@ -717,6 +755,129 @@ async fn email_change_mail_quarantines_invalid_links_and_retries_other_origins()
     worker.tick().await?;
     assert_eq!(sender.0.load(Ordering::Relaxed), 0);
     assert_eq!(state().await?, first);
+    db.close().await
+}
+
+#[tokio::test]
+async fn worker_delivers_older_mail_after_equivalent_origin_restart() -> TestResult {
+    use oteryn_db::outbox::Cleanup;
+
+    #[derive(Debug, Default)]
+    struct RecordingSender(std::sync::Mutex<Vec<(Uuid, String)>>);
+    impl oteryn_notify::EmailSender for RecordingSender {
+        fn send<'a>(
+            &'a self,
+            email: &'a oteryn_notify::Email,
+        ) -> oteryn_notify::NotifyFuture<'a, ()> {
+            Box::pin(async move {
+                self.0.lock().unwrap().push((email.id, email.text.clone()));
+                Ok(())
+            })
+        }
+    }
+
+    let (db, service, account) = setup().await?.ok_or("PostgreSQL required")?;
+    assert_eq!(
+        service.request(account, input(true, false)).await?,
+        Outcome::Requested
+    );
+    // Older staff notices have a different link shape from the token mail.
+    sqlx::query(
+        "WITH owners AS (
+            INSERT INTO accounts(email,password_hash,status,locale)
+            SELECT lang || '@example.invalid','!fixture','active',lang
+            FROM (VALUES ('en'),('pl')) AS langs(lang) RETURNING id,email,locale
+         ), changes AS (
+            INSERT INTO account_email_changes(account_id,kind,old_email,new_email,
+                confirmation_hash,revert_hash,immediate,apply_after,expires_at,revert_until,initiated_by_staff)
+            SELECT id,'primary',email,'next-' || email,sha256(convert_to(email,'UTF8')),
+                sha256(convert_to('revert-' || email,'UTF8')),false,
+                now()+interval '1 day',now()+interval '2 days',now()+interval '30 days',true
+            FROM owners RETURNING account_id,id,old_email
+         )
+         INSERT INTO account_email_change_mail(change_id,recipient,subject,body)
+         SELECT changes.id,old_email,'Fixture',
+                E'Owner notice\n\nhttps://portal.example.invalid/' || owners.locale || '/account/security/email'
+         FROM changes JOIN owners ON owners.id=changes.account_id",
+    )
+    .execute(&db.pool)
+    .await?;
+    let queued: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT id,body FROM account_email_change_mail ORDER BY id")
+            .fetch_all(&db.pool)
+            .await?;
+    assert_eq!(queued.len(), 4);
+    let sender = Arc::new(RecordingSender::default());
+    let worker = |origin: &str| Worker {
+        service: Service {
+            origin: origin.into(),
+            ..service.clone()
+        },
+        sender: sender.clone(),
+    };
+    // A genuinely different origin must leave the links queued for retry.
+    worker("https://portal.example.invalid:8443")
+        .clean()
+        .await?;
+    assert!(sender.0.lock().unwrap().is_empty());
+    let deferred: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id,body FROM account_email_change_mail
+         WHERE delivered_at IS NULL AND delivery_attempts=1 AND next_attempt_at>now()
+         ORDER BY id",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(deferred, queued);
+    sqlx::query("UPDATE account_email_change_mail SET next_attempt_at=now()")
+        .execute(&db.pool)
+        .await?;
+
+    // Separate worker instances read the same pre-rollout rows from PostgreSQL.
+    // Test the no-slash spelling too, so a fix limited to readiness fails here.
+    worker("https://PORTAL.example.invalid:443").clean().await?;
+    let delivered: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM account_email_change_mail WHERE delivered_at IS NOT NULL AND body=''",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(delivered, 4);
+    worker("https://portal.example.invalid:443/")
+        .clean()
+        .await?;
+    // A later tick must not resend or rewrite the original URLs.
+    let mut sent = sender.0.lock().unwrap().clone();
+    sent.sort_by_key(|(id, _)| *id);
+    assert_eq!(sent, queued);
+
+    // The owner export exposes delivery metadata for their two messages.
+    let session = "a".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,
+                                  idle_expires_at,absolute_expires_at,sudo_until)
+         VALUES(sha256($1::bytea),$2,repeat('b',64),'fixture',
+                now()+interval '1 hour',now()+interval '1 hour',now()+interval '5 minutes')",
+    )
+    .bind(session.as_bytes())
+    .bind(account)
+    .execute(&db.pool)
+    .await?;
+    let export = crate::export::stream_download(
+        &db.pool,
+        &crate::export::ExportConfig { enabled: true },
+        &session,
+    )
+    .await
+    .map_err(|status| format!("owner export returned {status}"))?;
+    let bytes = axum::body::to_bytes(export, 1024 * 1024).await?;
+    let document: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let messages = document["account_email_change_mail"]
+        .as_array()
+        .ok_or("missing mail export metadata")?;
+    assert_eq!(messages.len(), 2);
+    for message in messages {
+        assert!(message["delivered_at"].is_string());
+        assert!(message.get("body").is_none());
+    }
     db.close().await
 }
 
