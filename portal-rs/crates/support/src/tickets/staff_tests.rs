@@ -152,6 +152,8 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
             (report, owner, sanction),
         )
         .await?;
+        check_stored_platform_sanction_links(&pool, &lookup, &cookie, &csrf, owner, sanction)
+            .await?;
         pool.close().await;
         sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&root)
@@ -1080,6 +1082,199 @@ async fn check_report_sanction_links(
         let page = String::from_utf8(to_bytes(response.into_body(), 512 * 1024).await?.to_vec())?;
         assert!(page.contains(&format!("<code>{id}</code>")));
     }
+    Ok(())
+}
+
+async fn check_stored_platform_sanction_links(
+    pool: &PgPool,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    cookie: &str,
+    csrf: &str,
+    owner: Uuid,
+    legacy: Uuid,
+) -> TestResult {
+    // Use the sanctions row shape persisted by production character enforcement.
+    let character = Uuid::now_v7();
+    let mute: Uuid = sqlx::query_scalar(
+        "INSERT INTO sanctions(account_id,category,status,public_reason,effective_at,expires_at,
+                              created_by,enforcement_profile,enforcement_character_id)
+         SELECT account_id,'restriction','active','Existing mute',effective_at,expires_at,
+                created_by,'MUTE',$2 FROM sanctions WHERE id=$1 RETURNING id",
+    )
+    .bind(legacy)
+    .bind(character)
+    .fetch_one(pool)
+    .await?;
+    let local_decision: Uuid = sqlx::query_scalar(
+        "INSERT INTO support_enforcement_decisions
+             (id,account_id,character_id,profile,revision,local_only,revoked,
+              effective_at_ms,expires_at_ms,policy_revision,reason_code,public_reason)
+         VALUES($1,$2,$3,'MUTE',1,true,false,1794000000000,1894000000000,1,7,'Local decision')
+         RETURNING id",
+    )
+    .bind(Uuid::now_v7())
+    .bind(owner)
+    .bind(character)
+    .fetch_one(pool)
+    .await?;
+    let game_writes = || {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT (SELECT count(*) FROM support_enforcement_commands),
+                    (SELECT count(*) FROM support_sanction_export_revisions)",
+        )
+        .fetch_one(pool)
+    };
+    let game_before = game_writes().await?;
+    let owner_ui = crate::reports::configured_router(pool.clone());
+    let owner_bearer = oteryn_identity::mfa::random_token()?;
+    let owner_cookie = format!("__Host-oteryn_session={owner_bearer}");
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token)
+         VALUES($1,$2,now()+interval '1 hour',now()+interval '1 hour','fixture',$3)",
+    )
+    .bind(oteryn_identity::mfa::digest(&owner_bearer))
+    .bind(owner)
+    .bind(csrf)
+    .execute(pool)
+    .await?;
+
+    for (mode, profiles) in [
+        ("on", Some(r#"["MUTE"]"#)),
+        ("off", None),
+        ("JAIL only", Some(r#"["JAIL"]"#)),
+    ] {
+        let app = configured_staff_router_from(pool.clone(), &|key| match key {
+            "PORTAL_GAME_ENFORCEMENT_ENABLED" => profiles.map(|_| "true".into()),
+            "PORTAL_GAME_ENFORCEMENT_PROFILES" => profiles.map(str::to_owned),
+            _ => lookup(key),
+        })
+        .map_err(|error| error.to_string())?;
+        for (lang, staff_status, owner_status) in [
+            ("pl", "Podjęto działania", "Podjęto działanie"),
+            ("en", "Action taken", "Action taken"),
+        ] {
+            sqlx::query("UPDATE accounts SET locale=$2 WHERE id=$1")
+                .bind(owner)
+                .bind(lang)
+                .execute(pool)
+                .await?;
+            for (id, links) in [
+                (mute, (Some(mute), None)),
+                (local_decision, (None, Some(local_decision))),
+            ] {
+                let report: Uuid = sqlx::query_scalar(
+                    "INSERT INTO player_reports(reporter_account_id,request_key,report_type,category,
+                                                target_reference,verified_target_account_id)
+                     VALUES($1,$2,'player','conduct','Stored sanction report',$1) RETURNING id",
+                )
+                .bind(owner)
+                .bind(Uuid::now_v7())
+                .fetch_one(pool)
+                .await?;
+                let path = format!("/admin/moderation/reports/{report}");
+                let outcome = format!("Reviewed-{report}");
+                let post = |sanction: Uuid, token: &str| {
+                    Request::post(&path)
+                        .header("host", "staff.test")
+                        .header("cookie", cookie)
+                        .header("accept-language", lang)
+                        .header("origin", "https://staff.test")
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(Body::from(format!(
+                            "_csrf={token}&action=link_sanction&sanction={sanction}&lock_version=1&reason=Reviewed+decision&public_outcome={outcome}"
+                        )))
+                };
+                for (request, expected) in [
+                    (post(id, "wrong")?, StatusCode::FORBIDDEN),
+                    (post(Uuid::now_v7(), csrf)?, StatusCode::NOT_FOUND),
+                    (post(id, csrf)?, StatusCode::SEE_OTHER),
+                    (post(id, csrf)?, StatusCode::CONFLICT),
+                ] {
+                    assert_eq!(
+                        app.clone().oneshot(request).await?.status(),
+                        expected,
+                        "{mode}, {lang}, sanction {id}"
+                    );
+                }
+
+                let stored: (String, i64, Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+                    "SELECT status,lock_version,sanction_id,enforcement_decision_id
+                     FROM player_reports WHERE id=$1",
+                )
+                .bind(report)
+                .fetch_one(pool)
+                .await?;
+                assert_eq!(stored, ("actioned".into(), 2, links.0, links.1));
+                let audits: Vec<serde_json::Value> = sqlx::query_scalar(
+                    "SELECT after->'sanction_id' FROM audit_log
+                     WHERE target=$1 AND action='support.report_sanction_linked'",
+                )
+                .bind(report.to_string())
+                .fetch_all(pool)
+                .await?;
+                assert_eq!(audits, [serde_json::json!(id)]);
+                let notices: Vec<(String, String)> = sqlx::query_as(
+                    "SELECT 'portal' AS channel,body FROM notifications WHERE account_id=$1 AND body LIKE $2
+                     UNION ALL
+                     SELECT 'email',text_body FROM email_outbox WHERE account_id=$1 AND text_body LIKE $2
+                     ORDER BY channel",
+                )
+                .bind(owner)
+                .bind(format!("%{outcome}%"))
+                .fetch_all(pool)
+                .await?;
+                assert_eq!(
+                    notices
+                        .iter()
+                        .map(|(channel, _)| channel)
+                        .collect::<Vec<_>>(),
+                    ["email", "portal"],
+                );
+                assert!(notices.iter().all(|(_, body)| body.contains(owner_status)));
+
+                let owner_list = format!("/{lang}/support/reports");
+                let owner_detail = format!("{owner_list}/{report}");
+                for (router, uri, session, expected) in [
+                    (&app, "/admin/moderation/reports", cookie, path.clone()),
+                    (&app, &path, cookie, format!("<code>{id}</code>")),
+                    (
+                        &owner_ui,
+                        &owner_list,
+                        owner_cookie.as_str(),
+                        owner_detail.clone(),
+                    ),
+                    (&owner_ui, &owner_detail, owner_cookie.as_str(), outcome),
+                ] {
+                    let response = router
+                        .clone()
+                        .oneshot(
+                            Request::get(uri)
+                                .header("host", "staff.test")
+                                .header("cookie", session)
+                                .header("accept-language", lang)
+                                .body(Body::empty())?,
+                        )
+                        .await?;
+                    assert_eq!(response.status(), StatusCode::OK);
+                    let page = String::from_utf8(
+                        to_bytes(response.into_body(), 512 * 1024).await?.to_vec(),
+                    )?;
+                    assert!(page.contains(&expected), "{uri}");
+                    if uri == path {
+                        assert!(page.contains(staff_status));
+                    }
+                    if uri.starts_with(&owner_list) {
+                        assert!(page.contains(owner_status));
+                        assert!(!page.contains(&id.to_string()));
+                    }
+                    if uri == owner_detail {
+                        assert!(page.contains(&format!("href=\"/{lang}/account/sanctions\"")));
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(game_writes().await?, game_before);
     Ok(())
 }
 

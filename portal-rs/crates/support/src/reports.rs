@@ -366,7 +366,7 @@ mod tests;
 #[derive(sqlx::FromRow)]
 pub(crate) struct ReportSanction {
     pub(crate) account_id: Uuid,
-    profile: Option<String>,
+    required_game_profile: Option<String>,
     pending: bool,
     typed: bool,
 }
@@ -423,11 +423,13 @@ impl Reports {
         db: &mut PgConnection,
         id: Uuid,
     ) -> Result<ReportSanction, StaffError> {
+        // Only Game-backed typed decisions require an enabled Game profile to link.
         let mut matches: Vec<ReportSanction> = sqlx::query_as(
-            "SELECT account_id, enforcement_profile AS profile, status='pending' AS pending, false AS typed
+            "SELECT account_id, NULL::text AS required_game_profile, status='pending' AS pending, false AS typed
              FROM sanctions WHERE id=$1
              UNION ALL
-             SELECT account_id, profile, false, true FROM support_enforcement_decisions WHERE id=$1",
+             SELECT account_id, CASE WHEN NOT local_only THEN profile END, false, true
+             FROM support_enforcement_decisions WHERE id=$1",
         )
         .bind(id)
         .fetch_all(db)
@@ -437,7 +439,7 @@ impl Reports {
         if !matches.is_empty() {
             return Err(StaffError::Conflict);
         }
-        if let Some(profile) = sanction.profile.as_deref()
+        if let Some(profile) = sanction.required_game_profile.as_deref()
             && !Profile::parse(profile)
                 .is_some_and(|profile| self.enforcement_profiles.enabled(profile))
         {
