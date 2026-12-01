@@ -37,7 +37,8 @@ pub(crate) fn configured_router_from(
         players: lookup("OTERYN_ADMIN_PLAYERS").is_some_and(|v| v == "true"),
         characters: lookup("OTERYN_ADMIN_PLAYER_CHARACTERS").is_some_and(|v| v == "true"),
         game_revocation_export: Settings::from_lookup(lookup).enabled,
-        coin_holds: oteryn_payments::coin::CoinSettings::from_lookup(lookup).enabled,
+        coin_holds: oteryn_payments::coin::CoinSettings::from_lookup(lookup).enabled
+            || oteryn_payments::stripe::StripeProvider::configured(pool.clone(), lookup).is_some(),
     };
     if !flags.players {
         return Ok(Router::new());

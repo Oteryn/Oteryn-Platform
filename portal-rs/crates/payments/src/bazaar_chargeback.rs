@@ -189,8 +189,38 @@ impl CoinPurchases {
         self
     }
 
-    pub(crate) fn refunds_enabled(&self) -> bool {
-        self.refunds.is_some()
+    pub(crate) fn refund_checkout_scope(&self) -> Option<(&'static str, &str)> {
+        self.refunds
+            .as_ref()
+            .map(|dispatch| dispatch.checkout_scope())
+    }
+
+    pub(crate) async fn offers_refund(
+        &self,
+        payer: Uuid,
+        order: &crate::coin::CoinOrder,
+    ) -> Result<bool, sqlx::Error> {
+        let Some((provider, environment)) = self.refund_checkout_scope() else {
+            return Ok(false);
+        };
+        if order.state != OrderState::Paid
+            || order.code != OrderState::Paid.code()
+            || order.review_required
+        {
+            return Ok(false);
+        }
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM coin_purchase_orders o
+                JOIN payment_intents p ON p.id=o.payment_intent_id AND p.account_id=o.payer_account_id
+                WHERE o.id=$1 AND o.payer_account_id=$2 AND o.environment=$3
+                  AND p.provider=$4 AND p.state='succeeded')",
+        )
+        .bind(order.order_id)
+        .bind(payer)
+        .bind(environment)
+        .bind(provider)
+        .fetch_one(&self.pool)
+        .await
     }
 
     pub async fn refund_order(
@@ -518,7 +548,10 @@ impl CoinPurchases {
         .execute(&mut **tx)
         .await?;
 
-        if !before_credit && matches!(phase, CapturePhase::Refund | CapturePhase::Lost(..)) {
+        let fenced_before_credit = before_credit && covered == order.minor_units;
+        if (!before_credit || fenced_before_credit)
+            && matches!(phase, CapturePhase::Refund | CapturePhase::Lost(..))
+        {
             let target = if disputed > 0 || order.intent_state == "chargeback" {
                 OrderState::Chargeback
             } else {
@@ -529,7 +562,8 @@ impl CoinPurchases {
             } else {
                 order.state.as_str()
             };
-            let review = recovered.payer_short(delta) || recovered.seller_debt;
+            let review =
+                fenced_before_credit || recovered.payer_short(delta) || recovered.seller_debt;
             sqlx::query(
                 "INSERT INTO payment_events(id,provider,provider_event_id,intent_id,state)
                  VALUES($1,$2,$3,$4,$5)",
@@ -559,13 +593,14 @@ impl CoinPurchases {
             };
             sqlx::query(
                 "UPDATE coin_purchase_orders SET state=$2,revision=revision+1,
-                        code=CASE WHEN review_required THEN code ELSE COALESCE($3,code) END,
+                        code=CASE WHEN review_required AND NOT $5 THEN code ELSE COALESCE($3,code) END,
                         review_required=review_required OR $4,updated_at=now() WHERE id=$1",
             )
             .bind(order.id)
             .bind(state)
             .bind(code)
             .bind(review)
+            .bind(fenced_before_credit)
             .execute(&mut **tx)
             .await?;
         }

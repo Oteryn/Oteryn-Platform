@@ -1205,6 +1205,10 @@ impl CoinPurchases {
         Ok(self.find_order(payer, order).await?.order)
     }
 
+    pub fn browser_checkout_enabled(&self) -> bool {
+        self.settings.enabled && self.sandbox_enabled() && !self.browser_packages().is_empty()
+    }
+
     pub(crate) fn sandbox_enabled(&self) -> bool {
         self.provider.sandbox()
     }
@@ -2006,7 +2010,7 @@ pub async fn purchase_hold(
     account: Uuid,
 ) -> Result<Option<PurchaseHold>, sqlx::Error> {
     let row: Option<(Uuid, Uuid, String, i64)> = sqlx::query_as(
-        "SELECT h.hold_id,h.order_id,h.reason,COALESCE((SELECT GREATEST(d.owed,0) FROM coin_outstanding_debts d WHERE d.order_id=h.order_id),0) \
+        "SELECT h.hold_id,h.order_id,h.reason,COALESCE((SELECT SUM(d.owed)::bigint FROM coin_outstanding_debts d WHERE d.order_id=h.order_id AND d.account_id=h.account_id AND d.owed>0),0) \
          FROM coin_purchase_holds h WHERE h.account_id=$1",
     )
     .bind(account)
@@ -2035,11 +2039,16 @@ pub async fn release_purchase_hold_in(
     hold: Uuid,
     reason: &str,
 ) -> Result<Option<PurchaseHold>, sqlx::Error> {
+    // Serialize the receipt snapshot with repayments on the payer's wallet.
+    sqlx::query("SELECT account_id FROM wallet_accounts WHERE account_id=$1 FOR UPDATE")
+        .bind(account)
+        .execute(&mut *connection)
+        .await?;
     let row: Option<(Uuid, Uuid, String, i64)> = sqlx::query_as(
         "WITH released AS (DELETE FROM coin_purchase_holds WHERE account_id=$1 AND hold_id=$5 RETURNING account_id,order_id,reason,created_at,hold_id) \
          INSERT INTO coin_purchase_hold_releases (id,account_id,order_id,reason,held_at,released_by,release_reason,debt_coins,hold_id) \
          SELECT $2,h.account_id,h.order_id,h.reason,h.created_at,$3,$4, \
-         COALESCE((SELECT GREATEST(d.owed,0) FROM coin_outstanding_debts d WHERE d.order_id=h.order_id),0) \
+         COALESCE((SELECT SUM(d.owed)::bigint FROM coin_outstanding_debts d WHERE d.order_id=h.order_id AND d.account_id=h.account_id AND d.owed>0),0) \
           ,h.hold_id FROM released h RETURNING hold_id,order_id,reason,debt_coins",
     )
     .bind(account)

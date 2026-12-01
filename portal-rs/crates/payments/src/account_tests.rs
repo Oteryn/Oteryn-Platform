@@ -124,6 +124,7 @@ async fn database() -> Result<Option<Database>, Box<dyn std::error::Error>> {
         include_str!("../../../migrations/20261105220215_t16_oauth.sql"),
         include_str!("../../../migrations/20261112100005_coin_native_orders.sql"),
         include_str!("../../../migrations/20261112100010_coin_native_reversals.sql"),
+        include_str!("../../../migrations/20261128124000_gap_store_5_coin_order_review.sql"),
         include_str!("../../../migrations/20261130160000_order_expiry.sql"),
         include_str!("../../../migrations/20261105160000_t27_premium_ledger.sql"),
         include_str!("../../../migrations/20261105151420_t26_wallet.sql"),
@@ -646,5 +647,135 @@ async fn cancelled_coin_order_is_labelled_in_payment_history() -> TestResult {
     assert_eq!(response.status(), StatusCode::OK);
     let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
     assert!(html.contains("Cancelled after 24 hours without payment"));
+    pool.finish().await
+}
+
+#[tokio::test]
+async fn postgres_history_and_checkout_offer_refunds_only_from_the_matching_service() -> TestResult
+{
+    use crate::coin::{CoinSettings, checkout_path};
+
+    let pool = database()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL must be set")?;
+    let payer = Uuid::now_v7();
+    let payer_cookie = cookie(&pool, payer).await?;
+    let other_cookie = cookie(&pool, Uuid::now_v7()).await?;
+    let mut orders = Vec::new();
+    for (provider, environment) in [
+        ("test", "testing"),
+        ("test", "preprod"),
+        ("stripe", "stripe:testing"),
+    ] {
+        let (order, receipt): (Uuid, Uuid) = sqlx::query_as(
+            "WITH intent AS (
+                INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+                VALUES(uuidv7(),$1,$2,uuidv7()::text,499,'PLN','succeeded') RETURNING id
+             ), receipt AS (
+                INSERT INTO invoices(id,intent_id,account_id,amount,currency)
+                SELECT uuidv7(),id,$1,499,'PLN' FROM intent RETURNING id,intent_id
+             ), quote AS (
+                INSERT INTO coin_purchase_quotes(id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at)
+                VALUES(uuidv7(),$1,uuidv7(),100,499,'PLN',2,$3,now()-interval '10 days')
+                RETURNING id,package_id
+             )
+             INSERT INTO coin_purchase_orders(id,payer_account_id,request_id,quote_id,package_id,coins,minor_units,
+                 currency,exponent,environment,payment_intent_id,state,receipt_id,code)
+             SELECT uuidv7(),$1,uuidv7(),quote.id,quote.package_id,100,499,'PLN',2,$3,
+                  receipt.intent_id,'paid',receipt.id,'COIN_ORDER_PAID'
+             FROM quote CROSS JOIN receipt RETURNING id,receipt_id",
+        ).bind(payer).bind(provider).bind(environment).fetch_one(&*pool).await?;
+        orders.push((order, receipt));
+    }
+    let provider = crate::TestProvider::new(&[1; 32])?;
+    let new_service = || {
+        CoinPurchases::new(
+            pool.pool.clone(),
+            CoinSettings {
+                enabled: true,
+                environment: "testing".into(),
+                packages: vec![crate::coin::PackageDef {
+                    id: Uuid::now_v7(),
+                    title: "Fixture".into(),
+                    valid_for_seconds: 60,
+                    coins: 100,
+                    price: crate::coin::Price {
+                        minor_units: 499,
+                        currency: "PLN".into(),
+                        exponent: 2,
+                    },
+                }],
+                ..Default::default()
+            },
+            provider.clone(),
+            Arc::new(crate::coin_store::TestCoinHost(pool.pool.clone())),
+        )
+    };
+    let service = Arc::new(new_service().with_test_refunds("testing"));
+    let flags = Flags {
+        panel_premium_payments: true,
+    };
+    let fetch = |app: Router, path: String, cookie: String| async move {
+        let response = app
+            .oneshot(
+                Request::get(path)
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        let status = response.status();
+        let html = String::from_utf8(to_bytes(response.into_body(), 65_536).await?.to_vec())?;
+        Ok::<_, Box<dyn std::error::Error>>((status, html))
+    };
+
+    for (availability, refunds) in [
+        (None, false),
+        (Some(Arc::new(new_service())), false),
+        (Some(service), true),
+    ] {
+        let app = router_with_checkout(pool.pool.clone(), flags, availability.clone()).merge(
+            crate::coin_http::router(pool.pool.clone(), availability.clone()),
+        );
+        for lang in ["pl", "en"] {
+            let history = format!("/{lang}/panel/payments");
+            let (status, html) = fetch(app.clone(), history.clone(), payer_cookie.clone()).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                html.contains(&format!("/{lang}/panel/payments/coin-checkout")),
+                availability.is_some()
+            );
+            let (_, other) = fetch(app.clone(), history, other_cookie.clone()).await?;
+            for (index, (order, receipt)) in orders.iter().enumerate() {
+                let path = format!("{}?lang={lang}", checkout_path(*order));
+                let offered = refunds && index == 0;
+                assert_eq!(html.contains(&path), offered);
+                assert!(!other.contains(&path));
+                let receipt_path = format!("/{lang}/panel/payments/receipts/{receipt}");
+                assert!(html.contains(&receipt_path));
+                let (status, receipt_html) =
+                    fetch(app.clone(), receipt_path, payer_cookie.clone()).await?;
+                assert_eq!(status, StatusCode::OK);
+                assert!(!receipt_html.contains(&path));
+                let (status, checkout) =
+                    fetch(app.clone(), path.clone(), payer_cookie.clone()).await?;
+                assert_eq!(
+                    status,
+                    if availability.is_some() {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                );
+                assert_eq!(checkout.contains("value=\"refund\""), offered);
+                if offered {
+                    assert!(checkout.contains(&format!("<html lang=\"{lang}\">")));
+                    assert_eq!(
+                        fetch(app.clone(), path, other_cookie.clone()).await?.0,
+                        StatusCode::NOT_FOUND
+                    );
+                }
+            }
+        }
+    }
     pool.finish().await
 }

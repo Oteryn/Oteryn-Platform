@@ -226,6 +226,15 @@ impl Dispatch {
         Ok(refund)
     }
 
+    pub(crate) fn checkout_scope(&self) -> (&'static str, &str) {
+        let provider = if self.stripe.is_some() {
+            "stripe"
+        } else {
+            "test"
+        };
+        (provider, &self.environment)
+    }
+
     async fn prepare_in(
         &self,
         tx: &mut PgConnection,
@@ -234,11 +243,7 @@ impl Dispatch {
         coins: Option<i64>,
         payer: Option<Uuid>,
     ) -> Result<Refund, Refusal> {
-        let provider = if self.stripe.is_some() {
-            "stripe"
-        } else {
-            "test"
-        };
+        let (provider, environment) = self.checkout_scope();
         let (state, account, captured_minor, captured_currency): (String, Uuid, i64, String) =
             sqlx::query_as(
                 "SELECT state,account_id,amount,currency FROM payment_intents
@@ -255,7 +260,7 @@ impl Dispatch {
              FROM coin_purchase_orders WHERE payment_intent_id=$1 AND environment=$2 FOR UPDATE",
         )
         .bind(intent)
-        .bind(&self.environment)
+        .bind(environment)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Refusal::UnavailablePurchase)?;

@@ -203,8 +203,24 @@ async fn postgres_owner_export_and_refusals() -> TestResult {
                  WHERE a.email='other@example.invalid'")
         .bind(ticket).execute(&pool).await?;
     sqlx::query("INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
-                 VALUES(uuidv7(),$1,'fixture','owner payment reference',123,'EUR','succeeded')")
+                 VALUES(uuidv7(),$1,'fixture','owner payment reference',123,'EUR','chargeback')")
         .bind(id).execute(&pool).await?;
+    oteryn_db::test_support::coin_chargeback_hold(&pool, id).await?;
+    sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES ($1) ON CONFLICT DO NOTHING")
+        .bind(id)
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO stripe_events(event_id,body_sha256,outcome)
+                 VALUES ('evt_export_increment',decode(repeat('00',32),'hex'),'applied')",
+    )
+    .execute(&pool)
+    .await?;
+    let (order, increment): (Uuid, Uuid) = sqlx::query_as(
+        "INSERT INTO coin_capture_reversals (id,order_id,event_id,payer,phase,minor_units,coins,allocated,debited,dispute_debit_proven)
+         SELECT uuidv7(),order_id,'evt_export_increment',account_id,'refund',25,3,0,0,false
+         FROM coin_purchase_holds WHERE account_id=$1 RETURNING order_id,id",
+    ).bind(id).fetch_one(&pool).await?;
     let config = ExportConfig { enabled: true };
     assert_eq!(confirmation_access(&pool, &config, &token).await, Ok(true));
     assert_eq!(
@@ -252,6 +268,15 @@ async fn postgres_owner_export_and_refusals() -> TestResult {
     assert_eq!(data["ticket_messages"].as_array().map(Vec::len), Some(1));
     assert_eq!(data["ticket_messages"][0]["body"], "visible staff reply");
     assert_eq!(data["payment_intents"][0]["amount"], 123);
+    assert_eq!(data["payment_intents"][0]["state"], "chargeback");
+    let debt = data["coin_outstanding_debts"]
+        .as_array()
+        .ok_or("missing debts")?
+        .iter()
+        .find(|debt| debt["reversal_id"] == increment.to_string())
+        .ok_or("missing incremental debt")?;
+    assert_eq!(debt["order_id"], order.to_string());
+    assert_eq!(debt["owed"], 3);
 
     use tower::ServiceExt;
     for (locale, password_confirmation) in [("pl", true), ("en", false)] {

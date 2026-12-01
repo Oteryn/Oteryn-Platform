@@ -21,7 +21,8 @@ WITH captures AS NOT MATERIALIZED (
          WHERE r.order_id = c.order_id AND r.phase = 'refund'),
         (SELECT c.minor_units FROM coin_purchase_reversals r
          WHERE r.order_id = c.order_id AND r.kind = 'refund'
-           AND r.provider = 'stripe' AND NOT r.partial),
+           AND r.provider = 'stripe' AND NOT r.partial
+           AND NOT EXISTS (SELECT FROM coin_capture_reversals j WHERE j.id = r.id)),
         (SELECT max((a.after->'amount'->>'minor_units')::bigint
                      + COALESCE((a.after->>'prior_capture_refunded_minor')::bigint, 0))
          FROM audit_log a JOIN wallet_operations w ON w.id = a.request_id
@@ -55,7 +56,7 @@ SELECT 'dispute', d.dispute_id, d.minor_units, d.currency, d.capture_id, d.statu
             WHERE r.order_id = d.order_id AND r.dispute_id = d.dispute_id AND r.phase = 'lost'),
            (SELECT d.minor_units FROM coin_purchase_reversals r
             WHERE r.order_id = d.order_id AND r.kind = 'chargeback'
-              AND r.provider = 'stripe' AND NOT r.partial)
+              AND r.provider = 'stripe' AND NOT r.partial
+              AND NOT EXISTS (SELECT FROM coin_capture_reversals j WHERE j.id = r.id))
        ) END
 FROM disputes d
-LIMIT $8

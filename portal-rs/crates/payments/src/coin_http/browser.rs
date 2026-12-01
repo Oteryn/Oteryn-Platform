@@ -1,14 +1,9 @@
 //! Account-only sandbox checkout. Quotes and orders use the native coin ledger.
 use super::*;
 use crate::account::Locale;
-use crate::coin::{CoinOrder, CoinOrderRequest, CoinPackage, CoinSettings, PackageDef};
+use crate::coin::{CoinOrder, CoinOrderRequest, CoinPackage, PackageDef};
 
 pub(super) const PATH: &str = "/{lang}/panel/payments/coin-checkout";
-
-pub(crate) fn enabled() -> bool {
-    let settings = CoinSettings::from_lookup(|key| std::env::var(key).ok());
-    settings.enabled && !settings.packages.is_empty()
-}
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]

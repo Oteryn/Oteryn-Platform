@@ -10,7 +10,7 @@ use axum::Router;
 use oteryn_characters::{lcfa, overview};
 use oteryn_gameauth::oauth;
 use oteryn_payments::{
-    TestProvider,
+    TestProvider, account,
     coin::CoinSettings,
     coin_http,
     coin_store::{
@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::wallet_topup::Policy;
 
-pub fn configured_router(pool: PgPool) -> Router {
+pub fn configured_router(pool: PgPool) -> (Router, bool) {
     let settings = CoinSettings::from_lookup(|key| std::env::var(key).ok());
     let host = Host {
         pool: pool.clone(),
@@ -54,12 +54,24 @@ pub fn configured_router(pool: PgPool) -> Router {
             Arc::new(host),
         ));
         let webhook = provider_webhook::stripe_router(coins.clone(), provider);
-        return coin_http::router(pool, Some(coins)).merge(webhook);
+        return (browser_routes(pool, Some(coins)).merge(webhook), false);
     } else {
         None
     };
     let webhook = provider_webhook::configured_router(pool.clone(), service.clone());
-    coin_http::router(pool, service.map(|(coins, _)| coins)).merge(webhook)
+    let service = service.map(|(coins, _)| coins);
+    let sandbox_checkout = service
+        .as_deref()
+        .is_some_and(|service| service.browser_checkout_enabled());
+    (
+        browser_routes(pool, service).merge(webhook),
+        sandbox_checkout,
+    )
+}
+
+fn browser_routes(pool: PgPool, service: Option<Arc<CoinPurchases>>) -> Router {
+    account::configured_router(pool.clone(), service.clone())
+        .merge(coin_http::router(pool, service))
 }
 
 /// A fresh random signing key; only this process can sign sandbox events.

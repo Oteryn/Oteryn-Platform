@@ -4430,7 +4430,8 @@ async fn reconcile_loads_charged_back_intent() {
 }
 
 fn reconciliation_review_app(h: &Harness) -> axum::Router {
-    router(
+    crate::web::guarded(
+        super::panels::payments::routes(h.pool.clone()),
         h.pool.clone(),
         crate::web::PanelConfig {
             admin_panel: true,
@@ -4438,8 +4439,7 @@ fn reconciliation_review_app(h: &Harness) -> axum::Router {
         },
         Session(h.actor, h.pool.clone()),
         Authority(h.pool.clone()),
-        h.effects(),
-        flags(),
+        crate::rbac::Permission::ReconcilePayments,
     )
 }
 

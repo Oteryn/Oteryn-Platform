@@ -2495,6 +2495,97 @@ async fn postgres_early_partial_stripe_reversals_credit_only_net_principal() -> 
 }
 
 #[tokio::test]
+async fn postgres_precredit_combined_loss_fences_the_intent_in_both_event_orders() -> TestResult {
+    for (refund_first, restore) in [(true, false), (false, false), (false, true)] {
+        let (h, provider) = Harness::qualified_at(
+            Arc::new(QualifiedRemote {
+                sandbox: refund_first,
+                ..Default::default()
+            }),
+            restore.then_some(20261215001279),
+        )
+        .await?;
+        let order = h.new_order().await?;
+        let timestamp = webhook::now()?;
+        h.start(&order).await?;
+        bind_qualified_order(&h, &order, !refund_first).await?;
+        let refund = partial_reversal(&order, "combined_refund", false, timestamp, !refund_first);
+        let mut loss = partial_reversal(&order, "combined_loss", true, timestamp, !refund_first);
+        loss["data"]["object"]["amount"] = json!(374);
+        let mut proven = loss.clone();
+        proven["id"] = json!("evt_combined_proven");
+        proven["data"]["object"]["balance_transactions"] = json!([{
+            "id":"txn_combined", "currency":"pln", "reporting_category":"dispute",
+            "amount":-374, "fee":75, "net":-449
+        }]);
+        h.deliver(
+            if refund_first { &refund } else { &proven },
+            StatusCode::ACCEPTED,
+        )
+        .await?;
+        let mut captured =
+            charge_capture(&order, "combined_capture", timestamp, authenticated_card());
+        captured["livemode"] = json!(!refund_first);
+        h.deliver(&captured, StatusCode::OK).await?;
+        h.run_recovery(&provider).await?;
+
+        let evidence = || async {
+            sqlx::query_as::<_, (String, bool, i64, i64)>(
+                "SELECT p.state,o.receipt_id IS NULL,
+                    (SELECT count(*) FROM coin_capture_reversals r WHERE r.order_id=o.id),
+                    (SELECT count(*) FROM wallet_operations w WHERE w.account_id=o.payer_account_id)
+                 FROM coin_purchase_orders o JOIN payment_intents p ON p.id=o.payment_intent_id
+                 WHERE o.id=$1",
+            )
+            .bind(order.order_id)
+            .fetch_one(&h.pool)
+            .await
+        };
+        assert_eq!(evidence().await?, ("succeeded".into(), true, 1, 0));
+        if refund_first {
+            h.deliver(&loss, StatusCode::ACCEPTED).await?;
+            h.run_recovery(&provider).await?;
+            assert_eq!(evidence().await?, ("succeeded".into(), true, 1, 0));
+            h.deliver(&proven, StatusCode::ACCEPTED).await?;
+            for _ in 0..3 {
+                h.run_recovery(&provider).await?;
+            }
+        } else {
+            h.deliver(&refund, StatusCode::OK).await?;
+        }
+        assert_eq!(evidence().await?, ("chargeback".into(), true, 2, 0));
+        assert_eq!(
+            h.deliver(if refund_first { &proven } else { &refund }, StatusCode::OK)
+                .await?["replay"],
+            true
+        );
+        assert!(matches!(
+            h.coins.reconcile(h.payer, order.request_id).await,
+            Err(CoinError::Conflict)
+        ));
+        assert!(matches!(
+            h.coins.reconcile(Uuid::now_v7(), order.request_id).await,
+            Err(CoinError::NotFound)
+        ));
+        h.assert_state(&order, OrderState::Processing, 0).await?;
+        assert_eq!(evidence().await?, ("chargeback".into(), true, 2, 0));
+        if restore {
+            // Restore the intent projection produced by the old worker, with
+            // its committed journal and no receipt or wallet credit.
+            sqlx::query("UPDATE payment_intents SET state='succeeded' WHERE account_id=$1")
+                .bind(h.payer)
+                .execute(&h.pool)
+                .await?;
+            assert_eq!(evidence().await?, ("succeeded".into(), true, 2, 0));
+            oteryn_db::migrate(&h.pool).await?;
+            assert_eq!(evidence().await?, ("chargeback".into(), true, 2, 0));
+        }
+        h.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn postgres_signed_pending_loss_blocks_premium_time_and_own_use_reservation() -> TestResult {
     use oteryn_store::{catalog, purchase, web::Buy};
     use oteryn_wallet::{AdjustmentKind, Ledger, Refusal, WalletFlags};

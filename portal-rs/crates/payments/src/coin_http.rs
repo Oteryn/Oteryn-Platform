@@ -337,6 +337,10 @@ async fn page(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let sandbox = !stripe && order.sandbox;
+    let refundable = match service.offers_refund(account, &order).await {
+        Ok(refundable) => refundable,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
     CheckoutPage {
         locale,
         browser: sandbox && order.character_id.is_none(),
@@ -347,10 +351,7 @@ async fn page(
         price: order.price.display(),
         state: locale.text(order.display_state()),
         awaiting: sandbox && order.state == OrderState::AwaitingPayment,
-        refundable: service.refunds_enabled()
-            && order.state == OrderState::Paid
-            && order.code == OrderState::Paid.code()
-            && !order.review_required,
+        refundable,
         refund_request: oteryn_core::new_id(),
         sandbox,
     }
