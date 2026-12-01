@@ -23,13 +23,14 @@ struct Page {
     remaining: String,
     lifecycle: &'static str,
     sudo: bool,
+    overview_enabled: bool,
     price: String,
     credit: bool,
     operations: Vec<Operation>,
 }
 impl Page {
     fn overview_enabled(&self) -> bool {
-        oteryn_identity::navigation::overview_enabled()
+        self.overview_enabled
     }
 
     fn t(&self, key: &str) -> String {
@@ -101,6 +102,7 @@ pub async fn show(
         character,
         lang,
         csrf,
+        oteryn_identity::navigation::sudo_enabled(),
     )
     .await
 }
@@ -110,6 +112,7 @@ pub(super) async fn show_with(
     character: &str,
     lang: &str,
     csrf: String,
+    sudo: bool,
 ) -> Response {
     let pool = &services.pool;
     if !services.settings.enabled {
@@ -134,6 +137,16 @@ pub(super) async fn show_with(
         let current = services.latest_game_time(&mut tx).await?;
         let waiting = awaiting_projection(&mut tx, character, state.character_revision).await?;
         let blocked = waiting || has_conflicting_operation(&mut tx, character).await?;
+        let can_mutate = if sudo && services.settings.exchange_ready() && !blocked {
+            let generation: String = sqlx::query_scalar(
+                "SELECT recovery_generation::text FROM bazaar_game_issuer WHERE singleton",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            !has_bazaar_custody(&mut tx, character, &generation).await?
+        } else {
+            false
+        };
         let credit: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM character_service_orders WHERE account_id=$1 AND character_id=$2
                    AND financial_state='RECOVERY_REQUIRED' AND credit_used_by IS NULL)",
@@ -149,7 +162,7 @@ pub(super) async fn show_with(
         let cancel_action = Action::Cancel { deletion_operation_id: deletion_id };
         let rename_action = Action::Rename { requested_name: String::new() };
         let permits = |action: &Action| {
-            !blocked && services.settings.permits(action) && state.permits(action, current).is_ok()
+            can_mutate && services.settings.permits(action) && state.permits(action, current).is_ok()
         };
         let price = services.settings.rename_price.as_ref().filter(|p| p.valid());
         let page = Page {
@@ -176,7 +189,8 @@ pub(super) async fn show_with(
             },
             price: price.map(|p| p.coins.to_string()).unwrap_or_default(),
             credit,
-            sudo: oteryn_identity::navigation::sudo_enabled(),
+            sudo: can_mutate,
+            overview_enabled: oteryn_identity::navigation::overview_enabled(),
         };
         page.render().map_err(|_| Error::Unavailable)
     }
@@ -486,6 +500,13 @@ pub(crate) fn browser_enabled() -> bool {
     std::env::var("OTERYN_CHARACTER_SERVICES_ENABLED").as_deref() == Ok("true")
 }
 
+static EXCHANGE_AUTHORITY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Publish the qualified private listener's command authority at host startup.
+pub fn configure_exchange(authority: Option<String>) {
+    EXCHANGE_AUTHORITY.get_or_init(|| authority.filter(|authority| valid_authority(authority)));
+}
+
 pub fn configured() -> Settings {
     let yes = |key| std::env::var(key).as_deref() == Ok("true");
     // Freshness is explicitly qualified only for testing/preproduction here.
@@ -493,16 +514,19 @@ pub fn configured() -> Settings {
         std::env::var("OTERYN_ENV").as_deref(),
         Ok("testing" | "preprod")
     );
+    let command_authority =
+        std::env::var("OTERYN_CHARACTER_SERVICES_COMMAND_AUTHORITY").unwrap_or_default();
+    let exchange_enabled = yes("OTERYN_CHARACTER_SERVICES_EXCHANGE_ENABLED")
+        && EXCHANGE_AUTHORITY.get().and_then(Option::as_deref) == Some(command_authority.as_str());
     Settings {
         enabled: browser_enabled(),
         schedule_deletion: yes("OTERYN_CHARACTER_SERVICES_SCHEDULE_ENABLED"),
         cancel_deletion: yes("OTERYN_CHARACTER_SERVICES_CANCEL_ENABLED"),
         rename: yes("OTERYN_CHARACTER_SERVICES_RENAME_ENABLED"),
         projection_enabled: yes("OTERYN_CHARACTER_SERVICES_PROJECTION_ENABLED"),
-        exchange_enabled: yes("OTERYN_CHARACTER_SERVICES_EXCHANGE_ENABLED"),
+        exchange_enabled,
         wallet_enabled: yes("OTERYN_WALLET_ENABLED"),
-        command_authority: std::env::var("OTERYN_CHARACTER_SERVICES_COMMAND_AUTHORITY")
-            .unwrap_or_default(),
+        command_authority,
         projection_authority: std::env::var("OTERYN_CHARACTER_SERVICES_PROJECTION_AUTHORITY")
             .unwrap_or_default(),
         clock_uncertainty_seconds: if qualified {
@@ -576,7 +600,7 @@ mod tests {
     #[test]
     fn both_locales_render_accessible_forms_and_unavailable_services() {
         for lang in ["pl", "en"] {
-            let page = Page {
+            let mut page = Page {
                 lang: lang.into(),
                 character: Uuid::now_v7().to_string(),
                 name: "Aldric".into(),
@@ -592,6 +616,7 @@ mod tests {
                 remaining: String::new(),
                 lifecycle: "active",
                 sudo: true,
+                overview_enabled: true,
                 price: "100".into(),
                 credit: false,
                 operations: vec![],
@@ -610,6 +635,8 @@ mod tests {
             assert!(html.contains("id=\"cancellation\""));
             assert!(html.contains("href=\"/account\""));
             assert!(!page.t("unavailable").is_empty());
+            page.overview_enabled = false;
+            assert!(!page.render().unwrap().contains("href=\"/account\""));
         }
     }
 }

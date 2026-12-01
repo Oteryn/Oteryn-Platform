@@ -34,6 +34,9 @@ pub(super) fn mount(app: Router, pool: PgPool) -> Router {
     };
 
     let mut readers = Readers::default();
+    if let Some(outfit) = oteryn_community::families::configured_outfit_link(pool.clone()) {
+        readers.outfit = Some(Arc::new(outfit));
+    }
     if login_visible {
         let logins = logins.clone();
         readers.game_login = Some(Arc::new(move |account| {

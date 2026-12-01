@@ -262,6 +262,8 @@ async fn postgres_overview_success_and_denial() -> Result<(), Box<dyn std::error
     );
     sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,'Aldric','AVAILABLE')")
         .bind(other).bind(character).bind(world).execute(&pool).await?;
+    sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,$2,'1','1',0,$3)")
+        .bind(other).bind(authority).bind(vec![0u8;32]).execute(&pool).await?;
     let ambiguous = load(
         &pool,
         Some(id),
@@ -279,6 +281,51 @@ async fn postgres_overview_success_and_denial() -> Result<(), Box<dyn std::error
     )?;
     assert!(ambiguous.contains("Game connection could not be verified"));
     assert!(!ambiguous.contains("Aldric"));
+    // Old owner rows survive an epoch advance, but their snapshot is outside the verified cut.
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='2',watermark_epoch='2'")
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE account_character_snapshots SET projection_epoch='2' WHERE account_id=$1")
+        .bind(id)
+        .execute(&pool)
+        .await?;
+    let readers = Readers {
+        outfit: Some(Arc::new(move |owner, name| {
+            Box::pin(async move { owner == id && name == "Aldric" })
+        })),
+        ..Default::default()
+    };
+    for (lang, readers) in [("en", Some(&readers)), ("pl", Some(&readers)), ("en", None)] {
+        let response = load(
+            &pool,
+            Some(id),
+            lang,
+            true,
+            settings.clone(),
+            Some(authority),
+            readers,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            axum::body::to_bytes(response.into_body(), 65536)
+                .await?
+                .to_vec(),
+        )?;
+        assert!(html.contains("Aldric"));
+        assert!(html.contains("<dd>412</dd>"));
+        assert_eq!(
+            html.contains(&format!(
+                "href=\"/{lang}/account/characters/Aldric/outfit\""
+            )),
+            readers.is_some()
+        );
+    }
+    assert!(
+        game::profiles(&pool, other, &settings, authority)
+            .await?
+            .is_empty()
+    );
     sqlx::query("DELETE FROM account_characters WHERE account_id=$1")
         .bind(other)
         .execute(&pool)

@@ -22,11 +22,15 @@ use uuid::Uuid;
 type FactReader<T> =
     Arc<dyn Fn(Uuid) -> Pin<Box<dyn Future<Output = Option<T>> + Send>> + Send + Sync>;
 
+type OutfitReader =
+    Arc<dyn Fn(Uuid, String) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
 /// Host-owned, read-only evidence for the authenticated overview account.
 #[derive(Clone, Default)]
 pub struct Readers {
     pub game_login: Option<FactReader<String>>,
     pub premium_days: Option<FactReader<i32>>,
+    pub outfit: Option<OutfitReader>,
 }
 
 impl std::fmt::Debug for Readers {
@@ -357,6 +361,15 @@ async fn load(
                 links.push(Link {
                     url: format!("/{lang}/account/characters/{character}/services"),
                     label: t("character-services"),
+                });
+            }
+            if available
+                && let Some(outfit) = readers.and_then(|readers| readers.outfit.as_ref())
+                && outfit(account, c.name.clone()).await
+            {
+                links.push(Link {
+                    url: format!("/{lang}/account/characters/{name}/outfit"),
+                    label: t("character-outfit"),
                 });
             }
             if items && available {

@@ -440,6 +440,7 @@ async fn world(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
     let region = args.text("region")?.unwrap_or("local");
     bounded("region", region, 96)?;
     let mut tx = pool.begin().await?;
+    lock_directory_publication(&mut tx).await?;
     ensure_world(&mut tx, id, name, region).await?;
     tx.commit().await?;
     let not_stored: Vec<&str> = UNSTORED
@@ -461,6 +462,16 @@ async fn world(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
     Ok(out)
 }
 
+/// Serialize directory writers before any World or channel row is changed.
+pub(crate) async fn lock_directory_publication(
+    conn: &mut sqlx::PgConnection,
+) -> Result<(), SeedError> {
+    sqlx::query("SELECT id FROM client_directory_epoch WHERE id=1 FOR UPDATE")
+        .fetch_one(conn)
+        .await?;
+    Ok(())
+}
+
 /// Upsert one `world_status` row; true when the row was inserted or changed.
 pub(crate) async fn ensure_world(
     tx: &mut sqlx::PgConnection,
@@ -470,6 +481,19 @@ pub(crate) async fn ensure_world(
 ) -> Result<bool, SeedError> {
     bounded("name", name, 96)?;
     display_label("name", name, 96)?;
+    let full: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS(SELECT FROM world_status WHERE id=$1)
+             AND (SELECT count(*) FROM world_status) >= $2",
+    )
+    .bind(id)
+    .bind(i64::from(oteryn_player_api::MAX_DIRECTORY_WORLDS))
+    .fetch_one(&mut *tx)
+    .await?;
+    if full {
+        return Err(SeedError::Conflict(
+            "client directory world limit reached".into(),
+        ));
+    }
     let done = sqlx::query("INSERT INTO world_status (id, name, location) VALUES ($1, $2, $3) ON CONFLICT (id) DO UPDATE SET name=excluded.name, location=excluded.location, updated_at=now() WHERE (world_status.name, world_status.location) IS DISTINCT FROM (excluded.name, excluded.location)")
         .bind(id)
         .bind(name)
@@ -592,6 +616,7 @@ async fn channel_directory(pool: &PgPool, args: &Args<'_>) -> Result<Value, Seed
     let world = route_world_id(args)?;
     let (name, pvp_type, region) = directory_metadata(args)?;
     let mut tx = pool.begin().await?;
+    lock_directory_publication(&mut tx).await?;
     let channel = scope(&mut tx, args, world).await?;
     sqlx::query("SELECT 1 FROM game_channels WHERE world_id=$1 AND channel_id=$2 FOR UPDATE")
         .bind(world)
@@ -618,6 +643,17 @@ pub(crate) async fn write_channel_directory(
     channel: Uuid,
     (name, pvp_type, region): DirectoryMetadata<'_>,
 ) -> Result<(), SeedError> {
+    if name.is_some() {
+        let full: bool = sqlx::query_scalar(
+            "SELECT NOT EXISTS(SELECT FROM game_channels WHERE world_id=$1 AND channel_id=$2 AND directory_name IS NOT NULL)
+                 AND (SELECT count(*) FROM game_channels WHERE world_id=$1 AND directory_name IS NOT NULL) >= $3",
+        ).bind(world).bind(channel).bind(i64::from(oteryn_player_api::MAX_DIRECTORY_CHANNELS)).fetch_one(&mut *tx).await?;
+        if full {
+            return Err(SeedError::Conflict(
+                "client directory channel limit reached".into(),
+            ));
+        }
+    }
     sqlx::query(
         "UPDATE game_channels \
          SET directory_name=$3, directory_pvp_type=$4, directory_region=$5 \

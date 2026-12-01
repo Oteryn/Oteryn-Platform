@@ -47,11 +47,14 @@ impl Settings {
             && self.clock_uncertainty_seconds.is_some()
             && self.freshness_seconds.is_some_and(|v| v > 0 && v <= 30)
     }
+    pub fn exchange_ready(&self) -> bool {
+        self.exchange_enabled && valid_authority(&self.command_authority)
+    }
+
     fn permits(&self, action: &Action) -> bool {
         self.enabled
             && self.projection_ready()
-            && self.exchange_enabled
-            && valid_authority(&self.command_authority)
+            && self.exchange_ready()
             && match action {
                 Action::Schedule => self.schedule_deletion && self.cancel_deletion,
                 Action::Cancel { .. } => self.cancel_deletion,
@@ -435,7 +438,7 @@ async fn has_conflicting_operation(
 }
 
 async fn has_bazaar_custody(
-    tx: &mut Transaction<'_, Postgres>,
+    conn: &mut PgConnection,
     character: Uuid,
     generation: &str,
 ) -> Result<bool, Error> {
@@ -478,7 +481,7 @@ async fn has_bazaar_custody(
     )
     .bind(character)
     .bind(generation)
-    .fetch_one(&mut **tx)
+    .fetch_one(conn)
     .await?)
 }
 
@@ -541,7 +544,7 @@ fn action_json(action: &Action) -> Result<String, Error> {
     };
     Ok(v.to_string())
 }
-pub use browser::{configured, recent};
+pub use browser::{configure_exchange, configured, recent};
 
 pub use transport::router_with_restore;
 

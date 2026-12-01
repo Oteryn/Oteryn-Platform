@@ -1,5 +1,8 @@
 //! Client directory v1. Only explicit public labels and the current owner's roster reach the wire.
-use super::{Api, bearer, failure, no_store, owner_principal, projected_characters, recheck_owner};
+use super::{
+    Api, MAX_DIRECTORY_CHANNELS, MAX_DIRECTORY_WORLDS, bearer, failure, no_store,
+    projected_characters, recheck_owner,
+};
 use axum::{
     Router,
     body::Bytes,
@@ -12,8 +15,6 @@ use oteryn_gameauth::tickets::{Error, Principal};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, types::Json};
 
-const MAX_WORLDS: u16 = 256;
-const MAX_CHANNELS: u16 = 128;
 const MAX_BODY: usize = 1_048_576;
 
 #[derive(Clone)]
@@ -89,7 +90,9 @@ impl Directory {
     async fn response(&self, headers: &HeaderMap) -> Result<Vec<u8>, Error> {
         let owner = if headers.contains_key(header::AUTHORIZATION) {
             let token = bearer(headers)?;
-            Some((token, owner_principal(&self.api, token).await?))
+            let principal = self.api.tickets.account(token).await?;
+            self.api.tickets.directory_budget(token).await?;
+            Some((token, principal))
         } else {
             None
         };
@@ -98,13 +101,13 @@ impl Directory {
             .read_public(principal)
             .await
             .map_err(|_| Error::Unavailable)?;
-        if rows.len() > usize::from(MAX_WORLDS) {
+        if rows.len() > usize::from(MAX_DIRECTORY_WORLDS) {
             return Err(Error::Unavailable);
         }
         let mut worlds = Vec::with_capacity(rows.len());
         for (id, name, Json(channels)) in rows {
             if !display_text(&name, 96)
-                || channels.len() > usize::from(MAX_CHANNELS)
+                || channels.len() > usize::from(MAX_DIRECTORY_CHANNELS)
                 || channels.iter().any(|channel| {
                     !display_text(&channel.name, 96) || !display_text(&channel.region, 32)
                 })
@@ -195,8 +198,8 @@ impl Directory {
              FROM (SELECT id, name FROM world_status ORDER BY id LIMIT $2) w
              ORDER BY w.id",
         )
-        .bind(i64::from(MAX_CHANNELS) + 1)
-        .bind(i64::from(MAX_WORLDS) + 1)
+        .bind(i64::from(MAX_DIRECTORY_CHANNELS) + 1)
+        .bind(i64::from(MAX_DIRECTORY_WORLDS) + 1)
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;

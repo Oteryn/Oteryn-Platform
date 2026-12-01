@@ -8,8 +8,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use oteryn_internal_api::guard::{self, IdentityMap, JsonRule, RoutePolicy};
+use oteryn_internal_api::guard::{self, IdentityMap, JsonRule, PublisherKey, RoutePolicy};
 use std::{
+    collections::HashMap,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -21,10 +22,9 @@ struct Rate {
 #[derive(Debug, Clone)]
 pub(crate) struct HttpState {
     commands: Commands,
-    rate: Arc<Mutex<Rate>>,
 }
 /// Mount only on the private TLS listener. Dedicated identity, body bounds and
-/// one shared request budget apply across all three routes.
+/// independent per-route, per-publisher request budgets apply.
 pub fn router(commands: Commands, identities: Arc<IdentityMap>) -> Router {
     router_with_inner(commands, identities, |route| route)
 }
@@ -35,10 +35,6 @@ pub(crate) fn router_with_inner(
 ) -> Router {
     let state = HttpState {
         commands: commands.clone(),
-        rate: Arc::new(Mutex::new(Rate {
-            window: Instant::now(),
-            used: 0,
-        })),
     };
     let mut router = Router::new();
     for (path, handler, limit) in [
@@ -53,6 +49,10 @@ pub(crate) fn router_with_inner(
             max_json_depth: 4,
             json: JsonRule::Object,
         };
+        let budget = Budget {
+            rates: Default::default(),
+            limit: commands.settings.requests_per_minute,
+        };
         let route = inner(Router::new().route(
             &format!("/internal/v1/game-auth/character-commands/{path}"),
             handler,
@@ -61,7 +61,7 @@ pub(crate) fn router_with_inner(
             policy.clone(),
             guard::check_body,
         ))
-        .route_layer(middleware::from_fn_with_state(state.clone(), rate_limit));
+        .route_layer(middleware::from_fn_with_state(budget, rate_limit));
         router = router.merge(guard::protect_peer(route, identities.clone(), policy));
     }
     router
@@ -79,13 +79,27 @@ async fn no_cache(request: Request, next: Next) -> Response {
     );
     response
 }
-async fn rate_limit(State(state): State<HttpState>, request: Request, next: Next) -> Response {
-    let allowed = if let Ok(mut rate) = state.rate.lock() {
+#[derive(Clone)]
+struct Budget {
+    rates: Arc<Mutex<HashMap<Vec<u8>, Rate>>>,
+    limit: u32,
+}
+async fn rate_limit(State(budget): State<Budget>, request: Request, next: Next) -> Response {
+    let Some(peer) = request.extensions().get::<PublisherKey>() else {
+        return guard::failure(StatusCode::UNAUTHORIZED);
+    };
+    let allowed = if let Ok(mut rates) = budget.rates.lock() {
+        let rate = rates
+            .entry(peer.as_bytes().to_vec())
+            .or_insert_with(|| Rate {
+                window: Instant::now(),
+                used: 0,
+            });
         if rate.window.elapsed() >= Duration::from_secs(60) {
             rate.window = Instant::now();
             rate.used = 0;
         }
-        if rate.used < state.commands.settings.requests_per_minute {
+        if rate.used < budget.limit {
             rate.used += 1;
             true
         } else {

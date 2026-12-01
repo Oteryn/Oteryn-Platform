@@ -59,6 +59,7 @@ impl From<sqlx::Error> for Error {
 pub struct Restore {
     pool: PgPool,
     settings: Arc<Settings>,
+    services_exchange_available: bool,
     store: Option<Arc<dyn StoreReconciliation>>,
     enforcement: Option<EnforcementExchange>,
 }
@@ -113,11 +114,17 @@ impl Restore {
     pub fn new(pool: PgPool, settings: Settings) -> Self {
         Self {
             pool,
+            services_exchange_available: settings.exchange_available,
             settings: Arc::new(settings),
             store: None,
             enforcement: None,
         }
     }
+    pub(crate) fn with_services_exchange(mut self, available: bool) -> Self {
+        self.services_exchange_available = available;
+        self
+    }
+
     pub fn with_store_reconciliation(
         mut self,
         store: Option<Arc<dyn StoreReconciliation>>,

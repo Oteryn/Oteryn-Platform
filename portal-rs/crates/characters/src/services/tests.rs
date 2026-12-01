@@ -349,6 +349,20 @@ async fn postgres_bazaar_lock_committed_while_service_waits_blocks_rename() {
     bazaar.commit().await.unwrap();
     assert!(matches!(issuance.await.unwrap(), Err(Error::Conflict)));
     assert_no_service_issuance(&service, account).await;
+    for lang in ["pl", "en"] {
+        let page = browser::show_with(
+            &service,
+            Some(account),
+            &character.to_string(),
+            lang,
+            "a".repeat(64),
+            true,
+        )
+        .await;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = to_bytes(page.into_body(), 65536).await.unwrap();
+        assert!(!String::from_utf8_lossy(&html).contains("name=\"accepted_price\""));
+    }
 
     let mut bazaar = db.pool.begin().await.unwrap();
     let receipt = format!(
@@ -1465,6 +1479,7 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
             .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test")
             .env("OTERYN_CHARACTER_SERVICES_ENABLED", "true")
             .env("OTERYN_CHARACTER_SERVICES_RENAME_ENABLED", "true")
+            .env("OTERYN_ACCOUNT_CREDENTIALS", "true")
             .env("OTERYN_ACCOUNT_OVERVIEW_ENABLED", "true")
             .env("OTERYN_LCFA_ENABLED", "true")
             .env("OTERYN_LCFA_SOURCE_AUTHORITY", "lcfa")
@@ -1529,6 +1544,7 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
                             &c,
                             "en",
                             session.csrf_token().await.unwrap_or_default(),
+                            true,
                         )
                         .await
                     }
@@ -1678,6 +1694,37 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
             .body(Body::from(fields(&csrf)))
             .unwrap()
     };
+    assert_eq!(
+        public_app
+            .clone()
+            .oneshot(public_post())
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_no_service_issuance(&s, a).await;
+    let history_only = public_app
+        .clone()
+        .oneshot(public_get(&service_path))
+        .await
+        .unwrap();
+    assert_eq!(history_only.status(), StatusCode::OK);
+    let html = to_bytes(history_only.into_body(), 65536).await.unwrap();
+    assert!(!String::from_utf8_lossy(&html).contains("name=\"accepted_price\""));
+    oteryn_web::configure_character_services_exchange(Some(COMMAND_AUTHORITY.into()));
+    let qualified = public_app
+        .clone()
+        .oneshot(public_get(&service_path))
+        .await
+        .unwrap();
+    assert_eq!(qualified.status(), StatusCode::OK);
+    let html = to_bytes(qualified.into_body(), 65536).await.unwrap();
+    assert!(String::from_utf8_lossy(&html).contains("name=\"accepted_price\""));
+    let no_sudo = browser::show_with(&s, Some(a), &character, "en", csrf.clone(), false).await;
+    assert_eq!(no_sudo.status(), StatusCode::OK);
+    let html = to_bytes(no_sudo.into_body(), 65536).await.unwrap();
+    assert!(!String::from_utf8_lossy(&html).contains("name=\"accepted_price\""));
     oteryn_db::test_support::coin_chargeback_hold(&db.pool, a)
         .await
         .unwrap();
@@ -2504,4 +2551,36 @@ async fn saturated_v2_poller_preserves_other_publisher_and_route_budgets() {
         http(app, pending, &listing, 2).await.0,
         StatusCode::UNAUTHORIZED
     );
+}
+
+#[tokio::test]
+async fn round2_retired_create_backlog_leaves_capacity_for_services() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("test PostgreSQL required");
+    let service = Services::new(db.pool.clone(), settings());
+    let account = Uuid::now_v7();
+    let character = Uuid::now_v7();
+    seed(&service, account, character, 100).await;
+    let create = include_str!("../commands/fixtures/create-intent.json");
+    sqlx::query(
+        "INSERT INTO character_commands
+        (id,issuer_decision_id,request_key,command,account_id,binding_json,intent_json)
+        SELECT uuidv7(),uuidv7(),'legacy:'||n,'CreateCharacter',$1,'{}',$2
+        FROM generate_series(1,40) AS n",
+    )
+    .bind(account)
+    .bind(create)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let requested = service.request(account, rename(character)).await.unwrap();
+    assert_eq!(requested.command, "RenameCharacter");
+    assert_eq!(sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM character_commands WHERE state='PENDING' AND command='CreateCharacter'"
+    ).fetch_one(&db.pool).await.unwrap(), 40);
+    assert!(matches!(
+        service.request(Uuid::now_v7(), rename(character)).await,
+        Err(Error::Denied)
+    ));
+    db.close().await;
 }

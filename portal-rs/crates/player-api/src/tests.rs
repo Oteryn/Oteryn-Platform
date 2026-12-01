@@ -502,3 +502,52 @@ fn ticket_flag_is_off_by_default_and_refuses_production() {
         assert_eq!(settings.enabled && settings.nonproduction, available);
     }
 }
+
+#[tokio::test]
+async fn round2_directory_and_picker_have_independent_bearer_budgets() -> TestResult {
+    let db = Database::new().await?.ok_or("test PostgreSQL required")?;
+    let mut api = db.api();
+    api.projection = Some(Projection::new(
+        db.pool.clone(),
+        oteryn_characters::lcfa::Settings {
+            enabled: true,
+            environment: oteryn_core::Environment::Testing,
+            source_authority: "oteryn:character-authority:primary".into(),
+            ..Default::default()
+        },
+        Arc::new(ActiveAccounts),
+    ));
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',
+        source_authority='oteryn:character-authority:primary',
+        complete_through=extract(epoch FROM now())::bigint,observed_at=extract(epoch FROM now())::bigint")
+        .execute(&db.pool).await?;
+    let app = router(api.clone()).merge(directory::router(api, db.pool.clone()));
+    const DIRECTORY: &str = "/v1/client/directory";
+    for path in [DIRECTORY, CHARACTERS] {
+        for _ in 0..10 {
+            assert_eq!(
+                call(app.clone(), "GET", path, "", true).await.status(),
+                StatusCode::OK
+            );
+        }
+        let limited = call(app.clone(), "GET", path, "", true).await;
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(limited.headers()[header::RETRY_AFTER], "60");
+    }
+    assert_eq!(
+        call(app.clone(), "GET", DIRECTORY, "", false)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    sqlx::query("UPDATE test_oauth SET revoked=true")
+        .execute(&db.pool)
+        .await?;
+    for path in [DIRECTORY, CHARACTERS] {
+        assert_eq!(
+            call(app.clone(), "GET", path, "", true).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    db.close().await
+}

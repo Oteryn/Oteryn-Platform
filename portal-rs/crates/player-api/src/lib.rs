@@ -19,6 +19,9 @@ use std::{
 
 mod directory;
 
+pub const MAX_DIRECTORY_WORLDS: u16 = 256;
+pub const MAX_DIRECTORY_CHANNELS: u16 = 128;
+
 #[derive(Debug, Clone)]
 pub struct Api {
     pub tickets: Tickets,
@@ -87,7 +90,7 @@ fn failure(error: Error, issuance: bool) -> Response {
     match error {
         Error::Unauthorized => (StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({"error": if issuance { "game_login_unavailable" } else { "unauthenticated" }}))).into_response(),
         Error::Unavailable => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        Error::RateLimited => (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "30")]).into_response(),
+        Error::RateLimited => (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "60")]).into_response(),
     }
 }
 #[derive(Deserialize)]
@@ -145,7 +148,8 @@ async fn characters(State(api): State<Api>, headers: HeaderMap) -> Response {
         Err(error) => return failure(error, false),
     };
     let result = async {
-        let principal = owner_principal(&api, token).await?;
+        let principal = api.tickets.account(token).await?;
+        api.tickets.budget(token, false).await?;
         let characters = projected_characters(&api, principal).await?;
         recheck_owner(&api, token, principal).await?;
         Ok(characters)
@@ -176,12 +180,6 @@ async fn characters(State(api): State<Api>, headers: HeaderMap) -> Response {
         }
         _ => failure(Error::Unavailable, false),
     }
-}
-
-async fn owner_principal(api: &Api, token: &str) -> Result<Principal, Error> {
-    let principal = api.tickets.account(token).await?;
-    api.tickets.budget(token, false).await?;
-    Ok(principal)
 }
 
 async fn projected_characters(

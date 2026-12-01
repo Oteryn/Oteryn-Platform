@@ -189,6 +189,19 @@ async fn publish_character_receipt(pool: &PgPool, receipt: &str) -> TestResult {
     Ok(())
 }
 
+async fn seed_character(pool: &PgPool) -> TestResult {
+    let intent = super::tests::CURRENT_CREATE;
+    sqlx::query(
+        "INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,binding_json,intent_json)
+         SELECT operation_id,issuer_decision_id,'enforcement-mixed',command,account_id,$1,$1
+         FROM jsonb_to_record($1::text::jsonb) AS c(operation_id uuid,issuer_decision_id uuid,command text,account_id uuid)",
+    )
+    .bind(intent)
+    .execute(pool)
+    .await?;
+    publish_character_receipt(pool, CHARACTER_RECEIPT).await
+}
+
 #[tokio::test]
 async fn notice_replays_wait_for_replacement_enforcement_evidence() -> TestResult {
     let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
@@ -197,16 +210,7 @@ async fn notice_replays_wait_for_replacement_enforcement_evidence() -> TestResul
     };
     let (pool, admin, schema) = database(url.parse()?).await?;
     seed_result(&pool, 1).await?;
-    let intent = include_str!("../commands/fixtures/create-intent.json");
-    sqlx::query(
-        "INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,binding_json,intent_json)
-         SELECT operation_id,issuer_decision_id,'enforcement-mixed',command,account_id,$1,$1
-         FROM jsonb_to_record($1::text::jsonb) AS c(operation_id uuid,issuer_decision_id uuid,command text,account_id uuid)",
-    )
-    .bind(intent)
-    .execute(&pool)
-    .await?;
-    publish_character_receipt(&pool, CHARACTER_RECEIPT).await?;
+    seed_character(&pool).await?;
     sqlx::query(
         "CREATE TABLE enforcement_test_reopens (
              event uuid PRIMARY KEY REFERENCES character_restore_notices(restore_event_id),
@@ -285,5 +289,80 @@ async fn notice_replays_wait_for_replacement_enforcement_evidence() -> TestResul
             .await?;
     assert_eq!(first_ack, last_ack);
 
+    cleanup(pool, admin, schema).await
+}
+
+#[tokio::test]
+async fn round2_historical_ack_requires_terminal_enforcement_replacement() -> TestResult {
+    let options: PgConnectOptions = std::env::var("PORTAL_TEST_DATABASE_URL")?.parse()?;
+    let (pool, admin, schema) = database(options).await?;
+    sqlx::raw_sql(concat!(
+        include_str!("../../../../migrations/20261117200005_r7_chr.sql"),
+        include_str!("../../../../migrations/20261128134200_gap_contract_7_enforcement_result_generations.sql"),
+    ))
+    .execute(&pool)
+    .await?;
+    seed_result(&pool, 3).await?;
+    seed_character(&pool).await?;
+    let event = super::wire::decode(NOTICE.as_bytes())?.id;
+    sqlx::query(
+        "INSERT INTO character_restore_notices
+        (restore_event_id,notice_json,new_recovery_generation,reopened_count)
+        VALUES($1,$2,'00000000000000000004',2)",
+    )
+    .bind(event)
+    .bind(NOTICE)
+    .execute(&pool)
+    .await?;
+    sqlx::query("INSERT INTO support_enforcement_restore_events VALUES($1,3,4)")
+        .bind(event)
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO support_enforcement_reopens
+        SELECT operation_id,4 FROM support_enforcement_commands",
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO character_restore_reopens(restore_event_id,operation_id,superseded_receipt_id)
+         SELECT $1,operation_id,id FROM character_restore_receipts",
+    )
+    .bind(event)
+    .execute(&pool)
+    .await?;
+    sqlx::query("UPDATE character_commands SET state='PENDING',receipt_json=NULL")
+        .execute(&pool)
+        .await?;
+    let character_replacement = CHARACTER_RECEIPT.replace(
+        "\"recovery_generation\":\"3\"",
+        "\"recovery_generation\":\"4\"",
+    );
+    publish_character_receipt(&pool, &character_replacement).await?;
+    assert!(sqlx::query_scalar::<_, bool>(
+        "SELECT acknowledged_at IS NOT NULL FROM character_restore_notices WHERE restore_event_id=$1",
+    ).bind(event).fetch_one(&pool).await?);
+    let restore = Restore::new(pool.clone(), settings());
+    assert!(matches!(
+        restore.notice(NOTICE.as_bytes()).await,
+        Err(Error::Unavailable)
+    ));
+    let replacement = std::str::from_utf8(RESULT)?
+        .replace("\"recovery_generation\":1", "\"recovery_generation\":4");
+    sqlx::query(
+        "INSERT INTO support_enforcement_replacement_results
+        (operation_id,receipt_revision,state,terminal,result,result_digest,result_epoch)
+        SELECT operation_id,receipt_revision,state,true,$1,$2,4 FROM support_enforcement_results",
+    )
+    .bind(replacement.as_bytes())
+    .bind(format!("{:x}", Sha256::digest(replacement.as_bytes())))
+    .execute(&pool)
+    .await?;
+    assert!(
+        restore
+            .notice(NOTICE.as_bytes())
+            .await?
+            .contains("ACKNOWLEDGED")
+    );
     cleanup(pool, admin, schema).await
 }

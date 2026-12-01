@@ -104,16 +104,24 @@ impl Tickets {
     }
     /// Durable per-bearer, per-purpose budget shared by all API processes.
     pub async fn budget(&self, bearer: &str, issuance: bool) -> Result<(), Error> {
+        let (purpose, limit) = if issuance {
+            ("ticket", 5)
+        } else {
+            ("characters", 10)
+        };
+        self.charge_budget(bearer, purpose, limit).await
+    }
+    pub async fn directory_budget(&self, bearer: &str) -> Result<(), Error> {
+        self.charge_budget(bearer, "directory", 10).await
+    }
+    async fn charge_budget(&self, bearer: &str, purpose: &str, limit: i64) -> Result<(), Error> {
         if !self.available() {
             return Err(Error::Unavailable);
         }
-        let key = Sha256::digest(format!(
-            "{}:{bearer}",
-            if issuance { "ticket" } else { "characters" }
-        ));
+        let key = Sha256::digest(format!("{purpose}:{bearer}"));
         let count: i64 = sqlx::query_scalar("INSERT INTO game_ticket_budgets (credential_hash, window_start, requests) VALUES ($1,clock_timestamp(),1) ON CONFLICT (credential_hash) DO UPDATE SET requests = CASE WHEN game_ticket_budgets.window_start <= clock_timestamp() - interval '60 seconds' THEN 1 ELSE game_ticket_budgets.requests + 1 END, window_start = CASE WHEN game_ticket_budgets.window_start <= clock_timestamp() - interval '60 seconds' THEN clock_timestamp() ELSE game_ticket_budgets.window_start END RETURNING requests")
             .bind(&key[..]).fetch_one(&self.pool).await.map_err(|_| Error::Unavailable)?;
-        if count > if issuance { 5 } else { 10 } {
+        if count > limit {
             Err(Error::RateLimited)
         } else {
             Ok(())

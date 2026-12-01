@@ -623,6 +623,13 @@ async fn postgres_owner_only_families_serve_only_the_current_owner() {
             StatusCode::NOT_FOUND
         );
     }
+    let outfit = web::outfit_link(db.pool.clone(), serving(true)).unwrap();
+    let owner_id = Uuid::parse_str(&owner).unwrap();
+    let other_id = Uuid::parse_str(&other).unwrap();
+    assert!(outfit(owner_id, "Aldric".into()).await);
+    assert!(!outfit(other_id, "Aldric".into()).await);
+    assert!(!outfit(owner_id, "\"".into()).await);
+    assert!(web::outfit_link(db.pool.clone(), serving(false)).is_none());
     // A snapshot below the ownership-transition floor is denied even to the owner.
     db.exec(
         "UPDATE pd_ownership_baselines SET character_revision=20",
@@ -645,6 +652,7 @@ async fn postgres_owner_only_families_serve_only_the_current_owner() {
         &[&other],
     )
     .await;
+    assert!(!outfit(owner_id, "Aldric".into()).await);
     let path = "/en/account/characters/Aldric/equipment";
     let (status, body) = get_page(&site, path, Some(&owner_cookie)).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -662,6 +670,7 @@ async fn postgres_owner_only_families_serve_only_the_current_owner() {
     let (status, body) = get_page(&site, path, Some(&other_cookie)).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("oteryn:item.fixture-helmet"));
+    assert!(outfit(other_id, "Aldric".into()).await);
     db.close().await;
 }
 

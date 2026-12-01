@@ -106,6 +106,8 @@ fn public_sessions(db: sqlx::PgPool, origin: Option<String>) -> session::Session
     sessions
 }
 
+pub use oteryn_characters::services::configure_exchange as configure_character_services_exchange;
+
 /// Builds the public router. Module routers are merged here as their tasks land.
 pub fn router(state: AppState, static_dir: &str) -> Router {
     router_with_entry_owners(state, static_dir, false)

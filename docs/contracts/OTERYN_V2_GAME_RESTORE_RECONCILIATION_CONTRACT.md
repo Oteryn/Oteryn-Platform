@@ -82,6 +82,12 @@ On the first delivery of a notice with restored generation H, one transaction:
    Game made since can be lost to this restore too, so the operation is never re-evaluated
    against H (chained restores, e.g. H3→4, H2→5, H5→6, all wait for the same operation).
 
+Retired create v1 intents cannot be listed or read after the create protocol upgrade.
+If a notice would reopen or carry one, Platform rolls back the notice and records
+`character_authority.restore_retired_create_unavailable` for operator reconciliation.
+A retired operation already reopened by an earlier deployment still accepts valid
+replacement evidence through the receipt exchange.
+
 Game then lists and reads the reopened intents again under their unchanged `operation_id` and
 intent bytes, and publishes exactly one new receipt per operation. The receipt route stores it
 as the new current receipt and marks every open reopen row of that intent answered. The new

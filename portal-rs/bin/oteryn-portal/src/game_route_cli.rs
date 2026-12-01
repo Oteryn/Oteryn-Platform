@@ -148,6 +148,7 @@ pub async fn execute(pool: &PgPool, actor: Uuid, input: &Value) -> Result<Value,
         return Err(PublishError::Denied);
     }
     oteryn_gameauth::admission::lock_route_publication(&mut tx, world).await?;
+    crate::seed::lock_directory_publication(&mut tx).await?;
     let world_changed = ensure_world(&mut tx, world, name, region).await?;
     let (mut before, mut after) = ensure_route(&mut tx, &args, world).await?;
     // ensure_route assigns Registry keys under the publication lock and

@@ -217,10 +217,14 @@ impl Projection {
                    SELECT FROM account_characters c
                    JOIN account_characters other ON other.character_id=c.character_id AND other.account_id<>c.account_id
                    JOIN accounts owner ON owner.id=other.account_id AND owner.status='active'
-                   WHERE c.account_id=$1
+                   JOIN account_character_snapshots other_snapshot ON other_snapshot.account_id=other.account_id
+                   WHERE c.account_id=$1 AND NOT other_snapshot.invalid
+                     AND other_snapshot.projection_epoch=$2 AND other_snapshot.source_authority=$3
                  )",
             )
             .bind(account.0)
+            .bind(highest)
+            .bind(&self.settings.source_authority)
             .fetch_one(&mut *tx)
             .await?;
             if ambiguous {

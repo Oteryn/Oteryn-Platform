@@ -86,10 +86,7 @@ pub async fn enqueue_in(
         if row.try_get::<String,_>("command")? != intent.action.command() || row.try_get::<String,_>("binding_json")? != binding_json || row.try_get::<Uuid,_>("issuer_decision_id")? != decision { return Err(Error::Conflict); }
         return storage::service_status(row);
     }
-    let count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM character_commands WHERE state='PENDING'")
-            .fetch_one(&mut **tx)
-            .await?;
+    let count = storage::pending_count(tx).await?;
     if count >= 40 {
         return Err(Error::BacklogFull);
     }
