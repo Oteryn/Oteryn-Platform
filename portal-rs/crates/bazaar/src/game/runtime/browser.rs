@@ -2441,13 +2441,18 @@ mod catalogue_tests {
         let owner = discovery_cookie(&db, seller, &"c".repeat(64), &csrf).await?;
         let visitor = discovery_cookie(&db, reporter, &"a".repeat(64), &csrf).await?;
         let enabled = |key: &str| (key == "OTERYN_BAZAAR_MODERATION").then(|| "true".to_owned());
-        let app = db.runtime.browser_router_from(&enabled).merge(
-            crate::moderation::web::configured_router_from(
+        let app = db
+            .runtime
+            .browser_router_from(&enabled)
+            .merge(crate::moderation::web::configured_router_from(
                 db.pool.clone(),
                 Some(db.runtime.clone()),
                 &enabled,
-            ),
-        );
+            ))
+            .layer(Extension(oteryn_web::csrf::CsrfConfig {
+                trusted_origins: vec!["https://portal.test".into()],
+                ..Default::default()
+            }));
         let disabled = db.runtime.browser_router_from(&|_| None);
         let get = |path: &str, cookie: &str| {
             Request::get(path)
@@ -2481,6 +2486,49 @@ mod catalogue_tests {
                 StatusCode::OK
             );
         }
+        let submitted = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/en/account/bazaar/{listing}/report"))
+                    .header(header::COOKIE, &visitor)
+                    .header(header::HOST, "portal.test")
+                    .header(header::ORIGIN, "https://portal.test")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "_csrf={csrf}&id={}&category=fraud&detail=Evidence+for+moderation",
+                        Uuid::now_v7()
+                    )))?,
+            )
+            .await?;
+        assert_eq!(submitted.status(), StatusCode::SEE_OTHER);
+        let location = submitted.headers()[header::LOCATION].to_str()?;
+        assert_eq!(location, format!("/en/bazaar/{listing}"));
+        for (lang, detail) in [
+            ("en", location.to_owned()),
+            ("pl", format!("/pl/bazaar/{listing}")),
+        ] {
+            let report = format!("/{lang}/account/bazaar/{listing}/report");
+            let response = app.clone().oneshot(get(&detail, &visitor)?).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = axum::body::to_bytes(response.into_body(), 128 * 1024).await?;
+            assert!(!std::str::from_utf8(&html)?.contains(&report));
+            assert_eq!(
+                app.clone().oneshot(get(&report, &visitor)?).await?.status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        sqlx::query(
+            "UPDATE bazaar_reports SET state='dismissed',reviewed_by=$2 WHERE listing_id=$1",
+        )
+        .bind(listing)
+        .bind(seller)
+        .execute(&db.pool)
+        .await?;
+        let report = format!("/en/account/bazaar/{listing}/report");
+        assert_eq!(
+            app.clone().oneshot(get(&report, &visitor)?).await?.status(),
+            StatusCode::OK
+        );
         sqlx::query("UPDATE accounts SET status='suspended' WHERE id=$1")
             .bind(reporter)
             .execute(&db.pool)
@@ -2616,26 +2664,33 @@ mod catalogue_tests {
         );
 
         let id = Uuid::now_v7();
-        let post_report = |cookie: &str, token: &str, id: Uuid| {
-            Request::post(&path)
+        let post_report = |lang: &str, cookie: &str, token: &str, id: Uuid, detail: &str| {
+            let body = serde_urlencoded::to_string([
+                ("_csrf", token),
+                ("id", &id.to_string()),
+                ("category", "fraud"),
+                ("detail", detail),
+            ])?;
+            let request = Request::post(format!("/{lang}/account/bazaar/{listing}/report"))
                 .header(header::COOKIE, cookie)
                 .header(header::HOST, "portal.test")
                 .header(header::ORIGIN, "https://portal.test")
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(format!(
-                    "_csrf={token}&id={id}&category=fraud&detail=Evidence+for+moderation"
-                )))
+                .body(Body::from(body))?;
+            Ok::<_, Box<dyn std::error::Error>>(request)
         };
+        let short = "Evidence for moderation";
+        let detail = "證".repeat(1000);
         assert_eq!(
             app.clone()
-                .oneshot(post_report(&owner, &csrf, id)?)
+                .oneshot(post_report("en", &owner, &csrf, id, short)?)
                 .await?
                 .status(),
             StatusCode::FORBIDDEN
         );
         assert_eq!(
             app.clone()
-                .oneshot(post_report(&account, "invalid", id)?)
+                .oneshot(post_report("en", &account, "invalid", id, &detail)?)
                 .await?
                 .status(),
             StatusCode::FORBIDDEN
@@ -2643,7 +2698,7 @@ mod catalogue_tests {
         sqlx::query("INSERT INTO bazaar_moderation_holds(listing_id,revision,actor,reason) VALUES($1,1,$2,'staff suspended sale')").bind(listing).bind(seller).execute(&db.pool).await?;
         assert_eq!(
             app.clone()
-                .oneshot(post_report(&account, &csrf, id)?)
+                .oneshot(post_report("en", &account, &csrf, id, short)?)
                 .await?
                 .status(),
             StatusCode::FORBIDDEN
@@ -2652,21 +2707,41 @@ mod catalogue_tests {
             .bind(listing)
             .execute(&db.pool)
             .await?;
-        for _ in 0..2 {
+        for lang in ["en", "pl"] {
             assert_eq!(
                 app.clone()
-                    .oneshot(post_report(&account, &csrf, id)?)
+                    .oneshot(post_report(lang, &account, &csrf, id, &detail)?)
                     .await?
                     .status(),
                 StatusCode::SEE_OTHER
             );
         }
-        let reports: Vec<(Uuid, Uuid, String)> =
-            sqlx::query_as("SELECT id,reporter,state FROM bazaar_reports WHERE listing_id=$1")
-                .bind(listing)
-                .fetch_all(&db.pool)
-                .await?;
-        assert_eq!(reports, vec![(id, reporter, "pending".into())]);
+        for (bad_detail, expected) in [
+            ("證".repeat(1001), StatusCode::UNPROCESSABLE_ENTITY),
+            ("證".repeat(2000), StatusCode::PAYLOAD_TOO_LARGE),
+            (detail.clone(), StatusCode::FORBIDDEN),
+        ] {
+            assert_eq!(
+                app.clone()
+                    .oneshot(post_report(
+                        "en",
+                        &account,
+                        &csrf,
+                        Uuid::now_v7(),
+                        &bad_detail
+                    )?)
+                    .await?
+                    .status(),
+                expected
+            );
+        }
+        let reports: Vec<(Uuid, Uuid, String, String)> = sqlx::query_as(
+            "SELECT id,reporter,state,detail FROM bazaar_reports WHERE listing_id=$1",
+        )
+        .bind(listing)
+        .fetch_all(&db.pool)
+        .await?;
+        assert_eq!(reports, vec![(id, reporter, "pending".into(), detail)]);
         db.end().await;
         Ok(())
     }
