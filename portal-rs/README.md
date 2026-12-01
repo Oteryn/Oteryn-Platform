@@ -93,6 +93,14 @@ encoded as unpadded Base32) and omits enrollment material from its response
 when the caller supplies the secret. Existing E2E seed commands also accept
 the JSON object on the command line.
 
+`seed channel-directory` sets the client directory display metadata for a
+channel in a seeded world. Pass `worldId` and a distinct `channelId` (both
+UUIDv7), plus `name` (1–96 bytes), `pvpType` (`OPTIONAL_PVP` or `OPEN_PVP`) and
+`region` (1–32 bytes). The name and region must be free of control characters.
+Set all three metadata fields explicitly to `null` to withdraw the channel
+from the directory. The command returns the five fields with the tag
+`"entity": "channelDirectory"`. Identical reruns preserve the directory revision.
+
 Operators can run `oteryn-portal commerce-refunds-reconcile [--dry-run] --actor <account-uuid>` for refunds whose `commerce.refund` outbox job is dead: it returns that same job to pending (same key, so the provider sees the same intent-id refund key) for each unsettled refund whose claim is not live and whose intent the payment ledger does not already show refunded, prints one line per refund and audits each revival as `commerce.refund.reconciled`. `--dry-run` only lists them. The active account needs `admin.access` and `payments.reconcile`.
 
 G-9 revision 3 uses `PORTAL_PLAYERDATA_G9_INGEST_ENABLED` and

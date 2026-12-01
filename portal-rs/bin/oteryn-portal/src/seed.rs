@@ -3,8 +3,8 @@
 //!
 //! Each command is an idempotent ensure: running it again with the same input
 //! changes nothing and prints the same single JSON object on stdout. Different
-//! input for an existing key is a conflict. Commands run in testing, and the
-//! admission custody commands also run in preprod.
+//! input for an existing key is a conflict unless the entity supports updates.
+//! Commands run in testing. Admission custody commands also run in preprod.
 //!
 //! | entity | table | output |
 //! |---|---|---|
@@ -15,6 +15,7 @@
 //! | `bootstrap-intent` | `character_bootstrap_intents` | `operationId`, `issuerDecisionId`, `sourceRevision`, `issuedAtSource`, `expiresAtSource`, `intentSha256` |
 //! | `account-mfa` | `account_mfa_totp` (via `oteryn_identity::mfa`) | `accountId`, `totpSecret`, `algorithm`, `digits`, `period`, `recoveryCodes` |
 //! | `channel` | `game_channels` (no route, login disabled) | the channel's current record |
+//! | `channel-directory` | `game_channels` client directory metadata | `worldId`, `channelId`, `name`, `pvpType`, `region` (tagged `channelDirectory`) |
 //! | `route` | `game_channels` route record (gateway contract §7.3, mode 34a) | `worldId`, `channelId`, `host`, `port`, `tlsServerName`, `version`, `routeRevision`, `nativeLoginEnabled` |
 //! | `signing-custody` | encrypted key custody files + `native_game_signing_trust_*` + retained witness | `issuer`, `profile`, `purpose`, `keyId`, `publicKey`, the file paths and the issuer's `env` |
 //! | `signing-key` | existing admission custody and its witnessed trust registry | `issuer`, `profile`, `purpose`, `keyId`, `publicKey`, `state` |
@@ -22,6 +23,10 @@
 //!
 //! `account-mfa` needs the portal's `OTERYN_MFA_KEY`. The secret exists only at
 //! enrolment, so a second run for an enrolled account is a conflict.
+//!
+//! `channel-directory` replaces the display metadata for a channel in a seeded
+//! world. Supply `worldId`, `channelId`, `name`, `pvpType` and `region`.
+//! Explicitly set all three metadata fields to `null` to withdraw the channel.
 //!
 //! `route` stores the record the T19c issuer selects; its revision is computed
 //! by `oteryn_gameauth::admission::route_revision`, never taken from input. A
@@ -227,6 +232,7 @@ pub async fn execute(
         "bootstrap-intent" => bootstrap_intent(pool, &args).await,
         "account-mfa" => account_mfa(settings, &args).await,
         "channel" => channel(pool, &args).await,
+        "channel-directory" => channel_directory(pool, &args).await,
         "route" => route(pool, &args).await,
         "store-catalog" => commerce::store_catalog(pool, settings, &args).await,
         "coin-credit" => commerce::coin_credit(pool, settings, &args).await,
@@ -541,6 +547,70 @@ async fn channel(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
     let record = channel_record(&mut tx, world, channel).await?;
     tx.commit().await?;
     Ok(tagged("channel", record))
+}
+
+type DirectoryMetadata<'a> = (Option<&'a str>, Option<&'a str>, Option<&'a str>);
+
+fn directory_metadata<'a>(args: &Args<'a>) -> Result<DirectoryMetadata<'a>, SeedError> {
+    if ["name", "pvpType", "region"]
+        .iter()
+        .all(|key| args.0.get(*key) == Some(&Value::Null))
+    {
+        return Ok((None, None, None));
+    }
+
+    let name = args.required("name")?;
+    let pvp_type = args.required("pvpType")?;
+    let region = args.required("region")?;
+    for (key, value, max) in [("name", name, 96), ("region", region, 32)] {
+        if !(1..=max).contains(&value.len()) || value.chars().any(char::is_control) {
+            return Err(bad(format!(
+                "{key} must be 1..={max} bytes with no control characters"
+            )));
+        }
+    }
+    if !matches!(pvp_type, "OPTIONAL_PVP" | "OPEN_PVP") {
+        return Err(bad("pvpType must be OPTIONAL_PVP or OPEN_PVP"));
+    }
+    Ok((Some(name), Some(pvp_type), Some(region)))
+}
+
+async fn channel_directory(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
+    args.only(&["worldId", "channelId", "name", "pvpType", "region"])?;
+    let world = route_world_id(args)?;
+    let (name, pvp_type, region) = directory_metadata(args)?;
+    let mut tx = pool.begin().await?;
+    let channel = scope(&mut tx, args, world).await?;
+    sqlx::query("SELECT 1 FROM game_channels WHERE world_id=$1 AND channel_id=$2 FOR UPDATE")
+        .bind(world)
+        .bind(channel)
+        .fetch_one(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE game_channels \
+         SET directory_name=$3, directory_pvp_type=$4, directory_region=$5 \
+         WHERE world_id=$1 AND channel_id=$2 \
+           AND (directory_name, directory_pvp_type, directory_region) \
+               IS DISTINCT FROM ($3, $4, $5)",
+    )
+    .bind(world)
+    .bind(channel)
+    .bind(name)
+    .bind(pvp_type)
+    .bind(region)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(tagged(
+        "channelDirectory",
+        json!({
+            "worldId": world.to_string(),
+            "channelId": channel.to_string(),
+            "name": name,
+            "pvpType": pvp_type,
+            "region": region,
+        }),
+    ))
 }
 
 async fn route(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {

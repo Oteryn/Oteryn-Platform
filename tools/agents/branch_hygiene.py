@@ -14,6 +14,10 @@ from branch_lifecycle import ApiError, GitHubClient, ValidationError
 
 ALLOWED_REPOSITORY = "Oteryn/Oteryn-Platform"
 DEFAULT_BRANCH = "main"
+HISTORICAL_BRANCH_CLAIM_ISSUE = 1173
+HISTORICAL_BRANCH_HEAD_RE = re.compile(
+    r"branch: (\S+)\n- head at reconciliation: `([0-9a-f]{40})`"
+)
 FORBIDDEN_ACTIVE_TOP_LEVEL = {"archive", "backup", "recovery", "rollback", "tmp"}
 BOT_OR_SYSTEM_PREFIXES = (
     "dependabot/",
@@ -87,6 +91,35 @@ def open_pr_numbers_by_branch(client: GitHubClient) -> dict[str, list[int]]:
         branch, number = parsed
         grouped.setdefault(branch, set()).add(number)
     return {branch: sorted(numbers) for branch, numbers in sorted(grouped.items())}
+
+
+def historical_issue_claims(client: GitHubClient) -> dict[str, str]:
+    number = HISTORICAL_BRANCH_CLAIM_ISSUE
+    issue, _ = client.request("GET", f"/repos/{client.repo}/issues/{number}")
+    if (
+        not isinstance(issue, dict)
+        or issue.get("number") != number
+        or "pull_request" in issue
+        or issue.get("state") not in ("open", "closed")
+    ):
+        raise ValidationError(f"invalid historical branch claim Issue #{number}")
+    if issue["state"] == "closed":
+        return {}
+    body = issue.get("body")
+    if not isinstance(body, str):
+        raise ValidationError(f"missing historical branch claim body on Issue #{number}")
+    lines = body.splitlines()
+    claims: dict[str, str] = {}
+    for i, line in enumerate(lines):
+        if not line.startswith("branch:"):
+            continue
+        match = HISTORICAL_BRANCH_HEAD_RE.fullmatch("\n".join(lines[i : i + 2]))
+        if match is None or match[1] in claims:
+            raise ValidationError(f"invalid or duplicate branch claim on Issue #{number}: {line}")
+        claims[match[1]] = match[2]
+    if not claims:
+        raise ValidationError(f"open Issue #{number} has no historical branch claims")
+    return claims
 
 
 def repository_settings(client: GitHubClient) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -193,6 +226,7 @@ def evaluate_snapshot(
     branches: list[dict[str, Any]],
     open_prs: dict[str, list[int]],
     active_claims: dict[str, list[str]],
+    issue_claims: dict[str, str],
     settings: dict[str, Any],
     settings_findings: list[dict[str, Any]],
     default_branch: str = DEFAULT_BRANCH,
@@ -242,6 +276,21 @@ def evaluate_snapshot(
                     branch,
                     "NON_MAIN_PROTECTED_BRANCH",
                     detail="main is the only ordinary long-lived protected branch",
+                )
+            )
+
+        issue_head = issue_claims.get(branch)
+        if issue_head == head_sha:
+            claims.append(f"Issue #{HISTORICAL_BRANCH_CLAIM_ISSUE}")
+        elif issue_head is not None:
+            branch_findings.append(
+                _branch_finding(
+                    branch,
+                    "HISTORICAL_ISSUE_HEAD_DRIFT",
+                    detail=(
+                        f"Issue #{HISTORICAL_BRANCH_CLAIM_ISSUE} claims {issue_head}; "
+                        f"live ref is {head_sha}. Revalidate the branch before terminal action."
+                    ),
                 )
             )
 
@@ -341,11 +390,13 @@ def build_report(
     branches = audit.list_live_branches(client)
     open_prs = open_pr_numbers_by_branch(client)
     active_claims = audit.active_task_branches(root)
+    issue_claims = historical_issue_claims(client)
     settings, settings_findings = repository_settings(client)
     return evaluate_snapshot(
         branches=branches,
         open_prs=open_prs,
         active_claims=active_claims,
+        issue_claims=issue_claims,
         settings=settings,
         settings_findings=settings_findings,
         default_branch=default_branch,

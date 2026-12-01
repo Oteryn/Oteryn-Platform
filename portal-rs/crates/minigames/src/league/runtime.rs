@@ -530,12 +530,16 @@ impl FeedJob {
         }
         let authority = GameAuthority::new(c.clone());
         let league = League::new(self.pool.clone(), config::owner_flags(true), authority);
+        let mut tx = super::store::begin(&self.pool).await?;
         let last_sequence: Option<i64> =
             sqlx::query_scalar("SELECT max(sequence) FROM league_feed_inbox WHERE state='pending'")
-                .fetch_one(&self.pool)
+                .fetch_one(&mut *tx)
                 .await?;
+        tx.commit().await?;
         for _ in 0..c.batch_limit()? {
-            let row=sqlx::query("SELECT request_id,path,body,meta,signature,peer_certificate_sha256 FROM league_feed_inbox WHERE state='pending' AND sequence <= $1 ORDER BY sequence LIMIT 1").bind(last_sequence).fetch_optional(&self.pool).await?;
+            let mut tx = super::store::begin(&self.pool).await?;
+            let row=sqlx::query("SELECT request_id,path,body,meta,signature,peer_certificate_sha256 FROM league_feed_inbox WHERE state='pending' AND sequence <= $1 ORDER BY sequence LIMIT 1").bind(last_sequence).fetch_optional(&mut *tx).await?;
+            tx.commit().await?;
             let Some(row) = row else {
                 break;
             };
@@ -566,15 +570,19 @@ impl FeedJob {
             .await;
             match result {
                 Ok(()) | Err(Error::Superseded | Error::Expired) => {
+                    let mut tx = super::store::begin(&self.pool).await?;
                     sqlx::query("WITH updated AS (UPDATE league_feed_inbox SET state='done' WHERE request_id=$1 RETURNING request_id) UPDATE league_feed_requests SET state='done',superseded=$2 WHERE request_id IN (SELECT request_id FROM updated)")
                         .bind(id)
                         .bind(matches!(result, Err(Error::Superseded)))
-                        .execute(&self.pool)
+                        .execute(&mut *tx)
                         .await?;
+                    tx.commit().await?;
                 }
                 Err(Error::MissingPredecessor) => {
+                    let mut tx = super::store::begin(&self.pool).await?;
                     sqlx::query("UPDATE league_feed_inbox SET sequence=DEFAULT WHERE request_id=$1 AND state='pending'")
-                        .bind(id).execute(&self.pool).await?;
+                        .bind(id).execute(&mut *tx).await?;
+                    tx.commit().await?;
                 }
                 Err(Error::Unavailable) | Err(Error::Database(_)) => break,
                 Err(_) => {

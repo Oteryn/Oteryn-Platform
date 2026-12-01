@@ -99,7 +99,7 @@ impl Delivery {
             .begin()
             .await
             .map_err(|_| "top-up storage unavailable")?;
-        oteryn_db::mutation_budget(&mut tx)
+        oteryn_db::transaction::arm_mutation_budget(&mut tx)
             .await
             .map_err(|_| "top-up acquisition deadline unavailable")?;
         // Staff reconciliation and provider events retain identity before the
@@ -111,6 +111,9 @@ impl Delivery {
             .map_err(|_| "top-up account unavailable")?;
         // Lock the intent first, as webhook processing does. A refund that wins
         // this lock prevents later delivery; a credit never rewrites refunds.
+        oteryn_db::mutation_budget(&mut tx)
+            .await
+            .map_err(|_| "top-up intent deadline unavailable")?;
         let intent = sqlx::query(
             "SELECT account_id,amount,currency,state FROM payment_intents WHERE id=$1 FOR UPDATE",
         )

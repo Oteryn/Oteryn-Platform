@@ -2088,6 +2088,35 @@ async fn verified_prediction_and_standings_lifecycle() -> TestResult {
 }
 
 #[tokio::test]
+async fn postgres_feed_worker_sheds_held_inbox_table_lock() -> TestResult {
+    let Some(db) = Db::new().await? else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let c = real_config(dir.path());
+    write_recovery(&c, "1")?;
+    runtime::initialize(&db.pool, &c).await?;
+    let job = runtime::FeedJob {
+        pool: db.pool.clone(),
+    };
+
+    let mut blocker = db.pool.begin().await?;
+    sqlx::query("LOCK TABLE league_feed_inbox IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await?;
+    let result =
+        tokio::time::timeout(std::time::Duration::from_secs(2), job.run_config(c.clone())).await?;
+    assert!(
+        matches!(result, Err(Error::Database(ref error))
+            if error.as_database_error().and_then(|error| error.code()).as_deref() == Some("55P03")),
+        "{result:?}"
+    );
+    blocker.rollback().await?;
+    job.run_config(c).await?;
+    db.close().await
+}
+
+#[tokio::test]
 async fn postgres_each_snapshot_uses_its_own_family_watermark() -> TestResult {
     let Some(db) = Db::new().await? else {
         return Ok(());
