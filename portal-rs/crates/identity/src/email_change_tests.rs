@@ -1445,3 +1445,51 @@ async fn original_link_reverts_an_already_installed_primary_chain() -> TestResul
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn issued_close_fences_signed_in_primary_backup_and_recovery_requests() -> TestResult {
+    let (db, s, id) = setup().await?.ok_or("PostgreSQL required")?;
+    let closure: Uuid = sqlx::query_scalar(
+        "INSERT INTO account_terminations(account_id,scheduled_for)
+         VALUES($1,now()+interval '14 days') RETURNING id",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(s.request(id, input(false, true)).await?, Outcome::Requested);
+    let (_, undo) = tokens(&db.pool).await?;
+    assert_eq!(s.revert(&undo).await?, Outcome::Cancelled);
+    sqlx::query(
+        "INSERT INTO plat3_closure_work(termination_id,account_id,generation,close_operation_id)
+         VALUES($1,$2,1,uuidv7())",
+    )
+    .bind(closure)
+    .bind(id)
+    .execute(&db.pool)
+    .await?;
+    for backup in [false, true] {
+        assert_eq!(s.request(id, input(false, backup)).await?, Outcome::Refused);
+    }
+    let recovery = || RecoveryRequest {
+        current_email: "old@example.invalid".into(),
+        email: "recovery@example.invalid".into(),
+        email_confirmation: "recovery@example.invalid".into(),
+        proof: "verified-test-proof".into(),
+    };
+    assert_eq!(s.recover(recovery()).await?, Outcome::Refused);
+    let live = || {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM account_email_changes WHERE account_id=$1 AND cancelled_at IS NULL)",
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
+    };
+    assert!(!live().await?);
+    sqlx::query("UPDATE account_terminations SET cancelled_at=now() WHERE id=$1")
+        .bind(closure)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(s.recover(recovery()).await?, Outcome::Requested);
+    assert!(live().await?);
+    db.close().await
+}

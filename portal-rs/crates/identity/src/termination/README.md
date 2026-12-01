@@ -16,8 +16,10 @@ Production composition
 Serve and worker use `bin/oteryn-portal/src/account_closure.rs`.
 `PORTAL_ACCOUNT_CLOSURE_ENABLED=true` installs the Game boundary around the
 password and sudo checks, financial and email blockers, and credential
-revocation. The new-request form and POST also require
-`PORTAL_ACCOUNT_TERMINATION_ENABLED=true`. Pausing intake retains the Game
+revocation. New requests also require
+`PORTAL_ACCOUNT_TERMINATION_ENABLED=true` and an enabled LCFA publisher
+(`OTERYN_LCFA_ENABLED=true` with a valid `OTERYN_LCFA_SOURCE_AUTHORITY`).
+Pausing intake retains the Game
 worker and private routes for existing requests. Turning off the Game boundary
 keeps browser status available and allows cancellation before a Close command
 has been issued. Both flags default to off.
@@ -41,7 +43,9 @@ authenticated bytes, which the finalization transaction recomputes.
 Only file paths to server secrets are configured; no secrets are stored here.
 
 Every command and lifecycle generation commits under the Platform account lock.
-The due worker commits CloseAccount in a separate transaction, so missing proof
+The due worker checks Platform blockers before issuing CloseAccount. New primary
+and backup address-change requests are refused after issuance until cancellation.
+CloseAccount commits in a separate transaction, so missing proof
 cannot roll back issuance. The pending rescan retains expired unreceipted commands.
 An authenticated terminal expired/stale refusal may produce a fresh immutable Close attempt
 using the reconciled recovery floor. Source revisions are serialized across accounts.

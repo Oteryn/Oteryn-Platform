@@ -97,21 +97,7 @@ impl termination::Boundary for TerminationBoundary {
             {
                 return Err(termination::Error::UnknownState);
             }
-            // Game's CloseAccount detaches characters after intake. Its finalization
-            // proof requires a committed receipt and an empty character projection.
-            let blocked: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM account_email_changes WHERE account_id=$1
-                    AND applied_at IS NULL AND cancelled_at IS NULL AND reverted_at IS NULL
-                    AND expires_at>clock_timestamp())",
-            )
-            .bind(account)
-            .fetch_one(&mut **tx)
-            .await?;
-            if blocked {
-                Err(termination::Error::UnknownState)
-            } else {
-                Ok(())
-            }
+            Ok(())
         })
     }
     fn revoke<'a>(

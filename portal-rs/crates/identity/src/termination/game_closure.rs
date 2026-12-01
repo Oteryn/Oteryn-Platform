@@ -11,6 +11,21 @@ use prost::Message;
 use sha2::{Digest, Sha256, Sha512};
 pub use wire::{AccountClosureDecisionV1, Intent, Projection, Receipt, Watermark};
 
+/// The account lock fences this read against Close issuance and cancellation.
+pub(crate) async fn close_issued(
+    tx: &mut Transaction<'_, Postgres>,
+    account: AccountId,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM plat3_closure_work w JOIN account_terminations t
+            ON t.id=w.termination_id AND t.account_id=w.account_id
+            WHERE w.account_id=$1 AND w.close_operation_id IS NOT NULL
+              AND t.cancelled_at IS NULL AND t.finalized_at IS NULL)",
+    )
+    .bind(account)
+    .fetch_one(&mut **tx)
+    .await
+}
 /// Each owner question is independent. No environment flag silently answers one.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Settings {
@@ -104,12 +119,7 @@ impl GameBoundary {
         publisher: impl Into<Option<VerifyingKey>>,
         authority: String,
     ) -> Result<Self> {
-        if authority.is_empty()
-            || authority.len() > 128
-            || !authority
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
-        {
+        if !source_authority_valid(&authority) {
             return Err(Error::InvalidInput);
         }
         Ok(Self {
@@ -281,6 +291,25 @@ impl GameBoundary {
         let replay = existing
             .as_ref()
             .is_some_and(|(snapshot, _, _, invalid)| !invalid && snapshot == raw);
+        let retained_replay = if let Some(record) = projection.closures.first()
+            && matches!(record.closure_state.as_str(), "CANCELLED" | "FINALIZED")
+        {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM plat3_closure_terminal_snapshots s
+                 JOIN plat3_closure_work w USING (termination_id)
+                 WHERE w.account_id=$1 AND w.termination_id=$2 AND NOT w.invalid AND s.snapshot=$3)",
+            )
+            .bind(account)
+            .bind(wire::id(&record.termination_id)?)
+            .bind(raw)
+            .fetch_one(&mut *tx)
+            .await?
+        } else {
+            false
+        };
+        if retained_replay {
+            return Ok(());
+        }
         if incoming < highest {
             // Acknowledge the retained terminal publication without restoring
             // its eligibility as proof in the current feed epoch.
@@ -393,6 +422,29 @@ impl GameBoundary {
                 reconcile::archive_projection(&mut tx, account, &projection, raw).await?;
             }
             gap = invalid || missing_revision;
+            if !gap {
+                let old = Projection::parse(&old)?;
+                if let Some(record) = old.closures.first()
+                    && matches!(record.closure_state.as_str(), "CANCELLED" | "FINALIZED")
+                    && projection
+                        .closures
+                        .first()
+                        .is_none_or(|next| next.termination_id != record.termination_id)
+                {
+                    sqlx::query(
+                        "INSERT INTO plat3_closure_terminal_snapshots(termination_id,epoch,snapshot)
+                         SELECT w.termination_id,s.epoch,s.snapshot
+                         FROM plat3_closure_snapshots s
+                         JOIN plat3_closure_work w USING(account_id)
+                         WHERE s.account_id=$1 AND w.termination_id=$2 AND w.resolution IS NOT NULL
+                         ON CONFLICT(termination_id) DO UPDATE SET epoch=EXCLUDED.epoch,snapshot=EXCLUDED.snapshot",
+                    )
+                    .bind(account)
+                    .bind(wire::id(&record.termination_id)?)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
         }
         sqlx::query("INSERT INTO plat3_closure_snapshots(account_id,snapshot,signature,epoch,revision,invalid) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(account_id) DO UPDATE SET snapshot=EXCLUDED.snapshot,signature=EXCLUDED.signature,epoch=EXCLUDED.epoch,revision=EXCLUDED.revision,invalid=EXCLUDED.invalid")
             .bind(account).bind(raw).bind(publication_digest(raw)).bind(&projection.projection_epoch).bind(&projection.projection_revision).bind(gap).execute(&mut *tx).await?;
@@ -727,6 +779,13 @@ impl GameBoundary {
         // The feed lock serializes all LCFA ingests in the owning adapter.
         Ok(())
     }
+}
+
+fn source_authority_valid(authority: &str) -> bool {
+    (1..=128).contains(&authority.len())
+        && authority
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
 }
 impl Boundary for GameBoundary {
     fn reconcile<'a>(&'a self, pool: &'a PgPool, limit: i64) -> BoundaryFuture<'a> {

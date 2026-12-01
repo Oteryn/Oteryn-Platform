@@ -207,3 +207,196 @@ async fn shared_closure_listener_refuses_untrusted_unpinned_and_cross_purpose_cl
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn roster_publisher_gates_localized_closure_intake_and_keeps_cancellation() -> Result {
+    use axum::{Extension, body::Body, extract::ConnectInfo, http::Request};
+    use oteryn_web::Language;
+    use tower::ServiceExt;
+    use uuid::Uuid;
+
+    const TEST: &str = "account_closure::tls_tests::roster_publisher_gates_localized_closure_intake_and_keeps_cancellation";
+    const CHILD: &str = "PORTAL_TEST_CLOSURE_ROSTER_PROFILE";
+    let Ok(profile) = std::env::var(CHILD) else {
+        for (profile, enabled, authority) in [
+            ("disabled", "false", Some("roster-feed")),
+            ("missing", "true", None),
+            ("invalid", "true", Some("invalid authority")),
+            ("available", "true", Some("roster-feed")),
+        ] {
+            let mut command = std::process::Command::new(std::env::current_exe()?);
+            command
+                .args(["--exact", TEST])
+                .env(CHILD, profile)
+                .env("OTERYN_ENV", "testing")
+                .env("OTERYN_PUBLIC_ORIGIN", "https://localhost")
+                .env("OTERYN_ACCOUNT_PRIVACY_ENABLED", "true")
+                .env("OTERYN_ACCOUNT_CREDENTIALS", "true")
+                .env("OTERYN_LCFA_ENABLED", enabled)
+                .env("PORTAL_ACCOUNT_TERMINATION_ENABLED", "true")
+                .env("PORTAL_ACCOUNT_CLOSURE_ENABLED", "true")
+                .env("PORTAL_ACCOUNT_CLOSURE_RECOVERY_GENERATION", "1")
+                .env_remove("PORTAL_ACCOUNT_CLOSURE_PUBLIC_KEY_HEX");
+            match authority {
+                Some(authority) => {
+                    command.env("OTERYN_LCFA_SOURCE_AUTHORITY", authority);
+                }
+                None => {
+                    command.env_remove("OTERYN_LCFA_SOURCE_AUTHORITY");
+                }
+            }
+            let output = command.output()?;
+            assert!(
+                output.status.success(),
+                "{profile}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{profile} did not run"
+            );
+        }
+        return Ok(());
+    };
+    let available = profile == "available";
+    let db = crate::reset_http::tests::db::Database::open()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL required")?;
+    let runtime = configured(db.pool.clone())?;
+    assert!(runtime.game_enabled());
+    assert_eq!(runtime.terminations.accepts_requests(), available);
+    let app =
+        crate::account_lifecycle_http::configured_router(db.pool.clone(), runtime.terminations)
+            .merge(crate::privacy_web::configured_router(db.pool.clone()))
+            .merge(crate::credentials_http::configured_router(
+                db.pool.clone(),
+                available,
+            ));
+    let peer = ConnectInfo("127.0.0.1:12345".parse::<std::net::SocketAddr>()?);
+    for language in [Language::En, Language::Pl] {
+        let lang = language.code();
+        let account: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+             VALUES($1,$2,'active',$3,now()) RETURNING id",
+        )
+        .bind(format!("{lang}@example.test"))
+        .bind(oteryn_identity::password::hash("closure test password")?)
+        .bind(lang)
+        .fetch_one(&db.pool)
+        .await?;
+        let token = format!("{:064x}", account.as_u128());
+        let csrf = "b".repeat(64);
+        let seed_session = || async {
+            sqlx::query(
+                "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,
+                         idle_expires_at,absolute_expires_at,sudo_until)
+                 VALUES($1,$2,$3,'',now()+interval '5 min',now()+interval '10 min',now()+interval '5 min')",
+            ).bind(Sha256::digest(token.as_bytes()).to_vec()).bind(account).bind(&csrf)
+                .execute(&db.pool).await
+        };
+        seed_session().await?;
+        let path = format!("/{lang}/account/privacy/delete");
+        let form =
+            format!("_csrf={csrf}&current_password=closure+test+password&confirmation=TERMINATE");
+        let call = |method: &str, path: &str, body: &str| {
+            let app = app.clone().layer(Extension(language));
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("host", "localhost")
+                .header("origin", "https://localhost")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header(
+                    "cookie",
+                    format!("{}={token}", oteryn_web::session::COOKIE_NAME),
+                )
+                .extension(peer)
+                .body(Body::from(body.to_owned()));
+            async move { Ok::<_, Box<dyn std::error::Error>>(app.oneshot(request?).await?) }
+        };
+        let has_closure_link = |pending| {
+            oteryn_identity::navigation::overview_actions(lang, false, pending)
+                .iter()
+                .any(|link| link.url == path)
+        };
+        assert_eq!(has_closure_link(false), available);
+        let privacy_path = format!("/{lang}/account/privacy");
+        let sudo_path = format!("/{lang}/account/sudo?return_to=closure");
+        let privacy = call("GET", &privacy_path, "").await?;
+        assert_eq!(privacy.status(), 200);
+        let body = axum::body::to_bytes(privacy.into_body(), 100_000).await?;
+        assert_eq!(
+            std::str::from_utf8(&body)?.contains(&format!("href=\"{path}\"")),
+            available
+        );
+        assert_eq!(
+            call("GET", &sudo_path, "").await?.status(),
+            if available { 200 } else { 404 }
+        );
+        if available {
+            let response = call("GET", &path, "").await?;
+            assert_eq!(response.status(), 200);
+            let body = axum::body::to_bytes(response.into_body(), 100_000).await?;
+            assert!(std::str::from_utf8(&body)?.contains(&format!("action=\"{path}\"")));
+            assert_eq!(
+                call("POST", &path, "confirmation=TERMINATE")
+                    .await?
+                    .status(),
+                403
+            );
+            assert_eq!(
+                call("POST", &path, &form.replace("TERMINATE", "wrong"))
+                    .await?
+                    .status(),
+                422
+            );
+            assert_eq!(call("POST", &path, &form).await?.status(), 303);
+            seed_session().await?;
+        } else {
+            assert_eq!(call("GET", &path, "").await?.status(), 404);
+            assert_eq!(call("POST", &path, &form).await?.status(), 405);
+            let sudo_form = format!("_csrf={csrf}&current_password=closure+test+password");
+            assert_eq!(call("POST", &sudo_path, &sudo_form).await?.status(), 404);
+            assert_eq!(
+                call("GET", &format!("/{lang}/account/sudo"), "")
+                    .await?
+                    .status(),
+                200
+            );
+            let termination: Uuid = sqlx::query_scalar(
+                "INSERT INTO account_terminations(account_id,scheduled_for)
+                         VALUES($1,now()+interval '14 days') RETURNING id",
+            )
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await?;
+            sqlx::query("INSERT INTO plat3_closure_lifecycle(account_id,generation) VALUES($1,1)")
+                .bind(account)
+                .execute(&db.pool)
+                .await?;
+            sqlx::query("INSERT INTO plat3_closure_work(termination_id,account_id,generation,close_operation_id)
+                         VALUES($1,$2,1,CASE WHEN $3 THEN uuidv7() END)")
+                .bind(termination).bind(account).bind(profile == "disabled").execute(&db.pool).await?;
+        }
+        assert!(has_closure_link(true));
+        assert_eq!(call("GET", &sudo_path, "").await?.status(), 200);
+        let cancel = format!("{path}/cancel");
+        let response = call("GET", &path, "").await?;
+        assert_eq!(response.status(), 200);
+        let body = axum::body::to_bytes(response.into_body(), 100_000).await?;
+        assert!(std::str::from_utf8(&body)?.contains(&format!("action=\"{cancel}\"")));
+        assert_eq!(call("POST", &cancel, &form).await?.status(), 303);
+        assert!(sqlx::query_scalar::<_, bool>(
+            "SELECT cancelled_at IS NOT NULL AND finalized_at IS NULL FROM account_terminations WHERE account_id=$1",
+        ).bind(account).fetch_one(&db.pool).await?);
+        if profile == "disabled" {
+            assert!(sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM plat3_closure_commands c
+                    JOIN plat3_closure_work w USING(termination_id)
+                    WHERE w.account_id=$1 AND c.command='ResolveAccountClosure' AND w.resolution='CANCEL')",
+            ).bind(account).fetch_one(&db.pool).await?);
+        }
+    }
+    db.close().await
+}

@@ -106,6 +106,16 @@ pub async fn address_available(
     if !email.contains('@') {
         return Ok(false);
     }
-    sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM accounts WHERE lower(email)=lower($2) AND id IS DISTINCT FROM $1) AND NOT EXISTS(SELECT 1 FROM account_backup_emails b JOIN accounts a ON a.id=b.account_id WHERE a.status<>'closed' AND lower(b.email)=lower($2) AND b.account_id IS DISTINCT FROM $1) AND NOT EXISTS(SELECT 1 FROM account_email_changes WHERE lower(new_email)=lower($2) AND account_id IS DISTINCT FROM $1 AND applied_at IS NULL AND cancelled_at IS NULL AND reverted_at IS NULL AND expires_at>clock_timestamp()) AND NOT EXISTS(SELECT 1 FROM account_email_changes WHERE kind='primary' AND lower(old_email)=lower($2) AND account_id IS DISTINCT FROM $1 AND applied_at IS NOT NULL AND cancelled_at IS NULL AND reverted_at IS NULL AND revert_until>clock_timestamp())")
+    sqlx::query_scalar(
+        "SELECT NOT EXISTS(SELECT FROM accounts WHERE lower(email)=lower($2) AND id IS DISTINCT FROM $1)
+         AND NOT EXISTS(SELECT FROM account_backup_emails b JOIN accounts a ON a.id=b.account_id
+             WHERE a.status<>'closed' AND lower(b.email)=lower($2) AND b.account_id IS DISTINCT FROM $1)
+         AND NOT EXISTS(SELECT FROM account_email_changes c JOIN accounts a ON a.id=c.account_id
+             WHERE a.status<>'closed' AND c.account_id IS DISTINCT FROM $1
+               AND c.cancelled_at IS NULL AND c.reverted_at IS NULL
+               AND ((c.applied_at IS NULL AND lower(c.new_email)=lower($2) AND c.expires_at>clock_timestamp())
+                 OR (c.kind='primary' AND c.applied_at IS NOT NULL AND lower(c.old_email)=lower($2)
+                     AND c.revert_until>clock_timestamp())))",
+    )
         .bind(owner).bind(email).fetch_one(conn).await
 }

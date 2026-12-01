@@ -24,6 +24,7 @@ pub fn game_closure_enabled() -> bool {
 
 pub fn closure_enabled() -> bool {
     game_closure_enabled()
+        && crate::termination::game_closure::runtime::roster_publisher_configured()
         && crate::termination::Config::from_env().is_ok_and(|config| config.enabled)
 }
 

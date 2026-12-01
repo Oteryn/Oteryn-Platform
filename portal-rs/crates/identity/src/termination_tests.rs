@@ -1145,3 +1145,215 @@ async fn residual_signup_mail_survives_a_live_delivery_lease() -> TestResult {
     );
     db.close().await
 }
+
+#[tokio::test]
+async fn disposal_erases_former_mailbox_invitations_after_delivery_releases_locks() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let account = db.account().await?;
+    let inviter = db.account().await?;
+    let old: String = sqlx::query_scalar(
+        "UPDATE accounts SET created_at=now()-interval '100 days' WHERE id=$1 RETURNING email",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_email_changes(account_id,kind,old_email,new_email,confirmation_hash,
+              revert_hash,immediate,apply_after,expires_at,revert_until,created_at,applied_at)
+         VALUES($1,'primary',$2,'replacement@example.test',sha256('confirm'::bytea),
+              sha256('revert'::bytea),true,now()-interval '50 days',now()-interval '42 days',
+              now()-interval '20 days',now()-interval '50 days',now()-interval '50 days')",
+    )
+    .bind(account)
+    .bind(&old)
+    .execute(&db.pool)
+    .await?;
+    sqlx::query("UPDATE accounts SET email='replacement@example.test' WHERE id=$1")
+        .bind(account)
+        .execute(&db.pool)
+        .await?;
+    let referral: Uuid = sqlx::query_scalar(
+        "INSERT INTO referral_email_invitations(inviter_id,recipient,kind,created_at)
+         VALUES($1,$2,'returning',now()-interval '51 days') RETURNING id",
+    )
+    .bind(inviter)
+    .bind(&old)
+    .fetch_one(&db.pool)
+    .await?;
+    // Returning mail and its first account binding share their transaction timestamp.
+    let mut referral_tx = db.pool.begin().await?;
+    sqlx::query("SET LOCAL oteryn.referrals_enabled = 'true'")
+        .execute(&mut *referral_tx)
+        .await?;
+    let bound: Uuid = sqlx::query_scalar(
+        "WITH binding AS (
+            INSERT INTO referral_campaign_invitations(inviter_id,invitee_id,kind,created_at)
+            VALUES($1,$2,'returning',now()-interval '60 days') RETURNING created_at
+         )
+         INSERT INTO referral_email_invitations(inviter_id,recipient,kind,created_at)
+         SELECT $1,'before-staff-edit@example.test','returning',created_at FROM binding RETURNING id",
+    )
+    .bind(inviter)
+    .bind(account)
+    .fetch_one(&mut *referral_tx)
+    .await?;
+    referral_tx.commit().await?;
+    let attempt: Uuid = sqlx::query_scalar(
+        "INSERT INTO referral_email_attempts(invitation_id,inviter_id) VALUES($1,$2) RETURNING id",
+    )
+    .bind(referral)
+    .bind(inviter)
+    .fetch_one(&db.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id,created_at)
+         VALUES($1,'players.account.edited',$2::uuid::text,'null','{\"field\":\"email\"}',
+                uuidv7(),now()-interval '55 days')",
+    )
+    .bind(inviter)
+    .bind(account)
+    .execute(&db.pool)
+    .await?;
+    let staff_ids: Vec<Uuid> = sqlx::query_scalar(
+        "WITH issued AS (SELECT id AS role_id FROM roles ORDER BY id LIMIT 1)
+         INSERT INTO staff_invitations(inviter,email,role_id,locale,token_hash,created_at,expires_at)
+         SELECT $1,$2,role_id,locale,sha256(convert_to(stamp::text,'UTF8')),stamp,stamp+interval '1 day'
+         FROM issued CROSS JOIN (VALUES ('pl',now()-interval '51 days'),
+                                       ('en',now()-interval '40 days'),
+                                       ('en',now()-interval '60 days')) fixtures(locale,stamp)
+         RETURNING id",
+    )
+    .bind(inviter)
+    .bind(&old)
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(staff_ids.len(), 3);
+    let service = service(&db, Arc::new(BoundaryFixture::default()))?;
+    let closure = request(&service, account).await?;
+    db.due(closure.id).await?;
+    assert_eq!(service.run_worker(10).await?.finalized, 1);
+    sqlx::query(
+        "UPDATE account_terminations SET finalized_at=now()-interval '31 days' WHERE id=$1",
+    )
+    .bind(closure.id)
+    .execute(&db.pool)
+    .await?;
+
+    let mut delivering = db.pool.begin().await?;
+    sqlx::query("SELECT id FROM referral_email_attempts WHERE id=$1 FOR UPDATE")
+        .bind(attempt)
+        .execute(&mut *delivering)
+        .await?;
+    let retention = retention::Retention(db.pool.clone());
+    retention.run(10).await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT disposed_at IS NULL FROM account_terminations WHERE id=$1"
+        )
+        .bind(closure.id)
+        .fetch_one(&db.pool)
+        .await?
+    );
+    delivering.commit().await?;
+
+    let staff: Uuid =
+        sqlx::query_scalar("SELECT id FROM staff_invitations WHERE id=ANY($1) AND locale='pl'")
+            .bind(&staff_ids)
+            .fetch_one(&db.pool)
+            .await?;
+    let job: Uuid = sqlx::query_scalar(
+        "INSERT INTO outbox(kind,payload,idempotency_key)
+         VALUES('email.staff_invitation',jsonb_build_object('invitation',$1::uuid),$1::uuid::text)
+         RETURNING id",
+    )
+    .bind(staff)
+    .fetch_one(&db.pool)
+    .await?;
+    let jobs = oteryn_db::outbox::claim(&db.pool, 1, 600).await?;
+    assert_eq!(jobs.first().map(|row| row.id), Some(job));
+    retention.run(10).await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT disposed_at IS NULL FROM account_terminations WHERE id=$1"
+        )
+        .bind(closure.id)
+        .fetch_one(&db.pool)
+        .await?
+    );
+    assert!(oteryn_db::outbox::finish(&db.pool, &jobs[0], None, false).await?);
+
+    retention::Retention(db.pool.clone()).run(10).await?;
+    retention.run(10).await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT NOT EXISTS(SELECT FROM referral_email_invitations WHERE id=$1)
+            AND NOT EXISTS(SELECT FROM referral_email_attempts WHERE id=$2)
+            AND NOT EXISTS(SELECT FROM staff_invitations WHERE id=$3)
+            AND NOT EXISTS(SELECT FROM outbox WHERE id=$4)
+            AND (SELECT count(*) FROM staff_invitations WHERE id=ANY($5) AND locale='en') = 2
+            AND EXISTS(SELECT FROM account_terminations WHERE id=$6 AND disposed_at IS NOT NULL)
+            AND NOT EXISTS(SELECT FROM referral_email_invitations WHERE id=$7)",
+        )
+        .bind(referral)
+        .bind(attempt)
+        .bind(staff)
+        .bind(job)
+        .bind(&staff_ids)
+        .bind(closure.id)
+        .bind(bound)
+        .fetch_one(&db.pool)
+        .await?
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn signup_reclaims_former_mailbox_only_after_finalization() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let account = db.account().await?;
+    let old: String = sqlx::query_scalar(
+        "INSERT INTO account_email_changes(account_id,kind,old_email,new_email,confirmation_hash,
+              revert_hash,immediate,apply_after,expires_at,revert_until,applied_at)
+         SELECT id,'primary',email,'replacement@example.test',sha256('confirm'::bytea),
+              sha256('revert'::bytea),true,now(),now()+interval '8 days',now()+interval '30 days',now()
+         FROM accounts WHERE id=$1 RETURNING old_email",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    sqlx::query("UPDATE accounts SET email='replacement@example.test' WHERE id=$1")
+        .bind(account)
+        .execute(&db.pool)
+        .await?;
+    let fixture = Arc::new(BoundaryFixture::default());
+    let service = service(&db, fixture.clone())?;
+    let closure = request(&service, account).await?;
+    db.due(closure.id).await?;
+    fixture.fail_revoke.store(true, Ordering::SeqCst);
+    assert_eq!(service.run_worker(10).await?.blocked, 1);
+    let mut tx = db.pool.begin().await?;
+    assert!(
+        crate::accounts::Accounts::create(&mut tx, &old, "fixture", "pl")
+            .await?
+            .is_none()
+    );
+    tx.rollback().await?;
+    fixture.fail_revoke.store(false, Ordering::SeqCst);
+    assert_eq!(service.run_worker(10).await?.finalized, 1);
+    let mut tx = db.pool.begin().await?;
+    let owner = crate::accounts::Accounts::create(&mut tx, &old, "fixture", "en")
+        .await?
+        .ok_or("closed account still reserves its former primary")?;
+    tx.commit().await?;
+    assert_ne!(owner.id, account);
+    assert_eq!(
+        crate::accounts::Accounts {
+            pool: db.pool.clone()
+        }
+        .find_by_email(&old)
+        .await?
+        .map(|record| record.id),
+        Some(owner.id)
+    );
+    db.close().await
+}

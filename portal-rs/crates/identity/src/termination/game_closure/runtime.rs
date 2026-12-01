@@ -1,6 +1,40 @@
 //! Owner-accepted defaults and a transaction-bound production recovery fence.
 use super::*;
 
+pub fn roster_publisher_configured() -> bool {
+    roster_publisher_available(|key| std::env::var(key).ok())
+}
+
+fn roster_publisher_available(get: impl Fn(&str) -> Option<String>) -> bool {
+    get("OTERYN_LCFA_ENABLED").as_deref() == Some("true")
+        && matches!(
+            get("OTERYN_ENV").as_deref(),
+            Some("testing" | "preprod" | "production")
+        )
+        && get("OTERYN_LCFA_SOURCE_AUTHORITY")
+            .is_some_and(|authority| source_authority_valid(&authority))
+}
+
+#[test]
+fn roster_configuration_requires_enabled_publisher_and_valid_authority() {
+    let configured = |enabled, environment, authority: Option<&str>| {
+        roster_publisher_available(|key| {
+            match key {
+                "OTERYN_LCFA_ENABLED" => Some(enabled),
+                "OTERYN_ENV" => Some(environment),
+                "OTERYN_LCFA_SOURCE_AUTHORITY" => authority,
+                _ => None,
+            }
+            .map(str::to_owned)
+        })
+    };
+    assert!(configured("true", "production", Some("oteryn:roster")));
+    assert!(!configured("false", "production", Some("oteryn:roster")));
+    assert!(!configured("true", "local", Some("oteryn:roster")));
+    assert!(!configured("true", "production", None));
+    assert!(!configured("true", "production", Some("invalid authority")));
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub enabled: bool,
@@ -190,6 +224,11 @@ impl GameBoundary {
             ("CLOSE" | "CANCEL", "active" | "suspended") | ("FINALIZE", "closed")
         ) {
             return Err(Error::UnknownState);
+        }
+        if phase == "CLOSE" {
+            // Older workers could issue an intent while a change was live.
+            // Refuse authorization for those intents until the blocker clears.
+            super::super::check_local_blockers(&mut tx, account).await?;
         }
         // The finalized event and the financial disposition commit together.
         // A later verified reversal remains a reconciliation obligation, but

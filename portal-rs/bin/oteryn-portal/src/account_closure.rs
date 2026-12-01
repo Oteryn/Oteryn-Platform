@@ -26,13 +26,14 @@ impl Runtime {
     }
 }
 pub fn configured(pool: PgPool) -> Result<Runtime, Box<dyn std::error::Error>> {
-    let termination = termination::Config::from_env()?;
+    let mut termination = termination::Config::from_env()?;
     let config = runtime::Config::from_env()?;
     // Continue receiving Game proof for accepted closures while intake is off.
     let game = config.boundary(
         Arc::new(crate::account_lifecycle_http::TerminationBoundary),
         true,
     )?;
+    termination.enabled &= game.is_some() && runtime::roster_publisher_configured();
     let boundary: Arc<dyn termination::Boundary> = game.as_ref().map_or_else(
         || {
             Arc::new(crate::account_lifecycle_http::TerminationBoundary)

@@ -117,6 +117,21 @@ pub(crate) async fn cancel_pending(
         .await?;
     Ok(())
 }
+
+/// The caller holds the account lock shared by address changes and closure.
+pub(crate) async fn has_live_change(
+    db: &mut PgConnection,
+    account: AccountId,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM account_email_changes WHERE account_id=$1
+            AND applied_at IS NULL AND cancelled_at IS NULL AND reverted_at IS NULL
+            AND expires_at>clock_timestamp())",
+    )
+    .bind(account)
+    .fetch_one(db)
+    .await
+}
 #[derive(Clone)]
 pub struct Service {
     pub pool: PgPool,
@@ -294,6 +309,9 @@ impl Service {
             .proof(&mut tx, account, input.recovery, &input.proof)
             .await?
             || new == old
+            // The same account lock fences Close issuance. Changes can start
+            // during grace, but must finish before Platform authorizes Close.
+            || crate::termination::game_closure::close_issued(&mut tx, account).await?
             || !available(&mut tx, account, &new).await?
         {
             return Ok(Outcome::Refused);

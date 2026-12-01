@@ -2072,15 +2072,23 @@ async fn character_mtls_publications_reach_decoder_without_headers() -> TestResu
 
 #[tokio::test]
 async fn delayed_finalize_commit_resolves_original_command() -> TestResult {
-    delayed_resolution_commit_resolves_original_command(true).await
+    delayed_resolution_commit_resolves_original_command(true, false).await
 }
 
 #[tokio::test]
 async fn delayed_cancel_commit_resolves_original_command() -> TestResult {
-    delayed_resolution_commit_resolves_original_command(false).await
+    delayed_resolution_commit_resolves_original_command(false, false).await
 }
 
-async fn delayed_resolution_commit_resolves_original_command(finalize: bool) -> TestResult {
+#[tokio::test]
+async fn staff_lookup_preserves_earlier_restoration_after_next_snapshot() -> TestResult {
+    delayed_resolution_commit_resolves_original_command(false, true).await
+}
+
+async fn delayed_resolution_commit_resolves_original_command(
+    finalize: bool,
+    supersede: bool,
+) -> TestResult {
     use axum::{
         body::Body,
         http::{Request, StatusCode},
@@ -2180,6 +2188,62 @@ async fn delayed_resolution_commit_resolves_original_command(finalize: bool) -> 
         .ok_or("missing closure")?;
     assert_eq!(status.platform, platform_state);
     assert_eq!(status.game, GameState::Confirmed);
+    if supersede {
+        let restarted = boundary(settings(), recovery);
+        let next_worker = service(&db, restarted.clone());
+        let (next, close) = issue(&db, &next_worker, account).await;
+        let (_, mut next_projection, _) = publications(&close, 0, &restarted.authority);
+        next_projection.projection_revision =
+            (wire::number(&projection.projection_revision, true)? + 1).to_string();
+        assert_eq!(
+            publish_projection(serde_json::to_vec(&next_projection)?).await?,
+            StatusCode::OK
+        );
+        assert_eq!(
+            operator_status(&db.pool, &t.id.to_string()).await?.as_ref(),
+            Some(&status)
+        );
+        assert_eq!(
+            next_worker
+                .latest_status(account)
+                .await?
+                .ok_or("missing next closure")?
+                .id,
+            next.id
+        );
+        assert_eq!(publish_projection(snapshot.clone()).await?, StatusCode::OK);
+        let notice: Uuid = sqlx::query_scalar(
+            "INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation)
+             VALUES(uuidv7(),'{}',lpad('5',20,'0')) RETURNING restore_event_id",
+        ).fetch_one(&db.pool).await?;
+        assert_eq!(
+            operator_status(&db.pool, &t.id.to_string())
+                .await?
+                .ok_or("missing old closure")?
+                .game,
+            GameState::Unavailable
+        );
+        sqlx::query(
+            "UPDATE character_restore_notices SET acknowledged_at=now() WHERE restore_event_id=$1",
+        )
+        .bind(notice)
+        .execute(&db.pool)
+        .await?;
+        next_projection.projection_epoch = "4".into();
+        assert_eq!(
+            publish_projection(serde_json::to_vec(&next_projection)?).await?,
+            StatusCode::OK
+        );
+        assert_eq!(publish_projection(snapshot).await?, StatusCode::OK);
+        assert_eq!(
+            operator_status(&db.pool, &t.id.to_string())
+                .await?
+                .ok_or("missing old closure")?
+                .game,
+            GameState::Unavailable
+        );
+        return db.close().await;
+    }
     // A newer authenticated epoch withdraws the old proof. Game can publish
     // the same terminal decision again without issuing another resolution.
     let mut watermark = Watermark::parse(include_bytes!("../fixtures/watermark.json"))?;
@@ -2643,5 +2707,109 @@ async fn postgres_operator_reconciles_retained_close_only_with_fresh_restore_pro
             .is_none()
     );
     assert_eq!(s.run_worker(100).await?.finalized, 1);
+    db.close().await
+}
+
+async fn seed_live_email_change(pool: &PgPool, account: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO account_email_changes(account_id,kind,old_email,new_email,confirmation_hash,
+                                         revert_hash,immediate,apply_after,expires_at,revert_until)
+         SELECT id,'primary',email,'replacement@example.test',sha256('confirm'::bytea),
+                sha256('revert'::bytea),false,now()+interval '7 days',now()+interval '8 days',
+                now()+interval '30 days' FROM accounts WHERE id=$1",
+    )
+    .bind(account)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_waits_for_live_email_change_before_issuing_close() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let account = db.account().await?;
+    let recovery = Arc::new(Recovery(AtomicU64::new(3)));
+    let game = boundary(settings(), recovery.clone());
+    let closure = request(&service(&db, game.clone()), account).await;
+    seed_live_email_change(&db.pool, account).await?;
+    db.due(closure.id).await?;
+    let worker = service(&db, boundary(settings(), recovery));
+    assert_eq!(worker.run_worker(10).await?.blocked, 1);
+    assert!(game.pending_intents(&db.pool, 0, 10).await?.is_empty());
+    sqlx::query("UPDATE account_email_changes SET expires_at=now() WHERE account_id=$1")
+        .bind(account)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(worker.run_worker(10).await?.blocked, 1);
+    let intents = game.pending_intents(&db.pool, 0, 10).await?;
+    assert_eq!(intents.len(), 1);
+    let close = Intent::parse(&intents[0])?;
+    assert_eq!(close.termination_id, closure.id.to_string());
+    assert_eq!(close.command, "CloseAccount");
+    publish(&db, &game, &close, true).await;
+    assert_eq!(worker.run_worker(10).await?.finalized, 1);
+    db.close().await
+}
+
+#[tokio::test]
+async fn lifecycle_attestation_refuses_a_pre_upgrade_close_with_live_email_change() -> TestResult {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use oteryn_internal_api::guard::{Binding, Identity, IdentityMap, VerifiedClient};
+    use tower::ServiceExt;
+
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let account = db.account().await?;
+    let game = boundary(settings(), Arc::new(Recovery(AtomicU64::new(3))));
+    let worker = service(&db, game.clone());
+    let (closure, _) = issue(&db, &worker, account).await;
+    seed_live_email_change(&db.pool, account).await?;
+    let peer = Identity::san("closure-character")?;
+    let app = http::router(
+        db.pool.clone(),
+        game,
+        String::new(),
+        Arc::new(IdentityMap::new(vec![Binding {
+            identity: peer.clone(),
+            group: http::GROUP.into(),
+        }])?),
+    );
+    let raw = serde_json::to_vec(&wire::LifecycleRequest {
+        contract_version: 2,
+        operation: "ReadAccountClosureLifecycleV1".into(),
+        source_authority: "oteryn:character-authority:primary".into(),
+        account_id: account.to_string(),
+        termination_id: closure.id.to_string(),
+        recovery_generation: "3".into(),
+        audience: "OTERYN_PLATFORM_CHARACTER_AUTHORITY".into(),
+    })?;
+    let call = || async {
+        let request = Request::post("/internal/v1/game-auth/account-closure/lifecycle/read")
+            .header("content-type", "application/json")
+            .extension(VerifiedClient::from_verified_tls13_http11(peer.clone()))
+            .body(Body::from(raw.clone()))?;
+        Ok::<_, Box<dyn std::error::Error>>(app.clone().oneshot(request).await?)
+    };
+    assert_eq!(call().await?.status(), StatusCode::SERVICE_UNAVAILABLE);
+    sqlx::query("UPDATE account_email_changes SET cancelled_at=now() WHERE account_id=$1")
+        .bind(account)
+        .execute(&db.pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'",
+    ).bind(account).execute(&db.pool).await?;
+    assert_eq!(call().await?.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let survivor = db.account().await?;
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'",
+    ).bind(survivor).execute(&db.pool).await?;
+    let reply = call().await?;
+    assert_eq!(reply.status(), StatusCode::OK);
+    let observed: wire::LifecycleObservation =
+        serde_json::from_slice(&axum::body::to_bytes(reply.into_body(), 2048).await?)?;
+    assert_eq!(observed.phase, "CLOSE");
+    assert!(observed.financial_obligations_clear);
     db.close().await
 }

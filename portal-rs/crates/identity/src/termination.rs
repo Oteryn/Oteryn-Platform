@@ -193,10 +193,13 @@ pub struct Terminations {
     config: Config,
     boundary: Arc<dyn Boundary>,
 }
-async fn check_role_survivors(
+async fn check_local_blockers(
     tx: &mut Transaction<'_, Postgres>,
     account: AccountId,
 ) -> Result<()> {
+    if crate::email_change::has_live_change(tx, account).await? {
+        return Err(Error::UnknownState);
+    }
     // Role mutations take the same fence after locking the affected accounts.
     sqlx::query("SELECT pg_advisory_xact_lock(71010)")
         .execute(&mut **tx)
@@ -269,7 +272,7 @@ impl Terminations {
             return Ok(pending);
         }
         self.boundary.check_blockers(&mut tx, account).await?;
-        check_role_survivors(&mut tx, account).await?;
+        check_local_blockers(&mut tx, account).await?;
         // Sudo may have expired while waiting for one of the blocker locks.
         self.boundary.authorize(&mut tx, account, proof).await?;
         let termination: Termination = sqlx::query_as("INSERT INTO account_terminations (account_id,scheduled_for) VALUES ($1,now()+make_interval(days=>$2)) RETURNING *")
@@ -326,6 +329,8 @@ impl Terminations {
                     .fetch_one(&mut *tx)
                     .await?;
                 if eligible && due {
+                    self.boundary.check_blockers(&mut tx, account).await?;
+                    check_local_blockers(&mut tx, account).await?;
                     self.boundary.prepare(&mut tx, &termination).await?;
                 }
             }
@@ -352,7 +357,7 @@ impl Terminations {
             return Ok(false);
         }
         self.boundary.check_blockers(&mut tx, account).await?;
-        check_role_survivors(&mut tx, account).await?;
+        check_local_blockers(&mut tx, account).await?;
         self.boundary.revoke(&mut tx, account, true).await?;
         // Retain only the verified address digests needed to dispose of
         // invitations whose recipient is an address rather than an account ID.

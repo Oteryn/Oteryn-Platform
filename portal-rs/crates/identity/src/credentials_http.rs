@@ -286,7 +286,7 @@ async fn show_sudo(
     OriginalUri(uri): OriginalUri,
 ) -> Result<Response, StatusCode> {
     let (return_to, _, before) = sudo_target(&uri)?;
-    if !service.enabled {
+    if !service.enabled || matches!(return_to, SudoReturn::Closure) {
         let account = session.account_id().await.ok_or(StatusCode::NOT_FOUND)?;
         check_closure_sudo(&service.pool, return_to, intake, account).await?;
     }
@@ -452,7 +452,7 @@ async fn sudo(
     else {
         return Err(StatusCode::UNAUTHORIZED);
     };
-    if !service.enabled {
+    if !service.enabled || matches!(return_to, SudoReturn::Closure) {
         check_closure_sudo(&mut *tx, return_to, intake, id).await?;
     }
     if !credentials::verify(input.current_password, password)

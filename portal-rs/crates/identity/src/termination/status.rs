@@ -145,7 +145,8 @@ async fn read(
                 w.close_operation_id IS NOT NULL AS close_issued,
                 COALESCE(w.invalid OR (w.close_operation_id IS NOT NULL AND (s.invalid OR f.invalid)), false) AS conflict,
                 attempt.receipt->>'outcome' AS outcome,
-                COALESCE(f.highest_epoch = s.epoch
+                COALESCE(f.highest_epoch = record.epoch
+                    AND NOT EXISTS (SELECT FROM character_restore_notices WHERE acknowledged_at IS NULL)
                     AND attempt.receipt->'result_data'->>'closure_state' =
                         CASE WHEN t.cancelled_at IS NOT NULL THEN 'CANCELLED'
                              WHEN t.finalized_at IS NOT NULL THEN 'FINALIZED' END
@@ -159,6 +160,7 @@ async fn read(
          LEFT JOIN plat3_closure_work w ON w.termination_id=t.id AND w.account_id=t.account_id
          LEFT JOIN plat3_closure_feed f ON f.id=1
          LEFT JOIN plat3_closure_snapshots s ON s.account_id=t.account_id
+         LEFT JOIN plat3_closure_terminal_snapshots h ON h.termination_id=t.id
          LEFT JOIN LATERAL (
              SELECT c.operation_id, convert_from(r.receipt,'UTF8')::jsonb AS receipt, r.receipt_sha256
              FROM plat3_closure_commands c
@@ -169,7 +171,13 @@ async fn read(
              ORDER BY c.source_revision DESC LIMIT 1
          ) attempt ON true
          LEFT JOIN LATERAL (
-             SELECT convert_from(s.snapshot,'UTF8')::jsonb->'closures'->0 AS data
+             SELECT candidate.data, candidate.epoch
+             FROM (VALUES
+                 (convert_from(s.snapshot,'UTF8')::jsonb->'closures'->0, s.epoch, 0),
+                 (convert_from(h.snapshot,'UTF8')::jsonb->'closures'->0, h.epoch, 1)
+             ) candidate(data,epoch,priority)
+             WHERE candidate.data->>'termination_id'=t.id::text
+             ORDER BY candidate.priority LIMIT 1
          ) record ON true
          WHERE (t.account_id=$1 AND $2::uuid IS NULL)
             OR (t.id=$2 AND $1::uuid IS NULL)
