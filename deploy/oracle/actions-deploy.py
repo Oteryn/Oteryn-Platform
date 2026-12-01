@@ -353,7 +353,7 @@ def release_probes(containers, deadline, *, with_worker=True):
         started = containers['portal-worker']['State'].get('StartedAt')
         if not isinstance(started, str) or not started:
             raise ValueError('worker start timestamp is missing')
-    role_ready('portal', deadline)
+    role_ready('portal', deadline, '--require-signup')
     for path in ('/readyz', '/en/register', '/pl/register'):
         http_ready(address, PORTAL_HTTP_PORT, path, deadline)
     if with_worker:

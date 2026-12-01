@@ -11,10 +11,8 @@ pub async fn command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         [role] if role == "gateway" => {
             gateway(&oteryn_gateway::config::Config::from_env()?).await?
         }
-        [role] if role == "serve" => {
-            let db = pool()?;
-            tokio::time::timeout(BUDGET, schema(&db)).await??
-        }
+        [role] if role == "serve" => serve(false).await?,
+        [role, option] if role == "serve" && option == "--require-signup" => serve(true).await?,
         [role, started] if role == "worker" => {
             // Docker StartedAt is RFC3339. Do not interpret Postgres special values
             // (such as infinity or epoch) or accept a missing incarnation bound.
@@ -28,7 +26,7 @@ pub async fn command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         }
         _ => {
             return Err(
-                "usage: oteryn-portal check-readiness serve|gateway|worker <started-at>".into(),
+                "usage: oteryn-portal check-readiness serve [--require-signup] | gateway | worker <started-at>".into(),
             );
         }
     };
@@ -36,6 +34,14 @@ pub async fn command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         return Err("release dependency is not ready".into());
     }
     Ok(())
+}
+
+async fn serve(require_signup: bool) -> Result<bool, Box<dyn std::error::Error>> {
+    let db = pool()?;
+    if require_signup && !crate::registration_delivery::ready(db.clone()) {
+        return Err("registration delivery is not configured".into());
+    }
+    Ok(tokio::time::timeout(BUDGET, schema(&db)).await??)
 }
 
 fn pool() -> Result<PgPool, Box<dyn std::error::Error>> {
@@ -117,16 +123,9 @@ async fn gateway(
         return Ok(true);
     }
     let mut config = config.clone();
-    // Reuse the configured upstream URL, CA, and transport. This path is
-    // served by the private issuer, separate from its unconditional /health.
-    config.base_url.push_str(if config.protocol3 {
-        "/release-protocol3"
-    } else {
-        "/release"
-    });
     config.ready_timeout = config.ready_timeout.min(BUDGET);
     Ok(oteryn_gateway::issuer::IssuerClient::from_config(&config)?
-        .ready()
+        .release_ready(config.protocol3)
         .await)
 }
 
