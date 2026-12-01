@@ -537,13 +537,29 @@ test('Staff moderation publishes a password-confirmed Game sanction once', async
   expect(await query('SELECT 1 FROM support_enforcement_commands WHERE operation_id=$1', [operation])).toEqual([]);
 
   const sudo = `/${lang}/admin/moderation/enforcement/confirm`;
+  const opened = page.waitForResponse(response => response.request().isNavigationRequest()
+    && response.request().method() === 'GET' && new URL(response.url()).pathname === sudo);
   await page.locator(`main a[href="${sudo}"]`).click();
+  expect((await opened).status()).toBe(200);
+  await expect(page.locator('html')).toHaveAttribute('lang', lang);
   const sudoForm = await formPayload(page.locator('form').filter({ has: page.locator('[name=current_password]') }));
+  const sudoEvents = () => query(
+    "SELECT 1 AS confirmed FROM credential_security_events WHERE account_id=$1 AND kind='sudo_confirmed'",
+    [staff.account.id],
+  );
+  expect((await post(page, sudoForm.target ?? sudo, { current_password: staff.account.password })).status()).toBe(403);
+  const wrongPassword = await post(page, sudoForm.target ?? sudo, {
+    ...sudoForm.fields, current_password: `${staff.account.password}wrong`,
+  });
+  expect(wrongPassword.status()).toBe(302);
+  expect(wrongPassword.headers()['location']).toBe(sudo);
+  expect(await sudoEvents()).toEqual([]);
   const confirmed = await post(page, sudoForm.target ?? sudo, {
     ...sudoForm.fields, current_password: staff.account.password,
   });
   expect(confirmed.status()).toBe(302);
   expect(confirmed.headers()['location']).toBe(create);
+  expect(await sudoEvents()).toEqual([{ confirmed: 1 }]);
   expect((await page.goto(create)).status()).toBe(200);
   input._csrf = (await formPayload(form)).fields._csrf;
   expect((await post(page, target, { ...input, _csrf: 'invalid' })).status()).toBe(403);

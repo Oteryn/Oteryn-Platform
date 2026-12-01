@@ -8,7 +8,8 @@ export const sample=(route,lang)=>route.replaceAll('{lang}',lang).replaceAll('{k
 // One test per route: let the shards split this file by test, not as one block.
 test.describe.configure({mode:'parallel'});
 const seen = new Set();
-for (const row of rows) {
+// Entries with an owning spec run in that journey's fixture environment.
+for (const row of rows.filter(row => !row.spec)) {
   const title = row.case ?? `route ${row.crate} ${row.route}`;
   if (seen.has(title)) throw new Error('Duplicate route expectation: ' + title);
   seen.add(title);

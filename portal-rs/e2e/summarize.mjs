@@ -18,10 +18,10 @@ const routes=inventory.routes.map(row=>{
  const caseName=expected?.case??title;
  const additional=(expected?.additionalChecks??[]).map(check=>({...check,case:caseName}));
  const passed=expected&&projects.every(project=>{
-  const executed=cases.find(c=>c.project===project&&c.case===caseName);
+  const executed=cases.find(c=>c.project===project&&c.case===caseName&&(!expected.spec||c.spec===expected.spec));
   return executed?.status==='passed'&&executed.attempts===1;
  });
- return {...row,actor:expected?.actor,method:expected?.method,status:expected?.status,reason:expected?.reason,case:caseName,...(additional.length?{additional}:{}),result:passed?(row.notApplicable?'NOT_APPLICABLE':'PASS'):'UNCOVERED'};
+ return {...row,actor:expected?.actor,method:expected?.method,status:expected?.status,reason:expected?.reason,case:caseName,...(expected?.spec?{spec:expected.spec}:{}),...(additional.length?{additional}:{}),result:passed?(row.notApplicable?'NOT_APPLICABLE':'PASS'):'UNCOVERED'};
 });
 const sections=inventory.sections.map(row=>({...row,result:projects.every(project=>cases.some(c=>c.project===project&&c.case===`registry ${row.section}: destination and shared shell`&&c.status==='passed'&&c.attempts===1))?'PASS':'UNCOVERED'}));
 const files=execFileSync('git',['ls-files','--cached','--others','--exclude-standard','portal-rs'],{cwd:path.dirname(root),encoding:'utf8'}).trim().split('\n').filter(f=>!['portal-rs/e2e/REPORT.md','portal-rs/e2e/qualification.json','portal-rs/e2e/COVERAGE.md'].includes(f)).sort();
@@ -36,7 +36,7 @@ for(const row of routes){
  const checks=[row,...(row.additional??[])];
  const titles=checks.map(check=>`\`${check.case}\``).join(', ');
  const outcomes=checks.map(check=>`${check.method} ${check.status}; ${row.notApplicable||check.reason}`).join('<br>');
- lines.push(`| \`${row.route}\` | ${row.crate} | ${row.flags.join(', ')||'always mounted'} | ${row.actor} | routes.spec.mjs — ${titles} | ${row.result}: ${outcomes} |`);
+ lines.push(`| \`${row.route}\` | ${row.crate} | ${row.flags.join(', ')||'always mounted'} | ${row.actor} | ${row.spec??'routes.spec.mjs'} — ${titles} | ${row.result}: ${outcomes} |`);
 }
 lines.push('','## Registry and footer sections','','The expected section sequence comes from each module’s navigation.rs and the startup registration order. Each destination case checks its exact group sequence and a single current page; the separate keyboard/touch case opens every group and activates its final link. Footer membership is retained below.','','| Section | Route | Module | Group | Footer | Spec + case | Result |','| --- | --- | --- | --- | --- | --- | --- |');
 for(const row of sections)lines.push(`| ${row.section} | \`${row.path}\` | ${row.crate} | ${row.group} | ${row.footer} | navigation.spec.mjs — registry ${row.section}: destination and shared shell | ${row.result} |`);

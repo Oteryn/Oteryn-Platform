@@ -161,6 +161,8 @@ for row in rows.values():
             row['flags']=sorted(set(row['flags']+['OTERYN_ACCOUNT_LOGIN']))
         if row['route'].endswith('/mfa/native-devices'):
             row['flags']=sorted(set(row['flags']+['OTERYN_PANEL_NATIVE_DEVICES_ENABLED']))
+        if row['route']=='/{lang}/admin/moderation/enforcement/confirm':
+            row['flags']=sorted(set(row['flags']+['PORTAL_GAME_ENFORCEMENT_ENABLED']))
 for row in rows.values():
     if row['crate']=='bazaar' and row['route']=='/{lang}/bazaar/items/{id}/{action}':
         row['notApplicable']='Compatibility item action adapter is not mounted when the qualified Bazaar runtime is selected; current actions use account/bazaar listing bids and control endpoints (bazaar.spec.mjs). The absence is asserted as 404.'

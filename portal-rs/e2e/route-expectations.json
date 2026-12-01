@@ -269,6 +269,33 @@
     "reason": "staff password confirmation requires grant access"
   },
   {
+    "crate": "identity",
+    "route": "/{lang}/admin/moderation/enforcement/confirm",
+    "actor": "game_master_senior",
+    "spec": "specs/panels/gm-enforce.spec.mjs",
+    "case": "Staff moderation publishes a password-confirmed Game sanction once",
+    "method": "POST",
+    "status": 302,
+    "reason": "valid password confirmation returns to sanction creation and permits one durable issuance",
+    "additionalChecks": [
+      {
+        "method": "GET",
+        "status": 200,
+        "reason": "authorized staff opens the localized confirmation form from sanction creation"
+      },
+      {
+        "method": "POST",
+        "status": 403,
+        "reason": "missing CSRF cannot confirm the password"
+      },
+      {
+        "method": "POST",
+        "status": 302,
+        "reason": "incorrect password returns to the confirmation form without recording confirmation"
+      }
+    ]
+  },
+  {
     "crate": "atlas",
     "route": "/{lang}/atlas/bestiary/{character}",
     "actor": "player",

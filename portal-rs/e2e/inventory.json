@@ -1019,7 +1019,7 @@
         "OTERYN_ADMIN_PANEL"
       ],
       "sources": [
-        "crates/admin/src/support_web.rs:177"
+        "crates/admin/src/support_web.rs:178"
       ]
     },
     {
@@ -1032,7 +1032,7 @@
         "OTERYN_ADMIN_PANEL"
       ],
       "sources": [
-        "crates/admin/src/support_web.rs:181"
+        "crates/admin/src/support_web.rs:182"
       ]
     },
     {
@@ -1046,7 +1046,7 @@
         "OTERYN_SUPPORT_TICKETS"
       ],
       "sources": [
-        "crates/admin/src/support_web.rs:186"
+        "crates/admin/src/support_web.rs:187"
       ]
     },
     {
@@ -1059,7 +1059,7 @@
         "OTERYN_ADMIN_PANEL"
       ],
       "sources": [
-        "crates/admin/src/support_web.rs:188"
+        "crates/admin/src/support_web.rs:189"
       ]
     },
     {
@@ -1072,7 +1072,7 @@
         "OTERYN_ADMIN_PANEL"
       ],
       "sources": [
-        "crates/admin/src/support_web.rs:188"
+        "crates/admin/src/support_web.rs:189"
       ]
     },
     {
@@ -1087,7 +1087,7 @@
         "OTERYN_SUPPORT_TICKETS"
       ],
       "sources": [
-        "crates/admin/src/support_web.rs:191"
+        "crates/admin/src/support_web.rs:192"
       ]
     },
     {
@@ -1101,7 +1101,7 @@
         "OTERYN_ADMIN_PANEL"
       ],
       "sources": [
-        "crates/admin/src/support_web.rs:191"
+        "crates/admin/src/support_web.rs:192"
       ]
     },
     {
@@ -1115,7 +1115,7 @@
         "OTERYN_ADMIN_PANEL"
       ],
       "sources": [
-        "crates/admin/src/support_web.rs:191"
+        "crates/admin/src/support_web.rs:192"
       ]
     },
     {
@@ -1153,13 +1153,14 @@
         "OTERYN_ADMIN_CONSOLE",
         "OTERYN_ADMIN_PANEL",
         "OTERYN_REPORTS_ENABLED",
-        "OTERYN_SUPPORT_TICKETS"
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
       ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/admin/src/web.rs:564"
+        "crates/admin/src/web.rs:579"
       ]
     },
     {
@@ -1171,14 +1172,15 @@
         "OTERYN_ADMIN_CONSOLE",
         "OTERYN_ADMIN_PANEL",
         "OTERYN_REPORTS_ENABLED",
-        "OTERYN_SUPPORT_TICKETS"
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
       ],
       "methods": [
         "GET",
         "POST"
       ],
       "sources": [
-        "crates/admin/src/web.rs:569"
+        "crates/admin/src/web.rs:584"
       ]
     },
     {
@@ -1190,13 +1192,14 @@
         "OTERYN_ADMIN_CONSOLE",
         "OTERYN_ADMIN_PANEL",
         "OTERYN_REPORTS_ENABLED",
-        "OTERYN_SUPPORT_TICKETS"
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
       ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/admin/src/web.rs:572"
+        "crates/admin/src/web.rs:587"
       ]
     },
     {
@@ -1208,13 +1211,14 @@
         "OTERYN_ADMIN_CONSOLE",
         "OTERYN_ADMIN_PANEL",
         "OTERYN_REPORTS_ENABLED",
-        "OTERYN_SUPPORT_TICKETS"
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
       ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/admin/src/web.rs:573"
+        "crates/admin/src/web.rs:588"
       ]
     },
     {
@@ -1226,13 +1230,14 @@
         "OTERYN_ADMIN_CONSOLE",
         "OTERYN_ADMIN_PANEL",
         "OTERYN_REPORTS_ENABLED",
-        "OTERYN_SUPPORT_TICKETS"
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
       ],
       "methods": [
         "POST"
       ],
       "sources": [
-        "crates/admin/src/web.rs:574"
+        "crates/admin/src/web.rs:589"
       ]
     },
     {
@@ -1244,13 +1249,14 @@
         "OTERYN_ADMIN_CONSOLE",
         "OTERYN_ADMIN_PANEL",
         "OTERYN_REPORTS_ENABLED",
-        "OTERYN_SUPPORT_TICKETS"
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
       ],
       "methods": [
         "POST"
       ],
       "sources": [
-        "crates/admin/src/web.rs:578"
+        "crates/admin/src/web.rs:593"
       ]
     },
     {
@@ -1262,13 +1268,14 @@
         "OTERYN_ADMIN_CONSOLE",
         "OTERYN_ADMIN_PANEL",
         "OTERYN_REPORTS_ENABLED",
-        "OTERYN_SUPPORT_TICKETS"
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
       ],
       "methods": [
         "POST"
       ],
       "sources": [
-        "crates/admin/src/web.rs:582"
+        "crates/admin/src/web.rs:597"
       ]
     },
     {
@@ -1280,13 +1287,14 @@
         "OTERYN_ADMIN_CONSOLE",
         "OTERYN_ADMIN_PANEL",
         "OTERYN_REPORTS_ENABLED",
-        "OTERYN_SUPPORT_TICKETS"
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
       ],
       "methods": [
         "POST"
       ],
       "sources": [
-        "crates/admin/src/web.rs:590"
+        "crates/admin/src/web.rs:605"
       ]
     },
     {
@@ -1298,13 +1306,14 @@
         "OTERYN_ADMIN_CONSOLE",
         "OTERYN_ADMIN_PANEL",
         "OTERYN_REPORTS_ENABLED",
-        "OTERYN_SUPPORT_TICKETS"
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
       ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/admin/src/web.rs:608"
+        "crates/admin/src/web.rs:623"
       ]
     },
     {
@@ -1316,14 +1325,15 @@
         "OTERYN_ADMIN_CONSOLE",
         "OTERYN_ADMIN_PANEL",
         "OTERYN_REPORTS_ENABLED",
-        "OTERYN_SUPPORT_TICKETS"
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
       ],
       "methods": [
         "GET",
         "POST"
       ],
       "sources": [
-        "crates/admin/src/web.rs:609"
+        "crates/admin/src/web.rs:624"
       ]
     },
     {
@@ -1335,14 +1345,15 @@
         "OTERYN_ADMIN_CONSOLE",
         "OTERYN_ADMIN_PANEL",
         "OTERYN_REPORTS_ENABLED",
-        "OTERYN_SUPPORT_TICKETS"
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
       ],
       "methods": [
         "GET",
         "POST"
       ],
       "sources": [
-        "crates/admin/src/web.rs:613"
+        "crates/admin/src/web.rs:628"
       ]
     },
     {
@@ -1354,13 +1365,14 @@
         "OTERYN_ADMIN_CONSOLE",
         "OTERYN_ADMIN_PANEL",
         "OTERYN_REPORTS_ENABLED",
-        "OTERYN_SUPPORT_TICKETS"
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
       ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/admin/src/web.rs:617"
+        "crates/admin/src/web.rs:632"
       ]
     },
     {
@@ -1372,13 +1384,14 @@
         "OTERYN_ADMIN_CONSOLE",
         "OTERYN_ADMIN_PANEL",
         "OTERYN_REPORTS_ENABLED",
-        "OTERYN_SUPPORT_TICKETS"
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
       ],
       "methods": [
         "POST"
       ],
       "sources": [
-        "crates/admin/src/web.rs:618"
+        "crates/admin/src/web.rs:633"
       ]
     },
     {
@@ -3627,7 +3640,7 @@
         "PUT"
       ],
       "sources": [
-        "crates/identity/src/credentials_http.rs:118"
+        "crates/identity/src/credentials_http.rs:119"
       ]
     },
     {
@@ -3658,7 +3671,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/credentials_http.rs:124"
+        "crates/identity/src/credentials_http.rs:125"
       ]
     },
     {
@@ -3687,7 +3700,7 @@
         "GET"
       ],
       "sources": [
-        "crates/identity/src/credentials_http.rs:125"
+        "crates/identity/src/credentials_http.rs:126"
       ]
     },
     {
@@ -3716,7 +3729,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/credentials_http.rs:126"
+        "crates/identity/src/credentials_http.rs:127"
       ]
     },
     {
@@ -4775,8 +4788,24 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/staff_confirmation_http.rs:14",
-        "crates/identity/src/staff_confirmation_http.rs:15"
+        "crates/identity/src/staff_confirmation_http.rs:13",
+        "crates/identity/src/staff_confirmation_http.rs:14"
+      ]
+    },
+    {
+      "route": "/{lang}/admin/moderation/enforcement/confirm",
+      "crate": "identity",
+      "flags": [
+        "OTERYN_ADMIN_PANEL",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/identity/src/staff_confirmation_http.rs:23",
+        "crates/identity/src/staff_confirmation_http.rs:27"
       ]
     },
     {
