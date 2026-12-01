@@ -849,6 +849,8 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         "email.verify",
         "email.account_exists",
         oteryn_admin::rbac::staff::MAIL_JOB,
+        // Preserve mail queued by the integration-19 producer during rollback.
+        "email.staff-invite",
         oteryn_notify::EMAIL_JOB,
         money_events::SCAN_JOB,
         observability_alerts::ALERT_JOB,
