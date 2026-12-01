@@ -436,12 +436,39 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
     let started = std::time::Instant::now();
     use axum::{
         body::{Body, to_bytes},
-        http::Request,
+        http::{Request, StatusCode},
     };
     use tower::ServiceExt;
     let Some((pool, schema)) = database().await else {
         return;
     };
+    let version = WorldStore::new(pool.clone(), oteryn_world::WorldOptions { enabled: true })
+        .active_version_id()
+        .await
+        .unwrap()
+        .unwrap();
+    let unavailable = [
+        (11, 21, 8, StatusCode::SERVICE_UNAVAILABLE),
+        (256, 20, 7, StatusCode::BAD_REQUEST),
+        (10, 256, 7, StatusCode::BAD_REQUEST),
+    ];
+    let points = unavailable.map(|(x, y, floor, _)| {
+        json!({
+            "cell": {"x":x,"y":y,"floor":floor},
+            "creature": "creature:rat",
+            "respawn_ms": 60000
+        })
+    });
+    sqlx::query(
+        "UPDATE world_entities
+         SET data=jsonb_set(data, '{declaration,points}', (data #> '{declaration,points}') || $1)
+         WHERE version_id=$2 AND kind='Spawn.Source' AND key='spawn:one'",
+    )
+    .bind(json!(points))
+    .bind(version)
+    .execute(&pool)
+    .await
+    .unwrap();
     let without_viewer = router(
         pool.clone(),
         Options { enabled: true },
@@ -462,12 +489,12 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
     assert!(!html.contains(r#"href="/en/atlas?"#));
 
     let directory = tempfile::tempdir().unwrap();
-    let version = "a".repeat(40);
-    let target = directory.path().join(&version).join("7");
+    let commit = "a".repeat(40);
+    let target = directory.path().join(&commit).join("7");
     std::fs::create_dir_all(&target).unwrap();
     let manifest = crate::tiles::Manifest {
         format_version: 1,
-        world_version: version,
+        world_version: commit,
         floor: 7,
         tile_size: 256,
         bounds: crate::tiles::Bounds {
@@ -568,11 +595,6 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
             .await
             .unwrap();
         assert_eq!(response.status(), 200);
-        let version = WorldStore::new(pool.clone(), oteryn_world::WorldOptions { enabled: true })
-            .active_version_id()
-            .await
-            .unwrap()
-            .unwrap();
         assert_eq!(
             link,
             format!("/{lang}/atlas?x=10&y=20&z=7&version={version}")
@@ -587,6 +609,25 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
         for coordinate in ["&#34;x&#34;:10", "&#34;y&#34;:20", "&#34;floor&#34;:7"] {
             assert!(viewer.contains(coordinate), "missing {coordinate}");
         }
+        for (x, y, floor, status) in unavailable {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!(
+                        "/{lang}/atlas?x={x}&y={y}&z={floor}&version={version}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+            assert!(
+                body.contains(&format!("<li>({x}, {y}, {floor})</li>")),
+                "unavailable coordinate ({x}, {y}, {floor}) must be plain text"
+            );
+        }
+        assert_eq!(body.matches(&format!("href=\"/{lang}/atlas?")).count(), 1);
         assert!(body.contains("P95:"));
         assert!(body.contains(&format!("lang=\"{lang}\"")));
     }
@@ -685,13 +726,14 @@ async fn postgres_delivery_overlay_uses_ranked_sources_and_matching_tiles() {
         write_manifest(floor, &commit);
     }
 
+    let wiki_entities = true;
     let app = http::with_static(
         pool.clone(),
         Options { enabled: true },
         world,
         "static".into(),
         Some(directory.path().into()),
-        false,
+        wiki_entities,
     )
     .merge(crate::web::router(crate::web::Viewer {
         enabled: true,
