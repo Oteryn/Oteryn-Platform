@@ -146,7 +146,11 @@ pub fn configured_router(pool: PgPool, termination: termination::Terminations) -
     )
 }
 
-fn router(pool: PgPool, termination: termination::Terminations, game_enabled: bool) -> Router {
+pub(super) fn router(
+    pool: PgPool,
+    termination: termination::Terminations,
+    game_enabled: bool,
+) -> Router {
     let notifications = oteryn_notify::Unsubscribe::configured()
         .ok()
         .map(|unsubscribe| {
@@ -273,8 +277,8 @@ impl Page {
     }
 
     fn sudo_path(&self) -> Option<String> {
-        use oteryn_identity::navigation::{SudoReturn, sudo_enabled};
-        sudo_enabled().then(|| SudoReturn::Closure.sudo_path(&self.lang))
+        use oteryn_identity::navigation::SudoReturn;
+        (!self.action.is_empty()).then(|| SudoReturn::Closure.sudo_path(&self.lang))
     }
 
     fn text(&self, key: &str) -> String {
