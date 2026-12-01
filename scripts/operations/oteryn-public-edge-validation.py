@@ -8,9 +8,11 @@ import os
 import re
 import socket
 import subprocess
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 WWW = "oteryn.molehill.cloud"
 GATEWAY = "gateway.molehill.cloud"
@@ -171,36 +173,41 @@ def http_observation(
     body: str | None = None,
     accept: str = "*/*",
 ) -> dict[str, Any]:
-    safe = hashlib.sha256(f"{method}:{user_agent}:{url}".encode()).hexdigest()[:16]
-    header_path = OUT / f"headers-{safe}.txt"
-    body_path = OUT / f"body-{safe}.bin"
-    command = [
-        "curl",
-        "-sS",
-        "--max-time",
-        "25",
-        "--connect-timeout",
-        "10",
-        "--user-agent",
-        user_agent,
-        "-H",
-        f"Accept: {accept}",
-        "-D",
-        str(header_path),
-        "-o",
-        str(body_path),
-        "-w",
-        "%{http_code}\n%{url_effective}\n%{redirect_url}\n%{ssl_verify_result}\n",
-        "-X",
-        method,
-    ]
-    if body is not None:
-        command.extend(["-H", "Content-Type: application/json", "--data-binary", body])
-    command.append(url)
-    result = run(command, timeout=35)
-    meta = result["stdout"].splitlines()
-    raw_headers = header_path.read_text(errors="replace") if header_path.exists() else ""
-    payload = body_path.read_bytes()[:8192] if body_path.exists() else b""
+    with tempfile.TemporaryDirectory(prefix="oteryn-edge-probe-") as directory:
+        header_path = Path(directory) / "headers"
+        body_path = Path(directory) / "body"
+        command = [
+            "curl",
+            "--disable",
+            "--globoff",
+            "-sS",
+            "--max-time",
+            "25",
+            "--connect-timeout",
+            "10",
+            "--user-agent",
+            user_agent,
+            "-H",
+            f"Accept: {accept}",
+            "-D",
+            str(header_path),
+            "-o",
+            str(body_path),
+            "-w",
+            "%{http_code}\n%{url_effective}\n%{redirect_url}\n%{ssl_verify_result}\n",
+            "-X",
+            method,
+        ]
+        if body is not None:
+            command.extend(["-H", "Content-Type: application/json", "--data-binary", body])
+        command.append(url)
+        result = run(command, timeout=35)
+        meta = result["stdout"].splitlines()
+        raw_headers = header_path.read_text(errors="replace") if header_path.exists() else ""
+        payload = b""
+        if body_path.exists():
+            with body_path.open("rb") as handle:
+                payload = handle.read(8192)
     return {
         "returncode": result["returncode"],
         "http_code": int(meta[0]) if meta and meta[0].isdigit() else 0,
@@ -211,6 +218,31 @@ def http_observation(
         "body": body_signals(payload),
         "error_class": None if result["returncode"] == 0 else classify_error(result["stderr"]),
     }
+
+
+def browser_observation(url: str) -> dict[str, Any]:
+    expected_path = urlsplit(url).path.rstrip("/")
+    for hop in range(6):
+        item = http_observation(url, user_agent=BROWSER_UA, accept="text/html,application/json")
+        redirect = item["redirect_url"]
+        if (
+            hop == 5 or item["returncode"] != 0
+            or item["http_code"] not in {301, 302, 303, 307, 308}
+            or not redirect
+        ):
+            return item
+        try:
+            target = urlsplit(redirect)
+            if (
+                target.scheme != "https" or target.hostname != WWW
+                or target.port not in (None, 443) or target.username is not None
+                or target.path.rstrip("/") != expected_path
+            ):
+                return item
+        except ValueError:
+            return item
+        url = redirect
+    raise AssertionError("browser probe exceeded its redirect bound")
 
 
 def private_no_store(item: dict[str, Any]) -> bool:
@@ -237,7 +269,8 @@ def classify(evidence: dict[str, Any]) -> dict[str, Any]:
     acceptance["tls_gateway"] = hosts["gateway"]["tls_1_2"]["ok"] or hosts["gateway"]["tls_1_3"]["ok"]
     browser_items = [value for key, value in requests.items() if key.startswith("www_browser_")]
     acceptance["www_browser_public"] = bool(browser_items) and all(
-        200 <= item["http_code"] < 400
+        200 <= item["http_code"] < 300
+        and item["returncode"] == 0
         and not item["body"]["contains_cloudflare_interstitial"]
         for item in browser_items
     )
@@ -324,9 +357,7 @@ def live_evidence() -> dict[str, Any]:
         ("news", "/news"),
         ("highscores", "/highscores"),
     ):
-        evidence["requests"][f"www_browser_{name}"] = http_observation(
-            f"https://{WWW}{path}", user_agent=BROWSER_UA, accept="text/html,application/json"
-        )
+        evidence["requests"][f"www_browser_{name}"] = browser_observation(f"https://{WWW}{path}")
     evidence["requests"]["gateway_health"] = http_observation(
         f"https://{GATEWAY}/health", user_agent=MACHINE_UA, accept="application/json"
     )

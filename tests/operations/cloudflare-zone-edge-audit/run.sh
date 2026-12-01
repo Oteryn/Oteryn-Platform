@@ -57,6 +57,9 @@ jq -e '
     and .zone_settings.minimum_tls_version == "1.3"
     and .zone_settings.security_header.strict_transport_security.max_age == 0
     and .rulesets.zone.rulesets[0].canonical_challenge_or_block_count == 1
+    and .rulesets.zone.rulesets[0].enabled_rule_count == 2
+    and .rulesets.zone.rulesets[0].actions.block == null
+    and .rulesets.zone.rulesets[0].actions.log == 1
     and .rulesets.zone.rulesets[0].retired_hostname_rule_count == 0
     and .bot_management.fight_mode == true
     and .access.matching_application_count == 0
@@ -71,5 +74,12 @@ for secret in user_mock-secret-value cfat_mock-access-secret-value; do
         fail_test 'Cloudflare token leaked into output'
     fi
 done
+
+MOCK_RULESET_DETAIL_DENIED=1 CLOUDFLARE_ZONE_EDGE_OUTPUT="$TMP_DIR/partial.json" bash "$SCRIPT" >/dev/null
+jq -e '
+    .audit_complete == false
+    and .rulesets.zone.state == "partial"
+    and .rulesets.zone.detail_failures == 1
+' "$TMP_DIR/partial.json" >/dev/null || fail_test 'failed detail read was reported complete'
 
 printf 'Cloudflare zone-edge audit validation passed.\n'
