@@ -40,6 +40,31 @@ returns to `/admin` by default and preserves a requested same-host path under
 `/admin` through MFA. The public host continues to serve the player portal.
 Daily puzzle operators use the [publication CLI and JSON format](crates/minigames/src/puzzles/README.md#publish-a-utc-day).
 
+## Display-name cutover on an existing database
+
+Use the portal's `migrate` command for the upgrade. Drain the legacy profile
+and staff name writers before starting and resume name edits with the upgraded
+binary after migration succeeds. The migrator locks the accounts table to
+capture the legacy values and freezes both name fields until the cutover
+commits. Account closure can still erase names during this period.
+
+If migration reports `display-name reconciliation required`, review the
+pending rows using the migration database role:
+
+```sql
+SELECT account_id, account_name, profile_name
+FROM account_display_name_reconciliation
+WHERE choice IS NULL;
+```
+
+Set `choice` to `account` or `profile` for each reviewed account using verified
+edit order or a confirmed name. An empty value can be an explicit clear. The
+legacy audit timestamps record transaction start and cannot resolve competing
+edits. Rerun `migrate` after resolving the pending rows. It discards the
+temporary reconciliation table when the cutover commits. For databases that
+already ran `20261202102900`, recovery of overwritten values depends on a
+pre-upgrade backup or other independent evidence.
+
 ## Native login protocol 3 and recovery (contract §19, testing only)
 
 Gateway login contract §19 (N4P-4) runs only behind these default-off flags. Protocol 3 needs `OTERYN_ENV` `testing` or `preprod`; recovery handles also need `OTERYN_ENV=testing` (owner decision U21). Production stays refused.

@@ -2,6 +2,9 @@
 //! numeric version, so two files with the same version prefix make
 //! `migrate run` fail on a real database even though everything compiles.
 
+#[path = "migrations/display_names.rs"]
+mod display_names;
+
 use std::collections::BTreeMap;
 
 use oteryn_db::{MIGRATOR, migrate};
@@ -328,6 +331,15 @@ async fn display_name_upgrade_preserves_edits_and_erases_closed_accounts() -> Te
          UNION ALL
          SELECT uuidv7(),'players.account.edited',id::text,'{}'::jsonb,'{\"field\":\"display-name\"}'::jsonb,uuidv7(),now()
          FROM accounts WHERE email='staff@example.test'",
+    )
+    .execute(&pool)
+    .await?;
+    let Err(error) = migrate(&pool).await else {
+        return Err("audit start times cannot order staff and owner edits".into());
+    };
+    assert!(error.to_string().contains("display-name reconciliation"));
+    sqlx::query(
+        "UPDATE account_display_name_reconciliation SET choice='account' WHERE choice IS NULL",
     )
     .execute(&pool)
     .await?;
