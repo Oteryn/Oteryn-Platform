@@ -63,8 +63,8 @@ fn uuid(s: &str) -> Result<Uuid> {
     Uuid::parse_str(s).map_err(|_| Error::Unavailable)
 }
 
-/// Take the shared restore fence before locking an account for login history.
-async fn shared_restore_fence(tx: &mut PgConnection) -> Result<()> {
+/// Take the shared restore fence before the account row and issuance locks.
+pub(super) async fn shared_restore_fence(tx: &mut PgConnection) -> Result<()> {
     sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR SHARE")
         .fetch_optional(&mut *tx)
         .await?
