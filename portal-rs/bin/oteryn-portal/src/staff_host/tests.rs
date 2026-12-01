@@ -47,7 +47,7 @@ fn public_routes(pool: PgPool) -> Router {
 async fn staff_host_homes_redirect_and_public_routes_keep_their_responses() -> TestResult {
     let pool = oteryn_db::lazy_pool("postgres://localhost/unreachable")?;
     let routes = public_routes(pool);
-    let app = layer(routes.clone(), panel(true));
+    let app = layer(routes.clone(), panel(true), None);
     for path in ["/", "/en/", "/pl/"] {
         let staff = app
             .clone()
@@ -76,7 +76,10 @@ async fn staff_host_homes_redirect_and_public_routes_keep_their_responses() -> T
     let wrong_host = browser_request("/", STAFF).header(header::HOST, PUBLIC);
     for (router, request) in [
         (app.clone(), wrong_host),
-        (layer(routes, panel(false)), browser_request("/", STAFF)),
+        (
+            layer(routes, panel(false), None),
+            browser_request("/", STAFF),
+        ),
     ] {
         let response = router.oneshot(request.body(Body::empty())?).await?;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
@@ -95,6 +98,43 @@ async fn staff_host_homes_redirect_and_public_routes_keep_their_responses() -> T
             .oneshot(browser_request(path, STAFF).body(Body::empty())?)
             .await?;
         assert_eq!(response.status(), StatusCode::OK);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn staff_host_boundary_canonicalizes_public_origin() -> TestResult {
+    let pool = oteryn_db::lazy_pool("postgres://localhost/unreachable")?;
+    let routes = public_routes(pool);
+    for (origin, home, health) in [
+        ("https://staff.example.test:443/", "/en/", StatusCode::OK),
+        (
+            "https://staff.example.test:8443",
+            "/admin",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "https://user@staff.example.test:443",
+            "/admin",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "https://staff.example.test:443/#fragment",
+            "/admin",
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let app = layer(routes.clone(), panel(true), Some(origin));
+        let response = app
+            .clone()
+            .oneshot(browser_request("/", STAFF).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "{origin}");
+        assert_eq!(response.headers()[header::LOCATION], home, "{origin}");
+        let response = app
+            .oneshot(browser_request("/healthz", STAFF).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), health, "{origin}");
     }
     Ok(())
 }
