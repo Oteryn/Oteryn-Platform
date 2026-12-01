@@ -9,6 +9,7 @@ use crate::appeals::{Action, Appeals, Status};
 use oteryn_admin::{
     audit::{self, AuditContext, Entry},
     rbac::{self, Authorizer, CheckContext, Permission},
+    support::GameSanction,
 };
 use serde_json::{Value, json};
 use sqlx::{Postgres, Transaction};
@@ -287,6 +288,67 @@ impl Service {
         })
     }
 
+    /// Called under the admin mutation fence, which serializes against other
+    /// issuers. Compare the submitted form with the original Apply, even if a
+    /// later decision has superseded it. Private notes are set only at creation.
+    pub(crate) async fn replay_staff_issuance(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        context: CheckContext,
+        request: Uuid,
+        sanction: &GameSanction,
+    ) -> Result<bool, Error> {
+        let matches: Option<bool> = sqlx::query_scalar(
+            "SELECT a.actor IS NOT DISTINCT FROM $2
+                 AND c.account_id=$3 AND c.character_id=$4 AND c.profile=$5
+                 AND e.reason_code=$6 AND e.reason_text=$7
+                 AND e.starts_at_ms=$8 AND e.ends_at_ms=$9
+                 AND coalesce(d.moderator_notes,'')=$10
+             FROM audit_log a
+             JOIN support_enforcement_commands c
+               ON c.sanction_stream_id=(a.after->>'sanction_stream_id')::uuid
+               AND c.decision_revision=1 AND c.intent='APPLY'
+               AND (convert_from(c.command,'UTF8')::jsonb->>'audit_ref')::uuid=a.id
+             JOIN support_sanction_export_revisions e
+               ON e.sanction_stream_id=c.sanction_stream_id AND e.decision_revision=1
+             JOIN support_enforcement_decisions d ON d.id=c.sanction_stream_id
+             WHERE a.request_id=$1 AND a.action='support.typed_enforcement_decided'",
+        )
+        .bind(request)
+        .bind(context.account)
+        .bind(sanction.target)
+        .bind(sanction.character)
+        .bind(sanction.profile.as_str())
+        .bind(i32::from(sanction.reason_code.get()))
+        .bind(sanction.public_reason.trim())
+        .bind(
+            sanction
+                .effective_at
+                .checked_mul(1000)
+                .ok_or(Error::InvalidInput)?,
+        )
+        .bind(
+            sanction
+                .expires_at
+                .checked_mul(1000)
+                .ok_or(Error::InvalidInput)?,
+        )
+        .bind(sanction.moderator_notes.trim())
+        .fetch_optional(&mut **tx)
+        .await?;
+        match matches {
+            None => Ok(false),
+            Some(false) => Err(Error::Conflict),
+            Some(true) => {
+                self.authorize_enforcement(tx, context, request, sanction.target)
+                    .await?;
+                require_character(tx, sanction.target, sanction.character).await?;
+                self.staff(tx, context, request).await?;
+                Ok(true)
+            }
+        }
+    }
+
     async fn authorize_enforcement(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -327,6 +389,11 @@ impl Service {
         };
         let enabled = self.enforcement_profiles.enabled(profile);
         let prior = state.command_revision;
+        // A published restriction needs a matching Game revocation. Leave the
+        // decision and its appeal unchanged until this profile can dispatch.
+        if intent == Some(Intent::Revoke) && prior.is_some() && !enabled {
+            return Err(Error::Conflict);
+        }
         let dispatch =
             intent.filter(|intent| enabled && (*intent == Intent::Apply || prior.is_some()));
         if intent.is_some() {

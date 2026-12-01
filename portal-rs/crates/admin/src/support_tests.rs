@@ -166,6 +166,7 @@ impl Backend for TestBackend {
                 messages: vec![],
                 next_message: None,
                 forum_post: None,
+                report: None,
                 appeal_status: None,
                 enforcement: Some(EnforcementDetails {
                     target: Uuid::now_v7(),

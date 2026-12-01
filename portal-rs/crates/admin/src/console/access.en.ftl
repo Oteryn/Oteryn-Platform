@@ -13,6 +13,7 @@ unavailable = Unavailable
 submit = View
 query = Character name prefix
 character = Character ID
+character-world = World (optional when only one is served)
 request = Request ID (UUID)
 admin = Admin ID (UUID)
 operation = Operation
@@ -41,6 +42,7 @@ empty = No matching records.
 
 game-read-invalid-target = The selected target or filters are incompatible with this Game read.
 game-read-character-online = The character must be offline. Sign out of the character and try again.
+next-page = Next page
 stash = Stash
 language = Language
 skip = Skip to content

@@ -374,7 +374,7 @@ impl Reports {
         command.validate()?;
         let (id, version) = binding;
         let owner: Uuid =
-            sqlx::query_scalar("SELECT q.reporter_account_id FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas' WHERE q.id=$1 AND ($2 OR p.forum_post_id IS NOT NULL)")
+            sqlx::query_scalar("SELECT q.reporter_account_id FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas' WHERE q.id=$1 AND ($2 OR q.report_type='atlas' OR p.forum_post_id IS NOT NULL)")
                 .bind(id)
                 .bind(self.available().is_ok())
                 .fetch_optional(&mut **tx)

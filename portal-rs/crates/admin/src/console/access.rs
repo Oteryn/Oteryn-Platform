@@ -277,7 +277,7 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
                 self.session.as_ref(),
                 operation,
                 permission,
-                input.character.as_deref(),
+                Some(input),
                 params,
             )
             .await
@@ -568,6 +568,7 @@ pub(crate) struct Page {
     pub audit_rows: Option<super::audit::Rows>,
     pub source: String,
     pub sections: Vec<Section>,
+    pub next_page_label: String,
     pub players: String,
     pub audit: String,
     pub access: String,
@@ -581,6 +582,9 @@ pub(crate) struct Page {
     pub submit: String,
     pub query_label: String,
     pub character_label: String,
+    pub character_world_label: String,
+    pub characters_label: String,
+    pub character_links: Vec<(String, Option<String>)>,
     pub request_label: String,
     pub admin_label: String,
     pub operation_label: String,
@@ -592,6 +596,7 @@ pub(crate) struct Page {
 pub(crate) struct Section {
     pub title: String,
     pub lines: Vec<String>,
+    pub next_query: Option<String>,
 }
 impl Page {
     pub fn new(lang: &'static str, title: &str) -> Self {
@@ -604,6 +609,7 @@ impl Page {
             audit_rows: None,
             source: tr(lang, "source"),
             sections: vec![],
+            next_page_label: tr(lang, "next-page"),
             players: tr(lang, "players"),
             audit: tr(lang, "audit"),
             access: tr(lang, "access"),
@@ -617,6 +623,9 @@ impl Page {
             submit: tr(lang, "submit"),
             query_label: tr(lang, "query"),
             character_label: tr(lang, "character"),
+            character_world_label: tr(lang, "character-world"),
+            characters_label: tr(lang, "characters"),
+            character_links: vec![],
             request_label: tr(lang, "request"),
             admin_label: tr(lang, "admin"),
             operation_label: tr(lang, "operation"),
@@ -630,6 +639,14 @@ impl Page {
         }
     }
     pub fn section(&mut self, title: &str, lines: Option<Vec<String>>) {
+        self.paged_section(title, lines, None);
+    }
+    pub fn paged_section(
+        &mut self,
+        title: &str,
+        lines: Option<Vec<String>>,
+        next_query: Option<String>,
+    ) {
         self.sections.push(Section {
             title: tr(self.lang, title),
             lines: match lines {
@@ -637,6 +654,7 @@ impl Page {
                 Some(lines) if lines.is_empty() => vec![tr(self.lang, "empty")],
                 Some(lines) => lines,
             },
+            next_query,
         });
     }
     pub fn response(self) -> Result<Response, Error> {

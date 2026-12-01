@@ -18,12 +18,18 @@ use serde_json::json;
 use std::sync::Arc;
 use uuid::Uuid;
 
-#[derive(Debug, Default, Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Input {
     pub lang: Option<String>,
     pub q: Option<String>,
     pub character: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub world: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inventory_after: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sanctions_after: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remediation: Option<Selection>,
 }
@@ -32,6 +38,16 @@ impl Input {
         language(self.lang.as_deref())?;
         if (self.q.is_some() && self.character.is_some())
             || (self.remediation.is_some() && (self.q.is_some() || self.character.is_some()))
+            || (self.character.is_none()
+                && (self.inventory_after.is_some() || self.sanctions_after.is_some()))
+        {
+            return Err(Error::BadInput);
+        }
+        if let Some(world) = &self.world
+            && (self.character.is_none()
+                || world.trim().is_empty()
+                || world.len() > 256
+                || world.chars().any(char::is_control))
         {
             return Err(Error::BadInput);
         }
@@ -53,6 +69,29 @@ impl Input {
             return Err(Error::BadInput);
         }
         Ok(())
+    }
+
+    pub(super) fn page_source(&self, operation: &str) -> Option<Uuid> {
+        match operation {
+            "player.inventory.get" => self.inventory_after,
+            "sanction.list" => self.sanctions_after,
+            _ => None,
+        }
+    }
+
+    fn next_page(&self, snapshot: &Snapshot, operation: &str) -> Result<Option<String>, Error> {
+        if !snapshot.has_next_page {
+            return Ok(None);
+        }
+        let mut next = self.clone();
+        match operation {
+            "player.inventory.get" => next.inventory_after = Some(snapshot.request_id),
+            "sanction.list" => next.sanctions_after = Some(snapshot.request_id),
+            _ => return Err(Error::Unavailable),
+        }
+        serde_urlencoded::to_string(next)
+            .map(Some)
+            .map_err(|_| Error::Unavailable)
     }
 }
 #[derive(Debug, Clone)]
@@ -103,6 +142,7 @@ pub struct Snapshot {
     pub inventory: Option<Vec<Item>>,
     pub stash_balances: Vec<StashBalance>,
     pub sanctions: Option<Vec<Sanction>>,
+    pub has_next_page: bool,
 }
 /// The shared audit writer stores one R1 event before releasing the view.
 pub(crate) async fn record_read(
@@ -209,7 +249,30 @@ pub(crate) async fn view<B: Backend>(
             snapshot.observed_at,
             snapshot.request_id
         );
-        page.section(
+        if !dossier
+            && let Some(rows) = &snapshot.characters
+            && !rows.is_empty()
+        {
+            let can_open_dossier = state.backend.advertised("player.character.get").await;
+            page.character_links = rows
+                .iter()
+                .take(100)
+                .map(|c| {
+                    let label = format!("{} · {} · {} · {}", c.id, c.name, c.world, c.level);
+                    let target = Input {
+                        lang: Some(lang.to_owned()),
+                        character: Some(c.id.clone()),
+                        world: Some(c.world.clone()),
+                        ..Input::default()
+                    };
+                    let query = (can_open_dossier && target.validate().is_ok())
+                        .then(|| serde_urlencoded::to_string(&target).ok())
+                        .flatten();
+                    (label, query)
+                })
+                .collect();
+        } else {
+            page.section(
             "characters",
             snapshot.characters.map(|rows| {
                 rows.into_iter()
@@ -227,14 +290,18 @@ pub(crate) async fn view<B: Backend>(
                     .collect()
             }),
         );
+        }
         page.section("personal", Some(vec![tr(lang, "masked")]));
         let inventory = if dossier && state.backend.advertised("player.inventory.get").await {
-            if let Some(snapshot) = state
+            state
                 .backend
                 .players(actor, &input, "player.inventory.get")
-                .await?
-                .filter(|s| !s.request_id.is_nil())
-            {
+                .await
+        } else {
+            Ok(None)
+        };
+        match inventory {
+            Ok(Some(snapshot)) if !snapshot.request_id.is_nil() => {
                 record_read(
                     &state.pool,
                     actor,
@@ -243,36 +310,37 @@ pub(crate) async fn view<B: Backend>(
                     "player.inventory.get",
                 )
                 .await?;
-                snapshot
-                    .inventory
-                    .map(|items| (items, snapshot.stash_balances))
-            } else {
-                None
+                let next_page = input.next_page(&snapshot, "player.inventory.get")?;
+                let stash = snapshot.stash_balances;
+                page.paged_section(
+                    "inventory",
+                    snapshot.inventory.map(|rows| {
+                        rows.into_iter()
+                            .map(|i| {
+                                format!(
+                                    "{} · {} · {} · {}",
+                                    i.instance_id, i.type_id, i.location, i.count
+                                )
+                            })
+                            .chain(stash.into_iter().map(|balance| {
+                                format!(
+                                    "{} · {} · {}",
+                                    tr(lang, "stash"),
+                                    balance.type_id,
+                                    balance.count
+                                )
+                            }))
+                            .collect()
+                    }),
+                    next_page,
+                );
             }
-        } else {
-            None
-        };
-        page.section(
-            "inventory",
-            inventory.map(|(rows, stash)| {
-                rows.into_iter()
-                    .map(|i| {
-                        format!(
-                            "{} · {} · {} · {}",
-                            i.instance_id, i.type_id, i.location, i.count
-                        )
-                    })
-                    .chain(stash.into_iter().map(|balance| {
-                        format!(
-                            "{} · {} · {}",
-                            tr(lang, "stash"),
-                            balance.type_id,
-                            balance.count
-                        )
-                    }))
-                    .collect()
-            }),
-        );
+            Ok(_) => page.section("inventory", None),
+            Err(Error::Read(error @ super::GameReadError::CharacterOnline, _)) => {
+                page.section("inventory", Some(vec![tr(lang, error.key())]));
+            }
+            Err(error) => return Err(error),
+        }
         let sanctions = if dossier
             && state.backend.permitted(actor, "game.sanction.read").await
             && state.backend.advertised("sanction.list").await
@@ -291,20 +359,23 @@ pub(crate) async fn view<B: Backend>(
                     "sanction.list",
                 )
                 .await?;
-                snapshot.sanctions
+                let next_page = input.next_page(&snapshot, "sanction.list")?;
+                Some((snapshot.sanctions, next_page))
             } else {
                 None
             }
         } else {
             None
         };
-        page.section(
+        let (sanctions, next_page) = sanctions.unwrap_or_default();
+        page.paged_section(
             "sanctions",
             sanctions.map(|rows| {
                 rows.into_iter()
                     .map(|s| format!("{} · {} · {}", s.sanction_id, s.kind, s.status))
                     .collect()
             }),
+            next_page,
         );
     } else {
         for title in ["characters", "inventory", "sanctions"] {
@@ -324,6 +395,9 @@ pub(crate) async fn page<B: Backend>(
         return Err(Error::Denied);
     }
     let mut input = input;
+    if input.world.as_deref() == Some("") {
+        input.world = None;
+    }
     let lang = super::locale::select(input.lang.as_deref(), &headers).ok_or(Error::BadInput)?;
     input.lang = Some(lang.to_owned());
     let backend = if input.character.is_some() {
@@ -368,8 +442,7 @@ pub(super) async fn search<B: Backend>(
                 .ok_or(Error::BadInput)?
                 .to_owned(),
         ),
-        character: None,
-        remediation: None,
+        ..Input::default()
     };
     let query = serde_urlencoded::to_string(&input).map_err(|_| Error::BadInput)?;
     input.validate()?;

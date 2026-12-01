@@ -992,6 +992,9 @@ async fn typed_decision_publishes_atomically_and_never_backfills() -> TestResult
         include_str!("../../../../migrations/20261128130400_gap_ctl_15_staff_enforcement.sql"),
         include_str!("../../../../migrations/20261128134000_gap_contract_5_typed_enforcement.sql"),
         include_str!("../../../../migrations/20261128134800_integration_staff_sanction_queue.sql"),
+        include_str!(
+            "../../../../migrations/20261203120000_support_enforcement_moderator_notes.sql"
+        ),
     ] {
         sqlx::raw_sql(migration).execute(&db.pool).await?;
     }
@@ -1249,6 +1252,39 @@ async fn typed_decision_publishes_atomically_and_never_backfills() -> TestResult
         .await,
         Err(support::Error::Conflict)
     );
+    let paused =
+        crate::tickets::staff::StaffSupport::configured_from(db.pool.clone(), &|key| match key {
+            "OTERYN_ADMIN_PANEL" | "PORTAL_GAME_ENFORCEMENT_ENABLED" => Some("true".into()),
+            "PORTAL_GAME_ENFORCEMENT_PROFILES" => Some(r#"["JAIL"]"#.into()),
+            "OTERYN_NOTIFY_UNSUBSCRIBE_KEY" => Some("x".repeat(32)),
+            "OTERYN_NOTIFY_UNSUBSCRIBE_URL" => Some("https://portal.test/unsubscribe".into()),
+            _ => None,
+        })
+        .map_err(|error| error.to_string())?;
+    let notice_count = || {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM notifications WHERE account_id=$1")
+            .bind(db.owner)
+            .fetch_one(&db.pool)
+    };
+    let before_notices = notice_count().await?;
+    assert_eq!(
+        support::execute(
+            &db.pool,
+            &auth,
+            &paused,
+            context,
+            id,
+            reviewed.version,
+            &accept
+        )
+        .await,
+        Err(support::Error::Conflict)
+    );
+    let still_reviewing = paused.load(Area::Enforcement, id, None).await?;
+    assert_eq!(still_reviewing.status, "active");
+    assert_eq!(still_reviewing.appeal_status.as_deref(), Some("reviewing"));
+    assert_eq!(still_reviewing.version, reviewed.version);
+    assert_eq!(notice_count().await?, before_notices);
     support::execute(
         &db.pool,
         &auth,

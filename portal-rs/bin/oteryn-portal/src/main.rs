@@ -1093,11 +1093,15 @@ mod browser_configuration_tests {
         let (serve, _) = serve
             .split_once("\ntype ListenerCompletion")
             .ok_or("missing listener boundary")?;
-        assert!(serve.contains("operator_routes::mount_configured(app, db.clone(),"));
-        let routes = include_str!("operator_routes.rs");
-        for (factory, permission) in [
-            ("puzzles::publication_router", "Permission::PublishWiki"),
+        assert!(serve.contains("operator_routes::mount_configured(app, db.clone()"));
+        for (routes, factory, permission) in [
             (
+                include_str!("operator_routes.rs"),
+                "puzzles::publication_router",
+                "Permission::PublishWiki",
+            ),
+            (
+                include_str!("operator_routes.rs"),
                 "fixed_sets::configured_operator_routes",
                 "Permission::ActivateStoreCatalog",
             ),

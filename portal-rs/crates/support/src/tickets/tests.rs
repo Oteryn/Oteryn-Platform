@@ -845,7 +845,11 @@ async fn postgres_notification_transaction_with_exhausted_pool() -> TestResult {
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         tickets
             .notifications
-            .enqueue(&mut tx, account, &EmailTemplate::PasswordChanged)
+            .enqueue(
+                &mut tx,
+                account,
+                &oteryn_notify::EmailTemplate::PasswordChanged,
+            )
             .await?;
         tickets
             .notifications

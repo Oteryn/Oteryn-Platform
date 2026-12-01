@@ -940,9 +940,6 @@ impl Service {
             _ => return Err(StaffError::Conflict),
         };
         let settings = self.staff_enforcement;
-        if !settings.reader_enabled || !settings.profiles.enabled(profile) {
-            return Ok(());
-        }
         // Display-only N009 revisions can advance independently of the Game
         // precondition. Use the last issued command and the new N009 revision.
         let prior: Option<(i64, i64)> = sqlx::query_as(
@@ -957,6 +954,9 @@ impl Service {
         let Some((prior_revision, policy_revision)) = prior else {
             return Ok(());
         };
+        if !settings.reader_enabled || !settings.profiles.enabled(profile) {
+            return Err(StaffError::Conflict);
+        }
         let operation_id = Uuid::now_v7();
         let correlation_id = Uuid::now_v7();
         let audit_ref = audit::append(

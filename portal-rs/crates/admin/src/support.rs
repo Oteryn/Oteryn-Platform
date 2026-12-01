@@ -299,7 +299,13 @@ pub struct Record {
     pub messages: Vec<Message>,
     pub next_message: Option<Uuid>,
     pub forum_post: Option<Uuid>,
+    pub report: Option<ReportDetails>,
     pub enforcement: Option<EnforcementDetails>,
+}
+#[derive(Debug, Clone)]
+pub struct ReportDetails {
+    pub category: String,
+    pub map_publication: Option<Uuid>,
 }
 #[derive(Debug, Clone)]
 pub struct EnforcementDetails {

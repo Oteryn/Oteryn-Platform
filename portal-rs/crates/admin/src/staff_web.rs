@@ -82,6 +82,8 @@ pub(super) async fn list<I: StaffSession, A: AccountStateReader>(
         && allowed(&panel, actor, Permission::RevokeStaffInvite)
             .await
             .map_err(unavailable)?;
+    let delivery_unavailable = can_create && issuance_key().is_none();
+    let can_create = can_create && !delivery_unavailable;
     let roles = if can_create {
         staff::delegable_roles(&panel.pool, actor.account)
             .await
@@ -103,6 +105,7 @@ pub(super) async fn list<I: StaffSession, A: AccountStateReader>(
     let notice = match query.result.as_deref() {
         Some("created") => Some("invite-created"),
         Some("revoked") => Some("invite-revoked"),
+        _ if delivery_unavailable => Some("invite-service-unavailable"),
         _ => None,
     };
     Ok(oteryn_web::render(&ListPage {
@@ -124,6 +127,19 @@ pub(super) struct CreateForm {
     days: i32,
 }
 
+fn issuance_key() -> Option<InvitationKey> {
+    let mail_configured = [
+        "OTERYN_SMTP_HOST",
+        "OTERYN_SMTP_USERNAME",
+        "OTERYN_SMTP_PASSWORD",
+        "OTERYN_MAIL_FROM",
+        "OTERYN_PUBLIC_ORIGIN",
+    ]
+    .into_iter()
+    .all(|setting| std::env::var_os(setting).is_some_and(|value| !value.is_empty()));
+    mail_configured.then(InvitationKey::configured).flatten()
+}
+
 pub(super) async fn create<I: StaffSession, A: AccountStateReader>(
     State(panel): State<Arc<Panel<I, A>>>,
     Extension(actor): Extension<CheckContext>,
@@ -142,16 +158,7 @@ pub(super) async fn create<I: StaffSession, A: AccountStateReader>(
             return admin_notice(lang, status, "invite-invalid-input");
         }
     };
-    let mail_configured = [
-        "OTERYN_SMTP_HOST",
-        "OTERYN_SMTP_USERNAME",
-        "OTERYN_SMTP_PASSWORD",
-        "OTERYN_MAIL_FROM",
-        "OTERYN_PUBLIC_ORIGIN",
-    ]
-    .into_iter()
-    .all(|setting| std::env::var_os(setting).is_some_and(|value| !value.is_empty()));
-    let Some(key) = InvitationKey::configured().filter(|_| mail_configured) else {
+    let Some(key) = issuance_key() else {
         return admin_notice(
             lang,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -232,7 +239,10 @@ impl Notice {
     }
 }
 
-pub(super) fn acceptance_router(pool: PgPool) -> Router {
+pub(super) fn acceptance_router(pool: PgPool, enabled: bool) -> Router {
+    if !enabled {
+        return Router::new();
+    }
     let mut layer = SessionLayer::new(pool.clone());
     layer.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
         .ok()
