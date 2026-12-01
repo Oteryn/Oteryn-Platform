@@ -143,15 +143,27 @@ pub fn configured_router(pool: PgPool, termination: termination::Terminations) -
 }
 
 fn router(pool: PgPool, termination: termination::Terminations, game_enabled: bool) -> Router {
-    let notifications = oteryn_notify::Unsubscribe::configured()
-        .ok()
-        .map(|unsubscribe| {
-            Arc::new(oteryn_notify::Notifications {
-                pool: pool.clone(),
-                accounts: Arc::new(AccountState(pool.clone())),
-                unsubscribe,
-            })
-        });
+    router_with_unsubscribe(
+        pool,
+        termination,
+        game_enabled,
+        oteryn_notify::Unsubscribe::configured().ok(),
+    )
+}
+
+fn router_with_unsubscribe(
+    pool: PgPool,
+    termination: termination::Terminations,
+    game_enabled: bool,
+    unsubscribe: Option<oteryn_notify::Unsubscribe>,
+) -> Router {
+    let notifications = unsubscribe.map(|unsubscribe| {
+        Arc::new(oteryn_notify::Notifications {
+            pool: pool.clone(),
+            accounts: Arc::new(AccountState(pool.clone())),
+            unsubscribe,
+        })
+    });
     let mut sessions = SessionLayer::new(pool.clone());
     sessions.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
         .ok()
@@ -257,6 +269,8 @@ struct Page {
     unsubscribe: bool,
     token: String,
     mail_locale: String,
+    form_version: String,
+    stale_preferences: bool,
     choices: Choices,
 }
 impl Page {
@@ -316,6 +330,8 @@ async fn page(
         unsubscribe,
         token,
         mail_locale: l.code().into(),
+        form_version: String::new(),
+        stale_preferences: false,
         choices: Choices::default(),
     })
 }
@@ -332,20 +348,36 @@ async fn preferences(
     Extension(l): Extension<Language>,
     Extension(s): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
+    preferences_page(&st, l, &s, false).await
+}
+
+async fn preferences_page(
+    st: &Services,
+    l: Language,
+    s: &BrowserSession,
+    stale: bool,
+) -> Result<Response, StatusCode> {
     let id = s.account_id().await.ok_or(StatusCode::FORBIDDEN)?;
-    let mut p = page(l, &s, "", false, false, String::new()).await?;
+    let mut p = page(l, s, "", false, false, String::new()).await?;
     let preferences = notification_preferences::current(&st.pool, id)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::FORBIDDEN)?;
     p.mail_locale = preferences.language;
+    p.form_version = preferences.form_version;
     p.choices = preferences.choices;
-    Ok(render(p))
+    p.stale_preferences = stale;
+    let mut response = render(p);
+    if stale && response.status().is_success() {
+        *response.status_mut() = StatusCode::CONFLICT;
+    }
+    Ok(response)
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PreferenceInput {
     _csrf: String,
+    form_version: Option<String>,
     news_email: Option<String>,
     news_portal: Option<String>,
     support_email: Option<String>,
@@ -440,13 +472,24 @@ async fn save(
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
     );
-    if !notification_preferences::save(&st.pool, &actor, input.mail_locale, choices)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    match notification_preferences::save(
+        &st.pool,
+        &actor,
+        input.mail_locale,
+        choices,
+        Some(input.form_version.as_deref().unwrap_or_default()),
+    )
+    .await
     {
-        return Err(StatusCode::FORBIDDEN);
+        Ok(true) => {
+            Ok(Redirect::to(&format!("/{}/account/notifications", l.code())).into_response())
+        }
+        Ok(false) => Err(StatusCode::FORBIDDEN),
+        Err(notification_preferences::SaveError::Stale) => preferences_page(&st, l, &s, true).await,
+        Err(notification_preferences::SaveError::Storage(_)) => {
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        }
     }
-    Ok(Redirect::to(&format!("/{}/account/notifications", l.code())).into_response())
 }
 #[derive(serde::Deserialize, Default)]
 struct Token {
@@ -1304,5 +1347,208 @@ mod proof_tests {
         headers.append("cookie", "__Host-oteryn_session=session-id".parse()?);
         assert_eq!(proof(&headers).0, "session-id");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod preference_tests {
+    use super::*;
+    use axum::body::{Body, to_bytes};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn notification_form_rejects_stale_tabs_and_unsubscribed_consent()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let _guard = oteryn_db::test_support::global_lock_guard()
+            .await?
+            .ok_or("PostgreSQL required")?;
+        let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+        let (pool, admin, schema) = crate::privacy_web::test_support::database(&url).await?;
+        let result = exercise(&pool).await;
+        crate::privacy_web::test_support::close(pool, admin, schema).await?;
+        result
+    }
+
+    async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use oteryn_notify::{Category, Unsubscribe};
+
+        let account: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+             VALUES('stale-notifications@example.invalid','!fixture','active','en',now()) RETURNING id",
+        ).fetch_one(pool).await?;
+        let token = "d".repeat(64);
+        let csrf = "e".repeat(64);
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+                     VALUES($1,$2,$3,'test',now()+interval '1 hour',now()+interval '1 day')")
+            .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(account).bind(&csrf).execute(pool).await?;
+        let cookie = format!("{}={token}", oteryn_web::session::COOKIE_NAME);
+        let unsubscribe = Unsubscribe::new(
+            vec![1; 32],
+            "https://portal.example.test/unsubscribe".into(),
+        )?;
+        let signed = unsubscribe.token(
+            account,
+            Category::News,
+            sqlx::types::time::OffsetDateTime::now_utc().unix_timestamp() + 3600,
+        )?;
+        let termination = termination::Terminations::new(
+            pool.clone(),
+            termination::Config::default(),
+            Arc::new(TerminationBoundary),
+        )?;
+        let app = router_with_unsubscribe(pool.clone(), termination, false, Some(unsubscribe));
+        let peer: SocketAddr = "192.0.2.7:12345".parse()?;
+        let path = |lang: Language| format!("/{}/account/notifications", lang.code());
+        let send = |method, lang, body| {
+            let request = Request::builder()
+                .method(method)
+                .uri(path(lang))
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .extension(lang)
+                .extension(ConnectInfo(peer))
+                .body(body);
+            let app = app.clone();
+            async move {
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(app.oneshot(request?).await?)
+            }
+        };
+        let get = send("GET", Language::En, Body::empty()).await?;
+        assert_eq!(get.status(), StatusCode::OK);
+        let html = to_bytes(get.into_body(), 65536).await?;
+        let initial = form_version(std::str::from_utf8(&html)?)?;
+        let first = format!(
+            "_csrf={csrf}&form_version={initial}&mail_locale=pl&news_email=true&operational_present=true&operational_email=true"
+        );
+        let saved = send("POST", Language::En, Body::from(first.clone())).await?;
+        assert_eq!(saved.status(), StatusCode::SEE_OTHER);
+
+        for (body, status) in [
+            (
+                format!("form_version={initial}&mail_locale=en"),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                format!("_csrf={csrf}&form_version={initial}&mail_locale=xx"),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                format!("_csrf={csrf}&form_version={initial}&mail_locale=en&support_email=true"),
+                StatusCode::CONFLICT,
+            ),
+            (first, StatusCode::CONFLICT),
+        ] {
+            assert_eq!(
+                send("POST", Language::En, Body::from(body)).await?.status(),
+                status
+            );
+        }
+        let before = notification_preferences::current(pool, account)
+            .await?
+            .ok_or("missing preferences")?;
+        assert!(before.choices.news.0);
+        assert_eq!(before.language, "pl");
+        assert_eq!(before.choices.operational, Some(true));
+
+        let unsubscribed = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/en/unsubscribe?token={signed}"))
+                    .extension(Language::En)
+                    .extension(ConnectInfo(peer))
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from("List-Unsubscribe=One-Click"))?,
+            )
+            .await?;
+        assert_eq!(unsubscribed.status(), StatusCode::OK);
+        let stale = send(
+            "POST",
+            Language::Pl,
+            Body::from(format!(
+                "_csrf={csrf}&form_version={}&mail_locale=pl&news_email=true&support_email=true",
+                before.form_version
+            )),
+        )
+        .await?;
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+        let html = to_bytes(stale.into_body(), 65536).await?;
+        let html = std::str::from_utf8(&html)?;
+        assert!(html.contains("Preferencje powiadomień zmieniły się"));
+        let after = notification_preferences::current(pool, account)
+            .await?
+            .ok_or("missing preferences")?;
+        assert!(!after.choices.news.0 && !after.choices.support.0);
+        assert_eq!(after.choices.operational, Some(true));
+        assert_eq!(form_version(html)?, after.form_version);
+
+        let retry = send(
+            "POST",
+            Language::Pl,
+            Body::from(format!(
+                "_csrf={csrf}&form_version={}&mail_locale=pl&support_email=true",
+                after.form_version
+            )),
+        )
+        .await?;
+        assert_eq!(retry.status(), StatusCode::SEE_OTHER);
+        let saved = notification_preferences::current(pool, account)
+            .await?
+            .ok_or("missing preferences")?;
+        assert!(!saved.choices.news.0 && saved.choices.support.0);
+        assert_eq!(saved.choices.operational, Some(true));
+
+        let a = format!(
+            "_csrf={csrf}&form_version={}&mail_locale=en&support_email=true",
+            saved.form_version
+        );
+        let b = format!(
+            "_csrf={csrf}&form_version={}&mail_locale=pl&events_email=true",
+            saved.form_version
+        );
+        let (a, b) = tokio::join!(
+            send("POST", Language::En, Body::from(a)),
+            send("POST", Language::Pl, Body::from(b))
+        );
+        let outcomes = (a?.status(), b?.status());
+        assert!(matches!(
+            outcomes,
+            (StatusCode::SEE_OTHER, StatusCode::CONFLICT)
+                | (StatusCode::CONFLICT, StatusCode::SEE_OTHER)
+        ));
+        let latest = notification_preferences::current(pool, account)
+            .await?
+            .ok_or("missing preferences")?;
+        assert_eq!(
+            latest.choices.support.0,
+            outcomes.0 == StatusCode::SEE_OTHER
+        );
+        assert_eq!(latest.choices.events, outcomes.1 == StatusCode::SEE_OTHER);
+
+        sqlx::query("UPDATE web_sessions SET idle_expires_at=created_at WHERE account_id=$1")
+            .bind(account)
+            .execute(pool)
+            .await?;
+        let refused = send(
+            "POST",
+            Language::En,
+            Body::from(format!(
+                "_csrf={csrf}&form_version={}&mail_locale=pl&news_email=true",
+                latest.form_version
+            )),
+        )
+        .await?;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let current = notification_preferences::current(pool, account)
+            .await?
+            .ok_or("missing preferences")?;
+        assert_eq!(current.form_version, latest.form_version);
+        Ok(())
+    }
+
+    fn form_version(html: &str) -> Result<&str, &'static str> {
+        html.split_once(r#"name="form_version" value=""#)
+            .and_then(|(_, value)| value.split_once('"'))
+            .map(|(version, _)| version)
+            .ok_or("missing rendered form version")
     }
 }

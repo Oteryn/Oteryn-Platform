@@ -14,6 +14,14 @@ pub struct Preferences {
     pub privacy_revision: i64,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum UpdateError {
+    #[error("privacy settings changed after the form was opened")]
+    Stale,
+    #[error(transparent)]
+    Storage(#[from] sqlx::Error),
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Privacy {
     pub enabled: bool,
@@ -43,19 +51,27 @@ impl Privacy {
         association: bool,
         status: bool,
         locale: &str,
-    ) -> Result<Option<Preferences>, sqlx::Error> {
+        expected_revision: Option<i64>,
+    ) -> Result<Option<Preferences>, UpdateError> {
         let actor = account.into();
         let account = actor.account;
         if !self.enabled || !matches!(locale, "pl" | "en") {
             return Ok(None);
         }
         let mut tx = pool.begin().await?;
-        sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
-            .bind(account)
-            .execute(&mut *tx)
-            .await?;
-        if !actor.live(&mut tx).await? {
+        let revision: Option<i64> = sqlx::query_scalar(
+            "SELECT privacy_revision FROM accounts
+             WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL FOR UPDATE",
+        )
+        .bind(account)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if revision.is_none() || !actor.live(&mut tx).await? {
             return Ok(None);
+        }
+
+        if expected_revision.is_some() && expected_revision != revision {
+            return Err(UpdateError::Stale);
         }
 
         let saved: Option<Preferences> = sqlx::query_as("UPDATE accounts SET public_account_association=$2,public_status_visible=$3,locale=$4,privacy_revision=privacy_revision+1,updated_at=now() WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL RETURNING public_account_association,public_status_visible,locale,privacy_revision")
@@ -98,23 +114,28 @@ mod tests {
         let service = Privacy { enabled: true };
         let initial = service.current(&pool, id).await?.ok_or("missing account")?;
         assert!(!initial.public_account_association && !initial.public_status_visible);
-        assert!(service.update(&pool, id, true, true, "xx").await?.is_none());
+        assert!(
+            service
+                .update(&pool, id, true, true, "xx", None)
+                .await?
+                .is_none()
+        );
         assert!(
             Privacy::default()
-                .update(&pool, id, true, true, "pl")
+                .update(&pool, id, true, true, "pl", None)
                 .await?
                 .is_none()
         );
         let saved = service
-            .update(&pool, id, true, true, "pl")
+            .update(&pool, id, true, true, "pl", None)
             .await?
             .ok_or("update refused")?;
         assert!(saved.public_account_association && saved.public_status_visible);
         assert_eq!(saved.locale, "pl");
         assert_eq!(saved.privacy_revision, initial.privacy_revision + 1);
         let (a, b) = tokio::join!(
-            service.update(&pool, id, false, false, "en"),
-            service.update(&pool, id, false, false, "pl")
+            service.update(&pool, id, false, false, "en", None),
+            service.update(&pool, id, false, false, "pl", None)
         );
         assert!(a?.is_some() && b?.is_some());
         let current = service.current(&pool, id).await?.ok_or("missing current")?;
@@ -125,10 +146,15 @@ mod tests {
             .execute(&pool)
             .await?;
         assert!(service.current(&pool, id).await?.is_none());
-        assert!(service.update(&pool, id, true, true, "en").await?.is_none());
         assert!(
             service
-                .update(&pool, uuid::Uuid::now_v7(), true, true, "en")
+                .update(&pool, id, true, true, "en", None)
+                .await?
+                .is_none()
+        );
+        assert!(
+            service
+                .update(&pool, uuid::Uuid::now_v7(), true, true, "en", None)
                 .await?
                 .is_none()
         );

@@ -36,6 +36,7 @@ impl Field {
 
 #[derive(sqlx::FromRow)]
 pub struct Details {
+    form_version: String,
     email: String,
     display_name: String,
     locale: String,
@@ -52,6 +53,11 @@ impl std::fmt::Debug for Details {
 }
 
 impl Details {
+    /// Opaque account row version for an optimistic display-form save under the account lock.
+    pub fn form_version(&self) -> &str {
+        &self.form_version
+    }
+
     pub fn value(&self, field: Field) -> &str {
         match field {
             Field::Email => &self.email,
@@ -75,7 +81,8 @@ pub async fn details(
 ) -> Result<Option<Details>, sqlx::Error> {
     sqlx::query_as(
         "SELECT email,display_name,locale,status='pending_verification' AS pending_verification,
-                public_account_association,public_status_visible,character_profiles_hidden
+                public_account_association,public_status_visible,character_profiles_hidden,
+                id::text || ':' || xmin::text AS form_version
          FROM accounts
          WHERE id=$1 AND status IN ('pending_verification','active')
            AND NOT EXISTS (SELECT FROM account_terminations WHERE account_id=$1 AND cancelled_at IS NULL AND finalized_at IS NULL)"

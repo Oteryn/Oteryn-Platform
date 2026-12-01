@@ -45,3 +45,5 @@ closure-not-found = Nie znaleziono wniosku o podanym identyfikatorze.
 closure-back-to-admin = Wróć do panelu administracyjnego
 operational = Wiadomości organizacyjne
 operational-opt-in = Chcę otrzymywać e-maile o planowanych przerwach i wydarzeniach.
+
+preferences-stale = Preferencje powiadomień zmieniły się od otwarcia formularza. Sprawdź aktualne wartości i spróbuj ponownie.

@@ -45,3 +45,5 @@ closure-not-found = No closure request matches this reference.
 closure-back-to-admin = Back to administration
 operational = Operational email
 operational-opt-in = Email me about planned downtime and events.
+
+preferences-stale = Notification preferences changed since you opened this form. Review the current values and try again.

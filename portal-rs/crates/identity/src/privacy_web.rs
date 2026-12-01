@@ -8,7 +8,7 @@ use axum::{
     routing::get,
 };
 use fluent_bundle::{FluentBundle, FluentResource};
-use oteryn_identity::privacy::{Preferences, Privacy};
+use oteryn_identity::privacy::{Preferences, Privacy, UpdateError};
 use oteryn_web::session::{BrowserSession, SessionLayer};
 use serde::Deserialize;
 use sqlx::PgPool;
@@ -75,7 +75,7 @@ async fn private_response(request: Request, next: axum::middleware::Next) -> Res
 }
 #[derive(Template)]
 #[template(
-    source = r#"<!doctype html><html lang="{{ lang }}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ title }}</title><link rel="stylesheet" href="/static/css/app.css"><link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"></head><body class="op-theme"><main class="op-stack"><h1>{{ title }}</h1>{% if invalid %}<p role="alert">{{ error }}</p>{% endif %}<form method="post" class="op-stack"><input type="hidden" name="_csrf" value="{{ csrf }}"><label class="op-row"><input type="checkbox" name="public_account_association" value="1"{% if prefs.public_account_association %} checked{% endif %}>{{ association }}</label><label class="op-row"><input type="checkbox" name="public_status_visible" value="1"{% if prefs.public_status_visible %} checked{% endif %}>{{ status }}</label><label for="locale">{{ language }}</label><select class="op-input" id="locale" name="locale"><option value="pl"{% if prefs.locale == "pl" %} selected{% endif %}>Polski</option><option value="en"{% if prefs.locale == "en" %} selected{% endif %}>English</option></select><button class="op-button" type="submit">{{ save }}</button></form>
+    source = r#"<!doctype html><html lang="{{ lang }}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ title }}</title><link rel="stylesheet" href="/static/css/app.css"><link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"></head><body class="op-theme"><main class="op-stack"><h1>{{ title }}</h1>{% if !error.is_empty() %}<p role="alert">{{ error }}</p>{% endif %}<form method="post" class="op-stack"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="form_version" value="{{ prefs.privacy_revision }}"><label class="op-row"><input type="checkbox" name="public_account_association" value="1"{% if prefs.public_account_association %} checked{% endif %}>{{ association }}</label><label class="op-row"><input type="checkbox" name="public_status_visible" value="1"{% if prefs.public_status_visible %} checked{% endif %}>{{ status }}</label><label for="locale">{{ language }}</label><select class="op-input" id="locale" name="locale"><option value="pl"{% if prefs.locale == "pl" %} selected{% endif %}>Polski</option><option value="en"{% if prefs.locale == "en" %} selected{% endif %}>English</option></select><button class="op-button" type="submit">{{ save }}</button></form>
 {% if let Some(path) = self.export_action() %}<p><a href="/{{ lang }}/{{ path }}">{{ self.shell_text("shell-account-export") }}</a></p>{% endif %}
 {% if closure_available %}<p><a href="/{{ lang }}/account/privacy/delete">{{ self.closure_label() }}</a></p>{% endif %}
 {% if self.overview_enabled() %}<p><a href="/account">{{ self.shell_text("shell-account-overview-back") }}</a></p>{% endif %}
@@ -90,7 +90,6 @@ struct Page {
     language: String,
     save: String,
     error: String,
-    invalid: bool,
     prefs: Preferences,
     csrf: String,
     pending_closure: bool,
@@ -147,7 +146,7 @@ async fn page(
     state: &PrivacyState,
     session: &BrowserSession,
     lang: &str,
-    invalid: bool,
+    status: StatusCode,
 ) -> Result<Response, StatusCode> {
     let title = text(lang, "title")?;
     let id = session.account_id().await.ok_or(StatusCode::FORBIDDEN)?;
@@ -176,8 +175,11 @@ async fn page(
         status: text(lang, "status")?,
         language: text(lang, "language")?,
         save: text(lang, "save")?,
-        error: text(lang, "invalid")?,
-        invalid,
+        error: match status {
+            StatusCode::CONFLICT => text(lang, "stale")?,
+            StatusCode::UNPROCESSABLE_ENTITY => text(lang, "invalid")?,
+            _ => String::new(),
+        },
         prefs,
         pending_closure,
         closure_available,
@@ -187,8 +189,8 @@ async fn page(
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
     };
     let mut response = oteryn_web::render(&page);
-    if invalid {
-        *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
+    if response.status().is_success() {
+        *response.status_mut() = status;
     }
     response.headers_mut().insert(
         header::CONTENT_LANGUAGE,
@@ -201,7 +203,7 @@ async fn show(
     Path(lang): Path<String>,
     Extension(session): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
-    page(&state, &session, &lang, false).await
+    page(&state, &session, &lang, StatusCode::OK).await
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -211,6 +213,7 @@ struct Input {
     public_account_association: Option<String>,
     public_status_visible: Option<String>,
     locale: String,
+    form_version: Option<i64>,
 }
 fn boolean(value: Option<&str>) -> Result<bool, ()> {
     match value {
@@ -267,9 +270,12 @@ async fn update(
             matches!(input.locale.as_str(), "pl" | "en").then_some((input, association, status))
         });
     let Some((input, association, status)) = parsed else {
-        return page(&state, &session, &lang, true).await;
+        return page(&state, &session, &lang, StatusCode::UNPROCESSABLE_ENTITY).await;
     };
-    state
+    let Some(version) = input.form_version else {
+        return page(&state, &session, &lang, StatusCode::CONFLICT).await;
+    };
+    let saved = state
         .policy
         .update(
             &state.pool,
@@ -283,11 +289,17 @@ async fn update(
             association,
             status,
             &input.locale,
+            Some(version),
         )
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .ok_or(StatusCode::FORBIDDEN)?;
-    Ok(Redirect::to(&format!("/{}/account/privacy", input.locale)).into_response())
+        .await;
+    match saved {
+        Ok(Some(saved)) => {
+            Ok(Redirect::to(&format!("/{}/account/privacy", saved.locale)).into_response())
+        }
+        Ok(None) => Err(StatusCode::FORBIDDEN),
+        Err(UpdateError::Stale) => page(&state, &session, &lang, StatusCode::CONFLICT).await,
+        Err(UpdateError::Storage(_)) => Err(StatusCode::SERVICE_UNAVAILABLE),
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -309,6 +321,7 @@ mod tests {
                 "language",
                 "save",
                 "invalid",
+                "stale",
             ] {
                 assert!(
                     !text(lang, key)
@@ -365,6 +378,11 @@ mod http_tests {
         );
         let html = String::from_utf8(to_bytes(response.into_body(), 16384).await?.to_vec())?;
         assert!(html.contains("Privacy and language"));
+        let version = html
+            .split_once(r#"name="form_version" value=""#)
+            .and_then(|(_, value)| value.split_once('"'))
+            .ok_or("missing form version")?
+            .0;
         for (body, status) in [
             ("locale=pl".to_string(), StatusCode::FORBIDDEN),
             (
@@ -372,7 +390,7 @@ mod http_tests {
                 StatusCode::UNPROCESSABLE_ENTITY,
             ),
             (
-                format!("_csrf={csrf}&locale=pl&public_status_visible=1"),
+                format!("_csrf={csrf}&form_version={version}&locale=pl&public_status_visible=1"),
                 StatusCode::SEE_OTHER,
             ),
         ] {
@@ -390,7 +408,36 @@ mod http_tests {
                 .await?;
             assert_eq!(response.status(), status);
         }
-        for attempt in 0..9 {
+        for body in [
+            format!("_csrf={csrf}&form_version={version}&locale=en&public_account_association=1"),
+            format!("_csrf={csrf}&form_version={version}&locale=pl&public_status_visible=1"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    HttpRequest::put("/pl/account/privacy")
+                        .extension(axum::extract::ConnectInfo(
+                            "127.0.0.1:12345".parse::<std::net::SocketAddr>()?,
+                        ))
+                        .header(header::COOKIE, &cookie)
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(body))?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let body = to_bytes(response.into_body(), 16384).await?;
+            let body = std::str::from_utf8(&body)?;
+            assert!(body.contains("Ustawienia prywatności zmieniły się"));
+            assert!(body.contains(r#"name="public_status_visible" value="1" checked"#));
+        }
+        let state: (bool, bool, i64) = sqlx::query_as(
+            "SELECT public_account_association,public_status_visible,privacy_revision FROM accounts WHERE id=$1::text::uuid",
+        ).bind(&id).fetch_one(&pool).await?;
+        assert_eq!(state, (false, true, 1));
+        sqlx::query("DELETE FROM web_rate_limits")
+            .execute(&pool)
+            .await?;
+        for attempt in 0..11 {
             let response = app
                 .clone()
                 .oneshot(
@@ -403,7 +450,7 @@ mod http_tests {
                         .body(Body::from(format!("_csrf={csrf}&locale=xx")))?,
                 )
                 .await?;
-            if attempt == 8 {
+            if attempt == 10 {
                 assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
                 assert!(response.headers().contains_key(header::RETRY_AFTER));
             }
@@ -414,6 +461,100 @@ mod http_tests {
                 .fetch_one(&pool)
                 .await?;
         assert_eq!(locale, "pl");
+
+        // Privacy and display share locale. A write through either route must
+        // invalidate the other route's open form.
+        let page_version = |path| {
+            let request = HttpRequest::get(path)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty());
+            let app = app.clone();
+            async move {
+                let response = app.oneshot(request?).await?;
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = to_bytes(response.into_body(), 16384).await?;
+                let version = std::str::from_utf8(&body)?
+                    .split_once(r#"name="form_version" value=""#)
+                    .and_then(|(_, value)| value.split_once('"'))
+                    .ok_or("missing form version")?
+                    .0;
+                Ok::<_, Box<dyn std::error::Error>>(version.to_owned())
+            }
+        };
+        let post = |path, body| {
+            let request = HttpRequest::post(path)
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                    [192, 0, 2, 7],
+                    12345,
+                ))))
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(body));
+            let app = app.clone();
+            async move { Ok::<_, Box<dyn std::error::Error>>(app.oneshot(request?).await?) }
+        };
+        sqlx::query("DELETE FROM web_rate_limits")
+            .execute(&pool)
+            .await?;
+        let display = "/en/account/display";
+        let privacy = "/pl/account/privacy";
+        let display_version = page_version(display).await?;
+        let privacy_version = page_version(privacy).await?;
+        assert_eq!(
+            post(
+                privacy,
+                format!(
+                    "_csrf={csrf}&form_version={privacy_version}&locale=en&public_status_visible=1"
+                )
+            )
+            .await?
+            .status(),
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(
+            post(
+                display,
+                format!("_csrf={csrf}&form_version={display_version}&locale=pl&display_name=Stale")
+            )
+            .await?
+            .status(),
+            StatusCode::CONFLICT
+        );
+
+        let display_version = page_version(display).await?;
+        let privacy_version = page_version(privacy).await?;
+        assert_eq!(
+            post(
+                display,
+                format!(
+                    "_csrf={csrf}&form_version={display_version}&locale=pl&display_name=Current"
+                )
+            )
+            .await?
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(post(privacy, format!("_csrf={csrf}&form_version={privacy_version}&locale=en&public_account_association=1")).await?.status(), StatusCode::CONFLICT);
+        let stored: (String, String, bool, bool) = sqlx::query_as(
+            "SELECT display_name,locale,public_account_association,public_status_visible FROM accounts WHERE id=$1::text::uuid",
+        ).bind(&id).fetch_one(&pool).await?;
+        assert_eq!(stored, ("Current".into(), "pl".into(), false, true));
+
+        sqlx::query("UPDATE web_sessions SET sudo_until=now()+interval '5 minutes' WHERE account_id=$1::text::uuid")
+            .bind(&id).execute(&pool).await?;
+        let export = oteryn_identity::export::stream_download(
+            &pool,
+            &oteryn_identity::export::ExportConfig { enabled: true },
+            &token,
+        )
+        .await
+        .map_err(|status| status.to_string())?;
+        let exported: serde_json::Value = serde_json::from_slice(&to_bytes(export, 65536).await?)?;
+        assert_eq!(exported["account"]["display_name"], "Current");
+        assert_eq!(exported["account"]["locale"], "pl");
+        assert_eq!(exported["account"]["public_account_association"], false);
+        assert_eq!(exported["account"]["public_status_visible"], true);
+
         let response = app
             .clone()
             .oneshot(HttpRequest::get("/en/account/privacy").body(Body::empty())?)

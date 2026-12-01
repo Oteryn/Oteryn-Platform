@@ -72,6 +72,7 @@ where
 struct Input {
     #[serde(rename = "_csrf")]
     _csrf: String,
+    form_version: Option<String>,
     display_name: String,
     locale: String,
 }
@@ -92,7 +93,9 @@ struct Page<'a> {
     csrf: &'a str,
     name: &'a str,
     locale: &'a str,
+    form_version: &'a str,
     invalid: bool,
+    stale: bool,
     saved: bool,
     back_to_overview: bool,
 }
@@ -116,8 +119,8 @@ enum Error {
 async fn settings(
     pool: &PgPool,
     session: &DisplaySession,
-    edits: Option<[Edit; 2]>,
-) -> Result<staff_account::Details, Error> {
+    submission: Option<(Option<String>, [Edit; 2])>,
+) -> Result<(staff_account::Details, bool), Error> {
     let mut tx = pool.begin().await?;
     // Identity changes take the account lock before touching sessions.
     let id: Option<Uuid> = sqlx::query_scalar(
@@ -143,7 +146,10 @@ async fn settings(
     let mut current = staff_account::details(&mut tx, id)
         .await?
         .ok_or(Error::Denied)?;
-    if let Some(edits) = edits {
+    if let Some((version, edits)) = submission {
+        if version.as_deref() != Some(current.form_version()) {
+            return Ok((current, true));
+        }
         let mut changed = false;
         for edit in edits {
             changed |= edit.apply(&mut tx, id, &current).await?;
@@ -155,7 +161,7 @@ async fn settings(
         }
     }
     tx.commit().await?;
-    Ok(current)
+    Ok((current, false))
 }
 
 fn failure(lang: &str, error: Error) -> Response {
@@ -170,6 +176,7 @@ fn render(
     csrf: &str,
     current: &staff_account::Details,
     invalid: bool,
+    stale: bool,
     saved: bool,
 ) -> Response {
     let page = Page {
@@ -177,13 +184,17 @@ fn render(
         csrf,
         name: current.value(Field::DisplayName),
         locale: current.value(Field::Locale),
+        form_version: current.form_version(),
         invalid,
+        stale,
         saved,
         back_to_overview: oteryn_identity::navigation::overview_enabled(),
     };
     match page.render() {
         Ok(html) => (
-            if invalid {
+            if stale {
+                StatusCode::CONFLICT
+            } else if invalid {
                 StatusCode::UNPROCESSABLE_ENTITY
             } else {
                 StatusCode::OK
@@ -215,18 +226,22 @@ where
     };
     let updating = input.is_some();
     let edits = match input {
-        Some(Ok(Form(input))) => input.edits().map(Some).map_err(|_| ()),
+        Some(Ok(Form(input))) => input
+            .edits()
+            .map(|edits| Some((input.form_version, edits)))
+            .map_err(|_| ()),
         Some(Err(_)) => Err(()),
         None => Ok(None),
     };
     let invalid = edits.is_err();
     match settings(&web.pool, &session, edits.ok().flatten()).await {
-        Ok(current) => render(
+        Ok((current, stale)) => render(
             &lang,
             &session.csrf,
             &current,
             invalid,
-            updating && !invalid,
+            stale,
+            updating && !invalid && !stale,
         ),
         Err(error) => failure(&lang, error),
     }

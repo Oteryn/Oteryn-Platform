@@ -1,4 +1,4 @@
-use super::{Error, Preferences, Service};
+use super::{Error, FormBaseline, Preferences, Service};
 use askama::Template;
 use axum::{
     body::Bytes,
@@ -16,12 +16,20 @@ struct Page<'a> {
     title: String,
     name: String,
     csrf: &'a str,
+    form_version: String,
+    stale: bool,
     guild: String,
     main: String,
     save: String,
     value: Preferences,
     labels: Vec<String>,
 }
+impl Page<'_> {
+    fn stale_message(&self) -> String {
+        text(self.lang, "stale")
+    }
+}
+
 fn labels(lang: &str) -> Vec<String> {
     [
         "hidden",
@@ -76,6 +84,7 @@ fn failure(error: Error, lang: &str) -> Response {
     let (status, key) = match error {
         Error::NotFound => (StatusCode::NOT_FOUND, "missing"),
         Error::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+        Error::Stale => (StatusCode::CONFLICT, "stale"),
         Error::BadInput => (StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
         Error::RateLimited => {
             let chrome =
@@ -122,7 +131,7 @@ pub async fn edit(
     name: &str,
     csrf: &str,
 ) -> Response {
-    private(edit_inner(pool, account, lang, name, csrf).await)
+    private(edit_inner(pool, account, lang, name, csrf, false).await)
 }
 async fn edit_inner(
     pool: &PgPool,
@@ -130,21 +139,24 @@ async fn edit_inner(
     lang: &str,
     name: &str,
     csrf: &str,
+    stale: bool,
 ) -> Response {
     let account = match preflight(account, lang) {
         Ok(v) => v,
         Err(r) => return *r,
     };
     let result = match now() {
-        Ok(now) => service(pool).edit(account, name, now).await,
+        Ok(now) => service(pool).edit_form(account, name, now).await,
         Err(e) => Err(e),
     };
     match result {
-        Ok((name, value)) => match (Page {
+        Ok((name, value, form_version)) => match (Page {
             lang,
             title: text(lang, "title"),
             name,
             csrf,
+            form_version,
+            stale,
             guild: text(lang, "guild"),
             main: text(lang, "main"),
             save: text(lang, "save"),
@@ -153,7 +165,15 @@ async fn edit_inner(
         })
         .render()
         {
-            Ok(html) => Html(html).into_response(),
+            Ok(html) => (
+                if stale {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::OK
+                },
+                Html(html),
+            )
+                .into_response(),
             Err(_) => failure(Error::Unavailable, lang),
         },
         Err(e) => failure(e, lang),
@@ -162,12 +182,13 @@ async fn edit_inner(
 struct Form {
     preferences: Preferences,
     rendered_hide_all: Option<bool>,
+    form_version: Option<String>,
 }
 
 fn parse(body: &[u8]) -> Result<Form, Error> {
     // A 500-character comment can use four UTF-8 bytes per character and
     // three URL-encoded bytes per UTF-8 byte. Allow room for the other fields.
-    const MAX_FORM_BYTES: usize = 6400;
+    const MAX_FORM_BYTES: usize = 6656;
     if body.len() > MAX_FORM_BYTES {
         return Err(Error::BadInput);
     }
@@ -179,6 +200,7 @@ fn parse(body: &[u8]) -> Result<Form, Error> {
         ..Preferences::default()
     };
     let mut rendered_hide_all = None;
+    let mut form_version = None;
     let mut seen = std::collections::HashSet::new();
     for (key, value) in fields {
         if !seen.insert(key.clone()) {
@@ -186,6 +208,7 @@ fn parse(body: &[u8]) -> Result<Form, Error> {
         }
         match key.as_str() {
             "_csrf" => {}
+            "form_version" => form_version = Some(value),
             "comment" => {
                 p.comment = value.replace("\r\n", "\n");
             }
@@ -231,6 +254,7 @@ fn parse(body: &[u8]) -> Result<Form, Error> {
     Ok(Form {
         preferences: p,
         rendered_hide_all,
+        form_version,
     })
 }
 
@@ -242,14 +266,12 @@ pub(super) async fn save_form(
     now: i64,
 ) -> Result<(), Error> {
     let form = parse(body)?;
-    let submitted = form.preferences.hide_all_characters;
-    // Forms rendered before the baseline field was added can still save character edits.
-    let account_hide = form
-        .rendered_hide_all
-        .filter(|&rendered| rendered != submitted)
-        .map(|_| submitted);
+    let baseline = FormBaseline {
+        version: form.form_version.as_deref(),
+        hide_all_characters: form.rendered_hide_all,
+    };
     service
-        .update_with_account_hide(account, name, form.preferences, account_hide, now)
+        .update_preferences(account, name, form.preferences, Some(&baseline), now)
         .await
 }
 /// Verify ownership before spending a shared HTTP quota. The save transaction
@@ -275,13 +297,18 @@ pub async fn update(
     lang: &str,
     name: &str,
     body: Bytes,
+    csrf: &str,
 ) -> Response {
     let result = async {
         let account = preflight(account, lang).map_err(|r| *r)?;
         let time = now().map_err(|e| failure(e, lang))?;
-        save_form(&service(pool), account, name, &body, time)
-            .await
-            .map_err(|e| failure(e, lang))?;
+        match save_form(&service(pool), account, name, &body, time).await {
+            Ok(()) => {}
+            Err(Error::Stale) => {
+                return Ok(edit_inner(pool, Some(account), lang, name, csrf, true).await);
+            }
+            Err(error) => return Err(failure(error, lang)),
+        }
         let segment: String = name
             .bytes()
             .map(|b| {
@@ -348,6 +375,7 @@ mod tests {
                 "missing",
                 "unavailable",
                 "invalid",
+                "stale",
                 "updated",
             ] {
                 assert!(!text(lang, key).is_empty());
@@ -361,6 +389,7 @@ mod tests {
             let comment = "🌍".repeat(length);
             let raw = serde_urlencoded::to_string([
                 ("_csrf", "a".repeat(64)),
+                ("form_version", "a".repeat(85)),
                 ("show_guild", "true".into()),
                 ("is_main_character", "false".into()),
                 ("hidden", "false".into()),
@@ -412,6 +441,8 @@ mod tests {
             title: text("en", "title"),
             name: "<script>".into(),
             csrf: "secret",
+            form_version: "example-version".into(),
+            stale: false,
             guild: text("en", "guild"),
             main: text("en", "main"),
             save: text("en", "save"),

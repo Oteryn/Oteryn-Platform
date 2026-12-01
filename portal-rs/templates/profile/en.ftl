@@ -17,3 +17,5 @@ deaths = Show deaths
 kills = Show kills
 online-time = Show online time
 comment = Public comment (500 characters)
+
+stale = Character settings changed since you opened this form. Review the current values and try again.

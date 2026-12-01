@@ -51,6 +51,7 @@ fn translations_and_profile_segments() {
             "display-pl",
             "display-policy",
             "display-invalid",
+            "display-stale",
             "display-denied",
             "display-save",
             "display-saved",
@@ -86,6 +87,7 @@ fn postgres_overview_respects_shop_and_profile_flags() -> Result<(), Box<dyn std
             ])
             .env("OTERYN_SHOP_ENABLED", enabled)
             .env("PORTAL_PUBLIC_PROFILES_ENABLED", enabled)
+            .env("OTERYN_ACCOUNT_PRIVACY_ENABLED", enabled)
             .output()?;
         assert!(
             run.status.success() && String::from_utf8_lossy(&run.stdout).contains("1 passed;"),
@@ -163,6 +165,10 @@ async fn postgres_overview_success_and_denial() -> Result<(), Box<dyn std::error
     let html = String::from_utf8(body.to_vec())?;
     assert!(html.contains("Account overview"));
     assert!(html.contains("href=\"/en/account/display\""));
+    assert_eq!(
+        html.contains("href=\"/en/account/privacy\""),
+        std::env::var("OTERYN_ACCOUNT_PRIVACY_ENABLED").as_deref() == Ok("true")
+    );
     assert!(html.contains("href=\"#native-login\""));
     assert!(html.contains("data-state=\"unavailable\""));
     assert_eq!(
@@ -408,23 +414,30 @@ async fn postgres_overview_success_and_denial() -> Result<(), Box<dyn std::error
 #[tokio::test]
 async fn audit_a210_postgres_overview_main_selection_and_removed_ownership()
 -> Result<(), Box<dyn std::error::Error>> {
-    // Isolate the feature flag from other tests without mutating process globals.
-    if std::env::var("OTERYN_CHARACTER_PROFILES_ENABLED").as_deref() != Ok("true") {
-        let status = std::process::Command::new(std::env::current_exe()?)
-            .args([
-                "--exact",
-                "overview::tests::audit_a210_postgres_overview_main_selection_and_removed_ownership",
-                "--nocapture",
-            ])
-            .env("OTERYN_CHARACTER_PROFILES_ENABLED", "true")
-            .env("OTERYN_ACCOUNT_OVERVIEW_ENABLED", "true")
-            .env("OTERYN_LCFA_ENABLED", "true")
-            .env("OTERYN_ENV", "testing")
-            .env("OTERYN_LCFA_SOURCE_AUTHORITY", "oteryn:character-authority:primary")
-            .status()?;
-        assert!(status.success());
-        return Ok(());
-    }
+    // Isolate the feature flags from other tests without mutating process globals.
+    let enabled = match std::env::var("HV99_PROFILE_TEST_MODE").as_deref() {
+        Ok("on") => true,
+        Ok("off") => false,
+        _ => {
+            for (mode, flag) in [("on", "true"), ("off", "false")] {
+                let status = std::process::Command::new(std::env::current_exe()?)
+                    .args([
+                        "--exact",
+                        "overview::tests::audit_a210_postgres_overview_main_selection_and_removed_ownership",
+                        "--nocapture",
+                    ])
+                    .env("HV99_PROFILE_TEST_MODE", mode)
+                    .env("OTERYN_CHARACTER_PROFILES_ENABLED", flag)
+                    .env("OTERYN_ACCOUNT_OVERVIEW_ENABLED", "true")
+                    .env("OTERYN_LCFA_ENABLED", "true")
+                    .env("OTERYN_ENV", "testing")
+                    .env("OTERYN_LCFA_SOURCE_AUTHORITY", "oteryn:character-authority:primary")
+                    .status()?;
+                assert!(status.success(), "character profiles {mode}");
+            }
+            return Ok(());
+        }
+    };
     // The re-exec launcher must not retain the child fixture's guard.
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
     let started = std::time::Instant::now();
@@ -504,6 +517,11 @@ async fn audit_a210_postgres_overview_main_selection_and_removed_ownership()
     ))
     .execute(&pool)
     .await?;
+    sqlx::raw_sql(include_str!(
+        "../../../../migrations/20261105160300_t04a_rate_limits.sql"
+    ))
+    .execute(&pool)
+    .await?;
     let token = "d".repeat(64);
     sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES ($1,$2,$3,'test',now()+interval '30 minutes',now()+interval '1 day')")
         .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(account).bind("e".repeat(64)).execute(&pool).await?;
@@ -521,6 +539,27 @@ async fn audit_a210_postgres_overview_main_selection_and_removed_ownership()
         )
         .await
         .map_err(|_| "selection failed")?;
+    if enabled {
+        profile_forms_reject_stale(&app, &pool, account, one, &token).await?;
+    } else {
+        for method in ["GET", "POST"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(method)
+                        .uri("/pl/account/characters/Aldric/profile")
+                        .header("cookie", format!("__Host-oteryn_session={token}"))
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(axum::body::Body::from(format!(
+                            "_csrf={}&comment=Disabled",
+                            "e".repeat(64)
+                        )))?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+    }
     for removed in [false, true] {
         if removed {
             sqlx::query("DELETE FROM account_characters WHERE account_id=$1 AND character_id=$2")
@@ -546,12 +585,15 @@ async fn audit_a210_postgres_overview_main_selection_and_removed_ownership()
         )?;
         assert_eq!(
             html.matches("data-main-character").count(),
-            usize::from(!removed)
+            usize::from(enabled && !removed)
         );
-        assert!(html.contains("/en/account/characters/Belric/profile"));
+        assert_eq!(
+            html.contains("/en/account/characters/Belric/profile"),
+            enabled
+        );
         assert_eq!(
             html.contains("/en/account/characters/Aldric/profile"),
-            !removed
+            enabled && !removed
         );
     }
     pool.close().await;
@@ -563,6 +605,105 @@ async fn audit_a210_postgres_overview_main_selection_and_removed_ownership()
         started.elapsed()
     );
     Ok(())
+}
+
+async fn profile_forms_reject_stale(
+    app: &axum::Router,
+    pool: &PgPool,
+    account: Uuid,
+    character: Uuid,
+    token: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use axum::{
+        body::{Body, to_bytes},
+        extract::ConnectInfo,
+        http::Request,
+    };
+    use tower::ServiceExt;
+    let cookie = format!("__Host-oteryn_session={token}");
+    let csrf = "e".repeat(64);
+    let build = |method, lang, body| {
+        Request::builder()
+            .method(method)
+            .uri(format!("/{lang}/account/characters/Aldric/profile"))
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .extension(ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                12345,
+            ))))
+            .body(body)
+    };
+    let initial = app
+        .clone()
+        .oneshot(build("GET", "en", Body::empty())?)
+        .await?;
+    assert_eq!(initial.status(), StatusCode::OK);
+    let initial = to_bytes(initial.into_body(), 65536).await?;
+    let version = form_version(std::str::from_utf8(&initial)?)?;
+    let first =
+        format!("_csrf={csrf}&form_version={version}&is_main_character=1&hidden=1&comment=Hidden");
+    let saved = app
+        .clone()
+        .oneshot(build("POST", "en", Body::from(first.clone()))?)
+        .await?;
+    assert_eq!(saved.status(), StatusCode::SEE_OTHER);
+    let second =
+        format!("_csrf={csrf}&form_version={version}&is_main_character=1&comment=Other+tab");
+    let stored = || {
+        sqlx::query_as::<_, (bool, String, bool)>(
+            "SELECT hidden,comment,is_main_character FROM character_profiles WHERE account_id=$1 AND character_id=$2",
+        )
+        .bind(account)
+        .bind(character)
+        .fetch_one(pool)
+    };
+    let mut refreshed = String::new();
+    for body in [second, first, format!("_csrf={csrf}&comment=Legacy")] {
+        let response = app
+            .clone()
+            .oneshot(build("PUT", "pl", Body::from(body))?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = to_bytes(response.into_body(), 65536).await?;
+        let html = std::str::from_utf8(&body)?;
+        assert!(html.contains("Ustawienia postaci zmieniły się"));
+        assert!(html.contains(">Hidden</textarea>"));
+        refreshed = form_version(html)?.to_owned();
+        assert_ne!(refreshed, version);
+        assert_eq!(stored().await?, (true, "Hidden".into(), true));
+    }
+    for (body, status) in [
+        (
+            format!("form_version={refreshed}&hidden=0"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            format!("_csrf={csrf}&form_version={refreshed}&hidden=bogus"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            format!(
+                "_csrf={csrf}&form_version={refreshed}&is_main_character=1&hidden=1&comment=Retried"
+            ),
+            StatusCode::SEE_OTHER,
+        ),
+    ] {
+        let result = app
+            .clone()
+            .oneshot(build("POST", "pl", Body::from(body))?)
+            .await?;
+        assert_eq!(result.status(), status);
+    }
+    assert_eq!(stored().await?, (true, "Retried".into(), true));
+    Ok(())
+}
+
+fn form_version(html: &str) -> Result<&str, &'static str> {
+    html.split_once(r#"name="form_version" value=""#)
+        .and_then(|(_, value)| value.split_once('"'))
+        .map(|(version, _)| version)
+        .ok_or("missing rendered form version")
 }
 
 async fn display_round_trip(
@@ -585,8 +726,8 @@ async fn display_round_trip(
     let app = oteryn_web::router(oteryn_web::AppState { db: pool.clone() }, "static");
     let href = "/en/account/display";
     let cookie = format!("__Host-oteryn_session={token}");
-    let request = |body| {
-        Request::post(href)
+    let request = |path, body| {
+        Request::post(path)
             .header(header::COOKIE, &cookie)
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(Body::from(body))
@@ -605,12 +746,16 @@ async fn display_round_trip(
         )
         .await?;
     assert_eq!(initial.status(), StatusCode::OK);
-    let saved = app
-        .clone()
-        .oneshot(request(format!(
-            "_csrf={csrf}&display_name=%20%3Cb%3EAlias%3C%2Fb%3E%20&locale=pl"
-        ))?)
-        .await?;
+    let initial = String::from_utf8(
+        axum::body::to_bytes(initial.into_body(), 65536)
+            .await?
+            .to_vec(),
+    )?;
+    let initial_version = form_version(&initial)?;
+    let first = format!(
+        "_csrf={csrf}&form_version={initial_version}&display_name=%20%3Cb%3EAlias%3C%2Fb%3E%20&locale=pl"
+    );
+    let saved = app.clone().oneshot(request(href, first.clone())?).await?;
     assert_eq!(saved.status(), StatusCode::OK);
     let confirmed = String::from_utf8(
         axum::body::to_bytes(saved.into_body(), 65536)
@@ -645,9 +790,31 @@ async fn display_round_trip(
     };
     assert_eq!(read(owner).await?, ("<b>Alias</b>".into(), "pl".into(), 1));
     assert_eq!(read(other).await?, (String::new(), "en".into(), 0));
+    for (path, language, body) in [
+        (href, "en", first),
+        (
+            "/pl/account/display",
+            "pl",
+            format!("_csrf={csrf}&form_version={initial_version}&display_name=Other+tab&locale=en"),
+        ),
+        (
+            href,
+            "en",
+            format!("_csrf={csrf}&display_name=Old+form&locale=en"),
+        ),
+    ] {
+        let response = app.clone().oneshot(request(path, body)?).await?;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), 65536).await?;
+        let body = std::str::from_utf8(&body)?;
+        assert!(body.contains(&text(language, "display-stale")));
+        assert!(body.contains(r#"value="pl" selected"#));
+        assert_eq!(form_version(body)?, form_version(&confirmed)?);
+        assert_eq!(read(owner).await?, ("<b>Alias</b>".into(), "pl".into(), 1));
+    }
     assert_eq!(
         app.clone()
-            .oneshot(request("display_name=No&locale=en".into())?)
+            .oneshot(request(href, "display_name=No&locale=en".into())?)
             .await?
             .status(),
         StatusCode::FORBIDDEN
@@ -659,7 +826,7 @@ async fn display_round_trip(
         format!("_csrf={csrf}&display_name=One&display_name=Two&locale=en"),
         format!("_csrf={csrf}&display_name=Invalid&locale=en&account_id={other}"),
     ] {
-        let response = app.clone().oneshot(request(form)?).await?;
+        let response = app.clone().oneshot(request(href, form)?).await?;
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
         let html = String::from_utf8(
             axum::body::to_bytes(response.into_body(), 65536)
@@ -674,18 +841,26 @@ async fn display_round_trip(
         .await?;
     let failed = app
         .clone()
-        .oneshot(request(format!(
-            "_csrf={csrf}&display_name=Changed&locale=en"
-        ))?)
+        .oneshot(request(
+            href,
+            format!(
+                "_csrf={csrf}&form_version={}&display_name=Changed&locale=en",
+                form_version(&confirmed)?
+            ),
+        )?)
         .await?;
     assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(read(owner).await?, ("<b>Alias</b>".into(), "pl".into(), 1));
     sqlx::query("INSERT INTO account_terminations(account_id,scheduled_for) VALUES($1,now()+interval '14 days')")
         .bind(owner).execute(pool).await?;
     let refused = app
-        .oneshot(request(format!(
-            "_csrf={csrf}&display_name=Refused&locale=en"
-        ))?)
+        .oneshot(request(
+            href,
+            format!(
+                "_csrf={csrf}&form_version={}&display_name=Refused&locale=en",
+                form_version(&confirmed)?
+            ),
+        )?)
         .await?;
     assert_eq!(refused.status(), StatusCode::FORBIDDEN);
     assert_eq!(read(owner).await?, ("<b>Alias</b>".into(), "pl".into(), 1));

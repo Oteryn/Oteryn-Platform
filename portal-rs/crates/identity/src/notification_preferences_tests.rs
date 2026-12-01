@@ -58,17 +58,18 @@ async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
             pool,
             &inactive_session,
             Some(MailLanguage::Pl),
-            Choices::default()
+            Choices::default(),
+            None,
         )
         .await?
     );
-    assert!(save(pool, &account.into(), Some(MailLanguage::Pl), choices).await?);
+    assert!(save(pool, &account.into(), Some(MailLanguage::Pl), choices, None).await?);
     let saved = current(pool, account).await?.ok_or("missing preferences")?;
     assert_eq!(saved.language, "pl");
     assert_eq!(saved.choices.news, (true, false));
     assert!(saved.choices.events && saved.choices.forum_digest);
     assert_eq!(saved.choices.operational, Some(true));
-    assert!(save(pool, &account.into(), None, Choices::default()).await?);
+    assert!(save(pool, &account.into(), None, Choices::default(), None).await?);
     let saved = current(pool, account).await?.ok_or("missing preferences")?;
     assert_eq!(saved.language, "pl");
     assert_eq!(saved.choices.news, (false, false));
@@ -84,7 +85,8 @@ async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
             pool,
             &account.into(),
             Some(MailLanguage::En),
-            Choices::default()
+            Choices::default(),
+            None,
         )
         .await?
     );

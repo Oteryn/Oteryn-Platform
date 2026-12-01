@@ -80,6 +80,22 @@ async fn profile_fixture() -> Result<Option<ProfileFixture>, Box<dyn std::error:
     }))
 }
 
+async fn rendered_form(
+    service: &Service,
+    account: Uuid,
+    name: &str,
+    edits: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let (_, prefs, version) = service
+        .edit_form(account, name, 1000)
+        .await
+        .map_err(|error| format!("render form: {error:?}"))?;
+    Ok(format!(
+        "form_version={version}&rendered_hide_all_characters={}&{edits}",
+        u8::from(prefs.hide_all_characters)
+    ))
+}
+
 #[tokio::test]
 async fn postgres_preferences_ownership_privacy_and_audit() -> Result<(), Box<dyn std::error::Error>>
 {
@@ -344,11 +360,14 @@ async fn postgres_preferences_ownership_privacy_and_audit() -> Result<(), Box<dy
             .ok_or("missing policy")?
             .show_deaths
     );
-    let (_, stale_form) = service
-        .edit(account, "Belric", 1000)
-        .await
-        .map_err(|error| format!("edit Belric: {error:?}"))?;
-    assert!(!stale_form.hide_all_characters);
+    let body = rendered_form(
+        &service,
+        account,
+        "Belric",
+        "comment=Saved+from+an+older+form",
+    )
+    .await?;
+    assert!(body.contains("rendered_hide_all_characters=0"));
     switches.hide_all_characters = true;
     assert_eq!(
         service
@@ -363,10 +382,6 @@ async fn postgres_preferences_ownership_privacy_and_audit() -> Result<(), Box<dy
             .ok_or("missing second policy")?
             .hidden
     );
-    let body = format!(
-        "rendered_hide_all_characters={}&comment=Saved+from+an+older+form",
-        u8::from(stale_form.hide_all_characters)
-    );
     http::save_form(&service, account, "Belric", body.as_bytes(), 1000)
         .await
         .map_err(|error| format!("save Belric form: {error:?}"))?;
@@ -379,11 +394,12 @@ async fn postgres_preferences_ownership_privacy_and_audit() -> Result<(), Box<dy
         saved.hide_all_characters,
         "stale character save cleared the account-wide hide"
     );
-    for (body, expected) in [
-        ("comment=Legacy+form", true),
-        ("rendered_hide_all_characters=1", false),
-        ("rendered_hide_all_characters=0&hide_all_characters=1", true),
-    ] {
+    assert_eq!(
+        http::save_form(&service, account, "Belric", b"comment=Legacy+form", 1000).await,
+        Err(Error::Stale)
+    );
+    for (edits, expected) in [("comment=New", false), ("hide_all_characters=1", true)] {
+        let body = rendered_form(&service, account, "Belric", edits).await?;
         http::save_form(&service, account, "Belric", body.as_bytes(), 1000)
             .await
             .map_err(|error| format!("save Belric form: {error:?}"))?;
@@ -507,9 +523,8 @@ async fn postgres_profile_takes_account_before_feed_like_termination()
                         is_main_character: true,
                         ..Preferences::default()
                     };
-                    let account_hide = Some(value.hide_all_characters);
                     service
-                        .save(account, "Aldric", value, account_hide, 1000)
+                        .save(account, "Aldric", value, None, 1000)
                         .await
                         .is_ok()
                 }
@@ -670,15 +685,10 @@ async fn public_profile_waits_for_committed_transfer_projection()
             .bind(character)
             .fetch_one(&pool)
             .await?;
-    http::save_form(
-        &service,
-        seller,
-        "Aldric",
-        b"comment=Seller&show_guild=true",
-        1000,
-    )
-    .await
-    .map_err(|e| format!("{e:?}"))?;
+    let body = rendered_form(&service, seller, "Aldric", "comment=Seller&show_guild=true").await?;
+    http::save_form(&service, seller, "Aldric", body.as_bytes(), 1000)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
     assert_eq!(
         authority
             .current(character, 1000)
@@ -728,7 +738,8 @@ async fn public_profile_waits_for_committed_transfer_projection()
         .bind(character)
         .execute(&pool)
         .await?;
-    http::save_form(&service, buyer, "Aldric", b"comment=Buyer", 1000)
+    let body = rendered_form(&service, buyer, "Aldric", "comment=Buyer").await?;
+    http::save_form(&service, buyer, "Aldric", body.as_bytes(), 1000)
         .await
         .map_err(|e| format!("{e:?}"))?;
     assert!(
@@ -776,6 +787,7 @@ async fn committed_transfer_blocks_profile_save() -> Result<(), Box<dyn std::err
         return Ok(());
     };
     let service = Service::new(pool.clone(), settings, true);
+    let body = rendered_form(&service, account, "Belric", "comment=Original").await?;
     // Stop the save at its audit write, after the ownership recheck.
     let mut audit_lock = pool.begin().await?;
     let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
@@ -786,7 +798,7 @@ async fn committed_transfer_blocks_profile_save() -> Result<(), Box<dyn std::err
         .await?;
     let initial = tokio::spawn({
         let service = service.clone();
-        async move { http::save_form(&service, account, "Belric", b"comment=Original", 1000).await }
+        async move { http::save_form(&service, account, "Belric", body.as_bytes(), 1000).await }
     });
     wait_for_profile_lock(&admin, holder).await?;
     let available: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(22005160000)")
@@ -801,6 +813,7 @@ async fn committed_transfer_blocks_profile_save() -> Result<(), Box<dyn std::err
         "projection_epoch": "1",
         "from_projection_revision": "2"
     });
+    let body = rendered_form(&service, account, "Belric", "comment=Changed&hidden=1").await?;
     let mut publication = pool.begin().await?;
     let publisher: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *publication)
@@ -811,14 +824,7 @@ async fn committed_transfer_blocks_profile_save() -> Result<(), Box<dyn std::err
     sqlx::query("INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,target_account_id,binding_json,intent_json,receipt_json,state) VALUES($1,$2,'sale','TransferCharacterOwnership',$3,$4,'{}','{}',$5,'TERMINAL')")
         .bind(Uuid::now_v7()).bind(Uuid::now_v7()).bind(account).bind(other).bind(receipt.to_string()).execute(&mut *publication).await?;
     let update = tokio::spawn(async move {
-        http::save_form(
-            &service,
-            account,
-            "Belric",
-            b"comment=Changed&hidden=1",
-            1000,
-        )
-        .await
+        http::save_form(&service, account, "Belric", body.as_bytes(), 1000).await
     });
     wait_for_profile_lock(&admin, publisher).await?;
     publication.commit().await?;

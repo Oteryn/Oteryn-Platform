@@ -12,6 +12,7 @@ pub enum Error {
     NotFound,
     Unavailable,
     BadInput,
+    Stale,
     RateLimited,
 }
 impl From<sqlx::Error> for Error {
@@ -35,6 +36,11 @@ pub struct Preferences {
     pub show_guild: bool,
     pub is_main_character: bool,
 }
+struct FormBaseline<'a> {
+    version: Option<&'a str>,
+    hide_all_characters: Option<bool>,
+}
+
 impl Default for Preferences {
     fn default() -> Self {
         Self {
@@ -237,11 +243,41 @@ impl Service {
         name: &str,
         now: i64,
     ) -> Result<(String, Preferences), Error> {
+        let (name, prefs, _) = self.edit_form(account, name, now).await?;
+        Ok((name, prefs))
+    }
+
+    async fn edit_form(
+        &self,
+        account: Uuid,
+        name: &str,
+        now: i64,
+    ) -> Result<(String, Preferences, String), Error> {
         let mut tx = self.begin().await?;
         let c = self.owner_for_edit(&mut tx, account, name, now).await?;
         let p = Self::preferences(&mut tx, account, c.0).await?;
+        let version = Self::form_version(&mut tx, account, c.0).await?;
         tx.commit().await?;
-        Ok((c.1, p))
+        Ok((c.1, p, version))
+    }
+
+    async fn form_version(
+        tx: &mut Transaction<'_, Postgres>,
+        account: Uuid,
+        character: Uuid,
+    ) -> Result<String, sqlx::Error> {
+        // An absent profile has its own baseline, distinct from the first insert.
+        let version: Option<String> = sqlx::query_scalar(
+            "SELECT xmin::text FROM character_profiles WHERE account_id=$1 AND character_id=$2",
+        )
+        .bind(account)
+        .bind(character)
+        .fetch_optional(&mut **tx)
+        .await?;
+        Ok(format!(
+            "{account}:{character}:{}",
+            version.unwrap_or_default()
+        ))
     }
     async fn authorize_update(&self, account: Uuid, name: &str, now: i64) -> Result<(), Error> {
         let mut tx = self.begin().await?;
@@ -274,17 +310,16 @@ impl Service {
         value: Preferences,
         now: i64,
     ) -> Result<(), Error> {
-        let account_hide = Some(value.hide_all_characters);
-        self.update_with_account_hide(account, name, value, account_hide, now)
+        self.update_preferences(account, name, value, None, now)
             .await
     }
 
-    async fn update_with_account_hide(
+    async fn update_preferences(
         &self,
         account: Uuid,
         name: &str,
         value: Preferences,
-        account_hide: Option<bool>,
+        baseline: Option<&FormBaseline<'_>>,
         now: i64,
     ) -> Result<(), Error> {
         if value.comment.chars().count() > 500
@@ -294,10 +329,7 @@ impl Service {
         }
         // Retry only rolled-back serialization/deadlock failures, with bounded attempts.
         for attempt in 0..3 {
-            match self
-                .save(account, name, value.clone(), account_hide, now)
-                .await
-            {
+            match self.save(account, name, value.clone(), baseline, now).await {
                 Err(SaveError::Sql(e))
                     if attempt < 2
                         && e.as_database_error().is_some_and(|e| {
@@ -318,7 +350,7 @@ impl Service {
         account: Uuid,
         name: &str,
         value: Preferences,
-        account_hide: Option<bool>,
+        baseline: Option<&FormBaseline<'_>>,
         now: i64,
     ) -> Result<(), SaveError> {
         let mut tx = self.begin().await.map_err(SaveError::Domain)?;
@@ -344,6 +376,20 @@ impl Service {
         let previous = Self::preferences(&mut tx, account, id)
             .await
             .map_err(SaveError::Domain)?;
+        let account_hide = if let Some(baseline) = baseline {
+            let version = Self::form_version(&mut tx, account, id).await?;
+            let changed_hide = baseline
+                .hide_all_characters
+                .filter(|&rendered| rendered != value.hide_all_characters);
+            if baseline.version != Some(version.as_str())
+                || changed_hide.is_some_and(|rendered| rendered != previous.hide_all_characters)
+            {
+                return Err(SaveError::Domain(Error::Stale));
+            }
+            changed_hide.map(|_| value.hide_all_characters)
+        } else {
+            Some(value.hide_all_characters)
+        };
         if value.is_main_character {
             sqlx::query("UPDATE character_profiles SET is_main_character=false,updated_at=now() WHERE account_id=$1 AND is_main_character AND character_id IS DISTINCT FROM $2").bind(account).bind(id).execute(&mut *tx).await?;
         }

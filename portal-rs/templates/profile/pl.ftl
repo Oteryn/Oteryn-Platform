@@ -17,3 +17,5 @@ deaths = Pokaż zgony
 kills = Pokaż zabójstwa
 online-time = Pokaż czas online
 comment = Komentarz publiczny (500 znaków)
+
+stale = Ustawienia postaci zmieniły się od otwarcia formularza. Sprawdź aktualne wartości i spróbuj ponownie.

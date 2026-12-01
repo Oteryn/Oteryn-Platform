@@ -261,9 +261,10 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
          source: Option<ratelimit::ClientSource>,
          body: axum::body::Bytes| async move {
             let account = session.account_id().await;
-            if std::env::var("OTERYN_CHARACTER_PROFILES_ENABLED").as_deref() == Ok("true")
-                && let Some(account) = account
-            {
+            if std::env::var("OTERYN_CHARACTER_PROFILES_ENABLED").as_deref() != Ok("true") {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            if let Some(account) = account {
                 if let Err(response) = oteryn_characters::profile::authorize_update(
                     &state.db,
                     account,
@@ -286,7 +287,9 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                     return error.response(lang, false);
                 }
             }
-            oteryn_characters::profile::update(&state.db, account, lang.code(), &name, body).await
+            let csrf = session.existing_csrf_token().await.unwrap_or_default();
+            oteryn_characters::profile::update(&state.db, account, lang.code(), &name, body, &csrf)
+                .await
         },
     );
     let badge_routes = get(
