@@ -862,10 +862,13 @@ async fn settle_pre_credit_in(
         }
     };
     if disposition != "refused" {
+        // A verified full-refund webhook can close the order before the worker
+        // confirms the booking's provider disposition.
         let updated = sqlx::query(
             "UPDATE coin_purchase_orders SET state='refunded',review_required=false,
                  code='COIN_ORDER_REFUNDED_BEFORE_CREDIT',revision=revision+1,updated_at=now()
-             WHERE id=$1 AND state='processing' AND receipt_id IS NULL",
+             WHERE id=$1 AND receipt_id IS NULL AND (state='processing'
+                 OR (state='refunded' AND code='COIN_ORDER_REFUNDED_BEFORE_CREDIT' AND NOT review_required))",
         )
         .bind(refund.order)
         .execute(&mut *tx)

@@ -1865,8 +1865,8 @@ impl CoinPurchases {
     /// - Credited order: unwind cancellable holds, debit available coins up to
     ///   the original credit and hold the payer for any shortfall. A chargeback
     ///   after a refund advances the state without a new money effect.
-    /// - Not yet credited: the reversal is recorded, the order is held in
-    ///   `processing` for review and a later settlement is fenced.
+    /// - Not yet credited: record a fence against later settlement. A qualified
+    ///   full refund closes a held capture, and other reversals stay in review.
     async fn reverse(
         &self,
         tx: &mut Transaction<'static, Postgres>,
@@ -1901,9 +1901,28 @@ impl CoinPurchases {
             if reversal.is_none() {
                 self.record_reversal(tx, key, event, order, kind, ("fenced", 0))
                     .await?;
-                sqlx::query("UPDATE coin_purchase_orders SET state='processing', revision=revision+1, checkout_url=NULL, code=$2, review_required=true, updated_at=now() WHERE id=$1")
-                    .bind(order.order.order_id).bind(REVERSAL_REVIEW_CODE)
-                    .execute(&mut **tx).await?;
+                // The qualified inbox has matched the full refund to the
+                // verified capture. The held order has no credit to reverse.
+                let refunded_before_credit = self.provider.merchant().is_some()
+                    && event.state == EventState::Refunded
+                    && current == "succeeded"
+                    && order.order.state == OrderState::Processing
+                    && order.order.review_required;
+                let (state, code) = if refunded_before_credit {
+                    (OrderState::Refunded, "COIN_ORDER_REFUNDED_BEFORE_CREDIT")
+                } else {
+                    (OrderState::Processing, REVERSAL_REVIEW_CODE)
+                };
+                sqlx::query(
+                    "UPDATE coin_purchase_orders SET state=$2, revision=revision+1, checkout_url=NULL,
+                            code=$3, review_required=$4, updated_at=now() WHERE id=$1",
+                )
+                .bind(order.order.order_id)
+                .bind(state.as_str())
+                .bind(code)
+                .bind(!refunded_before_credit)
+                .execute(&mut **tx)
+                .await?;
             }
             return Ok(());
         }
