@@ -443,6 +443,218 @@ impl Harness {
 }
 
 #[tokio::test]
+async fn postgres_checkout_refund_form_follows_provider_switch() -> TestResult {
+    use axum::http::header;
+    use oteryn_db::outbox;
+    use sha2::{Digest, Sha256};
+
+    let h = Harness::in_mode(0, true).await?;
+    let new_sandbox = || -> TestResult<CoinPurchases> {
+        Ok(CoinPurchases::new(
+            h.pool.clone(),
+            CoinSettings {
+                enabled: true,
+                origin: ORIGIN.into(),
+                environment: "testing".into(),
+                packages: parse_packages(PACKAGE).ok_or("package fixture")?,
+            },
+            crate::TestProvider::new(&[9; 32])?,
+            Arc::new(TestCoinHost(h.pool.clone())),
+        )
+        .with_test_maturity())
+    };
+    let sandbox = new_sandbox()?;
+    let package = sandbox
+        .catalogue(h.payer, None)
+        .await?
+        .packages
+        .pop()
+        .ok_or("package fixture")?;
+    let order = sandbox
+        .create_order(
+            h.payer,
+            &CoinOrderRequest {
+                request_id: Uuid::now_v7(),
+                package_id: package.id,
+                quote_id: package.quote_id,
+                character_id: None,
+            },
+        )
+        .await?;
+    let refunds_enabled = std::env::var("OTERYN_REFUNDS_ENABLED").as_deref() == Ok("true");
+    let initial = crate::coin_http::router(h.pool.clone(), Some(Arc::new(sandbox)));
+    let history = crate::account::router(
+        h.pool.clone(),
+        crate::account::Flags {
+            panel_premium_payments: true,
+        },
+    );
+
+    let token = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
+    let csrf = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,csrf_token,account_id,user_agent_summary,idle_expires_at,absolute_expires_at)
+         VALUES($1,$2,$3,'test',now()+interval '30 minutes',now()+interval '1 day')",
+    )
+    .bind(Sha256::digest(token.as_bytes()).to_vec())
+    .bind(&csrf)
+    .bind(h.payer)
+    .execute(&h.pool)
+    .await?;
+    let cookie = format!("{}={token}", oteryn_web::session::COOKIE_NAME);
+    let path = checkout_path(order.order_id);
+    let post = |lang: &str, body: String| {
+        Request::post(format!("{path}?lang={lang}"))
+            .header(header::COOKIE, &cookie)
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .extension(oteryn_web::csrf::CsrfConfig {
+                trusted_origins: vec![ORIGIN.into()],
+                ..Default::default()
+            })
+            .body(Body::from(body))
+    };
+    let get = async |app: &Router, lang: &str, state: &str| -> TestResult<String> {
+        let request = Request::get(format!("{path}?lang={lang}"))
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())?;
+        let response = app.clone().oneshot(request).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 16 * 1024).await?.to_vec())?;
+        assert!(html.contains(&format!("<dd data-payment-state>{state}</dd>")));
+        assert!(html.contains(&order.order_id.to_string()));
+        Ok(html)
+    };
+    let request_id = Uuid::now_v7();
+    let submit = |lang: &str, token: &str, id: Uuid| {
+        post(
+            lang,
+            format!("_csrf={token}&action=refund&coins=100&refund_request={id}"),
+        )
+    };
+    assert_eq!(
+        initial
+            .clone()
+            .oneshot(post("en", format!("_csrf={csrf}&action=pay"))?)
+            .await?
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    h.assert_state(&order, OrderState::Paid, 100).await?;
+
+    let stripe = provider(h.pool.clone(), h.mock.clone(), true);
+    let switched = crate::coin_http::router(h.pool.clone(), Some(h.service(&stripe)?));
+    let form = r#"name="action" value="refund""#;
+    for (lang, state) in [("en", "Paid"), ("pl", "Opłacona")] {
+        let response = history
+            .clone()
+            .oneshot(
+                Request::get(format!("/{lang}/panel/payments"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 32 * 1024).await?.to_vec())?;
+        assert_eq!(
+            html.contains(&format!(r#"href="{path}?lang={lang}""#)),
+            refunds_enabled
+        );
+        assert_eq!(
+            get(&initial, lang, state).await?.contains(form),
+            refunds_enabled
+        );
+        if !refunds_enabled {
+            let response = initial
+                .clone()
+                .oneshot(submit(lang, &csrf, request_id)?)
+                .await?;
+            assert_eq!(
+                response.status(),
+                StatusCode::NOT_FOUND,
+                "{lang}, refunds off"
+            );
+        }
+        let response = switched
+            .clone()
+            .oneshot(submit(lang, &csrf, request_id)?)
+            .await?;
+        assert_eq!(
+            response.status(),
+            StatusCode::NOT_FOUND,
+            "{lang}, Stripe checkout"
+        );
+        assert!(
+            !get(&switched, lang, state).await?.contains(form),
+            "{lang}, Stripe checkout still offers the sandbox refund"
+        );
+    }
+    h.assert_state(&order, OrderState::Paid, 100).await?;
+    assert!(outbox::claim(&h.pool, 5, 60).await?.is_empty());
+    assert!(
+        h.mock
+            .requests
+            .lock()
+            .map_err(|_| "transport lock")?
+            .is_empty()
+    );
+    drop((initial, switched));
+
+    let app = crate::coin_http::router(
+        h.pool.clone(),
+        Some(Arc::new(new_sandbox()?.with_test_refunds("testing"))),
+    );
+    for (lang, state) in [("en", "Paid"), ("pl", "Opłacona")] {
+        assert!(get(&app, lang, state).await?.contains(form));
+    }
+    let html = get(&app, "en", "Paid").await?;
+    let request_id = html
+        .split_once(r#"name="refund_request" value=""#)
+        .and_then(|(_, value)| value.split('"').next())
+        .ok_or("missing refund request ID")?
+        .parse::<Uuid>()?;
+    for (request, status) in [
+        (submit("en", "bad", request_id)?, StatusCode::FORBIDDEN),
+        (
+            post(
+                "pl",
+                format!("_csrf={csrf}&action=refund&refund_request={request_id}"),
+            )?,
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        assert_eq!(app.clone().oneshot(request).await?.status(), status);
+    }
+    h.assert_state(&order, OrderState::Paid, 100).await?;
+    assert!(outbox::claim(&h.pool, 5, 60).await?.is_empty());
+
+    for lang in ["en", "pl"] {
+        let response = app
+            .clone()
+            .oneshot(submit(lang, &csrf, request_id)?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            format!("{path}?lang={lang}")
+        );
+    }
+    h.assert_state(&order, OrderState::Paid, 0).await?;
+    let jobs = outbox::claim(&h.pool, 5, 60).await?;
+    assert_eq!(jobs.len(), 1);
+    let worker =
+        crate::refund_policy::Dispatch::for_checkout(h.pool.clone(), "testing".into(), None);
+    worker.deliver(&jobs[0]).await?;
+    worker.deliver(&jobs[0]).await?;
+    assert!(outbox::finish(&h.pool, &jobs[0], None, false).await?);
+    h.assert_state(&order, OrderState::Refunded, 0).await?;
+    for (lang, state) in [("en", "Refunded"), ("pl", "Zwrócona")] {
+        assert!(!get(&app, lang, state).await?.contains(form));
+    }
+    h.close().await
+}
+
+#[tokio::test]
 async fn stripe_order_expiry_reads_back_already_expired_session() -> TestResult {
     #[derive(Default)]
     struct ExpiryMock(Mutex<Vec<Request<String>>>);

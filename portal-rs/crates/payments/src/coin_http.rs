@@ -326,7 +326,8 @@ async fn page(
         state: locale.text(order.display_state()),
         sandbox_actions,
         start_stripe: bound && !sandbox && awaiting && !returned,
-        refundable: service.refunds_enabled()
+        refundable: bound
+            && service.refunds_enabled()
             && order.state == OrderState::Paid
             && order.code == OrderState::Paid.code()
             && !order.review_required,
