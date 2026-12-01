@@ -25,8 +25,7 @@ impl View {
     ) -> Result<Option<Self>> {
         let id = snapshot.world_version_id;
         let commit = &snapshot.world_version;
-        if !viewer.enabled
-            || viewer.directory.as_os_str().is_empty()
+        if !viewer.mounted()
             || viewer.world.active_version_id().await.ok().flatten() != Some(id)
             || !viewer
                 .world

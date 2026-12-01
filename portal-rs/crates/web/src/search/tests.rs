@@ -260,10 +260,12 @@ async fn postgres_http_success_refusal_bad_input_and_escaping() -> TestResult {
         return Ok(());
     };
     sqlx::raw_sql("INSERT INTO news(slug,title,body,published_at) VALUES ('dragon','<script>dragon</script>','dragon body',now())").execute(&db.pool).await?;
+    let unavailable: Provider =
+        Arc::new(|_, _, _| Box::pin(async { Err(StatusCode::SERVICE_UNAVAILABLE) }));
     let app = routes(SearchState {
         pool: db.pool.clone(),
-        world: None,
-        characters: None,
+        world: Some(unavailable.clone()),
+        characters: Some(unavailable),
     });
     let (status, html) = get(app.clone(), "/en/search?q=dragon").await?;
     assert_eq!(status, StatusCode::OK);
@@ -526,5 +528,60 @@ async fn postgres_world_visible_pagination() -> TestResult {
         .map_err(|_| "search failed")?;
     assert_eq!(second.len(), 1);
     assert!(second[0].href.ends_with("dragon-22"));
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_character_search_requires_a_configured_provider() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    sqlx::query("INSERT INTO news(slug,title,body,published_at) VALUES ('dragon','Dragon news','dragon body',now())")
+        .execute(&db.pool).await?;
+    let kind = "characters";
+    for enabled in [false, true] {
+        let provider: Provider = Arc::new(move |lang, query, page| {
+            Box::pin(async move {
+                assert_eq!(query, "dragon");
+                assert_eq!(page, 1);
+                Ok(vec![Hit {
+                    title: "Dragon result".into(),
+                    href: format!("/{lang}/search"),
+                    kind: kind.into(),
+                }])
+            })
+        });
+        let app = routes(SearchState {
+            pool: db.pool.clone(),
+            world: None,
+            characters: enabled.then_some(provider),
+        });
+        for lang in ["pl", "en"] {
+            let path = format!("/{lang}/search");
+            let (status, html) = get(app.clone(), &path).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(html.contains(&format!("value=\"{kind}\"")), enabled);
+            assert!(html.contains(r#"value="news""#));
+            let (status, html) = get(app.clone(), &format!("{path}?kind={kind}&q=dragon")).await?;
+            assert_eq!(
+                status,
+                if enabled {
+                    StatusCode::OK
+                } else {
+                    StatusCode::UNPROCESSABLE_ENTITY
+                }
+            );
+            assert_eq!(html.contains("Dragon result"), enabled);
+            assert_eq!(
+                get(app.clone(), &format!("{path}?kind={kind}&q=%00"))
+                    .await?
+                    .0,
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+        }
+        let (status, html) = get(app, "/en/search?q=dragon").await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(r#"href="/en/news/dragon""#));
+    }
     db.close().await
 }

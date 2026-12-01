@@ -19,6 +19,8 @@ use sqlx::{PgPool, Row};
 pub type SearchFuture = Pin<Box<dyn Future<Output = Result<Vec<Hit>, StatusCode>> + Send>>;
 pub type Provider = Arc<dyn Fn(String, String, i64) -> SearchFuture + Send + Sync>;
 
+const KINDS: [&str; 6] = ["news", "pages", "events", "wiki", "world", "characters"];
+
 #[derive(Clone)]
 pub struct SearchState {
     pub pool: PgPool,
@@ -27,6 +29,19 @@ pub struct SearchState {
     /// Public character directory adapter, supplied by the composition root.
     pub characters: Option<Provider>,
 }
+impl SearchState {
+    fn kinds(&self) -> Vec<&'static str> {
+        KINDS
+            .into_iter()
+            .filter(|kind| match *kind {
+                "world" => self.world.is_some(),
+                "characters" => self.characters.is_some(),
+                _ => true,
+            })
+            .collect()
+    }
+}
+
 impl std::fmt::Debug for SearchState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SearchState")
@@ -66,8 +81,7 @@ impl Filters {
         };
         if (!self.q.is_empty() && !(minimum..=80).contains(&self.q.chars().count()))
             || !(1..=1000).contains(&self.page.unwrap_or(1))
-            || !["", "news", "pages", "events", "wiki", "world", "characters"]
-                .contains(&self.kind.as_str())
+            || !(self.kind.is_empty() || KINDS.contains(&self.kind.as_str()))
         {
             return Err(StatusCode::UNPROCESSABLE_ENTITY);
         }
@@ -108,6 +122,7 @@ async fn no_store(request: axum::extract::Request, next: axum::middleware::Next)
 struct Page {
     lang: &'static str,
     filters: Filters,
+    kinds: Vec<&'static str>,
     hits: Vec<Hit>,
     next: i64,
     more: bool,
@@ -227,7 +242,11 @@ async fn show(
                             .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
                 })
         });
-    if malformed || filters.validate().is_err() {
+    let kinds = state.kinds();
+    if malformed
+        || filters.validate().is_err()
+        || (!filters.kind.is_empty() && !kinds.contains(&filters.kind.as_str()))
+    {
         return (StatusCode::UNPROCESSABLE_ENTITY, text(lang, invalid)).into_response();
     }
     let mut hits = vec![];
@@ -265,6 +284,7 @@ async fn show(
     let mut response = crate::render(&Page {
         lang,
         filters,
+        kinds,
         hits,
         next,
         more: more && next <= 1000,

@@ -12,6 +12,7 @@ use axum::{
 use oteryn_world::{Entity, WorldOptions, WorldStore};
 use serde::Deserialize;
 use sqlx::PgPool;
+use std::sync::Arc;
 
 use crate::{
     domain::{self, ENTITY_KINDS as KINDS, WORLD_KEY_BYTES},
@@ -19,6 +20,11 @@ use crate::{
 };
 
 const PAGE_SIZE: usize = 24;
+
+pub(crate) fn enabled() -> bool {
+    std::env::var("PORTAL_WIKI_ENTITIES_ENABLED").as_deref() == Ok("true")
+}
+
 fn world_kind(route: &str) -> &'static str {
     KINDS
         .into_iter()
@@ -54,14 +60,61 @@ impl EntityState {
     pub fn configured(pool: PgPool, ready: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
         let catalog = oteryn_world::catalog::publication_enabled()
             .then(|| oteryn_world::catalog::CatalogStore::configured(pool.clone(), ready));
-        let mut state = Self::new(
-            pool,
-            std::env::var("PORTAL_WIKI_ENTITIES_ENABLED").as_deref() == Ok("true"),
-        );
+        let mut state = Self::new(pool, enabled());
         state.catalog = catalog;
         state.delivery = oteryn_atlas::delivery::wiki_map_links_enabled();
         state
     }
+    /// Offer world search only while its public wiki destinations are enabled.
+    pub fn search_provider(&self) -> Option<oteryn_web::search::Provider> {
+        use oteryn_web::search::{
+            SelectionReader, WorldReader, world_search_selected, world_title,
+        };
+
+        if !self.enabled {
+            return None;
+        }
+        let state = self.clone();
+        let selection: SelectionReader = Arc::new({
+            let state = state.clone();
+            move || {
+                let state = state.clone();
+                Box::pin(
+                    async move { Ok(state.active_version_id().await?.map(|id| id.to_string())) },
+                )
+            }
+        });
+        Some(Arc::new(move |lang, query, page| {
+            let state = state.clone();
+            let selection = selection.clone();
+            Box::pin(async move {
+                let reader: WorldReader = Arc::new({
+                    let state = state.clone();
+                    let lang = lang.clone();
+                    move |kind, key| {
+                        let state = state.clone();
+                        let lang = lang.clone();
+                        Box::pin(async move {
+                            if let Some(catalog) = &state.catalog
+                                && !catalog
+                                    .available(&kind)
+                                    .await
+                                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+                            {
+                                return Ok(None);
+                            }
+                            Ok(state
+                                .get_entity(&kind, &key)
+                                .await?
+                                .map(|entity| world_title(&entity.data, &entity.key, &lang)))
+                        })
+                    }
+                });
+                world_search_selected(&state.pool, &lang, &query, page, reader, selection).await
+            })
+        }))
+    }
+
     async fn active_version_id(&self) -> Result<Option<uuid::Uuid>, StatusCode> {
         match &self.catalog {
             Some(c) => c

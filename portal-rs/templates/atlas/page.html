@@ -40,7 +40,7 @@
       <label><input id="tiles" type="checkbox" checked>{{ map }}</label>
       <label><input id="markers" type="checkbox" checked>{{ markers }}</label>
     </nav>
-    <div id="atlas" tabindex="0" role="region" aria-label="{{ title }}" aria-describedby="help status" data-map="{{ data }}"><canvas aria-hidden="true"></canvas></div>
+    <div id="atlas" tabindex="0" role="region" aria-label="{{ title }}" aria-describedby="help status" data-map="{{ data }}" data-wiki-links="{{ wiki_links }}"><canvas aria-hidden="true"></canvas></div>
     <p id="status" role="status" aria-atomic="true" data-position="{{ position }}"></p>
     <p id="tile-status" role="status" data-missing="{{ missing }}"></p>
     <ul id="entities" aria-label="{{ markers }}"></ul>

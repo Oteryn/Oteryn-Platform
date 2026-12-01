@@ -154,6 +154,28 @@ async fn postgres_viewer_routes() -> TestResult {
         }],
     };
     std::fs::write(target.join("manifest.json"), serde_json::to_vec(&m)?)?;
+    for wiki in [false, true] {
+        let chrome = world_wiki_chrome(wiki);
+        for (lang, path) in [("pl", "/pl/atlas"), ("en", "/en/atlas/7/100/200")] {
+            let response = app
+                .clone()
+                .layer(Extension(chrome.chrome(
+                    lang,
+                    path,
+                    oteryn_ui::Account::Anonymous,
+                )))
+                .oneshot(Request::get(path).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html =
+                String::from_utf8(to_bytes(response.into_body(), 1_000_000).await?.to_vec())?;
+            assert!(html.contains(&format!("data-wiki-links=\"{wiki}\"")));
+            assert!(html.contains("public-npc"));
+            assert!(!html.contains("hidden-npc"));
+        }
+    }
+    browser_world_wiki_links(&app, &pool).await?;
+
     for lang in ["pl", "en"] {
         let r = app
             .clone()
@@ -324,5 +346,88 @@ async fn postgres_viewer_routes() -> TestResult {
         .execute(&admin)
         .await?;
     admin.close().await;
+    Ok(())
+}
+
+fn world_wiki_chrome(wiki: bool) -> oteryn_ui::Registry {
+    use oteryn_ui::{Group, Registry};
+    let mut registry = Registry::default();
+    registry.section(
+        wiki,
+        "creatures",
+        "thais-home-bestiary",
+        "wiki/creatures",
+        Group::World,
+        false,
+    );
+    registry
+}
+
+async fn browser_world_wiki_links(app: &Router, pool: &sqlx::PgPool) -> TestResult {
+    let Ok(node) = std::env::var("PORTAL_ATLAS_BROWSER_NODE") else {
+        return Ok(());
+    };
+    for (kind, key, data) in [
+        ("Creature", "creature:viewer-rat", serde_json::json!({})),
+        (
+            "Spawn.Source",
+            "viewer-spawn",
+            serde_json::json!({"declaration": {"points": [
+                {"cell":{"x":110,"y":210,"floor":7},"creature":"creature:viewer-rat","respawn_ms":60000}
+            ]}}),
+        ),
+    ] {
+        sqlx::query("INSERT INTO world_entities(version_id,kind,key,data,publishable) SELECT version_id,$1,$2,$3,true FROM world_active_version")
+            .bind(kind).bind(key).bind(data).execute(pool).await?;
+        sqlx::query("INSERT INTO world_visibility(kind,key,allowed) VALUES ($1,$2,true)")
+            .bind(kind)
+            .bind(key)
+            .execute(pool)
+            .await?;
+    }
+    let mut servers = Vec::new();
+    let mut origins = Vec::new();
+    for wiki in [false, true] {
+        let bound = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        origins.push(format!("http://{}", bound.local_addr()?));
+        let app = app
+            .clone()
+            .merge(crate::spawns::router(pool.clone(), true, true))
+            .nest_service(
+                "/static",
+                tower_http::services::ServeDir::new(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../static"
+                )),
+            )
+            .layer(axum::middleware::from_fn(crate::spawns::viewer_policy))
+            .layer(axum::middleware::from_fn_with_state(
+                oteryn_web::chrome::Shell {
+                    registry: world_wiki_chrome(wiki),
+                    sessions: oteryn_web::session::SessionLayer::new(pool.clone()),
+                },
+                oteryn_web::chrome::middleware,
+            ));
+        servers.push(tokio::spawn(async move { axum::serve(bound, app).await }));
+    }
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(node)
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/world_wiki_links_browser.cjs"
+            ))
+            .args(origins)
+            .output()
+    })
+    .await;
+    for server in servers {
+        server.abort();
+    }
+    let output = output??;
+    assert!(
+        output.status.success(),
+        "wiki links browser test failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     Ok(())
 }

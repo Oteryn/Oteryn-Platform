@@ -562,7 +562,7 @@ fn filter_options_must_belong_to_the_qualified_catalogue() {
 }
 
 #[tokio::test]
-async fn landing_exposes_the_signed_out_state_even_with_the_feed_disabled() {
+async fn enabled_bestiary_landing_exposes_the_signed_out_state() {
     use axum::{
         body::{Body, to_bytes},
         http::{Request, StatusCode, header},
@@ -573,13 +573,20 @@ async fn landing_exposes_the_signed_out_state_even_with_the_feed_disabled() {
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy("postgres://localhost/unused")
         .expect("lazy pool");
-    let chrome = oteryn_ui::Chrome {
-        login_mounted: true,
-        ..Default::default()
-    };
+    let mut registry = oteryn_ui::Registry::default();
+    registry.login = true;
+    registry.section(
+        true,
+        "wiki-places",
+        "shell-wiki-places",
+        "wiki/places",
+        oteryn_ui::Group::World,
+        false,
+    );
+    let chrome = registry.chrome("en", "/en/atlas/bestiary", oteryn_ui::Account::Anonymous);
     let response = web::router(
         pool,
-        false,
+        true,
         Arc::new(Source {
             owner: Uuid::now_v7(),
             character: Uuid::now_v7(),
@@ -844,6 +851,84 @@ async fn postgres_owner_map_marks_progress_only_for_matching_publication()
         }
     }
 
+    let source = Arc::new(Fixture {
+        owner,
+        character,
+        complete: true,
+        publication: version_id,
+        commit: commit.clone(),
+    });
+    for enabled in [false, true] {
+        let mut registry = oteryn_ui::Registry::default();
+        registry.login = true;
+        registry.section(
+            enabled,
+            "wiki-places",
+            "shell-wiki-places",
+            "wiki/places",
+            oteryn_ui::Group::World,
+            false,
+        );
+        let viewer = Viewer {
+            enabled,
+            ..viewer.clone()
+        };
+        for lang in ["pl", "en"] {
+            let landing = format!("/{lang}/atlas/bestiary");
+            let path = format!("{landing}/{character}");
+            let chrome = registry.chrome(
+                lang,
+                &path,
+                oteryn_ui::Account::SignedIn {
+                    csrf: "c".repeat(64),
+                    passkeys_eligible: false,
+                },
+            );
+            let app = web::router(pool.clone(), true, source.clone())
+                .layer(Extension(viewer.clone()))
+                .layer(Extension(chrome.clone()));
+            let request = |path: &str, token: &str| {
+                Request::get(path)
+                    .header(
+                        header::COOKIE,
+                        format!("{}={token}", oteryn_web::session::COOKIE_NAME),
+                    )
+                    .body(Body::empty())
+            };
+            let owner_page = app.clone().oneshot(request(&path, &owner_token)?).await?;
+            assert_eq!(owner_page.status(), StatusCode::OK);
+            let html =
+                String::from_utf8(to_bytes(owner_page.into_body(), 100_000).await?.to_vec())?;
+            assert_eq!(
+                html.contains(&format!("href=\"/{lang}/wiki/places\"")),
+                enabled
+            );
+            assert_eq!(html.contains(&format!("href=\"/{lang}/atlas?x=")), enabled);
+            assert!(html.contains("100, 200, 7"));
+            let invalid = app
+                .oneshot(request(&format!("{path}?x=125"), &owner_token)?)
+                .await?;
+            assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+            let disabled =
+                web::router(pool.clone(), false, source.clone()).layer(Extension(chrome));
+            let response = disabled
+                .clone()
+                .oneshot(request(&landing, &owner_token)?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+            assert!(!html.contains(&format!("href=\"/{lang}/login\"")));
+            assert_eq!(
+                disabled
+                    .oneshot(request(&path, &owner_token)?)
+                    .await?
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+    }
+
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&pool)
         .await?;
@@ -873,4 +958,125 @@ async fn postgres_owner_map_marks_progress_only_for_matching_publication()
         );
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn disabled_bestiary_landing_does_not_offer_sign_in() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
+    };
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    let pool = oteryn_db::lazy_pool("postgres://localhost/unused").expect("lazy pool");
+    let source = Arc::new(Source {
+        owner: Uuid::now_v7(),
+        character: Uuid::now_v7(),
+        observed: 1000,
+        world_observed: 1000,
+    });
+    for enabled in [false, true] {
+        for login_mounted in [false, true] {
+            for lang in ["pl", "en"] {
+                let chrome = oteryn_ui::Chrome {
+                    login_mounted,
+                    ..Default::default()
+                };
+                let app = web::router(pool.clone(), enabled, source.clone())
+                    .layer(axum::Extension(chrome));
+                let path = format!("/{lang}/atlas/bestiary");
+                let response = app
+                    .clone()
+                    .oneshot(Request::get(&path).body(Body::empty()).expect("request"))
+                    .await
+                    .expect("landing");
+                let sign_in = enabled && login_mounted;
+                assert_eq!(
+                    response.status(),
+                    if sign_in {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                );
+                assert_eq!(
+                    response.headers()[header::CACHE_CONTROL],
+                    "private, no-store"
+                );
+                let html = String::from_utf8(
+                    to_bytes(response.into_body(), 100_000)
+                        .await
+                        .expect("body")
+                        .to_vec(),
+                )
+                .expect("html");
+                assert_eq!(html.contains(&format!("href=\"/{lang}/login\"")), sign_in);
+                let invalid = app
+                    .oneshot(
+                        Request::get(format!("{path}?unknown=1"))
+                            .body(Body::empty())
+                            .expect("request"),
+                    )
+                    .await
+                    .expect("landing");
+                assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn bestiary_landing_only_links_to_enabled_places() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use oteryn_ui::{Account, Group, Registry};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    let pool = oteryn_db::lazy_pool("postgres://localhost/unused").expect("lazy pool");
+    let source = Arc::new(Source {
+        owner: Uuid::now_v7(),
+        character: Uuid::now_v7(),
+        observed: 1000,
+        world_observed: 1000,
+    });
+    for places in [false, true] {
+        let mut registry = Registry::default();
+        registry.login = true;
+        registry.section(
+            places,
+            "wiki-places",
+            "shell-wiki-places",
+            "wiki/places",
+            Group::World,
+            false,
+        );
+        for lang in ["pl", "en"] {
+            let path = format!("/{lang}/atlas/bestiary");
+            let response = web::router(pool.clone(), true, source.clone())
+                .layer(axum::Extension(registry.chrome(
+                    lang,
+                    &path,
+                    Account::Anonymous,
+                )))
+                .oneshot(Request::get(path).body(Body::empty()).expect("request"))
+                .await
+                .expect("landing");
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(
+                to_bytes(response.into_body(), 100_000)
+                    .await
+                    .expect("body")
+                    .to_vec(),
+            )
+            .expect("html");
+            assert_eq!(
+                html.contains(&format!("href=\"/{lang}/wiki/places\"")),
+                places
+            );
+        }
+    }
 }

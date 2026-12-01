@@ -32,7 +32,7 @@
   <p role="status">{{ text.get("unavailable")? }}</p>
   <p><a href="/{{ lang }}/atlas/bestiary">{{ text.get("characters")? }}</a></p>
   {% endmatch %}
-  <p><a href="/{{ lang }}/wiki/places">{{ text.get("places")? }}</a></p>
+  {% if places_link %}<p><a href="/{{ lang }}/wiki/places">{{ text.get("places")? }}</a></p>{% endif %}
 </main>
 </body>
 </html>

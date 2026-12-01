@@ -1,6 +1,6 @@
 use super::*;
 use axum::{
-    Router,
+    Extension, Router,
     extract::{Path, Query, State},
     http::{StatusCode, header},
     response::{Html, IntoResponse, Response},
@@ -102,6 +102,7 @@ impl Messages {
 async fn page(
     State(service): State<Service>,
     Path(lang): Path<String>,
+    chrome: Option<Extension<oteryn_ui::Chrome>>,
     query: Result<Query<Filters>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
     if !["pl", "en"].contains(&lang.as_str()) {
@@ -111,8 +112,13 @@ async fn page(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let title = escape(&oteryn_ui::text(&lang, "shell-delivery"));
+    let stylesheet = if service.options.enabled {
+        r#"<link rel="stylesheet" href="/atlas/delivery.css">"#
+    } else {
+        ""
+    };
     let mut body = format!(
-        "<!doctype html><html lang=\"{lang}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title}</title><link rel=\"stylesheet\" href=\"/atlas/delivery.css\"><main><h1>{title}</h1>"
+        "<!doctype html><html lang=\"{lang}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title}</title>{stylesheet}<main><h1>{title}</h1>"
     );
     let finish = |status: StatusCode, body: String| {
         (
@@ -380,11 +386,19 @@ async fn page(
         if data.sources.is_empty() {
             body += &format!("<p>{}</p>", t.text("unavailable"));
         }
+        let wiki = chrome.is_some_and(|Extension(chrome)| chrome.link("creatures").is_some());
         for s in data.sources {
+            let name = escape(&s.creature);
+            let heading = if wiki {
+                format!(
+                    r#"<a href="/{lang}/wiki/creatures/{}">{name}</a>"#,
+                    encode(&s.creature)
+                )
+            } else {
+                name
+            };
             body += &format!(
-                "<article><h2><a href=\"/{lang}/wiki/creatures/{}\">{}</a></h2><p>{}: {} / 1000000; {}: {}–{}; {}: {}</p>",
-                encode(&s.creature),
-                escape(&s.creature),
+                "<article><h2>{heading}</h2><p>{}: {} / 1000000; {}: {}–{}; {}: {}</p>",
                 t.text("chance"),
                 s.probability_ppm,
                 t.text("quantity"),
@@ -412,17 +426,15 @@ async fn page(
             }
             body += "<ul>";
             for p in s.spawns {
-                body += &format!(
-                    "<li><a href=\"/{lang}/atlas?x={}&amp;y={}&amp;z={}&amp;version={}\">{} ({}, {}, {})</a></li>",
-                    p.x,
-                    p.y,
-                    p.floor,
-                    data.version,
-                    t.text("map"),
-                    p.x,
-                    p.y,
-                    p.floor
-                );
+                let label = format!("{} ({}, {}, {})", t.text("map"), p.x, p.y, p.floor);
+                if service.atlas_directory.is_some() {
+                    body += &format!(
+                        r#"<li><a href="/{lang}/atlas?x={}&amp;y={}&amp;z={}&amp;version={}">{label}</a></li>"#,
+                        p.x, p.y, p.floor, data.version,
+                    );
+                } else {
+                    body += &format!("<li>{label}</li>");
+                }
             }
             body += "</ul></article>";
         }

@@ -1053,3 +1053,81 @@ async fn journal_request(
         String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?,
     ))
 }
+
+#[tokio::test]
+async fn postgres_weekly_note_editor_only_links_enabled_reports() -> TestResult {
+    check_weekly_note_report_link(false).await
+}
+
+#[tokio::test]
+async fn postgres_weekly_note_validation_only_links_enabled_reports() -> TestResult {
+    check_weekly_note_report_link(true).await
+}
+
+async fn check_weekly_note_report_link(invalid_post: bool) -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let (service, _) = db.service();
+    let existing_week = Week::closed(START, NOW)?;
+    service
+        .save_weekly_note(id(1), existing_week, "Existing weekly note")
+        .await?;
+    let token = format!("__Host-oteryn_session={}", "a".repeat(64));
+    for enabled in [false, true] {
+        let (mut service, _) = db.service();
+        service.flags.enabled = enabled;
+        let app = http::router(service);
+        for lang in ["pl", "en"] {
+            let reports = format!("/{lang}/account/journal/reports");
+            let note = format!("{reports}/weekly-note?week={START}");
+            let request = if invalid_post {
+                Request::post(note)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "_csrf={}&body={}",
+                        "c".repeat(64),
+                        "x".repeat(4001)
+                    )))?
+            } else {
+                Request::get(note).body(Body::empty())?
+            };
+            let mut request = request;
+            request.headers_mut().insert(header::COOKIE, token.parse()?);
+            let response = app.clone().oneshot(request).await?;
+            assert_eq!(
+                response.status(),
+                if invalid_post {
+                    StatusCode::UNPROCESSABLE_ENTITY
+                } else {
+                    StatusCode::OK
+                }
+            );
+            let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+            assert!(html.contains(&format!("lang=\"{lang}\"")));
+            assert_eq!(html.contains(r#"href="../reports""#), enabled);
+            assert!(html.contains(r#"name="_csrf""#));
+            if !invalid_post {
+                assert!(html.contains("Existing weekly note"));
+            }
+            assert!(html.contains(r#"href="weekly-note/export?format=json""#));
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(reports)
+                        .header(header::COOKIE, &token)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(
+                response.status(),
+                if enabled {
+                    StatusCode::OK
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            );
+        }
+    }
+    db.close().await
+}

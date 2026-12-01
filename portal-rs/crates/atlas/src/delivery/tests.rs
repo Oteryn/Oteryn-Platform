@@ -451,17 +451,43 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
     )
     .unwrap();
     // Use the same route registrations merged by production dispatch.
-    let app = router(
+    let app = http::with_static(
         pool.clone(),
         Options { enabled: true },
         oteryn_world::WorldOptions { enabled: true },
+        "static".into(),
+        Some(directory.path().into()),
     )
     .merge(crate::web::router(crate::web::Viewer {
         enabled: true,
         directory: directory.path().into(),
         world: WorldStore::new(pool.clone(), oteryn_world::WorldOptions { enabled: true }),
     }));
+    let without_viewer = router(
+        pool.clone(),
+        Options { enabled: true },
+        oteryn_world::WorldOptions { enabled: true },
+    );
     for lang in ["en", "pl"] {
+        let unlinked = without_viewer
+            .clone()
+            .oneshot(
+                Request::get(format!("/{lang}/atlas/delivery?item=item%3Aore"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unlinked.status(), 200);
+        let unlinked = String::from_utf8(
+            to_bytes(unlinked.into_body(), 1_000_000)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(unlinked.contains("(10, 20, 7)"));
+        assert!(!unlinked.contains(&format!("href=\"/{lang}/atlas?")));
         let response=app.clone().oneshot(Request::builder().uri(format!("/{lang}/atlas/delivery?item=item%3Aore&count=10&level=&floor=&city=&rarity=&q=&creature=")).body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(response.status(), 200);
         let body = String::from_utf8(
@@ -654,6 +680,20 @@ async fn postgres_delivery_overlay_uses_ranked_sources_and_matching_tiles() {
         directory: directory.path().into(),
         world: store.clone(),
     }));
+    let mut registry = oteryn_ui::Registry::default();
+    registry.section(
+        true,
+        "creatures",
+        "thais-home-bestiary",
+        "wiki/creatures",
+        oteryn_ui::Group::World,
+        false,
+    );
+    let app = app.layer(axum::Extension(registry.chrome(
+        "en",
+        "/en/atlas/delivery",
+        oteryn_ui::Account::Anonymous,
+    )));
     let get_delivery = |query: &str| {
         let query = query.to_owned();
         let app = app.clone();
@@ -980,4 +1020,124 @@ fn bernoulli_percentile_distinguishes_equality_from_a_near_miss() {
             .p95_kills,
         2
     );
+}
+
+#[tokio::test]
+async fn delivery_page_requests_stylesheet_only_when_route_is_mounted() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
+    };
+    use tower::ServiceExt;
+
+    let pool = oteryn_db::lazy_pool("postgres://localhost/unused").expect("lazy pool");
+    for enabled in [false, true] {
+        let app = router(
+            pool.clone(),
+            Options { enabled },
+            oteryn_world::WorldOptions::default(),
+        );
+        for lang in ["pl", "en"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/{lang}/atlas/delivery?count=no"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                if enabled {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::NOT_FOUND
+                }
+            );
+            let html = String::from_utf8(
+                to_bytes(response.into_body(), 100_000)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(html.contains(&format!("lang=\"{lang}\"")));
+            assert_eq!(html.contains(r#"href="/atlas/delivery.css""#), enabled);
+        }
+        let css = app
+            .oneshot(
+                Request::get("/atlas/delivery.css")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            css.status(),
+            if enabled {
+                StatusCode::OK
+            } else {
+                StatusCode::NOT_FOUND
+            }
+        );
+        if enabled {
+            assert_eq!(
+                css.headers()[header::CONTENT_TYPE],
+                "text/css; charset=utf-8"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn postgres_delivery_sources_only_link_to_enabled_world_wiki() {
+    use axum::{
+        Extension,
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use oteryn_ui::{Account, Group, Registry};
+    use tower::ServiceExt;
+
+    let Some((pool, schema)) = database().await else {
+        return;
+    };
+    for wiki in [false, true] {
+        let mut registry = Registry::default();
+        registry.section(
+            wiki,
+            "creatures",
+            "thais-home-bestiary",
+            "wiki/creatures",
+            Group::World,
+            false,
+        );
+        for lang in ["pl", "en"] {
+            let path = format!("/{lang}/atlas/delivery?item=item%3Aore");
+            let response = router(
+                pool.clone(),
+                Options { enabled: true },
+                oteryn_world::WorldOptions { enabled: true },
+            )
+            .layer(Extension(registry.chrome(lang, &path, Account::Anonymous)))
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(
+                to_bytes(response.into_body(), 1_000_000)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(html.contains("creature:rat"));
+            assert_eq!(
+                html.contains(&format!("href=\"/{lang}/wiki/creatures/creature%3Arat\"")),
+                wiki
+            );
+        }
+    }
+    cleanup(pool, schema).await;
 }

@@ -36,6 +36,8 @@ fn success_refusal_and_bad_input() {
         filters: Filters::default(),
         state: None,
         cards: vec![card],
+        enabled: true,
+        bestiary_link: false,
     }
     .render()
     .unwrap();
@@ -155,7 +157,7 @@ async fn unavailable_page_preserves_filter_selection() {
     use tower::ServiceExt;
 
     let response = router(PlacesState {
-        enabled: false,
+        enabled: true,
         source: Arc::new(Unavailable),
     })
     .oneshot(
@@ -171,5 +173,92 @@ async fn unavailable_page_preserves_filter_selection() {
     let html = std::str::from_utf8(&body).unwrap();
     for choice in ["boss", "4", "profit"] {
         assert!(html.contains(&format!("value=\"{choice}\" selected")));
+    }
+}
+
+#[tokio::test]
+async fn places_only_links_to_enabled_bestiary() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use oteryn_ui::{Account, Group, Registry};
+    use tower::ServiceExt;
+
+    for bestiary in [false, true] {
+        let mut registry = Registry::default();
+        registry.section(
+            bestiary,
+            "atlas-bestiary",
+            "shell-atlas-bestiary",
+            "atlas/bestiary",
+            Group::World,
+            false,
+        );
+        for lang in ["pl", "en"] {
+            let path = format!("/{lang}/wiki/places");
+            let response = router(PlacesState {
+                enabled: true,
+                source: Arc::new(Empty),
+            })
+            .layer(Extension(registry.chrome(lang, &path, Account::Anonymous)))
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(
+                to_bytes(response.into_body(), 100_000)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert_eq!(
+                html.contains(&format!("href=\"/{lang}/atlas/bestiary\"")),
+                bestiary
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn places_filters_are_offered_only_when_enabled() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+
+    for enabled in [false, true] {
+        for lang in ["pl", "en"] {
+            let response = router(PlacesState {
+                enabled,
+                source: Arc::new(Empty),
+            })
+            .oneshot(
+                Request::get(format!("/{lang}/wiki/places?party=4"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                response.status(),
+                if enabled {
+                    StatusCode::OK
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            );
+            let html = String::from_utf8(
+                to_bytes(response.into_body(), 100_000)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert_eq!(html.contains(r#"name="purpose""#), enabled);
+            assert_eq!(html.contains(r#"value="4" selected"#), enabled);
+        }
     }
 }

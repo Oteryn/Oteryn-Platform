@@ -8,7 +8,7 @@ use std::{
 use crate::tiles::{Manifest, NpcMarker};
 use askama::Template;
 use axum::{
-    Router,
+    Extension, Router,
     extract::{Path, Query, State},
     http::{HeaderValue, StatusCode, header},
     middleware::map_response,
@@ -26,6 +26,12 @@ pub struct Viewer {
     pub enabled: bool,
     pub directory: PathBuf,
     pub world: WorldStore,
+}
+
+impl Viewer {
+    pub(crate) fn mounted(&self) -> bool {
+        self.enabled && !self.directory.as_os_str().is_empty()
+    }
 }
 
 /// Requires explicit enablement and a private T40 output directory, outside static/.
@@ -50,7 +56,7 @@ pub(crate) fn configured_directory() -> PathBuf {
 }
 
 pub fn router(viewer: Viewer) -> Router {
-    if !viewer.enabled || viewer.directory.as_os_str().is_empty() {
+    if !viewer.mounted() {
         return Router::new();
     }
     Router::new()
@@ -186,6 +192,7 @@ struct Page {
     search_empty: String,
     hits: Vec<SearchHit>,
     data: String,
+    wiki_links: bool,
     nonce: String,
 }
 
@@ -213,14 +220,16 @@ async fn page(
     State(v): State<Arc<Viewer>>,
     Path(lang): Path<String>,
     Query(coords): Query<Coordinates>,
+    chrome: Option<Extension<oteryn_ui::Chrome>>,
 ) -> Result<Response, StatusCode> {
-    render_page(&v, &lang, coords).await
+    render_page(&v, &lang, coords, chrome).await
 }
 
 async fn coordinate_page(
     State(v): State<Arc<Viewer>>,
     Path((lang, floor, x, y)): Path<(String, u8, u32, u32)>,
     Query(mut coords): Query<Coordinates>,
+    chrome: Option<Extension<oteryn_ui::Chrome>>,
 ) -> Result<Response, StatusCode> {
     if coords.x.is_some() || coords.y.is_some() || coords.z.is_some() {
         return Err(StatusCode::BAD_REQUEST);
@@ -228,10 +237,15 @@ async fn coordinate_page(
     coords.x = Some(x);
     coords.y = Some(y);
     coords.z = Some(floor);
-    render_page(&v, &lang, coords).await
+    render_page(&v, &lang, coords, chrome).await
 }
 
-async fn render_page(v: &Viewer, lang: &str, coords: Coordinates) -> Result<Response, StatusCode> {
+async fn render_page(
+    v: &Viewer,
+    lang: &str,
+    coords: Coordinates,
+    chrome: Option<Extension<oteryn_ui::Chrome>>,
+) -> Result<Response, StatusCode> {
     if lang != "pl" && lang != "en" {
         return Err(StatusCode::NOT_FOUND);
     }
@@ -345,6 +359,7 @@ async fn render_page(v: &Viewer, lang: &str, coords: Coordinates) -> Result<Resp
         search_empty: text("search-empty"),
         hits,
         data,
+        wiki_links: chrome.is_some_and(|Extension(chrome)| chrome.link("creatures").is_some()),
         nonce: nonce.clone(),
     };
     let mut response = Html(

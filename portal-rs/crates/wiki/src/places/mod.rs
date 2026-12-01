@@ -4,7 +4,7 @@
 //! sizes and kill rates need a qualified adapter; G-9 v1 forbids session sharing.
 use askama::Template;
 use axum::{
-    Router,
+    Extension, Router,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
@@ -101,7 +101,7 @@ pub struct PlacesState {
     pub enabled: bool,
     pub source: Arc<dyn PublicPlaces>,
 }
-fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     std::env::var("PORTAL_WIKI_PLACES_ENABLED").as_deref() == Ok("true")
 }
 
@@ -118,7 +118,7 @@ pub fn configured_with_catalog(db: sqlx::PgPool) -> Router {
         return configured_router();
     }
     router(PlacesState {
-        enabled: std::env::var("PORTAL_WIKI_PLACES_ENABLED").as_deref() == Ok("true"),
+        enabled: enabled(),
         source: Arc::new(SamplePlaces(oteryn_world::WorldStore::new(
             db,
             oteryn_world::WorldOptions {
@@ -211,6 +211,8 @@ struct Page {
     state: Option<&'static str>,
     filters: Filters,
     cards: Vec<Card>,
+    enabled: bool,
+    bestiary_link: bool,
 }
 struct Text(fluent_bundle::FluentBundle<fluent_bundle::FluentResource>);
 
@@ -256,6 +258,7 @@ impl Page {
 async fn page(
     State(state): State<PlacesState>,
     Path(locale): Path<String>,
+    chrome: Option<Extension<oteryn_ui::Chrome>>,
     filters: Result<Query<Filters>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
     if !matches!(locale.as_str(), "pl" | "en") {
@@ -280,7 +283,7 @@ async fn page(
         }
         _ => (StatusCode::BAD_REQUEST, Filters::default(), Vec::new()),
     };
-    let state = match status {
+    let message = match status {
         StatusCode::BAD_REQUEST => Some("invalid"),
         StatusCode::SERVICE_UNAVAILABLE => Some("unavailable"),
         _ if cards.is_empty() => Some("empty"),
@@ -295,9 +298,12 @@ async fn page(
         Page {
             locale,
             text,
-            state,
+            state: message,
             filters,
             cards,
+            enabled: state.enabled,
+            bestiary_link: chrome
+                .is_some_and(|Extension(chrome)| chrome.link("atlas-bestiary").is_some()),
         },
     )
 }

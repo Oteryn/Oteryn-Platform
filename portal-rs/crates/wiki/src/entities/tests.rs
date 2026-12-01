@@ -1125,3 +1125,92 @@ async fn encoded_entity_kind_shares_page_budget() {
     }
     db.close().await;
 }
+
+#[tokio::test]
+async fn postgres_world_search_and_wiki_share_the_feature_gate() {
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    db.entity(
+        "items",
+        "dragon-sword",
+        json!({"names":{"pl":"Smoczy miecz","en":"Dragon sword"}}),
+        true,
+        true,
+    )
+    .await;
+    db.entity(
+        "items",
+        "dragon-hidden",
+        json!({"name":"Dragon hidden"}),
+        true,
+        false,
+    )
+    .await;
+    sqlx::query("INSERT INTO news(slug,title,body,published_at) VALUES ('dragon','Dragon news','dragon body',now())")
+        .execute(&db.pool).await.unwrap();
+    for enabled in [false, true] {
+        let state = EntityState::new(db.pool.clone(), enabled);
+        let world = state.search_provider();
+        let app = mount(crate::web::public_router(db.pool.clone()), state).merge(
+            oteryn_web::search::routes(oteryn_web::search::SearchState {
+                pool: db.pool.clone(),
+                world,
+                characters: None,
+            }),
+        );
+        let get = |path: String| {
+            let app = app.clone();
+            async move {
+                let mut request = Request::get(path).body(Body::empty()).unwrap();
+                request.extensions_mut().insert(ConnectInfo(
+                    "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
+                ));
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let html = String::from_utf8(
+                    to_bytes(response.into_body(), 1_000_000)
+                        .await
+                        .unwrap()
+                        .to_vec(),
+                )
+                .unwrap();
+                (status, html)
+            }
+        };
+        for lang in ["pl", "en"] {
+            let search = format!("/{lang}/search");
+            let target = format!("/{lang}/wiki/items/dragon-sword");
+            let (status, html) = get(search.clone()).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(html.contains(r#"value="world""#), enabled);
+            let (status, html) = get(format!("{search}?kind=world&q=dragon")).await;
+            assert_eq!(
+                status,
+                if enabled {
+                    StatusCode::OK
+                } else {
+                    StatusCode::UNPROCESSABLE_ENTITY
+                }
+            );
+            assert_eq!(html.contains(&format!("href=\"{target}\"")), enabled);
+            assert!(!html.contains("dragon-hidden"));
+            assert_eq!(
+                get(format!("{search}?kind=world&q=x")).await.0,
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+            assert_eq!(
+                get(target).await.0,
+                if enabled {
+                    StatusCode::OK
+                } else {
+                    StatusCode::NOT_FOUND
+                }
+            );
+        }
+        let (status, html) = get("/en/search?q=dragon".into()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(r#"href="/en/news/dragon""#));
+    }
+    db.close().await;
+}

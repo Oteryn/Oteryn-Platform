@@ -3,6 +3,7 @@
   const view = document.getElementById('atlas');
   if (!view) return;
   const data = JSON.parse(view.dataset.map);
+  const wikiLinks = view.dataset.wikiLinks === 'true';
   const atlasPath = `/${document.documentElement.lang}/atlas`;
   const pathCoordinates = location.pathname.split('/').length === 6;
   const canvas = view.querySelector('canvas'), ctx = canvas.getContext('2d');
@@ -60,10 +61,17 @@
       ctx.fillStyle = '#ffdc78'; ctx.beginPath();
       ctx.arc((marker.x-m.bounds.min_x)/scale-left,(marker.y-m.bounds.min_y)/scale-top,6,0,2*Math.PI); ctx.fill();
       if (updateMarkerList) {
-        const li = document.createElement('li'), link = document.createElement('a');
-        link.href = `/${document.documentElement.lang}/wiki/npcs/${encodeURIComponent(marker.entity_key)}`;
-        link.textContent = `${marker.entity_key} (${marker.x}, ${marker.y}, ${marker.floor})`;
-        li.append(link); list.append(li);
+        const li = document.createElement('li');
+        const label = `${marker.entity_key} (${marker.x}, ${marker.y}, ${marker.floor})`;
+        if (wikiLinks) {
+          const link = document.createElement('a');
+          link.href = `/${document.documentElement.lang}/wiki/npcs/${encodeURIComponent(marker.entity_key)}`;
+          link.textContent = label;
+          li.append(link);
+        } else {
+          li.textContent = label;
+        }
+        list.append(li);
       }
     }
     announce(status, status.dataset.position.replace(/%(x|y|floor|zoom)/g,
@@ -112,7 +120,7 @@
   view.onpointerup = view.onpointercancel = () => { drag=null; };
   new ResizeObserver(draw).observe(view);
   draw();
-  atlasSpawns(data.publication, draw, fn => { overlay=fn; draw(); });
+  atlasSpawns(data.publication, wikiLinks, draw, fn => { overlay=fn; draw(); });
 })();
 
 function announce(node, value) {
@@ -120,7 +128,7 @@ function announce(node, value) {
 }
 
 // Uses the shared viewer coordinate frame and its keyboard navigation.
-async function atlasSpawns(publication, redraw, install) {
+async function atlasSpawns(publication, wikiLinks, redraw, install) {
   const lang = document.documentElement.lang;
   let text;
   try {
@@ -249,8 +257,8 @@ async function atlasSpawns(publication, redraw, install) {
       item.append(link(cell,`${text.monsters}: ${group.length}; ${text.sites}: ${new Set(group.map(p=>p.spawn)).size} (${cell.x}, ${cell.y}, ${cell.floor})`));
       const details=element('details'), summary=element('summary',text.spawns); details.append(summary);
       for(const point of group) {
-        const row=element('p'), wiki=element('a',point.creature);
-        wiki.href=`/${lang}/wiki/creatures/${encodeURIComponent(point.creature)}`;
+        const row=element('p'), wiki=element(wikiLinks ? 'a' : 'span', point.creature);
+        if (wikiLinks) wiki.href=`/${lang}/wiki/creatures/${encodeURIComponent(point.creature)}`;
         const respawn = point.respawn_ms == null
           ? text['no-ordinary-respawn']
           : `${text.respawn}: ${point.respawn_ms / 1000}`;
