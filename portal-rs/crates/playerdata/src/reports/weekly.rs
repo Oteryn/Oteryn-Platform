@@ -27,9 +27,26 @@ pub enum DeliveryConfigError {
 pub fn delivery_config(
     get: &impl Fn(&str) -> std::result::Result<String, VarError>,
 ) -> std::result::Result<(SmtpSender, Unsubscribe, String), DeliveryConfigError> {
-    let sender = SmtpSender::configured_from(get).map_err(|_| DeliveryConfigError::Smtp)?;
+    let host = get("OTERYN_SMTP_HOST").map_err(|_| DeliveryConfigError::Smtp)?;
+    // The SMTP transport defers parsing the TLS server name until delivery.
+    rustls::pki_types::ServerName::try_from(host.as_str())
+        .map_err(|_| DeliveryConfigError::Smtp)?;
+    let sender = SmtpSender::configured_from(&|key| match key {
+        "OTERYN_SMTP_HOST" => Ok(host.clone()),
+        _ => get(key),
+    })
+    .map_err(|_| DeliveryConfigError::Smtp)?;
+
+    let base =
+        get("OTERYN_NOTIFY_UNSUBSCRIBE_URL").map_err(|_| DeliveryConfigError::Unsubscribe)?;
+    let url: axum::http::Uri = base.parse().map_err(|_| DeliveryConfigError::Unsubscribe)?;
+    if url.host().is_none_or(str::is_empty) {
+        return Err(DeliveryConfigError::Unsubscribe);
+    }
+    let key = get("OTERYN_NOTIFY_UNSUBSCRIBE_KEY").map_err(|_| DeliveryConfigError::Unsubscribe)?;
     let unsubscribe =
-        Unsubscribe::configured_from(get).map_err(|_| DeliveryConfigError::Unsubscribe)?;
+        Unsubscribe::new(key.into_bytes(), base).map_err(|_| DeliveryConfigError::Unsubscribe)?;
+
     let origin = get("OTERYN_PUBLIC_ORIGIN").map_err(|_| DeliveryConfigError::Origin)?;
     validate_origin(&origin).map_err(|_| DeliveryConfigError::Origin)?;
     Ok((sender, unsubscribe, origin))

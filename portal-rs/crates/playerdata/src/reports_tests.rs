@@ -737,6 +737,32 @@ fn weekly_smtp_settings(key: &str) -> std::result::Result<String, std::env::VarE
     }
 }
 
+const MALFORMED_WEEKLY_SETTINGS: [(&str, &str); 2] = [
+    ("OTERYN_SMTP_HOST", "https://smtp.example.test"),
+    ("OTERYN_NOTIFY_UNSUBSCRIBE_URL", "https://"),
+];
+
+#[test]
+fn weekly_delivery_rejects_malformed_endpoints() {
+    let actual = MALFORMED_WEEKLY_SETTINGS.map(|(key, value)| {
+        weekly::delivery_config(&|name| {
+            if name == key {
+                Ok(value.to_owned())
+            } else {
+                weekly_smtp_settings(name)
+            }
+        })
+        .err()
+    });
+    assert_eq!(
+        actual,
+        [
+            Some(weekly::DeliveryConfigError::Smtp),
+            Some(weekly::DeliveryConfigError::Unsubscribe),
+        ]
+    );
+}
+
 #[test]
 fn weekly_delivery_requires_worker_startup_configuration() {
     use std::env::VarError;
@@ -862,6 +888,17 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         }
     };
     let no_unsubscribe_key = http::configured_router_from(db.pool.clone(), missing_unsubscribe_key);
+    let malformed_apps = || {
+        MALFORMED_WEEKLY_SETTINGS.map(|(key, value)| {
+            http::configured_router_from(db.pool.clone(), |name| {
+                if name == key {
+                    Ok(value.to_owned())
+                } else {
+                    configured(name)
+                }
+            })
+        })
+    };
     let reports_off = http::configured_router_from(db.pool.clone(), weekly_smtp_settings);
     for (format, expected) in [
         ("html", None),
@@ -921,6 +958,29 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         let (status, html) = journal_request(&app, &page, "a", None).await?;
         assert_eq!(status, StatusCode::OK);
         assert!(!html.contains("action=\"reports/email\""));
+        let preference = || {
+            sqlx::query_as::<_, (bool, OffsetDateTime)>(
+                "SELECT email_enabled,updated_at FROM pd_report_preferences WHERE account_id=$1",
+            )
+            .bind(id(1))
+            .fetch_optional(&db.pool)
+        };
+        for (bad_app, (key, _)) in malformed_apps().iter().zip(MALFORMED_WEEKLY_SETTINGS) {
+            let before = preference().await?;
+            let (status, html) = journal_request(bad_app, &page, "a", None).await?;
+            let offered = html.contains("action=\"reports/email\"");
+            let (post, _) = journal_request(bad_app, &email, "a", Some(&optin)).await?;
+            assert_eq!(
+                (status, offered, post, preference().await?),
+                (
+                    StatusCode::OK,
+                    false,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    before
+                ),
+                "{lang}: malformed {key}"
+            );
+        }
 
         let smtp_app = http::configured_router_from(db.pool.clone(), configured);
         let (status, html) = journal_request(&smtp_app, &page, "a", None).await?;
@@ -972,7 +1032,10 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
 
         // Rebuild the router after losing configuration, then after restoring it.
         let unavailable = http::configured_router_from(db.pool.clone(), missing_unsubscribe_key);
-        for delivery_off in [&app, &unavailable] {
+        let [bad_host, bad_url] = malformed_apps();
+        let delivery_off_apps = [&app, &unavailable, &bad_host, &bad_url];
+        for delivery_off in delivery_off_apps {
+            let before = preference().await?;
             let (status, html) = journal_request(delivery_off, &page, "a", None).await?;
             assert_eq!(status, StatusCode::OK);
             assert!(html.contains("action=\"reports/email\""));
@@ -981,6 +1044,7 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
             for (body, status) in [
                 ("_csrf=wrong", StatusCode::FORBIDDEN),
                 (invalid.as_str(), StatusCode::UNPROCESSABLE_ENTITY),
+                (optin.as_str(), StatusCode::SERVICE_UNAVAILABLE),
             ] {
                 assert_eq!(
                     journal_request(delivery_off, &email, "a", Some(body))
@@ -990,12 +1054,13 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
                 );
                 assert!(service.email_enabled(id(1)).await?);
             }
+            assert_eq!(preference().await?, before);
         }
         let restored = http::configured_router_from(db.pool.clone(), configured);
         let (status, html) = journal_request(&restored, &page, "a", None).await?;
         assert_eq!(status, StatusCode::OK);
         assert!(html.contains("name=\"enabled\" value=\"true\" checked"));
-        for delivery_off in [&app, &unavailable] {
+        for delivery_off in delivery_off_apps {
             assert_eq!(
                 journal_request(&restored, &email, "a", Some(&optin))
                     .await?
