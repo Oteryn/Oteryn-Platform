@@ -249,6 +249,24 @@ impl Service {
         tx.commit().await?;
         Ok((c.1, p))
     }
+    pub(crate) async fn has_edit_view(
+        &self,
+        account: Uuid,
+        character: Uuid,
+        name: &str,
+        now: i64,
+    ) -> bool {
+        let Ok(mut tx) = self.begin().await else {
+            return false;
+        };
+        // The name-based editor must resolve to the same character as the roster row.
+        let allowed = self
+            .owner_for_edit(&mut tx, account, name, now)
+            .await
+            .is_ok_and(|(id, _)| id == character);
+        tx.rollback().await.is_ok() && allowed
+    }
+
     async fn authorize_update(&self, account: Uuid, name: &str, now: i64) -> Result<(), Error> {
         let mut tx = self.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;

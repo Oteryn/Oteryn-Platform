@@ -353,7 +353,13 @@ async fn load(
             let world = c.world_id.as_uuid();
             let available = c.availability == crate::lcfa::Availability::Available;
             let mut links = Vec::new();
-            if profiles_enabled && available {
+            if profiles_enabled
+                && available
+                && let Some(now) = now
+                && profiles
+                    .has_edit_view(account, character, &c.name, now)
+                    .await
+            {
                 links.push(Link {
                     url: format!("/{lang}/account/characters/{name}/profile"),
                     label: t("profile-preferences"),
