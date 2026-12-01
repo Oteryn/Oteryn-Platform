@@ -136,7 +136,7 @@ async fn typed_appeals(
         (true, true, true),
     ] {
         let should_revoke = issue && enabled;
-        let backend = backend(pool, enabled)?;
+        let service = backend(pool, enabled)?;
         let stream = Uuid::now_v7();
         let character = Uuid::now_v7();
         let (kind, profile) = if direct {
@@ -205,10 +205,10 @@ async fn typed_appeals(
             .bind(stream).bind(owner).execute(&mut *tx).await?;
         tx.commit().await?;
 
-        let rows = backend.list(Area::Enforcement, 1).await?;
+        let rows = service.list(Area::Enforcement, 1).await?;
         assert_eq!(rows.first().map(|row| row.id), Some(stream));
         assert_eq!(rows[0].appeal_status.as_deref(), Some("requested"));
-        let detail = backend.load(Area::Enforcement, stream, None).await?;
+        let detail = service.load(Area::Enforcement, stream, None).await?;
         assert_eq!(detail.version, rows[0].version);
         let character_summary = format!("{} · {character}", profile.as_str());
         assert!(
@@ -236,14 +236,14 @@ async fn typed_appeals(
             execute(
                 pool,
                 auth,
-                &backend,
+                &service,
                 context,
                 stream,
                 detail.version,
                 &review,
             )
             .await?;
-            let reviewing = backend.load(Area::Enforcement, stream, None).await?;
+            let reviewing = service.load(Area::Enforcement, stream, None).await?;
             assert_eq!(reviewing.appeal_status.as_deref(), Some("reviewing"));
             (reviewing.version, 2)
         } else {
@@ -254,10 +254,10 @@ async fn typed_appeals(
             sqlx::query("ALTER TABLE support_enforcement_commands ADD CONSTRAINT fixture_reject_revoke CHECK (intent <> 'REVOKE')")
                 .execute(pool).await?;
             assert_eq!(
-                execute(pool, auth, &backend, context, stream, version, command).await,
+                execute(pool, auth, &service, context, stream, version, command).await,
                 Err(Error::Unavailable)
             );
-            let rolled_back = backend.load(Area::Enforcement, stream, None).await?;
+            let rolled_back = service.load(Area::Enforcement, stream, None).await?;
             assert_eq!(rolled_back.version, version);
             assert_eq!(rolled_back.appeal_status.as_deref(), Some("reviewing"));
             let (revision, revoked): (i64, bool) = sqlx::query_as("SELECT decision_revision,revoked FROM support_sanction_export_revisions WHERE sanction_stream_id=$1 ORDER BY decision_revision DESC LIMIT 1")
@@ -275,12 +275,38 @@ async fn typed_appeals(
             .await?;
         }
 
-        execute(pool, auth, &backend, context, stream, version, command).await?;
+        let service = if issue && !enabled {
+            assert_eq!(
+                execute(pool, auth, &service, context, stream, version, command).await,
+                Err(Error::Conflict)
+            );
+            let unchanged = service.load(Area::Enforcement, stream, None).await?;
+            assert_eq!(unchanged.version, version);
+            assert_eq!(unchanged.status, "active");
+            assert_eq!(unchanged.appeal_status.as_deref(), Some("requested"));
+            let (revision, revoked): (i64, bool) = sqlx::query_as(
+                "SELECT decision_revision,revoked FROM support_sanction_export_revisions
+                 WHERE sanction_stream_id=$1 ORDER BY decision_revision DESC LIMIT 1",
+            )
+            .bind(stream)
+            .fetch_one(pool)
+            .await?;
+            assert_eq!((revision, revoked), (display_revision, false));
+            let audits: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE target=$1")
+                .bind(stream.to_string())
+                .fetch_one(pool)
+                .await?;
+            assert_eq!(audits, 1);
+            backend(pool, true)?
+        } else {
+            service
+        };
+        execute(pool, auth, &service, context, stream, version, command).await?;
         assert_eq!(
-            execute(pool, auth, &backend, context, stream, version, command).await,
+            execute(pool, auth, &service, context, stream, version, command).await,
             Err(Error::Conflict)
         );
-        let after = backend.load(Area::Enforcement, stream, None).await?;
+        let after = service.load(Area::Enforcement, stream, None).await?;
         assert_eq!(
             after.appeal_status.as_deref(),
             Some(if direct { "requested" } else { "accepted" })
@@ -291,7 +317,7 @@ async fn typed_appeals(
         assert_eq!(latest, (display_revision + 1, true));
         let commands: Vec<(Uuid, Value)> = sqlx::query_as("SELECT operation_id,convert_from(command,'UTF8')::jsonb FROM support_enforcement_commands WHERE sanction_stream_id=$1 AND intent='REVOKE'")
             .bind(stream).fetch_all(pool).await?;
-        assert_eq!(commands.len(), usize::from(should_revoke));
+        assert_eq!(commands.len(), usize::from(issue));
         if let [(operation, command)] = commands.as_slice() {
             assert_eq!(command["operation_id"], operation.to_string());
             assert_eq!(command["sanction_stream_id"], stream.to_string());

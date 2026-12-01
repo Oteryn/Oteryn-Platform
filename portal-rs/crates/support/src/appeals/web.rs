@@ -23,7 +23,21 @@ use std::sync::LazyLock;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
+#[derive(Clone)]
+struct AppealRoutes {
+    pool: PgPool,
+    appeals_enabled: bool,
+}
+
 pub fn router(pool: PgPool, origin: &str) -> Router {
+    router_with_appeals(
+        pool,
+        origin,
+        std::env::var("OTERYN_ADMIN_PANEL").as_deref() == Ok("true"),
+    )
+}
+
+pub(crate) fn router_with_appeals(pool: PgPool, origin: &str, appeals_enabled: bool) -> Router {
     let mut session = SessionLayer::new(pool.clone());
     session.csrf.trusted_origins = vec![origin.to_owned()];
     Router::new()
@@ -44,7 +58,10 @@ pub fn router(pool: PgPool, origin: &str) -> Router {
             ratelimit::supply,
         ))
         .layer(middleware::from_fn(crate::tickets::private_headers))
-        .with_state(pool)
+        .with_state(AppealRoutes {
+            pool,
+            appeals_enabled,
+        })
 }
 
 #[derive(Clone, Copy)]
@@ -98,6 +115,7 @@ struct Page {
     rows: Vec<Sanction>,
     csrf: String,
     detail: bool,
+    appeals_enabled: bool,
     previous: Option<u32>,
     next: Option<u32>,
     error: Option<&'static str>,
@@ -111,6 +129,7 @@ impl Page {
             rows: vec![],
             csrf: String::new(),
             detail: false,
+            appeals_enabled: false,
             previous: None,
             next: None,
             error: None,
@@ -222,7 +241,7 @@ struct Paging {
 }
 
 async fn history(
-    State(pool): State<PgPool>,
+    State(routes): State<AppealRoutes>,
     Path(lang): Path<String>,
     Extension(session): Extension<BrowserSession>,
     paging: Result<Query<Paging>, QueryRejection>,
@@ -231,7 +250,7 @@ async fn history(
     let owner = owner(&session, locale).await?;
     let Query(paging) = paging.map_err(|_| Failure::BadRequest(locale))?;
     let page = paging.page.unwrap_or(1);
-    let mut rows = player::history(&pool, owner, page)
+    let mut rows = player::history(&routes.pool, owner, page)
         .await
         .map_err(|e| match e {
             Error::Invalid => Failure::BadRequest(locale),
@@ -261,12 +280,12 @@ async fn target(
 }
 
 async fn detail(
-    State(pool): State<PgPool>,
+    State(routes): State<AppealRoutes>,
     Path((lang, id)): Path<(String, String)>,
     Extension(session): Extension<BrowserSession>,
 ) -> Result<Response, Failure> {
     let (locale, owner, id) = target(&lang, &id, &session).await?;
-    let row = player::detail(&pool, owner, id)
+    let row = player::detail(&routes.pool, owner, id)
         .await
         .map_err(|e| Failure::Sanction(locale, e))?;
     let csrf = session
@@ -275,6 +294,7 @@ async fn detail(
         .map_err(|e| Failure::Sanction(locale, e.into()))?;
     Ok(Page {
         detail: true,
+        appeals_enabled: routes.appeals_enabled,
         rows: vec![row],
         csrf,
         ..Page::new(locale)
@@ -314,7 +334,7 @@ enum SubmittedAction {
 }
 
 async fn submit(
-    State(pool): State<PgPool>,
+    State(routes): State<AppealRoutes>,
     Path((lang, id)): Path<(String, String)>,
     Extension(session): Extension<BrowserSession>,
     Extension(limiter): Extension<RateLimiter>,
@@ -327,11 +347,11 @@ async fn submit(
         SubmittedAction::Acknowledge => PlayerAction::Acknowledge,
         SubmittedAction::Submit { message } => PlayerAction::Appeal(message),
     };
-    change(&pool, &limiter, source, target, form.version, action).await
+    change(&routes, &limiter, source, target, form.version, action).await
 }
 
 async fn acknowledge(
-    State(pool): State<PgPool>,
+    State(routes): State<AppealRoutes>,
     Path((lang, id)): Path<(String, String)>,
     Extension(session): Extension<BrowserSession>,
     Extension(limiter): Extension<RateLimiter>,
@@ -341,7 +361,7 @@ async fn acknowledge(
     let target = target(&lang, &id, &session).await?;
     let Form(form) = form.map_err(|error| Failure::Form(target.0, error.status()))?;
     change(
-        &pool,
+        &routes,
         &limiter,
         source,
         target,
@@ -352,7 +372,7 @@ async fn acknowledge(
 }
 
 async fn appeal(
-    State(pool): State<PgPool>,
+    State(routes): State<AppealRoutes>,
     Path((lang, id)): Path<(String, String)>,
     Extension(session): Extension<BrowserSession>,
     Extension(limiter): Extension<RateLimiter>,
@@ -362,7 +382,7 @@ async fn appeal(
     let target = target(&lang, &id, &session).await?;
     let Form(form) = form.map_err(|error| Failure::Form(target.0, error.status()))?;
     change(
-        &pool,
+        &routes,
         &limiter,
         source,
         target,
@@ -373,7 +393,7 @@ async fn appeal(
 }
 
 async fn change(
-    pool: &PgPool,
+    routes: &AppealRoutes,
     limiter: &RateLimiter,
     source: ClientSource,
     (locale, owner, id): (Locale, Uuid, Uuid),
@@ -390,7 +410,10 @@ async fn change(
         .check(policy, &[key])
         .await
         .map_err(|error| Failure::Limits(locale, error))?;
-    player::change(pool, owner, id, version, action)
+    if matches!(action, PlayerAction::Appeal(_)) && !routes.appeals_enabled {
+        return Err(Failure::Sanction(locale, Error::Disabled));
+    }
+    player::change(&routes.pool, owner, id, version, action)
         .await
         .map_err(|e| match e {
             Error::Conflict => Failure::Stale(locale, id),

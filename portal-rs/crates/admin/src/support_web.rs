@@ -473,6 +473,7 @@ async fn create_page<A: AccountStateReader, B: Backend>(
         messages: vec![],
         next_message: None,
         forum_post: None,
+        report: None,
         enforcement: None,
     };
     render_record(
@@ -568,6 +569,20 @@ async fn render_record(
             text(lang, "appeal_status"),
             text(lang, &format!("appeal-{status}"))
         ));
+    }
+    if let Some(report) = &record.report {
+        body.push_str(&format!(
+            "<dl><dt>{}</dt><dd>{}</dd>",
+            text(lang, "category"),
+            escape(&report.category),
+        ));
+        if let Some(publication) = report.map_publication {
+            body.push_str(&format!(
+                "<dt>{}</dt><dd><code>{publication}</code></dd>",
+                text(lang, "map-publication"),
+            ));
+        }
+        body.push_str("</dl>");
     }
     if area == Area::Reports
         && let Some(post) = record.forum_post
