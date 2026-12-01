@@ -1444,6 +1444,209 @@ async fn postgres_league_browser_waits_for_brief_publication() -> TestResult {
 }
 
 #[tokio::test]
+async fn postgres_prediction_waits_for_publication_and_rechecks_deadline() -> TestResult {
+    use axum::{
+        body::{Body, to_bytes},
+        extract::ConnectInfo,
+        http::{Request, StatusCode, header},
+    };
+    use oteryn_identity::export::{ExportConfig, stream_download};
+    use oteryn_web::session::COOKIE_NAME;
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Db::new().await?.ok_or("PostgreSQL required")?;
+    let dir = tempfile::tempdir()?;
+    let c = real_config(dir.path());
+    write_recovery(&c, "1")?;
+    let app = || {
+        web::router(League::new(
+            db.pool.clone(),
+            flags(),
+            runtime::GameAuthority::new(c.clone()),
+        ))
+    };
+    let browser = app();
+    let accounts: Vec<Uuid> = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+         VALUES ('predictor@example.invalid','unused','active',now(),'en'),
+                ('other@example.invalid','unused','active',now(),'pl'),
+                ('late@example.invalid','unused','active',now(),'pl') RETURNING id",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    let [player, other, late_player] = accounts.as_slice() else {
+        return Err("expected three accounts".into());
+    };
+    let token = "a".repeat(64);
+    let other_token = "b".repeat(64);
+    let csrf = "c".repeat(64);
+    let late_token = "d".repeat(64);
+    for (account, token) in [
+        (player, &token),
+        (other, &other_token),
+        (late_player, &late_token),
+    ] {
+        sqlx::query(
+            "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until)
+             VALUES ($1,$2,$3,'test browser',now()+interval '1 hour',now()+interval '1 day',now()+interval '5 minutes')",
+        )
+        .bind(Sha256::digest(token.as_bytes()).to_vec())
+        .bind(account)
+        .bind(&csrf)
+        .execute(&db.pool)
+        .await?;
+    }
+
+    let now = runtime::now()?;
+    let cutoff = now + 6;
+    let schema::Snapshot::Event(mut snapshot) =
+        schema::Snapshot::decode(&wire("advance_schedule")?, false, now)?
+    else {
+        return Err("missing scheduled event".into());
+    };
+    snapshot.source_observed_at = now.to_string();
+    snapshot.event[0].lock_at = (cutoff + 1).to_string();
+    snapshot.event[0].scheduled_start = (cutoff + 2).to_string();
+    snapshot.event[0].scheduled_end = (cutoff + 3).to_string();
+    let schedule = publication(&c, admission::EVENT, serde_json::to_vec(&snapshot)?)?;
+    enqueue_publication(&db, &c, &schedule).await?;
+    advance_watermarks(&db, &c, "3").await?;
+    let post = |lang: &str, token: &str, csrf: &str, revision: &str, choice: &str| {
+        Request::post(format!("/{lang}/league/prediction"))
+            .extension(ConnectInfo(std::net::SocketAddr::from(([192, 0, 2, 1], 1234))))
+            .header(header::COOKIE, format!("{COOKIE_NAME}={token}"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "_csrf={csrf}&world={}&event={}&epoch=3&generation=1&revision={revision}&choice={choice}",
+                snapshot.world_id, snapshot.event_id
+            )))
+    };
+    for (submitted_csrf, revision, choice, status) in [
+        ("invalid", "1", "completed", StatusCode::FORBIDDEN),
+        (&csrf, "01", "completed", StatusCode::UNPROCESSABLE_ENTITY),
+        (&csrf, "1", "unknown", StatusCode::UNPROCESSABLE_ENTITY),
+        (&csrf, "2", "completed", StatusCode::CONFLICT),
+    ] {
+        let request = post("en", &token, submitted_csrf, revision, choice)?;
+        assert_eq!(browser.clone().oneshot(request).await?.status(), status);
+    }
+    let count = || {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM league_predictions").fetch_one(&db.pool)
+    };
+    assert_eq!(count().await?, 0);
+    sqlx::query(
+        "INSERT INTO league_predictions(account_id,authority,world_id,event_id,choice,expires_at)
+         VALUES ($1,$2,$3,$4,'completed',1)",
+    )
+    .bind(player)
+    .bind(&snapshot.source_authority)
+    .bind(schema::id(&snapshot.world_id)?)
+    .bind(Uuid::now_v7())
+    .execute(&db.pool)
+    .await?;
+
+    let writer = block_publication(&db).await?;
+    let request = post("en", &token, &csrf, "1", "completed")?;
+    let response =
+        tokio::time::timeout(Duration::from_secs(1), browser.clone().oneshot(request)).await??;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    writer.rollback().await?;
+    assert_eq!(count().await?, 1);
+
+    for (lang, token, choice) in [
+        ("en", &token, "completed"),
+        ("pl", &other_token, "timed-out"),
+    ] {
+        let mut writer = block_publication(&db).await?;
+        let request = post(lang, token, &csrf, "1", choice)?;
+        let release = async {
+            let waiting = wait_for_league_readers(&mut writer, 1).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            writer.rollback().await?;
+            waiting
+        };
+        let (response, released) = tokio::join!(browser.clone().oneshot(request), release);
+        released?;
+        let response = response?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            format!("/{lang}/league")
+        );
+    }
+    assert_eq!(count().await?, 3);
+    runtime::Retention {
+        pool: db.pool.clone(),
+    }
+    .run()
+    .await?;
+
+    let replay = post("en", &token, &csrf, "1", "timed-out")?;
+    assert_eq!(
+        browser.oneshot(replay).await?.status(),
+        StatusCode::CONFLICT
+    );
+    let restarted = app();
+    for (lang, token, choice) in [
+        ("en", &token, "completed"),
+        ("pl", &other_token, "timed-out"),
+    ] {
+        let response = restarted
+            .clone()
+            .oneshot(
+                Request::get(format!("/{lang}/league"))
+                    .header(header::COOKIE, format!("{COOKIE_NAME}={token}"))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        assert!(html.contains(&format!("lang=\"{lang}\"")));
+        assert!(html.contains("data-prediction-choice"));
+        assert!(html.contains(choice));
+        assert!(!html.contains("/league/prediction"));
+    }
+    let body = stream_download(&db.pool, &ExportConfig { enabled: true }, &token)
+        .await
+        .map_err(|status| format!("owner export returned {status}"))?;
+    let export: serde_json::Value = serde_json::from_slice(&to_bytes(body, 1024 * 1024).await?)?;
+    assert_eq!(
+        export["league_predictions"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        export["league_predictions"][0]["event_id"],
+        snapshot.event_id
+    );
+    assert_eq!(export["league_predictions"][0]["choice"], "completed");
+
+    // Have a player without a saved choice enter the fence just before the cutoff.
+    let mut writer = block_publication(&db).await?;
+    let cutoff_ms = i128::from(cutoff) * 1000;
+    let now_ms = || time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+    tokio::time::sleep(Duration::from_millis(u64::try_from(
+        cutoff_ms - 100 - now_ms(),
+    )?))
+    .await;
+    let release = async {
+        wait_for_league_readers(&mut writer, 1).await?;
+        assert!(now_ms() < cutoff_ms);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        writer.commit().await?;
+        assert!(now_ms() >= cutoff_ms);
+        Ok::<(), Box<dyn std::error::Error>>(())
+    };
+    let late = post("pl", &late_token, &csrf, "1", "completed")?;
+    let (response, released) = tokio::join!(restarted.oneshot(late), release);
+    released?;
+    assert_eq!(response?.status(), StatusCode::CONFLICT);
+    assert_eq!(count().await?, 2);
+    db.close().await
+}
+
+#[tokio::test]
 async fn postgres_league_browser_waits_for_read_slot() -> TestResult {
     use axum::{body::Body, http::Request, http::StatusCode};
     use std::time::Duration;

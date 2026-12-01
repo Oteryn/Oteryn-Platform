@@ -475,16 +475,40 @@ mod tests {
     #[tokio::test]
     async fn prediction_route_is_disabled_by_default()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
-        use axum::{body::Body, http::Request};
+        use axum::{body::Body, http::Request, routing::get};
         use sqlx::postgres::PgPoolOptions;
         use tower::ServiceExt;
         let pool = PgPoolOptions::new().connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
-        let app = router(League::new(pool, Flags::default(), Unavailable));
+        let app = router(League::new(pool, Flags::default(), Unavailable))
+            .route("/other", get(|| async { StatusCode::OK }));
+        for lang in ["en", "pl"] {
+            for request in [
+                Request::get(format!("/{lang}/league")),
+                Request::post(format!("/{lang}/league/prediction")),
+            ] {
+                let response = app.clone().oneshot(request.body(Body::empty())?).await?;
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            }
+        }
         let response = app
-            .oneshot(Request::post("/en/league/prediction").body(Body::empty())?)
+            .oneshot(Request::get("/other").body(Body::empty())?)
             .await?;
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.status(), StatusCode::OK);
         Ok(())
+    }
+
+    #[test]
+    fn league_navigation_tracks_feature_flag() {
+        let mut registry = oteryn_ui::Registry::default();
+        crate::navigation::register(&mut registry);
+        for lang in ["en", "pl"] {
+            let chrome = registry.chrome(lang, "/", oteryn_ui::Account::Anonymous);
+            let path = format!("/{lang}/league");
+            assert_eq!(
+                chrome.entries.iter().any(|entry| entry.url == path),
+                super::super::config::enabled()
+            );
+        }
     }
 
     #[test]

@@ -6,13 +6,15 @@ use prost::Message;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 
+pub(super) const WRITE_LOCK_TIMEOUT: &str = "100ms";
+
 /// Bound pool admission and each transaction's database waits.
 pub(super) async fn begin(pool: &PgPool) -> Result<Transaction<'_, Postgres>> {
-    begin_with_lock_timeout(pool, "100ms").await
+    begin_with_lock_timeout(pool, WRITE_LOCK_TIMEOUT).await
 }
 
-pub(super) async fn begin_read(pool: &PgPool) -> Result<Transaction<'_, Postgres>> {
-    // Serving reads can wait briefly for the publisher to commit its projection.
+pub(super) async fn begin_serving(pool: &PgPool) -> Result<Transaction<'_, Postgres>> {
+    // Browser requests can wait briefly for a publisher or retention to commit.
     begin_with_lock_timeout(pool, "300ms").await
 }
 
@@ -24,10 +26,7 @@ async fn begin_with_lock_timeout(
         .await
         .map_err(|_| Error::Unavailable)??;
     tokio::time::timeout(std::time::Duration::from_millis(250), async {
-        sqlx::query("SELECT set_config('lock_timeout', $1, true)")
-            .bind(lock_timeout)
-            .execute(&mut *tx)
-            .await?;
+        set_lock_timeout(&mut tx, lock_timeout).await?;
         sqlx::query("SET LOCAL statement_timeout = '2s'")
             .execute(&mut *tx)
             .await?;
@@ -37,6 +36,17 @@ async fn begin_with_lock_timeout(
     .map_err(|_| Error::Unavailable)??;
     Ok(tx)
 }
+pub(super) async fn set_lock_timeout(
+    tx: &mut Transaction<'_, Postgres>,
+    timeout: &str,
+) -> std::result::Result<(), sqlx::Error> {
+    sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+        .bind(timeout)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 // All league consumers scope advisory fences to the resolved table, so schema
 // fixtures (or independent tenants) never contend. Using its OID rather than
 // current_schema also preserves coordination across equivalent search paths.
@@ -243,7 +253,7 @@ impl<A: Authority> League<A> {
         if !self.flags.ready() || !self.flags.public {
             return Err(Error::Unavailable);
         }
-        let mut tx = begin_read(&self.pool).await?;
+        let mut tx = begin_serving(&self.pool).await?;
         let (fence, watermarks, now) = self.serving_fence(&mut tx).await?;
         let snapshots = self.read_decisions(&mut tx, fence, watermarks, now).await?;
         tx.commit().await?;
@@ -260,10 +270,7 @@ impl<A: Authority> League<A> {
 
         #[cfg(test)]
         if let Some(timeout) = self.read_lock_timeout {
-            sqlx::query("SELECT set_config('lock_timeout', $1, true)")
-                .bind(timeout)
-                .execute(&mut **tx)
-                .await?;
+            set_lock_timeout(tx, timeout).await?;
         }
         sqlx::query(
             "SELECT pg_advisory_xact_lock_shared('league_subjects'::regclass::oid::int, 94000003)",
