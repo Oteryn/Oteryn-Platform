@@ -1,22 +1,25 @@
 //! Read-only Stripe reconciliation. The only writes are observations and audit rows.
+mod checkpoint;
 mod provider;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, pool::PoolConnection};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::StripeProvider;
 use crate::{Error, coin_store::audit_order};
+use checkpoint::Checkpoint;
 
 struct ProviderFacts {
     facts: BTreeMap<Key, Remote>,
+    refund_charges: BTreeSet<String>,
     pending_refunds: BTreeMap<String, String>,
     terminal_refunds: Vec<String>,
 }
@@ -29,7 +32,7 @@ struct Window {
     end: OffsetDateTime,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
 struct Fact {
     amount: i64,
     currency: String,
@@ -50,7 +53,7 @@ struct Remote {
     statement: Option<PayoutStatement>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Serialize)]
 struct Local {
     fact: Fact,
     order_id: Uuid,
@@ -93,7 +96,28 @@ impl Reconciliation {
         Some(Self(provider))
     }
 
+    async fn lock(&self) -> Result<Option<PoolConnection<Postgres>>, Error> {
+        let mut connection = self.0.pool.acquire().await?;
+        // This lock spans checkpoint writes and is released even when the
+        // worker deadline cancels the future or a separate worker takes over.
+        connection.close_on_drop();
+        let identity = format!(
+            "stripe.payment-reconciliation:{}:{}",
+            self.0.environment,
+            self.0.merchant().ok_or(Error::Disabled)?
+        );
+        let acquired: bool =
+            sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1,0))")
+                .bind(identity)
+                .fetch_one(&mut *connection)
+                .await?;
+        Ok(acquired.then_some(connection))
+    }
+
     async fn run(&self) -> Result<(), Error> {
+        let Some(_lock) = self.lock().await? else {
+            return Ok(());
+        };
         let merchant = self.0.merchant().ok_or(Error::Disabled)?;
         // Finish a checkpointed window first. During steady operation keep
         // the rolling overlap. After an outage start at the last covered end.
@@ -116,14 +140,22 @@ impl Reconciliation {
         .bind(merchant)
         .fetch_one(&self.0.pool)
         .await?;
-        self.scan(Window {
+        self.scan_locked(Window {
             start,
             end: start + Duration::days(3),
         })
         .await
     }
 
+    #[cfg(test)]
     async fn scan(&self, window: Window) -> Result<(), Error> {
+        let Some(_lock) = self.lock().await? else {
+            return Ok(());
+        };
+        self.scan_locked(window).await
+    }
+
+    async fn scan_locked(&self, window: Window) -> Result<(), Error> {
         let provider = &self.0;
         let pool = &provider.pool;
         let merchant = provider.merchant().ok_or(Error::Disabled)?;
@@ -153,6 +185,7 @@ impl Reconciliation {
         provider.verify_merchant(merchant).await?;
         let ProviderFacts {
             facts: mut remote,
+            refund_charges,
             pending_refunds,
             terminal_refunds,
         } = provider.list_facts(window, Some(window.start)).await?;
@@ -178,40 +211,55 @@ impl Reconciliation {
         .bind(window.end)
         .fetch_all(pool)
         .await?;
-        let local = local_facts(
-            pool,
-            &provider.environment,
-            merchant,
-            window,
-            &remote,
-            &revisits,
-        )
-        .await?;
-        // An object can predate the window even though its local effect falls
-        // inside it. Check its ID before asserting absence. Only a 404 (or an
-        // object that has no applicable money movement) counts as missing.
-        let absent: Vec<_> = local
-            .keys()
-            .filter(|key| !remote.contains_key(*key))
-            .collect();
-        for batch in absent.chunks(provider::LOOKUP_BATCH) {
-            let mut lookups = tokio::task::JoinSet::new();
-            let start = window.start;
-            for &key in batch {
-                let key = key.clone();
-                let provider = provider.clone();
-                lookups.spawn(async move {
-                    let result = provider.lookup_fact_in_window(&key, Some(start)).await;
-                    (key, result)
-                });
-            }
-            while let Some(result) = lookups.join_next().await {
-                let (key, fact) = result.map_err(|_| Error::Unavailable)?;
-                if let Some(fact) = fact? {
-                    remote.insert(key, fact);
-                }
+        // Use the same scope before and after lookups, including old captures
+        // selected by refunds even when their charge was outside the list window.
+        let scope = LocalScope {
+            charges: remote
+                .keys()
+                .filter(|key| key.0 == "charge")
+                .map(|key| key.1.clone())
+                .collect(),
+            refunds: remote
+                .keys()
+                .filter(|key| key.0 == "refund")
+                .map(|key| key.1.clone())
+                .chain(refund_charges.iter().cloned())
+                .collect(),
+            disputes: remote
+                .keys()
+                .filter(|key| key.0 == "dispute")
+                .map(|key| key.1.clone())
+                .chain(revisits.iter().cloned())
+                .collect(),
+        };
+        let local = local_facts(pool, &provider.environment, merchant, window, &scope).await?;
+        let mut lookups = BTreeSet::new();
+        lookups.extend(
+            local
+                .keys()
+                .filter(|key| !remote.contains_key(*key))
+                .cloned(),
+        );
+        lookups.extend(refund_charges.iter().map(|id| ("refund", id.clone())));
+        for (key, observation) in &remote {
+            // Reconfirm disagreements with the current ledger. A captured
+            // charge, cumulative refund or dispute status in a list page may
+            // have been observed before the corresponding local activity.
+            if key.0 != "payout"
+                && local.get(key).map(|value| &value.fact) != Some(&observation.fact)
+            {
+                lookups.insert(key.clone());
             }
         }
+        self.confirm(
+            Checkpoint::new(provider, window.start)?,
+            &local,
+            &mut remote,
+            lookups,
+            &refund_charges,
+        )
+        .await?;
+
         let discrepancies = compare(&local, &remote)?;
         let digest = evidence_digest(&(
             &local.iter().collect::<Vec<_>>(),
@@ -219,6 +267,12 @@ impl Reconciliation {
         ))?;
 
         let mut tx = pool.begin().await?;
+        // A concurrent webhook can advance the ledger during the provider
+        // reads. If the cut moved, only observations for the new cut can
+        // confirm a discrepancy on retry.
+        if local_facts(&mut *tx, &provider.environment, merchant, window, &scope).await? != local {
+            return Err(Error::Unavailable);
+        }
         oteryn_db::mutation_budget(&mut tx).await?;
         let run: Option<Uuid> = sqlx::query_scalar(
             "INSERT INTO payment_reconciliation_runs
@@ -302,6 +356,78 @@ impl Reconciliation {
         tx.commit().await?;
         Ok(())
     }
+
+    async fn confirm(
+        &self,
+        checkpoint: Checkpoint<'_>,
+        local: &BTreeMap<Key, Local>,
+        remote: &mut BTreeMap<Key, Remote>,
+        lookups: BTreeSet<Key>,
+        refund_charges: &BTreeSet<String>,
+    ) -> Result<(), Error> {
+        let resources = lookups
+            .iter()
+            .map(|key| {
+                // Only reuse results read against this exact local observation.
+                // Older list pages and pre-upgrade point reads remain collection
+                // evidence, but cannot prove a disagreement with a newer ledger.
+                let cut = evidence_digest(&local.get(key))?;
+                Ok(format!("confirm:{}:{}:{cut}", key.0, key.1))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        let mut cached = checkpoint.records::<Option<Remote>>(&resources).await?;
+        let mut pending = Vec::new();
+        let mut legacy_keys = Vec::new();
+        for (key, resource) in lookups.into_iter().zip(resources) {
+            let required_refund = key.0 == "refund" && refund_charges.contains(&key.1);
+            match cached.remove(&resource) {
+                Some(fact) if !required_refund || fact.is_some() => {
+                    replace_observation(remote, key, fact);
+                    continue;
+                }
+                Some(_) => checkpoint.discard(&resource).await?,
+                None => {}
+            }
+            if !required_refund && !remote.contains_key(&key) {
+                legacy_keys.push(format!("lookup:{}:{}", key.0, key.1));
+            }
+            pending.push((key, resource));
+        }
+        let mut legacy = checkpoint.records::<Option<Remote>>(&legacy_keys).await?;
+        pending.retain(|(key, _)| {
+            // An older point read can resolve a matching record, but it has no
+            // local cut and cannot confirm a discrepancy.
+            if let Some(Some(fact)) = legacy.remove(&format!("lookup:{}:{}", key.0, key.1))
+                && local.get(key).is_some_and(|value| value.fact == fact.fact)
+            {
+                remote.insert(key.clone(), fact);
+                return false;
+            }
+            true
+        });
+        for batch in pending.chunks(provider::LOOKUP_BATCH) {
+            let mut tasks = tokio::task::JoinSet::new();
+            for (key, resource) in batch {
+                let key = key.clone();
+                let resource = resource.clone();
+                let provider = self.0.clone();
+                tasks.spawn(async move {
+                    let fact = provider.lookup_fact(&key).await;
+                    (key, resource, fact)
+                });
+            }
+            while let Some(result) = tasks.join_next().await {
+                let (key, resource, fact) = result.map_err(|_| Error::Unavailable)?;
+                let fact = fact?;
+                if key.0 == "refund" && refund_charges.contains(&key.1) && fact.is_none() {
+                    return Err(Error::Unavailable);
+                }
+                checkpoint.record(&resource, &fact).await?;
+                replace_observation(remote, key, fact);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl oteryn_db::outbox::Cleanup for Reconciliation {
@@ -310,35 +436,36 @@ impl oteryn_db::outbox::Cleanup for Reconciliation {
     }
 }
 
-async fn local_facts(
-    pool: &PgPool,
+fn replace_observation(remote: &mut BTreeMap<Key, Remote>, key: Key, fact: Option<Remote>) {
+    if let Some(fact) = fact {
+        remote.insert(key, fact);
+    } else {
+        remote.remove(&key);
+    }
+}
+
+struct LocalScope {
+    charges: Vec<String>,
+    refunds: Vec<String>,
+    disputes: Vec<String>,
+}
+
+async fn local_facts<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
     environment: &str,
     merchant: &str,
     window: Window,
-    remote: &BTreeMap<Key, Remote>,
-    revisits: &[String],
+    scope: &LocalScope,
 ) -> Result<BTreeMap<Key, Local>, Error> {
-    let references = |kind| {
-        remote
-            .keys()
-            .filter(|key| key.0 == kind)
-            .map(|key| key.1.as_str())
-            .collect::<Vec<_>>()
-    };
     let rows: Vec<LocalRow> = sqlx::query_as(include_str!("reconciliation/local.sql"))
         .bind(environment)
         .bind(merchant)
         .bind(window.start)
         .bind(window.end)
-        .bind(references("charge"))
-        .bind(references("refund"))
-        .bind(
-            references("dispute")
-                .into_iter()
-                .chain(revisits.iter().map(String::as_str))
-                .collect::<Vec<_>>(),
-        )
-        .fetch_all(pool)
+        .bind(&scope.charges)
+        .bind(&scope.refunds)
+        .bind(&scope.disputes)
+        .fetch_all(executor)
         .await?;
     let mut local = BTreeMap::new();
     for row in rows {

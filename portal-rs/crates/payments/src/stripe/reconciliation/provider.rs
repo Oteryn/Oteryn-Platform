@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use time::OffsetDateTime;
 
 use super::{
-    Fact, Key, PayoutStatement, ProviderFacts, Remote, StripeProvider, Window, evidence_digest,
+    Fact, Key, PayoutStatement, ProviderFacts, Remote, StripeProvider, Window,
+    checkpoint::Checkpoint, evidence_digest,
 };
 use crate::{Error, stripe::webhook::stripe_id};
 
@@ -79,44 +80,65 @@ struct BalanceTransaction {
 }
 
 impl StripeProvider {
-    async fn paged<T: DeserializeOwned + Serialize + Send + Unpin + 'static>(
+    async fn paged<T: DeserializeOwned + Serialize + Send + Sync>(
         &self,
         endpoint: &str,
         params: &[(&str, &str)],
-        id: impl Fn(&T) -> &str,
+        identify: impl Fn(&T) -> Result<&str, Error>,
         prefix: &str,
-        checkpoint: Option<OffsetDateTime>,
+        checkpoint: Option<Checkpoint<'_>>,
     ) -> Result<Vec<T>, Error> {
         let mut rows = Vec::new();
         let mut seen = BTreeSet::new();
         let mut cursor: Option<String> = None;
         let mut limit = PAGE_SIZE;
-        // The caller fixes the observation window (or payout ID). Keep
-        // advancing through bounded responses until Stripe proves exhaustion.
+        let base = {
+            let mut form = form_urlencoded::Serializer::new(String::new());
+            form.extend_pairs(params.iter().copied());
+            format!("{endpoint}?{}&limit=", form.finish())
+        };
+        let (mut pages, mut reductions) = if let Some(checkpoint) = checkpoint {
+            let pages = checkpoint.pages(&base);
+            let reductions = format!("limit:{base}");
+            let reductions = checkpoint.pages(&reductions);
+            tokio::try_join!(pages, reductions)?
+        } else {
+            Default::default()
+        };
         loop {
-            let query = {
-                let mut form = form_urlencoded::Serializer::new(String::new());
-                form.extend_pairs(params.iter().copied());
-                form.append_pair("limit", &limit.to_string());
-                if let Some(cursor) = &cursor {
-                    form.append_pair("starting_after", cursor);
+            let mut resource = format!("{base}{limit}");
+            if let Some(cursor) = &cursor {
+                // Validated Stripe IDs need no percent encoding.
+                resource.push_str("&starting_after=");
+                resource.push_str(cursor);
+            }
+            let reduction = format!("limit:{resource}");
+            if reductions.remove(&reduction).is_some() {
+                if limit == 1 {
+                    return Err(Error::Unavailable);
                 }
-                form.finish()
-            };
-            let resource = format!("{endpoint}?{query}");
-            let cached = if let Some(start) = checkpoint {
-                self.reconciliation_observation(&resource, start).await?
-            } else {
-                None
-            };
-            let (page, persist): (List<T>, _) = match cached {
-                Some(page) => (page, false),
+                limit /= 2;
+                continue;
+            }
+            let (page, persist): (List<T>, _) = match pages.remove(&resource) {
+                Some(page) => match serde_json::from_value(page) {
+                    Ok(page) => (page, false),
+                    Err(_) => {
+                        if let Some(checkpoint) = checkpoint {
+                            checkpoint.discard(&resource).await?;
+                        }
+                        return Err(Error::Unavailable);
+                    }
+                },
                 None => match self
                     .request_with_status("GET", &resource, None, String::new())
                     .await
                 {
                     Ok(page) => (page, true),
                     Err(Error::ProviderResponseTooLarge) if limit > 1 => {
+                        if let Some(checkpoint) = checkpoint {
+                            checkpoint.record(&reduction, &true).await?;
+                        }
                         limit /= 2;
                         continue;
                     }
@@ -126,22 +148,32 @@ impl StripeProvider {
                     Err(error) => return Err(error),
                 },
             };
-            if page.data.len() > limit || (page.has_more && page.data.is_empty()) {
+            let valid = page.data.len() <= limit
+                && (!page.has_more || !page.data.is_empty())
+                && page.data.iter().all(|item| {
+                    identify(item).is_ok_and(|reference| {
+                        stripe_id(reference, prefix) && seen.insert(reference.to_owned())
+                    })
+                });
+            if !valid {
+                if !persist && let Some(checkpoint) = checkpoint {
+                    // Older workers staged pages before validating monetary
+                    // fields. Discard just the invalid page and retry it.
+                    checkpoint.discard(&resource).await?;
+                }
                 return Err(Error::Unavailable);
             }
-            for item in &page.data {
-                let reference = id(item);
-                if !stripe_id(reference, prefix) || !seen.insert(reference.to_owned()) {
-                    return Err(Error::Unavailable);
-                }
-            }
-            if persist && let Some(start) = checkpoint {
+            if persist && let Some(checkpoint) = checkpoint {
                 // Advance the durable observation only after checking the page,
                 // including continuation and uniqueness against earlier pages.
-                self.record_reconciliation_observation(&resource, start, &page)
-                    .await?;
+                checkpoint.record(&resource, &page).await?;
             }
-            cursor = page.data.last().map(|item| id(item).to_owned());
+            cursor = page
+                .data
+                .last()
+                .map(&identify)
+                .transpose()?
+                .map(str::to_owned);
             rows.extend(page.data);
             if !page.has_more {
                 return Ok(rows);
@@ -149,54 +181,14 @@ impl StripeProvider {
         }
     }
 
-    async fn record_reconciliation_observation<T: Serialize>(
-        &self,
-        resource: &str,
-        start: OffsetDateTime,
-        data: &T,
-    ) -> Result<(), Error> {
-        sqlx::query(
-                    "INSERT INTO stripe_reconciliation_pages(environment,merchant,window_start,resource,page)
-                     VALUES($1,$2,$3,$4,$5)
-                     ON CONFLICT (environment,merchant,window_start,resource)
-                     DO UPDATE SET page=EXCLUDED.page,observed_at=EXCLUDED.observed_at
-                     WHERE stripe_reconciliation_pages.observed_at
-                           <= clock_timestamp()-interval '6 hours'",
-                )
-                .bind(&self.environment)
-                .bind(self.merchant().ok_or(Error::Disabled)?)
-                .bind(start)
-                .bind(resource)
-                .bind(sqlx::types::Json(data))
-                .execute(&self.pool)
-                .await?;
-        Ok(())
-    }
-
-    async fn reconciliation_observation<T: DeserializeOwned + Send + Unpin + 'static>(
-        &self,
-        resource: &str,
-        start: OffsetDateTime,
-    ) -> Result<Option<T>, Error> {
-        let page: Option<sqlx::types::Json<T>> = sqlx::query_scalar(
-            "SELECT page FROM stripe_reconciliation_pages
-             WHERE environment=$1 AND merchant=$2 AND window_start=$3 AND resource=$4
-               AND observed_at>clock_timestamp()-interval '6 hours'",
-        )
-        .bind(&self.environment)
-        .bind(self.merchant().ok_or(Error::Disabled)?)
-        .bind(start)
-        .bind(resource)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(page.map(|page| page.0))
-    }
-
     pub(super) async fn list_facts(
         &self,
         window: Window,
         checkpoint: Option<OffsetDateTime>,
     ) -> Result<ProviderFacts, Error> {
+        let checkpoint = checkpoint
+            .map(|start| Checkpoint::new(self, start))
+            .transpose()?;
         let start = window.start.unix_timestamp().to_string();
         let end = window.end.unix_timestamp().to_string();
         let created = [
@@ -206,21 +198,37 @@ impl StripeProvider {
         let charges = self.paged(
             "charges",
             &created,
-            |row: &Charge| &row.id,
+            |row: &Charge| {
+                self.charge_fact(row, "charge")?;
+                self.charge_fact(row, "refund")?;
+                Ok(&row.id)
+            },
             "ch_",
             checkpoint,
         );
         let refunds = self.paged(
             "refunds",
             &created,
-            |row: &Refund| &row.id,
+            |row: &Refund| {
+                if matches!(
+                    row.status,
+                    RefundStatus::Succeeded | RefundStatus::Pending | RefundStatus::RequiresAction
+                ) && !row.charge.as_deref().is_some_and(|id| stripe_id(id, "ch_"))
+                {
+                    return Err(Error::Unavailable);
+                }
+                Ok(&row.id)
+            },
             "re_",
             checkpoint,
         );
         let disputes = self.paged(
             "disputes",
             &created,
-            |row: &Dispute| &row.id,
+            |row: &Dispute| {
+                self.dispute_fact(row)?;
+                Ok(&row.id)
+            },
             "dp_",
             checkpoint,
         );
@@ -233,7 +241,10 @@ impl StripeProvider {
         let payouts = self.paged(
             "payouts",
             &arrival,
-            |row: &Payout| &row.id,
+            |row: &Payout| {
+                self.paid_payout_fact(row)?;
+                Ok(&row.id)
+            },
             "po_",
             checkpoint,
         );
@@ -248,8 +259,8 @@ impl StripeProvider {
             .into_iter()
             .map(|refund| (refund.id.clone(), refund))
             .collect();
-        let mut refreshed_charges: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        if let Some(start) = checkpoint {
+        let mut refreshed_charges = BTreeSet::new();
+        if let Some(checkpoint) = checkpoint {
             let outstanding: Vec<(String, String)> = sqlx::query_as(
                 "SELECT refund_id,capture_id FROM stripe_reconciliation_pending_refunds
                  WHERE environment=$1 AND merchant=$2 ORDER BY refund_id",
@@ -258,14 +269,31 @@ impl StripeProvider {
             .bind(self.merchant().ok_or(Error::Disabled)?)
             .fetch_all(&self.pool)
             .await?;
-            // Save each validated refresh before the worker can hit its deadline.
-            for (id, capture) in outstanding {
-                let refund = self.refresh_pending_refund(&id, &capture, start).await?;
+            let resources: Vec<_> = outstanding
+                .iter()
+                .map(|(id, capture)| format!("refresh:pending_refund:{id}:{capture}"))
+                .collect();
+            let mut cached = checkpoint.records::<Refund>(&resources).await?;
+            for ((id, capture), resource) in outstanding.into_iter().zip(resources) {
+                if !stripe_id(&id, "re_") || !stripe_id(&capture, "ch_") {
+                    return Err(Error::Unavailable);
+                }
+                let refund = match cached.remove(&resource) {
+                    Some(refund) => refund,
+                    None => {
+                        let refund = self
+                            .lookup::<Refund>("refunds", &id)
+                            .await?
+                            .ok_or(Error::Unavailable)?;
+                        if refund.id != id || refund.charge.as_deref() != Some(&capture) {
+                            return Err(Error::Unavailable);
+                        }
+                        checkpoint.record(&resource, &refund).await?;
+                        refund
+                    }
+                };
                 if matches!(refund.status, RefundStatus::Succeeded) {
-                    refreshed_charges
-                        .entry(capture)
-                        .or_default()
-                        .push(id.clone());
+                    refreshed_charges.insert(capture);
                 }
                 observed.insert(id, refund);
             }
@@ -295,88 +323,60 @@ impl StripeProvider {
             if let Some(fact) = self.charge_fact(charge, "charge")? {
                 facts.insert(("charge", charge.id.clone()), fact);
             }
-            if !refreshed_charges.contains_key(&charge.id) && refund_charges.remove(&charge.id) {
-                let fact = self
-                    .charge_fact(charge, "refund")?
-                    .ok_or(Error::Unavailable)?;
+            if !refreshed_charges.contains(&charge.id)
+                && refund_charges.contains(&charge.id)
+                && let Some(fact) = self.charge_fact(charge, "refund")?
+            {
+                refund_charges.remove(&charge.id);
                 facts.insert(("refund", charge.id.clone()), fact);
             }
         }
-        // The ledger records cumulative refunded principal per charge. A refund
-        // in the window selects its charge even when the capture is older.
-        for charge in refund_charges {
-            let key = ("refund", charge);
-            let fact = if let Some(start) = checkpoint
-                && let Some(refunds) = refreshed_charges.get(&key.1)
-            {
-                self.refresh_refund_charge(&key, refunds, start).await?
-            } else {
-                self.lookup_fact_in_window(&key, checkpoint)
-                    .await?
-                    .ok_or(Error::Unavailable)?
-            };
-            facts.insert(key, fact);
+        // These charge totals are read after taking the local evidence cut.
+        // That also covers successful pending refunds on an already listed charge.
+        if checkpoint.is_none() {
+            for charge in &refund_charges {
+                let key = ("refund", charge.clone());
+                let fact = self.lookup_fact(&key).await?.ok_or(Error::Unavailable)?;
+                facts.insert(key, fact);
+            }
         }
         for dispute in disputes {
-            facts.insert(("dispute", dispute.id.clone()), self.dispute_fact(dispute)?);
+            facts.insert(
+                ("dispute", dispute.id.clone()),
+                self.dispute_fact(&dispute)?,
+            );
         }
-        for payout in payouts {
+        let resources: Vec<_> = payouts
+            .iter()
+            .map(|payout| format!("payout-fact:{}", payout.id))
+            .collect();
+        let mut cached = if let Some(checkpoint) = checkpoint {
+            checkpoint.records::<Option<Remote>>(&resources).await?
+        } else {
+            BTreeMap::new()
+        };
+        for (payout, resource) in payouts.into_iter().zip(resources) {
             let id = payout.id.clone();
-            facts.insert(("payout", id), self.payout_fact(payout, checkpoint).await?);
+            let fact = match cached.remove(&resource) {
+                Some(fact) => fact,
+                None => {
+                    let fact = self.reconcile_payout(payout, checkpoint).await?;
+                    if let Some(checkpoint) = checkpoint {
+                        checkpoint.record(&resource, &fact).await?;
+                    }
+                    fact
+                }
+            };
+            if let Some(fact) = fact {
+                facts.insert(("payout", id), fact);
+            }
         }
         Ok(ProviderFacts {
             facts,
+            refund_charges,
             pending_refunds,
             terminal_refunds,
         })
-    }
-
-    async fn refresh_pending_refund(
-        &self,
-        id: &str,
-        capture: &str,
-        start: OffsetDateTime,
-    ) -> Result<Refund, Error> {
-        if !stripe_id(id, "re_") || !stripe_id(capture, "ch_") {
-            return Err(Error::Unavailable);
-        }
-        // An earlier list page can still show this refund as pending.
-        let resource = format!("refresh:pending_refund:{id}:{capture}");
-        if let Some(refund) = self.reconciliation_observation(&resource, start).await? {
-            return Ok(refund);
-        }
-        let refund = self
-            .lookup::<Refund>("refunds", id)
-            .await?
-            .ok_or(Error::Unavailable)?;
-        if refund.id != id || refund.charge.as_deref() != Some(capture) {
-            return Err(Error::Unavailable);
-        }
-        self.record_reconciliation_observation(&resource, start, &refund)
-            .await?;
-        Ok(refund)
-    }
-
-    async fn refresh_refund_charge(
-        &self,
-        key: &Key,
-        refunds: &[String],
-        start: OffsetDateTime,
-    ) -> Result<Remote, Error> {
-        // The charge must have been read after observing these refunds succeed.
-        // A later retry can discover another success after a checkpoint expires.
-        let resource = format!(
-            "refresh:refund_charge:{}:{}",
-            key.1,
-            evidence_digest(&refunds)?
-        );
-        if let Some(fact) = self.reconciliation_observation(&resource, start).await? {
-            return Ok(fact);
-        }
-        let fact = self.lookup_fact(key).await?.ok_or(Error::Unavailable)?;
-        self.record_reconciliation_observation(&resource, start, &fact)
-            .await?;
-        Ok(fact)
     }
 
     async fn lookup<T: DeserializeOwned>(
@@ -394,25 +394,7 @@ impl StripeProvider {
         }
     }
 
-    pub(super) async fn lookup_fact_in_window(
-        &self,
-        key: &Key,
-        checkpoint: Option<OffsetDateTime>,
-    ) -> Result<Option<Remote>, Error> {
-        let Some(start) = checkpoint else {
-            return self.lookup_fact(key).await;
-        };
-        let resource = format!("lookup:{}:{}", key.0, key.1);
-        if let Some(cached) = self.reconciliation_observation(&resource, start).await? {
-            return Ok(cached);
-        }
-        let fact = self.lookup_fact(key).await?;
-        self.record_reconciliation_observation(&resource, start, &fact)
-            .await?;
-        Ok(fact)
-    }
-
-    async fn lookup_fact(&self, key: &Key) -> Result<Option<Remote>, Error> {
+    pub(super) async fn lookup_fact(&self, key: &Key) -> Result<Option<Remote>, Error> {
         let (kind, id) = key;
         match *kind {
             "charge" | "refund" if stripe_id(id, "ch_") => {
@@ -431,7 +413,7 @@ impl StripeProvider {
                 if &dispute.id != id {
                     return Err(Error::Unavailable);
                 }
-                Ok(Some(self.dispute_fact(dispute)?))
+                Ok(Some(self.dispute_fact(&dispute)?))
             }
             _ => Err(Error::InvalidInput),
         }
@@ -462,7 +444,7 @@ impl StripeProvider {
         }))
     }
 
-    fn dispute_fact(&self, dispute: Dispute) -> Result<Remote, Error> {
+    fn dispute_fact(&self, dispute: &Dispute) -> Result<Remote, Error> {
         if dispute.livemode != self.live || !stripe_id(&dispute.charge, "ch_") {
             return Err(Error::Unavailable);
         }
@@ -472,18 +454,46 @@ impl StripeProvider {
             fact: fact(
                 dispute.amount,
                 &dispute.currency,
-                Some(dispute.charge),
+                Some(dispute.charge.clone()),
                 Some(status),
             )?,
             statement: None,
         })
     }
 
-    async fn payout_fact(
+    async fn reconcile_payout(
         &self,
         payout: Payout,
-        checkpoint: Option<OffsetDateTime>,
-    ) -> Result<Remote, Error> {
+        checkpoint: Option<Checkpoint<'_>>,
+    ) -> Result<Option<Remote>, Error> {
+        let id = payout.id.clone();
+        let fact = self.payout_fact(payout, checkpoint).await?;
+        if checkpoint.is_none()
+            || fact
+                .statement
+                .as_ref()
+                .is_some_and(|statement| statement.net == Some(fact.fact.amount))
+        {
+            return Ok(Some(fact));
+        }
+
+        // Stripe can finish an automatic statement, or fail a paid payout,
+        // after the list page was staged. Confirm the payout before reporting it.
+        let payout = self
+            .lookup::<Payout>("payouts", &id)
+            .await?
+            .ok_or(Error::Unavailable)?;
+        if payout.id != id || payout.livemode != self.live {
+            return Err(Error::Unavailable);
+        }
+        match payout.status.as_str() {
+            "paid" => Ok(Some(self.payout_fact(payout, checkpoint).await?)),
+            "failed" | "canceled" => Ok(None),
+            _ => Err(Error::Unavailable),
+        }
+    }
+
+    fn paid_payout_fact(&self, payout: &Payout) -> Result<Fact, Error> {
         if payout.livemode != self.live || payout.status != "paid" {
             return Err(Error::Unavailable);
         }
@@ -497,7 +507,7 @@ impl StripeProvider {
         let fact = fact(
             payout.amount,
             &payout.currency,
-            payout.balance_transaction,
+            payout.balance_transaction.clone(),
             Some(status),
         )?;
         if fact
@@ -507,12 +517,21 @@ impl StripeProvider {
         {
             return Err(Error::Unavailable);
         }
-        let statement = if status == "completed" {
+        Ok(fact)
+    }
+
+    async fn payout_fact(
+        &self,
+        payout: Payout,
+        checkpoint: Option<Checkpoint<'_>>,
+    ) -> Result<Remote, Error> {
+        let fact = self.paid_payout_fact(&payout)?;
+        let statement = if fact.status.as_deref() == Some("completed") {
             let mut entries = self
                 .paged(
                     "balance_transactions",
                     &[("payout", &payout.id)],
-                    |row: &BalanceTransaction| &row.id,
+                    |row: &BalanceTransaction| Ok(&row.id),
                     "txn_",
                     checkpoint,
                 )
