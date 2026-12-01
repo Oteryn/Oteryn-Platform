@@ -262,7 +262,13 @@ async fn stripe_configuration_is_off_until_every_input_is_valid() -> TestResult 
     assert!(!format!("{stripe:?}").contains(SECRET));
     assert!(!format!("{stripe:?}").contains(KEY));
     assert!(Reconciliation::configured(pool.clone(), |name| vars.get(name).cloned()).is_none());
+    assert!(
+        StripeProvider::configured_checkout(pool.clone(), |name| vars.get(name).cloned()).is_none()
+    );
     vars.insert("OTERYN_PAYMENTS_ENABLED", "true".into());
+    assert!(
+        StripeProvider::configured_checkout(pool.clone(), |name| vars.get(name).cloned()).is_some()
+    );
     assert!(Reconciliation::configured(pool.clone(), |name| vars.get(name).cloned()).is_some());
     vars.insert("OTERYN_STRIPE_ENABLED", "false".into());
     assert!(Reconciliation::configured(pool.clone(), |name| vars.get(name).cloned()).is_none());
@@ -3051,4 +3057,94 @@ async fn bind_qualified_order(h: &Harness, order: &CoinOrder, live: bool) -> Tes
     binding["livemode"] = json!(live);
     h.deliver(&binding, StatusCode::OK).await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn postgres_staff_dispatch_refunds_verified_stripe_capture_without_credit() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let remote = Arc::new(QualifiedRemote::default());
+    let (h, provider) = Harness::qualified(remote.clone()).await?;
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, true).await?;
+    sqlx::query("UPDATE accounts SET status='suspended' WHERE id=$1")
+        .bind(h.payer)
+        .execute(&h.pool)
+        .await?;
+    h.deliver(
+        &charge_capture(
+            &order,
+            "staff_precredit",
+            webhook::now()?,
+            authenticated_card(),
+        ),
+        StatusCode::OK,
+    )
+    .await?;
+    let current = h.coins.order(h.payer, order.request_id).await?;
+    assert_eq!(current.state, OrderState::Processing);
+    assert!(current.review_required && current.receipt_id.is_none());
+    let intent: Uuid =
+        sqlx::query_scalar("SELECT payment_intent_id FROM coin_purchase_orders WHERE id=$1")
+            .bind(order.order_id)
+            .fetch_one(&h.pool)
+            .await?;
+    let dispatch = crate::refund_policy::Dispatch::for_checkout(
+        h.pool.clone(),
+        provider.environment.clone(),
+        Some(provider),
+    );
+    let mut tx = h.pool.begin().await?;
+    let request = Uuid::now_v7();
+    let actor = Uuid::now_v7();
+    let quote = dispatch.preview_in(&mut tx, intent, None).await?;
+    assert_eq!((quote.coins, quote.amount.minor_units), (0, 499));
+    assert!(
+        dispatch
+            .preview_in(&mut tx, intent, Some(100))
+            .await
+            .is_err()
+    );
+    assert!(
+        dispatch
+            .queue_in(&mut tx, intent, request, None, actor, Some(h.payer))
+            .await
+            .is_err()
+    );
+    dispatch
+        .queue_in(&mut tx, intent, request, None, actor, None)
+        .await?;
+    tx.commit().await?;
+    sqlx::query("UPDATE accounts SET status='active' WHERE id=$1")
+        .bind(h.payer)
+        .execute(&h.pool)
+        .await?;
+    assert!(matches!(
+        h.coins.reconcile(h.payer, order.request_id).await,
+        Err(CoinError::Conflict)
+    ));
+    let jobs = oteryn_db::outbox::claim(&h.pool, 5, 60).await?;
+    assert_eq!(jobs.len(), 1);
+    dispatch.deliver(&jobs[0]).await?;
+    dispatch.deliver(&jobs[0]).await?;
+    h.assert_state(&order, OrderState::Refunded, 0).await?;
+    let recorded: (String, bool, Option<Uuid>) = sqlx::query_as(
+        "SELECT i.state,o.review_required,o.receipt_id
+         FROM payment_intents i JOIN coin_purchase_orders o ON o.payment_intent_id=i.id
+         WHERE i.id=$1",
+    )
+    .bind(intent)
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(recorded, ("refunded".into(), false, None));
+    assert_eq!(
+        remote
+            .state
+            .lock()
+            .map_err(|_| "remote fixture lock")?
+            .refunds
+            .len(),
+        1
+    );
+    h.close().await
 }

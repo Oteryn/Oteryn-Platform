@@ -48,7 +48,7 @@ pub(super) async fn checkout_page(
     match s.backend.checkout(a, intent, None).await {
         Ok(Some(c)) => {
             p.message = l.text(&c.status);
-            p.enabled = c.pending;
+            p.enabled = c.pending && s.flags.top_ups;
             p.checkout_price = l.currency(c.package.minor_units, &c.package.currency);
             if s.coin_maturity && c.pending {
                 p.checkout_quote = match c.transferability {

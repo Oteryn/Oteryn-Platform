@@ -340,6 +340,35 @@ impl Delivery {
         if rows.len() > 128 {
             return Err(Error::Unavailable);
         }
+        let world = self
+            .settings
+            .selected_v2()
+            .map(|c| c.delivery_world())
+            .transpose()?;
+        let operations = rows
+            .iter()
+            .map(|row| row.try_get::<Uuid, _>("operation_id"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let unreachable: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT FROM store_operations o WHERE o.operation_id=ANY($1)
+                 AND (o.issuer_authority<>$2 OR NOT (
+                     o.wire_version=1 OR (o.wire_version=2 AND EXISTS (
+                         SELECT FROM store_fulfilment_units u
+                         JOIN store_order_lines l USING(line_id) JOIN store_orders s USING(order_id)
+                         WHERE u.entitlement_id=o.entitlement_id AND s.world_id=$3
+                     ))
+                 ))
+             )",
+        )
+        .bind(operations)
+        .bind(ISSUER)
+        .bind(world)
+        .fetch_one(&mut **tx)
+        .await?;
+        if unreachable {
+            return Err(Error::Unavailable);
+        }
         for row in &rows {
             let id: Uuid = row.try_get("operation_id")?;
             sqlx::query("UPDATE store_receipts SET superseded_by_restore_event_id=$2 WHERE operation_id=$1 AND superseded_by_restore_event_id IS NULL").bind(id).bind(event).execute(&mut **tx).await?;

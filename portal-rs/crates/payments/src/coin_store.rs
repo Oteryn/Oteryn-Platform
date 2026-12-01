@@ -850,7 +850,7 @@ impl CoinPurchases {
         // A hold contributes one on creation and two after its audited release.
         let (review_required, purchase_revision): (bool, i64) = sqlx::query_as(
             "WITH orders AS (
-                SELECT COALESCE(bool_or(review_required), false) AS needs_review,
+                SELECT COALESCE(bool_or(review_required AND state='processing'), false) AS needs_review,
                        COALESCE(sum(revision), 0) AS revision
                 FROM coin_purchase_orders WHERE payer_account_id=$1
              ), hold AS (
@@ -1009,6 +1009,8 @@ impl CoinPurchases {
                 SELECT FROM payment_events WHERE intent_id=$1 AND provider=$2 AND state='succeeded'
              ) AND NOT EXISTS (
                 SELECT FROM coin_purchase_reversals WHERE order_id=$3
+             ) AND NOT EXISTS (
+                SELECT FROM stripe_pre_credit_refunds WHERE order_id=$3 AND outcome IS DISTINCT FROM 'refused'
              )",
         )
         .bind(order.intent)
@@ -2384,6 +2386,74 @@ pub(super) mod cutover_tests {
             OrderState::Processing
         );
         assert_eq!(fixture.service.balance(payer).await?.available_coins, 0);
+        fixture.close().await
+    }
+
+    #[tokio::test]
+    async fn balance_review_tracks_processing_and_active_holds() -> TestResult {
+        let _guard = oteryn_db::test_support::global_lock_guard().await?;
+        let fixture = Fixture::open().await?;
+        let payer = fixture.payer;
+        let request = fixture.request().await?;
+        let order = fixture.service.create_order(payer, &request).await?;
+        assert!(!fixture.service.balance(payer).await?.review_required);
+        sqlx::query("UPDATE coin_purchase_orders SET state='processing',review_required=true,revision=revision+1,checkout_url=NULL,code=$2 WHERE id=$1")
+            .bind(order.order_id).bind(REVIEW_CODE).execute(&fixture.pool).await?;
+        assert!(fixture.service.balance(payer).await?.review_required);
+        sqlx::query(
+            "WITH receipt AS (
+                 INSERT INTO invoices(id,intent_id,account_id,amount,currency)
+                 SELECT uuidv7(),payment_intent_id,payer_account_id,minor_units,currency
+                 FROM coin_purchase_orders WHERE id=$1 RETURNING id
+             )
+             UPDATE coin_purchase_orders SET state='refunded',revision=revision+1,code='refunded',
+                 receipt_id=(SELECT id FROM receipt) WHERE id=$1",
+        )
+        .bind(order.order_id)
+        .execute(&fixture.pool)
+        .await?;
+        sqlx::query("INSERT INTO coin_purchase_holds(account_id,order_id,reason) VALUES($1,$2,'reversal_insufficient_balance')")
+            .bind(payer).bind(order.order_id).execute(&fixture.pool).await?;
+        let held = fixture.service.balance(payer).await?;
+        assert!(held.review_required);
+        let request_for_new_order = fixture.request().await?;
+        assert!(matches!(
+            fixture
+                .service
+                .create_order(payer, &request_for_new_order)
+                .await,
+            Err(CoinError::Conflict)
+        ));
+        let mut tx = fixture.pool.begin().await?;
+        let hold = purchase_hold(&mut tx, payer).await?.ok_or("missing hold")?;
+        release_purchase_hold_in(&mut tx, payer, payer, hold.hold_id, "review completed")
+            .await?
+            .ok_or("release missing")?;
+        tx.commit().await?;
+        let released = fixture.service.balance(payer).await?;
+        assert!(!released.review_required);
+        assert!(released.revision > held.revision);
+        let legacy_revision: i64 =
+            sqlx::query_scalar("SELECT revision+2 FROM coin_purchase_orders WHERE id=$1")
+                .bind(order.order_id)
+                .fetch_one(&fixture.pool)
+                .await?;
+        let wallet_revision = fixture.service.host.wallet(payer).await?.revision;
+        assert_eq!(released.revision, wallet_revision + legacy_revision);
+        assert!(
+            fixture
+                .service
+                .order(payer, request.request_id)
+                .await?
+                .review_required
+        );
+        assert!(
+            fixture
+                .service
+                .create_order(payer, &request_for_new_order)
+                .await
+                .is_ok()
+        );
         fixture.close().await
     }
 

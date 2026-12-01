@@ -211,7 +211,7 @@ fn router_with_maturity(
         "/{lang}/shop/authorize-auction/{listing}",
         axum::routing::post(authorize_auction),
     );
-    if (flags.shop || op_auth::enabled()) && flags.top_ups && backend.test_checkout() {
+    if (flags.shop || op_auth::enabled()) && backend.test_checkout() {
         routes = routes.route(
             "/{lang}/shop/test-checkout/{intent}",
             get(checkout_page).post(checkout_post),
@@ -257,8 +257,11 @@ fn configured_router_from_lookup(
         .filter(|authority| enabled("OTERYN_LCFA_ENABLED") && !authority.is_empty());
     let flags = Flags {
         shop: enabled("OTERYN_SHOP_ENABLED"),
-        top_ups: topups.is_some() && enabled("OTERYN_SHOP_TOP_UPS_ENABLED"),
-        purchases: settings.purchase_enabled,
+        top_ups: topups.is_some()
+            && enabled("OTERYN_SHOP_TOP_UPS_ENABLED")
+            && enabled("OTERYN_PAYMENTS_ENABLED")
+            && enabled("OTERYN_WALLET_ENABLED"),
+        purchases: settings.valid(),
         transfers: enabled("OTERYN_SHOP_TRANSFERS_ENABLED"),
     };
     let origins = get("OTERYN_PUBLIC_ORIGIN").into_iter().collect();
@@ -269,6 +272,7 @@ fn configured_router_from_lookup(
             enabled("OTERYN_PREMIUM_ENABLED"),
         )) as Arc<dyn Buy>
     });
+    let topups = topups.filter(|_| enabled("OTERYN_SHOP_TOP_UPS_ENABLED"));
     let routes = router(
         pool.clone(),
         flags,
