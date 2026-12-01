@@ -802,3 +802,39 @@ async fn journal_preparation_failures_return_http_error_and_allow_retry() -> Tes
     deadline_database::close(pool, admin, schema).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn postgres_owner_export_lists_both_reset_channels_without_proofs() -> TestResult {
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let (pool, admin, schema) = deadline_database::database(&url).await?;
+    let (id, token) = journal_owner(&pool, "reset-export", 'e').await?;
+    let backup = "reset-export-backup@example.test";
+    sqlx::query(
+        "INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,$2,now())",
+    )
+    .bind(id)
+    .bind(backup)
+    .execute(&pool)
+    .await?;
+    let key = crate::reset::DeliveryKey::parse(&"11".repeat(32)).ok_or("delivery key")?;
+    crate::reset::request(&pool, "reset-export@example.invalid", &key).await?;
+    crate::reset::request(&pool, backup, &key).await?;
+    let data = ordinary_browser_export(&pool, &token).await?;
+    let proofs = data["account_password_resets"]
+        .as_array()
+        .ok_or("reset metadata")?;
+    assert_eq!(proofs.len(), 2);
+    assert!(
+        proofs
+            .iter()
+            .any(|proof| proof["recovery_email"] == "reset-export@example.invalid")
+    );
+    assert!(proofs.iter().any(|proof| proof["recovery_email"] == backup));
+    for proof in proofs {
+        assert!(proof.get("token_hash").is_none());
+        assert!(proof.get("redelivery_token_hash").is_none());
+        assert!(proof.get("key_reissue_grant_hash").is_none());
+    }
+    deadline_database::close(pool, admin, schema).await?;
+    Ok(())
+}

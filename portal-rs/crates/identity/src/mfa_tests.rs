@@ -210,20 +210,20 @@ async fn postgres_mfa_recovery_email_and_concurrent_consumption()
     let challenge = mfa.begin_login(&creds).await?.ok_or("challenge")?;
     let (_, old) = mfa.email_code(&challenge.token).await?.ok_or("email")?;
     let (_, email) = mfa.email_code(&challenge.token).await?.ok_or("email")?;
-    mfa.email_delivered(&challenge.token, &email).await?;
-    assert!(mfa.complete(&challenge.token, &old, false).await?.is_none());
     let other = mfa.begin_login(&creds).await?.ok_or("challenge")?;
     assert!(mfa.complete(&other.token, &email, false).await?.is_none());
-    assert!(
-        mfa.complete(&challenge.token, &email, false)
-            .await?
-            .is_some()
-    );
+    assert!(mfa.complete(&other.token, &old, false).await?.is_none());
+    assert!(mfa.complete(&challenge.token, &old, false).await?.is_some());
     assert!(
         mfa.complete(&challenge.token, &email, false)
             .await?
             .is_none()
     );
+    let (_, earlier) = mfa.email_code(&other.token).await?.ok_or("email")?;
+    let (_, latest) = mfa.email_code(&other.token).await?.ok_or("email")?;
+    assert!(mfa.complete(&other.token, &latest, false).await?.is_some());
+    assert!(mfa.complete(&other.token, &latest, false).await?.is_none());
+    assert!(mfa.complete(&other.token, &earlier, false).await?.is_none());
     assert!(mfa.email_code("bad").await?.is_none());
     let expired = mfa.begin_login(&creds).await?.ok_or("challenge")?;
     sqlx::query(

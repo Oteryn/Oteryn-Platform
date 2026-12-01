@@ -9,7 +9,7 @@ use crate::{
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce, aead::Aead};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction, types::time::OffsetDateTime};
 use subtle::ConstantTimeEq;
 
 #[derive(Default, Deserialize)]
@@ -116,7 +116,8 @@ async fn request_with_policy(
         return tx.commit().await;
     }
     let email = normalize_email(email);
-    // A backup can be removed while this statement waits for the account lock.
+    claim_lock(&mut tx, &email).await?;
+    // Recheck address eligibility in a second statement after acquiring the account lock.
     let candidate: Option<AccountId> = sqlx::query_scalar(
         "SELECT a.id FROM accounts a WHERE lower(a.email)=$1 OR EXISTS (
             SELECT FROM account_backup_emails b WHERE b.account_id=a.id AND lower(b.email)=$1 AND b.verified_at<=clock_timestamp()
@@ -127,86 +128,230 @@ async fn request_with_policy(
     .await?;
     let mut actor = None;
     if let Some(id) = candidate {
-        let token = new_token()?;
-        // Lock the delivery witness against a worker claim. A cancelled job that
-        // was never claimed allows replacement only after the cooldown.
-        // Missing evidence leaves the link valid until its original expiry.
-        let issued: Option<bool> = sqlx::query_scalar(
+        let eligible: Option<Option<OffsetDateTime>> = sqlx::query_scalar(
             "WITH owners AS (
-                SELECT a.id,a.status,b.verified_at FROM accounts a
-                LEFT JOIN account_backup_emails b ON b.account_id=a.id AND lower(b.email)=$3
+                SELECT a.id,a.status,lower(a.email)=$2 AS is_primary,b.verified_at FROM accounts a
+                LEFT JOIN account_backup_emails b ON b.account_id=a.id AND lower(b.email)=$2
                     AND b.verified_at<=clock_timestamp()
-                WHERE lower(a.email)=$3 OR b.account_id IS NOT NULL
-            ), eligible AS (
-                SELECT id,verified_at FROM owners WHERE id=$1 AND status IN ('active','pending_verification')
-                    AND NOT EXISTS(SELECT FROM owners WHERE id<>$1)
-            ), replaceable_delivery AS MATERIALIZED (
-                SELECT o.state, o.mail_cancelled_at IS NOT NULL AS cancelled FROM outbox o
-                JOIN account_password_resets r ON r.account_id=$1
-                WHERE $4 AND EXISTS(SELECT FROM eligible)
-                  AND o.kind='email.password-reset' AND o.payload->>'account_id'=$1::uuid::text
-                  AND o.mail_reset_issued_at=r.created_at
-                  AND r.used_at IS NULL AND r.expires_at>clock_timestamp()
-                  AND ((o.state='pending' AND o.attempts=0) OR
-                       (o.state='dead' AND o.mail_cancelled_at IS NOT NULL AND o.attempts=0) OR
-                       (o.state='dead' AND o.mail_cancelled_at IS NULL
-                        AND o.last_error='reset delivery failed'))
-                FOR UPDATE OF o SKIP LOCKED
-            ), issued AS (
-                INSERT INTO account_password_resets(account_id,token_hash,expires_at,recovery_email,backup_verified_at)
-                SELECT id,$2,clock_timestamp()+interval '60 minutes',$3,verified_at FROM eligible
-                WHERE NOT EXISTS(
-                    SELECT FROM account_password_resets r
-                    WHERE r.account_id=$1 AND (
-                        (r.created_at>clock_timestamp()-interval '60 seconds' AND NOT (
-                            EXISTS(SELECT FROM replaceable_delivery WHERE state='dead' AND NOT cancelled)
-                            OR (eligible.verified_at IS NOT NULL AND r.backup_verified_at IS NULL
-                                AND r.recovery_email IS DISTINCT FROM $3
-                                AND EXISTS(SELECT FROM replaceable_delivery WHERE NOT cancelled))
-                        ))
-                        OR (r.used_at IS NULL AND r.expires_at>clock_timestamp()
-                            AND NOT EXISTS(SELECT FROM replaceable_delivery) AND (
-                            r.recovery_email IS NULL
-                            OR (r.backup_verified_at IS NULL AND EXISTS(
-                                SELECT FROM accounts a WHERE a.id=$1 AND lower(a.email)=r.recovery_email
-                            ))
-                            OR EXISTS(
-                                SELECT FROM account_backup_emails b WHERE b.account_id=$1
-                                  AND lower(b.email)=r.recovery_email AND b.verified_at=r.backup_verified_at
-                            )
-                        ))
-                    )
-                )
-                ON CONFLICT(account_id) DO UPDATE SET token_hash=EXCLUDED.token_hash,expires_at=EXCLUDED.expires_at,
-                    recovery_email=EXCLUDED.recovery_email,backup_verified_at=EXCLUDED.backup_verified_at,
-                    key_reissue_grant_hash=NULL,key_reissue_key_hash=NULL,key_reissue_expires_at=NULL,
-                    used_at=NULL,created_at=clock_timestamp(),updated_at=clock_timestamp() RETURNING account_id
-            ) SELECT EXISTS(SELECT FROM issued) FROM eligible",
+                WHERE lower(a.email)=$2 OR b.account_id IS NOT NULL
+             )
+             SELECT CASE WHEN is_primary THEN NULL ELSE verified_at END FROM owners
+             WHERE id=$1 AND status IN ('active','pending_verification')
+               AND NOT EXISTS(SELECT FROM owners WHERE id<>$1)",
         )
         .bind(id)
-        .bind(token_hash(&token))
         .bind(&email)
-        .bind(replace_live)
         .fetch_optional(&mut *tx)
         .await?;
-        actor = issued.map(|_| id);
-        if issued == Some(true) {
-            let payload =
-                serde_json::json!({"account_id": id,"ciphertext": key.seal(&token)?}).to_string();
-            oteryn_db::outbox::enqueue(
-                &mut tx,
-                "email.password-reset",
-                &payload,
-                &uuid::Uuid::now_v7().to_string(),
-                sqlx::types::time::OffsetDateTime::now_utc(),
-                5,
-            )
-            .await?;
+        if let Some(verified_at) = eligible {
+            request_channel(&mut tx, id, &email, verified_at, key, replace_live).await?;
+            actor = Some(id);
         }
     }
     audit(&mut tx, actor, "identity.password_reset_requested").await?;
     tx.commit().await
 }
+
+#[derive(sqlx::FromRow)]
+struct ResetState {
+    token_hash: Vec<u8>,
+    created_at: OffsetDateTime,
+    cooling_down: bool,
+    live: bool,
+    confirming: bool,
+    redelivered: bool,
+}
+
+async fn request_channel(
+    tx: &mut Transaction<'_, Postgres>,
+    id: AccountId,
+    email: &str,
+    verified_at: Option<OffsetDateTime>,
+    key: &DeliveryKey,
+    explicit_retry: bool,
+) -> Result<(), sqlx::Error> {
+    let backup = verified_at.is_some();
+    let current: Option<ResetState> = sqlx::query_as(
+        "SELECT token_hash,created_at,
+                created_at>clock_timestamp()-interval '60 seconds' AS cooling_down,
+                used_at IS NULL AND expires_at>clock_timestamp()
+                    AND (recovery_email IS NULL OR recovery_email=$3)
+                    AND backup_verified_at IS NOT DISTINCT FROM $4 AS live,
+                coalesce(key_reissue_expires_at>clock_timestamp()
+                    AND recovery_email=$3 AND backup_verified_at=$4, false) AS confirming,
+                redelivered_at IS NOT NULL AS redelivered
+         FROM account_password_resets WHERE account_id=$1 AND is_backup=$2 FOR UPDATE",
+    )
+    .bind(id)
+    .bind(backup)
+    .bind(email)
+    .bind(verified_at)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(current) = current {
+        if current.confirming {
+            return Ok(());
+        }
+        if current.live {
+            if !explicit_retry || current.redelivered {
+                return Ok(());
+            }
+            let Some(delivery) = lock_delivery(tx, id, &current, key).await? else {
+                return Ok(());
+            };
+            // Replacing a proof is safe only when its delivery was never claimed.
+            if !delivery.never_claimed() {
+                if delivery.state == "dead" && !delivery.cancelled {
+                    let (ciphertext, alternate_hash) =
+                        match matching_ciphertext(&delivery.payload, key, &current) {
+                            Some(ciphertext) => (ciphertext, None),
+                            None => {
+                                // The witnessed job cannot be opened with the current key.
+                                // Retain the original proof in case it was already delivered.
+                                let alternate = new_token()?;
+                                (key.seal(&alternate)?, Some(token_hash(&alternate)))
+                            }
+                        };
+                    enqueue(tx, id, backup, ciphertext).await?;
+                    sqlx::query(
+                        "UPDATE account_password_resets SET redelivered_at=clock_timestamp(),redelivery_token_hash=$3
+                         WHERE account_id=$1 AND is_backup=$2",
+                    )
+                    .bind(id)
+                    .bind(backup)
+                    .bind(alternate_hash)
+                    .execute(&mut **tx)
+                    .await?;
+                }
+                return Ok(());
+            }
+        }
+        if current.cooling_down {
+            return Ok(());
+        }
+    }
+
+    let token = new_token()?;
+    sqlx::query(
+        "INSERT INTO account_password_resets
+             (account_id,token_hash,expires_at,recovery_email,backup_verified_at,created_at)
+         VALUES ($1,$2,clock_timestamp()+interval '60 minutes',$3,$4,clock_timestamp())
+         ON CONFLICT(account_id,is_backup) DO UPDATE SET
+             token_hash=EXCLUDED.token_hash,expires_at=EXCLUDED.expires_at,
+             recovery_email=EXCLUDED.recovery_email,backup_verified_at=EXCLUDED.backup_verified_at,
+             key_reissue_grant_hash=NULL,key_reissue_key_hash=NULL,key_reissue_expires_at=NULL,
+             redelivered_at=NULL,redelivery_token_hash=NULL,used_at=NULL,created_at=EXCLUDED.created_at,updated_at=clock_timestamp()",
+    )
+    .bind(id)
+    .bind(token_hash(&token))
+    .bind(email)
+    .bind(verified_at)
+    .execute(&mut **tx)
+    .await?;
+    enqueue(tx, id, backup, key.seal(&token)?).await
+}
+
+#[derive(sqlx::FromRow)]
+struct Delivery {
+    state: String,
+    attempts: i32,
+    cancelled: bool,
+    payload: serde_json::Value,
+}
+
+impl Delivery {
+    fn never_claimed(&self) -> bool {
+        self.attempts == 0 && (self.state == "pending" || (self.state == "dead" && self.cancelled))
+    }
+}
+
+fn matching_ciphertext(
+    payload: &serde_json::Value,
+    key: &DeliveryKey,
+    current: &ResetState,
+) -> Option<Vec<u8>> {
+    let ciphertext: Vec<u8> = serde_json::from_value(payload.get("ciphertext")?.clone()).ok()?;
+    let token = key.open(&ciphertext)?;
+    bool::from(current.token_hash.ct_eq(&token_hash(&token))).then_some(ciphertext)
+}
+
+async fn lock_delivery(
+    tx: &mut Transaction<'_, Postgres>,
+    id: AccountId,
+    current: &ResetState,
+    key: &DeliveryKey,
+) -> Result<Option<Delivery>, sqlx::Error> {
+    let account = id.to_string();
+    let mut job: Option<AccountId> = sqlx::query_scalar(
+        "SELECT id FROM outbox WHERE kind='email.password-reset' AND payload->>'account_id'=$1
+           AND mail_reset_issued_at=$2 ORDER BY created_at DESC,id DESC LIMIT 1",
+    )
+    .bind(&account)
+    .bind(current.created_at)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if job.is_none() {
+        // Pre-witness jobs have only the encrypted proof. Match by authenticating it
+        // and comparing the hash. Approximate timestamps alone cannot identify a proof.
+        let legacy: Vec<(AccountId, serde_json::Value)> = sqlx::query_as(
+            "SELECT id,payload FROM outbox WHERE kind='email.password-reset'
+               AND payload->>'account_id'=$1 AND mail_reset_issued_at IS NULL
+               AND created_at>=clock_timestamp()-interval '2 hours'
+             ORDER BY created_at DESC,id DESC LIMIT 60",
+        )
+        .bind(account)
+        .fetch_all(&mut **tx)
+        .await?;
+        job = legacy
+            .into_iter()
+            .find_map(|(id, payload)| matching_ciphertext(&payload, key, current).map(|_| id));
+    }
+    sqlx::query_as(
+        "SELECT state,attempts,mail_cancelled_at IS NOT NULL AS cancelled,payload
+         FROM outbox WHERE id=$1 FOR UPDATE SKIP LOCKED",
+    )
+    .bind(job)
+    .fetch_optional(&mut **tx)
+    .await
+}
+
+async fn enqueue(
+    tx: &mut Transaction<'_, Postgres>,
+    id: AccountId,
+    backup: bool,
+    ciphertext: Vec<u8>,
+) -> Result<(), sqlx::Error> {
+    let payload = serde_json::json!({"account_id": id, "backup": backup, "ciphertext": ciphertext})
+        .to_string();
+    // A new ID keeps a stale worker's attempt fence distinct from the new job.
+    oteryn_db::outbox::enqueue(
+        tx,
+        "email.password-reset",
+        &payload,
+        &uuid::Uuid::now_v7().to_string(),
+        OffsetDateTime::now_utc(),
+        5,
+    )
+    .await?;
+    Ok(())
+}
+#[derive(sqlx::FromRow)]
+struct ProofHashes {
+    token_hash: Vec<u8>,
+    redelivery_token_hash: Option<Vec<u8>>,
+}
+
+impl ProofHashes {
+    fn accepts(&self, token: &str) -> bool {
+        let hash = token_hash(token);
+        bool::from(self.token_hash.ct_eq(&hash))
+            || self
+                .redelivery_token_hash
+                .as_ref()
+                .is_some_and(|alternate| bool::from(alternate.ct_eq(&hash)))
+    }
+}
+
 /// Result of a reset submission. Only `Completed` changes the password or uses the token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Completion {
@@ -242,12 +387,26 @@ pub async fn complete_with(
         .map_err(|_| unavailable())?
         .map_err(sqlx::Error::Protocol)?;
     let mut tx = oteryn_db::transaction::begin_mutation(pool).await?;
-    let id = lock_reset_owner(&mut tx, &normalize_email(&input.email)).await?;
+    let email = normalize_email(&input.email);
+    claim_lock(&mut tx, &email).await?;
+    let id = lock_reset_owner(&mut tx, &email).await?;
     let mut accepted = false;
     if let Some(id) = id {
-        let stored: Option<Vec<u8>> = sqlx::query_scalar("SELECT token_hash FROM account_password_resets WHERE account_id=$1 AND used_at IS NULL AND expires_at>clock_timestamp() AND (recovery_email IS NULL OR recovery_email=$2) AND (backup_verified_at IS NULL OR EXISTS(SELECT 1 FROM account_backup_emails b WHERE b.account_id=$1 AND lower(b.email)=recovery_email AND b.verified_at=backup_verified_at)) FOR UPDATE")
-            .bind(id).bind(normalize_email(&input.email)).fetch_optional(&mut *tx).await?;
-        if stored.is_some_and(|s| bool::from(s.ct_eq(&token_hash(&input.token)))) {
+        let stored: Option<ProofHashes> = sqlx::query_as(
+            "SELECT r.token_hash,r.redelivery_token_hash FROM account_password_resets r JOIN accounts a ON a.id=r.account_id
+             WHERE r.account_id=$1 AND r.used_at IS NULL AND r.expires_at>clock_timestamp()
+               AND CASE WHEN r.is_backup THEN lower(a.email)<>$2 AND r.recovery_email=$2 AND EXISTS(
+                   SELECT FROM account_backup_emails b WHERE b.account_id=$1
+                     AND lower(b.email)=$2 AND b.verified_at=r.backup_verified_at
+                     AND b.verified_at<=clock_timestamp()
+               ) ELSE lower(a.email)=$2 AND (r.recovery_email IS NULL OR r.recovery_email=$2) END
+             FOR UPDATE OF r",
+        )
+        .bind(id)
+        .bind(&email)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if stored.is_some_and(|hashes| hashes.accepts(&input.token)) {
             sqlx::query("UPDATE accounts SET password_hash=$2,native_security_generation=native_security_generation+1,updated_at=now() WHERE id=$1")
                 .bind(id)
                 .bind(hash)
@@ -353,14 +512,14 @@ pub async fn issue_key_reissue(
     if !live_backup(&mut tx, id, &email).await? {
         return Err(Error::Rejected);
     }
-    let stored: Option<Vec<u8>> = sqlx::query_scalar(
-        "SELECT token_hash FROM account_password_resets
-         WHERE account_id=$1 AND used_at IS NULL AND expires_at>clock_timestamp()",
+    let stored: Option<ProofHashes> = sqlx::query_as(
+        "SELECT token_hash,redelivery_token_hash FROM account_password_resets
+         WHERE account_id=$1 AND is_backup AND used_at IS NULL AND expires_at>clock_timestamp()",
     )
     .bind(id)
     .fetch_optional(&mut *tx)
     .await?;
-    if !stored.is_some_and(|stored| bool::from(stored.ct_eq(&token_hash(token)))) {
+    if !stored.is_some_and(|hashes| hashes.accepts(token)) {
         return Err(Error::Rejected);
     }
     let (recovery_key, digest) = recovery_key::generate_candidate().await?;
@@ -369,7 +528,7 @@ pub async fn issue_key_reissue(
         "UPDATE account_password_resets SET used_at=clock_timestamp(),updated_at=clock_timestamp(),
             key_reissue_grant_hash=$2,key_reissue_key_hash=$3,
             key_reissue_expires_at=LEAST(expires_at,clock_timestamp()+interval '10 minutes')
-         WHERE account_id=$1 AND used_at IS NULL AND expires_at>clock_timestamp()",
+         WHERE account_id=$1 AND is_backup AND used_at IS NULL AND expires_at>clock_timestamp()",
     )
     .bind(id)
     .bind(reissue_grant_hash(&grant, browser))

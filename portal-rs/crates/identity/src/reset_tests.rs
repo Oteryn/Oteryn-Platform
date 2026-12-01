@@ -519,16 +519,44 @@ async fn audit02_verification_and_session_expire_while_waiting_for_account_lock(
     .execute(&db.pool)
     .await?;
     let token = "a".repeat(64);
-    sqlx::query("INSERT INTO account_email_tokens(account_id,token_hash,purpose,expires_at) VALUES($1,$2,'verify_email',clock_timestamp()+interval '300 milliseconds')").bind(id).bind(crate::verify::token_hash(&token)).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO account_email_tokens(account_id,token_hash,purpose,expires_at) VALUES($1,$2,'verify_email',clock_timestamp()+interval '1 hour')").bind(id).bind(crate::verify::token_hash(&token)).execute(&db.pool).await?;
     let mut lock = db.pool.begin().await?;
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *lock)
+        .await?;
     sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
         .bind(id)
         .execute(&mut *lock)
         .await?;
     let pool = db.pool.clone();
-    let consume = tokio::spawn(async move { crate::verify::consume(&pool, &token).await });
-    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
-    assert!(!consume.is_finished());
+    let consume = tokio::spawn(async move {
+        crate::verify::consume(
+            &pool,
+            &token,
+            "new secure password".into(),
+            "new secure password",
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(blocker_pid)
+            .fetch_one(&db.pool)
+            .await?
+            {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    sqlx::query("UPDATE account_email_tokens SET expires_at=clock_timestamp() WHERE account_id=$1")
+        .bind(id)
+        .execute(&mut *lock)
+        .await?;
     lock.commit().await?;
     assert!(consume.await??.is_none());
     sqlx::query("UPDATE accounts SET status='active',email_verified_at=now() WHERE id=$1")
@@ -747,5 +775,121 @@ async fn reset_requests_preserve_live_link_past_cooldown() -> Result<(), Box<dyn
     );
     request(&db.pool, "reset@example.test", &key()).await?;
     assert_ne!(token(&db.pool).await?, original);
+    db.close().await
+}
+
+#[tokio::test]
+async fn populated_upgrade_preserves_pre_witness_reset_and_channel_binding()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = db::Database::open_through(Some(20261124110159))
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let id = account(&db.pool).await?;
+    let backup = "pre-witness@example.test";
+    let raw = "1".repeat(64);
+    let delivery_key = key();
+    let ciphertext = delivery_key.seal(&raw)?;
+    let mut tx = db.pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,$2,now())",
+    )
+    .bind(id)
+    .bind(backup)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_password_resets(account_id,token_hash,expires_at,recovery_email,backup_verified_at)
+         SELECT $1,$2,now()+interval '1 hour',email,verified_at FROM account_backup_emails WHERE account_id=$1",
+    ).bind(id).bind(token_hash(&raw)).execute(&mut *tx).await?;
+    let payload = serde_json::json!({"account_id": id, "ciphertext": ciphertext}).to_string();
+    let old_job = oteryn_db::outbox::enqueue(
+        &mut tx,
+        "email.password-reset",
+        &payload,
+        "legacy-proof",
+        OffsetDateTime::now_utc(),
+        1,
+    )
+    .await?;
+    tx.commit().await?;
+    oteryn_db::migrate(&db.pool).await?;
+    crate::breach::tests::allow(&db.pool, "new secure password").await?;
+
+    let claim = oteryn_db::outbox::claim(&db.pool, 1, 60)
+        .await?
+        .pop()
+        .ok_or("legacy claim")?;
+    assert_eq!(claim.id, old_job);
+    assert!(
+        oteryn_db::outbox::finish(&db.pool, &claim, Some("reset delivery unavailable"), false)
+            .await?
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT mail_reset_issued_at IS NULL FROM outbox WHERE id=$1"
+        )
+        .bind(old_job)
+        .fetch_one(&db.pool)
+        .await?
+    );
+    request_with_replacement(&db.pool, backup, &delivery_key).await?;
+    let recipients: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT recipient FROM admin_mail_outbox WHERE kind='email.password-reset' ORDER BY created_at,id",
+    ).fetch_all(&db.pool).await?;
+    assert_eq!(recipients, [None, Some(backup.into())]);
+    assert_eq!(token(&db.pool).await?, raw);
+    assert_eq!(
+        complete(&db.pool, input("reset@example.test", &raw)).await?,
+        Completion::Refused
+    );
+    assert_eq!(
+        complete(&db.pool, input(backup, &raw)).await?,
+        Completion::Completed
+    );
+    assert_eq!(
+        complete(&db.pool, input(backup, &raw)).await?,
+        Completion::Refused
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn concurrent_primary_and_backup_reset_allow_one_completion()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = open().await?.ok_or("PostgreSQL required")?;
+    let id = account(&db.pool).await?;
+    let primary = "reset@example.test";
+    let backup = "race-backup@example.test";
+    sqlx::query(
+        "INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,$2,now())",
+    )
+    .bind(id)
+    .bind(backup)
+    .execute(&db.pool)
+    .await?;
+    request_with_replacement(&db.pool, primary, &key()).await?;
+    let primary_proof = token(&db.pool).await?;
+    request_with_replacement(&db.pool, backup, &key()).await?;
+    let backup_proof = token(&db.pool).await?;
+    assert_ne!(primary_proof, backup_proof);
+    let (primary, backup) = tokio::join!(
+        complete(&db.pool, input(primary, &primary_proof)),
+        complete(&db.pool, input(backup, &backup_proof)),
+    );
+    let primary = primary?;
+    let backup = backup?;
+    assert_ne!(primary, backup);
+    assert!(matches!(
+        primary,
+        Completion::Completed | Completion::Refused
+    ));
+    assert!(matches!(
+        backup,
+        Completion::Completed | Completion::Refused
+    ));
+    let completed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE actor=$1 AND action='identity.password_reset_completed'",
+    ).bind(id).fetch_one(&db.pool).await?;
+    assert_eq!(completed, 1);
     db.close().await
 }

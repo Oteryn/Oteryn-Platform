@@ -4,6 +4,18 @@ use axum::{body::Body, extract::ConnectInfo, http::Request};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
+const VERIFY_PASSWORD: &str = "registration test password";
+const ACTIVATION: &str =
+    "password=registration+test+password&password_confirmation=registration+test+password";
+
+async fn allow_activation(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
+    let digest = oteryn_identity::breach::sha1_hex(VERIFY_PASSWORD);
+    sqlx::query("INSERT INTO registration_password_ranges(prefix,suffixes,expires_at,complete,complete_xact)
+                 VALUES($1,ARRAY[]::text[],now()+interval '1 hour',true,pg_current_xact_id())")
+        .bind(&digest[..5]).execute(pool).await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn audit02_resend_locales_share_source_budget_and_cooldown()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -92,6 +104,8 @@ async fn verify_legacy_oauth_return(
     let db = database::Database::open()
         .await?
         .ok_or("PostgreSQL required")?;
+    allow_activation(&db.pool).await?;
+
     let id: AccountId = sqlx::query_scalar(
         "INSERT INTO accounts(email,password_hash,locale) VALUES('verify-oauth@example.test','unused','en') RETURNING id",
     )
@@ -136,7 +150,8 @@ async fn verify_legacy_oauth_return(
             Request::post(format!("/en/verify-email?token={token}"))
                 .header("x-csrf-token", &csrf)
                 .header("cookie", format!("{}={raw}", crate::session::COOKIE_NAME))
-                .body(Body::empty())?,
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(ACTIVATION))?,
         )
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
@@ -201,6 +216,8 @@ async fn verify_session_ownership(case: SessionCase) -> Result<(), Box<dyn std::
     let db = database::Database::open()
         .await?
         .ok_or("PostgreSQL required")?;
+    allow_activation(&db.pool).await?;
+
     let a: oteryn_identity::AccountId = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,locale) VALUES('verify-a@example.test','unused','en') RETURNING id").fetch_one(&db.pool).await?;
     let b: oteryn_identity::AccountId = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,locale) VALUES('verify-b@example.test','unused','en') RETURNING id").fetch_one(&db.pool).await?;
     let raw = "c".repeat(64);
@@ -239,7 +256,8 @@ async fn verify_session_ownership(case: SessionCase) -> Result<(), Box<dyn std::
                 Request::post(format!("/en/verify-email?token={token}"))
                     .header("x-csrf-token", "d".repeat(64))
                     .header("cookie", format!("{}={raw}", crate::session::COOKIE_NAME))
-                    .body(Body::empty())?,
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(ACTIVATION))?,
             )
             .await?;
         assert_eq!(response.status(), StatusCode::OK);
@@ -490,6 +508,7 @@ async fn pending_signup_email_correction_replaces_the_link()
         assert_eq!(response.status(), status);
     }
 
+    allow_activation(&db.pool).await?;
     // Force the final write to fail and prove the old address and link both survive.
     sqlx::query("ALTER TABLE outbox ADD CONSTRAINT reject_verification_mail CHECK (kind <> 'email.verify') NOT VALID")
         .execute(&db.pool)
@@ -542,7 +561,8 @@ async fn pending_signup_email_correction_replaces_the_link()
                 Request::post(format!("/en/verify-email?token={token}"))
                     .header("cookie", &cookie)
                     .header("x-csrf-token", &csrf)
-                    .body(Body::empty())?,
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(ACTIVATION))?,
             )
             .await?;
         assert_eq!(response.status(), status);
@@ -633,5 +653,104 @@ async fn pending_signup_email_correction_shares_rate_limits_across_locales()
             assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
         }
     }
+    db.close().await
+}
+
+#[tokio::test]
+async fn staff_reverification_requires_existing_password_and_preserves_it()
+-> Result<(), Box<dyn std::error::Error>> {
+    use oteryn_identity::staff_account::{self, Edit, Field};
+
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let original = "existing staff-edited account password";
+    let hash = password::hash(original)?;
+    let id: AccountId = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,locale,status,email_verified_at)
+         VALUES('original@example.test',$1,'en','active',now()) RETURNING id",
+    )
+    .bind(&hash)
+    .fetch_one(&db.pool)
+    .await?;
+    let edit = Edit::parse(Field::Email, "changed@example.test")?;
+    let mut tx = db.pool.begin().await?;
+    edit.lock_address(&mut tx).await?;
+    sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    let current = staff_account::details(&mut tx, id)
+        .await?
+        .ok_or("account details")?;
+    assert!(edit.apply(&mut tx, id, &current).await?);
+    tx.commit().await?;
+
+    let app = crate::router(
+        AppState {
+            db: db.pool.clone(),
+        },
+        "static",
+    )
+    .layer(Extension(ConnectInfo(
+        "192.0.2.81:1234".parse::<std::net::SocketAddr>()?,
+    )));
+    let token = latest_verification_token(&db, id).await?;
+    let url = format!("/en/verify-email?token={token}");
+    let preview = app
+        .clone()
+        .oneshot(Request::get(&url).body(Body::empty())?)
+        .await?;
+    assert_eq!(preview.status(), StatusCode::OK);
+    let cookie = preview.headers()["set-cookie"]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("cookie")?
+        .to_owned();
+    let html = String::from_utf8(
+        axum::body::to_bytes(preview.into_body(), 65536)
+            .await?
+            .to_vec(),
+    )?;
+    assert!(html.contains("autocomplete=\"current-password\""));
+    assert!(!html.contains("name=\"password_confirmation\""));
+    let csrf = html
+        .split_once("name=\"_csrf\" value=\"")
+        .and_then(|(_, tail)| tail.split_once('"'))
+        .ok_or("csrf")?
+        .0;
+    for (candidate, status) in [
+        ("", StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            "new mailbox-chosen password",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (original, StatusCode::OK),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(&url)
+                    .header("cookie", &cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(serde_urlencoded::to_string([
+                        ("_csrf", csrf),
+                        ("password", candidate),
+                    ])?))?,
+            )
+            .await?;
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            verify::available(&db.pool, &token).await?,
+            status != StatusCode::OK
+        );
+    }
+    let stored: (String, String) =
+        sqlx::query_as("SELECT status,password_hash FROM accounts WHERE id=$1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(stored, ("active".into(), hash));
     db.close().await
 }

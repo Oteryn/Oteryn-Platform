@@ -103,6 +103,10 @@ async fn r2_mfa_rotation_preserves_cookie_against_concurrent_verification()
     let id: uuid::Uuid = sqlx::query_scalar(
         "INSERT INTO accounts(email,password_hash,locale) VALUES('verify-mfa@example.test','unused','en') RETURNING id",
     ).fetch_one(&db.pool).await?;
+    let digest = oteryn_identity::breach::sha1_hex("verification password");
+    sqlx::query("INSERT INTO registration_password_ranges(prefix,suffixes,expires_at,complete,complete_xact)
+                 VALUES($1,ARRAY[]::text[],now()+interval '1 hour',true,pg_current_xact_id())")
+        .bind(&digest[..5]).execute(&db.pool).await?;
     let email_token = "c".repeat(64);
     sqlx::query(
         "INSERT INTO account_email_tokens(account_id,token_hash,purpose,expires_at)
@@ -135,7 +139,10 @@ async fn r2_mfa_rotation_preserves_cookie_against_concurrent_verification()
         &old_cookie,
         &csrf,
     )
-    .body(axum::body::Body::empty())?;
+    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+    .body(axum::body::Body::from(
+        "password=verification+password&password_confirmation=verification+password",
+    ))?;
     let verifying = tokio::spawn(verification.oneshot(verify_request));
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -1348,6 +1355,133 @@ async fn mfa_login_displays_recovery_confirmation_once() -> Result<(), Box<dyn s
         )?;
         assert_eq!(html.contains("Konto zostało odzyskane."), expected);
         assert!(html.contains("name=\"password\""));
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn overlapping_mfa_email_responses_accept_last_delivered_code()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+    use tokio::sync::{Notify, mpsc};
+
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let (id, _) = enroll_browser_account(&db, &mfa).await?;
+    let app = compose(
+        Router::new(),
+        db.pool.clone(),
+        mfa,
+        SessionLayer::new(db.pool.clone()),
+    );
+    let guest = "b".repeat(64);
+    let csrf = "c".repeat(64);
+    sqlx::query("INSERT INTO web_sessions(id_hash,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+                 VALUES($1,$2,'regression',now()+interval '1 hour',now()+interval '1 day')")
+        .bind(oteryn_identity::verify::token_hash(&guest)).bind(&csrf).execute(&db.pool).await?;
+    let cookie = format!("{}={guest}", session::COOKIE_NAME);
+    let peer = ConnectInfo("192.0.2.81:1234".parse::<SocketAddr>()?);
+    let post = |path: &str, cookie: &str, csrf: &str| {
+        axum::http::Request::post(path)
+            .header(header::COOKIE, cookie)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header("x-csrf-token", csrf)
+            .extension(peer)
+    };
+    let login = app
+        .clone()
+        .oneshot(
+            post("/en/login", &cookie, &csrf).body(axum::body::Body::from(
+                "email=browser%40example.test&password=test+password",
+            ))?,
+        )
+        .await?;
+    assert_eq!(login.headers()[header::LOCATION], "/en/mfa/challenge");
+    let cookie = login.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("cookie")?;
+    let csrf: String =
+        sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE account_id IS NULL")
+            .fetch_one(&db.pool)
+            .await?;
+    let first_started = Arc::new(Notify::new());
+    let release_first = Arc::new(Notify::new());
+    let (deliveries, mut inbox) = mpsc::channel(2);
+    let mailer = |first: bool| -> TestMailer {
+        let (started, release, deliveries) = (
+            first_started.clone(),
+            release_first.clone(),
+            deliveries.clone(),
+        );
+        Arc::new(move |to, subject, body| {
+            let (started, release, deliveries) =
+                (started.clone(), release.clone(), deliveries.clone());
+            Box::pin(async move {
+                assert_eq!(to, "browser@example.test");
+                if first {
+                    started.notify_one();
+                    release.notified().await;
+                }
+                deliveries
+                    .send((subject, body))
+                    .await
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+            })
+        })
+    };
+    let email = |lang: &str, csrf: &str, first: bool| {
+        post(&format!("/{lang}/mfa/email"), cookie, csrf)
+            .extension(mailer(first))
+            .body(axum::body::Body::empty())
+    };
+    let missing_csrf = app.clone().oneshot(email("en", "", false)?).await?;
+    assert_eq!(missing_csrf.status(), StatusCode::FORBIDDEN);
+    let slower = tokio::spawn(app.clone().oneshot(email("en", &csrf, true)?));
+    tokio::time::timeout(std::time::Duration::from_secs(5), first_started.notified()).await?;
+    let faster = app.clone().oneshot(email("pl", &csrf, false)?).await?;
+    assert_eq!(faster.headers()[header::LOCATION], "/pl/mfa/challenge");
+    release_first.notify_one();
+    let response = tokio::time::timeout(std::time::Duration::from_secs(5), slower).await???;
+    assert_eq!(response.headers()[header::LOCATION], "/en/mfa/challenge");
+    let (newer_subject, newer_body) = inbox.recv().await.ok_or("first received email")?;
+    let (older_subject, older_body) = inbox.recv().await.ok_or("last received email")?;
+    assert_eq!(
+        newer_subject,
+        Page::new(Language::Pl, "", false).text("mfa-email-subject")
+    );
+    assert_eq!(
+        older_subject,
+        Page::new(Language::En, "", false).text("mfa-email-subject")
+    );
+    let newer = newer_body.lines().last().ok_or("email code")?;
+    let older = older_body.lines().last().ok_or("email code")?;
+    assert_ne!(newer, older);
+    let answer = |code: &str| {
+        post("/en/mfa/challenge", cookie, &csrf)
+            .body(axum::body::Body::from(format!("code={code}")))
+    };
+    let bad = app.clone().oneshot(answer("bad")?).await?;
+    assert_eq!(bad.headers()[header::LOCATION], "/en/mfa/challenge");
+    let accepted = app.clone().oneshot(answer(older)?).await?;
+    assert_eq!(accepted.headers()[header::LOCATION], "/en/");
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM web_sessions WHERE account_id=$1 AND data ? 'mfa_grant')",
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await?
+    );
+    assert_eq!(sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM account_mfa_tokens WHERE account_id=$1 AND purpose IN ('challenge','email')",
+    ).bind(id).fetch_one(&db.pool).await?, 0);
+    for code in [newer, older] {
+        let replay = app.clone().oneshot(answer(code)?).await?;
+        assert_eq!(replay.status(), StatusCode::FORBIDDEN);
     }
     db.close().await
 }

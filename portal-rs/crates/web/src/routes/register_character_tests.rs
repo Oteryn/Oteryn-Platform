@@ -2,6 +2,7 @@ use super::*;
 use crate::auth_test_database::Database;
 use axum::{body::Body, http::Request};
 use oteryn_characters::create_web::Settings;
+use oteryn_identity::verify;
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
@@ -43,6 +44,16 @@ async fn submit_form(
     address: &str,
     character: &str,
 ) -> Result<StatusCode, Box<dyn std::error::Error>> {
+    submit_form_with_password(app, pool, address, character, "long-test-password99").await
+}
+
+async fn submit_form_with_password(
+    app: &Router,
+    pool: &sqlx::PgPool,
+    address: &str,
+    character: &str,
+    password: &str,
+) -> Result<StatusCode, Box<dyn std::error::Error>> {
     let raw = oteryn_identity::AccountId::now_v7()
         .simple()
         .to_string()
@@ -63,7 +74,7 @@ async fn submit_form(
         .oneshot(Request::post("/en/register")
             .header("cookie", format!("{}={raw}", crate::session::COOKIE_NAME))
             .header("content-type", "application/x-www-form-urlencoded")
-            .body(Body::from(format!("_csrf={csrf}&work_token={token}&work_nonce={nonce}&email={address}%40example.test&password=long-test-password99&password_confirmation=long-test-password99&terms={VERSION}&privacy={VERSION}{character}")))?)
+            .body(Body::from(format!("_csrf={csrf}&work_token={token}&work_nonce={nonce}&email={address}%40example.test&password={password}&password_confirmation={password}&terms={VERSION}&privacy={VERSION}{character}")))?)
         .await?;
     if response.status() == StatusCode::SEE_OTHER {
         assert_eq!(response.headers()["location"], "/en/register/check-inbox");
@@ -326,6 +337,143 @@ async fn character_signup_skips_closed_recipient() -> Result<(), Box<dyn std::er
             .fetch_one(&db.pool)
             .await?,
         0
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn ordinary_signup_activates_only_mailbox_password() -> Result<(), Box<dyn std::error::Error>>
+{
+    mailbox_activation(false, "en").await
+}
+
+#[tokio::test]
+async fn character_signup_activates_only_mailbox_password() -> Result<(), Box<dyn std::error::Error>>
+{
+    mailbox_activation(true, "pl").await
+}
+
+async fn mailbox_activation(
+    character_enabled: bool,
+    lang: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (db, app) = setup(Settings {
+        enabled: character_enabled,
+        commands: oteryn_characters::commands::Settings {
+            enabled: character_enabled,
+            create_enabled: character_enabled,
+            source_authority: "oteryn:character-authority:primary".into(),
+            ..Default::default()
+        },
+    })
+    .await?;
+    let character = if character_enabled { CHARACTER } else { "" };
+    let owner_password = "mailbox-owner-password";
+    let prefix = oteryn_identity::breach::sha1_hex(owner_password);
+    sqlx::query("INSERT INTO registration_password_ranges(prefix,suffixes,expires_at,complete,complete_xact)
+                 VALUES($1,ARRAY[]::text[],now()+interval '1 hour',true,pg_current_xact_id())")
+        .bind(&prefix[..5]).execute(&db.pool).await?;
+    assert_eq!(
+        submit_form(&app, &db.pool, "duplicate", character).await?,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        submit_form_with_password(&app, &db.pool, "duplicate", character, owner_password).await?,
+        StatusCode::SEE_OTHER,
+    );
+    let (id, raw): (oteryn_identity::AccountId, String) = sqlx::query_as(
+        "SELECT a.id,o.payload->>'token' FROM accounts a JOIN outbox o ON o.payload->>'account_id'=a.id::text
+         WHERE a.email='duplicate@example.test' AND o.kind='email.verify'",
+    ).fetch_one(&db.pool).await?;
+    let url = format!("/{lang}/verify-email?token={raw}");
+    let page = app
+        .clone()
+        .oneshot(Request::get(&url).body(Body::empty())?)
+        .await?;
+    assert_eq!(page.status(), StatusCode::OK);
+    let cookie = page.headers()["set-cookie"]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("cookie")?
+        .to_owned();
+    let html = String::from_utf8(
+        axum::body::to_bytes(page.into_body(), 65536)
+            .await?
+            .to_vec(),
+    )?;
+    let csrf = html
+        .split_once("name=\"_csrf\" value=\"")
+        .and_then(|(_, tail)| tail.split_once('"'))
+        .ok_or("csrf")?
+        .0;
+    let verify =
+        |csrf: &str, password: &str, confirmation: &str| -> Result<_, Box<dyn std::error::Error>> {
+            Ok(Request::post(&url)
+                .header("cookie", &cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(serde_urlencoded::to_string([
+                    ("_csrf", csrf),
+                    ("password", password),
+                    ("password_confirmation", confirmation),
+                ])?))?)
+        };
+    let response = app
+        .clone()
+        .oneshot(verify("", owner_password, owner_password)?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    for (password, confirmation) in [("", ""), (owner_password, "mismatched-password")] {
+        let response = app
+            .clone()
+            .oneshot(verify(csrf, password, confirmation)?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(verify::available(&db.pool, &raw).await?);
+    }
+    assert!(html.contains(if lang == "en" {
+        "Choose the password you will use to sign in."
+    } else {
+        "Ustaw hasło, którego będziesz używać do logowania."
+    }));
+    // The password write and token use share a transaction.
+    sqlx::query("ALTER TABLE accounts ADD CONSTRAINT reject_activation CHECK (status <> 'active') NOT VALID")
+        .execute(&db.pool).await?;
+    let response = app
+        .clone()
+        .oneshot(verify(csrf, owner_password, owner_password)?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(verify::available(&db.pool, &raw).await?);
+    sqlx::query("ALTER TABLE accounts DROP CONSTRAINT reject_activation")
+        .execute(&db.pool)
+        .await?;
+    let response = app
+        .clone()
+        .oneshot(verify(csrf, owner_password, owner_password)?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!verify::available(&db.pool, &raw).await?);
+
+    for (password, expected) in [("long-test-password99", None), (owner_password, Some(id))] {
+        assert_eq!(
+            oteryn_identity::login::authenticate(
+                &db.pool,
+                oteryn_identity::login::Credentials {
+                    email: "duplicate@example.test".into(),
+                    password: password.into(),
+                }
+            )
+            .await?,
+            expected,
+        );
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM character_commands WHERE account_id=$1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await?,
+        i64::from(character_enabled),
     );
     db.close().await
 }

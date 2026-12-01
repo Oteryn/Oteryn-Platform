@@ -14,6 +14,8 @@ use oteryn_identity::{
 use sha1::{Digest, Sha1};
 use sqlx::{PgPool, Postgres, Transaction};
 use tower::ServiceExt;
+const ACTIVATION: &str =
+    "password=registration+test+password&password_confirmation=registration+test+password";
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 struct Database {
     pool: PgPool,
@@ -510,7 +512,7 @@ async fn valid_verification_activates_account_and_used_token_is_generic_error() 
             Request::post(format!("/en/verify-email?token={raw}"))
                 .header(header::COOKIE, cookie)
                 .header("content-type", "application/x-www-form-urlencoded")
-                .body(Body::from(format!("_csrf={csrf}")))?,
+                .body(Body::from(format!("_csrf={csrf}&{ACTIVATION}")))?,
         )
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
@@ -542,7 +544,16 @@ async fn expired_unknown_and_malformed_tokens_have_identical_error() -> Result {
         .execute(&db.pool)
         .await?;
     for raw in [raw, "f".repeat(64), "bad".into()] {
-        assert!(verify::consume(&db.pool, &raw).await?.is_none());
+        assert!(
+            verify::consume(
+                &db.pool,
+                &raw,
+                input().password,
+                &input().password_confirmation
+            )
+            .await?
+            .is_none()
+        );
         let response = db
             .app()
             .oneshot(Request::get(format!("/pl/verify-email?token={raw}")).body(Body::empty())?)
@@ -607,10 +618,28 @@ async fn resend_replaces_expired_token_and_requires_anonymous_csrf() -> Result {
         )
         .await?;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
-    assert!(verify::consume(&db.pool, &old).await?.is_none());
+    assert!(
+        verify::consume(
+            &db.pool,
+            &old,
+            input().password,
+            &input().password_confirmation
+        )
+        .await?
+        .is_none()
+    );
     let new = token(&db).await?;
     assert_ne!(old, new);
-    assert_eq!(verify::consume(&db.pool, &new).await?, Some(id));
+    assert_eq!(
+        verify::consume(
+            &db.pool,
+            &new,
+            input().password,
+            &input().password_confirmation
+        )
+        .await?,
+        Some(id)
+    );
     db.close().await
 }
 #[tokio::test]
@@ -620,9 +649,20 @@ async fn concurrent_verification_consumes_token_once() -> Result {
     };
     create(&db).await?;
     let raw = token(&db).await?;
+    let activation_password = input().password;
     let (a, b) = tokio::join!(
-        verify::consume(&db.pool, &raw),
-        verify::consume(&db.pool, &raw)
+        verify::consume(
+            &db.pool,
+            &raw,
+            activation_password.clone(),
+            &activation_password
+        ),
+        verify::consume(
+            &db.pool,
+            &raw,
+            activation_password.clone(),
+            &activation_password
+        )
     );
     assert_ne!(a?, b?);
     db.close().await
@@ -705,7 +745,8 @@ async fn verification_keeps_pending_referral_code_in_fresh_session() -> Result {
             Request::post(format!("/en/verify-email?token={raw}"))
                 .header("x-csrf-token", &registration_csrf)
                 .header(header::COOKIE, cookie)
-                .body(Body::empty())?,
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(ACTIVATION))?,
         )
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
@@ -738,7 +779,8 @@ async fn verification_from_registration_session_rotates_revoked_session() -> Res
             Request::post(format!("/en/verify-email?token={raw}"))
                 .header("x-csrf-token", &registration_csrf)
                 .header(header::COOKIE, cookie)
-                .body(Body::empty())?,
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(ACTIVATION))?,
         )
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
@@ -806,7 +848,13 @@ async fn resend_queues_existing_unexpired_link() -> Result {
     assert_eq!(count, 2, "both deliveries must carry the existing link");
     assert!(!verify::resend(&db.pool, id).await?);
     assert_eq!(
-        verify::consume(&db.pool, &token(&db).await?).await?,
+        verify::consume(
+            &db.pool,
+            &token(&db).await?,
+            input().password,
+            &input().password_confirmation
+        )
+        .await?,
         Some(id)
     );
     db.close().await
@@ -1143,8 +1191,26 @@ async fn resend_queues_fresh_link_when_existing_link_is_near_expiry() -> Result 
     assert!(verify::available(&db.pool, &original).await?);
     assert!(verify::available(&db.pool, &replacement).await?);
     assert!(!verify::resend(&db.pool, id).await?);
-    assert_eq!(verify::consume(&db.pool, &replacement).await?, Some(id));
-    assert_eq!(verify::consume(&db.pool, &original).await?, None);
+    assert_eq!(
+        verify::consume(
+            &db.pool,
+            &replacement,
+            input().password,
+            &input().password_confirmation
+        )
+        .await?,
+        Some(id)
+    );
+    assert_eq!(
+        verify::consume(
+            &db.pool,
+            &original,
+            input().password,
+            &input().password_confirmation
+        )
+        .await?,
+        None
+    );
     db.close().await
 }
 

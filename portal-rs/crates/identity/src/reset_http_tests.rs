@@ -447,6 +447,8 @@ async fn r9_bare_forgot_password_redirects() -> Result<(), Box<dyn std::error::E
 async fn browser_backup_key_reissue() -> TestResult {
     for case in [
         "success",
+        "fresh_request",
+        "alternate_proof",
         "primary",
         "removed-before-issue",
         "removed",
@@ -456,7 +458,7 @@ async fn browser_backup_key_reissue() -> TestResult {
         let Some(db) = db::Database::open().await? else {
             return Ok(());
         };
-        let key = DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?;
+        let mut key = DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?;
         let password = "original password";
         let hash = oteryn_identity::password::hash(password)?;
         let id: uuid::Uuid = sqlx::query_scalar(
@@ -483,10 +485,24 @@ async fn browser_backup_key_reissue() -> TestResult {
             "backup@example.test"
         };
         reset::request(&db.pool, email, &key).await?;
-        let payload: serde_json::Value =
-            sqlx::query_scalar("SELECT payload FROM outbox WHERE kind='email.password-reset'")
-                .fetch_one(&db.pool)
+        if case == "alternate_proof" {
+            sqlx::query(
+                "UPDATE outbox SET state='dead',attempts=max_attempts,last_error='invalid reset ciphertext'
+                 WHERE kind='email.password-reset'",
+            )
+            .execute(&db.pool)
+            .await?;
+            key = DeliveryKey::parse(&"22".repeat(32)).ok_or("replacement delivery key")?;
+            ForgotBrowser::localized(&db.pool, key.clone(), "pl")
+                .await?
+                .request(email)
                 .await?;
+        }
+        let payload: serde_json::Value = sqlx::query_scalar(
+            "SELECT payload FROM outbox WHERE kind='email.password-reset' AND state='pending'",
+        )
+        .fetch_one(&db.pool)
+        .await?;
         let token = key
             .open(&serde_json::from_value::<Vec<u8>>(
                 payload["ciphertext"].clone(),
@@ -494,7 +510,7 @@ async fn browser_backup_key_reissue() -> TestResult {
             .ok_or("recovery email token")?;
         let app = router(
             db.pool.clone(),
-            key,
+            key.clone(),
             SessionLayer::new(db.pool.clone()),
             Enabled(case != "disabled"),
         )
@@ -584,7 +600,19 @@ async fn browser_backup_key_reissue() -> TestResult {
                 ("grant", grant),
                 ("recovery_key", raw),
             ])?;
-            let replaced = case == "success";
+            if case == "fresh_request" {
+                sqlx::query("UPDATE account_password_resets SET created_at=clock_timestamp()-interval '61 seconds'
+                             WHERE account_id=$1")
+                    .bind(id).execute(&db.pool).await?;
+                let requester = ForgotBrowser::open(&db.pool, key.clone()).await?;
+                requester.request("primary@example.test").await?;
+                requester.request("backup@example.test").await?;
+                let proofs: Vec<bool> = sqlx::query_scalar(
+                    "SELECT backup_verified_at IS NOT NULL FROM account_password_resets WHERE account_id=$1 AND used_at IS NULL",
+                ).bind(id).fetch_all(&db.pool).await?;
+                assert_eq!(proofs, [false]);
+            }
+            let replaced = matches!(case, "success" | "fresh_request" | "alternate_proof");
             if replaced {
                 let (other_cookie, other_html) =
                     reissue_browser(&app, "/en/forgot-password").await?;
@@ -695,12 +723,21 @@ pub(crate) struct ForgotBrowser {
     app: Router,
     cookie: String,
     csrf: String,
+    lang: &'static str,
 }
 
 impl ForgotBrowser {
     pub(crate) async fn open(
         pool: &PgPool,
         key: DeliveryKey,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::localized(pool, key, "en").await
+    }
+
+    pub(crate) async fn localized(
+        pool: &PgPool,
+        key: DeliveryKey,
+        lang: &'static str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let app = router(
             pool.clone(),
@@ -711,29 +748,34 @@ impl ForgotBrowser {
         .layer(Extension(ConnectInfo(
             "127.0.0.2:2345".parse::<SocketAddr>()?,
         )));
-        let (cookie, html) = reissue_browser(&app, "/en/forgot-password").await?;
+        let (cookie, html) = reissue_browser(&app, &format!("/{lang}/forgot-password")).await?;
         let csrf = reissue_field(&html, "_csrf")?.to_owned();
-        Ok(Self { app, cookie, csrf })
+        Ok(Self {
+            app,
+            cookie,
+            csrf,
+            lang,
+        })
     }
 
     pub(crate) async fn request(&self, email: &str) -> TestResult {
+        let path = format!("/{}/forgot-password", self.lang);
         let response = self
             .app
             .clone()
             .oneshot(post(
-                "/en/forgot-password",
+                &path,
                 &self.cookie,
-                format!("_csrf={}&email={}", self.csrf, email.replace('@', "%40")),
+                serde_urlencoded::to_string([("_csrf", self.csrf.as_str()), ("email", email)])?,
             ))
             .await?;
         assert_eq!(response.status(), StatusCode::FOUND);
-        assert_eq!(response.headers()["location"], "/en/forgot-password");
+        assert_eq!(response.headers()["location"], path);
         let response = self
             .app
             .clone()
             .oneshot(
-                axum::http::Request::builder()
-                    .uri("/en/forgot-password")
+                axum::http::Request::get(path)
                     .header("cookie", &self.cookie)
                     .body(axum::body::Body::empty())?,
             )
@@ -744,11 +786,58 @@ impl ForgotBrowser {
                 .await?
                 .to_vec(),
         )?;
-        assert!(html.contains(
-            "<p role=\"status\">If an account exists for that email, a password reset link has been sent.</p>"
-        ));
+        assert!(html.contains(&format!(
+            "<p role=\"status\">{}</p>",
+            text(
+                if self.lang == "pl" {
+                    Language::Pl
+                } else {
+                    Language::En
+                },
+                "reset-notice",
+            )
+        )));
         Ok(())
     }
+
+    pub(crate) async fn complete(&self, email: &str, token: &str, success: bool) -> TestResult {
+        let path = format!("/{}/reset-password/{token}", self.lang);
+        let (cookie, html) = reissue_browser(&self.app, &path).await?;
+        let response = self
+            .app
+            .clone()
+            .oneshot(post(
+                &format!("/{}/reset-password", self.lang),
+                &cookie,
+                serde_urlencoded::to_string([
+                    ("_csrf", reissue_field(&html, "_csrf")?),
+                    ("email", email),
+                    ("token", token),
+                    ("password", RETRY_PASSWORD),
+                    ("password_confirmation", RETRY_PASSWORD),
+                ])?,
+            ))
+            .await?;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(
+            response.headers()["location"],
+            if success {
+                format!("/{}/login", self.lang)
+            } else {
+                path
+            }
+        );
+        Ok(())
+    }
+}
+
+pub(crate) const RETRY_PASSWORD: &str = "a long replacement password";
+
+pub(crate) async fn allow_reset_password(pool: &PgPool) -> Result<(), sqlx::Error> {
+    let digest = oteryn_identity::breach::sha1_hex(RETRY_PASSWORD);
+    sqlx::query("INSERT INTO registration_password_ranges(prefix,suffixes,expires_at,complete,complete_xact) VALUES($1,ARRAY[]::text[],now()+interval '1 hour',true,pg_current_xact_id())")
+        .bind(&digest[..5]).execute(pool).await?;
+    Ok(())
 }
 
 pub(crate) const RESET_PRIMARY: &str = "resend@example.test";
@@ -792,10 +881,8 @@ pub(crate) async fn assert_replacement_is_single_use(
         .await?;
     assert_eq!(stored, recipient);
 
-    let password = "a long replacement password";
-    let digest = oteryn_identity::breach::sha1_hex(password);
-    sqlx::query("INSERT INTO registration_password_ranges(prefix,suffixes,expires_at,complete,complete_xact) VALUES($1,ARRAY[]::text[],now()+interval '1 hour',true,pg_current_xact_id())")
-        .bind(&digest[..5]).execute(pool).await?;
+    let password = RETRY_PASSWORD;
+    allow_reset_password(pool).await?;
     for (email, token, expected) in [
         (RESET_PRIMARY, original, reset::Completion::Refused),
         (recipient, &tokens[1], reset::Completion::Completed),
@@ -847,32 +934,170 @@ async fn forgot_password_replaces_unclaimed_link_after_cooldown() -> TestResult 
 }
 
 #[tokio::test]
-async fn forgot_password_replaces_primary_link_through_verified_backup() -> TestResult {
+async fn forgot_password_delivers_both_channels_without_replacing_primary() -> TestResult {
+    for (lang, state) in [("en", "running"), ("pl", "done"), ("en", "pending")] {
+        let db = db::Database::open().await?.ok_or("PostgreSQL required")?;
+        let id = resend_account(&db.pool).await?;
+        let backup = "backup@example.test";
+        sqlx::query("INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,$2,clock_timestamp()+interval '1 hour')")
+            .bind(id).bind(backup).execute(&db.pool).await?;
+        let key = DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?;
+        let browser = ForgotBrowser::localized(&db.pool, key.clone(), lang).await?;
+        browser.request(RESET_PRIMARY).await?;
+        let primary = queued_reset_tokens(&db.pool, &key)
+            .await?
+            .pop()
+            .ok_or("primary proof")?;
+        let primary_job: uuid::Uuid =
+            sqlx::query_scalar("SELECT id FROM outbox WHERE kind='email.password-reset'")
+                .fetch_one(&db.pool)
+                .await?;
+        if state != "pending" {
+            let claim = oteryn_db::outbox::claim(&db.pool, 1, 60)
+                .await?
+                .pop()
+                .ok_or("primary claim")?;
+            assert_eq!(claim.id, primary_job);
+            if state == "done" {
+                assert!(oteryn_db::outbox::finish(&db.pool, &claim, None, false).await?);
+            }
+        }
+        browser.request(backup).await?;
+        assert_eq!(
+            queued_reset_tokens(&db.pool, &key).await?,
+            std::slice::from_ref(&primary)
+        );
+        sqlx::query(
+            "UPDATE account_backup_emails SET verified_at=clock_timestamp() WHERE account_id=$1",
+        )
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
+        browser.request(backup).await?;
+        browser.request(RESET_PRIMARY).await?;
+        let tokens = queued_reset_tokens(&db.pool, &key).await?;
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(tokens[0], primary);
+        assert_ne!(tokens[1], primary);
+        assert_eq!(
+            sqlx::query_as::<_, (String, i32)>("SELECT state,attempts FROM outbox WHERE id=$1")
+                .bind(primary_job)
+                .fetch_one(&db.pool)
+                .await?,
+            (state.into(), i32::from(state != "pending")),
+        );
+        let recipients: Vec<String> = sqlx::query_scalar(
+            "SELECT recipient FROM admin_mail_outbox WHERE kind='email.password-reset' ORDER BY created_at,id",
+        ).fetch_all(&db.pool).await?;
+        assert_eq!(recipients, [RESET_PRIMARY, backup]);
+        allow_reset_password(&db.pool).await?;
+        browser.complete(backup, &primary, false).await?;
+        browser.complete(backup, &tokens[1], true).await?;
+        browser.complete(backup, &tokens[1], false).await?;
+        browser.complete(RESET_PRIMARY, &primary, false).await?;
+        assert_eq!(sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM account_password_resets WHERE account_id=$1 AND used_at IS NOT NULL",
+        ).bind(id).fetch_one(&db.pool).await?, 2);
+        db.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn primary_reset_can_issue_while_backup_proof_is_unusable() -> TestResult {
     let db = db::Database::open().await?.ok_or("PostgreSQL required")?;
     let id = resend_account(&db.pool).await?;
     let backup = "backup@example.test";
-    sqlx::query("INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,$2,clock_timestamp()+interval '1 hour')")
+    sqlx::query("INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,$2,clock_timestamp())")
         .bind(id).bind(backup).execute(&db.pool).await?;
     let key = DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?;
     let browser = ForgotBrowser::open(&db.pool, key.clone()).await?;
-    browser.request(RESET_PRIMARY).await?;
+    browser.request(backup).await?;
     let original = queued_reset_tokens(&db.pool, &key)
         .await?
         .pop()
-        .ok_or("missing reset")?;
-    browser.request(backup).await?;
-    assert_eq!(
-        queued_reset_tokens(&db.pool, &key).await?,
-        std::slice::from_ref(&original)
-    );
-    sqlx::query(
-        "UPDATE account_backup_emails SET verified_at=clock_timestamp() WHERE account_id=$1",
-    )
-    .bind(id)
-    .execute(&db.pool)
-    .await?;
-    browser.request(backup).await?;
+        .ok_or("backup proof")?;
+    sqlx::query("DELETE FROM account_backup_emails WHERE account_id=$1")
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
     browser.request(RESET_PRIMARY).await?;
-    assert_replacement_is_single_use(&db.pool, &key, &original, backup).await?;
+    let tokens = queued_reset_tokens(&db.pool, &key).await?;
+    assert_eq!(tokens.len(), 2);
+    allow_reset_password(&db.pool).await?;
+    browser.complete(backup, &original, false).await?;
+    browser.complete(RESET_PRIMARY, &original, false).await?;
+    browser.complete(RESET_PRIMARY, &tokens[1], true).await?;
+    browser.complete(RESET_PRIMARY, &tokens[1], false).await?;
     db.close().await
+}
+
+#[test]
+fn disabled_recovery_and_mfa_routes_leave_login_available() -> TestResult {
+    const CHILD: &str = "HV80_IDENTITY_FLAGS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "reset_http::tests::disabled_recovery_and_mfa_routes_leave_login_available",
+            ])
+            .env(CHILD, "true")
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("OTERYN_ACCOUNT_PASSWORD_RESET", "false")
+            .env("OTERYN_ACCOUNT_RECOVERY_KEYS", "false")
+            .env("OTERYN_ACCOUNT_MFA", "false")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let db = db::Database::open().await?.ok_or("PostgreSQL required")?;
+            let app = crate::login_http::configured_router(db.pool.clone())
+                .merge(configured_router(db.pool.clone()));
+            let app = crate::mfa_http::configured(app, db.pool.clone())?;
+            for locale in ["pl", "en"] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        axum::http::Request::get(format!("/{locale}/login"))
+                            .body(axum::body::Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(response.status(), StatusCode::OK);
+                let html = String::from_utf8(
+                    axum::body::to_bytes(response.into_body(), 65536)
+                        .await?
+                        .to_vec(),
+                )?;
+                for path in [
+                    "forgot-password",
+                    "reset-password",
+                    "mfa/email",
+                    "mfa/challenge",
+                ] {
+                    assert!(!html.contains(&format!("/{locale}/{path}")));
+                    let response = app
+                        .clone()
+                        .oneshot(
+                            axum::http::Request::get(format!("/{locale}/{path}"))
+                                .body(axum::body::Body::empty())?,
+                        )
+                        .await?;
+                    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+                    let response = app
+                        .clone()
+                        .oneshot(
+                            axum::http::Request::post(format!("/{locale}/{path}"))
+                                .body(axum::body::Body::empty())?,
+                        )
+                        .await?;
+                    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+                }
+            }
+            db.close().await
+        })
 }

@@ -103,8 +103,28 @@ impl Mailer {
             .key
             .open(&payload.ciphertext)
             .ok_or("invalid reset ciphertext")?;
-        let account:Option<(String,String)>=sqlx::query_as("SELECT coalesce(r.recovery_email,a.email),a.locale FROM accounts a JOIN account_password_resets r ON r.account_id=a.id WHERE a.id=$1 AND a.status IN ('active','pending_verification') AND r.token_hash=$2 AND r.used_at IS NULL AND r.expires_at>clock_timestamp() AND (r.backup_verified_at IS NULL OR EXISTS(SELECT 1 FROM account_backup_emails b WHERE b.account_id=a.id AND lower(b.email)=r.recovery_email AND b.verified_at=r.backup_verified_at))")
-        .bind(payload.account_id).bind(token_hash(&token)).fetch_optional(&self.pool).await.map_err(|_|"reset delivery unavailable")?;
+        let account: Option<(String, String)> = sqlx::query_as(
+            "WITH recipient AS (
+                SELECT a.id,coalesce(r.recovery_email,lower(a.email)) AS email,a.locale
+                FROM accounts a JOIN account_password_resets r ON r.account_id=a.id
+                WHERE a.id=$1 AND a.status IN ('active','pending_verification')
+                  AND ($2=r.token_hash OR $2=r.redelivery_token_hash) AND r.used_at IS NULL AND r.expires_at>clock_timestamp()
+                  AND CASE WHEN r.is_backup THEN lower(a.email)<>r.recovery_email AND EXISTS(
+                      SELECT FROM account_backup_emails b WHERE b.account_id=a.id
+                        AND lower(b.email)=r.recovery_email AND b.verified_at=r.backup_verified_at
+                        AND b.verified_at<=clock_timestamp()
+                  ) ELSE r.recovery_email IS NULL OR lower(a.email)=r.recovery_email END
+             )
+             SELECT email,locale FROM recipient r
+             WHERE NOT EXISTS(SELECT FROM accounts a WHERE a.id<>r.id AND lower(a.email)=r.email)
+               AND NOT EXISTS(SELECT FROM account_backup_emails b WHERE b.account_id<>r.id
+                    AND lower(b.email)=r.email AND b.verified_at<=clock_timestamp())",
+        )
+        .bind(payload.account_id)
+        .bind(token_hash(&token))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| "reset delivery unavailable")?;
         let Some((email, locale)) = account else {
             return Ok(None);
         };

@@ -6,7 +6,7 @@ use crate::{
 };
 use askama::Template;
 use axum::{
-    Extension, Router,
+    Extension, Form, Router,
     extract::State,
     http::StatusCode,
     response::{IntoResponse, Redirect, Response},
@@ -15,6 +15,7 @@ use axum::{
 use oteryn_identity::{
     AccountId,
     accounts::{address_available, claim_lock, normalize_email},
+    breach::BreachError,
     consents::FeatureFlags,
     login::{RETURN_KEY, authorize_return},
     password, reset, verify,
@@ -104,6 +105,15 @@ pub(crate) async fn message(
 {% block content %}<h1>{{ title }}</h1>
 <form method="post" action="/{{ lang }}/verify-email?token={{ token }}">
 <input type="hidden" name="_csrf" value="{{ csrf }}">
+{% if signup %}<p>{{ self.text("verify-set-password") }}</p>{% endif %}
+{% if let Some(key) = error %}<p role="alert">{{ self.text(key) }}</p>{% endif %}
+{% if signup %}
+<label>{{ self.text("register-password") }} <input type="password" name="password" autocomplete="new-password" required minlength="10" maxlength="256"></label>
+<p>{{ self.text("register-password-hint") }}</p>
+<label>{{ self.text("register-confirm") }} <input type="password" name="password_confirmation" autocomplete="new-password" required minlength="10" maxlength="256"></label>
+{% else %}
+<label>{{ self.text("verify-current-password") }} <input type="password" name="password" autocomplete="current-password" required maxlength="1024"></label>
+{% endif %}
 <button type="submit">{{ confirm }}</button></form>{% endblock %}"#
 )]
 struct Confirmation<'a> {
@@ -113,6 +123,8 @@ struct Confirmation<'a> {
     confirm: &'static str,
     token: &'a str,
     csrf: String,
+    error: Option<&'static str>,
+    signup: bool,
 }
 
 impl Confirmation<'_> {
@@ -120,14 +132,53 @@ impl Confirmation<'_> {
         self.language.text(key)
     }
 }
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Activation {
+    password: String,
+    password_confirmation: String,
+}
+
+async fn confirmation(
+    language: Language,
+    session: &BrowserSession,
+    token: &str,
+    mode: verify::Mode,
+    error: Option<&'static str>,
+    status: StatusCode,
+) -> Result<Response, StatusCode> {
+    let mut response = crate::render(&Confirmation {
+        lang: language.code(),
+        language,
+        title: language.text("verify-title"),
+        confirm: match language {
+            Language::En => "Verify e-mail address",
+            Language::Pl => "Potwierdź adres e-mail",
+        },
+        token,
+        csrf: session
+            .csrf_token()
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        error,
+        signup: mode == verify::Mode::Signup,
+    });
+    *response.status_mut() = status;
+    Ok(response)
+}
+
 async fn verification(
     State(state): State<AppState>,
     Extension(limiter): Extension<crate::ratelimit::RateLimiter>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     Extension(query): Extension<Token>,
-    peer: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
-    (method, headers): (axum::http::Method, axum::http::HeaderMap),
+    (peer, method, headers): (
+        Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+        axum::http::Method,
+        axum::http::HeaderMap,
+    ),
+    form: Result<Form<Activation>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
     let Some(Extension(axum::extract::ConnectInfo(peer))) = peer else {
         return Ok(crate::ratelimit::Denial::Unavailable.response(language, false));
@@ -147,24 +198,11 @@ async fn verification(
     }
     let token = query.token.as_deref().unwrap_or_default();
     if method != axum::http::Method::POST {
-        if verify::available(&state.db, token)
+        if let Some(mode) = verify::mode(&state.db, token)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         {
-            return Ok(crate::render(&Confirmation {
-                lang: language.code(),
-                language,
-                title: language.text("verify-title"),
-                confirm: match language {
-                    Language::En => "Verify e-mail address",
-                    Language::Pl => "Potwierdź adres e-mail",
-                },
-                token,
-                csrf: session
-                    .csrf_token()
-                    .await
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-            }));
+            return confirmation(language, &session, token, mode, None, StatusCode::OK).await;
         }
         return message(
             language,
@@ -174,9 +212,40 @@ async fn verification(
         )
         .await;
     }
-    let valid = verify::consume(&state.db, token)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let Activation {
+        password,
+        password_confirmation,
+    } = form.map(|Form(input)| input).unwrap_or_default();
+    let valid = match verify::consume(&state.db, token, password, &password_confirmation).await {
+        Ok(valid) => valid,
+        Err(error) => {
+            let (key, status) = match error {
+                verify::Error::InvalidPassword => {
+                    ("verify-password-invalid", StatusCode::UNPROCESSABLE_ENTITY)
+                }
+                verify::Error::Breach(BreachError::Breached) => {
+                    ("verify-password-breached", StatusCode::UNPROCESSABLE_ENTITY)
+                }
+                verify::Error::Breach(BreachError::Unavailable) => (
+                    "verify-password-unavailable",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                ),
+                verify::Error::Backend(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+            };
+            if let Some(mode) = verify::mode(&state.db, token)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            {
+                let key = if mode == verify::Mode::StaffReverification {
+                    "verify-current-password-invalid"
+                } else {
+                    key
+                };
+                return confirmation(language, &session, token, mode, Some(key), status).await;
+            }
+            None
+        }
+    };
     if let Some(id) = valid {
         let referral = session
             .get(REFERRAL)

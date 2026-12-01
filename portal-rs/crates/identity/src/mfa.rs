@@ -558,21 +558,8 @@ impl Mfa {
         tx.commit().await?;
         Ok(Some((email, token)))
     }
-    /// Retire older codes for this challenge once the mail transport accepts
-    /// the replacement. Delayed acknowledgements leave newer codes alone.
-    pub async fn email_delivered(&self, challenge: &str, code: &str) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "DELETE FROM account_mfa_tokens old USING account_mfa_tokens sent
-             WHERE sent.token_hash=$1 AND sent.parent_hash=$2 AND sent.purpose='email'
-               AND old.account_id=sent.account_id AND old.parent_hash=sent.parent_hash
-               AND old.purpose='email' AND old.created_at<sent.created_at",
-        )
-        .bind(digest(code))
-        .bind(digest(challenge))
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
+    // Email codes coexist until the challenge is consumed. SMTP can accept
+    // concurrent sends in either order, independently of when they were issued.
     pub async fn complete(
         &self,
         challenge: &str,

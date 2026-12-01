@@ -809,6 +809,17 @@ async fn challenge(
     crate::login_http::record_failure(&context.mfa.pool()).await;
     refusal(language, &session, CHALLENGE_PATH).await
 }
+#[cfg(test)]
+type TestMailer = std::sync::Arc<
+    dyn Fn(
+            String,
+            String,
+            String,
+        ) -> futures_util::future::BoxFuture<'static, Result<(), StatusCode>>
+        + Send
+        + Sync,
+>;
+
 async fn email(
     State(context): State<Context>,
     supplied: Option<Extension<RateLimiter>>,
@@ -816,6 +827,7 @@ async fn email(
     Extension(session): Extension<BrowserSession>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
+    #[cfg(test)] test_mailer: Option<Extension<TestMailer>>,
 ) -> Result<Response, StatusCode> {
     if session.account_id().await.is_some() {
         return Ok(redirect(language, "/"));
@@ -860,21 +872,36 @@ async fn email(
         return Ok(*r);
     }
     // SMTP must be configured before creating a fallback code; no browser response contains it.
-    let host = std::env::var("OTERYN_SMTP_HOST").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let from = std::env::var("OTERYN_MAIL_FROM").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    #[cfg(test)]
+    let smtp = if test_mailer.is_some() {
+        Ok((String::new(), String::new()))
+    } else {
+        smtp_sender()
+    };
+    #[cfg(not(test))]
+    let smtp = smtp_sender();
+    let (host, from) = smtp?;
     let Some((to, code)) = context.mfa.email_code(&token).await.map_err(unavailable)? else {
         return Ok(redirect(language, "/login"));
     };
     let text = Page::new(language, "", false);
     let subject = text.text("mfa-email-subject");
     let body = format!("{}\n\n{code}", text.text("mfa-email-body"));
+    #[cfg(test)]
+    if let Some(Extension(deliver)) = test_mailer {
+        deliver(to, subject, body).await?;
+    } else {
+        send_email(&host, &from, &to, subject, body).await?;
+    }
+    #[cfg(not(test))]
     send_email(&host, &from, &to, subject, body).await?;
-    context
-        .mfa
-        .email_delivered(&token, &code)
-        .await
-        .map_err(unavailable)?;
     Ok(redirect(language, CHALLENGE_PATH))
+}
+
+fn smtp_sender() -> Result<(String, String), StatusCode> {
+    let host = std::env::var("OTERYN_SMTP_HOST").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let from = std::env::var("OTERYN_MAIL_FROM").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok((host, from))
 }
 
 pub(crate) async fn send_email(

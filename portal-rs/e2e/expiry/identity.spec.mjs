@@ -217,7 +217,7 @@ for (const expired of [false, true]) {
     expect(await state()).toEqual({ status: 'pending_verification', email_verified_at: null });
 
     if (!expired) {
-      const accepted = await formPost(page, form);
+      const accepted = await formPost(page, form, { password: pass, password_confirmation: pass });
       expect(accepted.status()).toBe(200);
       expect((await accepted.text()).includes(text(lang,
         'Your e-mail has been verified.', 'Twój adres e-mail został zweryfikowany.'))).toBe(true);
@@ -228,7 +228,7 @@ for (const expired of [false, true]) {
     }
 
     await move(after);
-    const refused = await formPost(page, form);
+    const refused = await formPost(page, form, { password: pass, password_confirmation: pass });
     expect(refused.status()).toBe(422);
     const refusedRead = await page.reload();
     expect(refusedRead.status()).toBe(422);

@@ -44,7 +44,9 @@ export async function verifyRegistration(page, lang, account) {
   await page.goto(link);
   await expect(page.locator('main form[action*="/verify-email"]')).toBeVisible();
   expect(await state()).toEqual([pending]);
-  await submit(page, 'main form[action*="/verify-email"]');
+  await submit(page, 'main form[action*="/verify-email"]', {
+    password: account.password, password_confirmation: account.password,
+  });
   await expect(page.locator('main')).toContainText(lang === 'pl'
     ? 'Twój adres e-mail został zweryfikowany.'
     : 'Your e-mail has been verified.');
