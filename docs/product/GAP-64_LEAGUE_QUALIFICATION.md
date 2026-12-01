@@ -20,6 +20,10 @@ rankings come from the independently verified Game guild-season family.
 ## Operator status
 
 Check the HTTP status of `/en/league` or `/pl/league` for end-to-end readiness.
+HTTP 200 confirms a verified live feed, including a fresh feed with no publications.
+HTTP 503 means live results are unavailable. In testing with
+`PORTAL_STAGING_SAMPLE_DATA=true`, the response can still show labeled sample
+standings with either status. Expect HTTP 404 when League is disabled.
 Use the league worker's `league.ingest` job status to confirm it is processing the
 feed. The following read-only query shows the consumer state in the Portal database.
 An absent row means the worker has not installed the feed state.

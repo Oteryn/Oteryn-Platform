@@ -72,6 +72,7 @@
     {% for row in seasons %}
     <article>
       <h3>{{ row.subject }}</h3>
+      {% if row.sample %}<p>{{ sample_standings }}</p>{% endif %}
       <p>{{ world }} {{ row.world }}</p>
       <p>{{ row.state }}</p>
       {% if !row.guilds.is_empty() %}

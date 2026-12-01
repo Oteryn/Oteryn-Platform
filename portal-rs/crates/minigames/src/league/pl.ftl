@@ -3,6 +3,7 @@ unavailable = Autorytatywne wyniki są obecnie niedostępne.
 pending = Za typy przyznawane są wyłącznie punkty widoczne w portalu.
 outcomes = Wydarzenia świata
 standings = Rankingi sezonowe gildii
+sample-standings = Przykładowy ranking
 world = Świat
 result = Wynik
 rank = Miejsce

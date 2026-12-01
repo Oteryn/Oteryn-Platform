@@ -1384,31 +1384,68 @@ async fn postgres_league_lock_contention_has_a_deadline_and_releases_pool() -> T
 }
 
 #[tokio::test]
-async fn postgres_league_empty_samples_preserve_stale_feed_unavailable() -> TestResult {
-    use axum::{body::Body, body::to_bytes, http::Request, http::StatusCode};
+async fn postgres_league_samples_preserve_authoritative_readiness() -> TestResult {
+    use axum::{
+        body::{Body, to_bytes},
+        extract::ConnectInfo,
+        http::{Request, StatusCode, header},
+    };
+    use std::net::SocketAddr;
     use tower::ServiceExt;
 
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let Some(db) = Db::new().await? else {
         return Ok(());
     };
-    let app = |complete, sample| {
-        web::public_router(
-            frozen_league(
-                db.pool.clone(),
-                Trusted {
-                    generation: 1,
-                    complete,
-                },
-            ),
-            || NOW as i64,
-            sample,
+    let web_pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(
+            db.pool
+                .connect_options()
+                .as_ref()
+                .clone()
+                .options([("search_path", format!("{},pg_catalog", db.schema))]),
         )
+        .await?;
+    let dir = tempfile::tempdir()?;
+    let c = real_config(dir.path());
+    write_recovery(&c, "1")?;
+    let app = |enabled, sample| {
+        crate::with_browser_deadlines(web::public_router(
+            League::new(
+                web_pool.clone(),
+                config::owner_flags(enabled),
+                runtime::GameAuthority::new(c.clone()),
+            ),
+            || time::OffsetDateTime::now_utc().unix_timestamp(),
+            sample,
+        ))
     };
-    let request = || Request::builder().uri("/en/league").body(Body::empty());
-    let fresh = app(NOW, true).oneshot(request()?).await?;
-    let stale = app(NOW - 30, true);
-    let empty = stale.clone().oneshot(request()?).await?;
+    let get = |app: axum::Router, lang: &str| {
+        let path = format!("/{lang}/league");
+        async move {
+            let request = Request::get(path)
+                .extension(ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 41000))))
+                .body(Body::empty())?;
+            let response = app.oneshot(request).await?;
+            let status = response.status();
+            if status != StatusCode::NOT_FOUND {
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            }
+            let body = to_bytes(response.into_body(), 64 * 1024).await?;
+            Ok::<_, Box<dyn std::error::Error>>((status, String::from_utf8(body.to_vec())?))
+        }
+    };
+    for lang in ["en", "pl"] {
+        assert_eq!(
+            get(app(true, true), lang).await?.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+    advance_watermarks(&db, &c, "3").await?;
+    for lang in ["en", "pl"] {
+        assert_eq!(get(app(true, true), lang).await?.0, StatusCode::OK);
+    }
 
     let schema::Snapshot::Season(mut season) =
         schema::Snapshot::decode(&wire("tied_guilds_frozen")?, true, NOW)?
@@ -1416,36 +1453,121 @@ async fn postgres_league_empty_samples_preserve_stale_feed_unavailable() -> Test
         return Err("missing frozen guild standings fixture".into());
     };
     season.source_authority = "staging-sample".into();
-    let wire = serde_json::to_vec(&season)?;
+    let sample_wire = serde_json::to_string(&season)?;
     sqlx::query(
         "INSERT INTO league_subjects
          (authority, family, world_id, subject_id, epoch, revision, recovery_generation,
           wire, content_hash, record_hash, final_state, finalized_at)
          VALUES ('staging-sample', 'guild_season', $1, $2, $3::numeric, $4::numeric,
-                 1, $5, $6, $7, true, $8)",
+                 1, convert_to($5::jsonb::text, 'UTF8'), $6, $7, true, $8)",
     )
     .bind(schema::id(&season.world_id)?)
     .bind(schema::id(&season.season_id)?)
     .bind(&season.projection_epoch)
     .bind(&season.projection_revision)
-    .bind(&wire)
-    .bind(schema::hash(&wire))
+    .bind(&sample_wire)
+    .bind(schema::hash(sample_wire.as_bytes()))
     .bind(schema::hash(&schema::Snapshot::Season(season).record()?))
-    .bind(NOW as i64)
+    .bind(runtime::now()?.saturating_sub(86400) as i64)
     .execute(&db.pool)
     .await?;
 
-    let populated = stale.oneshot(request()?).await?;
-    let disabled = app(NOW - 30, false).oneshot(request()?).await?;
-    db.close().await?;
+    let schema::Snapshot::Event(mut event) =
+        schema::Snapshot::decode(&wire("settlement")?, false, NOW)?
+    else {
+        return Err("missing settled event fixture".into());
+    };
+    event.source_observed_at = runtime::now()?.to_string();
+    let event = publication(&c, admission::EVENT, serde_json::to_vec(&event)?)?;
+    assert!(!enqueue_publication(&db, &c, &event).await?);
+    runtime::FeedJob {
+        pool: db.pool.clone(),
+    }
+    .run_config(c.clone())
+    .await?;
+    assert!(enqueue_publication(&db, &c, &event).await?);
+    advance_watermarks(&db, &c, "3").await?;
+    let restarted = app(true, true);
 
-    assert_eq!(fresh.status(), StatusCode::OK);
-    assert_eq!(empty.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(disabled.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(populated.status(), StatusCode::OK);
-    let body = to_bytes(populated.into_body(), 64 * 1024).await?;
-    assert!(std::str::from_utf8(&body)?.contains("Aldric Guild"));
-    Ok(())
+    let locales = [
+        (
+            "en",
+            "Authoritative results are currently unavailable.",
+            "Sample standings",
+        ),
+        (
+            "pl",
+            "Autorytatywne wyniki są obecnie niedostępne.",
+            "Przykładowy ranking",
+        ),
+    ];
+    for (lang, _, _) in locales {
+        let (status, body) = get(app(false, true), lang).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!body.contains("Aldric Guild"));
+    }
+
+    std::fs::remove_file(&c.recovery_file)?;
+    for (lang, unavailable, sample_label) in locales {
+        let (status, body) = get(restarted.clone(), lang).await?;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "missing witness ({lang})"
+        );
+        assert!(body.contains(unavailable));
+        assert!(body.contains(sample_label));
+        assert!(body.contains("Aldric Guild"));
+        assert!(!body.contains("data-event="));
+        assert!(!body.contains("<form"));
+    }
+    write_recovery(&c, "1")?;
+    for (lang, _, sample_label) in locales {
+        let (status, body) = get(restarted.clone(), lang).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("data-event="));
+        assert!(body.contains("Aldric Guild"));
+        assert!(body.contains(sample_label));
+        let (status, body) = get(app(true, false), lang).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("data-event="));
+        assert!(!body.contains("Aldric Guild"));
+    }
+
+    sqlx::query("UPDATE league_feed_state SET event_complete = 1 WHERE authority = $1")
+        .bind(&c.authority)
+        .execute(&db.pool)
+        .await?;
+    for (lang, unavailable, sample_label) in locales {
+        let (status, body) = get(restarted.clone(), lang).await?;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "expired watermark ({lang})"
+        );
+        assert!(body.contains(unavailable));
+        assert!(body.contains(sample_label));
+        assert!(body.contains("Aldric Guild"));
+        assert!(!body.contains("data-event="));
+        assert!(!body.contains("<form"));
+
+        let (status, body) = get(app(true, false), lang).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.contains(unavailable));
+        assert!(!body.contains("Aldric Guild"));
+    }
+    sqlx::query("DELETE FROM league_subjects WHERE authority = 'staging-sample'")
+        .execute(&db.pool)
+        .await?;
+    for (lang, unavailable, sample_label) in locales {
+        let (status, body) = get(restarted.clone(), lang).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.contains(unavailable));
+        assert!(!body.contains(sample_label));
+    }
+    assert_eq!(get(restarted, "de").await?.0, StatusCode::NOT_FOUND);
+    web_pool.close().await;
+    db.close().await
 }
 
 #[tokio::test]

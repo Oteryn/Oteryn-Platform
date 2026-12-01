@@ -33,6 +33,7 @@ struct Page {
     message: String,
     outcomes: String,
     standings: String,
+    sample_standings: String,
     world: String,
     result: String,
     rank: String,
@@ -69,6 +70,7 @@ struct PredictionForm {
     options: Vec<String>,
 }
 struct SeasonRow {
+    sample: bool,
     subject: String,
     world: String,
     state: String,
@@ -103,6 +105,7 @@ impl Page {
             message: text(lang, "unavailable"),
             outcomes: text(lang, "outcomes"),
             standings: text(lang, "standings"),
+            sample_standings: text(lang, "sample-standings"),
             world: text(lang, "world"),
             result: text(lang, "result"),
             rank: text(lang, "rank"),
@@ -136,20 +139,7 @@ impl Page {
                 schema::Snapshot::Event(s) => {
                     p.events.extend(Self::event(lang, &overview, s, signed_in));
                 }
-                schema::Snapshot::Season(s) => {
-                    for e in &s.season {
-                        p.seasons.push(SeasonRow {
-                            subject: s.season_id.clone(),
-                            world: s.world_id.clone(),
-                            state: text(lang, &e.state.to_lowercase()),
-                            guilds: if e.state == "VOID" {
-                                vec![]
-                            } else {
-                                e.standings.clone()
-                            },
-                        });
-                    }
-                }
+                schema::Snapshot::Season(s) => p.add_season(s, false),
             }
         }
         p.message = text(
@@ -161,6 +151,22 @@ impl Page {
             },
         );
         p
+    }
+
+    fn add_season(&mut self, season: &schema::SeasonSnapshot, sample: bool) {
+        for entry in &season.season {
+            self.seasons.push(SeasonRow {
+                sample,
+                subject: season.season_id.clone(),
+                world: season.world_id.clone(),
+                state: text(&self.lang, &entry.state.to_lowercase()),
+                guilds: if entry.state == "VOID" {
+                    vec![]
+                } else {
+                    entry.standings.clone()
+                },
+            });
+        }
     }
 
     fn event(
@@ -341,38 +347,28 @@ async fn page<A: Authority>(
         return Page::new(&lang, None, None).response(StatusCode::SERVICE_UNAVAILABLE);
     };
     let session = signed_in.map(|Extension(value)| value);
-    let mut overview = state
+    let overview = state
         .league
         .overview(session.as_ref().map(|s| s.account_id))
         .await;
-    if state.sample
-        && let Ok(samples) = read_samples(&state.league.pool, now).await
-        && !samples.is_empty()
-    {
-        match &mut overview {
-            Ok(overview) => overview.decisions.extend(samples),
-            Err(_) => {
-                overview = Ok(Overview {
-                    decisions: samples,
-                    active: Vec::new(),
-                    choices: Default::default(),
-                    eligible: false,
-                    now,
-                    generation: 0,
-                });
+    let (status, mut page) = match overview {
+        Ok(overview) => (StatusCode::OK, Page::new(&lang, Some(overview), session)),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Page::new(&lang, None, None),
+        ),
+    };
+    if state.sample {
+        if let Ok(samples) = read_samples(&state.league.pool, now).await {
+            for sample in &samples {
+                page.add_season(sample, true);
             }
         }
-    }
-    match overview {
-        Ok(overview) => {
-            let mut page = Page::new(&lang, Some(overview), session);
-            if state.sample {
-                page.title = text(&lang, "title");
-            }
-            page.response(StatusCode::OK)
+        if status == StatusCode::OK || !page.seasons.is_empty() {
+            page.title = text(&lang, "title");
         }
-        Err(_) => Page::new(&lang, None, None).response(StatusCode::SERVICE_UNAVAILABLE),
     }
+    page.response(status)
 }
 
 async fn submit<A: Authority>(
@@ -408,7 +404,7 @@ async fn submit<A: Authority>(
 }
 // Sample results do not attest to a live Game feed. They cannot use its
 // recovery witness or verified audit path.
-async fn read_samples(pool: &PgPool, now: u64) -> Result<Vec<schema::Snapshot>> {
+async fn read_samples(pool: &PgPool, now: u64) -> Result<Vec<schema::SeasonSnapshot>> {
     let rows: Vec<Vec<u8>> = tokio::time::timeout(
         Duration::from_secs(2),
         sqlx::query_scalar(
@@ -425,7 +421,10 @@ async fn read_samples(pool: &PgPool, now: u64) -> Result<Vec<schema::Snapshot>> 
             let season: schema::SeasonSnapshot =
                 serde_json::from_slice(&wire).map_err(|_| Error::Invalid)?;
             let canonical = serde_json::to_vec(&season).map_err(|_| Error::Invalid)?;
-            schema::Snapshot::decode(&canonical, true, now)
+            match schema::Snapshot::decode(&canonical, true, now)? {
+                schema::Snapshot::Season(season) => Ok(season),
+                schema::Snapshot::Event(_) => Err(Error::Invalid),
+            }
         })
         .collect()
 }
@@ -484,6 +483,22 @@ mod tests {
             .await?;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         Ok(())
+    }
+
+    #[test]
+    fn league_menu_link_follows_feature_flag_in_both_locales() {
+        let enabled = crate::league::config::enabled();
+        let mut navigation = oteryn_ui::Registry::default();
+        crate::navigation::register(&mut navigation);
+        for lang in ["en", "pl"] {
+            let chrome =
+                navigation.chrome(lang, &format!("/{lang}/"), oteryn_ui::Account::Anonymous);
+            let path = format!("/{lang}/league");
+            assert_eq!(
+                chrome.link("league").map(|link| link.url.as_str()),
+                enabled.then_some(path.as_str())
+            );
+        }
     }
 
     #[test]

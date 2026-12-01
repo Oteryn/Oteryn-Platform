@@ -3,6 +3,7 @@ unavailable = Authoritative results are currently unavailable.
 pending = Predictions award display points only.
 outcomes = World events
 standings = Guild season standings
+sample-standings = Sample standings
 world = World
 result = Result
 rank = Rank
