@@ -64,8 +64,15 @@ fn error_code(error: &Error) -> &'static str {
 }
 
 #[derive(Debug)]
+enum CommandAction {
+    Import,
+    Request,
+    Approve(Uuid),
+}
+
+#[derive(Debug)]
 pub struct Command {
-    action: Action,
+    action: CommandAction,
     value: String,
     actor: Uuid,
 }
@@ -77,8 +84,17 @@ fn parse_args(args: &[String]) -> Result<Command, &'static str> {
         return Err("Usage");
     }
     let action = match action.as_str() {
-        "import" => Action::Import,
-        "activate" => Action::Activate,
+        "import" => CommandAction::Import,
+        "activate" => CommandAction::Request,
+        "approve" => {
+            let request = value.parse::<Uuid>().map_err(|_| "InvalidRequest")?;
+            if request.get_version() != Some(uuid::Version::SortRand)
+                || request.get_variant() != uuid::Variant::RFC4122
+            {
+                return Err("InvalidRequest");
+            }
+            CommandAction::Approve(request)
+        }
         _ => return Err("Usage"),
     };
     let actor = actor.parse::<Uuid>().map_err(|_| "Denied")?;
@@ -95,20 +111,22 @@ fn parse_args(args: &[String]) -> Result<Command, &'static str> {
 pub async fn execute(pool: &PgPool, command: &Command) -> Result<String, &'static str> {
     let store = CatalogStore::new(pool.clone(), CatalogFlags { enabled: true }).with_audit_log();
     let revision = match command.action {
-        Action::Import => {
+        CommandAction::Import => {
             let raw = read_catalog(std::fs::File::open(&command.value).map_err(|_| "ReadFile")?)?;
             store
                 .import(&raw, command.actor, &Access)
                 .await
                 .map_err(|e| error_code(&e))?
         }
-        Action::Activate => {
-            store
-                .activate(&command.value, command.actor, &Access)
-                .await
-                .map_err(|e| error_code(&e))?;
-            command.value.clone()
-        }
+        CommandAction::Request => store
+            .request_activation(&command.value, command.actor, &Access)
+            .await
+            .map_err(|e| error_code(&e))?
+            .map_or_else(|| command.value.clone(), |request| request.to_string()),
+        CommandAction::Approve(request) => store
+            .approve_activation(request, command.actor, &Access)
+            .await
+            .map_err(|e| error_code(&e))?,
     };
     Ok(revision)
 }

@@ -247,7 +247,7 @@ impl Delivery {
             return Err(Error::Unavailable);
         }
         let stale: bool = sqlx::query_scalar(
-            "SELECT new_recovery_generation > $1::text::numeric OR COALESCE((SELECT max(new_recovery_generation)::numeric <> $1::text::numeric FROM character_restore_notices), false) FROM store_delivery_fence WHERE id=1",
+            "SELECT new_recovery_generation > $1::text::numeric OR COALESCE((SELECT max(new_recovery_generation)::numeric > $1::text::numeric FROM character_restore_notices), false) FROM store_delivery_fence WHERE id=1",
         )
         .bind(get(&v, "recovery_generation")?)
         .fetch_one(&mut *tx)
@@ -406,6 +406,39 @@ impl Delivery {
         sqlx::query("UPDATE store_delivery_fence SET new_recovery_generation=$1::text::numeric,updated_at=clock_timestamp() WHERE id=1")
             .bind(generation).execute(&mut **tx).await?;
         Ok(reopened)
+    }
+
+    /// Restore holds the exclusive reconciliation fence while checking pending work.
+    pub async fn outstanding_reachable_in(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        event: Uuid,
+    ) -> Result<bool, Error> {
+        self.check()?;
+
+        let world = self
+            .settings
+            .selected_v2()
+            .map(|c| c.delivery_world())
+            .transpose()?;
+        Ok(sqlx::query_scalar(
+            "SELECT NOT EXISTS (
+                 SELECT FROM store_reconcile_state r JOIN store_operations o USING(operation_id)
+                 WHERE r.restore_event_id=$1 AND r.resolved_receipt_id IS NULL
+                   AND (o.issuer_authority<>$2 OR NOT (
+                       o.wire_version=1 OR (o.wire_version=2 AND EXISTS (
+                           SELECT FROM store_fulfilment_units u
+                           JOIN store_order_lines l USING(line_id) JOIN store_orders s USING(order_id)
+                           WHERE u.entitlement_id=o.entitlement_id AND s.world_id=$3
+                       ))
+                   ))
+             )",
+        )
+        .bind(event)
+        .bind(ISSUER)
+        .bind(world)
+        .fetch_one(&mut **tx)
+        .await?)
     }
 }
 const ACCEPTED: &[u8] = br#"{"contract_version":1,"result":"accepted"}"#;

@@ -141,6 +141,15 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, R: AttemptHook>
             attempts,
         }
     }
+    pub fn can_issue(&self, kind: Kind) -> bool {
+        self.flags.enabled
+            && match kind {
+                Kind::Coins => self.wallet.is_enabled(),
+                Kind::PremiumDays => self.premium.enabled(),
+                Kind::ItemGrant => false,
+            }
+    }
+
     fn enabled(&self) -> Result<(), Error> {
         if self.flags.enabled {
             Ok(())
@@ -239,6 +248,10 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, R: AttemptHook>
                 batch_id,
                 codes: Vec::new(),
             });
+        }
+        // Replays above may read an existing batch without issuing new codes.
+        if batch.kind != Kind::ItemGrant && !self.can_issue(batch.kind) {
+            return Err(Error::Disabled);
         }
         // Preserve exact replays of batches issued before the denomination limit.
         if batch.kind == Kind::Coins && batch.amount > oteryn_wallet::MAX_BALANCE {

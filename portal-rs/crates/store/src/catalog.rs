@@ -64,6 +64,16 @@ pub struct Unit {
     pub grant_revision: String,
     pub quantity: u16,
 }
+impl Unit {
+    fn is_premium_time_v1(&self) -> bool {
+        self.unit_kind == "PREMIUM_TIME"
+            && self.product_id == "oteryn.premium_time"
+            && self.product_version == "1"
+            && self.grant_key == "premium_time"
+            && self.grant_revision == "1"
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Offer {
@@ -79,32 +89,18 @@ impl Offer {
     /// snapshot fence. Account-wide Premium stays with the buyer on handoff.
     /// Other revision tuples require affirmative delivery evidence.
     pub(crate) fn allows_pending_coins(&self) -> bool {
-        !self.units.is_empty()
-            && self.units.iter().all(|unit| {
-                matches!(
-                    (
-                        unit.unit_kind.as_str(),
-                        unit.product_id.as_str(),
-                        unit.product_version.as_str(),
-                        unit.grant_key.as_str(),
-                        unit.grant_revision.as_str(),
-                    ),
-                    (
-                        "PREMIUM_TIME",
-                        "oteryn.premium_time",
-                        "1",
-                        "premium_time",
-                        "1"
-                    )
-                )
-            })
+        !self.units.is_empty() && self.units.iter().all(Unit::is_premium_time_v1)
+    }
+
+    pub(crate) fn has_supported_grants(&self) -> bool {
+        self.units
+            .iter()
+            .all(|unit| unit.unit_kind != "PREMIUM_TIME" || unit.is_premium_time_v1())
     }
 
     /// Owner-approved rollout kinds; importing provenance never enables purchases.
     pub fn available(&self) -> bool {
-        self.purchasable
-            && self.currency == "COINS"
-            && self.units.iter().all(|u| u.unit_kind == "PREMIUM_TIME")
+        self.purchasable && self.currency == "COINS" && self.allows_pending_coins()
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -299,6 +295,15 @@ impl CatalogStore {
             return Err(Error::Disabled);
         }
         let catalog = Catalog::parse(raw)?;
+        // Keep historical revisions readable. New imports may only describe
+        // Premium units that the account-wide v1 ledger can fulfill.
+        if catalog
+            .offers()
+            .iter()
+            .any(|offer| !offer.has_supported_grants())
+        {
+            return Err(Error::InvalidDocument);
+        }
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
         self.authorize(actor, Action::Import, access, &mut tx)
@@ -334,6 +339,126 @@ impl CatalogStore {
         tx.commit().await?;
         Ok(catalog.revision)
     }
+    /// Record an operator's intent against the active catalogue generation.
+    /// The returned ID is the only approval target. An already active revision
+    /// needs no approval and returns None.
+    pub async fn request_activation(
+        &self,
+        revision: &str,
+        actor: Uuid,
+        access: &impl CatalogAccess,
+    ) -> Result<Option<Uuid>, Error> {
+        if !self.flags.enabled {
+            return Err(Error::Disabled);
+        }
+        if !revision_valid(revision) {
+            return Err(Error::InvalidRevision);
+        }
+        let mut tx = self.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
+        self.authorize(actor, Action::Activate, access, &mut tx)
+            .await?;
+        let (current, sequence) = lock_active_catalog(&mut tx).await?;
+        require_import(&mut tx, revision).await?;
+        self.authorize(actor, Action::Activate, access, &mut tx)
+            .await?;
+        if current.as_deref() == Some(revision) {
+            tx.commit().await?;
+            return Ok(None);
+        }
+        let id = Uuid::now_v7();
+        let inserted = sqlx::query(
+            "INSERT INTO store_catalog_activation_requests
+             (id,catalog_revision,previous_revision,previous_sequence,requested_by)
+             VALUES ($1,$2,$3,$4,$5) ON CONFLICT (catalog_revision,previous_sequence,requested_by) DO NOTHING",
+        )
+        .bind(id).bind(revision).bind(&current).bind(sequence).bind(actor)
+        .execute(&mut *tx).await?.rows_affected();
+        let id = if inserted == 0 {
+            sqlx::query_scalar(
+                "SELECT id FROM store_catalog_activation_requests
+                 WHERE catalog_revision=$1 AND previous_sequence=$2 AND requested_by=$3",
+            )
+            .bind(revision)
+            .bind(sequence)
+            .bind(actor)
+            .fetch_one(&mut *tx)
+            .await?
+        } else {
+            if self.audit_log {
+                write_audit(
+                    &mut tx, actor, "store.catalog.activation_requested", revision,
+                    serde_json::json!({"catalog_revision": revision, "previous_revision": current, "previous_sequence": sequence}),
+                    id,
+                ).await?;
+            }
+            id
+        };
+        tx.commit().await?;
+        Ok(Some(id))
+    }
+
+    /// Approve an exact pending request under the same pointer lock as purchases.
+    pub async fn approve_activation(
+        &self,
+        request: Uuid,
+        actor: Uuid,
+        access: &impl CatalogAccess,
+    ) -> Result<String, Error> {
+        if !self.flags.enabled {
+            return Err(Error::Disabled);
+        }
+        let mut tx = self.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
+        self.authorize(actor, Action::Activate, access, &mut tx)
+            .await?;
+        let (current, sequence) = lock_active_catalog(&mut tx).await?;
+        let (revision, previous, expected_sequence, requester, approved_by): (
+            String,
+            Option<String>,
+            i64,
+            Uuid,
+            Option<Uuid>,
+        ) = sqlx::query_as(
+            "SELECT catalog_revision,previous_revision,previous_sequence,requested_by,approved_by
+                 FROM store_catalog_activation_requests WHERE id=$1",
+        )
+        .bind(request)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::NotImported)?;
+        self.authorize(actor, Action::Activate, access, &mut tx)
+            .await?;
+        if requester == actor || approved_by.is_some_and(|approver| approver != actor) {
+            return Err(Error::Denied);
+        }
+        if approved_by.is_none() {
+            if previous != current || sequence != expected_sequence {
+                return Err(Error::Conflict);
+            }
+            let activation_id = activate_locked(&mut tx, &revision, actor, &current).await?;
+            sqlx::query("UPDATE store_catalog_activation_requests SET approved_by=$2 WHERE id=$1")
+                .bind(request)
+                .bind(actor)
+                .execute(&mut *tx)
+                .await?;
+            if self.audit_log {
+                write_audit(
+                    &mut tx, actor, "store.catalog.activated", &revision,
+                    serde_json::json!({
+                        "catalog_revision": revision, "previous_revision": current,
+                        "previous_sequence": sequence, "request_id": request, "requested_by": requester,
+                    }),
+                    activation_id,
+                ).await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(revision)
+    }
+
+    /// Trusted fixture and testing-seed activation. Operator commands use the
+    /// request and approval workflow.
     pub async fn activate(
         &self,
         revision: &str,
@@ -351,27 +476,13 @@ impl CatalogStore {
         // Purchases lock accounts (including referral participants) before this pointer.
         self.authorize(actor, Action::Activate, access, &mut tx)
             .await?;
-        let current: Option<String> = sqlx::query_scalar(
-            "SELECT catalog_revision FROM store_active_catalog WHERE id=1 FOR UPDATE",
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM store_price_list_imports WHERE catalog_revision=$1)",
-        )
-        .bind(revision)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !exists {
-            return Err(Error::NotImported);
-        }
+        let (current, _) = lock_active_catalog(&mut tx).await?;
+        require_import(&mut tx, revision).await?;
         // The catalog pointer may have waited after the initial authority check.
         self.authorize(actor, Action::Activate, access, &mut tx)
             .await?;
         if current.as_deref() != Some(revision) {
-            let activation_id = Uuid::now_v7();
-            sqlx::query("INSERT INTO store_catalog_activations (previous_revision,catalog_revision,actor_id,activation_id) VALUES ($1,$2,$3,$4)").bind(&current).bind(revision).bind(actor).bind(activation_id).execute(&mut *tx).await?;
-            sqlx::query("UPDATE store_active_catalog SET catalog_revision=$1, activated_by=$2, updated_at=now() WHERE id=1").bind(revision).bind(actor).execute(&mut *tx).await?;
+            let activation_id = activate_locked(&mut tx, revision, actor, &current).await?;
             if self.audit_log {
                 write_audit(
                     &mut tx,
@@ -395,6 +506,50 @@ impl CatalogStore {
         row.map(|r| Catalog::parse(&r.try_get::<Vec<u8>, _>("canonical_bytes")?))
             .transpose()
     }
+}
+
+async fn lock_active_catalog(
+    connection: &mut PgConnection,
+) -> Result<(Option<String>, i64), Error> {
+    let current = sqlx::query_scalar(
+        "SELECT catalog_revision FROM store_active_catalog WHERE id=1 FOR UPDATE",
+    )
+    .fetch_one(&mut *connection)
+    .await?;
+    // Read in a separate statement after any concurrent pointer writer commits.
+    let sequence = sqlx::query_scalar(
+        "SELECT COALESCE(max(activation_sequence),0) FROM store_catalog_activations",
+    )
+    .fetch_one(connection)
+    .await?;
+    Ok((current, sequence))
+}
+
+async fn require_import(connection: &mut PgConnection, revision: &str) -> Result<(), Error> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM store_price_list_imports WHERE catalog_revision=$1)",
+    )
+    .bind(revision)
+    .fetch_one(connection)
+    .await?;
+    if !exists {
+        return Err(Error::NotImported);
+    }
+    Ok(())
+}
+
+async fn activate_locked(
+    connection: &mut PgConnection,
+    revision: &str,
+    actor: Uuid,
+    previous: &Option<String>,
+) -> Result<Uuid, Error> {
+    let activation_id = Uuid::now_v7();
+    sqlx::query("INSERT INTO store_catalog_activations (previous_revision,catalog_revision,actor_id,activation_id) VALUES ($1,$2,$3,$4)")
+        .bind(previous).bind(revision).bind(actor).bind(activation_id).execute(&mut *connection).await?;
+    sqlx::query("UPDATE store_active_catalog SET catalog_revision=$1, activated_by=$2, updated_at=now() WHERE id=1")
+        .bind(revision).bind(actor).execute(connection).await?;
+    Ok(activation_id)
 }
 
 async fn write_audit(

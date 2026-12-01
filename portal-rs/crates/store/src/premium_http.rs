@@ -47,7 +47,7 @@ impl Settings {
             group: GROUP.into(),
         })
     }
-    fn valid(&self) -> bool {
+    pub fn valid(&self) -> bool {
         self.enabled && hex(&self.producer_revision, 40)
     }
 }

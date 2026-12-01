@@ -1165,10 +1165,25 @@ async fn populated_upgrade_reopens_premature_acknowledgement_until_store_receipt
         };
     assert_eq!(pending().await, Some(event));
     assert_eq!(db.delivery.receipt(&receipt).await, Err(Error::Conflict));
-    db.delivery
-        .receipt(&change(&receipt, "recovery_generation", text("8")))
-        .await
-        .unwrap();
+    let replacement = change(&receipt, "recovery_generation", text("9"));
+    assert_eq!(
+        db.delivery
+            .receipt(&change(
+                &replacement,
+                "binding_digest",
+                text("0".repeat(64))
+            ))
+            .await,
+        Err(Error::Conflict)
+    );
+    db.delivery.receipt(&replacement).await.unwrap();
+    db.delivery.receipt(&replacement).await.unwrap();
+    assert_eq!(
+        db.delivery
+            .receipt(&change(&replacement, "recovery_generation", text("10")))
+            .await,
+        Err(Error::Conflict)
+    );
     assert_eq!(pending().await, None);
     db.close().await;
 }

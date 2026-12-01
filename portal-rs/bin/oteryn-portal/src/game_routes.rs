@@ -195,6 +195,22 @@ impl Configuration {
         create_web::Settings::configure_exchange(exchange);
         Ok(config)
     }
+    pub fn browser_store_settings(
+        &self,
+        environment: Environment,
+        listener_configured: bool,
+    ) -> purchase::Settings {
+        let mut settings = store_settings(&self.values, environment, true);
+        settings.browser_delivery_available = self.registry.is_ok() && listener_configured;
+        settings.premium_snapshot_available = listener_configured
+            && premium_snapshot_settings(
+                &self.values,
+                self.registry.as_deref().unwrap_or_default(),
+            )
+            .enabled;
+        settings
+    }
+
     fn new(values: Values) -> Result<Self, ConfigError> {
         validate_store_restore(&values)?;
         let registry = bindings(&values);
@@ -225,6 +241,33 @@ pub async fn mount(
     routes.mount(app)
 }
 
+fn store_settings(
+    values: &Values,
+    environment: Environment,
+    exchange_available: bool,
+) -> purchase::Settings {
+    let mut settings = purchase::Settings::from_lookup(|key| values.get(key).cloned());
+    // Store uses the wire contract's legacy labels for deployment environments.
+    settings.environment = match environment {
+        Environment::Local => "local",
+        Environment::Testing => "testing",
+        Environment::Preprod => "preproduction",
+        Environment::Production => "production",
+    }
+    .into();
+    settings.delivery_enabled &= exchange_available;
+    settings
+}
+
+fn premium_snapshot_settings(values: &Values, bindings: &[Binding]) -> premium::http::Settings {
+    let mut settings = premium::http::Settings::from_lookup(|key| values.get(key).cloned());
+    settings.enabled = settings.valid()
+        && bindings
+            .iter()
+            .any(|binding| binding.group == premium::http::GROUP);
+    settings
+}
+
 /// A Store-enabled restore must identify the trusted notice source.
 fn validate_store_restore(values: &Values) -> Result<(), ConfigError> {
     if values
@@ -248,6 +291,19 @@ fn validate_store_restore(values: &Values) -> Result<(), ConfigError> {
 struct StoreRestore(delivery::Delivery);
 
 impl restore::StoreReconciliation for StoreRestore {
+    fn outstanding_reachable<'a>(
+        &'a self,
+        tx: &'a mut sqlx::Transaction<'_, sqlx::Postgres>,
+        event: uuid::Uuid,
+    ) -> restore::ReconciliationAvailabilityFuture<'a> {
+        Box::pin(async move {
+            self.0
+                .outstanding_reachable_in(tx, event)
+                .await
+                .map_err(|_| restore::Error::Unavailable)
+        })
+    }
+
     fn reopen<'a>(
         &'a self,
         tx: &'a mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -409,17 +465,7 @@ impl Routes {
                 .as_ref()
                 .is_some_and(|exchange| exchange.available);
         }
-        let mut store_settings = purchase::Settings::from_lookup(get);
-        // Store's domain settings use the contract's legacy environment labels.
-        // Adapt the parsed process environment here, never the raw OTERYN_ENV.
-        store_settings.environment = match environment {
-            oteryn_core::Environment::Local => "local",
-            oteryn_core::Environment::Testing => "testing",
-            oteryn_core::Environment::Preprod => "preproduction",
-            oteryn_core::Environment::Production => "production",
-        }
-        .into();
-        store_settings.delivery_enabled &= valid;
+        let store_settings = store_settings(values, environment, valid);
         let store_delivery = delivery::Delivery::new(pool.clone(), store_settings.clone());
         let store_reconciliation = store_delivery.enabled().then(|| {
             Arc::new(StoreRestore(store_delivery.clone())) as Arc<dyn restore::StoreReconciliation>
@@ -450,8 +496,8 @@ impl Routes {
         );
 
         let accounts = Arc::new(loyalty::stream::http::DatabaseAccounts);
-        let mut premium_settings = premium::http::Settings::from_lookup(get);
-        premium_settings.enabled &= valid;
+        let premium_settings = premium_snapshot_settings(values, &bindings);
+        let premium_snapshot_available = premium_settings.enabled;
         let premium = premium::http::router(
             premium::repository::Ledger::new(
                 pool.clone(),
@@ -486,6 +532,7 @@ impl Routes {
         );
 
         let mut purchase_settings = store_settings.clone();
+        purchase_settings.premium_snapshot_available = premium_snapshot_available;
         purchase_settings.purchase_enabled &= qualified
             && matches!(
                 values.get("APP_ENV").map(String::as_str),

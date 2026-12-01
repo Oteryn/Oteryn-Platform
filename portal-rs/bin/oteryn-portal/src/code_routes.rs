@@ -182,12 +182,15 @@ async fn budget(
 #[derive(askama::Template)]
 #[template(path = "code_issuance.html")]
 struct IssuanceForm {
+    coins: bool,
+    premium: bool,
     lang: String,
     request_id: Uuid,
     csrf: String,
 }
 
 async fn issuance_form(
+    State(state): State<Context>,
     Path(lang): Path<String>,
     Extension(session): Extension<BrowserSession>,
 ) -> Response {
@@ -198,6 +201,8 @@ async fn issuance_form(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     oteryn_web::render(&IssuanceForm {
+        coins: state.codes.can_issue(Kind::Coins),
+        premium: state.codes.can_issue(Kind::PremiumDays),
         lang,
         request_id: Uuid::now_v7(),
         csrf,
