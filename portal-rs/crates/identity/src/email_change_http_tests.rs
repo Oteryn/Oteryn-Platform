@@ -488,3 +488,340 @@ async fn postgres_email_change_without_delivery_preserves_recovery_key_and_sessi
     db.close().await?;
     Ok(())
 }
+
+#[derive(Debug, Default)]
+struct StaffNoticeDelivery(std::sync::Mutex<Vec<(String, String)>>);
+
+impl oteryn_notify::EmailSender for StaffNoticeDelivery {
+    fn send<'a>(&'a self, email: &'a oteryn_notify::Email) -> oteryn_notify::NotifyFuture<'a, ()> {
+        Box::pin(async move {
+            if let Ok(mut delivered) = self.0.lock() {
+                delivered.push((email.recipient.clone(), email.text.clone()));
+            }
+            Ok(())
+        })
+    }
+}
+
+impl StaffNoticeDelivery {
+    fn path(&self, recipient: &str, prefix: &str, origin: &str) -> Option<String> {
+        self.0.lock().ok()?.iter().find_map(|(to, body)| {
+            let (_, link) = body.rsplit_once("\n\n")?;
+            let path = link.strip_prefix(origin)?;
+            (to == recipient && path.starts_with(prefix)).then(|| path.to_owned())
+        })
+    }
+}
+
+#[tokio::test]
+async fn postgres_rollback_staff_notice_approval_keeps_wait_and_role_guard() -> TestResult {
+    use oteryn_identity::{mfa::Mfa, password};
+
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL is required")?;
+    sqlx::raw_sql(include_str!(
+        "../tests/fixtures/retained_staff_email_change.sql"
+    ))
+    .execute(&db.pool)
+    .await?;
+    let origin = "https://portal.example.invalid";
+    let service = Service {
+        pool: db.pool.clone(),
+        enabled: true,
+        origin: origin.into(),
+        security: Arc::new(TransactionalSecurity(Mfa::new(db.pool.clone(), [7; 32]))),
+    };
+    let sender = Arc::new(StaffNoticeDelivery::default());
+    let worker = || Worker {
+        service: service.clone(),
+        sender: sender.clone(),
+    };
+    let app = || router(service.clone(), SessionLayer::new(db.pool.clone()), true);
+
+    let password_hash = password::hash("test-password")?;
+    let proof = "abcdef123456";
+    let key_hash = password::hash(&oteryn_identity::recovery_key::normalize(proof))?;
+    for (locale, session_token) in [("en", "a".repeat(64)), ("pl", "b".repeat(64))] {
+        let old = format!("old-{locale}@example.invalid");
+        let new = format!("new-{locale}@example.invalid");
+        let account: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+             VALUES($1,$2,'active',$3,now()) RETURNING id",
+        )
+        .bind(&old)
+        .bind(&password_hash)
+        .bind(locale)
+        .fetch_one(&db.pool)
+        .await?;
+        sqlx::query("INSERT INTO account_recovery_keys(account_id,key_hash,confirmed_at) VALUES($1,$2,now())")
+            .bind(account).bind(&key_hash).execute(&db.pool).await?;
+        let csrf = "c".repeat(64);
+        sqlx::query(
+            "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+             VALUES(sha256($1::bytea),$2,$3,'staff notice test',now()+interval '1 hour',now()+interval '1 day')",
+        )
+        .bind(session_token.as_bytes()).bind(account).bind(&csrf).execute(&db.pool).await?;
+        let cookie = format!("{}={session_token}", session::COOKIE_NAME);
+        let proposal: Uuid = sqlx::query_scalar(
+            "INSERT INTO account_email_changes(account_id,kind,old_email,new_email,
+                confirmation_hash,revert_hash,immediate,created_at,apply_after,expires_at,revert_until,
+                initiated_by_staff)
+             VALUES($1,'primary',$2,$3,sha256($2::text::bytea),sha256($3::text::bytea),false,
+                now()-interval '7 days',now(),now()+interval '1 day',now()+interval '23 days',true)
+             RETURNING id",
+        )
+        .bind(account).bind(&old).bind(&new).fetch_one(&db.pool).await?;
+        let settings = format!("/{locale}/account/security/email");
+        sqlx::query("INSERT INTO account_email_change_mail(change_id,recipient,subject,body) VALUES($1,$2,$3,$4)")
+            .bind(proposal)
+            .bind(&old)
+            .bind(text(locale, "title")?)
+            .bind(format!("{new}\n\n{origin}{settings}"))
+            .execute(&db.pool)
+            .await?;
+        let disabled = Service {
+            enabled: false,
+            ..service.clone()
+        };
+        assert!(
+            Worker {
+                service: disabled.clone(),
+                sender: sender.clone()
+            }
+            .tick()
+            .await
+            .is_err()
+        );
+        assert!(sender.path(&old, &settings, origin).is_none());
+        let off = router(disabled, SessionLayer::new(db.pool.clone()), true);
+        for method in ["GET", "POST"] {
+            assert_eq!(
+                off.clone()
+                    .oneshot(req(method, &settings, &cookie, "")?)
+                    .await?
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+
+        worker().tick().await?;
+        let settings = sender
+            .path(&old, &settings, origin)
+            .ok_or("staff notice was not delivered")?;
+        let browser = app();
+        let page = browser
+            .clone()
+            .oneshot(req("GET", &settings, &cookie, "")?)
+            .await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(page.into_body(), 100_000).await?.to_vec())?;
+        assert!(html.contains(&format!("lang=\"{locale}\"")));
+        assert!(html.contains(&text(locale, "title")?));
+        let form = |password: &str, key: &str| {
+            format!(
+                "email={new}&email_confirmation={new}&current_password={password}&recovery=true&proof={key}"
+            )
+        };
+        let submit = |password, key| {
+            req(
+                "POST",
+                &settings,
+                &cookie,
+                &format!("_csrf={csrf}&{}", form(password, key)),
+            )
+        };
+        assert_eq!(
+            browser
+                .clone()
+                .oneshot(req(
+                    "POST",
+                    &settings,
+                    &cookie,
+                    &form("test-password", proof)
+                )?)
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN,
+        );
+        for (password, key) in [("incorrect", proof), ("test-password", "incorrect")] {
+            let response = browser.clone().oneshot(submit(password, key)?).await?;
+            assert_eq!(response.status(), StatusCode::FOUND);
+            assert_eq!(response.headers()[header::LOCATION], settings);
+        }
+        assert!(sqlx::query_scalar::<_, bool>(
+            "SELECT c.cancelled_at IS NULL AND c.owner_approved_at IS NULL AND k.used_at IS NULL
+             FROM account_email_changes c JOIN account_recovery_keys k USING(account_id) WHERE c.id=$1"
+        ).bind(proposal).fetch_one(&db.pool).await?);
+
+        let response = browser.oneshot(submit("test-password", proof)?).await?;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            format!("/{locale}/email-change/recover")
+        );
+        let (id, assisted, delayed, key_used, signed_out): (Uuid, bool, bool, bool, bool) =
+            sqlx::query_as(
+                "SELECT c.id,c.initiated_by_staff AND c.owner_approved_at IS NOT NULL,
+                    NOT c.immediate AND c.apply_after=c.owner_approved_at+interval '7 days',
+                    k.used_at IS NOT NULL,
+                    NOT EXISTS (SELECT FROM web_sessions s WHERE s.account_id=c.account_id)
+             FROM account_email_changes c JOIN account_recovery_keys k USING(account_id)
+             WHERE c.account_id=$1 AND c.cancelled_at IS NULL",
+            )
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await?;
+        assert!(
+            assisted && delayed,
+            "{locale}: approval lost staff provenance or the seven-day wait"
+        );
+        assert!(key_used && signed_out);
+
+        // Recreate the worker and router after approval. Only persisted state crosses this boundary.
+        worker().tick().await?;
+        let confirmation = sender
+            .path(&new, "/email-change/confirm/", origin)
+            .ok_or("missing confirmation mail")?;
+        let revert = sender
+            .path(&old, "/email-change/revert/", origin)
+            .ok_or("missing revert mail")?;
+        let browser = app();
+        let page = browser
+            .clone()
+            .oneshot(req("GET", &confirmation, "", "")?)
+            .await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let guest_cookie = page.headers()[header::SET_COOKIE]
+            .to_str()?
+            .split(';')
+            .next()
+            .ok_or("missing cookie")?
+            .to_owned();
+        let html = String::from_utf8(to_bytes(page.into_body(), 100_000).await?.to_vec())?;
+        let guest_csrf = html
+            .split("name=\"_csrf\" value=\"")
+            .nth(1)
+            .and_then(|v| v.split('"').next())
+            .ok_or("missing CSRF")?;
+        let guest_form = format!("_csrf={guest_csrf}");
+        for expected in ["confirmed", "failed"] {
+            let response = browser
+                .clone()
+                .oneshot(req("POST", &confirmation, &guest_cookie, &guest_form)?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::FOUND);
+            let location = response.headers()[header::LOCATION].to_str()?;
+            let language = location.split('/').nth(1).ok_or("missing language")?;
+            let page = browser
+                .clone()
+                .oneshot(req("GET", location, &guest_cookie, "")?)
+                .await?;
+            let html = String::from_utf8(to_bytes(page.into_body(), 100_000).await?.to_vec())?;
+            assert!(html.contains(&text(language, expected)?));
+        }
+        worker().tick().await?;
+        assert!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT a.email=c.old_email AND c.confirmed_at IS NOT NULL AND c.applied_at IS NULL
+             FROM account_email_changes c JOIN accounts a ON a.id=c.account_id WHERE c.id=$1"
+            )
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await?
+        );
+
+        let grant = || {
+            sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'").bind(account)
+        };
+        let mut promotion = db.pool.begin().await?;
+        assert_eq!(grant().execute(&mut *promotion).await?.rows_affected(), 1);
+        assert!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT cancelled_at IS NOT NULL FROM account_email_changes WHERE id=$1"
+            )
+            .bind(id)
+            .fetch_one(&mut *promotion)
+            .await?
+        );
+        promotion.rollback().await?;
+
+        // Move the persisted request window forward to exercise the due job without sleeping.
+        sqlx::query("UPDATE account_email_changes SET apply_after=clock_timestamp() WHERE id=$1")
+            .bind(id)
+            .execute(&db.pool)
+            .await?;
+        worker().tick().await?;
+        let applied_at = || {
+            sqlx::query_scalar::<_, sqlx::types::time::OffsetDateTime>(
+                "SELECT applied_at FROM account_email_changes WHERE id=$1",
+            )
+            .bind(id)
+            .fetch_one(&db.pool)
+        };
+        let installed = applied_at().await?;
+        worker().tick().await?;
+        assert_eq!(applied_at().await?, installed);
+        assert!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT a.email=c.new_email AND a.email_verified_at=c.applied_at
+                    AND c.initiated_by_staff AND c.owner_approved_at IS NOT NULL
+             FROM account_email_changes c JOIN accounts a ON a.id=c.account_id WHERE c.id=$1"
+            )
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await?
+        );
+
+        let Err(blocked) = grant().execute(&db.pool).await else {
+            return Err("promotion must wait while the assisted change is reversible".into());
+        };
+        assert_eq!(
+            blocked
+                .as_database_error()
+                .and_then(sqlx::error::DatabaseError::constraint),
+            Some("role_grant_assisted_email_reversible")
+        );
+
+        sqlx::query(
+            "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until)
+             VALUES(sha256($1::bytea),$2,$3,'owner export',now()+interval '1 hour',now()+interval '1 day',now()+interval '5 minutes')",
+        )
+        .bind(session_token.as_bytes()).bind(account).bind(&csrf).execute(&db.pool).await?;
+        let export = oteryn_identity::export::stream_download(
+            &db.pool,
+            &oteryn_identity::export::ExportConfig { enabled: true },
+            &session_token,
+        )
+        .await
+        .map_err(|status| format!("owner export returned {status}"))?;
+        let exported: serde_json::Value =
+            serde_json::from_slice(&to_bytes(export, 100_000).await?)?;
+        assert_eq!(exported["account"]["email"], new);
+        let history = exported["account_email_changes"]
+            .as_array()
+            .ok_or("missing email change history")?;
+        let approved = history
+            .iter()
+            .find(|row| row["id"] == id.to_string())
+            .ok_or("missing approved change")?;
+        assert_eq!(approved["immediate"], false);
+        assert!(approved["applied_at"].is_string());
+
+        let response = browser
+            .oneshot(req("POST", &revert, &guest_cookie, &guest_form)?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT a.email=c.old_email AND c.reverted_at IS NOT NULL
+             FROM account_email_changes c JOIN accounts a ON a.id=c.account_id WHERE c.id=$1"
+            )
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await?
+        );
+        assert_eq!(grant().execute(&db.pool).await?.rows_affected(), 1);
+    }
+    db.close().await
+}

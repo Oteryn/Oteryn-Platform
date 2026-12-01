@@ -277,7 +277,7 @@ impl Service {
             }
             return Ok(Outcome::Refused);
         };
-        if let Requester::SignedIn(actor) = requester {
+        if let Requester::SignedIn(actor) = &requester {
             if !actor.live(&mut tx).await? {
                 return Ok(Outcome::Refused);
             }
@@ -302,6 +302,27 @@ impl Service {
             return Ok(Outcome::Refused);
         }
         let kind = if input.backup { "backup" } else { "primary" };
+        // The account lock serializes approval with the retained role-grant
+        // trigger. Read the optional staff fields through the row so the same
+        // binary also works on databases that never ran the staff migration.
+        let assisted = if !input.backup && matches!(requester, Requester::SignedIn(_)) {
+            sqlx::query_scalar(
+                r#"SELECT EXISTS (
+                    SELECT FROM account_email_changes c
+                    WHERE c.account_id=$1 AND c.kind='primary' AND c.old_email=$2 AND c.new_email=$3
+                      AND to_jsonb(c) @> '{"initiated_by_staff":true}'
+                      AND c.applied_at IS NULL AND c.cancelled_at IS NULL AND c.reverted_at IS NULL
+                      AND c.expires_at>clock_timestamp()
+                )"#,
+            )
+            .bind(account)
+            .bind(&old)
+            .bind(&new)
+            .fetch_one(&mut *tx)
+            .await?
+        } else {
+            false
+        };
         if input.recovery {
             if !self.revoke_sessions(&mut tx, account).await? {
                 return Ok(Outcome::Refused);
@@ -336,9 +357,19 @@ impl Service {
         .bind(&new)
         .bind(token_hash(&confirmation))
         .bind(token_hash(&revert))
-        .bind(input.recovery || input.backup)
+        .bind(!assisted && (input.recovery || input.backup))
         .execute(&mut *tx)
         .await?;
+        if assisted {
+            // The replacement owns the new links and the full wait from approval.
+            sqlx::query(
+                "UPDATE account_email_changes SET initiated_by_staff=true,owner_approved_at=created_at
+                 WHERE id=$1",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
         mail::enqueue(
             &mut tx,
             id,
