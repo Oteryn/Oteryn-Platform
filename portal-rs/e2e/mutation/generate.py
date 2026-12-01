@@ -159,6 +159,13 @@ def support_forms(row, source, domain):
     selections["status", "Enforcement"].extend(
         re.findall(r'"([a-z_]+)"', " ".join(re.findall(r"=> &(\[[^\]]*\])", status_match)))
     )
+    # Inventory fields are the union across the rendered states of each action.
+    close_markup = section(
+        source,
+        r'else if \*action == "moderate" && report_status_choices\(&record.status\) == \["closed"\]'
+        r' \{(.*?)\n        \}',
+    )
+    close_fields = [attributes(tag[2])["name"] for tag in TAG.finditer(close_markup) if tag[1] == "input"]
     for area, actions in areas.items():
         entries = re.findall(ACTION, actions)
         if area == "Enforcement":
@@ -180,6 +187,8 @@ def support_forms(row, source, domain):
             for field in inputs:
                 for value in dict.fromkeys(selections.get((field, area), selections.get((field, "_"), []))):
                     submits.append({"name": field, "value": value})
+            if area == "Reports" and action == "moderate":
+                inputs.extend(close_fields)
             yield {**row, "actionVariants": [bases[area] + "/{id}"],
                    "fields": ["_csrf", "lock_version", "action", *extra.get(action, []), *inputs],
                    "submits": [*submits, {}]}

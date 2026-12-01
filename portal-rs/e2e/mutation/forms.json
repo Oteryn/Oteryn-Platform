@@ -3493,7 +3493,8 @@
         "action",
         "status",
         "public_outcome",
-        "moderator_notes"
+        "moderator_notes",
+        "clear_moderator_notes"
       ],
       "submits": [
         {
@@ -3712,7 +3713,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:989",
+      "source": "crates/admin/src/support_web.rs:995",
       "ordinal": 1,
       "action": "{{ path }}/{{ request_key }}",
       "actionVariants": [
