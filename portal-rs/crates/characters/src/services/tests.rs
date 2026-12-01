@@ -2439,3 +2439,69 @@ async fn fx_identity_conflict_holds_reservation() {
     assert_eq!(balance(&s, a).await, (30, 70));
     db.close().await;
 }
+
+#[tokio::test]
+async fn saturated_v2_poller_preserves_other_publisher_and_route_budgets() {
+    let pool = PgPoolOptions::new()
+        .connect_lazy("postgres://localhost/unused")
+        .unwrap();
+    let configured = [
+        (1, commands::GROUP),
+        (2, super::transport::PROJECTION_GROUP),
+        (3, commands::GROUP),
+    ];
+    let identities = Arc::new(
+        IdentityMap::new(
+            configured
+                .into_iter()
+                .map(|(peer, group)| Binding {
+                    identity: Identity::spki_sha256([peer; 32]),
+                    group: group.into(),
+                })
+                .collect(),
+        )
+        .unwrap(),
+    );
+    let app = router(Services::new(pool, settings()), identities);
+    let pending = "/internal/v2/game-auth/character-commands/pending";
+    let receipt = "/internal/v2/game-auth/character-commands/receipt";
+    // The empty listing cursor lies beyond the persisted bigint range, so
+    // the real handler responds successfully without requiring a database.
+    let listing = list(2)
+        .replace(
+            "\"after_source_revision\":\"0\"",
+            "\"after_source_revision\":\"18446744073709551615\"",
+        )
+        .replace(&Uuid::nil().to_string(), &Uuid::now_v7().to_string());
+    for _ in 0..120 {
+        assert_eq!(
+            http(app.clone(), pending, &listing, 1).await.0,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        http(app.clone(), pending, &listing, 1).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        http(app.clone(), pending, &listing, 3).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        http(app.clone(), receipt, "{}", 1).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    for path in [
+        "/internal/v2/game-auth/character-services/state",
+        "/internal/v2/game-auth/character-services/watermark",
+    ] {
+        assert_eq!(
+            http(app.clone(), path, "{}", 2).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        http(app, pending, &listing, 2).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}

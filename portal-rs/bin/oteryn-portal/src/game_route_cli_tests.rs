@@ -278,3 +278,53 @@ async fn refuses_actors_without_the_permission_and_bad_input() -> TestResult {
     assert_eq!(db.audits().await?, 0);
     db.close().await
 }
+
+#[tokio::test]
+async fn publish_qualifies_legacy_channel_with_registry_key() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let legacy = execute(&db.pool, db.actor, &input()).await?;
+    let mut qualified = input();
+    qualified["channelKey"] = json!("registry-eu-1");
+    let denied = Uuid::now_v7();
+    account(&db.pool, denied, "active").await?;
+    assert_eq!(
+        execute(&db.pool, denied, &qualified).await,
+        Err(PublishError::Denied)
+    );
+
+    let mut bad = qualified.clone();
+    bad["channelKey"] = json!("Registry/EU-1");
+    assert!(is_bad(&execute(&db.pool, db.actor, &bad).await));
+    assert_eq!(db.audits().await?, 1);
+
+    let record = execute(&db.pool, db.actor, &qualified).await?;
+    assert_eq!(record["routeRevision"], legacy["routeRevision"]);
+    assert_eq!(record["channelKey"], "registry-eu-1");
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT channel_key FROM game_channels")
+            .fetch_one(&db.pool)
+            .await?,
+        "registry-eu-1"
+    );
+    let audited: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM audit_log WHERE action='game.route.published' AND after->>'channelKey'='registry-eu-1')")
+        .fetch_one(&db.pool).await?;
+    assert!(audited);
+    assert_eq!(execute(&db.pool, db.actor, &qualified).await?, record);
+    assert_eq!(execute(&db.pool, db.actor, &input()).await?, record);
+
+    let mut duplicate = qualified.clone();
+    duplicate["channelId"] = json!(Uuid::now_v7());
+    for candidate in [duplicate, {
+        let mut rename = qualified;
+        rename["channelKey"] = json!("other");
+        rename
+    }] {
+        assert!(matches!(
+            execute(&db.pool, db.actor, &candidate).await,
+            Err(PublishError::Seed(SeedError::Conflict(_)))
+        ));
+    }
+    assert_eq!(db.count("SELECT count(*) FROM game_channels").await?, 1);
+    assert_eq!(db.audits().await?, 2);
+    db.close().await
+}

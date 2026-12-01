@@ -10,6 +10,10 @@ use sqlx::PgPool;
 // SOURCE: app/Http/Requests/Identity/LoginIdentityRequest.php; non-credential timing fixture.
 const DUMMY_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$M0Iyek83amFsS1J0cWNnLg$5wDTmQ1PJJorXDWlZfJnbjZkEATuPz4DMxaPpZ9azV0";
 
+pub fn enabled() -> bool {
+    std::env::var("OTERYN_ACCOUNT_LOGIN").as_deref() == Ok("true")
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct Credentials {
