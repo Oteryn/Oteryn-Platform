@@ -1,6 +1,9 @@
 use super::{Language, enabled, localized, payment_actions_enabled, render};
 use crate::{
-    commerce::{audit_change::CommerceAudit, http::StaffMutation},
+    commerce::{
+        audit_change::CommerceAudit,
+        http::{Locale, StaffMutation},
+    },
     rbac::Permission,
     staff_actions::{self, Action, Error, Guard, StepUp},
 };
@@ -62,11 +65,14 @@ struct Payment {
     exponent: Option<i16>,
     refund_settled: bool,
     refund_refused: bool,
+    refund_paid_minor: Option<i64>,
     updated_at: String,
     review_version: String,
     refund_state: Option<String>,
-    refund_delivery: Option<String>,
+    refund_exhausted: bool,
     refund_attempts: Option<i32>,
+    topup_delivery: Option<String>,
+    topup_attempts: Option<i32>,
     refund_requested: bool,
     credited: bool,
     reversal_kind: Option<String>,
@@ -80,14 +86,23 @@ struct Payment {
 
 impl Payment {
     fn price(&self) -> String {
+        self.format_amount(self.amount)
+    }
+
+    fn paid_refund_amount(&self) -> Option<String> {
+        self.refund_paid_minor
+            .map(|amount| self.format_amount(amount))
+    }
+
+    fn format_amount(&self, amount: i64) -> String {
         match self.exponent.and_then(|value| u8::try_from(value).ok()) {
             Some(exponent) => oteryn_payments::coin::Price {
                 exponent,
-                minor_units: self.amount,
+                minor_units: amount,
                 currency: self.currency.clone(),
             }
             .display(),
-            None => super::super::http::format_refund_amount(self.amount, &self.currency),
+            None => super::super::http::format_refund_amount(amount, &self.currency),
         }
     }
 
@@ -104,22 +119,25 @@ impl Payment {
     }
 
     fn refund_key(&self) -> &'static str {
-        match (
-            self.refund_state.as_deref(),
-            self.refund_delivery.as_deref(),
-        ) {
+        match self.refund_state.as_deref() {
             _ if self.refund_settled => "commerce-refund-done",
             _ if self.refund_refused => "commerce-refund-refused",
-            (Some("done"), _) => "commerce-refund-dispatched",
-            (_, Some("dead")) => "commerce-refund-exhausted",
-            (Some("refunding"), _) => "commerce-refund-processing",
-            (Some("pending"), _) => "commerce-refund-queued",
+            Some("done") => "commerce-refund-dispatched",
+            _ if self.refund_exhausted => "commerce-refund-exhausted",
+            Some("refunding") => "commerce-refund-processing",
+            Some("pending") => "commerce-refund-queued",
             _ if self.refund_requested => "commerce-refund-approval",
             _ if self.state != "succeeded" => "commerce-refund-ineligible-state",
             _ if self.credited => "commerce-refund-ineligible-credited",
             _ if self.provider != "test" => "commerce-refund-disabled",
             _ => "commerce-refund-eligible",
         }
+    }
+
+    fn topup_delivery_key(&self) -> Option<String> {
+        self.topup_delivery
+            .as_ref()
+            .map(|state| format!("qualification-state-{state}"))
     }
 
     fn reversal_kind_key(&self) -> Option<&'static str> {
@@ -156,6 +174,7 @@ fn review_path(uri: &OriginalUri) -> &'static str {
 // digest covers the displayed facts and the generations of mutable records.
 // The first native recovery can appear in both reversal tables, so union the
 // IDs before aggregating the payer's debt.
+// Native delivery can lose its lease after committing the wallet-linked payout.
 pub(in crate::commerce) const PAYMENTS: &str = "
     WITH candidates AS MATERIALIZED (
         SELECT payment_intent_id AS intent_id
@@ -174,15 +193,24 @@ pub(in crate::commerce) const PAYMENTS: &str = "
         FROM outbox job JOIN coin_purchase_orders o
           ON o.id::text=job.idempotency_key AND job.payload->>'order'=o.id::text
          AND job.payload->>'intent'=o.payment_intent_id::text
-        WHERE $3 AND job.kind='payments.coin_refund' AND job.state='dead'
+        WHERE $3 AND job.kind='payments.coin_refund'
+          AND (job.state='dead' OR (job.state='running' AND job.attempts>=job.max_attempts
+                                   AND job.leased_until<=statement_timestamp()))
+        UNION
+        SELECT CASE WHEN pg_input_is_valid(job.idempotency_key,'uuid')
+                    THEN job.idempotency_key::uuid END
+        FROM outbox job
+        WHERE $3 AND job.kind='wallet.top_up' AND job.state='dead'
+          AND job.idempotency_key=job.payload->>'intent_id'
     )
     SELECT p.id,p.account_id,p.provider,p.currency,p.amount,p.state,o.exponent,
-        evidence.refund_settled,evidence.refund_refused,
+        evidence.refund_settled,evidence.refund_refused,payout.paid_minor AS refund_paid_minor,
         to_char(p.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS') AS updated_at,
         version.observed AS review_version,
         COALESCE(f.state, CASE WHEN o.code='COIN_ORDER_REFUND_QUEUED' THEN 'pending' END) AS refund_state,
-        COALESCE(coin_job.state, job.state) AS refund_delivery,
+        (native.exhausted OR job.state IS NOT DISTINCT FROM 'dead') AS refund_exhausted,
         COALESCE(coin_job.attempts, job.attempts) AS refund_attempts,
+        topup_job.state AS topup_delivery,topup_job.attempts AS topup_attempts,
         evidence.refund_requested,evidence.credited,
         r.kind AS reversal_kind, r.outcome AS reversal_outcome, h.account_id IS NOT NULL AS purchase_hold,
         debt.reversals IS NOT NULL AS has_reversal, debt.owed AS outstanding_debt,
@@ -200,8 +228,38 @@ pub(in crate::commerce) const PAYMENTS: &str = "
     LEFT JOIN commerce_operations refund ON refund.id=f.operation_id
     LEFT JOIN outbox job ON job.kind='commerce.refund' AND job.idempotency_key=p.id::text AND job.payload->>'operation'=f.operation_id::text
     LEFT JOIN coin_purchase_orders o ON o.payment_intent_id=p.id
+    LEFT JOIN LATERAL (
+        SELECT w.id AS request_id,a.coins
+        FROM wallet_lot_allocations a JOIN wallet_operations w ON w.id=a.operation_id
+        WHERE a.purchase_id=o.id AND w.reference_id=o.id AND w.reason='coin-purchase-refund'
+          AND w.account_id=o.payer_account_id AND w.account_id=p.account_id AND w.amount=-a.coins
+        LIMIT 1
+    ) booking ON true
     LEFT JOIN outbox coin_job ON coin_job.kind='payments.coin_refund' AND coin_job.idempotency_key=o.id::text
         AND coin_job.payload->>'order'=o.id::text AND coin_job.payload->>'intent'=p.id::text
+        AND coin_job.payload->>'request_id'=booking.request_id::text AND coin_job.payload->'coins'=to_jsonb(booking.coins)
+    LEFT JOIN LATERAL (
+        SELECT id,action,CASE WHEN action='coin_purchase.refund_dispatched'
+                             THEN (after->'amount'->>'minor_units')::bigint END AS paid_minor
+        FROM audit_log
+        WHERE request_id=booking.request_id AND target=o.id::text
+          AND action IN ('coin_purchase.refund_dispatched','coin_purchase.refund_refused','coin_purchase.refund_superseded')
+        ORDER BY created_at,id LIMIT 1
+    ) payout ON true
+    CROSS JOIN LATERAL (
+        SELECT payout.id IS NULL AND COALESCE(coin_job.state='dead'
+            OR (coin_job.state='running' AND coin_job.attempts>=coin_job.max_attempts
+                AND coin_job.leased_until<=statement_timestamp()),false) AS exhausted
+    ) native
+    LEFT JOIN outbox topup_job ON topup_job.kind='wallet.top_up' AND topup_job.idempotency_key=p.id::text
+        AND topup_job.payload=jsonb_build_object('intent_id',p.id,'account_id',p.account_id,
+                                                  'amount',p.amount,'currency',p.currency)
+        AND EXISTS(
+            SELECT 1 FROM store_web_topups t
+            WHERE (t.payment_intent_id=p.id OR
+                   (t.payment_intent_id IS NULL AND t.intended_payment_intent_id=p.id))
+              AND t.account_id=p.account_id AND t.minor_units=p.amount AND t.currency=p.currency
+        )
     LEFT JOIN coin_purchase_reversals r ON r.order_id=o.id
     LEFT JOIN coin_purchase_holds h ON h.account_id=p.account_id
     CROSS JOIN LATERAL (
@@ -229,17 +287,19 @@ pub(in crate::commerce) const PAYMENTS: &str = "
     ) refund_request ON true
     CROSS JOIN LATERAL (
         SELECT
-            (p.state='refunded' OR (p.state='chargeback' AND EXISTS(
+            (payout.action IS NOT DISTINCT FROM 'coin_purchase.refund_dispatched'
+                OR p.state='refunded' OR (p.state='chargeback' AND EXISTS(
                 SELECT 1 FROM payment_events WHERE intent_id=p.id AND state='refunded'
             ))) AS refund_settled,
             (COALESCE(refund.result->>'refund_outcome'='refused',false)
-                OR COALESCE(o.code='COIN_ORDER_REFUND_REFUSED',false)) AS refund_refused,
+                OR payout.action IS NOT DISTINCT FROM 'coin_purchase.refund_refused'
+                OR (payout.id IS NULL AND COALESCE(o.code='COIN_ORDER_REFUND_REFUSED',false))) AS refund_refused,
             EXISTS(SELECT 1 FROM commerce_operations
                 WHERE target_id=p.id AND command->>'kind' IN ('refund','refund_coins') AND result IS NULL) AS refund_requested,
             EXISTS(SELECT 1 FROM wallet_operations WHERE id=p.id AND kind='top_up') AS credited
     ) evidence
     CROSS JOIN LATERAL (
-        SELECT encode(sha256(convert_to(jsonb_build_array(
+        SELECT encode(sha256(convert_to((jsonb_build_array(
             p.id,p.account_id,p.provider,p.currency,p.amount,p.state,
             extract(epoch FROM p.updated_at),o.id,o.revision,o.exponent,o.review_required,o.code,
             r.id,r.kind,r.outcome,
@@ -250,7 +310,12 @@ pub(in crate::commerce) const PAYMENTS: &str = "
             f.operation_id,f.state,extract(epoch FROM f.updated_at),
             job.id,job.state,job.attempts,extract(epoch FROM job.updated_at),
             coin_job.id,coin_job.state,coin_job.attempts,extract(epoch FROM coin_job.updated_at)
-        )::text,'UTF8')),'hex') AS observed
+        ) || CASE WHEN booking.request_id IS NULL THEN '[]'::jsonb ELSE jsonb_build_array(
+            booking.request_id,booking.coins,payout.id,payout.action,payout.paid_minor,
+            coin_job.max_attempts,extract(epoch FROM coin_job.leased_until),native.exhausted
+        ) END || CASE WHEN topup_job.id IS NOT NULL THEN
+            jsonb_build_array(topup_job.id,topup_job.state,topup_job.attempts,extract(epoch FROM topup_job.updated_at))
+            ELSE '[]'::jsonb END)::text,'UTF8')),'hex') AS observed
     ) version
     LEFT JOIN LATERAL (
         SELECT updated_at,result->>'review_version' AS observed FROM commerce_operations
@@ -259,7 +324,8 @@ pub(in crate::commerce) const PAYMENTS: &str = "
     ) review ON true
     CROSS JOIN LATERAL (
         SELECT (COALESCE(o.review_required,false) OR job.state IS NOT DISTINCT FROM 'dead'
-            OR coin_job.state IS NOT DISTINCT FROM 'dead')
+            OR native.exhausted
+            OR (topup_job.state IS NOT DISTINCT FROM 'dead' AND p.state='succeeded' AND NOT evidence.credited))
             AND review.observed IS DISTINCT FROM version.observed AS pending
     ) needs_review
     WHERE ($1::uuid IS NULL OR p.id=$1) AND ($2::uuid IS NULL OR p.account_id=$2)
@@ -271,6 +337,7 @@ async fn lock_evidence(conn: &mut sqlx::PgConnection, id: Uuid, payer: Uuid) -> 
     // The caller already holds the payer account lock shared with signed
     // settlement and hold release. Follow refund dispatch's refund-before-intent
     // order and the native ledger's intent-before-wallet order.
+    // Native bookings and payout audit rows are inserted under these same locks.
     for (statement, key) in [
         (
             "SELECT operation_id FROM commerce_refunds WHERE intent_id=$1 FOR UPDATE",
@@ -291,7 +358,7 @@ async fn lock_evidence(conn: &mut sqlx::PgConnection, id: Uuid, payer: Uuid) -> 
     }
     crate::rbac::mutation_budget(conn).await?;
     sqlx::query(
-        "SELECT id FROM outbox WHERE (kind='commerce.refund' AND idempotency_key=$1)
+        "SELECT id FROM outbox WHERE (kind IN ('commerce.refund','wallet.top_up') AND idempotency_key=$1)
          OR (kind='payments.coin_refund' AND idempotency_key IN
             (SELECT id::text FROM coin_purchase_orders WHERE payment_intent_id=$2))
          ORDER BY id FOR UPDATE",
@@ -310,6 +377,7 @@ async fn lock_evidence(conn: &mut sqlx::PgConnection, id: Uuid, payer: Uuid) -> 
 )]
 struct Page {
     chrome: Chrome,
+    locale: Locale,
     rows: Vec<Payment>,
     path: &'static str,
     detail: bool,
@@ -318,6 +386,7 @@ struct Page {
     next: Option<Uuid>,
     csrf: String,
     request_id: Uuid,
+    refund_label: String,
     refunds: bool,
 }
 
@@ -364,7 +433,10 @@ pub(in crate::commerce) async fn review(
     } else {
         String::new()
     };
+    let refund_label =
+        Locale(if chrome.lang == "en" { "en" } else { "pl" }).text("qualification-refund");
     render(&Page {
+        locale: Locale(if chrome.lang == "en" { "en" } else { "pl" }),
         chrome,
         rows,
         path: review_path(&uri),
@@ -374,6 +446,7 @@ pub(in crate::commerce) async fn review(
         next,
         csrf,
         request_id: Uuid::now_v7(),
+        refund_label,
         refunds: payment_actions_enabled() && enabled("OTERYN_REFUNDS_ENABLED"),
     })
 }
@@ -467,9 +540,7 @@ pub(in crate::commerce) async fn record_review(
 
 fn review_chrome(chrome: Option<Extension<Chrome>>, headers: &HeaderMap) -> Chrome {
     chrome.map(|value| value.0).unwrap_or_else(|| Chrome {
-        lang: super::super::http::Locale::from_headers(headers)
-            .0
-            .to_owned(),
+        lang: Locale::from_headers(headers).0.to_owned(),
         ..Chrome::default()
     })
 }

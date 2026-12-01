@@ -55,6 +55,21 @@ impl AttemptHook for Policy {
     }
 }
 type Service = Codes<Policy, Policy, Policy, Policy>;
+
+// Wallet credits account for paid browser checkouts even in these focused schemas.
+pub(crate) async fn migrate_checkout_capacity(pool: &sqlx::PgPool) {
+    for migration in [
+        include_str!("../../../migrations/20261105153000_t31_payments.sql"),
+        include_str!("../../../migrations/20261105220232_t32_topups.sql"),
+        include_str!("../../../migrations/20261115110008_fix_08_checkout_and_publication.sql")
+            .split("-- Publication progress")
+            .next()
+            .unwrap(),
+    ] {
+        sqlx::raw_sql(migration).execute(pool).await.unwrap();
+    }
+}
+
 struct Database {
     pool: PgPool,
     admin: PgPool,
@@ -96,6 +111,7 @@ impl Database {
         ] {
             sqlx::raw_sql(migration).execute(&pool).await.unwrap();
         }
+        migrate_checkout_capacity(&pool).await;
         sqlx::raw_sql(
             include_str!("../../../migrations/20261115225000_fix_a3-l6_incoming_capacity.sql")
                 .split("-- Preserve")

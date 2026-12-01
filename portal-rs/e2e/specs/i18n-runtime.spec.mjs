@@ -210,7 +210,7 @@ test.afterAll(async () => {
   await warmPlayerContext?.close();
 });
 
-test('isolated promotion and collection fixtures preserve exact cold and warm responses', async ({ browser }, info) => {
+test('configured promotion stays unavailable and collection fixtures preserve cold and warm responses', async ({ browser }, info) => {
   test.setTimeout(240_000);
   const locale = info.project.metadata.locale;
   const listing = uuid7();
@@ -218,10 +218,12 @@ test('isolated promotion and collection fixtures preserve exact cold and warm re
   const expected = expectations.get(promotionRoute);
   expect(expected?.actor).toBe('player');
   const witness = `player ${locale} ${promotionRoute}`;
+  // The configured portal has no qualified promotion adapter. The enabled
+  // quote is exercised by postgres_promotion_router_binds_session_actor_and_path_listing.
   await withFreshCommercePortal(browser, locale, {
     OTERYN_BAZAAR_MODERATION: 'true',
-    OTERYN_BAZAAR_PROMOTIONS: 'true',
-  }, async (quotePage, databaseURL, account) => {
+    OTERYN_BAZAAR_PROMOTIONS: 'false',
+  }, async (configuredPage, databaseURL, account) => {
     const db = pool(databaseURL);
     const revision = uuid7();
     try {
@@ -231,8 +233,8 @@ test('isolated promotion and collection fixtures preserve exact cold and warm re
          VALUES ($1, $2, 'item', 'auction', 'coins', 100, false, 'active', now()+interval '1 day')`,
         [listing, account.id],
       );
-      expect((await quotePage.goto(target)).status(), witness).toBe(expected.status);
-      await assertLocale(quotePage, locale, witness);
+      expect((await configuredPage.goto(target)).status(), `${witness} (before fee revision)`).toBe(404);
+      await assertLocale(configuredPage, locale, `${witness} (before fee revision)`);
       await db.query(
         `INSERT INTO bazaar_fee_revisions
            (id, actor, coin_bps, gold_bps, listing_fee, promotion_price, reason)
@@ -242,9 +244,9 @@ test('isolated promotion and collection fixtures preserve exact cold and warm re
     } finally {
       await db.end();
     }
-    expect((await quotePage.goto(target)).status(), `${witness} (warm quote)`).toBe(200);
-    await expect(quotePage.locator('main input[name="fee_revision"]')).toHaveValue(revision);
-    await assertLocale(quotePage, locale, `${witness} (warm quote)`);
+    expect((await configuredPage.goto(target)).status(), `${witness} (after fee revision)`).toBe(404);
+    await expect(configuredPage.locator('main input[name="fee_revision"]')).toHaveCount(0);
+    await assertLocale(configuredPage, locale, `${witness} (after fee revision)`);
   });
 
   const cold = await playerContext.newPage();
@@ -297,7 +299,7 @@ test('locale parity across the GET route inventory', async ({ browser, page: ano
     for (const [actor, page] of [['anonymous', anonymous], ['player', player], ['staff', staff]]) {
       let documents = 0;
       for (const { route } of routes) {
-        // The player's promotion form needs a separate DB to check the absent fee revision.
+        // The isolated fixture checks the configured route before and after fee insertion.
         if (actor === 'player' && route === promotionRoute) continue;
         const expected = expectations.get(route);
         expect(expected, `GET inventory route requires a harness expectation: ${route}`).toBeDefined();

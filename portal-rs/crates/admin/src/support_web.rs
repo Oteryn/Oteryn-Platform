@@ -32,6 +32,7 @@ impl<A, B: Backend> Panel<A, B> {
 }
 pub(crate) const REPORTS_PATH: &str = "/admin/moderation/reports";
 const MAX_PAGE: u32 = 10000;
+const CREATE_PATH: &str = "/admin/moderation/enforcement/create";
 const APPEALS_PATH: &str = "/admin/moderation/enforcement/appeals";
 const CHARACTER_ENFORCEMENT_FLAG: &str = "PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED";
 
@@ -175,10 +176,7 @@ fn area_routes<A: AccountStateReader + 'static, B: Backend>(
     let routes = Router::new();
     let routes = if area == Area::Enforcement {
         routes
-            .route(
-                "/admin/moderation/enforcement/create",
-                get(create_page::<A, B>),
-            )
+            .route(CREATE_PATH, get(create_page::<A, B>))
             .route(APPEALS_PATH, get(appeal_queue::<A, B>))
     } else {
         routes
@@ -298,6 +296,7 @@ async fn list<A: AccountStateReader, B: Backend>(
         paging,
         TicketFilter::default(),
         language(&headers),
+        !s.game_profiles().is_empty(),
     )
     .await
 }
@@ -317,7 +316,7 @@ async fn ticket_queue<A: AccountStateReader, B: Backend>(
         }
         .response(StatusCode::BAD_REQUEST);
     };
-    queue(&s.backend, Area::Tickets, paging, filter, lang).await
+    queue(&s.backend, Area::Tickets, paging, filter, lang, false).await
 }
 
 #[derive(Template)]
@@ -381,6 +380,7 @@ async fn queue<B: Backend>(
     paging: Paging,
     filter: TicketFilter,
     lang: &str,
+    game_issuance: bool,
 ) -> Response {
     let page = paging.page.unwrap_or(1);
     if page == 0 || page > MAX_PAGE || !filter.valid() {
@@ -408,8 +408,17 @@ async fn queue<B: Backend>(
     );
     if area == Area::Enforcement {
         body.push_str(&format!(
-            "<li><a href=\"/admin/moderation/enforcement/create\">{}</a></li><li><a href=\"{APPEALS_PATH}\">{}</a></li>",
+            "<li><a href=\"{CREATE_PATH}\">{}</a></li>",
             text(lang, "create"),
+        ));
+        if game_issuance {
+            body.push_str(&format!(
+                "<li><a href=\"{CREATE_PATH}#game-sanction\">{}</a></li>",
+                text(lang, "issue_game_sanction"),
+            ));
+        }
+        body.push_str(&format!(
+            "<li><a href=\"{APPEALS_PATH}\">{}</a></li>",
             text(lang, "appeal_queue"),
         ));
     }
@@ -1010,7 +1019,7 @@ async fn render_record(
 #[template(
     ext = "html",
     source = r#"
-<h3>{{ self.t("issue_game_sanction") }}</h3>
+<h3 id="game-sanction">{{ self.t("issue_game_sanction") }}</h3>
 <p><a href="{{ self.confirmation_path() }}">{{ self.t("password-confirmation") }}</a></p>
 <form method="post" action="{{ path }}/{{ request_key }}" class="op-stack">
   <input type="hidden" name="_csrf" value="{{ csrf }}">
@@ -1135,8 +1144,8 @@ async fn change<A: AccountStateReader, B: Backend>(
     if input.command.area() != area {
         return status(Error::Invalid, lang);
     }
-    if let Command::CharacterSanction { create, .. } = input.command
-        && (!character_enabled || (create && !s.backend.legacy_character_creation_available()))
+    if let Command::CharacterSanction { create, .. } = &input.command
+        && (!character_enabled || (*create && !s.backend.legacy_character_creation_available()))
     {
         return status(Error::NotFound, lang);
     }

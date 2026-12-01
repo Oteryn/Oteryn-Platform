@@ -133,6 +133,149 @@ fn backend(pool: &PgPool, enabled: bool) -> Result<StaffSupport, String> {
     .map_err(|error| error.to_string())
 }
 
+#[tokio::test]
+async fn postgres_configured_character_issuance_and_typed_appeals() -> TestResult {
+    with_database(character_issuance_and_appeals).await
+}
+
+async fn character_issuance_and_appeals(pool: &PgPool) -> TestResult {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use oteryn_admin::support::{GameSanction, GameSanctionIssuer, GameSanctionProfile};
+    use std::num::NonZeroU16;
+    use tower::ServiceExt;
+
+    let staff = Uuid::now_v7();
+    let owner = Uuid::now_v7();
+    let character = Uuid::now_v7();
+    let world = Uuid::now_v7();
+    for id in [staff, owner] {
+        sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'fixture','active','en',now())")
+            .bind(id).bind(format!("{id}@example.invalid")).execute(pool).await?;
+    }
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_master_senior'")
+        .bind(staff).execute(pool).await?;
+    let (proof, staff_cookie) = crate::test_staff::proof_with_cookie(pool, staff).await?;
+    let (_, owner_cookie) = crate::test_staff::proof_with_cookie(pool, owner).await?;
+    crate::test_staff::recent_password(pool, &staff_cookie).await?;
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority='fixture',complete_through=$1,observed_at=$1 WHERE id=1")
+        .bind(now).execute(pool).await?;
+    sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,'fixture','1','1',$2,decode(repeat('00',32),'hex'))")
+        .bind(owner).bind(now).execute(pool).await?;
+    sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,'Appeal Fixture','AVAILABLE')")
+        .bind(owner).bind(character).bind(world).execute(pool).await?;
+    sqlx::query("INSERT INTO pd_ownership_baselines(character_id,account_id,world_id,character_revision,from_projection_revision,to_projection_revision,projection_epoch,recovery_generation,accepted_at) VALUES($1,$2,$3,1,1,1,1,1,now()-interval '1 hour')")
+        .bind(character).bind(owner).bind(world).execute(pool).await?;
+
+    let context = CheckContext {
+        account: staff,
+        require_staff_mfa: true,
+        mfa_verified: true,
+        session_proof: Some(proof),
+    };
+    let operation = Uuid::now_v7();
+    let sanction = GameSanction {
+        profile: GameSanctionProfile::Mute,
+        target: owner,
+        character,
+        reason_code: NonZeroU16::MIN,
+        public_reason: "Chat moderation".into(),
+        moderator_notes: "Staff-only moderation note".into(),
+        effective_at: now - 1,
+        expires_at: now + 600,
+    };
+    let mut tx = pool.begin().await?;
+    let disabled = enforcement::StaffIssuer {
+        pool: pool.clone(),
+        profiles: Profiles::default(),
+    };
+    assert_eq!(
+        disabled.issue(&mut tx, context, operation, &sanction).await,
+        Err(Error::NotFound)
+    );
+    let issuer = enforcement::StaffIssuer {
+        pool: pool.clone(),
+        profiles: Profiles::parse(Some(r#"["MUTE"]"#))?,
+    };
+    enforcement::lock_ownership(&mut tx)
+        .await
+        .map_err(|error| format!("character ownership fence: {error:?}"))?;
+    issuer.issue(&mut tx, context, operation, &sanction).await?;
+    tx.commit().await?;
+    let (stream, digest): (Uuid, String) = sqlx::query_as(
+        "SELECT sanction_stream_id,command_digest FROM support_enforcement_commands WHERE operation_id=$1",
+    )
+    .bind(operation)
+    .fetch_one(pool)
+    .await?;
+    for (revision, state, code, accepted, stream_state, until) in [
+        (
+            1,
+            "ACCEPTED_PENDING",
+            "PENDING_RUNTIME",
+            1,
+            "PENDING",
+            Some((now + 600) * 1000),
+        ),
+        (2, "REJECTED", "TARGET_NOT_APPLICABLE", 0, "NONE", None),
+    ] {
+        let receipt = format!(
+            concat!(
+                r#"{{"schema":"oteryn.enforcement_result.v1","operation_id":"{}","sanction_stream_id":"{}","#,
+                r#""command_digest":"{}","receipt_revision":{},"state":"{}","result_code":"{}","#,
+                r#""accepted_decision_revision":{},"stream_state":"{}","effective_until_ms":{},"#,
+                r#""runtime_effect":"NONE","capability_revision":"enforcement.1","recovery_generation":1,"decided_at_ms":{}}}"#,
+            ),
+            operation,
+            stream,
+            digest,
+            revision,
+            state,
+            code,
+            accepted,
+            stream_state,
+            serde_json::to_string(&until)?,
+            now * 1000 + revision,
+        );
+        enforcement::ingest_test_receipt(pool, receipt.as_bytes()).await?;
+    }
+
+    let app = crate::appeals::router(pool.clone(), "https://portal.example.test");
+    let history = "/en/account/sanctions";
+    let detail = format!("{history}/{stream}");
+    let get = |path: &str, cookie: &str| {
+        let app = app.clone();
+        let request = Request::get(path)
+            .header("cookie", cookie)
+            .body(Body::empty());
+        async move { Ok::<_, Box<dyn std::error::Error>>(app.oneshot(request?).await?) }
+    };
+    assert_eq!(
+        get(&detail, &staff_cookie).await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get(&format!("{history}/{}", Uuid::nil()), &owner_cookie)
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    for path in [history, detail.as_str()] {
+        let page = get(path, &owner_cookie).await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(page.into_body(), 100_000).await?.to_vec())?;
+        assert!(html.contains("<dt>Latest Game command</dt><dd>Rejected by Game</dd>"));
+        assert!(html.contains("<dt>Platform decision</dt><dd>Active</dd>"));
+        assert!(html.contains("<dt>Type</dt><dd>Mute</dd>"));
+        assert!(html.contains(&format!("<dt>Character</dt><dd>{character}</dd>")));
+        assert!(!html.contains("Staff-only moderation note"));
+    }
+    Ok(())
+}
+
 async fn typed_appeals(
     pool: &PgPool,
     auth: &Authorizer<PortalIdentity>,
