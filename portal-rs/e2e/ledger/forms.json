@@ -6319,7 +6319,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 989,
+    "line": 1001,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",

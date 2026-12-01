@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 mod player;
 mod web;
+pub(crate) use web::decision_notice;
 pub use web::router;
 
 #[derive(Debug, Default, Clone, Copy)]

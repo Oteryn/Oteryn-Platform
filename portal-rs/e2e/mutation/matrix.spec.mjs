@@ -4961,8 +4961,8 @@ test('enforcement forms bind sanctions and appeal decisions to staff authority a
        FROM sanctions s JOIN support_appeal_workflows a ON a.sanction_id=s.id WHERE s.id=$1`, [id],
     );
     const verification = lang === 'pl'
-      ? 'Niektóre informacje nie zostały zaakceptowane. Sprawdź dane i spróbuj ponownie.'
-      : 'Some information could not be accepted. Check your input and try again.';
+      ? 'Sprawdź przesłane dane i podaj powód.'
+      : 'Check the submitted values and provide a reason.';
     const check = async (input, snapshot, baseline, samples, message = verification) => {
       await rejected({ page, ...input, snapshot, baseline });
       for (const { screen, token } of wrong) {
@@ -5019,7 +5019,7 @@ test('enforcement forms bind sanctions and appeal decisions to staff authority a
       expect(await snapshot()).toEqual(ended);
     };
     await end(await issue('restriction', {
-      effective_at: String(now - 120), expires_at: String(now - 60),
+      effective_at: String(now - 3660), expires_at: String(now - 60),
     }), 'expired');
     await end(await issue('suspension'), 'revoked');
 
@@ -5048,31 +5048,37 @@ test('enforcement forms bind sanctions and appeal decisions to staff authority a
       await expect(page.locator('main')).toContainText(message);
       let row = { ...created.record, appeal: 'requested', appeal_version: 2 };
       expect(await created.snapshot()).toEqual([row]);
+      const outcomeField = page.locator(`${appealForm} [name=appeal_outcome]`);
+      await expect(outcomeField).toHaveJSProperty('maxLength', 4000);
+      await expect(outcomeField).toHaveJSProperty('required', false);
       const appealValidation = lang === 'pl'
-        ? 'Wybierz, czy utrzymać, czy uchylić sankcję, i wpisz uzasadnienie decyzji.'
-        : 'Choose whether to uphold or overturn the sanction and enter a non-blank decision reason';
+        ? 'Wybierz status odwołania. Uzasadnienie nie może być puste w przypadku decyzji końcowej. Użyj maksymalnie 4000 znaków.'
+        : 'Choose an appeal status. For a final decision, enter a non-blank decision reason. Use at most 4,000 characters.';
       for (const appeal_status of ['reviewing', decision]) {
-        const appeal_outcome = `Local appeal decision ${appeal_status}.`;
+        const final = appeal_status !== 'reviewing';
+        let appeal_outcome = final ? `Local appeal decision ${appeal_status}.` : '';
+        if (appeal_status === 'accepted') appeal_outcome = `${appeal_outcome}\n`.padEnd(4000, 'x');
         const offer = await prepare(page, appealForm, { appeal_status, appeal_outcome });
         await check(offer, created.snapshot, [row], [
           { name: 'empty appealed state', patch: { appeal_status: '' } },
           { name: 'overlong appeal outcome', patch: { appeal_outcome: 'x'.repeat(4001) } },
           { name: 'wrong appealed state type', patch: { appeal_status: '1' } },
           { name: 'state outside the supported values', patch: { appeal_status: 'accepted ' } },
+          ...(final ? [{ name: 'blank final decision reason', patch: { appeal_outcome: '   ' } }] : []),
         ], appealValidation);
-        if (appeal_status === 'reviewing') {
-          // The legacy POST still supports a review transition. The form exposes final decisions.
-          await expect(page.locator(`${appealForm} option[value=reviewing]`)).toHaveCount(0);
-          const reviewing = await sendForm(page, offer.url, offer.fields);
-          expect(reviewing.status()).toBe(303);
-          expect(reviewing.headers().location).toBe(`${base}/${created.id}`);
-          expect((await page.reload()).status()).toBe(200);
-        } else {
-          await page.locator(`${appealForm} [name=appeal_status]`).selectOption(appeal_status);
-          await submit(page, appealForm, { appeal_outcome });
-        }
-        await expect(page.getByText(appeal_outcome, { exact: false })).toBeVisible();
-        row = { ...row, appeal: appeal_status, outcome: appeal_outcome, version: row.version + 1,
+        await page.locator(`${appealForm} [name=appeal_status]`).selectOption(appeal_status);
+        const [saved] = await Promise.all([
+          page.waitForResponse(response => response.url() === offer.url && response.request().method() === 'POST'),
+          submit(page, appealForm, { appeal_outcome }),
+        ]);
+        expect(saved.status()).toBe(303);
+        expect(saved.headers().location).toBe(`${base}/${created.id}`);
+        await expect(page).toHaveURL(offer.url);
+        if (final) await expect(page.getByText(appeal_outcome, { exact: false })).toBeVisible();
+        else await expect(page.locator('main')).toContainText(
+          lang === 'pl' ? 'Odwołanie w trakcie rozpatrywania' : 'Appeal under review',
+        );
+        row = { ...row, appeal: appeal_status, outcome: appeal_outcome || null, version: row.version + 1,
           appeal_version: row.appeal_version + 1, status: appeal_status === 'accepted' ? 'revoked' : 'active' };
         expect(await created.snapshot()).toEqual([row]);
         expect((await sendForm(page, offer.url, offer.fields)).status()).toBe(409);

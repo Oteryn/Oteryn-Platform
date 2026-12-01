@@ -229,14 +229,19 @@ test('report creation, validation, staff decisions and public history', async ({
   });
 });
 
+test('moderator is refused the reports and tickets queues', async ({ browser }, info) => {
+  await actor(browser, info, 'moderator', async staff => {
+    await open(staff, staffReports, 403);
+    await open(staff, staffTickets, 403);
+  });
+});
+
 test('moderator creates sanctions, revokes them, and adjudicates requested appeals', async ({ browser }, info) => {
   test.setTimeout(420_000);
   const lang = info.project.metadata.locale;
   const a = copy('moderation', lang);
   await actor(browser, info, null, async (player, account) => {
     await actor(browser, info, 'moderator', async staff => {
-      await open(staff, staffReports, 403);
-      await open(staff, staffTickets, 403);
       const now = Math.floor(Date.now() / 1000);
       const values = {
         target: account.id, category: 'warning', status: 'active', public_reason: '',
@@ -245,7 +250,10 @@ test('moderator creates sanctions, revokes them, and adjudicates requested appea
       const sanction = staffForm(staff, 'sanction');
       const appeal = staffForm(staff, 'appeal');
       for (const decision of ['accepted', 'rejected', 'revoked', 'expired']) {
-        if (decision === 'expired') values.expires_at = String(now - 1);
+        if (decision === 'expired') {
+          values.effective_at = String(now - 3601);
+          values.expires_at = String(now - 1);
+        }
         values.public_reason = `Sanction ${decision} ${randomUUID()}`;
         await open(staff, enforcement);
         await staff.getByRole('link', { name: a.create }).click();
@@ -284,17 +292,16 @@ test('moderator creates sanctions, revokes them, and adjudicates requested appea
           await expect(player).toHaveURL(appealPath);
           await labels(player, [message]);
           await staff.reload();
-          await labels(staff, [a.appeal_status, a.requested, a.appeal_outcome, a.appeal, a.public, message]);
+          await labels(staff, [a.appeal_status, a['appeal-requested'], a.appeal_outcome, a.appeal, a.public, message]);
           await expect(appeal.locator('select[name=appeal_status] option')).toHaveText([
-            a.choose_decision, a.overturn, a.uphold,
+            a.choose_decision, a.reviewing, a.overturn, a.uphold,
           ]);
-          // The endpoint still accepts the legacy review transition. The form only offers final decisions.
-          const { _csrf, ...fields } = await appeal.evaluate(form => Object.fromEntries(new FormData(form)));
-          const review = { ...fields, action: 'appeal', appeal_status: 'reviewing', appeal_outcome: 'Review started' };
-          await mutation(staff, detail(staff), review, 403);
-          await mutation(staff, detail(staff), { ...review, _csrf }, 303);
-          await staff.reload();
+          await submitForm(appeal, { appeal_status: 'reviewing', appeal_outcome: 'Review started' });
           await labels(staff, [a.reviewing, 'Review started']);
+          expect(await query('SELECT status, outcome FROM support_appeal_workflows WHERE sanction_id=$1', [id]))
+            .toEqual([{ status: 'reviewing', outcome: 'Review started' }]);
+          await player.reload();
+          await labels(player, [a.reviewing, 'Review started']);
           await submitForm(appeal, { appeal_status: decision, appeal_outcome: `Appeal ${decision}` }, {
             bad: { appeal_outcome: ' ' },
           });

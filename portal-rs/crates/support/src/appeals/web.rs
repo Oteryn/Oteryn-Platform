@@ -91,6 +91,37 @@ impl Locale {
     }
 }
 
+pub(crate) fn decision_notice(
+    locale: oteryn_notify::Locale,
+    status: &str,
+    outcome: &str,
+) -> String {
+    let locale = match locale {
+        oteryn_notify::Locale::Pl => Locale("pl"),
+        oteryn_notify::Locale::En => Locale("en"),
+    };
+    format!("{}: {}", locale.text(status), outcome.trim())
+}
+
+#[cfg(test)]
+#[test]
+fn appeal_decision_notices_use_the_appeal_catalog() {
+    use oteryn_notify::Locale::{En, Pl};
+
+    assert_eq!(
+        decision_notice(En, "reviewing", ""),
+        "Appeal under review: "
+    );
+    assert_eq!(
+        decision_notice(Pl, "accepted", "  Uzasadnienie  "),
+        "Odwołanie uwzględnione: Uzasadnienie"
+    );
+    assert_eq!(
+        decision_notice(En, "rejected", "Reason"),
+        "Appeal rejected: Reason"
+    );
+}
+
 #[derive(Template)]
 #[template(path = "support/sanctions.html", config = "src/appeals/askama.toml")]
 struct Page {

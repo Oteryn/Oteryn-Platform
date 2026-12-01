@@ -917,6 +917,11 @@ async fn render_record(
                     "<p><label>{}<br><input class=\"op-input\" type=\"number\" name=\"{field}\" value=\"{}\" min=\"1\" required></label></p>",
                     text(lang, field), escape(&value)
                 ));
+            } else if *field == "appeal_outcome" {
+                body.push_str(&format!(
+                    "<p><label>{}<br><textarea class=\"op-input\" name=\"{field}\" rows=\"3\" cols=\"24\" maxlength=\"{MAX_APPEAL_OUTCOME_LENGTH}\" aria-describedby=\"appeal-outcome-hint\"></textarea></label></p><p id=\"appeal-outcome-hint\">{}</p>",
+                    text(lang, field), text(lang, "appeal-outcome-hint")
+                ));
             } else if choices.is_empty() {
                 body.push_str(&format!("<p><label>{}<br><textarea class=\"op-input\" name=\"{field}\" rows=\"3\" cols=\"24\" maxlength=\"8000\">{}</textarea></label></p>",text(lang,field),escape(&value)));
             } else {
@@ -949,7 +954,14 @@ async fn render_record(
                     body.push_str(&format!(
                         "<option value=\"{choice}\"{}>{}</option>",
                         if value == *choice { " selected" } else { "" },
-                        text(lang, choice)
+                        text(
+                            lang,
+                            match (*field, *choice) {
+                                ("appeal_status", "accepted") => "overturn",
+                                ("appeal_status", "rejected") => "uphold",
+                                _ => choice,
+                            }
+                        )
                     ));
                 }
                 body.push_str("</select></label></p>");
@@ -1088,7 +1100,7 @@ async fn change<A: AccountStateReader, B: Backend>(
         Ok(input) => input,
         Err(status) => return status.into_response(),
     };
-    let input = match input {
+    let mut input = match input {
         Ok(Form(input)) => input,
         Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
             return invalid_mutation(&headers);
@@ -1100,6 +1112,9 @@ async fn change<A: AccountStateReader, B: Backend>(
     }
     if !character_enabled && matches!(input.command, Command::CharacterSanction { .. }) {
         return status(Error::NotFound, lang);
+    }
+    if let Command::Appeal { appeal_outcome, .. } = &mut input.command {
+        *appeal_outcome = oteryn_web::normalize_textarea(appeal_outcome);
     }
     let reason = match input.reason() {
         Ok(reason) => reason,
@@ -1125,8 +1140,54 @@ async fn change<A: AccountStateReader, B: Backend>(
     .await
     {
         Ok(()) => Redirect::to(&destination).into_response(),
+        Err(e @ (Error::Invalid | Error::Conflict))
+            if matches!(input.command, Command::Appeal { .. }) =>
+        {
+            appeal_refusal(e, lang, &destination)
+        }
         Err(e) => status(e, lang),
     }
+}
+
+fn appeal_refusal(error: Error, lang: &str, path: &str) -> Response {
+    let language = if lang == "en" {
+        oteryn_web::Language::En
+    } else {
+        oteryn_web::Language::Pl
+    };
+    let (code, title, message) = if error == Error::Conflict {
+        (
+            StatusCode::CONFLICT,
+            language.text("appeals-conflict-title"),
+            language.text("appeals-conflict-description"),
+        )
+    } else {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            language.text("error-422-title"),
+            text(lang, "appeal-invalid"),
+        )
+    };
+    oteryn_web::render_form_refusal(
+        code,
+        &AppealRefusal {
+            lang,
+            title,
+            message,
+            path,
+            back: text(lang, "appeal-back"),
+        },
+    )
+}
+
+#[derive(Template)]
+#[template(path = "support_appeal_refusal.html")]
+struct AppealRefusal<'a> {
+    lang: &'a str,
+    title: String,
+    message: String,
+    path: &'a str,
+    back: String,
 }
 
 #[cfg(test)]
@@ -1153,6 +1214,26 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn appeal_choice_requires_a_reason_only_for_final_decisions() {
+        for (fields, expected) in [
+            ("appeal_status=reviewing", Ok(())),
+            ("appeal_status=accepted", Err(Error::Invalid)),
+            (
+                "appeal_status=rejected&appeal_outcome=+++",
+                Err(Error::Invalid),
+            ),
+            ("appeal_outcome=Reason", Err(Error::Invalid)),
+            ("appeal_status=accepted&appeal_outcome=Reason", Ok(())),
+        ] {
+            let input: Input =
+                serde_urlencoded::from_str(&format!("lock_version=1&action=appeal&{fields}"))
+                    .unwrap();
+            assert_eq!(input.command.validate(), expected);
+        }
+    }
+
     #[test]
     fn game_sanction_form_requires_a_timed_character_profile()
     -> Result<(), Box<dyn std::error::Error>> {

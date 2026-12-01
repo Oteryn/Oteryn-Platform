@@ -229,6 +229,15 @@ async fn typed_appeals(
             expires_at: Some(ends / 1000),
         };
         let command = if direct { &revoke } else { &accept };
+        let accepted_notices = || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM notifications WHERE account_id=$1
+                 AND body LIKE '%Appeal accepted: Review confirmed the restriction should be lifted%'",
+            )
+            .bind(owner)
+            .fetch_one(pool)
+        };
+        let notices_before = accepted_notices().await?;
         let (version, display_revision) = if should_revoke && !direct {
             let review = Command::Appeal {
                 appeal_status: "reviewing".into(),
@@ -246,6 +255,12 @@ async fn typed_appeals(
             .await?;
             let reviewing = backend.load(Area::Enforcement, stream, None).await?;
             assert_eq!(reviewing.appeal_status.as_deref(), Some("reviewing"));
+            assert!(sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM notifications WHERE account_id=$1 AND body LIKE '%Appeal under review:%')"
+            )
+            .bind(owner)
+            .fetch_one(pool)
+            .await?);
             (reviewing.version, 2)
         } else {
             (detail.version, 1)
@@ -261,6 +276,7 @@ async fn typed_appeals(
             let rolled_back = backend.load(Area::Enforcement, stream, None).await?;
             assert_eq!(rolled_back.version, version);
             assert_eq!(rolled_back.appeal_status.as_deref(), Some("reviewing"));
+            assert_eq!(accepted_notices().await?, notices_before);
             let (revision, revoked): (i64, bool) = sqlx::query_as("SELECT decision_revision,revoked FROM support_sanction_export_revisions WHERE sanction_stream_id=$1 ORDER BY decision_revision DESC LIMIT 1")
                 .bind(stream).fetch_one(pool).await?;
             assert_eq!((revision, revoked), (display_revision, false));
@@ -280,6 +296,10 @@ async fn typed_appeals(
         assert_eq!(
             execute(pool, auth, &backend, context, stream, version, command).await,
             Err(Error::Conflict)
+        );
+        assert_eq!(
+            accepted_notices().await?,
+            notices_before + i64::from(!direct)
         );
         let after = backend.load(Area::Enforcement, stream, None).await?;
         assert_eq!(

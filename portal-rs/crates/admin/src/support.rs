@@ -174,7 +174,9 @@ pub enum Command {
     ApproveSanction,
     IssueGameSanction(GameSanction),
     Appeal {
+        #[serde(default)]
         appeal_status: String,
+        #[serde(default)]
         appeal_outcome: String,
     },
 }

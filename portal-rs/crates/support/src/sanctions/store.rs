@@ -836,8 +836,7 @@ impl Service {
         if notify_player {
             notify(tx, notifications, target, |locale| {
                 if let Command::Appeal { appeal_status, .. } = command {
-                    let locale = crate::reports::web::Locale::from(locale);
-                    format!("{}: {}", locale.text(appeal_status), body)
+                    appeals::decision_notice(locale, appeal_status, &body)
                 } else {
                     body
                 }
@@ -979,9 +978,12 @@ impl Service {
             self.issue_staff_revocation(tx, context, (id, target), &next)
                 .await?;
         }
-        notify(tx, notifications, target, |locale| {
-            let locale = crate::reports::web::Locale::from(locale);
-            format!("{}: {}", locale.text(label), body)
+        notify(tx, notifications, target, |locale| match command {
+            Command::Appeal { .. } => appeals::decision_notice(locale, label, body),
+            _ => {
+                let locale = crate::reports::web::Locale::from(locale);
+                format!("{}: {}", locale.text(label), body)
+            }
         })
         .await?;
         Ok((

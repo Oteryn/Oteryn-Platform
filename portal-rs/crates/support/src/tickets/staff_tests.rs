@@ -1257,6 +1257,12 @@ async fn browser_appeals(
         decide(staff_cookie, decision.into()).await?,
         StatusCode::SEE_OTHER
     );
+    assert!(sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM notifications WHERE account_id=$1 AND body LIKE '%Appeal accepted: Overturned%')"
+    )
+    .bind(owner)
+    .fetch_one(pool)
+    .await?);
     // Even a fresh lock version cannot reopen or reverse a terminal decision.
     assert_eq!(
         decide(

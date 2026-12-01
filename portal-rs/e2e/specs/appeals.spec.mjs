@@ -175,8 +175,11 @@ test('players appeal their own sanctions and staff uphold or overturn them', asy
       const form = staff.page.locator('form:has(input[value=appeal])');
       const selector = form.locator('[name=appeal_status]');
       const outcomeField = form.locator('[name=appeal_outcome]');
-      await expect(outcomeField).toHaveJSProperty('required', true);
+      await expect(outcomeField).toHaveJSProperty('required', false);
       await expect(outcomeField).toHaveJSProperty('maxLength', 4000);
+      await expect(outcomeField).toHaveAccessibleDescription(lang === 'pl'
+        ? 'Publiczna notatka jest opcjonalna przy rozpoczęciu rozpatrywania. Decyzja końcowa wymaga uzasadnienia.'
+        : 'A public note is optional when starting review. A final decision requires a reason.');
       await expect(selector).toHaveValue('');
       await expect(selector.locator('option:checked')).toHaveJSProperty('disabled', true);
       await outcomeField.fill(outcome);
