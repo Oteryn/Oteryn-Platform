@@ -2007,6 +2007,159 @@ async fn postgres_identity_adapter_sessions_logout_and_two_person_reset() {
     );
 }
 
+#[tokio::test]
+async fn postgres_http_staff_assisted_email_change() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open().await.expect("PORTAL_TEST_DATABASE_URL required");
+    sqlx::query(
+        "INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at)
+         VALUES($1,'staff@example.invalid','synthetic-hash','active','en',now())",
+    )
+    .bind(db.approver)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let lookup = |key: &str| match key {
+        "OTERYN_ADMIN_PLAYERS"
+        | "OTERYN_ADMIN_PANEL"
+        | "OTERYN_ADMIN_ACCOUNT_SECURITY_EDITS_ENABLED"
+        | "OTERYN_ACCOUNT_EMAIL_CHANGE" => Some("true".into()),
+        "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+        "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.example.invalid".into()),
+        "OTERYN_MFA_KEY" => Some("ab".repeat(32)),
+        _ => None,
+    };
+    let app = http::configured_router_from(db.pool.clone(), &lookup).unwrap();
+    let cookie = staff_security_cookie(&db.pool, db.approver, 'b').await;
+    let csrf = "a".repeat(64);
+    for (locale, subject, intro) in [
+        ("en", "Email security", "Staff proposed"),
+        (
+            "pl",
+            "Bezpieczeństwo adresu e-mail",
+            "Zespół pomocy zaproponował",
+        ),
+    ] {
+        let owner = Uuid::now_v7();
+        let old_address = format!("owner-{locale}@example.invalid");
+        let new_address = format!("new-{locale}@example.invalid");
+        sqlx::query(
+            "INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at)
+             VALUES($1,$2,'synthetic-hash','active',$3,now())",
+        )
+        .bind(owner)
+        .bind(&old_address)
+        .bind(locale)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let path = format!("/admin/players/{owner}");
+        let post = |body| {
+            app.clone().oneshot(
+                Request::post(&path)
+                    .header("host", "staff.test")
+                    .header("origin", "https://staff.test")
+                    .header("cookie", &cookie)
+                    .header("accept-language", locale)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+        };
+        let action = "action=account-email&reason=support_case";
+        for (body, status) in [
+            (
+                format!("{action}&body={new_address}"),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                format!("_csrf={csrf}&{action}&body=invalid"),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+        ] {
+            assert_eq!(post(body).await.unwrap().status(), status, "{locale}");
+            let writes: (i64, i64, i64) = sqlx::query_as(
+                "SELECT (SELECT count(*) FROM account_email_changes WHERE account_id=$1),
+                        (SELECT count(*) FROM account_email_change_mail m
+                         JOIN account_email_changes c ON c.id=m.change_id WHERE c.account_id=$1),
+                        (SELECT count(*) FROM audit_log WHERE target=$1::uuid::text)",
+            )
+            .bind(owner)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert_eq!(writes, (0, 0, 0));
+            let current: String = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1")
+                .bind(owner)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+            assert_eq!(current, old_address);
+        }
+        let response = post(format!("_csrf={csrf}&{action}&body={new_address}"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "{locale}");
+        assert_eq!(response.headers()["location"], path);
+
+        let proposals: Vec<(Uuid, String, bool)> = sqlx::query_as(
+            "SELECT id, new_email, initiated_by_staff AND owner_approved_at IS NULL
+                    AND confirmed_at IS NULL AND applied_at IS NULL AND cancelled_at IS NULL
+             FROM account_email_changes WHERE account_id=$1",
+        )
+        .bind(owner)
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        let [(proposal, proposed_address, pending)] = proposals.as_slice() else {
+            panic!("expected one proposal for {locale}, got {proposals:?}");
+        };
+        assert_eq!(proposed_address, &new_address);
+        assert!(pending);
+        let current: String = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1")
+            .bind(owner)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(current, old_address);
+
+        let notices: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT recipient,subject,body FROM account_email_change_mail WHERE change_id=$1",
+        )
+        .bind(proposal)
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        let [(recipient, notice_subject, body)] = notices.as_slice() else {
+            panic!("expected one owner notice for {locale}");
+        };
+        assert_eq!(recipient, &old_address);
+        assert_eq!(notice_subject, subject);
+        let parts: Vec<_> = body.split("\n\n").collect();
+        let link = format!("https://portal.example.invalid/{locale}/account/security/email");
+        assert_eq!(parts.len(), 3);
+        assert!(parts[0].starts_with(intro), "{locale}");
+        assert_eq!(parts[1..], [new_address.as_str(), link.as_str()]);
+
+        let audits: Vec<(Uuid, String, serde_json::Value, String)> =
+            sqlx::query_as("SELECT actor,action,after,staff_reason FROM audit_log WHERE target=$1")
+                .bind(owner.to_string())
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            audits,
+            [(
+                db.approver,
+                "players.email.change_requested".into(),
+                json!({"pending": true, "request": proposal}),
+                "support_case".into(),
+            )]
+        );
+    }
+    db.close().await;
+}
+
 async fn staff_security_cookie(pool: &PgPool, account: Uuid, marker: char) -> String {
     let bearer = marker.to_string().repeat(64);
     let grant = oteryn_identity::mfa::random_token().unwrap();
