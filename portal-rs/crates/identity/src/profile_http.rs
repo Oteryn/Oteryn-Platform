@@ -255,15 +255,23 @@ mod tests {
             .await?;
         assert_eq!(guest.status(), StatusCode::FORBIDDEN);
         let cookie = format!("{}={cookie}", session::COOKIE_NAME);
-        let read = app
-            .clone()
-            .oneshot(
-                Request::get(path)
-                    .header(header::COOKIE, &cookie)
-                    .body(Body::empty())?,
-            )
-            .await?;
-        assert_eq!(read.status(), StatusCode::OK);
+        let read = || {
+            let app = app.clone();
+            let cookie = cookie.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::get(path)
+                            .header(header::COOKIE, cookie)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = axum::body::to_bytes(response.into_body(), 32768).await?;
+                Ok::<_, Box<dyn std::error::Error>>(String::from_utf8(body.to_vec())?)
+            }
+        };
+        read().await?;
         let send = |body: String| {
             let app = app.clone();
             let cookie = cookie.clone();
@@ -295,6 +303,7 @@ mod tests {
             .status(),
             StatusCode::UNPROCESSABLE_ENTITY
         );
+        assert!(read().await?.contains("name=\"display_name\" value=\"\""));
         assert_eq!(
             send(format!(
                 "display_name=%C5%BB%C3%B3%C5%82ty+Lis&_csrf={csrf}"
@@ -315,6 +324,22 @@ mod tests {
             .fetch_one(&db.pool)
             .await?;
         assert_eq!(audit_count, 1);
+
+        // Simulate the column written by the older POST with the new schema left in place.
+        for name in ["Saved during rollback", "", name.as_str()] {
+            sqlx::query(
+                "UPDATE accounts SET profile_display_name=$2,updated_at=clock_timestamp() WHERE id=$1",
+            )
+            .bind(owner)
+            .bind(name)
+            .execute(&db.pool)
+            .await?;
+            let html = read().await?;
+            assert!(
+                html.contains(&format!("name=\"display_name\" value=\"{name}\"")),
+                "the newer GET must show the legacy write {name:?}"
+            );
+        }
 
         // Stage closure under the same account lock used by the termination service.
         let schema: String = sqlx::query_scalar("SELECT current_schema()")
@@ -374,16 +399,7 @@ mod tests {
             (StatusCode::CONFLICT, name, audit_count)
         );
 
-        let read = app
-            .oneshot(
-                Request::get(path)
-                    .header(header::COOKIE, &cookie)
-                    .body(Body::empty())?,
-            )
-            .await?;
-        assert_eq!(read.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(read.into_body(), 32768).await?;
-        let html = std::str::from_utf8(&body)?;
+        let html = read().await?;
         assert!(html.contains("Żółty Lis"));
         assert!(html.contains("Pending account closure"));
         assert!(!html.contains("action=\"/en/account/profile\""));
