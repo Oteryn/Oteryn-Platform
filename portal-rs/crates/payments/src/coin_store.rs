@@ -364,6 +364,14 @@ struct OrderRow {
     sandbox_expired: bool,
     environment: String,
 }
+
+#[derive(Debug)]
+pub(crate) struct BrowserCheckout {
+    pub(crate) order: CoinOrder,
+    pub(crate) same_environment: bool,
+    pub(crate) retry_credit: bool,
+}
+
 fn stripe_environment(environment: &str) -> bool {
     environment.starts_with("stripe:")
 }
@@ -1033,21 +1041,9 @@ impl CoinPurchases {
         {
             return Err(CoinError::Conflict);
         }
-        let verified: bool = sqlx::query_scalar(
-            "SELECT EXISTS (
-                SELECT FROM payment_events WHERE intent_id=$1 AND provider=$2 AND state='succeeded'
-             ) AND NOT EXISTS (
-                SELECT FROM coin_purchase_reversals WHERE order_id=$3
-             ) AND NOT EXISTS (
-                SELECT FROM stripe_pre_credit_refunds WHERE order_id=$3 AND outcome IS DISTINCT FROM 'refused'
-             )",
-        )
-        .bind(order.intent)
-        .bind(provider)
-        .bind(order.order.order_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !verified || self.try_credit(&mut tx, &order).await?.is_some() {
+        if !Self::has_retryable_settlement(&mut tx, &order, provider).await?
+            || self.try_credit(&mut tx, &order).await?.is_some()
+        {
             return Err(CoinError::Conflict);
         }
         let reconciled = Self::finish_order(&mut tx, &order, OrderState::Paid, false).await?;
@@ -1063,6 +1059,27 @@ impl CoinPurchases {
         .await?;
         tx.commit().await?;
         Ok(reconciled)
+    }
+
+    async fn has_retryable_settlement(
+        connection: &mut PgConnection,
+        order: &OrderRow,
+        provider: &str,
+    ) -> Result<bool, CoinError> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT FROM payment_events WHERE intent_id=$1 AND provider=$2 AND state='succeeded'
+             ) AND NOT EXISTS (
+                SELECT FROM coin_purchase_reversals WHERE order_id=$3
+             ) AND NOT EXISTS (
+                SELECT FROM stripe_pre_credit_refunds WHERE order_id=$3 AND outcome IS DISTINCT FROM 'refused'
+             )",
+        )
+        .bind(order.intent)
+        .bind(provider)
+        .bind(order.order.order_id)
+        .fetch_one(connection)
+        .await?)
     }
 
     /// Replays first (even after quote expiry), then ownership, then one
@@ -1248,7 +1265,7 @@ impl CoinPurchases {
         payer: Uuid,
         order: Uuid,
         returned: bool,
-    ) -> Result<(CoinOrder, bool), CoinError> {
+    ) -> Result<BrowserCheckout, CoinError> {
         self.enabled()?;
         let row = if returned || (!self.sandbox_enabled() && self.issuance_enabled().is_err()) {
             // Stripe returns and paused sales only display the local state.
@@ -1257,7 +1274,23 @@ impl CoinPurchases {
             self.checkout_row(payer, order).await?
         };
         let same_environment = row.environment == self.environment();
-        Ok((self.public_order(row), same_environment))
+        let retry_credit = same_environment
+            && row.order.state == OrderState::Processing
+            && row.order.review_required
+            && row.order.receipt_id.is_none()
+            && (self.sandbox_enabled()
+                || (self.coin_maturity
+                    && Self::has_retryable_settlement(
+                        &mut *self.pool.acquire().await?,
+                        &row,
+                        self.provider.name(),
+                    )
+                    .await?));
+        Ok(BrowserCheckout {
+            order: self.public_order(row),
+            same_environment,
+            retry_credit,
+        })
     }
 
     /// The hosted page can start checkout. A verified event settles payment.
@@ -1345,15 +1378,12 @@ impl CoinPurchases {
         Ok(row.order)
     }
 
-    pub(crate) async fn sandbox_reconcile(
+    pub(crate) async fn reconcile_checkout(
         &self,
         payer: Uuid,
         order: Uuid,
     ) -> Result<(), CoinError> {
         self.enabled()?;
-        if !self.sandbox_enabled() {
-            return Err(CoinError::Forbidden);
-        }
         let row = self.find_order(payer, order).await?;
         self.reconcile(payer, row.order.request_id).await?;
         Ok(())

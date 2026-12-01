@@ -1,4 +1,4 @@
-//! Routes of OTERYN_COIN_PURCHASE_V1 and the hosted sandbox checkout page.
+//! Routes of OTERYN_COIN_PURCHASE_V1 and the hosted checkout page.
 //! Without a configured service (the default) every route answers 503.
 use std::sync::Arc;
 
@@ -21,7 +21,7 @@ use crate::account::Locale;
 use crate::coin::{
     CHECKOUT_PATH, CoinOrderRequest, MAX_REQUEST_BYTES, OrderState, canonical_id, checkout_path,
 };
-use crate::coin_store::{CoinError, CoinPurchases};
+use crate::coin_store::{BrowserCheckout, CoinError, CoinPurchases};
 
 pub(crate) mod browser;
 
@@ -329,11 +329,14 @@ async fn page(
             .into_response();
     };
     let returned = query.return_mode(stripe).is_some();
-    let (order, same_environment) =
-        match service.checkout_for_browser(account, order, returned).await {
-            Ok(order) => order,
-            Err(error) => return refusal(error),
-        };
+    let BrowserCheckout {
+        order,
+        same_environment,
+        retry_credit,
+    } = match service.checkout_for_browser(account, order, returned).await {
+        Ok(checkout) => checkout,
+        Err(error) => return refusal(error),
+    };
     if stripe
         && !returned
         && let Some(url) = &order.checkout_url
@@ -357,10 +360,7 @@ async fn page(
         locale,
         browser: sandbox && order.character_id.is_none(),
         review: order.review_required,
-        retry_credit: sandbox
-            && order.state == OrderState::Processing
-            && order.review_required
-            && order.receipt_id.is_none(),
+        retry_credit,
         csrf,
         order_id: order.order_id,
         coins: order.coins,
@@ -412,7 +412,7 @@ async fn act(
             .sandbox_complete(account, order, decision.action == "pay")
             .await
             .map(|_| ()),
-        "retry_credit" => service.sandbox_reconcile(account, order).await,
+        "retry_credit" => service.reconcile_checkout(account, order).await,
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
     match result {

@@ -4291,6 +4291,239 @@ async fn postgres_round_three_distinct_proved_disputes_share_the_capture_cap() -
 }
 
 #[tokio::test]
+async fn postgres_stripe_checkout_retries_verified_credit_after_wallet_space_is_freed() -> TestResult
+{
+    use axum::http::header;
+    use oteryn_wallet::MAX_BALANCE;
+
+    let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    let ledger = TestCoinHost(h.pool.clone()).ledger();
+    let unpaid = h.new_order().await?;
+    ledger
+        .adjust(Uuid::now_v7(), h.payer, MAX_BALANCE, h.payer, "fill wallet")
+        .await?;
+    let capture = charge_capture(
+        &order,
+        "retry_credit",
+        webhook::now()? - 10,
+        authenticated_card(),
+    );
+    h.deliver(&capture, StatusCode::ACCEPTED).await?;
+    h.run_recovery(&provider).await?;
+    assert_eq!(h.journal_status("evt_retry_credit").await?, "applied");
+    h.assert_state(&order, OrderState::Processing, MAX_BALANCE)
+        .await?;
+    let held = h.coins.order(h.payer, order.request_id).await?;
+    assert!(held.review_required && held.receipt_id.is_none());
+    assert!(held.checkout_url.is_none());
+    assert!(h.coins.balance(h.payer).await?.review_required);
+
+    let owner = crate::account::test_session_cookie(&h.pool, h.payer).await?;
+    let stranger_id = Uuid::now_v7();
+    let stranger = crate::account::test_session_cookie(&h.pool, stranger_id).await?;
+    let stranger_csrf: String =
+        sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE account_id=$1")
+            .bind(stranger_id)
+            .fetch_one(&h.pool)
+            .await?;
+    let account = crate::account::router(
+        h.pool.clone(),
+        crate::account::Flags {
+            panel_premium_payments: true,
+        },
+    );
+    let app = crate::coin_http::router(h.pool.clone(), Some(h.service(&provider)?))
+        .merge(account.clone());
+    let disabled = crate::coin_http::router(h.pool.clone(), None).merge(account);
+    let mut other_environment = provider.clone();
+    other_environment.environment = "stripe:preprod".into();
+    let restored = crate::coin_http::router(h.pool.clone(), Some(h.service(&other_environment)?));
+    let checkout = checkout_path(order.order_id);
+    let get = |path: &str| {
+        Request::get(path)
+            .header(header::COOKIE, &owner)
+            .body(Body::empty())
+    };
+    let post = |path: &str, cookie: &str, csrf: &str, action: &str| {
+        Request::post(path)
+            .header(header::COOKIE, cookie)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header("sec-fetch-site", "same-origin")
+            .body(Body::from(format!("action={action}&_csrf={csrf}")))
+    };
+    let read = async |app: &Router, path: &str, status| -> TestResult<String> {
+        let response = app.clone().oneshot(get(path)?).await?;
+        assert_eq!(response.status(), status, "{path}");
+        Ok(String::from_utf8(
+            to_bytes(response.into_body(), 65536).await?.to_vec(),
+        )?)
+    };
+    fn form_token(html: &str) -> TestResult<&str> {
+        html.split_once("name=\"_csrf\" value=\"")
+            .and_then(|(_, field)| field.split_once('"'))
+            .map(|(token, _)| token)
+            .ok_or_else(|| "missing checkout form CSRF token".into())
+    }
+
+    for (lang, label, pending) in [
+        ("en", "Retry adding coins", "Processing"),
+        ("pl", "Ponów dodawanie monet", "W trakcie przetwarzania"),
+    ] {
+        let path = format!("{checkout}?lang={lang}");
+        assert!(
+            !read(&disabled, &path, StatusCode::SERVICE_UNAVAILABLE)
+                .await?
+                .contains("retry_credit")
+        );
+        let history = format!("/{lang}/panel/payments");
+        assert!(
+            !read(&disabled, &history, StatusCode::OK)
+                .await?
+                .contains(&checkout)
+        );
+        let html = read(&app, &path, StatusCode::OK).await?;
+        assert!(html.contains(&format!("<html lang=\"{lang}\">")));
+        assert!(html.contains(&format!("data-payment-state>{pending}</dd>")));
+        assert!(
+            html.contains("value=\"retry_credit\""),
+            "missing Stripe retry form in {lang}"
+        );
+        assert!(html.contains(label));
+        assert!(!html.contains("value=\"pay\""));
+        let csrf = form_token(&html)?;
+        let response = app
+            .clone()
+            .oneshot(post(&path, &owner, csrf, "retry_credit")?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let restored_page = read(&restored, &path, StatusCode::OK).await?;
+        assert!(!restored_page.contains("retry_credit"));
+    }
+
+    ledger
+        .adjust(Uuid::now_v7(), h.payer, -200, h.payer, "free wallet space")
+        .await?;
+    let path = format!("{checkout}?lang=pl");
+    let html = read(&app, &path, StatusCode::OK).await?;
+    assert!(html.contains("value=\"retry_credit\""));
+    let csrf = form_token(&html)?;
+    for (router, cookie, token, action, status) in [
+        (
+            &disabled,
+            owner.as_str(),
+            csrf,
+            "retry_credit",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            &restored,
+            &owner,
+            csrf,
+            "retry_credit",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            &app,
+            &owner,
+            "invalid",
+            "retry_credit",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            &app,
+            &stranger,
+            &stranger_csrf,
+            "retry_credit",
+            StatusCode::NOT_FOUND,
+        ),
+        (&app, &owner, csrf, "unknown", StatusCode::BAD_REQUEST),
+        (&app, &owner, csrf, "pay", StatusCode::FORBIDDEN),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(post(&path, cookie, token, action)?)
+            .await?;
+        assert_eq!(response.status(), status, "{action}");
+    }
+    h.assert_state(&order, OrderState::Processing, MAX_BALANCE - 200)
+        .await?;
+    for _ in 0..2 {
+        let response = app
+            .clone()
+            .oneshot(post(&path, &owner, csrf, "retry_credit")?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()[header::LOCATION], path);
+    }
+
+    assert_eq!(h.deliver(&capture, StatusCode::OK).await?["replay"], true);
+    h.assert_state(&order, OrderState::Paid, MAX_BALANCE - 100)
+        .await?;
+    let balance = h.coins.balance(h.payer).await?;
+    assert!(!balance.review_required);
+    let paid = h.coins.order(h.payer, order.request_id).await?;
+    assert!(!paid.review_required);
+    assert_eq!(paid.revision, held.revision + 1);
+    let receipt = paid.receipt_id.ok_or("missing receipt")?;
+    assert!(
+        h.coins
+            .catalogue(h.payer, None)
+            .await?
+            .recent_orders
+            .contains(&paid)
+    );
+    let (invoices, credits, lots, audits): (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM invoices WHERE intent_id=o.payment_intent_id),
+                (SELECT count(*) FROM wallet_entries WHERE operation_id=o.payment_intent_id AND available_delta=100),
+                (SELECT count(*) FROM wallet_purchase_lots WHERE purchase_id=o.id AND credited=100),
+                (SELECT count(*) FROM audit_log WHERE request_id=o.request_id AND actor=o.payer_account_id
+                 AND action='coin_purchase.payment_reconciled')
+         FROM coin_purchase_orders o WHERE id=$1",
+    ).bind(order.order_id).fetch_one(&h.pool).await?;
+    assert_eq!((invoices, credits, lots, audits), (1, 1, 1, 1));
+    for (lang, paid) in [("en", "Paid"), ("pl", "Opłacona")] {
+        let path = format!("{checkout}?lang={lang}");
+        let html = read(&app, &path, StatusCode::OK).await?;
+        assert!(html.contains(&format!("data-payment-state>{paid}</dd>")));
+        assert!(!html.contains("retry_credit"));
+        let receipt_path = format!("/{lang}/panel/payments/receipts/{receipt}");
+        let history = format!("/{lang}/panel/payments");
+        assert!(
+            read(&app, &history, StatusCode::OK)
+                .await?
+                .contains(&receipt_path)
+        );
+        read(&app, &receipt_path, StatusCode::OK).await?;
+    }
+
+    // An older checkout review row can exist without a verified payment.
+    sqlx::query(
+        "UPDATE coin_purchase_orders
+         SET state='processing',review_required=true,checkout_url=NULL,code=$2
+         WHERE id=$1",
+    )
+    .bind(unpaid.order_id)
+    .bind(crate::coin::REVIEW_CODE)
+    .execute(&h.pool)
+    .await?;
+    let unpaid_path = format!("{}?stripe_return=success", checkout_path(unpaid.order_id));
+    let html = read(&app, &unpaid_path, StatusCode::OK).await?;
+    assert!(html.contains("This order requires staff review."));
+    assert!(!html.contains("retry_credit"));
+    assert_eq!(
+        app.oneshot(post(&unpaid_path, &owner, csrf, "retry_credit")?)
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    h.assert_state(&unpaid, OrderState::Processing, MAX_BALANCE - 100)
+        .await?;
+    h.close().await
+}
+
+#[tokio::test]
 async fn postgres_round_three_checkout_limits_the_refund_to_its_exact_lot() -> TestResult {
     let (h, _) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
     let order = h.new_order().await?;
