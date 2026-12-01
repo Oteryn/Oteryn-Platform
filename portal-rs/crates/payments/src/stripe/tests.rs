@@ -1404,6 +1404,309 @@ async fn qualified_stripe_inbox_applies_expiry_and_reconciles_a_partial_refund()
     h.close().await
 }
 
+struct CheckoutLinkHost {
+    settlement: settlement::Host,
+    payer: Uuid,
+    other: Uuid,
+}
+
+impl crate::coin_store::CoinHost for CheckoutLinkHost {
+    fn payer<'a>(
+        &'a self,
+        bearer: &'a str,
+    ) -> crate::coin_store::HostFuture<'a, Result<Uuid, CoinError>> {
+        Box::pin(async move {
+            match bearer {
+                "owner" => Ok(self.payer),
+                "other" => Ok(self.other),
+                _ => Err(CoinError::Unauthorized),
+            }
+        })
+    }
+
+    fn ownership(
+        &self,
+        payer: Uuid,
+        character: Uuid,
+    ) -> crate::coin_store::HostFuture<'_, crate::coin_store::Ownership> {
+        self.settlement.ownership(payer, character)
+    }
+
+    fn restriction_in<'a>(
+        &'a self,
+        db: &'a mut sqlx::PgConnection,
+        payer: Uuid,
+    ) -> crate::coin_store::HostFuture<'a, Result<Option<String>, CoinError>> {
+        self.settlement.restriction_in(db, payer)
+    }
+
+    fn credit_in<'a>(
+        &'a self,
+        tx: &'a mut sqlx::Transaction<'static, sqlx::Postgres>,
+        key: Uuid,
+        payer: Uuid,
+        coins: i64,
+    ) -> crate::coin_store::HostFuture<'a, Result<(), CoinError>> {
+        self.settlement.credit_in(tx, key, payer, coins)
+    }
+
+    fn reverse_in<'a>(
+        &'a self,
+        tx: &'a mut sqlx::Transaction<'static, sqlx::Postgres>,
+        key: Uuid,
+        payer: Uuid,
+        coins: i64,
+    ) -> crate::coin_store::HostFuture<'a, Result<crate::coin_store::Debit, CoinError>> {
+        self.settlement.reverse_in(tx, key, payer, coins)
+    }
+
+    fn wallet(
+        &self,
+        payer: Uuid,
+    ) -> crate::coin_store::HostFuture<'_, Result<crate::coin_store::WalletSnapshot, CoinError>>
+    {
+        self.settlement.wallet(payer)
+    }
+}
+
+#[tokio::test]
+async fn postgres_stripe_checkout_links_follow_the_bound_merchant() -> TestResult {
+    use axum::{Extension, middleware, routing::get};
+    use oteryn_web::session::{BrowserSession, PrivilegeChange, SessionLayer};
+
+    const API: &str = "/api/v1/native-account/coin-purchases";
+    const NEW_MERCHANT: &str = "acct_rotated";
+    let remote = Arc::new(QualifiedRemote {
+        sandbox: true,
+        fail_first: Some(Timeout::BeforeCommit),
+        ..QualifiedRemote::default()
+    });
+    let (h, original) = Harness::qualified(remote.clone()).await?;
+    let payer = h.payer;
+    let host = Arc::new(CheckoutLinkHost {
+        settlement: settlement::Host(h.pool.clone()),
+        payer,
+        other: Uuid::now_v7(),
+    });
+    let router = |provider: &StripeProvider| -> TestResult<Router> {
+        Ok(crate::coin_http::router(
+            h.pool.clone(),
+            Some(Arc::new(
+                CoinPurchases::with_stripe(
+                    h.pool.clone(),
+                    settings(provider)?,
+                    provider.clone(),
+                    host.clone(),
+                )
+                .with_test_maturity(),
+            )),
+        ))
+    };
+    let login = Router::new()
+        .route(
+            "/fixture-session",
+            get(
+                move |Extension(session): Extension<BrowserSession>| async move {
+                    oteryn_web::session::rotate(&session, PrivilegeChange::Login(payer))
+                        .await
+                        .map(|_| StatusCode::OK)
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+                },
+            ),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            SessionLayer::new(h.pool.clone()),
+            oteryn_web::session::middleware,
+        ))
+        .oneshot(Request::get("/fixture-session").body(Body::empty())?)
+        .await?;
+    assert_eq!(login.status(), StatusCode::OK);
+    let cookie = login.headers()["set-cookie"]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("session cookie")?;
+    let browser = |path: &str| {
+        Request::get(path)
+            .header("cookie", cookie)
+            .body(Body::empty())
+    };
+    let get_api = |path: &str, token: &str| {
+        Request::get(path)
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+    };
+    let first_app = router(&original)?;
+    let catalogue_path = format!("{API}/catalogue");
+    let catalogue = checkout_link_json(&first_app, get_api(&catalogue_path, "owner")?).await?;
+    let request_id = Uuid::now_v7();
+    let body = json!({
+        "version": 1, "request_id": request_id, "package_id": catalogue["packages"][0]["id"],
+        "quote_id": catalogue["packages"][0]["quote_id"], "character_id": null,
+    });
+    let create = |body: &Value| {
+        Request::post(format!("{API}/orders"))
+            .header("authorization", "Bearer owner")
+            .body(Body::from(body.to_string()))
+    };
+    let order = checkout_link_json(&first_app, create(&body)?).await?;
+    let order_id = Uuid::parse_str(order["order_id"].as_str().ok_or("order ID")?)?;
+    let path = checkout_path(order_id);
+    let status_path = format!("{API}/requests/{request_id}");
+    let link = json!(format!("{ORIGIN}{path}"));
+    assert_eq!(order["checkout_url"], link);
+    assert_eq!(
+        first_app.clone().oneshot(browser(&path)?).await?.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        checkout_link_json(&first_app, get_api(&status_path, "owner")?).await?["checkout_url"],
+        link
+    );
+    drop(first_app);
+    h.run_recovery(&original).await?;
+
+    let mut rotated = original.clone();
+    rotated.merchant = Some(NEW_MERCHANT.into());
+    let new_remote = Arc::new(QualifiedRemote {
+        sandbox: true,
+        merchant: Some(NEW_MERCHANT),
+        ..QualifiedRemote::default()
+    });
+    rotated.transport = new_remote.clone();
+    let mismatch = router(&rotated)?;
+    for lang in ["pl", "en"] {
+        let response = mismatch
+            .clone()
+            .oneshot(browser(&format!("{path}?lang={lang}"))?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(!response.headers().contains_key("location"));
+    }
+    let mut hidden = order.clone();
+    hidden["checkout_url"] = Value::Null;
+    assert_eq!(
+        checkout_link_json(&mismatch, get_api(&status_path, "owner")?).await?,
+        hidden
+    );
+    assert_eq!(checkout_link_json(&mismatch, create(&body)?).await?, hidden);
+    let recent = checkout_link_json(&mismatch, get_api(&catalogue_path, "owner")?).await?;
+    assert_eq!(recent["recent_orders"], json!([hidden]));
+    assert!(!recent["packages"].as_array().ok_or("packages")?.is_empty());
+    let mut conflicting = body.clone();
+    conflicting["quote_id"] = json!(Uuid::now_v7());
+    assert_eq!(
+        mismatch
+            .clone()
+            .oneshot(create(&conflicting)?)
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    for (path, token, expected) in [
+        (status_path.as_str(), "invalid", StatusCode::UNAUTHORIZED),
+        (status_path.as_str(), "other", StatusCode::NOT_FOUND),
+        (
+            &format!("{API}/requests/invalid"),
+            "owner",
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        assert_eq!(
+            mismatch
+                .clone()
+                .oneshot(get_api(path, token)?)
+                .await?
+                .status(),
+            expected
+        );
+    }
+
+    let disabled = crate::coin_http::router(h.pool.clone(), None);
+    for request in [
+        get_api(&status_path, "owner")?,
+        create(&body)?,
+        get_api(&catalogue_path, "owner")?,
+        browser(&path)?,
+    ] {
+        let response = disabled.clone().oneshot(request).await?;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!response.headers().contains_key("location"));
+        assert!(to_bytes(response.into_body(), 8192).await?.is_empty());
+    }
+
+    let restored = router(&original)?;
+    assert_eq!(
+        checkout_link_json(&restored, get_api(&status_path, "owner")?).await?,
+        order
+    );
+    assert_eq!(checkout_link_json(&restored, create(&body)?).await?, order);
+    assert_eq!(
+        checkout_link_json(&restored, get_api(&catalogue_path, "owner")?).await?["recent_orders"],
+        json!([order])
+    );
+    for lang in ["pl", "en"] {
+        let response = restored
+            .clone()
+            .oneshot(browser(&format!("{path}?lang={lang}"))?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers()["location"],
+            format!("https://checkout.stripe.com/c/pay/{}", order_id.simple())
+        );
+    }
+    let stored: (String, String, String, String) = sqlx::query_as(
+        "SELECT r.merchant,r.status,s.session_id,o.checkout_url FROM stripe_checkout_requests r
+         JOIN stripe_checkouts s USING(order_id) JOIN coin_purchase_orders o ON o.id=r.order_id
+         WHERE r.request_key=$1",
+    )
+    .bind(order_id)
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(
+        stored,
+        (
+            MERCHANT.into(),
+            "bound".into(),
+            format!("cs_{}", order_id.simple()),
+            format!("{ORIGIN}{path}")
+        )
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM coin_purchase_orders")
+            .fetch_one(&h.pool)
+            .await?,
+        1
+    );
+    {
+        let state = remote
+            .state
+            .lock()
+            .map_err(|_| "original remote fixture lock")?;
+        assert_eq!(state.requests.len(), 2);
+        assert_eq!(state.requests[0], state.requests[1]);
+        assert_eq!(state.sessions.len(), 1);
+        assert!(
+            new_remote
+                .state
+                .lock()
+                .map_err(|_| "new remote fixture lock")?
+                .requests
+                .is_empty()
+        );
+    }
+    h.close().await
+}
+
+async fn checkout_link_json(app: &Router, request: Request<Body>) -> TestResult<Value> {
+    let response = app.clone().oneshot(request).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    Ok(serde_json::from_slice(
+        &to_bytes(response.into_body(), 16384).await?,
+    )?)
+}
+
 #[tokio::test]
 async fn postgres_stripe_recovery_replays_original_checkout_after_both_timeout_boundaries()
 -> TestResult {

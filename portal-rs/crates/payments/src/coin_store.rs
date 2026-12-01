@@ -352,7 +352,19 @@ impl AccountReader for HostAccounts {
 
 macro_rules! order_columns {
     () => {
-        "id,payer_account_id,payment_intent_id,request_id,revision,package_id,quote_id,character_id,coins,minor_units,currency,exponent,state,checkout_url,receipt_id,review_required,code,sandbox_expired_at IS NOT NULL AS sandbox_expired,environment"
+        "id,payer_account_id,payment_intent_id,request_id,revision,package_id,quote_id,character_id,coins,minor_units,currency,exponent,state,checkout_url,receipt_id,review_required,code,sandbox_expired_at IS NOT NULL AS sandbox_expired,environment,
+         CASE WHEN checkout_url IS NOT NULL AND environment LIKE 'stripe:%' THEN (
+             SELECT q.maturity_policy->>'stripe_merchant'
+             FROM coin_purchase_quotes q
+             WHERE q.id=coin_purchase_orders.quote_id AND (
+                 coin_purchase_orders.stripe_checkout_started_at IS NULL OR EXISTS (
+                     SELECT 1 FROM stripe_checkout_requests r
+                     WHERE r.order_id=coin_purchase_orders.id
+                       AND r.environment=coin_purchase_orders.environment
+                       AND r.merchant=q.maturity_policy->>'stripe_merchant'
+                 )
+             )
+         ) END AS checkout_merchant"
     };
 }
 
@@ -363,6 +375,7 @@ struct OrderRow {
     intent: Uuid,
     sandbox_expired: bool,
     environment: String,
+    checkout_merchant: Option<String>,
 }
 fn stripe_environment(environment: &str) -> bool {
     environment.starts_with("stripe:")
@@ -376,6 +389,7 @@ fn order_row(row: &PgRow) -> Result<OrderRow, CoinError> {
         payer: row.try_get("payer_account_id")?,
         intent: row.try_get("payment_intent_id")?,
         sandbox_expired: row.try_get("sandbox_expired")?,
+        checkout_merchant: row.try_get("checkout_merchant")?,
         order: CoinOrder {
             version: VERSION,
             order_id: row.try_get("id")?,
@@ -955,7 +969,13 @@ impl CoinPurchases {
     }
 
     fn public_order(&self, mut row: OrderRow) -> CoinOrder {
-        if !self.checkout_available(&row) {
+        // A fresh Stripe checkout uses the quote's merchant. Once started, it
+        // also needs a durable checkout request for that same merchant.
+        let merchant_matches = self
+            .provider
+            .merchant()
+            .is_none_or(|merchant| row.checkout_merchant.as_deref() == Some(merchant));
+        if !self.checkout_available(&row) || !merchant_matches {
             row.order.checkout_url = None;
         }
         row.order
@@ -1087,7 +1107,7 @@ impl CoinPurchases {
         if self.provider.sandbox() {
             self.ensure_intent(&row).await.ok();
         }
-        Ok(row.order)
+        Ok(self.public_order(row))
     }
 
     async fn insert_order(
