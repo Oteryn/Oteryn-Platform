@@ -293,7 +293,7 @@
   },
   {
     "template": "crates/admin/src/commerce/panels/catalog.html",
-    "line": 13,
+    "line": 14,
     "action": "/admin/store-activation",
     "method": "POST",
     "route_pattern": "/admin/store-activation",
@@ -303,6 +303,7 @@
       "current",
       "generation",
       "reason",
+      "request",
       "revision"
     ],
     "buttons": [
@@ -311,7 +312,7 @@
   },
   {
     "template": "crates/admin/src/commerce/panels/catalog.html",
-    "line": 35,
+    "line": 39,
     "action": "/admin/store-catalog",
     "method": "POST",
     "route_pattern": "/admin/store-catalog",

@@ -50,6 +50,8 @@ struct Page {
 struct Comparison {
     revision: String,
     changes: Vec<PriceChange>,
+    // "new" requests approval, a UUID approves a specific request, and None is read-only.
+    request: Option<String>,
 }
 
 struct PriceChange {
@@ -121,10 +123,11 @@ async fn revisions(
     State(pool): State<PgPool>,
     Extension(chrome): Extension<Chrome>,
     Extension(session): Extension<BrowserSession>,
+    Extension(actor): Extension<CheckContext>,
     Query(query): Query<Language>,
 ) -> Response {
     let chrome = localized(chrome, query.lang.as_deref());
-    match revision_page(&pool, &session, chrome.clone()).await {
+    match revision_page(&pool, &session, actor.account, chrome.clone()).await {
         Ok(page) => render(&page),
         Err(error) => error.response(&chrome),
     }
@@ -133,6 +136,7 @@ async fn revisions(
 async fn revision_page(
     pool: &PgPool,
     session: &BrowserSession,
+    actor: Uuid,
     chrome: Chrome,
 ) -> Result<Page, Error> {
     let csrf = session.csrf_token().await.map_err(|_| Error::Unavailable)?;
@@ -142,14 +146,19 @@ async fn revision_page(
     )
     .fetch_one(pool)
     .await?;
-    let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
-        r#"SELECT catalog_revision,canonical_bytes FROM store_price_list_imports
-           WHERE catalog_revision IS DISTINCT FROM $1
+    let rows = sqlx::query_as::<_, (String, Vec<u8>, Option<Uuid>, Option<Uuid>)>(
+        r#"SELECT i.catalog_revision,i.canonical_bytes,r.request_id,r.requested_by
+           FROM store_price_list_imports i
+           LEFT JOIN store_catalog_activation_requests r
+             ON r.catalog_revision=i.catalog_revision AND r.generation=$2
+             AND r.previous_revision IS NOT DISTINCT FROM $1
+           WHERE i.catalog_revision IS DISTINCT FROM $1
              AND position(convert_to('"schema":"OTERYN_STORE_RUNTIME_CATALOGUE/v1"','UTF8')
-                          IN canonical_bytes)>0
-           ORDER BY created_at DESC,catalog_revision LIMIT 10"#,
+                          IN i.canonical_bytes)>0
+           ORDER BY (r.request_id IS NOT NULL) DESC,i.created_at DESC,i.catalog_revision LIMIT 10"#,
     )
     .bind(&current)
+    .bind(generation)
     .fetch_all(pool)
     .await?;
     let before = if let Some(revision) = &current {
@@ -166,7 +175,7 @@ async fn revision_page(
         std::collections::BTreeMap::new()
     };
     let mut revisions = Vec::new();
-    for (revision, bytes) in rows {
+    for (revision, bytes, request, requester) in rows {
         if !Catalog::verified_game_import(&bytes, &revision) {
             continue;
         }
@@ -190,7 +199,16 @@ async fn revision_page(
             before,
             after: String::new(),
         }));
-        revisions.push(Comparison { revision, changes });
+        let request = if requester == Some(actor) {
+            None
+        } else {
+            Some(request.map_or_else(|| "new".to_owned(), |id| id.to_string()))
+        };
+        revisions.push(Comparison {
+            revision,
+            changes,
+            request,
+        });
     }
     Ok(Page {
         chrome,
@@ -218,7 +236,25 @@ struct Activate {
     current: String,
     revision: String,
     generation: i64,
+    request: String,
     reason: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ActivationDecision {
+    Request,
+    Approve(Uuid),
+}
+
+impl ActivationDecision {
+    fn parse(request: &str) -> Result<Self, Error> {
+        if request == "new" {
+            return Ok(Self::Request);
+        }
+        Uuid::parse_str(request)
+            .map(Self::Approve)
+            .map_err(|_| Error::Invalid)
+    }
 }
 
 fn revision_valid(revision: &str) -> bool {
@@ -327,44 +363,145 @@ async fn activate(
         current,
         revision,
         generation,
+        request,
         reason,
     })) = form
     else {
         return Error::Invalid.response(&chrome);
     };
     let result = staff_actions::run(
-        &pool, Guard { actor, authority: &authority, csrf: csrf.map(|v| v.0) },
-        Action { permission: Permission::ActivateStoreCatalog, reason: &reason, reason_codes: &["game_catalog_verified"], step_up: StepUp::SessionMfa },
-        || {
-            if generation < 0 || !revision_valid(&revision) || (!current.is_empty() && !revision_valid(&current)) {
-                return Err(Error::Invalid);
-            }
-            Ok((vec![], (current, revision, generation)))
+        &pool,
+        Guard {
+            actor,
+            authority: &authority,
+            csrf: csrf.map(|v| v.0),
         },
-        |conn, (current, revision, generation)| Box::pin(async move {
-            let prior = lock_current(conn, &current).await?;
-            // Read after acquiring the same pointer lock used by CLI activation.
-            let latest: i64 = sqlx::query_scalar(GENERATION).fetch_one(&mut *conn).await?;
-            if generation != latest {
-                return Err(Error::Conflict);
-            }
-            if prior.as_deref() == Some(&revision) {
-                return Ok(None);
-            }
-            let bytes: Vec<u8> = sqlx::query_scalar(DOCUMENT)
-                .bind(&revision).fetch_optional(&mut *conn).await?.ok_or(Error::Invalid)?;
-            if !Catalog::verified_game_import(&bytes, &revision) {
+        Action {
+            permission: Permission::ActivateStoreCatalog,
+            reason: &reason,
+            reason_codes: &["game_catalog_verified"],
+            step_up: StepUp::SessionMfa,
+        },
+        || {
+            if generation < 0
+                || !revision_valid(&revision)
+                || (!current.is_empty() && !revision_valid(&current))
+            {
                 return Err(Error::Invalid);
             }
-            let activation = Uuid::now_v7();
-            sqlx::query("INSERT INTO store_catalog_activations (previous_revision,catalog_revision,actor_id,activation_id) VALUES ($1,$2,$3,$4)")
-                .bind(&prior).bind(&revision).bind(actor.account).bind(activation).execute(&mut *conn).await?;
-            sqlx::query("UPDATE store_active_catalog SET catalog_revision=$1,activated_by=$2,updated_at=now() WHERE id=1")
-                .bind(&revision).bind(actor.account).execute(&mut *conn).await?;
-            Ok(Some(CommerceAudit::CatalogActivation { id: activation, before: prior, after: revision }.into()))
-        }),
-    ).await;
+            let decision = ActivationDecision::parse(&request)?;
+            Ok((vec![], (current, revision, generation, decision)))
+        },
+        |conn, (current, revision, generation, decision)| {
+            Box::pin(apply_activation(
+                conn,
+                actor.account,
+                current,
+                revision,
+                generation,
+                decision,
+            ))
+        },
+    )
+    .await;
     finish(result, &chrome, "/admin/store-activation")
+}
+
+async fn apply_activation(
+    conn: &mut PgConnection,
+    actor: Uuid,
+    current: String,
+    revision: String,
+    generation: i64,
+    decision: ActivationDecision,
+) -> Result<Option<staff_actions::AuditChange>, Error> {
+    // The CLI uses the same pointer lock. Read the generation after acquiring it.
+    let prior = lock_current(conn, &current).await?;
+    let latest: i64 = sqlx::query_scalar(GENERATION).fetch_one(&mut *conn).await?;
+    if generation != latest {
+        return Err(Error::Conflict);
+    }
+    if prior.as_deref() == Some(&revision) && decision == ActivationDecision::Request {
+        return Ok(None);
+    }
+    let bytes: Vec<u8> = sqlx::query_scalar(DOCUMENT)
+        .bind(&revision)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or(Error::Invalid)?;
+    if !Catalog::verified_game_import(&bytes, &revision) {
+        return Err(Error::Invalid);
+    }
+
+    let ActivationDecision::Approve(id) = decision else {
+        let id = Uuid::now_v7();
+        let inserted = sqlx::query(
+            "INSERT INTO store_catalog_activation_requests
+             (request_id,previous_revision,catalog_revision,generation,requested_by)
+             VALUES ($1,$2,$3,$4,$5) ON CONFLICT (generation,catalog_revision) DO NOTHING",
+        )
+        .bind(id)
+        .bind(&prior)
+        .bind(&revision)
+        .bind(generation)
+        .bind(actor)
+        .execute(&mut *conn)
+        .await?;
+        return Ok((inserted.rows_affected() == 1).then(|| {
+            CommerceAudit::CatalogActivationRequested {
+                id,
+                before: prior,
+                after: revision,
+                generation,
+            }
+            .into()
+        }));
+    };
+
+    // The pointer lock serializes request creation and consumption with all activations.
+    let requester: Uuid = sqlx::query_scalar(
+        "SELECT r.requested_by FROM store_catalog_activation_requests r
+         WHERE r.request_id=$1 AND r.catalog_revision=$2 AND r.generation=$3
+           AND r.previous_revision IS NOT DISTINCT FROM $4
+           AND NOT EXISTS (SELECT 1 FROM store_catalog_activations a WHERE a.activation_id=r.request_id)",
+    )
+    .bind(id)
+    .bind(&revision)
+    .bind(generation)
+    .bind(&prior)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or(Error::Conflict)?;
+    if requester == actor {
+        return Err(Error::Forbidden);
+    }
+    sqlx::query(
+        "INSERT INTO store_catalog_activations
+         (previous_revision,catalog_revision,actor_id,activation_id) VALUES ($1,$2,$3,$4)",
+    )
+    .bind(&prior)
+    .bind(&revision)
+    .bind(actor)
+    .bind(id)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE store_active_catalog SET catalog_revision=$1,activated_by=$2,updated_at=now() WHERE id=1",
+    )
+    .bind(&revision)
+    .bind(actor)
+    .execute(&mut *conn)
+    .await?;
+    Ok(Some(
+        CommerceAudit::CatalogActivation {
+            id,
+            before: prior,
+            after: revision,
+            generation,
+            requester,
+        }
+        .into(),
+    ))
 }
 
 async fn lock_current(conn: &mut PgConnection, expected: &str) -> Result<Option<String>, Error> {
@@ -387,5 +524,30 @@ fn finish(result: Result<(), Error>, chrome: &Chrome, route: &str) -> Response {
     match result {
         Ok(()) => Redirect::to(&format!("{route}?lang={}", chrome.lang)).into_response(),
         Err(error) => error.response(chrome),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_activation_form_requires_explicit_request_or_approval() -> Result<(), Error> {
+        let id = Uuid::now_v7();
+        assert_eq!(
+            ActivationDecision::parse("new")?,
+            ActivationDecision::Request
+        );
+        assert_eq!(
+            ActivationDecision::parse(&id.to_string())?,
+            ActivationDecision::Approve(id)
+        );
+        for value in ["", "approve", "bad"] {
+            assert!(matches!(
+                ActivationDecision::parse(value),
+                Err(Error::Invalid)
+            ));
+        }
+        Ok(())
     }
 }

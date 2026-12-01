@@ -722,6 +722,186 @@ async fn postgres_http_forms_localization_csrf_permissions_and_input() {
 }
 
 #[tokio::test]
+async fn postgres_catalog_activation_requires_matching_request_and_distinct_approver() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let h = Harness::new().await.expect("local PostgreSQL required");
+    let artifact = include_str!("../../../store/tests/fixtures/game-runtime-catalogue.json");
+    let mut revisions = Vec::new();
+    for source in [
+        artifact.to_owned(),
+        artifact.replace("\"price\": 25", "\"price\": 26"),
+    ] {
+        let catalog = oteryn_store::catalog::Catalog::parse(source.as_bytes()).unwrap();
+        sqlx::query("INSERT INTO store_price_list_imports(catalog_revision,canonical_bytes,imported_by) VALUES($1,$2,$3)")
+            .bind(catalog.revision())
+            .bind(catalog.canonical_bytes())
+            .bind(h.actor)
+            .execute(&h.pool)
+            .await
+            .unwrap();
+        revisions.push(catalog.revision().to_owned());
+    }
+    let [revision, other] = revisions.as_slice() else {
+        panic!("expected two revisions")
+    };
+    let router = |account| {
+        crate::web::guarded(
+            panels::catalog::activation(h.pool.clone()),
+            h.pool.clone(),
+            crate::web::PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            Session(account, h.pool.clone()),
+            Authority(h.pool.clone()),
+            rbac::Permission::ActivateStoreCatalog,
+        )
+        .layer(axum::Extension(oteryn_ui::Registry::default().chrome(
+            "en",
+            "/admin/store-activation",
+            oteryn_ui::Account::Anonymous,
+        )))
+    };
+    let apps = [router(h.actor), router(h.second), router(h.target)];
+    let mut sessions = Vec::new();
+    for account in [h.actor, h.second, h.target] {
+        let (proof, cookie) = crate::test_staff::proof_with_cookie(&h.pool, account)
+            .await
+            .unwrap();
+        let token: String =
+            sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+                .bind(proof.session_hash.as_slice())
+                .fetch_one(&h.pool)
+                .await
+                .unwrap();
+        sessions.push((cookie, token));
+    }
+    let base = "/admin/store-activation";
+    let get = |actor: usize| {
+        apps[actor].clone().oneshot(
+            HttpRequest::get(base)
+                .header("host", "staff.test")
+                .header("cookie", &sessions[actor].0)
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let post = |actor: usize, form: &str, csrf: bool| {
+        let (cookie, token) = &sessions[actor];
+        let token = if csrf { token.as_str() } else { "bad" };
+        apps[actor].clone().oneshot(
+            HttpRequest::post(base)
+                .header("host", "staff.test")
+                .header("origin", "https://staff.test")
+                .header("cookie", cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("_csrf={token}&{form}")))
+                .unwrap(),
+        )
+    };
+    let form = format!("current=&revision={revision}&generation=0&reason=game_catalog_verified");
+    assert_eq!(
+        post(0, &form, true).await.unwrap().status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    let missing = format!("{form}&request={}", Uuid::now_v7());
+    assert_eq!(
+        post(1, &missing, true).await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    let new = format!("{form}&request=new");
+    let submit_page = to_bytes(get(0).await.unwrap().into_body(), 200_000)
+        .await
+        .unwrap();
+    assert!(
+        std::str::from_utf8(&submit_page)
+            .unwrap()
+            .contains("name=\"request\" value=\"new\"")
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            post(0, &new, true).await.unwrap().status(),
+            StatusCode::SEE_OTHER
+        );
+    }
+    let request: Uuid =
+        sqlx::query_scalar("SELECT request_id FROM store_catalog_activation_requests")
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(h.count("store_catalog_activation_requests").await, 1);
+
+    let approval_page = to_bytes(get(1).await.unwrap().into_body(), 200_000)
+        .await
+        .unwrap();
+    assert!(
+        std::str::from_utf8(&approval_page)
+            .unwrap()
+            .contains(&format!("name=\"request\" value=\"{request}\""))
+    );
+    let approve = format!("{form}&request={request}");
+    for (actor, body, csrf, status) in [
+        (0, approve.clone(), true, StatusCode::FORBIDDEN),
+        (2, approve.clone(), true, StatusCode::FORBIDDEN),
+        (1, approve.clone(), false, StatusCode::FORBIDDEN),
+        (
+            1,
+            approve.replace(revision, other),
+            true,
+            StatusCode::CONFLICT,
+        ),
+        (
+            1,
+            approve.replace("generation=0", "generation=1"),
+            true,
+            StatusCode::CONFLICT,
+        ),
+        (
+            1,
+            format!("{form}&request=bad"),
+            true,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        assert_eq!(post(actor, &body, csrf).await.unwrap().status(), status);
+    }
+    assert_eq!(h.count("store_catalog_activations").await, 0);
+    assert_eq!(
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT catalog_revision FROM store_active_catalog WHERE id=1"
+        )
+        .fetch_one(&h.pool)
+        .await
+        .unwrap(),
+        None
+    );
+
+    let (first, second) = tokio::join!(post(1, &approve, true), post(1, &approve, true));
+    let mut statuses = [first.unwrap().status(), second.unwrap().status()];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::SEE_OTHER, StatusCode::CONFLICT]);
+    assert_eq!(h.count("store_catalog_activations").await, 1);
+    let active: (String, Uuid) =
+        sqlx::query_as("SELECT catalog_revision,activated_by FROM store_active_catalog WHERE id=1")
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(active, (revision.clone(), h.second));
+    let audit: Vec<(String, Uuid)> = sqlx::query_as(
+        "SELECT action,actor FROM audit_log WHERE request_id=$1 AND staff_reason='game_catalog_verified' ORDER BY action",
+    ).bind(request).fetch_all(&h.pool).await.unwrap();
+    assert_eq!(
+        audit,
+        [
+            ("store.catalog.activated".into(), h.second),
+            ("store.catalog.activation_requested".into(), h.actor),
+        ]
+    );
+    h.close().await;
+}
+
+#[tokio::test]
 async fn postgres_audit_failure_rolls_back_domain_effect_and_request() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Some(h) = Harness::new().await else {
