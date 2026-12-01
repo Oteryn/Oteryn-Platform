@@ -370,9 +370,10 @@ impl Runtime {
             .await
             .map_err(core_error)?
         {
-            if scoped {
-                // The worker owns this disposition. A refused payment must
-                // roll back the authorization with any other attempted work.
+            if scoped || problem == "escrow_unavailable" {
+                // Preserve the payment window and reserve so the buyer can retry.
+                // The worker handles escrow failure at expiry. A scoped refusal
+                // also rolls back authorization.
                 return Err(Error::Unavailable);
             }
             self.fail_funding(&mut tx, &listing, window.deadline, problem)

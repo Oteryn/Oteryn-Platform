@@ -1544,6 +1544,18 @@ async fn gold_fact(
     hold: Uuid,
     result: (u64, u64, u64),
 ) -> Uuid {
+    gold_fact_at(tx, command, revision, offer, hold, result, None).await
+}
+
+async fn gold_fact_at(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    command: Command,
+    revision: u64,
+    offer: Uuid,
+    hold: Uuid,
+    result: (u64, u64, u64),
+    times: Option<(time::OffsetDateTime, time::OffsetDateTime)>,
+) -> Uuid {
     let (expected, result_revision, amount) = result;
     let operation = Uuid::now_v7();
     let Value::Object(common) = decode(vector("escrow_intent").as_bytes(), 4096).unwrap() else {
@@ -1592,14 +1604,14 @@ async fn gold_fact(
     );
     let r = Receipt::parse(receipt.as_bytes()).unwrap();
     super::authority::register_writer(tx).await.unwrap();
-    sqlx::query("INSERT INTO bazaar_authority_receipts(operation_id,recovery_generation,source_authority,intent_digest,receipt_digest,receipt,outcome) VALUES($1,3,$2,$3,$4,$5,'COMMITTED')").bind(operation).bind(&authority().config.receipt_authority).bind(digest(intent.bytes())).bind(r.digest()).bind(&receipt).execute(&mut **tx).await.unwrap();
+    sqlx::query("INSERT INTO bazaar_authority_receipts(operation_id,recovery_generation,source_authority,intent_digest,receipt_digest,receipt,outcome,created_at) VALUES($1,3,$2,$3,$4,$5,'COMMITTED',COALESCE($6,now()))").bind(operation).bind(&authority().config.receipt_authority).bind(digest(intent.bytes())).bind(r.digest()).bind(&receipt).bind(times.map(|pair| pair.0)).execute(&mut **tx).await.unwrap();
     let p = BazaarAuthorityDecisionV1 {
         intent_sha256: Sha256::digest(intent.bytes()).to_vec(),
         receipt_sha256: Sha256::digest(r.bytes()).to_vec(),
         recovery_generation: 3,
     }
     .encode_to_vec();
-    sqlx::query("INSERT INTO bazaar_authority_decisions(event_id,envelope_semantics,transaction_id,ordinal,event_count,operation_id,recovery_generation,source_authority,payload,payload_digest) VALUES($1,$2,$1,1,1,$3,3,$4,$5,$6)").bind(Uuid::now_v7()).bind(b"gold lifecycle regression".as_slice()).bind(operation).bind(&authority().config.projection_authority).bind(&p).bind(Sha256::digest(&p).to_vec()).execute(&mut **tx).await.unwrap();
+    sqlx::query("INSERT INTO bazaar_authority_decisions(event_id,envelope_semantics,transaction_id,ordinal,event_count,operation_id,recovery_generation,source_authority,payload,payload_digest,created_at) VALUES($1,$2,$1,1,1,$3,3,$4,$5,$6,COALESCE($7,now()))").bind(Uuid::now_v7()).bind(b"gold lifecycle regression".as_slice()).bind(operation).bind(&authority().config.projection_authority).bind(&p).bind(Sha256::digest(&p).to_vec()).bind(times.map(|pair| pair.1)).execute(&mut **tx).await.unwrap();
     operation
 }
 #[tokio::test]
@@ -3328,7 +3340,7 @@ async fn character_snapshot_browser_scenario(zero_magic: bool, blessings: &[&str
         assert!(body.contains("magic: 0"));
     }
     if recover {
-        recovery_tests::recover_character(&mut db).await;
+        recovery_tests::recover_character(&mut db, listing).await;
         let (status, catalogue) = db.get("/en/bazaar").await;
         assert_eq!(status, axum::http::StatusCode::OK);
         assert!(catalogue.contains("fixture-sword"));
@@ -5565,6 +5577,92 @@ async fn unresynced_deliver_pull_requires_expiry_plus_skew_and_allows_receipt_re
     assert!(a.resynced(&mut tx).await.unwrap());
     tx.commit().await.unwrap();
     db.end().await;
+}
+
+#[tokio::test]
+async fn r2_gold_bid_uses_audited_funding_time_across_close() {
+    gold_bid_audit_time_across_close(false).await;
+}
+
+#[tokio::test]
+async fn r3_gold_bid_reattestation_preserves_first_audited_funding_time() {
+    gold_bid_audit_time_across_close(true).await;
+}
+
+async fn gold_bid_audit_time_across_close(reattested: bool) {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    for audit_before_close in [true, false] {
+        let mut db = BrowserFixture::new().await;
+        let listing = uid("20");
+        let buyer = uid("13");
+        let request = Uuid::now_v7();
+        let mut tx = db.pool.begin().await.unwrap();
+        let deadline: time::OffsetDateTime =
+            sqlx::query_scalar("SELECT clock_timestamp()-interval '2 seconds'")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        let one_second = time::Duration::seconds(1);
+        let audit_time = if audit_before_close {
+            deadline - one_second
+        } else {
+            deadline + one_second
+        };
+        let operation = gold_fact_at(
+            &mut tx,
+            Command::Hold,
+            10,
+            listing,
+            Uuid::now_v7(),
+            (0, 1, 12000),
+            Some((deadline - one_second, audit_time)),
+        )
+        .await;
+        sqlx::query("UPDATE bazaar_game_issuer SET source_revision=10")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE bazaar_listings SET currency='gold',ends_at=$2 WHERE id=$1")
+            .bind(listing)
+            .bind(deadline)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO bazaar_authority_gold_bids(request_id,listing_id,buyer,character_id,maximum,hold_operation_id)
+                     VALUES($1,$2,$3,$4,12000,$5)")
+            .bind(request).bind(listing).bind(buyer).bind(uid("14")).bind(operation)
+            .execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+
+        if reattested {
+            recovery_tests::recover(&mut db).await;
+        }
+        db.runtime.tick().await.unwrap();
+        let (leader, ends_at): (Option<Uuid>, time::OffsetDateTime) =
+            sqlx::query_as("SELECT leader,ends_at FROM bazaar_listings WHERE id=$1")
+                .bind(listing)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        let phase: String =
+            sqlx::query_scalar("SELECT phase FROM bazaar_authority_gold_bids WHERE request_id=$1")
+                .bind(request)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        if audit_before_close {
+            assert_eq!(leader, Some(buyer));
+            assert_eq!(ends_at, deadline + time::Duration::minutes(5));
+            assert_eq!(phase, "accepted");
+        } else {
+            assert_eq!(leader, None);
+            assert_eq!(ends_at, deadline);
+            assert_eq!(phase, "releasing");
+            let release = newest_intent(&db, listing, Command::Release).await;
+            assert_eq!(text(&release.value, "release_reason").unwrap(), "EXCESS");
+        }
+        db.end().await;
+    }
 }
 
 #[tokio::test]

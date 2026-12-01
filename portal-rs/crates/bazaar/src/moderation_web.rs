@@ -3,7 +3,7 @@ use super::*;
 use askama::Template;
 use axum::{
     Extension, Form, Router,
-    extract::{Path, State},
+    extract::{DefaultBodyLimit, Path, State},
     http::{StatusCode, header},
     middleware,
     response::{Html, IntoResponse, Redirect, Response},
@@ -12,6 +12,10 @@ use axum::{
 use fluent_bundle::{FluentBundle, FluentResource};
 use oteryn_web::session::{BrowserSession, SessionLayer};
 use std::sync::Arc;
+
+// Each UTF-8 byte can expand to three form bytes. Reserve 256 bytes for
+// field names, the CSRF token, the report ID, and the category.
+const REPORT_FORM_BODY_LIMIT: usize = MAX_REPORT_DETAIL_CHARS * 4 * 3 + 256;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Locale(pub &'static str);
@@ -62,6 +66,55 @@ pub fn configured_router(pool: PgPool, runtime: Option<crate::game::runtime::Run
     configured_router_from(pool, runtime, &|key| std::env::var(key).ok())
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Reporting {
+    enabled: bool,
+}
+
+impl Reporting {
+    pub(crate) fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Self {
+        Self {
+            enabled: lookup("OTERYN_BAZAAR_MODERATION").as_deref() == Some("true"),
+        }
+    }
+
+    fn accounts(self) -> crate::game::PlatformAccounts {
+        crate::game::PlatformAccounts {
+            enabled: self.enabled,
+            session_hash: None,
+        }
+    }
+
+    fn flags(self) -> Flags {
+        // Only reporting has qualified adapters in this runtime.
+        Flags {
+            enabled: self.enabled,
+            public_profiles: false,
+            promotions: false,
+        }
+    }
+
+    pub(crate) async fn allows_link(
+        self,
+        pool: PgPool,
+        runtime: &crate::game::runtime::Runtime,
+        actor: Uuid,
+        listing: Uuid,
+    ) -> bool {
+        self.enabled
+            && Moderation::new(
+                pool,
+                self.accounts(),
+                runtime.clone(),
+                PendingIntegration,
+                self.flags(),
+            )
+            .reportable(actor, listing)
+            .await
+            .is_ok()
+    }
+}
+
 pub(crate) fn configured_router_from(
     pool: PgPool,
     runtime: Option<crate::game::runtime::Runtime>,
@@ -70,22 +123,13 @@ pub(crate) fn configured_router_from(
     let Some(runtime) = runtime else {
         return Router::new();
     };
-    let enabled = lookup("OTERYN_BAZAAR_MODERATION").as_deref() == Some("true");
+    let reporting = Reporting::from_lookup(lookup);
     router(
         pool,
-        crate::game::PlatformAccounts {
-            enabled,
-            session_hash: None,
-        },
+        reporting.accounts(),
         runtime,
         PendingIntegration,
-        Flags {
-            enabled,
-            // This runtime qualifies listing visibility for reports. Seller
-            // projections and the promotion ledger are still unavailable.
-            public_profiles: false,
-            promotions: false,
-        },
+        reporting.flags(),
     )
 }
 pub fn router<A: Accounts + 'static, V: PublicViews + 'static, L: PromotionLedger + 'static>(
@@ -100,7 +144,9 @@ pub fn router<A: Accounts + 'static, V: PublicViews + 'static, L: PromotionLedge
     }
     let mut app = Router::new().route(
         "/{lang}/account/bazaar/{listing}/report",
-        get(report_form::<A, V, L>).post(report::<A, V, L>),
+        get(report_form::<A, V, L>)
+            .post(report::<A, V, L>)
+            .layer(DefaultBodyLimit::max(REPORT_FORM_BODY_LIMIT)),
     );
     if flags.public_profiles {
         app = app.route("/{lang}/bazaar/sellers/{seller}", get(seller::<A, V, L>));
@@ -115,7 +161,7 @@ pub fn router<A: Accounts + 'static, V: PublicViews + 'static, L: PromotionLedge
         SessionLayer::new(pool.clone()),
         oteryn_web::session::middleware,
     ))
-    .layer(axum::extract::DefaultBodyLimit::max(8192))
+    .layer(DefaultBodyLimit::max(8192))
     .layer(middleware::from_fn(no_store))
     .with_state(Arc::new(Moderation::new(
         pool, accounts, views, ledger, flags,
@@ -134,7 +180,7 @@ async fn no_store(req: axum::extract::Request, next: middleware::Next) -> Respon
     source = r#"<!doctype html><html lang="{{ locale.0 }}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ self.text("bazaar") }} · Oteryn</title><link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"></head><body class="op-theme"><main class="op-stack"><h1>{{ self.text("bazaar") }}</h1>
 {% if let Some(p) = profile %}<h2>{{ p.character_name }}</h2><p>{{ self.text("joined") }}: {{ p.joined }}</p><p>{{ self.text("completed") }}: {{ p.completed_transactions }}</p><h2>{{ self.text("active") }}</h2><ul class="op-stack">{% for l in p.listings %}<li><a href="/{{ locale.0 }}/bazaar/{{ l.id }}">{{ l.title }}</a>{% if l.featured %} <span class="op-badge">{{ self.text("featured") }}</span>{% endif %}</li>{% endfor %}</ul>{% else %}
 <h2>{{ self.text(action) }}</h2><form method="post" class="op-panel op-stack"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ id }}">
-{% if action == "report" %}<label for="category">{{ self.text("category") }}</label><select class="op-input" id="category" name="category" required><option value="fraud">{{ self.text("fraud") }}</option><option value="inappropriate">{{ self.text("inappropriate") }}</option><option value="other">{{ self.text("other") }}</option></select><label for="detail">{{ self.text("detail") }}</label><textarea class="op-input" id="detail" name="detail" minlength="10" maxlength="1000" required></textarea>{% else %}<p>{{ self.text("promotion-help") }}</p>{% if let Some(q) = quote %}<p>{{ self.text("promotion-price") }}: {{ q.amount }}</p><input type="hidden" name="fee_revision" value="{{ q.revision }}"><input type="hidden" name="amount" value="{{ q.amount }}">{% endif %}{% endif %}<button type="submit" class="op-button">{{ self.text(action) }}</button></form>{% endif %}</main></body></html>"#,
+{% if action == "report" %}<label for="category">{{ self.text("category") }}</label><select class="op-input" id="category" name="category" required><option value="fraud">{{ self.text("fraud") }}</option><option value="inappropriate">{{ self.text("inappropriate") }}</option><option value="other">{{ self.text("other") }}</option></select><label for="detail">{{ self.text("detail") }}</label><textarea class="op-input" id="detail" name="detail" minlength="10" maxlength="{{ MAX_REPORT_DETAIL_CHARS }}" required></textarea>{% else %}<p>{{ self.text("promotion-help") }}</p>{% if let Some(q) = quote %}<p>{{ self.text("promotion-price") }}: {{ q.amount }}</p><input type="hidden" name="fee_revision" value="{{ q.revision }}"><input type="hidden" name="amount" value="{{ q.amount }}">{% endif %}{% endif %}<button type="submit" class="op-button">{{ self.text(action) }}</button></form>{% endif %}</main></body></html>"#,
     ext = "html"
 )]
 struct Page {

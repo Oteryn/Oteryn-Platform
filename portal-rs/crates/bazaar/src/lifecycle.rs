@@ -820,7 +820,7 @@ pub(crate) async fn write_receipt(
     ) else {
         return Err(Error::Conflict);
     };
-    sqlx::query("INSERT INTO bazaar_authority_receipts(operation_id,recovery_generation,source_authority,intent_digest,receipt_digest,receipt,outcome) VALUES($1,$2::text::numeric,$3,$4,$5,$6,$7)")
+    sqlx::query("INSERT INTO bazaar_authority_receipts(operation_id,recovery_generation,source_authority,intent_digest,receipt_digest,receipt,outcome,created_at) VALUES($1,$2::text::numeric,$3,$4,$5,$6,$7,clock_timestamp())")
         .bind(receipt.operation).bind(receipt.generation.to_string()).bind(peer)
         .bind(intent.binding_digest()).bind(receipt.digest())
         .bind(std::str::from_utf8(receipt.bytes()).map_err(|_| Error::Invalid)?)
