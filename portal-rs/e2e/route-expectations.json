@@ -2918,11 +2918,16 @@
     "actor": "player",
     "spec": "specs/gap-27.spec.mjs",
     "case": "player acknowledges a restriction and sees the staff appeal decision",
-    "method": "POST",
-    "status": 303,
-    "reason": "owner acknowledges and submits through the detail forms",
-    "outcome": "successful write",
+    "method": "GET",
+    "status": 404,
+    "reason": "missing sanctions and sanctions owned by another account are refused",
     "additionalChecks": [
+      {
+        "method": "POST",
+        "status": 303,
+        "reason": "owner acknowledges and submits through the detail forms",
+        "outcome": "successful write"
+      },
       {
         "method": "GET",
         "status": 200,
@@ -3264,13 +3269,5 @@
         "reason": "forged CSRF and read-only roles are refused"
       }
     ]
-  },
-  {
-    "crate": "support",
-    "route": "/{lang}/account/sanctions/{id}",
-    "actor": "player",
-    "method": "GET",
-    "status": 404,
-    "reason": "missing sanction is refused"
   }
 ]

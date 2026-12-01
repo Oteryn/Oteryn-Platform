@@ -65,6 +65,12 @@ test('player acknowledges a restriction and sees the staff appeal decision', asy
     const now = Math.floor(Date.now() / 1000);
     const {staffPath, id} = await issueRestriction(staffPage, account, reason, notes, now);
     const detail = `${history}/${id}`;
+    const [{missing}] = await query('SELECT uuidv7() AS missing');
+    const absent = await page.request.get(`${history}/${missing}`);
+    expect(absent.status()).toBe(404);
+    expect(absent.headers()['content-language']).toBe(lang);
+    expect(absent.headers()['cache-control']).toContain('no-store');
+    expect((await staffPage.request.get(detail)).status()).toBe(404);
 
     await page.reload();
     await page.getByRole('link', {name: reason}).click();
