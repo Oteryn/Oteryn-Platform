@@ -1,4 +1,5 @@
 import importlib.util
+import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import subprocess
@@ -13,6 +14,12 @@ spec.loader.exec_module(deploy)
 
 
 class ReleaseReadiness(unittest.TestCase):
+    def test_http_probes_cover_the_image_asset_contract(self):
+        main = Path(__file__).resolve().parents[2] / 'portal-rs/bin/oteryn-portal/src/main.rs'
+        manifest = main.read_text().split('const REQUIRED_STATIC_ASSETS:', 1)[1].split('];', 1)[0]
+        self.assertEqual(tuple('/static/' + path for path in re.findall(r'"([^"]+)"', manifest)),
+                         deploy.STATIC_PATHS)
+
     def test_release_probes_require_all_roles(self):
         calls = []
         infos = {
@@ -26,7 +33,9 @@ class ReleaseReadiness(unittest.TestCase):
         self.assertIn(['docker', 'exec', deploy.PORTAL_CONTAINERS['portal-gateway'], '/app/oteryn-portal', 'check-readiness', 'gateway'], calls)
         self.assertEqual([args[-1] for args in calls if args[0] == 'curl'], [
             'http://172.18.0.42:8080/readyz', 'http://172.18.0.42:8080/en/register',
-            'http://172.18.0.42:8080/pl/register', 'http://172.18.0.42:8081/health',
+            'http://172.18.0.42:8080/pl/register',
+            *('http://172.18.0.42:8080' + path for path in deploy.STATIC_PATHS),
+            'http://172.18.0.42:8081/health',
         ])
         for address in ('', '127.0.0.1:666', 'not-an-ip'):
             with self.subTest(address=address):

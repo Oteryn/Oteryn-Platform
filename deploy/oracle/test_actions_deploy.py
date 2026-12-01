@@ -234,9 +234,16 @@ class LivePortalDeployment(unittest.TestCase):
         return portal, state
 
     def deploy(self, portal, state, *, fail=None, reauthorize=None, ready=None, probe=None,
-               fail_backup=False, fail_restore=False, fail_activation=False, leftover='', through_main=False):
+               fail_backup=False, fail_restore=False, fail_activation=False, leftover='', through_main=False,
+               asset_status=None):
         calls = []
         running = True
+        now = 0
+        def sleep(delay):
+            nonlocal now
+            now += delay
+
+        release_ready = deploy.wait_platform
         compose = ['docker', 'compose', '-p', 'oteryn-portal', '-f', str(portal / 'compose.yml')]
 
         def command(args, **kwargs):
@@ -247,14 +254,27 @@ class LivePortalDeployment(unittest.TestCase):
                     running = False
                 if 'up' in args:
                     running = True
+            if args[:len(compose)] == compose and args[-2:] == ['portal', 'check-image']:
+                override, offline = (Path(args[i]) for i in (len(compose) + 1, len(compose) + 3))
+                self.assertEqual(json.loads(override.read_text()),
+                                 {'services': {'portal': {'image': deploy.portal_image(self.sha)}}})
+                self.assertIn('networks: !reset []', offline.read_text())
+                self.assertIn('network_mode: none', offline.read_text())
             if fail and args[-len(fail):] == fail:
                 raise subprocess.CalledProcessError(1, args)
+            if args[0] == 'curl' and asset_status is not None:
+                return asset_status(args[-1], runtime_image())
             if kwargs.get('output'):
                 return ''
 
+        def runtime_image():
+            return 'new-id' if deploy.portal_image(self.sha) in (portal / 'compose.yml').read_text() else 'old-id'
+
         def container(name):
-            return {'Image': 'old-id', 'State': {'Running': running},
-                    'HostConfig': {'RestartPolicy': {'Name': 'unless-stopped'}}}
+            info = self.containers(image=runtime_image())(name)
+            info['State']['Running'] = running
+            info['HostConfig'] = {'RestartPolicy': {'Name': 'unless-stopped'}}
+            return info
 
         def backup(path, publish):
             calls.append((['backup'], {}))
@@ -281,7 +301,8 @@ class LivePortalDeployment(unittest.TestCase):
         with patch.object(deploy, 'PORTAL', portal), patch.object(deploy, 'STATE', state), \
              patch.object(deploy, 'run', side_effect=command), \
              patch.object(deploy, 'inspect', side_effect=container), \
-             patch.object(deploy, 'inspect_platform', side_effect=lambda kind, name, deadline: container(name)), \
+             patch.object(deploy, 'inspect_platform', side_effect=lambda kind, name, deadline:
+                          container(name) if kind == 'container' else image), \
              patch.object(deploy, 'inspect_image', side_effect=lambda tag: image if tag == deploy.portal_image(self.sha)
                           else {'Id': 'old-id'}), \
              patch.object(deploy, 'portal_ready', side_effect=probe or (lambda: calls.append((['probe'], {})))), \
@@ -294,7 +315,10 @@ class LivePortalDeployment(unittest.TestCase):
              patch.object(deploy, 'migration_container', wraps=deploy.migration_container,
                           side_effect=['', leftover] if leftover else None), \
              patch.object(deploy, 'reauthorize', side_effect=reauthorize), \
+             patch.object(deploy.time, 'monotonic', side_effect=lambda: now), \
+             patch.object(deploy.time, 'sleep', side_effect=sleep), \
              patch.object(deploy, 'wait_platform', side_effect=ready or (
+                 release_ready if asset_status is not None else
                  lambda image_id, **kwargs: calls.append((['ready', image_id], kwargs)))):
             try:
                 if through_main:
@@ -385,6 +409,59 @@ class LivePortalDeployment(unittest.TestCase):
             self.assertEqual((portal / 'compose.yml').read_text(), LIVE_COMPOSE)
             self.assertEqual((portal / 'gateway.env').read_text(), LIVE_GATEWAY)
             self.assertEqual(list(state.iterdir()), [])
+
+    def test_effective_web_assets_are_checked_before_maintenance(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            portal, state = self.host(temporary)
+            with self.assertRaises(subprocess.CalledProcessError) as raised:
+                self.deploy(portal, state, fail=['portal', 'check-image'])
+            argv = [args for args, _ in raised.exception.calls]
+            self.assertEqual(argv[-1][-2:], ['portal', 'check-image'])
+            self.assertFalse(any(args[0] == 'edge' or 'stop' in args or 'migrate' in args for args in argv))
+            self.assertEqual((portal / 'compose.yml').read_text(), LIVE_COMPOSE)
+            self.assertEqual((portal / 'gateway.env').read_text(), LIVE_GATEWAY)
+            self.assertEqual(list(state.iterdir()), [])
+
+    def test_served_assets_gate_activation_before_and_after_worker_start(self):
+        for missing in (None, 'candidate', 'worker_started'):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as temporary:
+                portal, state = self.host(temporary)
+                asset_requests = []
+
+                def asset_status(url, image):
+                    if image == 'new-id' and url.endswith('/static/css/tokens.css'):
+                        asset_requests.append(url)
+                        if missing == 'candidate' or (missing == 'worker_started' and len(asset_requests) >= 3):
+                            return '404'
+                    return '200'
+
+                if missing is None:
+                    calls, _ = self.deploy(portal, state, asset_status=asset_status)
+                    self.assertEqual(len(asset_requests), 4)
+                    self.assertIn((['edge', False], {}), calls)
+                    self.assertTrue((state / (self.sha + '-platform.json')).is_file())
+                else:
+                    with self.assertRaisesRegex(ValueError, 'deadline') as raised:
+                        self.deploy(portal, state, asset_status=asset_status)
+                    self.assertIn('/static/css/tokens.css', str(raised.exception.__cause__))
+                    argv = [args for args, _ in raised.exception.calls]
+                    worker_up = self.up(deploy.portal_compose()[:-1] + [str(portal / 'compose.yml')], 'portal-worker')
+                    self.assertEqual(worker_up in argv, missing == 'worker_started')
+                    self.assertEqual(json.loads((state / 'platform-pending.json').read_text())['phase'], 'rolled_back')
+                    self.assertFalse((state / 'platform-current.json').exists())
+
+    def test_rollback_leaves_maintenance_on_when_restored_assets_are_missing(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            portal, state = self.host(temporary)
+            with self.assertRaisesRegex(ValueError, 'deadline') as raised:
+                self.deploy(portal, state, fail=['portal', 'migrate'], asset_status=lambda url, image:
+                            '404' if image == 'old-id' and url.endswith('/static/passkeys.js') else '200')
+            self.assertIn('/static/passkeys.js', str(raised.exception.__cause__))
+            argv = [args for args, _ in raised.exception.calls]
+            self.assertIn(['restore', self.sha + '-platform.base.tar'], argv)
+            self.assertNotIn(['edge', False], argv)
+            self.assertEqual((portal / 'compose.yml').read_text(), LIVE_COMPOSE)
+            self.assertEqual(json.loads((state / 'platform-pending.json').read_text())['phase'], 'database_restored')
 
     def test_failed_image_check_stops_before_any_deployment_effects(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -602,6 +679,7 @@ class LivePortalDeployment(unittest.TestCase):
                 'http://172.18.0.42:8080/readyz',
                 'http://172.18.0.42:8080/en/register',
                 'http://172.18.0.42:8080/pl/register',
+                *('http://172.18.0.42:8080' + path for path in deploy.STATIC_PATHS),
                 'http://172.18.0.42:8081/health',
             ])
             for kwargs, message in [({'revision': 'b' * 40}, 'recorded release'),
@@ -728,8 +806,38 @@ class LivePortalDeployment(unittest.TestCase):
                                      for call in calls), 2)
                 self.assertFalse(any('check-readiness' in call for call in calls))
                 self.assertEqual([call[-1] for call in calls if call[0] == 'curl'], [
-                    'http://172.18.0.42:8080/readyz', 'http://172.18.0.42:8080/readyz',
+                    'http://172.18.0.42:8080' + path
+                    for _ in range(2) for path in ('/readyz', *deploy.STATIC_PATHS)
                 ])
+
+    def test_lost_response_retry_rechecks_served_assets_without_redeploying(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            portal, state = self.host(temporary)
+            self.deploy(portal, state, through_main=True)
+            paths = [state / 'platform-current.json', state / (self.sha + '-platform.json')]
+            receipts = [path.read_bytes() for path in paths]
+            containers = self.containers()
+            labels = {'Config': {'Labels': {deploy.REVISION: self.sha}}}
+
+            def inspect_platform(kind, name, deadline):
+                return labels if kind == 'image' else containers(name)
+
+            def command(args, **kwargs):
+                if args[0] == 'curl':
+                    return '404' if missing and args[-1].endswith('/static/thais/home.js') else '200'
+                self.assertEqual(args[:2], ['docker', 'exec'])
+
+            with patch.object(deploy, 'STATE', state), patch.object(deploy, 'inspect', side_effect=containers), \
+                 patch.object(deploy, 'inspect_platform', side_effect=inspect_platform), \
+                 patch.object(deploy, 'run', side_effect=command), patch.object(deploy, 'reauthorize') as authorize:
+                missing = False
+                self.run_main()
+                missing = True
+                with self.assertRaisesRegex(ValueError, '/static/thais/home.js'):
+                    self.run_main()
+                self.assertEqual(authorize.call_count, 2)
+            self.assertEqual([path.read_bytes() for path in paths], receipts)
+            self.assertFalse((state / 'platform-pending.json').exists())
 
     def test_receipt_compares_every_portal_role_with_the_retained_image(self):
         with tempfile.TemporaryDirectory() as temporary:

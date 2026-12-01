@@ -464,12 +464,15 @@ Platform readiness includes the Rust worker as well as web/gateway/databases.
 
 
 Operator prerequisites for Actions deployment: host Git, curl, Python3, Docker
-and Compose must be installed. Runner tools do not install host packages.
+and Compose v2 with YAML `!reset` support must be installed. Runner tools do not
+install host packages.
 The adapter gives only public Git child processes umask022, so copied source is
 readable by the non-root Rust image USER; private operator writes retain077.
 Before stopping writers it runs the Rust `check-image` command in an isolated
-candidate container inheriting its real USER and WORKDIR. An unreadable image fails before
-backup, writer stop or migration. Preserve failed deployment records and reconcile
+candidate container inheriting its real USER and WORKDIR, then repeats it with
+the retained web service's effective Compose configuration and networking
+disabled. Missing or unreadable required stylesheets or browser scripts fail
+before backup, writer stop or migration. Preserve failed deployment records and reconcile
 against the predeployment backup/schema and actual runtime before retry; a failed
 image preflight is not evidence that a schema migration committed.
 
@@ -607,6 +610,7 @@ edge uses these routes and that its loopback Caddy admin API is available.
 ```sh
 install -o root -g root -m 0755 deploy/oracle/actions-deploy.py /opt/oteryn-oracle/
 install -o root -g root -m 0644 deploy/oracle/maintenance.py /opt/oteryn-oracle/
+install -o root -g root -m 0644 deploy/oracle/portal_assets.py /opt/oteryn-oracle/
 install -o root -g root -m 0644 deploy/oracle/maintenance.service /etc/systemd/system/oteryn-portal-maintenance.service
 install -o root -g root -m 0644 deploy/oracle/maintenance.timer /etc/systemd/system/oteryn-portal-maintenance.timer
 systemctl daemon-reload
@@ -667,7 +671,9 @@ Backup and migration each have a five-minute execution budget. The migration
 runs without Compose dependencies under the reserved container name
 `oteryn-portal-maintenance-migrate`. The host uses `curl` for private HTTP
 probes. Candidate serve must pass container checks, the Portal schema and core
-relation probe, private `/readyz`, and both signup locales. Gateway must pass
+relation probe, private `/readyz`, both signup locales, and HTTP GETs for the
+required stylesheets and browser scripts. Receipt retries repeat these probes
+against the running release. Gateway must pass
 private HTTP `/health` and the configured issuer dependency check when native
 Gateway login is enabled.
 These checks run before the worker starts. The final gate repeats them and
@@ -684,9 +690,9 @@ On a migration, start or readiness failure, the runner removes any remaining
 migration container and stops application roles again. It stops PostgreSQL,
 extracts and verifies the archive, swaps in the verified data directory and
 waits for the restored primary. Only then does it restore the saved Compose
-files and start the predecessor. Rollback verifies its retained image and
-private `/readyz` under the same deadline, compatible with releases that predate
-the readiness CLI. An earlier failure before
+files and start the predecessor. Rollback verifies its retained image,
+private `/readyz`, and the required static URLs under the same deadline using
+HTTP probes that work with releases that predate the readiness CLI. An earlier failure before
 migration can restart the predecessor using its existing database. A restore
 or predecessor readiness failure leaves the edge in maintenance. Keep the
 archive and the displaced directory (`.portal-displaced.*` beside `PGDATA`)
@@ -819,8 +825,11 @@ schema-owner URL. Mount certificate/key files, `gateway-token` and its hexadecim
 `gateway-token.sha256` in the
 read-only `platform-secrets` directory, readable by image UID 65532. These files
 remain host-private; `prepare-platform.sh <reviewed-checkout>` validates their
-presence and runs the Rust migration role. Before stopping services, it checks
-the candidate image against the application database and signup configuration.
+presence and runs the Rust migration role. Before stopping services, it runs
+`check-image` with the candidate web service's effective Compose user,
+environment and mounts. The one-off check disables networking so the serving
+container can keep its fixed address. It then checks the application database
+and signup configuration.
 An existing schema requires approved editions in both locales as described
 above. An empty schema can proceed with first-time provisioning. Existing game/money flags remain off
 unless the operator explicitly enables them.
@@ -897,13 +906,14 @@ Privacy for disposition.
 
 Oracle staging runs from a root shell on the host. It accepts the current
 full SHA of a `codex/*` or `staging/*` branch in
-`Oteryn/Oteryn-Platform`. Install all three files from the same reviewed
+`Oteryn/Oteryn-Platform`. Install these files from the same reviewed
 revision once, then use the installed copies for every branch build.
 
 ```sh
 install -d -m 0700 /opt/oteryn-staging
 install -m 0755 deploy/oracle/staging-deploy.py /opt/oteryn-staging/
 install -m 0644 deploy/oracle/staging.Dockerfile deploy/oracle/staging.compose.yml /opt/oteryn-staging/
+install -m 0644 deploy/oracle/portal_assets.py /opt/oteryn-staging/
 ```
 
 The host needs Python 3.11+, Git, OpenSSL, Docker Engine 28+ with BuildKit and
@@ -927,7 +937,10 @@ python3 /opt/oteryn-staging/staging-deploy.py logs <full-sha>
 ```
 
 A bare `deploy <full-sha>` or `--full-suite` runs the full `pl-1440` Playwright
-project. Use `--deploy-only` to deploy without tests. `--pg-tests` requires
+project. Use `--deploy-only` to deploy without test suites. It still qualifies
+static files with both web services' Compose configuration before replacing the
+stack and probes the served assets before starting the optional tunnel.
+`--pg-tests` requires
 full-suite or single-spec qualification and runs the requested crates after
 Playwright.
 

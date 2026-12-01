@@ -537,9 +537,13 @@ class StagingDeploy(unittest.TestCase):
             staging.replace_stack(directory, SHA, 'smtp', accounts, b'sample SQL')
         commands = [entry.args[0] for entry in command.call_args_list]
         compose = [item[10:] for item in commands if item[:2] == ['docker', 'compose']]
-        self.assertEqual(compose[0][0], 'down')
-        self.assertEqual([item[-1] for item in compose[2:4]], ['migrate', 'install-legal-pages'])
-        self.assertEqual(compose[4][5:7], ['seed', 'account'])
+        self.assertEqual(compose[:2], [
+            ['run', '--rm', '--no-deps', '-T', service, 'check-image']
+            for service in ('portal', 'portal-public')
+        ])
+        self.assertEqual(compose[2][0], 'down')
+        self.assertEqual([item[-1] for item in compose[4:6]], ['migrate', 'install-legal-pages'])
+        self.assertEqual(compose[6][5:7], ['seed', 'account'])
         seeds = [json.loads(entry.kwargs['data']) for entry in command.call_args_list
                  if entry.args[0][-3:] == ['seed', 'account', '-']]
         self.assertEqual([seed['email'] for seed in seeds], [*staging.PLAYERS, *staging.STAFF])
@@ -577,7 +581,7 @@ class StagingDeploy(unittest.TestCase):
                         [i for i, entry in enumerate(command.call_args_list)
                          if entry.args[0][10:12] == ['up', '-d'] and 'portal-public' in entry.args[0]][0])
         self.assertEqual(compose[-1], ['up', '-d', 'portal', 'portal-public', 'worker', 'ingress', 'sample-feed'])
-        self.assertEqual(command.call_args_list[0].kwargs['env'], {'COMPOSE_PROFILES': 'edge-tunnel'})
+        self.assertEqual(command.call_args_list[2].kwargs['env'], {'COMPOSE_PROFILES': 'edge-tunnel'})
         self.assertNotIn('env', command.call_args_list[-1].kwargs)
         removals = [item for item in commands if item[:3] == ['docker', 'volume', 'rm']]
         self.assertEqual([item[-1] for item in removals], [
@@ -595,13 +599,19 @@ class StagingDeploy(unittest.TestCase):
                   'STAGING_TUNNEL_TOKEN_FILE': str(self.root / 'tunnel-token')}
         with patch.object(staging, 'tunnel_environment', return_value=tunnel), \
                 patch.object(staging, 'compose') as compose, patch.object(staging, 'run'), \
-                patch.object(staging, 'install_tls'), patch.object(staging, 'wait_ready'):
+                patch.object(staging, 'install_tls'), patch.object(staging, 'wait_ready') as ready:
+            ordering = Mock()
+            ordering.attach_mock(compose, 'compose')
+            ordering.attach_mock(ready, 'ready')
             staging.replace_stack(self.root, SHA, 'smtp', {}, b'sample SQL')
-        self.assertEqual(compose.call_args_list[0], call(self.root, 'pull', 'cloudflared', env=tunnel))
-        self.assertEqual(compose.call_args_list[-1], call(
-            self.root, 'up', '-d', '--wait', '--wait-timeout', '90',
-            'portal', 'portal-public', 'worker', 'ingress', 'sample-feed',
-            'cloudflared', env=tunnel))
+        self.assertEqual(compose.call_args_list[2], call(self.root, 'pull', 'cloudflared', env=tunnel))
+        self.assertEqual(ordering.mock_calls[-3:], [
+            call.compose(self.root, 'up', '-d', '--wait', '--wait-timeout', '90',
+                         'portal', 'portal-public', 'worker', 'ingress', 'sample-feed', env=tunnel),
+            call.ready(self.root),
+            call.compose(self.root, 'up', '-d', '--wait', '--wait-timeout', '90',
+                         'cloudflared', env=tunnel),
+        ])
 
     def assert_isolated(self, commands, project='oteryn-staging'):
         denied = ('/opt/oteryn-portal', '/opt/oteryn-oracle', 'oteryn-oracle_private',
@@ -822,6 +832,74 @@ class StagingDeploy(unittest.TestCase):
         ])
         self.assertEqual((directory / 'summary.txt').read_text(), 'Deployed without test runs\n')
         self.assertEqual(json.loads((directory / 'status.json').read_text())['phase'], 'passed')
+
+    def test_deploy_only_refuses_bad_assets_before_replacing_staging(self):
+        staging = self.staging
+        directory = self.root / 'run' / SHA
+        directory.mkdir(parents=True)
+        retained = 'b' * 40
+        staging.write(directory.parent / 'current', retained + '\n')
+
+        def reject_bad_image(args, service):
+            if args[-2:] == (service, 'check-image'):
+                raise subprocess.CalledProcessError(1, args)
+            self.assertEqual(args[-2:], ('portal', 'check-image'))
+
+        for service in ('portal', 'portal-public'):
+            with self.subTest(service=service), \
+                 patch.multiple(staging, qualify=DEFAULT, production_idle=DEFAULT, source=DEFAULT,
+                                build_context=DEFAULT, require_capacity=DEFAULT, build=DEFAULT,
+                                retain=DEFAULT, run_qualification=DEFAULT) as methods, \
+                 patch.object(staging, 'git', return_value='sample SQL'), \
+                 patch.object(staging, 'compose', side_effect=lambda *args, **kwargs:
+                              reject_bad_image(args, service)) as compose:
+                with staging.deploy_lock() as lock:
+                    self.assertFalse(staging.deploy(directory, SHA, staging.DEPLOY_ONLY, [], lock))
+                self.assertEqual(compose.call_args.args[-2:], (service, 'check-image'))
+                methods['run_qualification'].assert_not_called()
+                self.assertEqual(staging.pointer('current'), retained)
+                self.assertEqual(json.loads((directory / 'status.json').read_text())['phase'], 'failed')
+
+    def test_staging_status_and_tunnel_activation_require_served_assets(self):
+        staging = self.staging
+        directory = self.root / 'run' / SHA
+        directory.mkdir(parents=True)
+        staging.progress(directory, SHA, 'passed')
+        tunnel = {'COMPOSE_PROFILES': 'edge-tunnel'}
+        worker = 'a' * 64
+
+        def command(directory, *args, **kwargs):
+            if args[0] == 'ps':
+                return worker
+
+        def run(args, *, output=False, **kwargs):
+            if output:
+                return 'started'
+            return subprocess.CompletedProcess(args, int(args[:3] == ['docker', 'volume', 'inspect']))
+
+        for missing in (None, '/static/js/admin-downloads.js'):
+            with self.subTest(missing=missing), \
+                 patch.object(staging.http.client, 'HTTPConnection') as http, \
+                 patch.object(staging, 'compose', side_effect=command) as compose, \
+                 patch.object(staging, 'run', side_effect=run), \
+                 patch.object(staging, 'install_tls'), \
+                 patch.object(staging, 'tunnel_environment', return_value=tunnel), \
+                 patch('sys.stdout', new=io.StringIO()) as output:
+                conn = http.return_value
+                conn.getresponse.side_effect = lambda: Mock(
+                    status=404 if conn.request.call_args.args[-1] == missing else 200)
+                open_tunnel = call(directory, 'up', '-d', '--wait', '--wait-timeout', '90',
+                                   'cloudflared', env=tunnel)
+                if missing:
+                    with patch.object(staging.time, 'monotonic', side_effect=(0, 0, 91)), \
+                         patch.object(staging.time, 'sleep'), self.assertRaisesRegex(ValueError, 'deadline'):
+                        staging.replace_stack(directory, SHA, 'smtp', {}, b'sample SQL')
+                    self.assertNotIn(open_tunnel, compose.call_args_list)
+                else:
+                    staging.replace_stack(directory, SHA, 'smtp', {}, b'sample SQL')
+                    self.assertIn(open_tunnel, compose.call_args_list)
+                self.assertEqual(staging.observe('status', SHA), 0)
+                self.assertIs(json.loads(output.getvalue().splitlines()[0])['ready'], missing is None)
 
     def test_deploy_summary_redacts_all_test_credentials(self):
         staging = self.staging

@@ -121,6 +121,65 @@ fn oracle_candidate_refuses_missing_or_non_file_stylesheet() -> std::io::Result<
     assert_refused()
 }
 
+const STYLES: &[&str] = &[
+    "css/tokens.css",
+    "css/components.css",
+    "css/home.css",
+    "thais/shell.css",
+    "thais/interior.css",
+    "thais/home.css",
+];
+
+const SCRIPTS: &[&str] = &[
+    "account/game-login.js",
+    "atlas/viewer.js",
+    "js/admin-downloads.js",
+    "js/journal-reminders.js",
+    "passkeys.js",
+    "thais/home.js",
+];
+
+fn image_assets(root: &Path) -> std::io::Result<()> {
+    for asset in STYLES.iter().chain(SCRIPTS) {
+        let target = root.join(asset);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(
+            Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../static")).join(asset),
+            target,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn check_image_refuses_each_missing_or_non_file_browser_script() -> std::io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    image_assets(root)?;
+    assert!(check_image(root, false)?.status.success());
+    for script in SCRIPTS {
+        let path = root.join(script);
+        let bytes = std::fs::read(&path)?;
+        std::fs::remove_file(&path)?;
+        let assert_refused = || -> std::io::Result<()> {
+            let result = check_image(root, false)?;
+            assert_eq!(result.status.code(), Some(1), "{script}");
+            assert!(result.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&result.stderr).contains(script));
+            Ok(())
+        };
+        assert_refused()?;
+        std::fs::create_dir(&path)?;
+        assert_refused()?;
+        std::fs::remove_dir(&path)?;
+        std::fs::write(&path, bytes)?;
+    }
+    assert!(check_image(root, false)?.status.success());
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn oracle_candidate_checks_stylesheet_access_as_runtime_user() -> std::io::Result<()> {
@@ -129,18 +188,7 @@ fn oracle_candidate_checks_stylesheet_access_as_runtime_user() -> std::io::Resul
 
     let directory = tempfile::tempdir()?;
     let root = directory.path();
-    fs::create_dir(root.join("css"))?;
-    fs::create_dir(root.join("thais"))?;
-    for asset in [
-        "css/tokens.css",
-        "css/components.css",
-        "css/home.css",
-        "thais/shell.css",
-        "thais/interior.css",
-        "thais/home.css",
-    ] {
-        fs::write(root.join(asset), b":root {}")?;
-    }
+    image_assets(root)?;
     assert!(check_image(root, true)?.status.success());
 
     let stylesheet = root.join("css/tokens.css");

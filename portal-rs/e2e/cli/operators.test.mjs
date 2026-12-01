@@ -507,4 +507,5 @@ test('check-image reports the binary version with packaged static files', () => 
   const missing = run(['check-image'], 1, { env: { OTERYN_STATIC_DIR: path.join(scratch, 'missing') } });
   assert.equal(missing.stdout, '');
   assert.equal(missing.stderr, '');
+  assert.equal(success(['check-image'], { emptyEnv: true }), stdout);
 });

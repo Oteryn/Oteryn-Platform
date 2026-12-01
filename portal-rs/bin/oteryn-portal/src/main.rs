@@ -50,25 +50,33 @@ fn legal_install_requires_an_explicit_disposable_profile() {
     }
 }
 
+const REQUIRED_STATIC_ASSETS: &[&str] = &[
+    "css/tokens.css",
+    "css/components.css",
+    "css/home.css",
+    "thais/shell.css",
+    "thais/interior.css",
+    "thais/home.css",
+    "account/game-login.js",
+    "atlas/viewer.js",
+    "js/admin-downloads.js",
+    "js/journal-reminders.js",
+    "passkeys.js",
+    "thais/home.js",
+];
+
+fn static_directory() -> String {
+    std::env::var("OTERYN_STATIC_DIR").unwrap_or_else(|_| "static".to_owned())
+}
+
 fn check_image(directory: &Path) -> ExitCode {
     if !directory.is_dir() {
-        eprintln!(
-            "image check failed: {} is not a static directory",
-            directory.display()
-        );
         return ExitCode::FAILURE;
     }
 
-    // The shared chrome and portal home use these packaged stylesheets.
-    for stylesheet in [
-        "css/tokens.css",
-        "css/components.css",
-        "css/home.css",
-        "thais/shell.css",
-        "thais/interior.css",
-        "thais/home.css",
-    ] {
-        let path = directory.join(stylesheet);
+    // Qualify browser assets even when features using them are disabled.
+    for asset in REQUIRED_STATIC_ASSETS {
+        let path = directory.join(asset);
         let result = fs::metadata(&path).and_then(|metadata| {
             if !metadata.is_file() {
                 return Err(io::Error::new(
@@ -105,8 +113,7 @@ async fn main() -> ExitCode {
         };
     }
     if arg.as_deref() == Some("check-image") {
-        let directory = std::env::var("OTERYN_STATIC_DIR").unwrap_or_else(|_| "/app/static".into());
-        return check_image(Path::new(&directory));
+        return check_image(Path::new(&static_directory()));
     }
     // Seed commands print one JSON object on stdout, so they run before logging starts.
     if std::env::args().nth(1).as_deref() == Some("seed") {
@@ -307,8 +314,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 bazaar.as_ref(),
             )?;
             let admission_listener = game_login::start_admission_listener(db.clone()).await?;
-            let static_dir =
-                std::env::var("OTERYN_STATIC_DIR").unwrap_or_else(|_| "static".to_owned());
+            let static_dir = static_directory();
             let app = oteryn_web::router_with_portal_entry_points(
                 AppState { db: db.clone() },
                 &static_dir,

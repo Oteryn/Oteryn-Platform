@@ -22,6 +22,8 @@ import time
 import tomllib
 import urllib.request
 
+from portal_assets import STATIC_PATHS
+
 ROOT = Path('/opt/oteryn-staging')
 # The only production path this CLI may observe, and only via production_idle().
 PRODUCTION_STATE = Path('/opt/oteryn-oracle/state/actions')
@@ -556,9 +558,14 @@ def install_tls(directory, smtp_password):
 def ready(directory):
     connection = http.client.HTTPConnection('127.0.0.1', 18080, timeout=2)
     try:
-        connection.request('GET', '/readyz')
-        if connection.getresponse().status != 200:
-            return False
+        for path in ('/readyz', *STATIC_PATHS):
+            connection.request('GET', path)
+            response = connection.getresponse()
+            if response.status != 200:
+                return False
+            # The origin opened the file before returning 200. Bound the
+            # host's probe to response headers and close before the next GET.
+            connection.close()
     except (OSError, http.client.HTTPException):
         return False
     finally:
@@ -613,6 +620,9 @@ def seed(directory, entity, args, *, output=False):
 
 def replace_stack(directory, sha, smtp_password, accounts, sample_sql):
     tunnel = tunnel_environment()
+    for service in ('portal', 'portal-public'):
+        compose(directory, 'run', '--rm', '--no-deps', '-T', service, 'check-image',
+                env=tunnel or None, timeout=120)
     if tunnel:
         compose(directory, 'pull', 'cloudflared', env=tunnel)
     # Include cloudflared in teardown even when the operator removed the token.
@@ -638,11 +648,12 @@ def replace_stack(directory, sha, smtp_password, accounts, sample_sql):
         raise Refusal('staging sample data could not be applied') from None
     services = ['portal', 'portal-public', 'worker', 'ingress', 'sample-feed']
     if tunnel:
-        compose(directory, 'up', '-d', '--wait', '--wait-timeout', '90', *services,
-                'cloudflared', env=tunnel)
+        compose(directory, 'up', '-d', '--wait', '--wait-timeout', '90', *services, env=tunnel)
     else:
         compose(directory, 'up', '-d', *services)
     wait_ready(directory)
+    if tunnel:
+        compose(directory, 'up', '-d', '--wait', '--wait-timeout', '90', 'cloudflared', env=tunnel)
 
 
 # Use the CI launcher on a disposable PostgreSQL cluster in the browser's
