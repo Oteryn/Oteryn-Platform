@@ -411,7 +411,11 @@ requires promotion at the configured target, and records the table counts and
 latest migration versions before removing the scratch resources. Recovery
 needs an archived transaction past the target. If the databases are idle or
 archiving or upload is delayed, the job can fail until sufficient WAL arrives
-and is copied.
+and is copied. The Platform probe connects to `portal` as `oteryn_portal`.
+For a retained layout, set `platform-database` and/or `platform-role` in
+`/etc/oteryn/offsite/` using the same ownership and mode as the other
+off-site configuration files. The probe role must be able to read the sanity
+tables and migration ledger in the restored database.
 
 Monitor both systemd units for failure and check the timestamps and `ok` in
 `/opt/oteryn-oracle/state/offsite/offsite-backup.json` and `restore-test.json`.
@@ -929,10 +933,12 @@ Playwright.
 
 A successful launch returns as soon as the deploy is queued. `status` shows the
 serving SHA and live readiness, plus the latest deploy phase and summary.
-`logs` prints that deploy's phase history and summary. Both commands return 0
-for a passed run, 1 for a failed run and 2 while work is pending or before the
-first deploy. Pass a SHA to read that run even if another deploy becomes
-the latest. The detailed state is under `/opt/oteryn-staging/run/<sha>/`.
+`logs` prints that deploy's phase history and summary. Bare `status` and
+`logs [sha]` return 0 for a passed run, 1 for a failed run and 2 when the run
+is pending or unavailable. `status <sha>` also requires the requested SHA
+to be current and ready before returning 0. It returns 1 if a passed run
+fails that live check and still prints the recorded phase and summary.
+The detailed state is under `/opt/oteryn-staging/run/<sha>/`.
 Keep the generated environment files and captured mail private.
 
 Each replacement recreates PostgreSQL, migrates it, installs the testing legal
@@ -952,6 +958,28 @@ Cookies are host-only, so staff sign in there separately from the player
 portal; without the file the staff panel stays off. Passkeys are bound to the
 public host, so staff use TOTP on the staff host. Mail goes to the stack's authenticated
 STARTTLS catcher. No Game server or payment provider is connected.
+
+### Retained staging fixtures
+
+Install and enable the host timer alongside the three staging files above.
+Start the service once to refresh an existing stack as soon as the files are installed.
+
+```sh
+install -o root -g root -m 0644 deploy/oracle/oteryn-staging-fixtures.{service,timer} /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now oteryn-staging-fixtures.timer
+systemctl start oteryn-staging-fixtures.service
+```
+
+The daily job uses the current deployment and takes the staging deployment
+lock. It renews the offline password ranges when they have at most seven days
+left or are incomplete, preserving the registration settings and the sample
+password refusals. It rotates the seven-day SMTP certificate and its CA after
+five days, preserving the SMTP credential. The rotation briefly restarts
+Mailpit and the three Portal processes that use its CA. Mailpit's temporary
+inbox clears on restart. The staging database and deployment SHA are retained.
+If a deploy holds the lock or a refresh fails, the timer retries at its next
+daily run. Check failures with `journalctl -u oteryn-staging-fixtures.service`.
 
 ### Optional staging Cloudflare Tunnel
 
@@ -1065,7 +1093,8 @@ install -m 0755 deploy/oracle/staging-ssh.py /opt/oteryn-staging/
 
 The workflow polls unqualified `status` while waiting for an earlier deployment.
 It then queues its own SHA, polls `status <sha>` until the run leaves the pending
-state, prints `logs <sha>` and exits with the run's result.
+state, and prints `logs <sha>`. The workflow succeeds only when both commands
+return 0.
 
 Optional PostgreSQL tests run one crate at a time in the staging builder image,
 each with a fresh database and a role that cannot connect to the portal database.

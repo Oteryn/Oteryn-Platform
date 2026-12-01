@@ -58,6 +58,90 @@ fn uint64_and_activity_arithmetic_boundaries() {
     }
 }
 #[tokio::test]
+async fn analytics_startup_ignores_stale_settings_only_when_disabled() {
+    let pool = PgPoolOptions::new()
+        .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+        .unwrap();
+    for (setting, stale) in [
+        ("OTERYN_ADMIN_ANALYTICS_RATE", "not-a-rate"),
+        ("OTERYN_ADMIN_ANALYTICS_RATE", "0"),
+        ("OTERYN_ADMIN_ANALYTICS_STAGING_BYTES", "not-a-limit"),
+        ("OTERYN_ADMIN_ANALYTICS_STAGING_BYTES", "8388607"),
+        ("OTERYN_ADMIN_ANALYTICS_PEER_SAN", "retired-peer"),
+    ] {
+        for (ingest, present) in [(false, false), (true, false), (false, true), (true, true)] {
+            let result = router_from_lookup(pool.clone(), &|key| {
+                match key {
+                    key if key == setting => Some(stale),
+                    "OTERYN_ADMIN_ANALYTICS_INGEST" => Some(if ingest { "true" } else { "false" }),
+                    "OTERYN_ADMIN_ANALYTICS_PRESENT" => {
+                        Some(if present { "true" } else { "false" })
+                    }
+                    "OTERYN_ADMIN_ANALYTICS_AUTHORITY" => Some("test-game"),
+                    "OTERYN_ADMIN_ANALYTICS_PRIVACY" => Some("policy-1"),
+                    _ => None,
+                }
+                .map(str::to_owned)
+            });
+            if ingest || present {
+                assert!(result.is_err(), "accepted {setting}={stale} while enabled");
+                continue;
+            }
+            let app =
+                result.unwrap_or_else(|error| panic!("disabled with {setting}={stale}: {error}"));
+            let request = Request::post("/internal/v1/admin-analytics/page")
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(request).await.unwrap().status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(
+                get(app, "/admin/analytics").await.status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn analytics_startup_accepts_valid_ingest_configuration_and_checks_peer() {
+    let pool = PgPoolOptions::new()
+        .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+        .unwrap();
+    let app = router_from_lookup(pool, &|key| {
+        match key {
+            "OTERYN_ADMIN_ANALYTICS_INGEST" => Some("true"),
+            "OTERYN_ADMIN_ANALYTICS_AUTHORITY" => Some("test-game"),
+            "OTERYN_ADMIN_ANALYTICS_PRIVACY" => Some("policy-1"),
+            "OTERYN_ADMIN_ANALYTICS_PEER_SAN" => Some("game-admin-analytics"),
+            _ => None,
+        }
+        .map(str::to_owned)
+    })
+    .unwrap();
+    for (peer, probe, status) in [
+        ("retired-peer", false, StatusCode::UNAUTHORIZED),
+        ("game-admin-analytics", true, StatusCode::NO_CONTENT),
+        ("game-admin-analytics", false, StatusCode::BAD_REQUEST),
+    ] {
+        let mut request = Request::post("/internal/v1/admin-analytics/page")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(guard::VerifiedClient::from_verified_tls13_http11(
+                guard::Identity::san(peer).unwrap(),
+            ));
+        if probe {
+            request.extensions_mut().insert(guard::PeerAdmissionProbe);
+        }
+        assert_eq!(app.clone().oneshot(request).await.unwrap().status(), status);
+    }
+}
+
+#[tokio::test]
 async fn wrong_purpose_transport_and_bounds() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let pool = PgPoolOptions::new()

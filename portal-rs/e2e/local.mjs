@@ -24,180 +24,242 @@ if(!adminURL) throw new Error('Set PORTAL_E2E_ADMIN_DATABASE_URL to a throwaway 
 if(!['localhost','127.0.0.1','[::1]'].includes(new URL(adminURL).hostname)) throw new Error('Local PostgreSQL only');
 const dbName=`portal_e2e_${crypto.randomBytes(6).toString('hex')}`;
 const testName=`${dbName}_tests`;
-const admin=new pg.Client({connectionString:adminURL});await admin.connect();
-for(const name of [dbName,testName]) await admin.query(`CREATE DATABASE "${name}"`);
-const databaseURL=name=>{const url=new URL(adminURL);url.pathname=`/${name}`;return url.toString();};
-const env={...process.env};
-function walk(directory){return fs.readdirSync(directory,{withFileTypes:true}).flatMap(e=>e.isDirectory()?walk(path.join(directory,e.name)):[path.join(directory,e.name)]);}
-for(const file of [...walk(path.join(root,'crates')),...walk(path.join(root,'bin'))].filter(p=>p.endsWith('.rs'))){
- for(const [,key] of fs.readFileSync(file,'utf8').matchAll(/"([A-Z][A-Z0-9_]+_ENABLED)"/g)) env[key]='true';
-}
-// Restore notice and Store delivery are mutually exclusive at startup (game_routes::validate_store_restore); keep delivery on.
-env.PORTAL_GAME_RESTORE_NOTICE_ENABLED='false';
-// Turnstile needs real site and secret keys and has its own profile (account-flows/start.sh).
-env.OTERYN_TURNSTILE_ENABLED='false';
-// The default browser suite exercises legacy coin routes with the legacy Game
-// Bazaar peer. The dedicated wallet and Bazaar flows opt into the newer modes.
-env.OTERYN_COIN_MATURITY_ENABLED=process.env.OTERYN_COIN_MATURITY_ENABLED ?? 'false';
-env.OTERYN_COIN_OP_AUTH_ENABLED=process.env.OTERYN_COIN_OP_AUTH_ENABLED ?? 'false';
-for(const key of ['OTERYN_ACCOUNT_LOGIN','OTERYN_ACCOUNT_MFA','OTERYN_ACCOUNT_PASSKEYS','OTERYN_ACCOUNT_PASSWORD_RESET','OTERYN_ACCOUNT_SESSIONS','OTERYN_ACCOUNT_CREDENTIALS','OTERYN_ACCOUNT_EMAIL_CHANGE','OTERYN_ACCOUNT_RECOVERY_KEYS','OTERYN_ADMIN_PANEL','OTERYN_ADMIN_CONSOLE','OTERYN_ADMIN_PLAYERS','OTERYN_ADMIN_PLAYER_CHARACTERS','OTERYN_ADMIN_COMMERCE','OTERYN_ADMIN_CONTROL','OTERYN_WORLD_ADMIN','OTERYN_BAZAAR_MODERATION','OTERYN_BAZAAR_PROFILES','OTERYN_BAZAAR_PROMOTIONS','OTERYN_SUPPORT_TICKETS','OTERYN_PLAYERDATA_HUNTS_READ','OTERYN_PLAYERDATA_PLACES_AGGREGATE']) env[key]='true';
-// The loopback-only HTTPS proxy forwards synthetic client addresses in quota tests.
-env.TRUSTED_PROXIES='127.0.0.1';
-Object.assign(env,{
- OTERYN_SHOP_TEST_PAYMENT_KEY:crypto.randomBytes(32).toString('hex'),OTERYN_SHOP_TOP_UP_PACKAGES:JSON.stringify([{key:'e2e-coins',coins:1234,minor_units:250,currency:'PLN'}]),
- OTERYN_ADMIN_ANALYTICS_INGEST:'true',OTERYN_ADMIN_ANALYTICS_PRESENT:'true',OTERYN_ADMIN_ANALYTICS_AUTHORITY:'e2e-local',OTERYN_ADMIN_ANALYTICS_PRIVACY:'e2e-local',
- PORTAL_OAUTH_CONFIG:process.env.PORTAL_OAUTH_CONFIG||JSON.stringify({enabled:true,clients:[{client_id:'e2e-local',redirect_uris:['https://localhost:18443/__oauth/callback']}]}),
- OTERYN_ENV:'testing',APP_ENV:'testing',PANEL_PREMIUM_PAYMENTS:'true',OTERYN_BIND:'127.0.0.1:18080',OTERYN_PUBLIC_ORIGIN:'https://localhost:18443',OTERYN_ADMIN_HOST:'localhost:18443',
- OTERYN_STATIC_DIR:path.join(root,'static'),OTERYN_DATABASE_URL:databaseURL(dbName),PORTAL_E2E_DATABASE_URL:databaseURL(dbName),PORTAL_TEST_DATABASE_URL:databaseURL(testName),
- OTERYN_SMTP_HOST:'localhost',OTERYN_SMTP_USERNAME:'local',OTERYN_SMTP_PASSWORD:crypto.randomBytes(24).toString('hex'),OTERYN_MAIL_FROM:'portal@local.test',OTERYN_SMTP_FROM:'portal@local.test',
- OTERYN_WEBAUTHN_RP_ID:'localhost',OTERYN_MFA_KEY:crypto.randomBytes(32).toString('hex'),OTERYN_RESET_DELIVERY_KEY:crypto.randomBytes(32).toString('hex'),
- OTERYN_NOTIFY_UNSUBSCRIBE_KEY:crypto.randomBytes(32).toString('hex'),OTERYN_NOTIFY_UNSUBSCRIBE_URL:'https://localhost:18443/en/unsubscribe',
- OTERYN_ACTIVE_CHARACTER_LIMIT:'10',OTERYN_TOTAL_CHARACTER_LIMIT:'20',OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY:characterSourceAuthority,PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY:characterSourceAuthority,OTERYN_LCFA_SOURCE_AUTHORITY:characterSourceAuthority,OTERYN_ACCOUNT_CHARACTERS_AUTHORITY:characterSourceAuthority,
- PORTAL_PUBLIC_PROJECTIONS_AUTHORITY:'e2e-local',PORTAL_PUBLIC_PROJECTIONS_SAN:'e2e-local',PORTAL_WORLD_DAILY_WORLDS:'019b0760-0000-7000-8000-000000000001',PORTAL_ATLAS_DELIVERY_ENABLED:'1',PORTAL_WORLD_ENABLED:'1',
- OTERYN_ATLAS_DIRECTORY:path.join(scratch,'atlas'),SSL_CERT_FILE:path.join(scratch,'ca.pem'),
-});
-// The pinned lane producer still emits an unsupported negative compatibility candidate.
-// Never read raw Game content or fabricate a Today producer/catalogue.
-const catalogFile=process.env.PORTAL_E2E_CATALOG_FILE||path.join(scratch,'game-platform-catalog.json');
-if(!process.env.PORTAL_E2E_CATALOG_FILE){
- const generated=spawnSync('python3',[path.join(root,'e2e/support/catalog-producer.py'),'produce',path.join(root,'crates/world/tests/fixtures/catalog-669d5af5/unsupported-native-input.json'),catalogFile],{stdio:'ignore'});
- if(generated.status!==0)throw new Error('Pinned negative catalog fixture generation failed');
-}
-if(process.env.PORTAL_E2E_CATALOG_FILE&&!process.env.OTERYN_WORLD_CATALOG_SHA256)throw new Error('External artifact requires independently configured OTERYN_WORLD_CATALOG_SHA256');
-const catalog=JSON.parse(fs.readFileSync(catalogFile,'utf8'));
-Object.assign(env,{
- OTERYN_WORLD_CATALOG_FILE:catalogFile,
- OTERYN_WORLD_CATALOG_PUBLICATION_ENABLED:'true',
- OTERYN_WORLD_CATALOG_SHA256:process.env.OTERYN_WORLD_CATALOG_SHA256||'4fe8ce4488c21396b588dc6b04179cde93c7a9b22b87427b6e4af3cda6e60d7d',
- OTERYN_WORLD_CATALOG_SOURCE_REVISION:process.env.OTERYN_WORLD_CATALOG_SOURCE_REVISION||catalog.source_revision,
- OTERYN_WORLD_CATALOG_AUTHORITY_EPOCH:process.env.OTERYN_WORLD_CATALOG_AUTHORITY_EPOCH||catalog.authority_epoch,
- OTERYN_WORLD_CATALOG_RULESET_ID:process.env.OTERYN_WORLD_CATALOG_RULESET_ID||catalog.ruleset_id,
- OTERYN_WORLD_CATALOG_PROFILE_ID:process.env.OTERYN_WORLD_CATALOG_PROFILE_ID||catalog.content_profile_id,
- OTERYN_WORLD_CATALOG_SNAPSHOT_ID:process.env.OTERYN_WORLD_CATALOG_SNAPSHOT_ID||catalog.snapshot_id,
-});
-// A URL may be exercised against the same independently pinned negative fixture.
-// The server must remain ready while bounded background transport is pending.
-if(process.env.OTERYN_WORLD_CATALOG_URL){delete env.OTERYN_WORLD_CATALOG_FILE;env.OTERYN_WORLD_CATALOG_URL=process.env.OTERYN_WORLD_CATALOG_URL;}
-// Disposable test-provider material enables staff reconciliation without live payments.
-env.OTERYN_COMMERCE_TEST_PROVIDER_KEY_FILE=path.join(scratch,'commerce-test-provider.key');
-fs.writeFileSync(env.OTERYN_COMMERCE_TEST_PROVIDER_KEY_FILE,crypto.randomBytes(32),{mode:0o600});
-// Only the annotation scenarios activate this map. The cold viewer remains unpublished.
-fs.cpSync(path.join(root,'test-support','staging-atlas'),env.OTERYN_ATLAS_DIRECTORY,{recursive:true});
-function command(program,args,options={}){const result=spawnSync(program,args,{cwd:root,env,stdio:'inherit',...options});if(result.status!==0)throw new Error(`${program} failed`);}
-function openssl(args){command('openssl',args,{stdio:'ignore'});}
-openssl(['req','-x509','-newkey','rsa:2048','-nodes','-keyout',`${scratch}/ca-key.pem`,'-out',`${scratch}/ca.pem`,'-days','2','-subj','/CN=PortalLocalCA','-addext','basicConstraints=critical,CA:TRUE']);
-openssl(['req','-newkey','rsa:2048','-nodes','-keyout',`${scratch}/key.pem`,'-out',`${scratch}/leaf.csr`,'-subj','/CN=localhost']);
-fs.writeFileSync(`${scratch}/extensions`,'subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n');
-openssl(['x509','-req','-in',`${scratch}/leaf.csr`,'-CA',`${scratch}/ca.pem`,'-CAkey',`${scratch}/ca-key.pem`,'-CAcreateserial','-out',`${scratch}/cert.pem`,'-days','2','-extfile',`${scratch}/extensions`]);
-Object.assign(env,{
- OTERYN_INTERNAL_TLS_BIND:'127.0.0.1:18446',
- OTERYN_INTERNAL_TLS_CERT_FILE:`${scratch}/cert.pem`,
- OTERYN_INTERNAL_TLS_KEY_FILE:`${scratch}/key.pem`,
- OTERYN_INTERNAL_TLS_CLIENT_CA_FILE:`${scratch}/ca.pem`,
-});
-const internalOrigin=`https://${env.OTERYN_INTERNAL_TLS_BIND}`;
-Object.assign(env, prepareAdminControl(scratch, openssl, internalOrigin));
-const league=await leagueProducer({root,scratch,env,openssl,internalOrigin});
-const bazaarConfig=prepareBazaar(env,scratch,internalOrigin);
-// Dedicated Character/portfolio certificates; neither is a browser identity.
-function gameCertificate(name, dnsName){
- openssl(['req','-newkey','rsa:2048','-nodes','-keyout',`${scratch}/${name}-key.pem`,'-out',`${scratch}/${name}.csr`,'-subj',`/CN=${name}`]);
- fs.writeFileSync(`${scratch}/${name}.ext`,'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n'+(dnsName ? `subjectAltName=DNS:${dnsName}\n` : ''));
- openssl(['x509','-req','-in',`${scratch}/${name}.csr`,'-CA',`${scratch}/ca.pem`,'-CAkey',`${scratch}/ca-key.pem`,'-CAcreateserial','-out',`${scratch}/${name}.pem`,'-days','2','-extfile',`${scratch}/${name}.ext`]);
- return {cert:fs.readFileSync(`${scratch}/${name}.pem`),key:fs.readFileSync(`${scratch}/${name}-key.pem`)};
-}
-const commandIdentity='character-commands.e2e.oteryn.test';
-gameCertificate('character-commands', commandIdentity);
-env.PORTAL_CHARACTER_COMMAND_IDENTITIES=JSON.stringify({[commandIdentity]:[]});
-const character=gameCertificate('closure-character'),portfolio=gameCertificate('closure-portfolio');
-const gameProducer=createGameClosureProducer({baseURL:internalOrigin,ca:fs.readFileSync(`${scratch}/ca.pem`),character,portfolio});
-Object.assign(env,{
- PORTAL_ACCOUNT_CLOSURE_ENABLED:'true',PORTAL_ACCOUNT_CLOSURE_BASE_URL:internalOrigin,
- PORTAL_ACCOUNT_CLOSURE_CLIENT_CERT_SHA256:crypto.createHash('sha256').update(new crypto.X509Certificate(character.cert).raw).digest('hex'),
- PORTAL_ACCOUNT_CLOSURE_LCFA_CLIENT_CERT_SHA256:crypto.createHash('sha256').update(new crypto.X509Certificate(portfolio.cert).raw).digest('hex'),
- PORTAL_ACCOUNT_CLOSURE_KEY_ID:gameProducer.keyId,PORTAL_ACCOUNT_CLOSURE_PUBLIC_KEY_HEX:gameProducer.publicKeyHex,PORTAL_ACCOUNT_CLOSURE_RECOVERY_GENERATION:'3',PORTAL_ACCOUNT_CLOSURE_WORKER_INTERVAL_SECONDS:'1',
- PORTAL_E2E_GAME_CLOSURE_CONTROL_URL:gameProducer.controlURL,
-});
-// A prebuilt binary (PORTAL_E2E_BINARY, e.g. from a CI build job) skips the local build.
-let binary=process.env.PORTAL_E2E_BINARY;
-if(!binary){
- command('cargo',['build','--locked','-p','oteryn-portal']);
- const metadata=spawnSync('cargo',['metadata','--locked','--no-deps','--format-version=1'],{cwd:root,env,encoding:'utf8'});
- if(metadata.status!==0)throw new Error('cargo metadata failed');
- binary=path.join(JSON.parse(metadata.stdout).target_directory,'debug','oteryn-portal');
-}
-binary=path.resolve(root,binary);
-env.PORTAL_E2E_BINARY=binary;
-command(binary,['migrate']);
-command(binary,['install-legal-pages']);
-// Platform-owned registry/allocation fixtures. The production runtime never mints
-// an escrow account or Game asset and never reads this test producer's journal.
-const bazaarSeed=new pg.Client({connectionString:databaseURL(dbName)});await bazaarSeed.connect();
-await bazaarSeed.query("INSERT INTO world_status(id,name) VALUES($1,'Local Bazaar World') ON CONFLICT(id) DO NOTHING",[bazaarConfig.world]);
-await bazaarSeed.query("INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale) VALUES($1,'bazaar-escrow@local.test',now(),'non-loginable-fixture','active','en') ON CONFLICT(id) DO NOTHING",[bazaarConfig.escrow]);
-// Campaign activation has no product UI; enable its explicit database switch
-// only in this disposable qualification database (the deployment flag is also required).
-await bazaarSeed.query("UPDATE referral_campaign_settings SET enabled=true WHERE singleton");
-await bazaarSeed.end();
-const bazaarGame=startBazaarProducer({...bazaarConfig,publishCharacter:gameProducer.publishCharacter});
-const tls={key:fs.readFileSync(`${scratch}/key.pem`),cert:fs.readFileSync(`${scratch}/cert.pem`)};
-const messages=[];
-const smtp=new SMTPServer({...tls,secure:true,onAuth(auth,session,callback){callback(null,{user:'local'});},onData(stream,session,callback){let raw='';stream.on('data',chunk=>raw+=chunk);stream.on('end',()=>{messages.push({to:session.envelope.rcptTo.map(r=>r.address),raw});callback();});}});
-smtp.on('error',error=>console.error('Local SMTP error:',error.code));
-smtp.listen(465,'127.0.0.1');
-// Notification delivery uses the existing authenticated STARTTLS adapter on port 587.
-const starttls=new SMTPServer({...tls,secure:false,onAuth(auth,session,callback){callback(null,{user:'local'});},onData(stream,session,callback){let raw='';stream.on('data',chunk=>raw+=chunk);stream.on('end',()=>{messages.push({to:session.envelope.rcptTo.map(r=>r.address),raw});callback();});}});
-starttls.on('error',error=>console.error('Local SMTP error:',error.code));
-starttls.listen(587,'127.0.0.1');
-// A browser submission can spend seconds on proof of work between API probes.
-// Keep pooled Playwright connections open across that gap.
-const proxy=https.createServer({...tls,keepAliveTimeout:120_000},(req,res)=>{
- // Browser fixture controls invoke the producer, which makes the mTLS exchanges.
- if(req.url.startsWith('/__bazaar_game/')){
-  void bazaarGame.control(req,res,req.url.slice('/__bazaar_game'.length));
-  return;
- }
- if(req.url==='/__mail'){res.setHeader('content-type','application/json');res.end(JSON.stringify(messages));return;}
- // Select actual loopback peers for source-limit checks on the local login route.
- const {'x-portal-e2e-login-peer':peer,...headers}=req.headers;
- const localAddress=req.method==='POST'&&/^\/(?:pl\/|en\/)?login$/.test(req.url)&&
-  ['127.0.0.2','127.0.0.3'].includes(peer)?peer:'127.0.0.1';
- const upstream=http.request({hostname:'127.0.0.1',port:18080,path:req.url,method:req.method,localAddress,headers},response=>{res.writeHead(response.statusCode,response.headers);response.pipe(res);});
- upstream.on('error',()=>{res.writeHead(502);res.end();});req.pipe(upstream);
-});
-proxy.listen(18443,'127.0.0.1');
-const children=['serve','worker'].map(role=>spawn(binary,[role],{cwd:root,env,stdio:['ignore',fs.openSync(`${scratch}/${role}.log`,'a'),fs.openSync(`${scratch}/${role}.log`,'a')]}));
-league.start();
-await gameProducer.start();
-const outbox = startLocalOutbox(scratch, binary);
+const cleanup=[];
+const startup=new AbortController();
+const {signal}=startup;
+let started=false;
 let closing=false;
 async function close(code=0) {
  if(closing)return;
  closing=true;
- await outbox.close();
- await league.close();
- await bazaarGame.close();
- await gameProducer.stop();
- await Promise.all(children.map(async child=>{
-  if(child.exitCode!==null||child.signalCode!==null||child.pid===undefined)return;
-  const stopped=new Promise(resolve=>child.once('exit',resolve));
-  child.kill('SIGINT');
-  await stopped;
- }));
- smtp.close();
- starttls.close();
- proxy.close();
- for(const name of [dbName,testName])await admin.query(`DROP DATABASE "${name}" WITH (FORCE)`);
- await admin.end();
+ for(const release of cleanup.reverse()) {
+  try {
+   await release();
+  } catch (error) {
+   console.error('Local E2E cleanup failed:',error.code??error.name);
+   code=1;
+  }
+ }
  process.exit(code);
 }
-process.on('SIGINT',()=>void close());
-process.on('SIGTERM',()=>void close());
-try {
- Object.assign(env,await outbox.ready);
+function requestClose() {
+ if(started)void close();
+ else startup.abort();
+}
+process.on('SIGINT',requestClose);
+process.on('SIGTERM',requestClose);
+
+async function start() {
+ const admin=new pg.Client({connectionString:adminURL});
+ await admin.connect();
+ cleanup.push(()=>admin.end());
+ for(const name of [dbName,testName]) {
+  signal.throwIfAborted();
+  await admin.query(`CREATE DATABASE "${name}"`);
+  cleanup.push(()=>admin.query(`DROP DATABASE "${name}" WITH (FORCE)`));
+ }
+ signal.throwIfAborted();
+ const databaseURL=name=>{const url=new URL(adminURL);url.pathname=`/${name}`;return url.toString();};
+ const env={...process.env};
+ function walk(directory){return fs.readdirSync(directory,{withFileTypes:true}).flatMap(e=>e.isDirectory()?walk(path.join(directory,e.name)):[path.join(directory,e.name)]);}
+ for(const file of [...walk(path.join(root,'crates')),...walk(path.join(root,'bin'))].filter(p=>p.endsWith('.rs'))){
+  for(const [,key] of fs.readFileSync(file,'utf8').matchAll(/"([A-Z][A-Z0-9_]+_ENABLED)"/g)) env[key]='true';
+ }
+ // Restore notice and Store delivery are mutually exclusive at startup (game_routes::validate_store_restore); keep delivery on.
+ env.PORTAL_GAME_RESTORE_NOTICE_ENABLED='false';
+ // Turnstile needs real site and secret keys and has its own profile (account-flows/start.sh).
+ env.OTERYN_TURNSTILE_ENABLED='false';
+ // The default browser suite exercises legacy coin routes with the legacy Game
+ // Bazaar peer. The dedicated wallet and Bazaar flows opt into the newer modes.
+ env.OTERYN_COIN_MATURITY_ENABLED=process.env.OTERYN_COIN_MATURITY_ENABLED ?? 'false';
+ env.OTERYN_COIN_OP_AUTH_ENABLED=process.env.OTERYN_COIN_OP_AUTH_ENABLED ?? 'false';
+ for(const key of ['OTERYN_ACCOUNT_LOGIN','OTERYN_ACCOUNT_MFA','OTERYN_ACCOUNT_PASSKEYS','OTERYN_ACCOUNT_PASSWORD_RESET','OTERYN_ACCOUNT_SESSIONS','OTERYN_ACCOUNT_CREDENTIALS','OTERYN_ACCOUNT_EMAIL_CHANGE','OTERYN_ACCOUNT_RECOVERY_KEYS','OTERYN_ADMIN_PANEL','OTERYN_ADMIN_CONSOLE','OTERYN_ADMIN_PLAYERS','OTERYN_ADMIN_PLAYER_CHARACTERS','OTERYN_ADMIN_COMMERCE','OTERYN_ADMIN_CONTROL','OTERYN_WORLD_ADMIN','OTERYN_BAZAAR_MODERATION','OTERYN_BAZAAR_PROFILES','OTERYN_BAZAAR_PROMOTIONS','OTERYN_SUPPORT_TICKETS','OTERYN_PLAYERDATA_HUNTS_READ','OTERYN_PLAYERDATA_PLACES_AGGREGATE']) env[key]='true';
+ // The loopback-only HTTPS proxy forwards synthetic client addresses in quota tests.
+ env.TRUSTED_PROXIES='127.0.0.1';
+ Object.assign(env,{
+  OTERYN_SHOP_TEST_PAYMENT_KEY:crypto.randomBytes(32).toString('hex'),OTERYN_SHOP_TOP_UP_PACKAGES:JSON.stringify([{key:'e2e-coins',coins:1234,minor_units:250,currency:'PLN'}]),
+  OTERYN_ADMIN_ANALYTICS_INGEST:'true',OTERYN_ADMIN_ANALYTICS_PRESENT:'true',OTERYN_ADMIN_ANALYTICS_AUTHORITY:'e2e-local',OTERYN_ADMIN_ANALYTICS_PRIVACY:'e2e-local',
+  PORTAL_OAUTH_CONFIG:process.env.PORTAL_OAUTH_CONFIG||JSON.stringify({enabled:true,clients:[{client_id:'e2e-local',redirect_uris:['https://localhost:18443/__oauth/callback']}]}),
+  OTERYN_ENV:'testing',APP_ENV:'testing',PANEL_PREMIUM_PAYMENTS:'true',OTERYN_BIND:'127.0.0.1:18080',OTERYN_PUBLIC_ORIGIN:'https://localhost:18443',OTERYN_ADMIN_HOST:'localhost:18443',
+  OTERYN_STATIC_DIR:path.join(root,'static'),OTERYN_DATABASE_URL:databaseURL(dbName),PORTAL_E2E_DATABASE_URL:databaseURL(dbName),PORTAL_TEST_DATABASE_URL:databaseURL(testName),
+  OTERYN_SMTP_HOST:'localhost',OTERYN_SMTP_USERNAME:'local',OTERYN_SMTP_PASSWORD:crypto.randomBytes(24).toString('hex'),OTERYN_MAIL_FROM:'portal@local.test',OTERYN_SMTP_FROM:'portal@local.test',
+  OTERYN_WEBAUTHN_RP_ID:'localhost',OTERYN_MFA_KEY:crypto.randomBytes(32).toString('hex'),OTERYN_RESET_DELIVERY_KEY:crypto.randomBytes(32).toString('hex'),
+  OTERYN_NOTIFY_UNSUBSCRIBE_KEY:crypto.randomBytes(32).toString('hex'),OTERYN_NOTIFY_UNSUBSCRIBE_URL:'https://localhost:18443/en/unsubscribe',
+  OTERYN_ACTIVE_CHARACTER_LIMIT:'10',OTERYN_TOTAL_CHARACTER_LIMIT:'20',OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY:characterSourceAuthority,PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY:characterSourceAuthority,OTERYN_LCFA_SOURCE_AUTHORITY:characterSourceAuthority,OTERYN_ACCOUNT_CHARACTERS_AUTHORITY:characterSourceAuthority,
+  PORTAL_PUBLIC_PROJECTIONS_AUTHORITY:'e2e-local',PORTAL_PUBLIC_PROJECTIONS_SAN:'e2e-local',PORTAL_WORLD_DAILY_WORLDS:'019b0760-0000-7000-8000-000000000001',PORTAL_ATLAS_DELIVERY_ENABLED:'1',PORTAL_WORLD_ENABLED:'1',
+  OTERYN_ATLAS_DIRECTORY:path.join(scratch,'atlas'),SSL_CERT_FILE:path.join(scratch,'ca.pem'),
+ });
+ // The pinned lane producer still emits an unsupported negative compatibility candidate.
+ // Never read raw Game content or fabricate a Today producer/catalogue.
+ const catalogFile=process.env.PORTAL_E2E_CATALOG_FILE||path.join(scratch,'game-platform-catalog.json');
+ if(!process.env.PORTAL_E2E_CATALOG_FILE){
+  const generated=spawnSync('python3',[path.join(root,'e2e/support/catalog-producer.py'),'produce',path.join(root,'crates/world/tests/fixtures/catalog-669d5af5/unsupported-native-input.json'),catalogFile],{stdio:'ignore'});
+  if(generated.status!==0)throw new Error('Pinned negative catalog fixture generation failed');
+ }
+ if(process.env.PORTAL_E2E_CATALOG_FILE&&!process.env.OTERYN_WORLD_CATALOG_SHA256)throw new Error('External artifact requires independently configured OTERYN_WORLD_CATALOG_SHA256');
+ const catalog=JSON.parse(fs.readFileSync(catalogFile,'utf8'));
+ Object.assign(env,{
+  OTERYN_WORLD_CATALOG_FILE:catalogFile,
+  OTERYN_WORLD_CATALOG_PUBLICATION_ENABLED:'true',
+  OTERYN_WORLD_CATALOG_SHA256:process.env.OTERYN_WORLD_CATALOG_SHA256||'4fe8ce4488c21396b588dc6b04179cde93c7a9b22b87427b6e4af3cda6e60d7d',
+  OTERYN_WORLD_CATALOG_SOURCE_REVISION:process.env.OTERYN_WORLD_CATALOG_SOURCE_REVISION||catalog.source_revision,
+  OTERYN_WORLD_CATALOG_AUTHORITY_EPOCH:process.env.OTERYN_WORLD_CATALOG_AUTHORITY_EPOCH||catalog.authority_epoch,
+  OTERYN_WORLD_CATALOG_RULESET_ID:process.env.OTERYN_WORLD_CATALOG_RULESET_ID||catalog.ruleset_id,
+  OTERYN_WORLD_CATALOG_PROFILE_ID:process.env.OTERYN_WORLD_CATALOG_PROFILE_ID||catalog.content_profile_id,
+  OTERYN_WORLD_CATALOG_SNAPSHOT_ID:process.env.OTERYN_WORLD_CATALOG_SNAPSHOT_ID||catalog.snapshot_id,
+ });
+ // A URL may be exercised against the same independently pinned negative fixture.
+ // The server must remain ready while bounded background transport is pending.
+ if(process.env.OTERYN_WORLD_CATALOG_URL){delete env.OTERYN_WORLD_CATALOG_FILE;env.OTERYN_WORLD_CATALOG_URL=process.env.OTERYN_WORLD_CATALOG_URL;}
+ // Disposable test-provider material enables staff reconciliation without live payments.
+ env.OTERYN_COMMERCE_TEST_PROVIDER_KEY_FILE=path.join(scratch,'commerce-test-provider.key');
+ fs.writeFileSync(env.OTERYN_COMMERCE_TEST_PROVIDER_KEY_FILE,crypto.randomBytes(32),{mode:0o600});
+ // Only the annotation scenarios activate this map. The cold viewer remains unpublished.
+ fs.cpSync(path.join(root,'test-support','staging-atlas'),env.OTERYN_ATLAS_DIRECTORY,{recursive:true});
+ function command(program,args,options={}){const result=spawnSync(program,args,{cwd:root,env,stdio:'inherit',...options});if(result.status!==0)throw new Error(`${program} failed`);}
+ function startupCommand(program,args){
+  signal.throwIfAborted();
+  return new Promise((resolve,reject)=>{
+   const child=spawn(program,args,{cwd:root,env,stdio:'inherit',signal});
+   let error;
+   child.on('error',failure=>{error=failure;});
+   child.once('close',code=>{
+    if(error)reject(error);
+    else if(code!==0)reject(new Error(`${program} failed`));
+    else resolve();
+   });
+  });
+ }
+ function openssl(args){command('openssl',args,{stdio:'ignore'});}
+ openssl(['req','-x509','-newkey','rsa:2048','-nodes','-keyout',`${scratch}/ca-key.pem`,'-out',`${scratch}/ca.pem`,'-days','2','-subj','/CN=PortalLocalCA','-addext','basicConstraints=critical,CA:TRUE']);
+ openssl(['req','-newkey','rsa:2048','-nodes','-keyout',`${scratch}/key.pem`,'-out',`${scratch}/leaf.csr`,'-subj','/CN=localhost']);
+ fs.writeFileSync(`${scratch}/extensions`,'subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n');
+ openssl(['x509','-req','-in',`${scratch}/leaf.csr`,'-CA',`${scratch}/ca.pem`,'-CAkey',`${scratch}/ca-key.pem`,'-CAcreateserial','-out',`${scratch}/cert.pem`,'-days','2','-extfile',`${scratch}/extensions`]);
+ Object.assign(env,{
+  OTERYN_INTERNAL_TLS_BIND:'127.0.0.1:18446',
+  OTERYN_INTERNAL_TLS_CERT_FILE:`${scratch}/cert.pem`,
+  OTERYN_INTERNAL_TLS_KEY_FILE:`${scratch}/key.pem`,
+  OTERYN_INTERNAL_TLS_CLIENT_CA_FILE:`${scratch}/ca.pem`,
+ });
+ const internalOrigin=`https://${env.OTERYN_INTERNAL_TLS_BIND}`;
+ Object.assign(env, prepareAdminControl(scratch, openssl, internalOrigin));
+ const league=await leagueProducer({root,scratch,env,openssl,internalOrigin});
+ cleanup.push(()=>league.close());
+ const bazaarConfig=prepareBazaar(env,scratch,internalOrigin);
+ // Dedicated Character/portfolio certificates; neither is a browser identity.
+ function gameCertificate(name, dnsName){
+  openssl(['req','-newkey','rsa:2048','-nodes','-keyout',`${scratch}/${name}-key.pem`,'-out',`${scratch}/${name}.csr`,'-subj',`/CN=${name}`]);
+  fs.writeFileSync(`${scratch}/${name}.ext`,'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n'+(dnsName ? `subjectAltName=DNS:${dnsName}\n` : ''));
+  openssl(['x509','-req','-in',`${scratch}/${name}.csr`,'-CA',`${scratch}/ca.pem`,'-CAkey',`${scratch}/ca-key.pem`,'-CAcreateserial','-out',`${scratch}/${name}.pem`,'-days','2','-extfile',`${scratch}/${name}.ext`]);
+  return {cert:fs.readFileSync(`${scratch}/${name}.pem`),key:fs.readFileSync(`${scratch}/${name}-key.pem`)};
+ }
+ const commandIdentity='character-commands.e2e.oteryn.test';
+ gameCertificate('character-commands', commandIdentity);
+ env.PORTAL_CHARACTER_COMMAND_IDENTITIES=JSON.stringify({[commandIdentity]:[]});
+ const character=gameCertificate('closure-character'),portfolio=gameCertificate('closure-portfolio');
+ const gameProducer=createGameClosureProducer({baseURL:internalOrigin,ca:fs.readFileSync(`${scratch}/ca.pem`),character,portfolio});
+ Object.assign(env,{
+  PORTAL_ACCOUNT_CLOSURE_ENABLED:'true',PORTAL_ACCOUNT_CLOSURE_BASE_URL:internalOrigin,
+  PORTAL_ACCOUNT_CLOSURE_CLIENT_CERT_SHA256:crypto.createHash('sha256').update(new crypto.X509Certificate(character.cert).raw).digest('hex'),
+  PORTAL_ACCOUNT_CLOSURE_LCFA_CLIENT_CERT_SHA256:crypto.createHash('sha256').update(new crypto.X509Certificate(portfolio.cert).raw).digest('hex'),
+  PORTAL_ACCOUNT_CLOSURE_KEY_ID:gameProducer.keyId,PORTAL_ACCOUNT_CLOSURE_PUBLIC_KEY_HEX:gameProducer.publicKeyHex,PORTAL_ACCOUNT_CLOSURE_RECOVERY_GENERATION:'3',PORTAL_ACCOUNT_CLOSURE_WORKER_INTERVAL_SECONDS:'1',
+  PORTAL_E2E_GAME_CLOSURE_CONTROL_URL:gameProducer.controlURL,
+ });
+ // A prebuilt binary (PORTAL_E2E_BINARY, e.g. from a CI build job) skips the local build.
+ let binary=process.env.PORTAL_E2E_BINARY;
+ if(!binary){
+  await startupCommand('cargo',['build','--locked','-p','oteryn-portal']);
+  const metadata=spawnSync('cargo',['metadata','--locked','--no-deps','--format-version=1'],{cwd:root,env,encoding:'utf8'});
+  if(metadata.status!==0)throw new Error('cargo metadata failed');
+  binary=path.join(JSON.parse(metadata.stdout).target_directory,'debug','oteryn-portal');
+ }
+ binary=path.resolve(root,binary);
+ env.PORTAL_E2E_BINARY=binary;
+ await startupCommand(binary,['migrate']);
+ await startupCommand(binary,['install-legal-pages']);
+ // Platform-owned registry/allocation fixtures. The production runtime never mints
+ // an escrow account or Game asset and never reads this test producer's journal.
+ const bazaarSeed=new pg.Client({connectionString:databaseURL(dbName)});await bazaarSeed.connect();
+ try {
+  await bazaarSeed.query("INSERT INTO world_status(id,name) VALUES($1,'Local Bazaar World') ON CONFLICT(id) DO NOTHING",[bazaarConfig.world]);
+  await bazaarSeed.query("INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale) VALUES($1,'bazaar-escrow@local.test',now(),'non-loginable-fixture','active','en') ON CONFLICT(id) DO NOTHING",[bazaarConfig.escrow]);
+  // Campaign activation has no product UI; enable its explicit database switch
+  // only in this disposable qualification database (the deployment flag is also required).
+  await bazaarSeed.query("UPDATE referral_campaign_settings SET enabled=true WHERE singleton");
+ } finally {
+  await bazaarSeed.end();
+ }
+ signal.throwIfAborted();
+ const bazaarGame=startBazaarProducer({...bazaarConfig,publishCharacter:gameProducer.publishCharacter});
+ cleanup.push(()=>bazaarGame.close());
+ const tls={key:fs.readFileSync(`${scratch}/key.pem`),cert:fs.readFileSync(`${scratch}/cert.pem`)};
+ const messages=[];
+ const smtp=new SMTPServer({...tls,secure:true,onAuth(auth,session,callback){callback(null,{user:'local'});},onData(stream,session,callback){let raw='';stream.on('data',chunk=>raw+=chunk);stream.on('end',()=>{messages.push({to:session.envelope.rcptTo.map(r=>r.address),raw});callback();});}});
+ smtp.on('error',error=>console.error('Local SMTP error:',error.code));
+ smtp.listen(465,'127.0.0.1');
+ cleanup.push(()=>smtp.close());
+ // Notification delivery uses the existing authenticated STARTTLS adapter on port 587.
+ const starttls=new SMTPServer({...tls,secure:false,onAuth(auth,session,callback){callback(null,{user:'local'});},onData(stream,session,callback){let raw='';stream.on('data',chunk=>raw+=chunk);stream.on('end',()=>{messages.push({to:session.envelope.rcptTo.map(r=>r.address),raw});callback();});}});
+ starttls.on('error',error=>console.error('Local SMTP error:',error.code));
+ starttls.listen(587,'127.0.0.1');
+ cleanup.push(()=>starttls.close());
+ // A browser submission can spend seconds on proof of work between API probes.
+ // Keep pooled Playwright connections open across that gap.
+ const proxy=https.createServer({...tls,keepAliveTimeout:120_000},(req,res)=>{
+  // Browser fixture controls invoke the producer, which makes the mTLS exchanges.
+  if(req.url.startsWith('/__bazaar_game/')){
+   void bazaarGame.control(req,res,req.url.slice('/__bazaar_game'.length));
+   return;
+  }
+  if(req.url==='/__mail'){res.setHeader('content-type','application/json');res.end(JSON.stringify(messages));return;}
+  // Select actual loopback peers for source-limit checks on the local login route.
+  const {'x-portal-e2e-login-peer':peer,...headers}=req.headers;
+  const localAddress=req.method==='POST'&&/^\/(?:pl\/|en\/)?login$/.test(req.url)&&
+   ['127.0.0.2','127.0.0.3'].includes(peer)?peer:'127.0.0.1';
+  const upstream=http.request({hostname:'127.0.0.1',port:18080,path:req.url,method:req.method,localAddress,headers},response=>{res.writeHead(response.statusCode,response.headers);response.pipe(res);});
+  upstream.on('error',()=>{res.writeHead(502);res.end();});req.pipe(upstream);
+ });
+ proxy.listen(18443,'127.0.0.1');
+ cleanup.push(()=>proxy.close());
+ for(const role of ['serve','worker']) {
+  const fd=fs.openSync(`${scratch}/${role}.log`,'a');
+  try {
+   const child=spawn(binary,[role],{cwd:root,env,stdio:['ignore',fd,fd]});
+   const stopped=new Promise(resolve=>child.once('close',resolve));
+   child.on('error',error=>{
+    if(started)void close(1);
+    else startup.abort(error);
+   });
+   cleanup.push(async()=>{
+    if(child.exitCode===null&&child.signalCode===null&&child.pid!==undefined)child.kill('SIGINT');
+    await stopped;
+   });
+  } finally {
+   fs.closeSync(fd);
+  }
+ }
+ league.start();
+ cleanup.push(()=>gameProducer.stop());
+ await gameProducer.start();
+ signal.throwIfAborted();
+ const outbox = startLocalOutbox(scratch, binary);
+ cleanup.push(()=>outbox.close());
+ const stopOutbox=()=>void outbox.close();
+ signal.addEventListener('abort',stopOutbox,{once:true});
+ try {
+  Object.assign(env,await outbox.ready);
+ } finally {
+  signal.removeEventListener('abort',stopOutbox);
+ }
+ signal.throwIfAborted();
  fs.writeFileSync(`${scratch}/env.json`,JSON.stringify(Object.fromEntries(Object.entries(env).filter(([key])=>(/^(OTERYN|PORTAL|GAME_AUTH|GATEWAY|PLAYERDATA|PRODUCTS)_/.test(key)&&key!=='PORTAL_E2E_ADMIN_DATABASE_URL')||['APP_ENV','SSL_CERT_FILE','PANEL_PREMIUM_PAYMENTS'].includes(key)))),{mode:0o600});
  console.log(`Services starting. Scratch: ${scratch}\nRun: node run.mjs ${scratch}/env.json test\nStop with Ctrl-C to stop services and drop the task databases.`);
+ started=true;
+}
+try {
+ await start();
 } catch (error) {
- console.error(error.message);
- await close(1);
+ const interrupted=signal.reason?.name==='AbortError';
+ if(!interrupted)console.error(error.message);
+ await close(interrupted?0:1);
 }

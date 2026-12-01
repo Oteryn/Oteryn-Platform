@@ -32,6 +32,9 @@ impl Config {
     fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self, guard::ConfigError> {
         let ingest = lookup("OTERYN_ADMIN_ANALYTICS_INGEST").as_deref() == Some("true");
         let present = lookup("OTERYN_ADMIN_ANALYTICS_PRESENT").as_deref() == Some("true");
+        if !ingest && !present {
+            return Ok(Self::default());
+        }
         let mut config = Self {
             ingest,
             present,
@@ -53,9 +56,7 @@ impl Config {
                 return Err(guard::ConfigError);
             }
         }
-        if (config.ingest || config.present)
-            && (config.authority.is_empty() || config.privacy.is_empty())
-        {
+        if config.authority.is_empty() || config.privacy.is_empty() {
             return Err(guard::ConfigError);
         }
         Ok(config)
@@ -196,7 +197,21 @@ async fn ingest(
 /// The TLS adapter uses the same global IdentityMap as every other internal purpose.
 /// Configuration here supplies only a SAN mapping, never a bearer credential.
 pub fn configured_router(pool: sqlx::PgPool) -> Result<Router, Box<dyn std::error::Error>> {
-    let config = Config::from_env()?;
+    router_from_lookup(pool, &|key| std::env::var(key).ok())
+}
+
+fn router_from_lookup(
+    pool: sqlx::PgPool,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    let config = Config::from_lookup(lookup)?;
+    let identities = ingest_identities(config.ingest, lookup)?;
+    let internal = router(
+        pool.clone(),
+        config.clone(),
+        Arc::new(identities),
+    );
+    let presentation = web::configured_router(pool.clone(), config)?;
     let maintenance = pool.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
@@ -205,9 +220,6 @@ pub fn configured_router(pool: sqlx::PgPool) -> Result<Router, Box<dyn std::erro
             let _ = store::purge(&maintenance, now()).await;
         }
     });
-    let identities = ingest_identities(config.ingest, &|key| std::env::var(key).ok())?;
-    let internal = router(pool.clone(), config.clone(), Arc::new(identities));
-    let presentation = web::configured_router(pool.clone(), config)?;
     audit_retention::start(pool);
     Ok(internal.merge(presentation))
 }

@@ -1,6 +1,7 @@
 //! Composition adapter, compiled by the binary to keep identity independent of web.
 use crate::login_http::{
-    LoginAttempt, TurnstileAdmission, TurnstileForm, record_password_submission, submission_source,
+    AdmittedTurnstileForm, LoginAttempt, LoginSurface, TurnstileForm, record_password_submission,
+    submission_source,
 };
 use crate::staff_host::{self, StaffHost};
 use askama::Template;
@@ -244,6 +245,7 @@ struct Page {
     lang: &'static str,
     language: Language,
     staff: bool,
+    registration_available: bool,
     csrf: String,
     mode: &'static str,
     failed: bool,
@@ -263,6 +265,7 @@ impl Page {
             lang: language.code(),
             language,
             staff,
+            registration_available: false,
             csrf: String::new(),
             mode,
             failed: false,
@@ -349,7 +352,7 @@ async fn show_login(
     flags: Option<Extension<FeatureFlags>>,
     headers: HeaderMap,
     (Extension(nonce), verifier, rejection): TurnstileForm,
-    staff: Option<Extension<StaffHost>>,
+    (staff, signup): LoginSurface,
 ) -> Result<Response, StatusCode> {
     let attempt = LoginAttempt::parse(&uri, staff.is_some())?;
     let native = attempt.resolve(&session).await?;
@@ -372,6 +375,7 @@ async fn show_login(
     render_page(
         Page {
             native_query: crate::login_http::form_query(attempt, staff.as_deref()),
+            registration_available: signup.is_some_and(|Extension(signup)| signup.0),
             recovery_notice: if rejected {
                 String::new()
             } else {
@@ -631,20 +635,20 @@ async fn establish(
         .insert(crate::sessions_http::LoginRecorded);
     Ok(response)
 }
+type LoginRequest = (
+    Option<Extension<RateLimiter>>,
+    Option<Extension<ConnectInfo<SocketAddr>>>,
+    HeaderMap,
+    OriginalUri,
+    Option<Extension<FeatureFlags>>,
+);
 async fn login(
     State(context): State<Context>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
-    (supplied, peer): (
-        Option<Extension<RateLimiter>>,
-        Option<Extension<ConnectInfo<SocketAddr>>>,
-    ),
-    (headers, uri, flags): (HeaderMap, OriginalUri, Option<Extension<FeatureFlags>>),
-    (turnstile, admitted, staff): (
-        TurnstileForm,
-        Option<Extension<TurnstileAdmission>>,
-        Option<Extension<StaffHost>>,
-    ),
+    (supplied, peer, headers, uri, flags): LoginRequest,
+    (turnstile, admitted): AdmittedTurnstileForm,
+    (staff, signup): LoginSurface,
     form: Result<Form<Credentials>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
     if turnstile.2.is_some() {
@@ -655,7 +659,7 @@ async fn login(
             flags,
             headers,
             turnstile,
-            staff,
+            (staff, signup),
         )
         .await;
     }

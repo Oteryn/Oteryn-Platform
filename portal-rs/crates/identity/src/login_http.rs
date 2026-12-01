@@ -18,6 +18,7 @@ use oteryn_web::{
     CspNonce, Language,
     chrome::TurnstileCsp,
     ratelimit::{Denial, Keys, NamedPolicy, RateLimiter},
+    register::SignupAvailable,
     session::{self, BrowserSession, PrivilegeChange, SessionKey, SessionLayer},
 };
 use sqlx::PgPool;
@@ -79,6 +80,7 @@ struct LoginPage {
     lang: &'static str,
     language: Language,
     staff: bool,
+    registration_available: bool,
     csrf: String,
     failed: bool,
     passkeys_enabled: bool,
@@ -129,6 +131,7 @@ async fn page(
     failed: bool,
     passkeys_enabled: bool,
     staff: bool,
+    registration_available: bool,
     turnstile: Widget,
     form_query: String,
 ) -> Result<Response, StatusCode> {
@@ -136,6 +139,7 @@ async fn page(
         lang: language.code(),
         language,
         staff,
+        registration_available,
         csrf: session
             .csrf_token()
             .await
@@ -185,7 +189,7 @@ async fn show(
     headers: HeaderMap,
     Extension(nonce): Extension<CspNonce>,
     verifier: Option<Extension<Verifier>>,
-    staff: Option<Extension<StaffHost>>,
+    (staff, signup): LoginSurface,
 ) -> Result<Response, StatusCode> {
     let attempt = LoginAttempt::parse(&uri, staff.is_some())?;
     let target = attempt.target(&session).await?;
@@ -220,16 +224,24 @@ async fn show(
         failed,
         staff.is_none() && crate::passkeys_http::sign_in_available(&uri, &headers),
         staff.is_some(),
+        signup.is_some_and(|Extension(signup)| signup.0),
         Widget::new(verifier.as_deref(), Some(&nonce.0), false, language.code()),
         form_query(attempt, staff.as_deref()),
     )
     .await
 }
+pub(crate) type LoginSurface = (
+    Option<Extension<StaffHost>>,
+    Option<Extension<SignupAvailable>>,
+);
+
 pub(crate) type TurnstileForm = (
     Extension<CspNonce>,
     Option<Extension<Verifier>>,
     Option<Extension<Rejection>>,
 );
+
+pub(crate) type AdmittedTurnstileForm = (TurnstileForm, Option<Extension<TurnstileAdmission>>);
 
 #[derive(Clone, Copy)]
 pub(crate) struct TurnstileAdmission;
@@ -244,11 +256,8 @@ async fn submit(
         HeaderMap,
         Uri,
     ),
-    ((Extension(nonce), verifier, rejection), admitted): (
-        TurnstileForm,
-        Option<Extension<TurnstileAdmission>>,
-    ),
-    staff: Option<Extension<StaffHost>>,
+    ((Extension(nonce), verifier, rejection), admitted): AdmittedTurnstileForm,
+    (staff, signup): LoginSurface,
     form: Result<Form<Credentials>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
     let attempt = LoginAttempt::parse(&uri, staff.is_some())?;
@@ -261,6 +270,7 @@ async fn submit(
             false,
             staff.is_none() && crate::passkeys_http::sign_in_available(&uri, &headers),
             staff.is_some(),
+            signup.is_some_and(|Extension(signup)| signup.0),
             Widget::new(verifier.as_deref(), Some(&nonce.0), true, language.code()),
             form_query(attempt, staff.as_deref()),
         )

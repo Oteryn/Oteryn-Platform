@@ -1,6 +1,13 @@
 //! Oteryn portal binary with server roles and one-off operator commands.
 
-use std::{collections::HashMap, ffi::OsString, fs::File, io::Read, process::ExitCode};
+use std::{
+    collections::HashMap,
+    ffi::OsString,
+    fs::{self, File},
+    io::{self, Read},
+    path::Path,
+    process::ExitCode,
+};
 
 use oteryn_content::pages::{LegalEdition, legal, publish_legal_edition};
 use oteryn_core::Config;
@@ -43,6 +50,47 @@ fn legal_install_requires_an_explicit_disposable_profile() {
     }
 }
 
+fn check_image(directory: &Path) -> ExitCode {
+    if !directory.is_dir() {
+        eprintln!(
+            "image check failed: {} is not a static directory",
+            directory.display()
+        );
+        return ExitCode::FAILURE;
+    }
+
+    // The shared chrome and portal home use these packaged stylesheets.
+    for stylesheet in [
+        "css/tokens.css",
+        "css/components.css",
+        "css/home.css",
+        "thais/shell.css",
+        "thais/interior.css",
+        "thais/home.css",
+    ] {
+        let path = directory.join(stylesheet);
+        let result = fs::metadata(&path).and_then(|metadata| {
+            if !metadata.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "expected a regular file",
+                ));
+            }
+            fs::read(&path).map(|_| ())
+        });
+        if let Err(error) = result {
+            eprintln!("image check failed: {}: {error}", path.display());
+            return ExitCode::FAILURE;
+        }
+    }
+
+    println!(
+        "oteryn-portal {}: serve worker migrate gateway",
+        env!("CARGO_PKG_VERSION")
+    );
+    ExitCode::SUCCESS
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let arg = std::env::args().nth(1);
@@ -58,15 +106,7 @@ async fn main() -> ExitCode {
     }
     if arg.as_deref() == Some("check-image") {
         let directory = std::env::var("OTERYN_STATIC_DIR").unwrap_or_else(|_| "/app/static".into());
-        return if std::fs::metadata(directory).is_ok_and(|metadata| metadata.is_dir()) {
-            println!(
-                "oteryn-portal {}: serve worker migrate gateway",
-                env!("CARGO_PKG_VERSION")
-            );
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        };
+        return check_image(Path::new(&directory));
     }
     // Seed commands print one JSON object on stdout, so they run before logging starts.
     if std::env::args().nth(1).as_deref() == Some("seed") {
@@ -185,6 +225,33 @@ fn parse_legal_edition_args(
     Ok((actor, edition))
 }
 
+async fn check_signup_legal(
+    db: &sqlx::PgPool,
+    allow_empty_schema: bool,
+) -> Result<(), sqlx::Error> {
+    // A first installation must create the legal tables before editions can be published.
+    if allow_empty_schema
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT current_schema() IS NOT NULL
+             AND to_regclass('_sqlx_migrations') IS NULL
+             AND to_regclass('pages') IS NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM pg_catalog.pg_class c
+               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+               WHERE n.nspname = current_schema()
+             )",
+        )
+        .fetch_one(db)
+        .await?
+    {
+        tracing::info!("empty portal schema; first installation may proceed");
+        return Ok(());
+    }
+    oteryn_web::register::check_live_signup(db).await?;
+    tracing::info!("signup legal editions ready in both locales");
+    Ok(())
+}
+
 async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
     let legal_profile = std::env::var("OTERYN_ENV").ok();
     if role == Role::InstallLegalPages && !legal::permits_install(legal_profile.as_deref()) {
@@ -201,7 +268,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
         Role::Migrate => {
             // An installed predecessor helper can still call the same migrate command.
             if std::env::var_os("OTERYN_ORACLE_DEPLOY_IMAGE").is_some() {
-                oteryn_web::register::check_live_signup(&db).await?;
+                check_signup_legal(&db, true).await?;
             }
             oteryn_db::migrate(&db).await?;
             tracing::info!("migrations applied");
@@ -216,25 +283,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             tracing::info!(%actor, "legal edition published");
         }
         Role::CheckSignupLegal | Role::CheckSignupLegalUpgrade => {
-            if role == Role::CheckSignupLegalUpgrade
-                && sqlx::query_scalar::<_, bool>(
-                    "SELECT current_schema() IS NOT NULL
-                     AND to_regclass('_sqlx_migrations') IS NULL
-                     AND to_regclass('pages') IS NULL
-                     AND NOT EXISTS (
-                       SELECT 1 FROM pg_catalog.pg_class c
-                       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                       WHERE n.nspname = current_schema()
-                     )",
-                )
-                .fetch_one(&db)
-                .await?
-            {
-                tracing::info!("empty portal schema; first installation may proceed");
-                return Ok(());
-            }
-            oteryn_web::register::check_live_signup(&db).await?;
-            tracing::info!("signup legal editions ready in both locales");
+            check_signup_legal(&db, role == Role::CheckSignupLegalUpgrade).await?;
         }
         Role::Worker => {
             tracing::info!("worker started");
@@ -546,7 +595,9 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = oteryn_community::today::configured_mount(app, db.clone())?;
             let mut navigation = oteryn_ui::Registry::default();
             navigation.login = oteryn_identity::login::enabled();
-            navigation.registration = navigation.login;
+            let delivery = registration_delivery::ready();
+            let signup = navigation.login && delivery;
+            navigation.registration = signup;
             navigation.account = true; // The account menu also serves the independent account routes.
             oteryn_identity::navigation::register(&mut navigation);
             oteryn_characters::navigation::register(&mut navigation);
@@ -574,7 +625,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             // Internal-only exports stay off the public and native listeners.
             // Apply browser configuration after all public modules are merged.
             let app = oteryn_web::register::configured(app);
-            let app = registration_delivery::admission(app);
+            let app = registration_delivery::admission(app, delivery, signup);
             let app = app.merge(code_routes::configured(db.clone())?);
             let app = with_proxy_policy(app, db.clone(), proxies);
             let app = match turnstile {

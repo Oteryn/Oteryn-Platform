@@ -40,6 +40,10 @@ ORIGIN = 'https://localhost:18443'
 PUBLIC_ORIGIN_RE = re.compile(r'https://(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}')
 PORTAL_DB = 'portal_e2e_staging'
 TEST_DB = 'portal_staging_crate_tests'
+STAGING_PSQL = ('exec', '-T', 'postgres', 'psql', '-X', '-v', 'ON_ERROR_STOP=1',
+                '-U', 'portal', '-d', PORTAL_DB)
+MAIL_TLS_RENEWAL_SECONDS = 5 * 24 * 60 * 60
+MAIL_TLS_RECEIPT = 'mail-tls-renewed'
 OFF = (
     'GATEWAY_NATIVE_LOGIN_ENABLED', 'GATEWAY_NATIVE_PROTOCOL3_ENABLED',
     'GAME_AUTH_NATIVE_EVIDENCE_ENABLED', 'OTERYN_CHARACTER_COMMANDS_ENABLED',
@@ -105,9 +109,7 @@ SAMPLE_SQL = 'deploy/oracle/staging-sample-data.sql'
 # cached as complete; only these documented passwords count as breached, so
 # black-box tests can still see the refusal. Registration is enabled here.
 BREACHED_SAMPLES = ('Staging-Breached-Password-1', 'Staging-Breached-Password-2')
-REGISTRATION_POLICY = (
-    "BEGIN;\n"
-    "UPDATE registration_abuse_policy SET enabled = true WHERE singleton;\n"
+PASSWORD_RANGE_SQL = (
     "INSERT INTO registration_password_ranges(prefix, suffixes, expires_at, complete, complete_xact) "
     "SELECT upper(lpad(to_hex(n), 5, '0')), ARRAY[]::text[], now() + interval '30 days', true, "
     "pg_current_xact_id() FROM generate_series(0, 1048575) AS n ON CONFLICT (prefix) DO UPDATE SET "
@@ -117,8 +119,16 @@ REGISTRATION_POLICY = (
         "UPDATE registration_password_ranges SET suffixes = suffixes || "
         f"ARRAY['{digest[5:]}'], complete_xact = pg_current_xact_id() WHERE prefix = '{digest[:5]}';\n"
         for digest in (hashlib.sha1(sample.encode()).hexdigest().upper() for sample in BREACHED_SAMPLES))
-    + "COMMIT;\n"
+)
+PASSWORD_RANGE_FIXTURE = f'BEGIN;\n{PASSWORD_RANGE_SQL}COMMIT;\n'.encode()
+REGISTRATION_POLICY = (
+    'BEGIN;\nUPDATE registration_abuse_policy SET enabled = true WHERE singleton;\n'
+    f'{PASSWORD_RANGE_SQL}COMMIT;\n'
 ).encode()
+PASSWORD_RANGES_FRESH = (
+    "SELECT count(*) = 1048576 FROM registration_password_ranges "
+    "WHERE complete AND expires_at > now() + interval '7 days'"
+)
 ACCOUNT_FLAGS = (
     'LOGIN', 'MFA', 'PASSKEYS', 'PASSWORD_RESET', 'SESSIONS', 'CREDENTIALS',
     'EMAIL_CHANGE', 'RECOVERY_KEYS', 'OVERVIEW_ENABLED', 'PRIVACY_ENABLED',
@@ -141,7 +151,10 @@ def parse(argv):
     deploy.add_argument('--pg-tests', default=None)
     for command in ('status', 'logs'):
         commands.add_parser(command).add_argument('sha', nargs='?')
+    commands.add_parser('refresh-fixtures', allow_abbrev=False)
     args = parser.parse_args(argv)
+    if args.command == 'refresh-fixtures':
+        return args.command, None, '', []
     sha = args.sha.lower() if args.sha is not None else None
     if sha is not None and not SHA_RE.fullmatch(sha):
         parser.error(f'{args.command} requires a full hexadecimal SHA')
@@ -281,15 +294,19 @@ def build_context(directory, pg=False, browser=True):
     e2e = portal / 'e2e'
     lock = e2e / 'package-lock.json'
     cargo_lock = portal / 'Cargo.lock'
+    architecture = directory / 'docs/architecture'
+    bazaar_lifecycle = architecture / 'BAZAAR_LIFECYCLE_STATE_TABLE.md'
     paths = [portal, cargo_lock]
     if browser:
         paths += [e2e, lock, e2e / 'package.json', directory / 'docs/contracts/fixtures']
     if browser or pg:
         paths += [directory / 'docs', directory / 'docs/contracts']
     if pg:
-        paths += [directory / 'deploy', directory / 'deploy/oracle']
+        paths += [architecture, bazaar_lifecycle, directory / 'deploy', directory / 'deploy/oracle']
     if any(path.is_symlink() for path in paths):
         raise Refusal('staging build inputs must be within the checkout')
+    if pg and not bazaar_lifecycle.is_file():
+        raise Refusal('staging Bazaar lifecycle table is missing')
     if browser:
         packages = json.loads(lock.read_text())['packages']
         if packages['node_modules/@playwright/test']['version'] != PLAYWRIGHT_VERSION:
@@ -334,6 +351,7 @@ def build(directory, sha, target):
                  '--build-context', f'contracts={directory / "docs/contracts"}']
     elif target == 'builder':
         args += ['--build-context', f'contracts={directory / "docs/contracts"}',
+                 '--build-context', f'architecture={directory / "docs/architecture"}',
                  '--build-context', f'oracle={directory / "deploy/oracle"}']
     run([*args, str(portal)], timeout=7200)
     verify_image(image, sha)
@@ -528,7 +546,7 @@ def compose(directory, *args, qualification=False, **kwargs):
                 str(ROOT / 'staging.compose.yml'), *args], **kwargs)
 
 
-def install_tls(directory, smtp_password):
+def install_tls(directory, smtp_password=None):
     with tempfile.TemporaryDirectory(dir=directory) as temporary:
         tls = Path(temporary)
         run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-noenc', '-days', '7',
@@ -543,7 +561,8 @@ def install_tls(directory, smtp_password):
              '-out', 'leaf.pem'], cwd=tls)
         for name in ('key.pem', 'leaf.pem'):
             files.append((f'mail/{name}', (tls / name).read_bytes(), 0o444))
-        files.append(('mail/auth', f'portal:{smtp_password}\n'.encode(), 0o444))
+        if smtp_password is not None:
+            files.append(('mail/auth', f'portal:{smtp_password}\n'.encode(), 0o444))
         payload = io.BytesIO()
         with tarfile.open(fileobj=payload, mode='w') as archive:
             for name, data, mode in files:
@@ -551,6 +570,42 @@ def install_tls(directory, smtp_password):
                 item.size, item.mode = len(data), mode
                 archive.addfile(item, io.BytesIO(data))
         compose(directory, 'run', '--rm', '--no-deps', '-T', 'tls-install', data=payload.getvalue())
+
+
+def refresh_fixtures():
+    with deploy_lock():
+        sha = pointer('current')
+        if sha is None:
+            return 0
+        production_idle()
+        directory = ROOT / 'run' / sha
+        try:
+            fresh = compose(directory, *STAGING_PSQL, '-Atc', PASSWORD_RANGES_FRESH,
+                            output=True).strip()
+            if fresh == 'f':
+                compose(directory, *STAGING_PSQL, data=PASSWORD_RANGE_FIXTURE, timeout=600)
+            elif fresh != 't':
+                raise Refusal('unexpected staging password range freshness result')
+        except subprocess.SubprocessError as error:
+            raise Refusal(f'Staging password range refresh failed ({type(error).__name__})') from None
+
+        receipt = directory / MAIL_TLS_RECEIPT
+        try:
+            age = time.time() - receipt.stat().st_mtime
+        except FileNotFoundError:
+            pass  # A retained deployment can predate the receipt.
+        else:
+            if 0 <= age < MAIL_TLS_RENEWAL_SECONDS:
+                return 0
+        try:
+            install_tls(directory)
+            # Mailpit loads its leaf at startup. The portal processes load the new trust root.
+            compose(directory, 'restart', 'mail', 'portal', 'portal-public', 'worker')
+            wait_ready(directory)
+        except subprocess.SubprocessError as error:
+            raise Refusal(f'Staging mail TLS refresh failed ({type(error).__name__})') from None
+        write(receipt, '')
+        return 0
 
 
 def ready(directory):
@@ -622,6 +677,8 @@ def replace_stack(directory, sha, smtp_password, accounts, sample_sql):
         volume = f'{PROJECT}_{suffix}'
         if run(['docker', 'volume', 'inspect', volume], check=False).returncode == 0:
             run(['docker', 'volume', 'rm', volume])
+    receipt = directory / MAIL_TLS_RECEIPT
+    receipt.unlink(missing_ok=True)
     write(ROOT / 'run' / 'current', sha + '\n')
     install_tls(directory, smtp_password)
     compose(directory, 'up', '-d', '--wait', '--wait-timeout', '90', 'postgres', 'mail')
@@ -629,11 +686,9 @@ def replace_stack(directory, sha, smtp_password, accounts, sample_sql):
     compose(directory, *oneoff, 'migrate')
     compose(directory, *oneoff, 'install-legal-pages')
     seed_accounts(directory, accounts)
-    psql = ('exec', '-T', 'postgres', 'psql', '-X', '-v', 'ON_ERROR_STOP=1',
-            '-U', 'portal', '-d', PORTAL_DB)
-    compose(directory, *psql, data=REGISTRATION_POLICY, timeout=600)
+    compose(directory, *STAGING_PSQL, data=REGISTRATION_POLICY, timeout=600)
     try:
-        compose(directory, *psql, data=sample_sql)
+        compose(directory, *STAGING_PSQL, data=sample_sql)
     except subprocess.SubprocessError:
         raise Refusal('staging sample data could not be applied') from None
     services = ['portal', 'portal-public', 'worker', 'ingress', 'sample-feed']
@@ -643,6 +698,7 @@ def replace_stack(directory, sha, smtp_password, accounts, sample_sql):
     else:
         compose(directory, 'up', '-d', *services)
     wait_ready(directory)
+    write(receipt, '')
 
 
 # Use the CI launcher on a disposable PostgreSQL cluster in the browser's
@@ -1005,6 +1061,7 @@ def deploy(directory, sha, spec, crates, lock):
 
 
 def observe(command, sha=None):
+    exact_sha = sha is not None
     sha = sha or pointer('latest')
     if sha is None:
         print('No staging deployment')
@@ -1015,18 +1072,22 @@ def observe(command, sha=None):
     except FileNotFoundError:
         print(f'No retained staging deployment for {sha}')
         return 2
+    result = {'passed': 0, 'failed': 1}.get(json.loads(status)['phase'], 2)
     if command == 'status':
         active = pointer('current')
-        print(json.dumps({'current_sha': active,
-                          'ready': bool(active and ready(ROOT / 'run' / active))}))
+        active_ready = bool(active and ready(ROOT / 'run' / active)
+                            and pointer('current') == active)
+        print(json.dumps({'current_sha': active, 'ready': active_ready}))
         print(status, end='')
+        if exact_sha and result == 0 and (active != sha or not active_ready):
+            result = 1
     else:
         print((directory / 'progress.log').read_text(), end='')
     try:
         print((directory / 'summary.txt').read_text(), end='')
     except FileNotFoundError:
         pass
-    return {'passed': 0, 'failed': 1}.get(json.loads(status)['phase'], 2)
+    return result
 
 
 def launch(sha, spec, crates):
@@ -1069,6 +1130,8 @@ def main(argv=None):
         return 1
     os.umask(0o077)
     try:
+        if command == 'refresh-fixtures':
+            return refresh_fixtures()
         return launch(sha, spec, crates) if command == 'deploy' else observe(command, sha)
     except Refusal as error:
         print(str(error), file=sys.stderr)

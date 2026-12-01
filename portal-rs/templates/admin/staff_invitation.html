@@ -15,7 +15,7 @@
     {% if message == "invite-sign-in" %}
     <div class="op-row">
       <a class="op-button" href="/{{ lang }}/login" target="_blank" rel="noopener noreferrer">{{ self.label("invite-login") }}</a>
-      <a class="op-button op-button--secondary" href="/{{ lang }}/register" target="_blank" rel="noopener noreferrer">{{ self.label("invite-register") }}</a>
+      {% if registration_available %}<a class="op-button op-button--secondary" href="/{{ lang }}/register" target="_blank" rel="noopener noreferrer">{{ self.label("invite-register") }}</a>{% endif %}
     </div>
     <p>{{ self.label("invite-return") }}</p>
     {% else if message == "invite-mfa" %}

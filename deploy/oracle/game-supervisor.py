@@ -151,12 +151,26 @@ def request_stop(*_):
     STOP = True
 
 
+class RetryableStopError(RuntimeError):
+    pass
+
+
 def stop_game():
-    subprocess.run(['docker', 'stop', '-t', '60', CONTAINER],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=75)
-    running = invoke(['docker', 'ps', '-q', '--filter', f'name=^/{CONTAINER}$'], timeout=10)
+    try:
+        subprocess.run(['docker', 'stop', '-t', '60', CONTAINER],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=75)
+    except (OSError, subprocess.SubprocessError):
+        # The stop can time out after Docker has already stopped the container.
+        pass
+    try:
+        running = subprocess.run(
+            ['docker', 'container', 'ls', '--quiet', '--filter', f'name=^/{CONTAINER}$'],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10, check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise RetryableStopError('could not verify the Game container stopped') from None
     if running.stdout.strip():
-        raise RuntimeError('Game container is still running after shutdown')
+        raise RetryableStopError('Game container is still running after stop')
 
 
 def wait_registration(state):
@@ -324,13 +338,21 @@ def main():
         try:
             supervise()
         finally:
-            # Wait for an in-flight launch before stopping the owned container.
+            # Confirm shutdown before releasing controller ownership.
             stop_game()
 
 
-if __name__ == '__main__':
+def exit_status():
     try:
         main()
+    except RetryableStopError as error:
+        print('oracle_game_supervisor_stop_retry: ' + str(error), file=sys.stderr, flush=True)
+        return 1
     except Exception as error:
         print('oracle_game_supervisor_stopped: ' + str(error), file=sys.stderr, flush=True)
-        sys.exit(78)
+        return 78
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(exit_status())

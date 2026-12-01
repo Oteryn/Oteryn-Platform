@@ -108,8 +108,7 @@ async fn no_store(request: axum::extract::Request, next: axum::middleware::Next)
 struct Page {
     lang: &'static str,
     filters: Filters,
-    world_enabled: bool,
-    characters_enabled: bool,
+    kinds: Vec<&'static str>,
     hits: Vec<Hit>,
     next: i64,
     more: bool,
@@ -264,11 +263,13 @@ async fn show(
     let more = hits.len() > 20;
     hits.truncate(20);
     let next = filters.page.unwrap_or(1) + 1;
+    let mut kinds = vec!["news", "pages", "events", "wiki"];
+    kinds.extend(state.world.as_ref().map(|_| "world"));
+    kinds.extend(state.characters.as_ref().map(|_| "characters"));
     let mut response = crate::render(&Page {
         lang,
         filters,
-        world_enabled: state.world.is_some(),
-        characters_enabled: state.characters.is_some(),
+        kinds,
         hits,
         next,
         more: more && next <= 1000,

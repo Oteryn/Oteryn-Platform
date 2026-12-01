@@ -4,7 +4,7 @@
 <form class="op-stack" method="get" action="/{{ lang }}/search"><div class="op-field"><label for="q">{{ self.t("query") }}</label><input class="op-input" id="q" name="q" maxlength="80" value="{{ filters.q }}"></div>
 <div class="op-field"><label for="kind">{{ self.t("kind") }}</label><select class="op-input" id="kind" name="kind">
 <option value=""{% if filters.kind.is_empty() %} selected{% endif %}>{{ self.t("all") }}</option>
-{% for kind in ["news", "pages", "events", "wiki", "world", "characters"] %}{% if (*kind != "world" || world_enabled) && (*kind != "characters" || characters_enabled) %}<option value="{{ kind }}"{% if filters.kind == *kind %} selected{% endif %}>{{ self.t(kind) }}</option>{% endif %}{% endfor %}
+{% for kind in kinds %}<option value="{{ kind }}"{% if filters.kind == *kind %} selected{% endif %}>{{ self.t(kind) }}</option>{% endfor %}
 </select></div><button class="op-button" type="submit">{{ self.t("search") }}</button></form>
 {% if unavailable %}<p role="status">{{ self.t("unavailable") }}</p>{% else %}
 {% for hit in hits %}<article class="op-card"><p>{{ self.t(hit.kind) }}</p><h2><a href="{{ hit.href }}">{{ hit.title }}</a></h2></article>{% endfor %}

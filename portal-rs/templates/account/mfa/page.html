@@ -12,7 +12,7 @@
 {% include "account/turnstile.html" %}<button class="op-button op-button--primary">{{ self.text("shell-login") }}</button></form>
 {% if passkeys_enabled %}<p><a class="op-button" href="/{{ lang }}/account/passkeys{{ native_query }}">{{ self.text("mfa-passkey") }}</a></p>{% endif %}
 {% if recovery_enabled %}<p><a href="/{{ lang }}/mfa/disable">{{ self.text("mfa-disable-title") }}</a></p>{% endif %}
-{% if !staff && !step_up %}<p>{{ self.text("mfa-no-account") }} <a class="op-button" href="/{{ lang }}/register{{ native_query }}">{{ self.text("register-title") }}</a></p>{% endif %}
+{% if !staff && !step_up && registration_available %}<p>{{ self.text("mfa-no-account") }} <a class="op-button" href="/{{ lang }}/register{{ native_query }}">{{ self.text("register-title") }}</a></p>{% endif %}
 {% else if mode == "disable" %}
 <p>{{ self.text("mfa-disable-help") }}</p>
 <form class="op-stack" method="post" action="/{{ lang }}/mfa/disable">

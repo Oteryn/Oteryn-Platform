@@ -255,6 +255,68 @@ async fn postgres_editorial_search_respects_publication_windows() -> TestResult 
 }
 
 #[tokio::test]
+async fn postgres_search_offers_only_configured_providers() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let provider = |kind: &'static str, path: &'static str| -> Provider {
+        Arc::new(move |lang, query, _| {
+            Box::pin(async move {
+                Ok(vec![Hit {
+                    title: query,
+                    href: format!("/{lang}/{path}"),
+                    kind: kind.into(),
+                }])
+            })
+        })
+    };
+    for (world, characters) in [(false, false), (true, false), (false, true), (true, true)] {
+        let app = routes(SearchState {
+            pool: db.pool.clone(),
+            world: world.then(|| provider("world", "wiki/items/dragon")),
+            characters: characters.then(|| provider("characters", "characters/dragon")),
+        });
+        for (lang, world_label, character_label) in [
+            ("en", "World entities", "Characters"),
+            ("pl", "Encje świata", "Postacie"),
+        ] {
+            let (status, html) = get(app.clone(), &format!("/{lang}/search")).await?;
+            assert_eq!(status, StatusCode::OK);
+            for kind in ["", "news", "pages", "events", "wiki"] {
+                assert!(html.contains(&format!("<option value=\"{kind}\"")));
+            }
+            for (enabled, kind, label, path) in [
+                (world, "world", world_label, "wiki/items/dragon"),
+                (
+                    characters,
+                    "characters",
+                    character_label,
+                    "characters/dragon",
+                ),
+            ] {
+                assert_eq!(
+                    html.contains(&format!("<option value=\"{kind}\">{label}</option>")),
+                    enabled,
+                    "{lang} search option for {kind}"
+                );
+                let (status, html) =
+                    get(app.clone(), &format!("/{lang}/search?q=dragon&kind={kind}")).await?;
+                if enabled {
+                    assert_eq!(status, StatusCode::OK);
+                    assert!(html.contains(&format!("<option value=\"{kind}\" selected>")));
+                    assert!(html.contains(&format!("href=\"/{lang}/{path}\"")));
+                } else {
+                    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                    assert!(!html.contains(&format!("<option value=\"{kind}\"")));
+                    assert!(!html.contains(&format!("href=\"/{lang}/{path}\"")));
+                }
+            }
+        }
+    }
+    db.close().await
+}
+
+#[tokio::test]
 async fn postgres_http_success_refusal_bad_input_and_escaping() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());
