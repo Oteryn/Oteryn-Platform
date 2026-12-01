@@ -36,6 +36,7 @@ fn success_refusal_and_bad_input() {
         filters: Filters::default(),
         state: None,
         cards: vec![card],
+        bestiary_link: false,
     }
     .render()
     .unwrap();
@@ -60,7 +61,8 @@ async fn http_success_disabled_and_invalid_filters() {
     for (enabled, path, expected) in [
         (true, "/en/wiki/places", StatusCode::OK),
         (true, "/pl/wiki/places", StatusCode::OK),
-        (false, "/en/wiki/places", StatusCode::SERVICE_UNAVAILABLE),
+        (false, "/en/wiki/places", StatusCode::NOT_FOUND),
+        (false, "/pl/wiki/places", StatusCode::NOT_FOUND),
         (
             true,
             "/en/wiki/places?sort=invalid",
@@ -79,11 +81,9 @@ async fn http_success_disabled_and_invalid_filters() {
         assert_eq!(response.status(), expected);
         if expected == StatusCode::OK {
             let body = to_bytes(response.into_body(), 100_000).await.unwrap();
-            assert!(
-                String::from_utf8(body.to_vec())
-                    .unwrap()
-                    .contains("<main id=\"main\" class=\"op-stack wiki-places\">")
-            );
+            let html = std::str::from_utf8(&body).unwrap();
+            assert!(html.contains("<main id=\"main\" class=\"op-stack wiki-places\">"));
+            assert!(!html.contains("/atlas/bestiary"));
         }
     }
 }
@@ -155,7 +155,7 @@ async fn unavailable_page_preserves_filter_selection() {
     use tower::ServiceExt;
 
     let response = router(PlacesState {
-        enabled: false,
+        enabled: true,
         source: Arc::new(Unavailable),
     })
     .oneshot(
@@ -171,5 +171,45 @@ async fn unavailable_page_preserves_filter_selection() {
     let html = std::str::from_utf8(&body).unwrap();
     for choice in ["boss", "4", "profit"] {
         assert!(html.contains(&format!("value=\"{choice}\" selected")));
+    }
+}
+
+#[tokio::test]
+async fn places_only_links_to_a_mounted_bestiary() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use oteryn_ui::{Account, Group, Registry};
+    use tower::ServiceExt;
+
+    for lang in ["en", "pl"] {
+        for available in [false, true] {
+            let mut registry = Registry::default();
+            registry.section(
+                available,
+                "atlas-bestiary",
+                "shell-atlas-bestiary",
+                "atlas/bestiary",
+                Group::World,
+                false,
+            );
+            let path = format!("/{lang}/wiki/places");
+            let response = router(PlacesState {
+                enabled: true,
+                source: Arc::new(Empty),
+            })
+            .layer(Extension(registry.chrome(lang, &path, Account::Anonymous)))
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 100_000).await.unwrap();
+            let html = std::str::from_utf8(&body).unwrap();
+            assert_eq!(
+                html.contains(&format!("href=\"/{lang}/atlas/bestiary\"")),
+                available
+            );
+        }
     }
 }

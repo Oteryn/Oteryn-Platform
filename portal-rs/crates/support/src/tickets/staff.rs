@@ -17,6 +17,17 @@ pub struct StaffSupport {
     sanctions_enabled: bool,
     issuer: Option<crate::sanctions::enforcement::StaffIssuer>,
 }
+#[derive(sqlx::FromRow)]
+struct QueueRow {
+    id: Uuid,
+    lock_version: i64,
+    title: String,
+    status: String,
+    appeal_status: Option<String>,
+    atlas: bool,
+    world_version_id: Option<Uuid>,
+}
+
 impl StaffSupport {
     pub fn configured(pool: PgPool) -> std::result::Result<Self, Box<dyn std::error::Error>> {
         Self::configured_from(pool, &|key| std::env::var(key).ok())
@@ -326,13 +337,13 @@ impl Backend for StaffSupport {
         self.available(area)?;
         let query = match area {
             Area::Tickets => {
-                "SELECT id,lock_version,subject,status,NULL::text FROM tickets WHERE ($2 = '' OR status=$2) AND ($3 = '' OR category=$3) ORDER BY last_message_at DESC,id DESC LIMIT 30 OFFSET $1"
+                "SELECT id,lock_version,subject AS title,status,NULL::text AS appeal_status,false AS atlas,NULL::uuid AS world_version_id FROM tickets WHERE ($2 = '' OR status=$2) AND ($3 = '' OR category=$3) ORDER BY last_message_at DESC,id DESC LIMIT 30 OFFSET $1"
             }
             Area::Reports => {
-                "SELECT q.id,q.lock_version,q.target_reference,q.status,NULL::text FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas' WHERE ($2 OR p.forum_post_id IS NOT NULL) ORDER BY q.created_at DESC,q.id DESC LIMIT 30 OFFSET $1"
+                "SELECT q.id,q.lock_version,q.target_reference AS title,q.status,NULL::text AS appeal_status,q.report_type='atlas' AS atlas,q.world_version_id FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas' WHERE ($2 OR p.forum_post_id IS NOT NULL) ORDER BY q.created_at DESC,q.id DESC LIMIT 30 OFFSET $1"
             }
             Area::Enforcement => {
-                "SELECT id,lock_version,public_reason,status,appeal_status FROM support_staff_sanction_queue
+                "SELECT id,lock_version,public_reason AS title,status,appeal_status,false AS atlas,NULL::uuid AS world_version_id FROM support_staff_sanction_queue
                  ORDER BY COALESCE(appeal_status IN ('requested','reviewing'),false) DESC,created_at DESC,id DESC
                  LIMIT 30 OFFSET $1"
             }
@@ -344,18 +355,19 @@ impl Backend for StaffSupport {
             Area::Tickets => rows_query.bind(&filter.status).bind(&filter.category),
             Area::Enforcement => rows_query,
         };
-        let rows: Vec<(Uuid, i64, String, String, Option<String>)> = rows_query
+        let rows: Vec<QueueRow> = rows_query
             .fetch_all(&self.pool)
             .await
             .map_err(|_| StaffError::Unavailable)?;
         Ok(rows
             .into_iter()
-            .map(|(id, version, title, status, appeal_status)| Record {
-                id,
-                version,
-                title,
-                status,
-                appeal_status,
+            .map(|row| Record {
+                atlas_publication: row.atlas.then(|| row.world_version_id.into()),
+                id: row.id,
+                version: row.lock_version,
+                title: row.title,
+                status: row.status,
+                appeal_status: row.appeal_status,
                 messages: vec![],
                 next_message: None,
                 forum_post: None,
@@ -424,6 +436,7 @@ impl Backend for StaffSupport {
                 id: t.id,
                 version: t.lock_version,
                 title: t.subject,
+                atlas_publication: None,
                 status: t.status,
                 appeal_status: None,
                 messages: messages
@@ -438,7 +451,7 @@ impl Backend for StaffSupport {
         }
         let query = match area {
             Area::Reports => {
-                "SELECT q.id,q.lock_version,q.target_reference AS title,q.status,q.evidence_summary AS public_message,q.public_outcome,q.moderator_notes AS private_message,NULL::text AS appeal_status,p.forum_post_id FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas' WHERE q.id=$1 AND ($2 OR p.forum_post_id IS NOT NULL)"
+                "SELECT q.id,q.lock_version,q.target_reference AS title,q.status,q.evidence_summary AS public_message,q.public_outcome,q.moderator_notes AS private_message,NULL::text AS appeal_status,p.forum_post_id,q.report_type,q.world_version_id FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas' WHERE q.id=$1 AND ($2 OR p.forum_post_id IS NOT NULL)"
             }
             _ => {
                 "SELECT id,lock_version,public_reason AS title,status,message AS public_message,outcome AS public_outcome,
@@ -497,6 +510,13 @@ impl Backend for StaffSupport {
                 id: row.try_get("id")?,
                 version: row.try_get("lock_version")?,
                 title: row.try_get("title")?,
+                atlas_publication: if area == Area::Reports
+                    && row.try_get::<String, _>("report_type")? == "atlas"
+                {
+                    Some(row.try_get::<Option<Uuid>, _>("world_version_id")?.into())
+                } else {
+                    None
+                },
                 status: row.try_get("status")?,
                 appeal_status: row.try_get("appeal_status")?,
                 messages,

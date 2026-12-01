@@ -70,7 +70,10 @@ async function huntingPlacesRejectsRedirectAndUnexpectedHtml(browser, origin) {
     assert.match(coordinates.headers()['content-security-policy'], /connect-src 'self'/);
     await page.locator('#atlas').focus();
     await page.keyboard.press('ArrowRight');
-    await page.waitForURL(url => url.pathname === '/en/atlas/7/228/200');
+    const publication = await page.locator('#atlas').evaluate(node => JSON.parse(node.dataset.map).publication);
+    await page.waitForURL(url => url.pathname === '/en/atlas/7/228/200'
+      && url.searchParams.get('version') === publication);
+    assert.equal((await page.request.get(page.url())).status(), 200);
     async function focused(locator) {
       assert.equal(await locator.evaluate(node => node === document.activeElement), true);
     }
@@ -102,7 +105,9 @@ async function huntingPlacesRejectsRedirectAndUnexpectedHtml(browser, origin) {
         await page.keyboard.press('Tab');
         await focused(page.locator('#atlas'));
         await page.keyboard.press('ArrowRight');
-        await page.waitForURL(url => url.searchParams.get('x') === '164');
+        await page.waitForURL(url => url.searchParams.get('x') === '164'
+          && url.searchParams.get('version') === publication);
+        assert.equal(new URL(await place.getAttribute('href')).searchParams.get('version'), publication);
         assert.match(await page.locator('#status').ariaSnapshot(), /X: 164/);
         await page.keyboard.press('ArrowLeft');
         await page.keyboard.press('Tab');
@@ -159,9 +164,48 @@ async function huntingPlacesRejectsRedirectAndUnexpectedHtml(browser, origin) {
     await page.keyboard.press('Tab');
     const save = page.getByRole('button',{name:'Save marker at map centre'});
     await focused(save);
+    let firstAttempt;
+    let replayAttempt;
+    await page.route('**/atlas/private-markers', async route => {
+      if (route.request().method() !== 'POST') return route.continue();
+      const response = await route.fetch();
+      assert.equal(response.status(), 201);
+      if (!firstAttempt) {
+        firstAttempt = await response.json();
+        await route.abort('connectionreset');
+      } else {
+        replayAttempt = await response.json();
+        await route.fulfill({response});
+      }
+    });
+    await page.keyboard.press('Enter');
+    await page.getByRole('status').filter({hasText:'Unavailable or invalid input. Please try again.'}).waitFor();
+    assert.equal(await markerInput.inputValue(), 'Browser marker');
     await page.keyboard.press('Enter');
     await page.getByRole('link',{name:'Browser marker',exact:true}).waitFor();
+    assert.deepEqual(replayAttempt, firstAttempt);
+    await page.unroute('**/atlas/private-markers');
     await focused(save);
+    const reportInput = page.getByLabel('Describe the error (10–2000 characters)');
+    const send = page.getByRole('button', {name:'Send report'});
+    const reportAttempts = [];
+    await page.route('**/atlas/map-reports', async route => {
+      reportAttempts.push(route.request().postDataJSON());
+      const response = await route.fetch();
+      assert.equal(response.status(), 201, 'replay at the quota ceiling');
+      if (reportAttempts.length === 1) await route.abort('connectionreset');
+      else await route.fulfill({response});
+    });
+    await reportInput.fill('Browser report after a lost response.');
+    await send.click();
+    await page.getByRole('status').filter({hasText:'Unavailable or invalid input. Please try again.'}).waitFor();
+    assert.equal(await reportInput.inputValue(), 'Browser report after a lost response.');
+    await send.click();
+    await page.waitForFunction(() => document.querySelector('.spawn-panel form:last-of-type textarea').value === '');
+    assert.equal(reportAttempts.length, 2);
+    assert.ok(reportAttempts[0].request_key);
+    assert.deepEqual(reportAttempts[0], reportAttempts[1]);
+    await page.unroute('**/atlas/map-reports');
     // Hold the spawns load behind the report refusal: a late load must not erase the refusal.
     let release; const held=new Promise(resolve=>{release=resolve;});
     await page.route('**/atlas/spawns?*',async route=>{await held; await route.continue();});
@@ -201,6 +245,6 @@ async function huntingPlacesRejectsRedirectAndUnexpectedHtml(browser, origin) {
         `fixed-at-reset spawn must show "${label}"`);
     }
     assert.deepEqual(errors,[]);
-    console.log('Browser: 390/1440 px, PL/EN, grouping, viewport counts, place link, keyboard, private marker persistence/deletion, CSRF and report refusal passed');
+    console.log('Browser: 390/1440 px, PL/EN, grouping, viewport counts, place link, keyboard, publication pinning, lost marker/report responses, deletion, CSRF and report refusal passed');
   } finally { await browser.close(); }
 })().catch(error=>{console.error(error);process.exitCode=1;});

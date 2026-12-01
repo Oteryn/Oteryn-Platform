@@ -101,6 +101,14 @@ struct Database {
 }
 impl Database {
     async fn open() -> Result<Option<Self>, Box<dyn std::error::Error>> {
+        let db = Self::open_before_publication_view().await?;
+        if let Some(db) = &db {
+            db.migrate_publication_view().await?;
+        }
+        Ok(db)
+    }
+
+    async fn open_before_publication_view() -> Result<Option<Self>, Box<dyn std::error::Error>> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("SKIPPED PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return Ok(None);
@@ -155,7 +163,23 @@ impl Database {
         ))
         .execute(&pool)
         .await?;
+        for migration in [
+            include_str!("../../../../migrations/20261105151225_t14_world_store.sql"),
+            include_str!(
+                "../../../../migrations/20261128132000_gap_atlas_2_atlas_annotation_versions.sql"
+            ),
+        ] {
+            sqlx::raw_sql(migration).execute(&pool).await?;
+        }
         Ok(Some(Self { root, pool, schema }))
+    }
+    async fn migrate_publication_view(&self) -> Result<(), sqlx::Error> {
+        sqlx::raw_sql(include_str!(
+            "../../../../migrations/20261215001461_atlas_report_publication.sql"
+        ))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
     async fn account(&self, status: &str) -> Result<Uuid, sqlx::Error> {
         sqlx::query_scalar("INSERT INTO accounts (email,password_hash,locale,status) VALUES ($1,'fixture','en',$2) RETURNING id")
@@ -235,7 +259,7 @@ async fn postgres_success_idempotency_privacy_and_history() -> TestResult {
 #[tokio::test]
 async fn postgres_atlas_history_retains_decisions_after_assignee_removal() -> TestResult {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
-    let Some(db) = Database::open().await? else {
+    let Some(db) = Database::open_before_publication_view().await? else {
         return Ok(());
     };
     let owner = db.account("active").await?;
@@ -265,8 +289,49 @@ async fn postgres_atlas_history_retains_decisions_after_assignee_removal() -> Te
             ..Policy::default()
         },
     );
+    let (owner_cookie, _) = session(&db, owner, 'd').await?;
+    let other = db.account("active").await?;
+    let (other_cookie, _) = session(&db, other, 'e').await?;
+    let old: Uuid = sqlx::query_scalar(
+        "INSERT INTO world_versions(id,source_commit,status) VALUES(uuidv7(),repeat('a',40),'ready') RETURNING id",
+    ).fetch_one(&db.pool).await?;
+    let known: Uuid = sqlx::query_scalar(
+        "INSERT INTO atlas_map_reports(account_id,x,y,floor,description,world_version_id)
+         VALUES ($1,1,2,7,'Pinned map report',$2) RETURNING id",
+    )
+    .bind(owner)
+    .bind(old)
+    .fetch_one(&db.pool)
+    .await?;
+    sqlx::query(
+        "WITH replacement AS (INSERT INTO world_versions(id,source_commit,status)
+         VALUES(uuidv7(),repeat('a',40),'ready') RETURNING id)
+         UPDATE world_active_version SET version_id=(SELECT id FROM replacement)",
+    )
+    .execute(&db.pool)
+    .await?;
+    db.migrate_publication_view().await?;
     let report = reports.get(owner, id).await?;
     assert_eq!(report.public_outcome.as_deref(), Some("Trail updated"));
+    assert!(report.world_version_id.is_none());
+    let app = router(db.pool.clone(), policy());
+    for (lang, unknown) in [("en", "Unknown publication"), ("pl", "Nieznana publikacja")] {
+        let history = format!("/{lang}/support/reports");
+        let response = app.clone().oneshot(get(&history, &owner_cookie)).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = body(response).await?;
+        assert!(html.contains(&old.to_string()));
+        assert!(html.contains(unknown));
+        for (report, expected) in [(id, unknown.to_owned()), (known, old.to_string())] {
+            let detail = format!("{history}/{report}");
+            let response = app.clone().oneshot(get(&detail, &owner_cookie)).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(body(response).await?.contains(&expected));
+            let foreign = app.clone().oneshot(get(&detail, &other_cookie)).await?;
+            assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+            assert!(!body(foreign).await?.contains(&expected));
+        }
+    }
     db.close().await
 }
 

@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { withAtlasPublication } from '../public-depth-helpers.mjs';
 import { staffLogin } from '../staff-login.mjs';
 import { mirrorHead } from './head.mjs';
 import { readFileSync } from 'node:fs';
@@ -69,8 +71,10 @@ test.describe('protected reads and identity writes', () => {
             }
           });
         }
-        await assertIdentityWrites(request, locale, account);
-        await assertExport(request, locale, accountId);
+        await withAtlasPublication(async version => {
+          await assertIdentityWrites(request, locale, account, version);
+          await assertExport(request, locale, accountId, version);
+        });
         await exerciseEditorial(request, locale, definition, publicRoutes);
       } finally {
         await request.dispose();
@@ -80,7 +84,7 @@ test.describe('protected reads and identity writes', () => {
 });
 
 const idFixture = '019a541b-a000-7000-8000-000000000001';
-const atlasBody = { x: 1, y: 1, floor: 7, text: 'Local authorization map fixture' };
+const atlasBody = ({ version }) => ({ version, request_key: randomUUID(), x: 1, y: 1, floor: 7, text: 'Local authorization map fixture' });
 const identityWrites = [
   { method: 'POST', path: '/{lang}/account/consents', status: 303, refusal: 303,
     source: 'crates/identity/src/consents_http.rs:64',
@@ -89,11 +93,11 @@ const identityWrites = [
     source: 'crates/playerdata/src/places/http.rs:187',
     form: () => ({ participating: 'true' }) },
   { method: 'POST', path: '/atlas/private-markers', status: 201, refusal: 401,
-    source: 'crates/atlas/src/spawns.rs:234', json: atlasBody, captureMarker: true },
+    source: 'crates/atlas/src/spawns.rs:414', json: atlasBody, captureMarker: true },
   { method: 'DELETE', path: '/atlas/private-markers/{id}', status: 204, refusal: 401,
-    source: 'crates/atlas/src/spawns.rs:270', json: {} },
+    source: 'crates/atlas/src/spawns.rs:460', json: {} },
   { method: 'POST', path: '/atlas/map-reports', status: 201, refusal: 401,
-    source: 'crates/atlas/src/spawns.rs:288', json: atlasBody },
+    source: 'crates/atlas/src/spawns.rs:478', json: atlasBody },
   ...['POST', 'DELETE'].map(method => ({
     method, path: '/api/v1/stats/watches', refusal: 401, bearer: true,
     source: 'crates/stats/src/watch/http.rs:70', json: {},
@@ -117,7 +121,7 @@ for (const { method, path } of [...identityWrites, ...editorialRoutes.map(([meth
   if (!publicRoutes.has(`${method} ${path}`)) throw new Error(`No public registration for ${method} ${path}`);
 }
 
-async function assertIdentityWrites(request, locale, account) {
+async function assertIdentityWrites(request, locale, account, version) {
   const db = database();
   const origin = process.env.PORTAL_E2E_ORIGIN || 'https://localhost:18443';
   const entry = account ? `/${locale}/` : `/${locale}/login`;
@@ -130,16 +134,34 @@ async function assertIdentityWrites(request, locale, account) {
         const token = await csrfPage(request, entry);
         const sessionHash = await hashSession(request);
         const before = allowed ? null : await db.snapshot(sessionHash);
+        const json = typeof fixture.json === 'function' ? fixture.json({ version }) : fixture.json;
         const response = await request.fetch(url, {
           method: fixture.method,
-          ...(fixture.json ? { data: fixture.json } : { form: { _csrf: token, ...fixture.form({ account, locale }) } }),
+          ...(json ? { data: json } : { form: { _csrf: token, ...fixture.form({ account, locale }) } }),
           headers: { 'x-csrf-token': token, origin },
           maxRedirects: 0,
         });
         try {
           expect(response.status(), `${fixture.method} ${url} (${fixture.source})`)
             .toBe(allowed ? fixture.status : fixture.refusal);
-          if (allowed && fixture.captureMarker) markerId = (await response.json()).id;
+          if (allowed && fixture.captureMarker) {
+            const marker = await response.json();
+            expect(marker.version).toBe(version);
+            markerId = marker.id;
+            const [saved] = await query('SELECT world_version_id FROM atlas_private_markers WHERE id=$1', [markerId]);
+            expect(saved?.world_version_id).toBe(version);
+          }
+          if (allowed && fixture.method === 'DELETE' && fixture.path === '/atlas/private-markers/{id}') {
+            expect(await query('SELECT id FROM atlas_private_markers WHERE id=$1', [markerId])).toEqual([]);
+          }
+          if (allowed && fixture.path === '/atlas/map-reports') {
+            const [saved] = await query(`
+              SELECT r.world_version_id FROM atlas_submission_receipts k
+              JOIN atlas_map_reports r ON r.id=k.annotation_id AND r.account_id=k.account_id
+              WHERE k.kind='report' AND k.request_key=$1
+            `, [json.request_key]);
+            expect(saved?.world_version_id).toBe(version);
+          }
           if (!allowed && fixture.refusal === 303) expect(response.headers().location).toBe(`/${locale}/login`);
           if (before) assertRefusalState(before, await db.snapshot(sessionHash));
         } finally {
@@ -153,7 +175,7 @@ async function assertIdentityWrites(request, locale, account) {
 }
 
 
-async function assertExport(request, locale, accountId) {
+async function assertExport(request, locale, accountId, version) {
   for (const lang of ['pl', 'en']) {
     const path = `/${lang}/account/privacy/export`;
     await test.step(`GET ${path} with the actor's sudo state`, async () => {
@@ -174,7 +196,11 @@ async function assertExport(request, locale, accountId) {
             });
             try {
               expect(download.status(), 'confirmed export downloads JSON').toBe(200);
-              expect((await download.json()).account.id).toBe(accountId);
+              const exported = await download.json();
+              expect(exported.account.id).toBe(accountId);
+              expect(exported.atlas_map_reports).toContainEqual(expect.objectContaining({ world_version_id: version }));
+              expect(exported.atlas_private_markers).toEqual([]);
+              expect(exported).not.toHaveProperty('atlas_submission_receipts');
             } finally {
               await download.dispose();
             }

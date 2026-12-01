@@ -3,7 +3,7 @@ import { login } from '../helpers.mjs';
 import { seededStaff } from '../staff-rbac-helpers.mjs';
 import { messages, missingId, probe, seedPlayer, visit } from '../public-depth-helpers.mjs';
 
-test('world tools lead from a player session to localized journal and place states', async ({ page }, info) => {
+test('unqualified world tools stay out of localized navigation and character choices', async ({ page }, info) => {
   const lang = info.project.metadata.locale;
   const atlas = messages('crates/atlas/src/bestiary', lang);
   const places = messages('crates/wiki/src/places', lang);
@@ -14,18 +14,18 @@ test('world tools lead from a player session to localized journal and place stat
   await expect(page.locator('main a[href$="/login"]')).toBeVisible();
   await login(page, lang, await seedPlayer(lang));
   await page.goto(`/${lang}`);
-  const navLink = page.locator(`#portal-header a[href="${bestiaryPath}"]`).first();
-  const menu = page.locator('#portal-menu-toggle');
-  if (await menu.isVisible()) await menu.click();
-  await page.locator('#portal-world-button').click();
-  await navLink.click();
-  await expect(page).toHaveURL(new RegExp(`${bestiaryPath}$`));
+  await expect(page.locator(`#portal-header a[href="${bestiaryPath}"]`)).toHaveCount(0);
+  await expect(page.locator(`#portal-header a[href="${placesPath}"]`)).toHaveCount(0);
+  await visit(page, bestiaryPath, 503, { lang });
+  await expect(page.locator(`main a[href^="${bestiaryPath}/"]`)).toHaveCount(0);
+  await expect(page.locator(`main a[href="${placesPath}"]`)).toHaveCount(0);
   await expect(page.locator('main')).toContainText(atlas.unavailable);
   await expect(page.locator('main a[href$="/login"]')).toHaveCount(0);
   await probe(page, `${bestiaryPath}/${missingId}`, 503, { lang, message: atlas.unavailable, empty: '.bestiary-creature' });
   await probe(page, `${bestiaryPath}/${missingId}?stars=6`, 400);
 
-  await page.locator(`main a[href="${placesPath}"]`).click();
+  await visit(page, placesPath, 503, { lang });
+  await expect(page.locator(`main a[href="${bestiaryPath}"]`)).toHaveCount(0);
   await expect(page.locator('main')).toContainText(places.unavailable);
   await page.locator('select[name="purpose"]').selectOption('boss');
   await page.locator('select[name="party"]').selectOption('4');

@@ -562,7 +562,7 @@ fn filter_options_must_belong_to_the_qualified_catalogue() {
 }
 
 #[tokio::test]
-async fn landing_exposes_the_signed_out_state_even_with_the_feed_disabled() {
+async fn bestiary_landing_and_detail_follow_the_flag_and_places_navigation() {
     use axum::{
         body::{Body, to_bytes},
         http::{Request, StatusCode, header},
@@ -577,34 +577,49 @@ async fn landing_exposes_the_signed_out_state_even_with_the_feed_disabled() {
         login_mounted: true,
         ..Default::default()
     };
-    let response = web::router(
-        pool,
-        false,
-        Arc::new(Source {
-            owner: Uuid::now_v7(),
-            character: Uuid::now_v7(),
-            observed: 1000,
-            world_observed: 1000,
-        }),
-    )
-    .layer(axum::Extension(chrome))
-    .oneshot(
-        Request::builder()
-            .uri("/en/atlas/bestiary")
-            .body(Body::empty())
-            .expect("request"),
-    )
-    .await
-    .expect("landing");
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        response.headers()[header::CACHE_CONTROL],
-        "private, no-store"
-    );
-    let body = to_bytes(response.into_body(), 100_000).await.expect("body");
-    let html = std::str::from_utf8(&body).expect("html");
-    assert!(html.contains("href=\"/en/login\""));
-    assert!(html.contains("href=\"/en/wiki/places\""));
+    for lang in ["pl", "en"] {
+        let landing = format!("/{lang}/atlas/bestiary");
+        let detail = format!("{landing}/{}", Uuid::now_v7());
+        for enabled in [false, true] {
+            let app = web::router(
+                pool.clone(),
+                enabled,
+                Arc::new(Source {
+                    owner: Uuid::now_v7(),
+                    character: Uuid::now_v7(),
+                    observed: 1000,
+                    world_observed: 1000,
+                }),
+            )
+            .layer(axum::Extension(chrome.clone()));
+            for (path, on_status) in [
+                (&landing, StatusCode::OK),
+                (&detail, StatusCode::UNAUTHORIZED),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(Request::get(path).body(Body::empty()).expect("request"))
+                    .await
+                    .expect("bestiary");
+                let expected = if enabled {
+                    on_status
+                } else {
+                    StatusCode::NOT_FOUND
+                };
+                assert_eq!(response.status(), expected);
+                if expected == StatusCode::OK {
+                    assert_eq!(
+                        response.headers()[header::CACHE_CONTROL],
+                        "private, no-store"
+                    );
+                    let body = to_bytes(response.into_body(), 100_000).await.expect("body");
+                    let html = std::str::from_utf8(&body).expect("html");
+                    assert!(html.contains(&format!("href=\"/{lang}/login\"")));
+                    assert!(!html.contains(&format!("href=\"/{lang}/wiki/places\"")));
+                }
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -717,6 +732,87 @@ async fn postgres_owner_map_marks_progress_only_for_matching_publication()
         .bind(version_id)
         .execute(&pool)
         .await?;
+
+    let world_id = Uuid::now_v7();
+    let missing_progress = Uuid::now_v7();
+    sqlx::query("UPDATE accounts SET email_verified_at=now() WHERE id IN ($1,$2)")
+        .bind(owner)
+        .bind(other)
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE account_character_feed SET highest_epoch=1,watermark_epoch=1,source_authority='test',
+        complete_through=floor(extract(epoch FROM statement_timestamp()))::bigint,
+        observed_at=floor(extract(epoch FROM statement_timestamp()))::bigint WHERE id=1")
+        .execute(&pool).await?;
+    for account in [owner, other] {
+        sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest)
+            VALUES($1,'test',1,1,0,decode(repeat('00',32),'hex'))")
+            .bind(account).execute(&pool).await?;
+    }
+    for (id, name) in [(character, "Ready Hero"), (missing_progress, "Other Hero")] {
+        sqlx::query(
+            "INSERT INTO account_characters(account_id,character_id,world_id,name,availability)
+            VALUES($1,$2,$3,$4,'AVAILABLE')",
+        )
+        .bind(owner)
+        .bind(id)
+        .bind(world_id)
+        .bind(name)
+        .execute(&pool)
+        .await?;
+        sqlx::query("INSERT INTO pd_ownership_baselines(character_id,account_id,world_id,character_revision,
+            from_projection_revision,to_projection_revision,projection_epoch,recovery_generation,accepted_at)
+            VALUES($1,$2,$3,1,1,1,1,1,now()-interval '1 hour')")
+            .bind(id).bind(owner).bind(world_id).execute(&pool).await?;
+    }
+    for lang in ["en", "pl"] {
+        let path = format!("/{lang}/atlas/bestiary");
+        let selected = format!("{path}/{character}");
+        let unsupported = format!("{path}/{missing_progress}");
+        let source = Arc::new(Fixture {
+            owner,
+            character,
+            complete: true,
+            publication: version_id,
+            commit: commit.clone(),
+        });
+        let app = web::router(pool.clone(), true, source);
+        let no_source = web::router_with_source(pool.clone(), true, None);
+        for (router, path, token, expected, linked) in [
+            (&app, &path, &owner_token, StatusCode::OK, true),
+            (&app, &path, &other_token, StatusCode::OK, false),
+            (
+                &no_source,
+                &path,
+                &owner_token,
+                StatusCode::SERVICE_UNAVAILABLE,
+                false,
+            ),
+            (
+                &no_source,
+                &selected,
+                &owner_token,
+                StatusCode::SERVICE_UNAVAILABLE,
+                false,
+            ),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::get(path)
+                        .header(
+                            header::COOKIE,
+                            format!("{}={token}", oteryn_web::session::COOKIE_NAME),
+                        )
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), expected);
+            let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+            assert_eq!(html.contains(&format!("href=\"{selected}\"")), linked);
+            assert!(!html.contains(&format!("href=\"{unsupported}\"")));
+        }
+    }
 
     let dir = tempfile::tempdir()?;
     let floor_dir = dir.path().join(&commit).join("7");
@@ -841,6 +937,7 @@ async fn postgres_owner_map_marks_progress_only_for_matching_publication()
             qualified = Some(html);
         } else {
             assert!(!html.contains("id=\"bestiary-overlay\""));
+            assert!(!html.contains("href=\"/en/atlas?"));
         }
     }
 
@@ -851,6 +948,9 @@ async fn postgres_owner_map_marks_progress_only_for_matching_publication()
     let html = qualified.ok_or("missing owner response")?;
     assert!(html.contains("/static/atlas/viewer.js"));
     assert!(html.contains("&#34;x&#34;:125"));
+    assert!(html.contains(&format!("&#34;publication&#34;:&#34;{version_id}&#34;")));
+    assert!(html.contains(&format!("&amp;version={version_id}")));
+    assert!(!html.contains("href=\"/en/wiki/places\""));
     if let Ok(directory) = std::env::var("PORTAL_BESTIARY_TEST_OUTPUT") {
         let directory = std::path::Path::new(&directory);
         std::fs::write(directory.join("bestiary-map.html"), &html)?;

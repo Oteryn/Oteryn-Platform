@@ -118,6 +118,7 @@ fn queue_records(area: Area, count: usize) -> Vec<Record> {
             next_message: None,
             forum_post: None,
             enforcement: None,
+            atlas_publication: None,
         })
         .collect()
 }
@@ -415,6 +416,7 @@ async fn postgres_staff_appeal_queue_pages_only_open_owned_workflows()
                 next_message: None,
                 forum_post: None,
                 enforcement: None,
+                atlas_publication: None,
             })),
         )
     };

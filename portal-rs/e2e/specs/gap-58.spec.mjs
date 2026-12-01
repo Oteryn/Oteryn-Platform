@@ -3,7 +3,8 @@ import { mkdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { test, expect } from '../fixtures.mjs';
 import { pool } from '../helpers.mjs';
-import { messages } from '../public-depth-helpers.mjs';
+import { messages, withAtlasPublication } from '../public-depth-helpers.mjs';
+import { query } from '../staff-rbac-helpers.mjs';
 import { seededStaff } from '../staff-rbac-helpers.mjs';
 import { expectUnpublishedCatalog } from '../catalog-setup.mjs';
 
@@ -121,6 +122,35 @@ test('a public quest item resolves to its NPC offer, drop and Atlas location', a
     }
   }
 });
+
+test('ordinary Atlas query and coordinate URLs keep the displayed publication after a switch', async ({ page }, info) => withAtlasPublication(async version => {
+  const { locale: lang } = info.project.metadata;
+  const copied = [];
+  for (const [path, moved] of [
+    [`/${lang}/atlas?x=100&y=100&z=7&zoom=0`, url => Number(url.searchParams.get('x')) > 100],
+    [`/${lang}/atlas/7/100/100?zoom=0`, url => Number(url.pathname.split('/').at(-2)) > 100],
+  ]) {
+    expect((await page.goto(path)).status()).toBe(200);
+    await page.locator('#east').click();
+    await expect(page).toHaveURL(url => moved(url) && url.searchParams.get('version') === version);
+    copied.push(page.url());
+    expect((await page.request.get(page.url())).status()).toBe(200);
+  }
+
+  const [replacement] = await query(
+    "INSERT INTO world_versions(id,source_commit,status) VALUES(uuidv7(),repeat('a',40),'ready') RETURNING id",
+  );
+  try {
+    await query('UPDATE world_active_version SET version_id=$1 WHERE singleton AND version_id=$2', [replacement.id, version]);
+    for (const path of copied) {
+      expect((await page.request.get(path)).status()).toBe(503);
+    }
+    expect((await page.request.get(`/${lang}/atlas`)).status()).toBe(200);
+  } finally {
+    await query('UPDATE world_active_version SET version_id=$1 WHERE singleton AND version_id=$2', [version, replacement.id]);
+    await query('DELETE FROM world_versions WHERE id=$1', [replacement.id]);
+  }
+}));
 
 test('staff can inspect the pinned native catalog status from the staff home', async ({ page }, info) => {
   const lang = info.project.metadata.locale;

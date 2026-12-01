@@ -117,3 +117,6 @@ moderator_reason = Prywatne uzasadnienie
 
 enforcement-profile = Sankcja postaci
 game-request = Ostatnie żądanie do gry
+
+map-publication = Publikacja mapy
+unknown-publication = Nieznana publikacja

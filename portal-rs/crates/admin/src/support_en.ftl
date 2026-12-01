@@ -117,3 +117,6 @@ moderator_reason = Private reason
 
 enforcement-profile = Character restriction
 game-request = Latest Game request
+
+map-publication = Map publication
+unknown-publication = Unknown publication

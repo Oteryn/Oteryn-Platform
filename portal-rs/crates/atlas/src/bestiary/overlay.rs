@@ -8,6 +8,7 @@ use tokio::io::AsyncReadExt;
 /// the bestiary layer gets its markers from the accessible list in the template.
 #[derive(Serialize)]
 pub(super) struct View {
+    publication: uuid::Uuid,
     manifests: Vec<Manifest>,
     markers: [(); 0],
     x: u32,
@@ -88,6 +89,7 @@ impl View {
             return Err(Error::BadInput);
         }
         Ok(Some(Self {
+            publication: id,
             manifests,
             markers: [],
             x,

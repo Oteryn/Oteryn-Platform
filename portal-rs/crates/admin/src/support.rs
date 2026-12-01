@@ -451,6 +451,7 @@ pub struct Record {
     pub id: Uuid,
     pub version: i64,
     pub title: String,
+    pub atlas_publication: Option<AtlasPublication>,
     pub status: String,
     pub appeal_status: Option<String>,
     pub messages: Vec<Message>,
@@ -458,6 +459,18 @@ pub struct Record {
     pub forum_post: Option<Uuid>,
     pub enforcement: Option<EnforcementDetails>,
 }
+#[derive(Debug, Clone, Copy)]
+pub enum AtlasPublication {
+    Known(Uuid),
+    Unknown,
+}
+
+impl From<Option<Uuid>> for AtlasPublication {
+    fn from(id: Option<Uuid>) -> Self {
+        id.map_or(Self::Unknown, Self::Known)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EnforcementDetails {
     pub target: Uuid,

@@ -4,7 +4,7 @@
 //! sizes and kill rates need a qualified adapter; G-9 v1 forbids session sharing.
 use askama::Template;
 use axum::{
-    Router,
+    Extension, Router,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
@@ -111,14 +111,19 @@ pub fn configured_router() -> Router {
         source: Arc::new(Unavailable),
     })
 }
+pub(crate) fn configured_catalog_enabled() -> bool {
+    enabled()
+        && std::env::var("OTERYN_ENV").as_deref() == Ok("testing")
+        && std::env::var("PORTAL_STAGING_SAMPLE_DATA").as_deref() == Ok("true")
+        && oteryn_world::configured_world_enabled()
+}
+
 pub fn configured_with_catalog(db: sqlx::PgPool) -> Router {
-    if std::env::var("OTERYN_ENV").as_deref() != Ok("testing")
-        || std::env::var("PORTAL_STAGING_SAMPLE_DATA").as_deref() != Ok("true")
-    {
+    if !configured_catalog_enabled() {
         return configured_router();
     }
     router(PlacesState {
-        enabled: std::env::var("PORTAL_WIKI_PLACES_ENABLED").as_deref() == Ok("true"),
+        enabled: true,
         source: Arc::new(SamplePlaces(oteryn_world::WorldStore::new(
             db,
             oteryn_world::WorldOptions {
@@ -128,6 +133,9 @@ pub fn configured_with_catalog(db: sqlx::PgPool) -> Router {
     })
 }
 pub fn router(state: PlacesState) -> Router {
+    if !state.enabled {
+        return Router::new();
+    }
     Router::new()
         .route("/{locale}/wiki/places", get(page))
         .with_state(state)
@@ -211,6 +219,7 @@ struct Page {
     state: Option<&'static str>,
     filters: Filters,
     cards: Vec<Card>,
+    bestiary_link: bool,
 }
 struct Text(fluent_bundle::FluentBundle<fluent_bundle::FluentResource>);
 
@@ -257,21 +266,18 @@ async fn page(
     State(state): State<PlacesState>,
     Path(locale): Path<String>,
     filters: Result<Query<Filters>, axum::extract::rejection::QueryRejection>,
+    chrome: Option<Extension<oteryn_ui::Chrome>>,
 ) -> Response {
     if !matches!(locale.as_str(), "pl" | "en") {
         return StatusCode::NOT_FOUND.into_response();
     }
     let (status, filters, cards) = match filters {
         Ok(Query(filters)) if filters.validate().is_ok() => {
-            let cards = if state.enabled {
-                state
-                    .source
-                    .cards(&locale)
-                    .await
-                    .and_then(|cards| select(cards, &filters))
-            } else {
-                Err(StatusCode::SERVICE_UNAVAILABLE)
-            };
+            let cards = state
+                .source
+                .cards(&locale)
+                .await
+                .and_then(|cards| select(cards, &filters));
             match cards {
                 Ok(cards) => (StatusCode::OK, filters, cards),
                 Err(StatusCode::FORBIDDEN) => return StatusCode::FORBIDDEN.into_response(),
@@ -298,6 +304,8 @@ async fn page(
             state,
             filters,
             cards,
+            bestiary_link: chrome
+                .is_some_and(|Extension(chrome)| chrome.link("atlas-bestiary").is_some()),
         },
     )
 }

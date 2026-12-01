@@ -22,7 +22,7 @@ pub fn register(registry: &mut Registry) {
         false,
     );
     registry.section(
-        true,
+        crate::places::configured_catalog_enabled(),
         "wiki-places",
         "shell-wiki-places",
         "wiki/places",

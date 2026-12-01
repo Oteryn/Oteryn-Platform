@@ -71,3 +71,6 @@ revoked = Revoked
 none = No appeal
 requested = Awaiting review
 accepted = Accepted
+
+map-publication = Map publication
+unknown-publication = Unknown publication

@@ -203,6 +203,7 @@ impl Backend for TestBackend {
                 id,
                 version: 2,
                 title: "Decision".into(),
+                atlas_publication: None,
                 status: "active".into(),
                 messages: vec![],
                 next_message: None,

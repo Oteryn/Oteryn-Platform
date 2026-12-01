@@ -262,6 +262,20 @@ fn language(headers: &HeaderMap) -> &'static str {
         "pl"
     }
 }
+fn atlas_publication(lang: &str, record: &Record) -> String {
+    use crate::support::AtlasPublication;
+    let publication = match record.atlas_publication {
+        Some(AtlasPublication::Known(id)) => id.to_string(),
+        Some(AtlasPublication::Unknown) => text(lang, "unknown-publication"),
+        None => return String::new(),
+    };
+    format!(
+        "<p>{}: {}</p>",
+        text(lang, "map-publication"),
+        escape(&publication)
+    )
+}
+
 pub(crate) fn text(lang: &str, key: &str) -> String {
     let Ok(locale) = lang.parse::<unic_langid::LanguageIdentifier>() else {
         return String::new();
@@ -328,6 +342,7 @@ async fn list<A: AccountStateReader, B: Backend>(
             record.id,
             escape(&record.title)
         ));
+        body.push_str(&atlas_publication(lang, &record));
         if let Some(status) = record.appeal_status {
             body.push_str(&format!(" · {}", text(lang, &format!("appeal-{status}"))));
         }
@@ -714,6 +729,7 @@ async fn create_page<A: AccountStateReader, B: Backend>(
         id: Uuid::now_v7(),
         version: 1,
         title: text(lang, "create"),
+        atlas_publication: None,
         status: "active".into(),
         appeal_status: None,
         messages: vec![],
@@ -760,7 +776,11 @@ async fn render_record(
         Ok(v) => v,
         Err(_) => return status(Error::Unavailable, lang),
     };
-    let mut body = format!("<h2>{}</h2>", escape(&record.title));
+    let mut body = format!(
+        "<h2>{}</h2>{}",
+        escape(&record.title),
+        atlas_publication(lang, &record)
+    );
     body.push_str(&format!(
         "<nav class=\"op-row\" aria-label=\"{}\"><a href=\"/admin\">{}</a><a href=\"{}\">{}</a></nav>",
         text(lang, "title"), text(lang, "administration"), base(area), text(lang, area_key(area)),

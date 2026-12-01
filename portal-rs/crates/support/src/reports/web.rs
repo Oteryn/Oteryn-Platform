@@ -150,6 +150,7 @@ const FLASH: SessionKey<Option<Flash>> = SessionKey::new(FLASH_KEY);
 <button class="op-button" type="submit">{{ self.text("submit") }}</button></form>{% else %}
 {% if reports.is_empty() %}<p class="op-empty">{{ self.text("empty") }}</p>{% endif %}
 {% for report in reports %}<article class="op-panel op-stack"><h2><a href="/{{ locale.0 }}/support/reports/{{ report.id }}">{{ report.target_reference }}</a></h2><p>{{ self.text(&report.report_type) }} · {{ self.text(&report.category) }}</p><p>{{ self.text("status") }}: {{ self.status_text(report) }}</p><p>{{ self.text("date") }}: {{ report.created_at.date() }}</p>
+{% if report.report_type == "atlas" %}<p>{{ self.text("map-publication") }}: {% if let Some(publication) = report.world_version_id %}{{ publication }}{% else %}{{ self.text("unknown-publication") }}{% endif %}</p>{% endif %}
 {% if detail %}<p>{{ report.evidence_summary.as_deref().unwrap_or_default() }}</p>{% endif %}
 {% if detail || report.report_type == "atlas" %}{% if let Some(outcome) = report.public_outcome %}{% if detail %}<h3>{{ self.text("outcome") }}</h3>{% else %}<p><strong>{{ self.text("outcome") }}</strong></p>{% endif %}<p>{{ outcome }}</p>{% endif %}{% endif %}
 {% if detail && matches!(report.status.as_str(), "actioned" | "rejected" | "closed") %}

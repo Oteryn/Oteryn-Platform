@@ -1,7 +1,7 @@
 # Bestiary map
 
 The default-off `OTERYN_ATLAS_BESTIARY_ENABLED` flag registers
-`/{lang}/atlas/bestiary/{character}`. Browser sessions provide the account;
+`/{lang}/atlas/bestiary` and `/{lang}/atlas/bestiary/{character}`. Browser sessions provide the account;
 requests never select an account or bypass owner checks for staff. Responses
 (including errors) are private and not stored. Invalid filters return 400,
 anonymous requests 401, ownership refusal 403 and unknown authority 503.
@@ -10,7 +10,7 @@ anonymous requests 401, ownership refusal 403 and unknown authority 503.
 is the narrow trusted T72/browser adapter: it must revalidate ownership, transfer,
 erasure and recovery fences around its reads and supply one active visible world
 version. Main does not yet supply that trusted authority. The configured source
-therefore denies even when the flag is enabled. No public projection or private
+therefore cannot offer character choices or a navigation entry even when the flag is enabled. No public projection or private
 SQL ownership guess substitutes for it. Production activation is pending that
 adapter and approved G-11 producer coverage; the pure map and authenticated SSR
 path are independently testable with injected sources.

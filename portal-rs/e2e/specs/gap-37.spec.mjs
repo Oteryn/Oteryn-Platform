@@ -151,16 +151,25 @@ test('flag-disabled destinations stay out of guest and player navigation', async
     OTERYN_ACCOUNT_MFA: 'false',
     OTERYN_ACCOUNT_EMAIL_CHANGE: 'false',
     OTERYN_ACCOUNT_EXPORT_ENABLED: 'false',
+    OTERYN_ATLAS_BESTIARY_ENABLED: 'false',
+    PORTAL_WIKI_PLACES_ENABLED: 'false',
   }, async portal => {
     const route = suffix => `${portal.origin}/${lang}/${suffix}`;
     expect((await page.goto(route('start'))).status()).toBe(200);
-    for (const suffix of ['bazaar', 'download']) {
+    for (const suffix of ['bazaar', 'download', 'atlas/bestiary', 'wiki/places']) {
       await expect(page.locator(`a[href="/${lang}/${suffix}"]`)).toHaveCount(0);
     }
     expect((await page.request.get(route('download'))).status()).toBe(404);
+    for (const suffix of ['atlas/bestiary', 'wiki/places']) {
+      expect((await page.request.get(route(suffix))).status()).toBe(404);
+    }
     await loginOnPortal(page, portal, lang);
     expect((await page.goto(route('start'))).status()).toBe(200);
     await openNav(page, info);
+    for (const suffix of ['atlas/bestiary', 'wiki/places']) {
+      await expect(page.locator(`a[href="/${lang}/${suffix}"]`)).toHaveCount(0);
+      expect((await page.request.get(route(suffix))).status()).toBe(404);
+    }
     const menu = page.locator('.om-fallback-account');
     await menu.locator('summary').click();
     for (const path of ['/account', ...['account/bazaar', 'mfa', 'account/security/email', 'account/privacy/export'].map(suffix => `/${lang}/${suffix}`)]) {

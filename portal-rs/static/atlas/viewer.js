@@ -4,7 +4,8 @@
   if (!view) return;
   const data = JSON.parse(view.dataset.map);
   const atlasPath = `/${document.documentElement.lang}/atlas`;
-  const pathCoordinates = location.pathname.split('/').length === 6;
+  const pathCoordinates = location.pathname.startsWith(atlasPath + '/') && location.pathname.split('/').length === 6;
+  const publicAtlas = pathCoordinates || location.pathname === atlasPath;
   const canvas = view.querySelector('canvas'), ctx = canvas.getContext('2d');
   if (!ctx) return;
   const floor = document.getElementById('floor'), status = document.getElementById('status');
@@ -73,22 +74,31 @@
     if (pathCoordinates) url.pathname = `${atlasPath}/${z}/${x}/${y}`;
     else for (const [key,value] of Object.entries({x,y,z})) url.searchParams.set(key,value);
     url.searchParams.set('zoom',zoom);
+    if (publicAtlas) {
+      url.searchParams.set('version',data.publication);
+    }
+    const firstDraw = shareUrl === undefined;
     shareUrl = url.href;
-    if (historyTimer === undefined && shareUrl !== location.href) {
+    if (publicAtlas && firstDraw) {
+      replaceLocation();
+    } else if (historyTimer === undefined && shareUrl !== location.href) {
       // Coalesce pointer moves and tile callbacks below Safari's history update limit.
       historyTimer = setTimeout(() => {
         historyTimer = undefined;
-        if (shareUrl === location.href) return;
-        try {
-          history.replaceState(null, '', shareUrl);
-        } catch (error) {
-          if (error.name !== 'SecurityError') throw error;
-        }
+        replaceLocation();
       }, 350);
     }
     overlay({x,y,z,zoom,scale,left,top,m,canvas,ctx,shareUrl});
     zoomIn.setAttribute('aria-disabled', zoom === m.levels.at(-1).z);
     zoomOut.setAttribute('aria-disabled', zoom === m.levels[0].z);
+  }
+  function replaceLocation() {
+    if (shareUrl === location.href) return;
+    try {
+      history.replaceState(null, '', shareUrl);
+    } catch (error) {
+      if (error.name !== 'SecurityError') throw error;
+    }
   }
   function move(dx,dy) { const scale=2**(manifest().levels.at(-1).z-zoom); x+=dx*scale; y+=dy*scale; draw(); }
   function zoomBy(button, step) {
@@ -112,7 +122,7 @@
   view.onpointerup = view.onpointercancel = () => { drag=null; };
   new ResizeObserver(draw).observe(view);
   draw();
-  atlasSpawns(data.publication, draw, fn => { overlay=fn; draw(); });
+  if (publicAtlas) atlasSpawns(data.publication, draw, fn => { overlay=fn; draw(); });
 })();
 
 function announce(node, value) {
@@ -317,17 +327,27 @@ async function atlasSpawns(publication, redraw, install) {
     const form=element('form'), label=element('label',text[key]), input=element('textarea');
     input.required=true; input.minLength=min; input.maxLength=max; label.append(input);
     const send=element('button',text[submit]); send.type='submit'; form.append(label,send);
+    let draft;
+    input.addEventListener('input', () => { draft = undefined; });
     form.onsubmit=async event=>{
       event.preventDefault();
       if (send.getAttribute('aria-disabled') === 'true') return;
       send.setAttribute('aria-disabled','true');
+      input.readOnly = true;
       announce(outcome, '');
       try {
-        const response = await mutate(url,'POST',{version:publication,x:state.x,y:state.y,floor:state.z,text:input.value});
+        draft ??= {request_key:crypto.randomUUID(),version:publication,x:state.x,y:state.y,floor:state.z,text:input.value};
+        const response = await mutate(url,'POST',draft);
         if (onSaved) await onSaved(response);
         input.value='';
+        draft = undefined;
         announce(outcome, text.saved);
-      } catch { announce(outcome, text.failed); } finally { send.removeAttribute('aria-disabled'); }
+      } catch {
+        announce(outcome, text.failed);
+      } finally {
+        input.readOnly = false;
+        send.removeAttribute('aria-disabled');
+      }
     }; panel.append(form);
   }
   form('label','save',1,80,'/atlas/private-markers',async response=>{

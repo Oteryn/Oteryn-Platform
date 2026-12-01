@@ -56,18 +56,7 @@ pub struct Snapshot {
     pub progress: Vec<Payload>,
     pub pace: Vec<Pace>,
 }
-struct Unavailable;
-impl Source for Unavailable {
-    fn load_owned(
-        &self,
-        _: Uuid,
-        _: Uuid,
-        _: u64,
-    ) -> Pin<Box<dyn Future<Output = Result<Snapshot>> + Send + '_>> {
-        Box::pin(async { Err(Error::Unavailable) })
-    }
-}
-/// Flag for Game-backed Atlas reads. The browsing entry point is always mounted.
+/// Flag for Game-backed Atlas reads.
 pub fn enabled() -> bool {
     std::env::var("OTERYN_ATLAS_BESTIARY_ENABLED").as_deref() == Ok("true")
 }
@@ -86,32 +75,41 @@ pub fn configured_router(pool: sqlx::PgPool) -> Router {
             },
         ),
     };
-    router(pool, enabled(), Arc::new(Unavailable)).layer(Extension(viewer))
+    // The configured process has no qualified T72 source yet.
+    router_with_source(pool, enabled(), None).layer(Extension(viewer))
 }
 
 #[derive(Clone)]
 struct LandingState {
     pool: sqlx::PgPool,
-    enabled: bool,
+    source: Option<Arc<dyn Source>>,
 }
 
 /// Add a `crate::web::Viewer` request extension to enable the shared map.
 pub fn router(pool: sqlx::PgPool, enabled: bool, source: Arc<dyn Source>) -> Router {
+    router_with_source(pool, enabled, Some(source))
+}
+
+pub(super) fn router_with_source(
+    pool: sqlx::PgPool,
+    enabled: bool,
+    source: Option<Arc<dyn Source>>,
+) -> Router {
+    if !enabled {
+        return Router::new();
+    }
     let state = LandingState {
         pool: pool.clone(),
-        enabled,
+        source: source.clone(),
     };
-    let mut routes = Router::new()
+    Router::new()
         .route("/{lang}/atlas/bestiary", get(landing))
-        .with_state(state);
-    if enabled {
-        routes = routes.merge(
+        .with_state(state)
+        .merge(
             Router::new()
                 .route("/{lang}/atlas/bestiary/{character}", get(page))
                 .with_state(source),
-        );
-    }
-    routes
+        )
         .layer(axum::middleware::from_fn_with_state(
             SessionLayer::new(pool),
             oteryn_web::session::middleware,
@@ -123,7 +121,6 @@ enum LandingContent {
     SignIn,
     Characters(Vec<(Uuid, String)>),
     Unavailable,
-    JournalUnavailable,
 }
 
 #[derive(Template)]
@@ -132,19 +129,23 @@ struct Landing<'a> {
     lang: &'a str,
     text: Text,
     view: LandingContent,
+    places_link: bool,
 }
 
-fn landing_view(lang: &str, view: LandingContent) -> Response {
+fn landing_view(lang: &str, view: LandingContent, places_link: bool) -> Response {
     let code = match view {
         LandingContent::SignIn | LandingContent::Characters(_) => StatusCode::OK,
-        LandingContent::Unavailable | LandingContent::JournalUnavailable => {
-            StatusCode::SERVICE_UNAVAILABLE
-        }
+        LandingContent::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
     };
     let result = Text::new(lang).and_then(|text| {
-        Landing { lang, text, view }
-            .render()
-            .map_err(|_| Error::Unavailable)
+        Landing {
+            lang,
+            text,
+            view,
+            places_link,
+        }
+        .render()
+        .map_err(|_| Error::Unavailable)
     });
     match result {
         Ok(body) => (code, Html(body)).into_response(),
@@ -165,25 +166,52 @@ async fn landing(
     if query.is_some_and(|value| !value.is_empty()) {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    let chrome = chrome.as_ref().map(|extension| &extension.0);
+    let places_link = chrome.is_some_and(|chrome| chrome.link("wiki-places").is_some());
     let Some(account) = session.account_id().await else {
-        let view = if chrome.is_some_and(|Extension(chrome)| chrome.login_mounted) {
+        let view = if chrome.is_some_and(|chrome| chrome.login_mounted) {
             LandingContent::SignIn
         } else {
             LandingContent::Unavailable
         };
-        return landing_view(&lang, view);
+        return landing_view(&lang, view, places_link);
     };
-    if !state.enabled {
-        return landing_view(&lang, LandingContent::Unavailable);
-    }
+    let Some(source) = state.source else {
+        return landing_view(&lang, LandingContent::Unavailable, places_link);
+    };
+    let Some(now) = now_ms() else {
+        return landing_view(&lang, LandingContent::Unavailable, places_link);
+    };
     let Ok(tx) = state.pool.begin().await else {
-        return landing_view(&lang, LandingContent::Unavailable);
+        return landing_view(&lang, LandingContent::Unavailable, places_link);
     };
-    match CollectionEvidence::characters(tx, account).await {
-        Ok(characters) => landing_view(&lang, LandingContent::Characters(characters)),
-        Err(oteryn_playerdata::store::Error::Denied) => StatusCode::FORBIDDEN.into_response(),
-        Err(_) => landing_view(&lang, LandingContent::Unavailable),
-    }
+    let characters = match CollectionEvidence::characters(tx, account).await {
+        Ok(characters) => characters,
+        Err(oteryn_playerdata::store::Error::Denied) => {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        Err(_) => return landing_view(&lang, LandingContent::Unavailable, places_link),
+    };
+    let view = if characters.is_empty() {
+        LandingContent::Characters(characters)
+    } else {
+        let mut available = Vec::new();
+        let filters = Filters::default();
+        for (id, name) in characters {
+            if load_map(source.as_ref(), account, id, &lang, &filters, now)
+                .await
+                .is_ok()
+            {
+                available.push((id, name));
+            }
+        }
+        if available.is_empty() {
+            LandingContent::Unavailable
+        } else {
+            LandingContent::Characters(available)
+        }
+    };
+    landing_view(&lang, view, places_link)
 }
 
 async fn no_cache(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
@@ -206,23 +234,24 @@ fn status(e: Error) -> StatusCode {
     }
 }
 async fn page(
-    State(source): State<Arc<dyn Source>>,
+    State(source): State<Option<Arc<dyn Source>>>,
     Path((lang, character)): Path<(String, Uuid)>,
     Query(query): Query<PageQuery>,
     Extension(session): Extension<BrowserSession>,
     viewer: Option<Extension<crate::web::Viewer>>,
     nonce: Option<Extension<CspNonce>>,
+    chrome: Option<Extension<oteryn_ui::Chrome>>,
 ) -> Response {
     let Some(account) = session.account_id().await else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let now = match SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|v| u64::try_from(v.as_millis()).ok())
-    {
-        Some(now) => now,
-        None => return unavailable(&lang),
+    let places_link = chrome.is_some_and(|Extension(chrome)| chrome.link("wiki-places").is_some());
+    let unavailable = || landing_view(&lang, LandingContent::Unavailable, places_link);
+    let (Some(source), Some(now)) = (source, now_ms()) else {
+        return match validate_request(&lang, character, &query) {
+            Ok(_) => unavailable(),
+            Err(err) => status(err).into_response(),
+        };
     };
     match owner_page(
         source.as_ref(),
@@ -231,14 +260,19 @@ async fn page(
         query,
         now,
         viewer,
-        nonce,
+        PageView { nonce, places_link },
     )
     .await
     {
         Ok(response) => response,
-        Err(Error::Unavailable) => unavailable(&lang),
+        Err(Error::Unavailable) => unavailable(),
         Err(e) => status(e).into_response(),
     }
+}
+
+fn now_ms() -> Option<u64> {
+    let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    elapsed.as_millis().try_into().ok()
 }
 
 #[derive(Deserialize)]
@@ -256,29 +290,40 @@ struct PageQuery {
     zoom: Option<u32>,
 }
 
-async fn owner_page(
-    source: &dyn Source,
-    (account, character): (Uuid, Uuid),
-    lang: &str,
-    mut query: PageQuery,
-    now: u64,
-    viewer: Option<Extension<crate::web::Viewer>>,
+struct PageView {
     nonce: Option<Extension<CspNonce>>,
-) -> Result<Response> {
+    places_link: bool,
+}
+
+fn validate_request(lang: &str, character: Uuid, query: &PageQuery) -> Result<Filters> {
     if query.x.is_some() != query.y.is_some() {
         return Err(Error::BadInput);
     }
     let filters = Filters {
-        class: query.class.take(),
-        difficulty: query.difficulty.take(),
+        class: query.class.clone(),
+        difficulty: query.difficulty.clone(),
         stars: query.stars,
     };
+    validate_map_request(lang, character, &filters)?;
+    Ok(filters)
+}
+
+async fn owner_page(
+    source: &dyn Source,
+    (account, character): (Uuid, Uuid),
+    lang: &str,
+    query: PageQuery,
+    now: u64,
+    viewer: Option<Extension<crate::web::Viewer>>,
+    view: PageView,
+) -> Result<Response> {
+    let filters = validate_request(lang, character, &query)?;
     let (snapshot, map) = load_map(source, account, character, lang, &filters, now).await?;
     let overlay = match viewer {
         Some(Extension(viewer)) => overlay::View::load(&viewer, &snapshot, &map, &query).await?,
         None => None,
     };
-    let nonce = match (overlay.is_some(), nonce) {
+    let nonce = match (overlay.is_some(), view.nonce) {
         (true, Some(Extension(CspNonce(nonce)))) => nonce,
         (true, None) => {
             let mut bytes = [0; 32];
@@ -287,7 +332,15 @@ async fn owner_page(
         }
         (false, _) => String::new(),
     };
-    let body = render(lang, map, &snapshot, &filters, overlay, &nonce)?;
+    let body = render(
+        lang,
+        map,
+        &snapshot,
+        &filters,
+        overlay,
+        &nonce,
+        view.places_link,
+    )?;
     let mut response = Html(body).into_response();
     if !nonce.is_empty() {
         let csp = format!(
@@ -301,10 +354,6 @@ async fn owner_page(
     Ok(response)
 }
 
-fn unavailable(lang: &str) -> Response {
-    landing_view(lang, LandingContent::JournalUnavailable)
-}
-
 /// Reusable authenticated actor-to-result path; never accepts an account from a
 /// query string. HTTP obtains it exclusively from BrowserSession.
 pub async fn show(
@@ -316,7 +365,7 @@ pub async fn show(
     now: u64,
 ) -> Result<String> {
     let (snapshot, map) = load_map(source, account, character, lang, filters, now).await?;
-    render(lang, map, &snapshot, filters, None, "")
+    render(lang, map, &snapshot, filters, None, "", false)
 }
 
 async fn load_map(
@@ -327,13 +376,7 @@ async fn load_map(
     filters: &Filters,
     now: u64,
 ) -> Result<(Snapshot, Map)> {
-    if !matches!(lang, "pl" | "en")
-        || character.get_version_num() != 7
-        || character.get_variant() != uuid::Variant::RFC4122
-    {
-        return Err(Error::BadInput);
-    }
-    filters.validate()?;
+    validate_map_request(lang, character, filters)?;
     let s = source.load_owned(account, character, now).await?;
     if s.account != account || s.character != character {
         return Err(Error::Denied);
@@ -363,6 +406,15 @@ async fn load_map(
     )?;
     Ok((s, map))
 }
+fn validate_map_request(lang: &str, character: Uuid, filters: &Filters) -> Result<()> {
+    if !matches!(lang, "pl" | "en")
+        || character.get_version_num() != 7
+        || character.get_variant() != uuid::Variant::RFC4122
+    {
+        return Err(Error::BadInput);
+    }
+    filters.validate()
+}
 fn fresh(observed: u64, now: u64) -> bool {
     now.checked_sub(observed).is_some_and(|age| age <= 10_000)
 }
@@ -374,6 +426,7 @@ struct Page<'a> {
     version: (&'a str, &'a str),
     publication: Uuid,
     overlay: Option<overlay::View>,
+    places_link: bool,
     nonce: &'a str,
     text: Text,
     classes: Vec<(String, bool)>,
@@ -382,6 +435,14 @@ struct Page<'a> {
     recommendations: Vec<(usize, String)>,
     rows: Vec<Row>,
 }
+impl Page<'_> {
+    fn has_waypoint(&self, cell: &crate::spawns::Cell) -> bool {
+        self.overlay
+            .as_ref()
+            .is_some_and(|view| view.contains(cell))
+    }
+}
+
 struct Row {
     key: String,
     state: String,
@@ -444,6 +505,7 @@ fn render(
     filters: &Filters,
     overlay: Option<overlay::View>,
     nonce: &str,
+    places_link: bool,
 ) -> Result<String> {
     let strings = Text::new(lang)?;
     let text = |key| strings.get(key).map_err(|_| Error::Unavailable);
@@ -526,6 +588,7 @@ fn render(
         publication: snapshot.world_version_id,
         overlay,
         nonce,
+        places_link,
         text: strings,
         classes: options(
             snapshot.definitions.iter().map(|d| d.class.as_str()),

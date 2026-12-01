@@ -700,6 +700,60 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
     .bind(owner)
     .fetch_one(&pool)
     .await?;
+    let publication: Uuid = sqlx::query_scalar(
+        "INSERT INTO world_versions(id,source_commit,status) VALUES(uuidv7(),repeat('a',40),'ready') RETURNING id",
+    ).fetch_one(&pool).await?;
+    let pinned: Uuid = sqlx::query_scalar(
+        "INSERT INTO atlas_map_reports(account_id,x,y,floor,description,world_version_id)
+         VALUES($1,123,456,7,'Pinned trail marker',$2) RETURNING id",
+    )
+    .bind(owner)
+    .bind(publication)
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query(
+        "WITH replacement AS (INSERT INTO world_versions(id,source_commit,status)
+         VALUES(uuidv7(),repeat('a',40),'ready') RETURNING id)
+         UPDATE world_active_version SET version_id=(SELECT id FROM replacement)",
+    )
+    .execute(&pool)
+    .await?;
+    let queue_path = "/admin/moderation/reports";
+    for (lang, unknown) in [("en", "Unknown publication"), ("pl", "Nieznana publikacja")] {
+        for (path, expected) in [
+            (
+                queue_path.to_owned(),
+                vec![publication.to_string(), unknown.to_owned()],
+            ),
+            (
+                format!("{queue_path}/{pinned}"),
+                vec![publication.to_string()],
+            ),
+            (
+                format!("{queue_path}/{atlas_report}"),
+                vec![unknown.to_owned()],
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(path)
+                        .header("host", &host)
+                        .header("cookie", &cookie)
+                        .header("accept-language", lang)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+            for value in expected {
+                assert!(
+                    html.contains(&value),
+                    "staff report provenance missing: {value}"
+                );
+            }
+        }
+    }
     sqlx::query("UPDATE accounts SET locale='pl' WHERE id=$1")
         .bind(owner)
         .execute(&pool)

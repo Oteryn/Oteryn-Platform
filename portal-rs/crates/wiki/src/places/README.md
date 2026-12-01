@@ -4,8 +4,9 @@
 `bestiary`, `boss`), party size (1, 2, 4), and descending experience/profit
 sorting. Missing metrics stay absent. Responses are bounded to 100 cards.
 
-`PORTAL_WIKI_PLACES_ENABLED` defaults to false. The configured adapter also
-returns 503 while public evidence is unavailable, even when the flag is true.
+`PORTAL_WIKI_PLACES_ENABLED` defaults to false, with no route or navigation entry.
+Navigation requires the configured testing sample catalogue with world reads
+enabled. The enabled route returns 503 while public evidence is unavailable.
 `PublicPlaces` is an internal trusted adapter boundary, not a browser input type.
 
 ## Activation blockers

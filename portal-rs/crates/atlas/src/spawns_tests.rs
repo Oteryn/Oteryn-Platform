@@ -102,6 +102,15 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
         sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES ($1,$2,'test-only','active','en')").bind(id).bind(format!("{id}@example.invalid")).execute(&pool).await?;
         sqlx::query("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at) VALUES ($1,$2,'test',$3,now()+interval '1 hour',now()+interval '1 day')").bind(Sha256::digest(raw.as_bytes()).to_vec()).bind(id).bind(&csrf).execute(&pool).await?;
     }
+    annotation_replays_survive_concurrency_and_publication_switch(
+        &pool,
+        directory.path(),
+        version,
+        second,
+        &other,
+        &csrf,
+    )
+    .await?;
     assert_eq!(
         call(&app, "GET", "/atlas/private-markers", None, None, "")
             .await?
@@ -436,13 +445,50 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
     .bind(first)
     .execute(&pool)
     .await?;
-    browser_check(&pool, &app, directory.path(), &token).await?;
+    if std::env::var_os("PORTAL_ATLAS_BROWSER_NODE").is_some() {
+        // Leave exactly one quota slot for the browser's lost-response report.
+        sqlx::query(
+            "UPDATE atlas_map_reports SET created_at=now()-interval '25 hours' WHERE id=(
+            SELECT id FROM atlas_map_reports WHERE account_id=$1 ORDER BY id LIMIT 1)",
+        )
+        .bind(first)
+        .execute(&pool)
+        .await?;
+        browser_check(&pool, &app, directory.path(), &token).await?;
+        let browser_report_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM atlas_map_reports WHERE account_id=$1 AND description='Browser report after a lost response.'",
+        ).bind(first).fetch_one(&pool).await?;
+        assert_eq!(browser_report_count, 1);
+    }
     let same_commit = publish_test_map(&pool, directory.path()).await?;
     assert_ne!(same_commit, version);
     assert_eq!(
         call(&app, "GET", &path, None, None, "").await?.status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
+    let viewer = crate::web::router(crate::web::Viewer {
+        enabled: true,
+        directory: directory.path().into(),
+        world: WorldStore::new(pool.clone(), WorldOptions { enabled: true }),
+    });
+    for lang in ["pl", "en"] {
+        for path in [
+            format!("/{lang}/atlas?x=164&y=200&z=7&zoom=0"),
+            format!("/{lang}/atlas/7/164/200?zoom=0"),
+        ] {
+            let pinned = format!("{path}&version={version}");
+            assert_eq!(
+                call(&viewer, "GET", &pinned, None, None, "")
+                    .await?
+                    .status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(
+                call(&viewer, "GET", &path, None, None, "").await?.status(),
+                StatusCode::OK
+            );
+        }
+    }
     for (path, input) in [
         ("/atlas/private-markers", &body),
         ("/atlas/map-reports", &report),
@@ -560,11 +606,190 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
         call(&app, "GET", &path, None, None, "").await?.status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
+    sqlx::query("UPDATE accounts SET status='closed' WHERE id=$1")
+        .bind(second)
+        .execute(&pool)
+        .await?;
+    let termination: Uuid = sqlx::query_scalar(
+        "INSERT INTO account_terminations(account_id,created_at,scheduled_for,finalized_at)
+         VALUES($1,now()-interval '33 days',now()-interval '31 days',now()-interval '31 days')
+         RETURNING id",
+    )
+    .bind(second)
+    .fetch_one(&pool)
+    .await?;
+    let disposed: bool = sqlx::query_scalar("SELECT platform_dispose_account($1)")
+        .bind(termination)
+        .fetch_one(&pool)
+        .await?;
+    assert!(disposed);
+    let receipt_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM atlas_submission_receipts WHERE account_id=$1")
+            .bind(second)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(receipt_count, 0);
+    let report_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM atlas_map_reports WHERE account_id=$1")
+            .bind(second)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(report_count, 0);
     pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)
         .await?;
     admin.close().await;
+    Ok(())
+}
+
+async fn annotation_replays_survive_concurrency_and_publication_switch(
+    pool: &PgPool,
+    directory: &std::path::Path,
+    version: Uuid,
+    account: Uuid,
+    token: &str,
+    csrf: &str,
+) -> TestResult {
+    let app = router_with_directory(pool.clone(), true, true, directory.into());
+    let guest = "d".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at)
+         VALUES ($1,'test',$2,now()+interval '1 hour',now()+interval '1 day')",
+    ).bind(Sha256::digest(guest.as_bytes()).to_vec()).bind(csrf).execute(pool).await?;
+    let key = Uuid::now_v7();
+    let mut input = serde_json::json!({
+        "version": version, "request_key": key,
+        "x": 100, "y": 200, "floor": 7, "text": "A replay-safe annotation"
+    });
+    let original = input.to_string();
+    let marker_path = "/atlas/private-markers";
+    let report_path = "/atlas/map-reports";
+    let send = async |path: &str, body: &str| {
+        call(&app, "POST", path, Some(token), Some(csrf), body).await
+    };
+    for path in [marker_path, report_path] {
+        let (first, second) = tokio::join!(send(path, &original), send(path, &original));
+        let (first, second) = (first?, second?);
+        assert_eq!(first.status(), StatusCode::CREATED);
+        assert_eq!(second.status(), StatusCode::CREATED);
+        if path == marker_path {
+            assert_eq!(json(first).await?, json(second).await?);
+        }
+        assert_eq!(
+            call(&app, "POST", path, Some(&guest), Some(csrf), &original)
+                .await?
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(&app, "POST", path, Some(token), None, &original)
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        input["x"] = 101.into();
+        assert_eq!(
+            send(path, &input.to_string()).await?.status(),
+            StatusCode::CONFLICT
+        );
+        input["x"] = 100.into();
+    }
+    let marker_rows: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM atlas_private_markers WHERE account_id=$1")
+            .bind(account)
+            .fetch_all(pool)
+            .await?;
+    let report_rows: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM atlas_map_reports WHERE account_id=$1")
+            .bind(account)
+            .fetch_all(pool)
+            .await?;
+    assert_eq!(marker_rows.len(), 1);
+    assert_eq!(report_rows.len(), 1);
+
+    let failed_key = Uuid::now_v7();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE atlas_submission_receipts ADD CONSTRAINT simulate_failure CHECK (request_key <> '{failed_key}')"
+    ))).execute(pool).await?;
+    input["request_key"] = failed_key.to_string().into();
+    assert_eq!(
+        send(report_path, &input.to_string()).await?.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let after_failure: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM atlas_map_reports WHERE account_id=$1")
+            .bind(account)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(after_failure, 1);
+    sqlx::query("ALTER TABLE atlas_submission_receipts DROP CONSTRAINT simulate_failure")
+        .execute(pool)
+        .await?;
+    assert_eq!(
+        send(report_path, &input.to_string()).await?.status(),
+        StatusCode::CREATED
+    );
+
+    let replacement = publish_test_map(pool, directory).await?;
+    assert_ne!(replacement, version);
+    let schema: String = sqlx::query_scalar("SELECT current_schema()")
+        .fetch_one(pool)
+        .await?;
+    let restarted_pool = sqlx::postgres::PgPoolOptions::new()
+        .after_connect(move |conn, _| {
+            let schema = schema.clone();
+            Box::pin(async move {
+                sqlx::query("SELECT set_config('search_path',$1,false)")
+                    .bind(schema)
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await?;
+    let restarted = router_with_directory(restarted_pool.clone(), true, true, directory.into());
+    for path in [marker_path, report_path] {
+        let replay = call(&restarted, "POST", path, Some(token), Some(csrf), &original).await?;
+        assert_eq!(replay.status(), StatusCode::CREATED);
+        if path == marker_path {
+            assert_eq!(json(replay).await?["id"], marker_rows[0].to_string());
+        }
+    }
+    assert_eq!(
+        call(
+            &restarted,
+            "DELETE",
+            &format!("{marker_path}/{}", marker_rows[0]),
+            Some(token),
+            Some(csrf),
+            ""
+        )
+        .await?
+        .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        send(marker_path, &original).await?.status(),
+        StatusCode::GONE
+    );
+    let reports: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM atlas_map_reports WHERE account_id=$1")
+            .bind(account)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(reports, 2);
+
+    sqlx::query("UPDATE world_active_version SET version_id=$1 WHERE singleton")
+        .bind(version)
+        .execute(pool)
+        .await?;
+    assert_eq!(
+        send(marker_path, &original).await?.status(),
+        StatusCode::GONE
+    );
+    restarted_pool.close().await;
     Ok(())
 }
 

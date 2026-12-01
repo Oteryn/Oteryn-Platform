@@ -71,3 +71,6 @@ revoked = Cofnięta
 none = Brak odwołania
 requested = Oczekuje na rozpatrzenie
 accepted = Przyjęte
+
+map-publication = Publikacja mapy
+unknown-publication = Nieznana publikacja

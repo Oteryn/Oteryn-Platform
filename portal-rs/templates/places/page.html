@@ -60,7 +60,7 @@
     </dl>
   </article>
   {% endfor %}
-  <p><a href="/{{ locale }}/atlas/bestiary">{{ self.t("my-bestiary")? }}</a></p>
+  {% if bestiary_link %}<p><a href="/{{ locale }}/atlas/bestiary">{{ self.t("my-bestiary")? }}</a></p>{% endif %}
   <p>{{ self.t("reports")? }}</p>
 </main>
 </body>

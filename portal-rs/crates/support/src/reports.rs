@@ -112,6 +112,7 @@ pub struct Report {
     pub status: String,
     pub public_outcome: Option<String>,
     pub created_at: time::OffsetDateTime,
+    pub world_version_id: Option<Uuid>,
 }
 impl std::fmt::Debug for Report {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -239,7 +240,7 @@ impl Reports {
             None => ("request_key", input.request_key),
         };
         let existing = sqlx::query_as::<_, Report>(AssertSqlSafe(format!(
-            "SELECT {PROJECTION} FROM player_reports WHERE reporter_account_id=$1 AND {column}=$2"
+            "SELECT {PROJECTION}, NULL::uuid AS world_version_id FROM player_reports WHERE reporter_account_id=$1 AND {column}=$2"
         )))
         .bind(owner)
         .bind(key)
@@ -309,7 +310,7 @@ impl Reports {
         };
         let query = sqlx::query_as::<_, Report>(AssertSqlSafe(format!(
             "INSERT INTO player_reports (id,reporter_account_id,request_key,report_type,category,target_reference,evidence_summary{column})
-             VALUES ($1,$2,$3,$4,$5,$6,$7{value}) {conflict} RETURNING {PROJECTION}"
+             VALUES ($1,$2,$3,$4,$5,$6,$7{value}) {conflict} RETURNING {PROJECTION}, NULL::uuid AS world_version_id"
         ))).bind(oteryn_core::new_id()).bind(owner).bind(input.request_key).bind(input.report_type).bind(input.category)
             .bind(input.target_reference.trim()).bind(evidence);
         let query = if let Some(id) = forum_post {
@@ -336,7 +337,7 @@ impl Reports {
         }
         let mut tx = self.pool.begin().await?;
         Self::account(&mut tx, owner).await?;
-        let mut rows = sqlx::query_as(AssertSqlSafe(format!("SELECT {PROJECTION} FROM support_report_queue WHERE reporter_account_id=$1 AND (created_at >= now()-interval '30 days' OR (report_type='atlas' AND processed_at >= now()-interval '30 days')) ORDER BY created_at DESC,id DESC LIMIT $2 OFFSET $3")))
+        let mut rows = sqlx::query_as(AssertSqlSafe(format!("SELECT {PROJECTION}, world_version_id FROM support_report_queue WHERE reporter_account_id=$1 AND (created_at >= now()-interval '30 days' OR (report_type='atlas' AND processed_at >= now()-interval '30 days')) ORDER BY created_at DESC,id DESC LIMIT $2 OFFSET $3")))
             .bind(owner).bind((PAGE_SIZE + 1) as i64).bind(i64::from(page-1) * PAGE_SIZE as i64).fetch_all(&mut *tx).await?;
         tx.commit().await?;
         let has_next = rows.len() > PAGE_SIZE && page < MAX_PAGE;
@@ -348,7 +349,7 @@ impl Reports {
         let mut tx = self.pool.begin().await?;
         Self::account(&mut tx, owner).await?;
         let report = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT {PROJECTION} FROM support_report_queue WHERE reporter_account_id=$1 AND id=$2"
+            "SELECT {PROJECTION}, world_version_id FROM support_report_queue WHERE reporter_account_id=$1 AND id=$2"
         )))
         .bind(owner)
         .bind(id)
