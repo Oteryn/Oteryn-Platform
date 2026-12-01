@@ -587,3 +587,98 @@ async fn verification_carries_only_valid_anonymous_native_return()
     }
     db.close().await
 }
+
+#[tokio::test]
+async fn verification_language_switch_keeps_pending_confirmation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let account: oteryn_identity::AccountId = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,locale) VALUES('verify-switch@example.test','unused','pl') RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let token = "a1".repeat(32);
+    sqlx::query("INSERT INTO account_email_tokens(account_id,token_hash,purpose,expires_at) VALUES($1,$2,'verify_email',now()+interval '1 hour')")
+        .bind(account).bind(verify::token_hash(&token)).execute(&db.pool).await?;
+    let raw = "c".repeat(64);
+    let csrf = "d".repeat(64);
+    sqlx::query("INSERT INTO web_sessions(id_hash,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at) VALUES($1,'regression',$2,now()+interval '1 hour',now()+interval '1 day')")
+        .bind(Sha256::digest(raw.as_bytes()).to_vec()).bind(&csrf).execute(&db.pool).await?;
+    let cookie = format!("{}={raw}", crate::session::COOKIE_NAME);
+    let app = crate::router(
+        AppState {
+            db: db.pool.clone(),
+        },
+        "static",
+    )
+    .layer(axum::middleware::from_fn_with_state(
+        crate::chrome::Shell {
+            registry: oteryn_ui::Registry::default(),
+            sessions: crate::session::SessionLayer::new(db.pool.clone()),
+        },
+        crate::chrome::middleware,
+    ))
+    .layer(Extension(ConnectInfo(
+        "192.0.2.82:1234".parse::<std::net::SocketAddr>()?,
+    )));
+    let pl = format!("/pl/verify-email?token={token}");
+    let en = format!("/en/verify-email?token={token}");
+    for (lang, current, other, alternate) in [("pl", &pl, "en", &en), ("en", &en, "pl", &pl)] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(current)
+                    .header("cookie", &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = response.headers().clone();
+        let html = axum::body::to_bytes(response.into_body(), 100_000).await?;
+        let html = std::str::from_utf8(&html)?;
+        assert!(html.contains(&format!(
+            r#"href="{alternate}" lang="{other}" hreflang="{other}""#
+        )));
+        assert!(html.contains(&format!(r#"action="{current}""#)));
+        assert!(html.contains(&format!(r#"<html lang="{lang}""#)));
+        assert_eq!(headers["referrer-policy"], "no-referrer");
+        assert_eq!(headers["cache-control"], "no-store");
+        assert!(verify::available(&db.pool, &token).await?);
+    }
+    let blocked = app
+        .clone()
+        .oneshot(
+            Request::post(&en)
+                .header("cookie", &cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+    assert_eq!(blocked.headers()["referrer-policy"], "no-referrer");
+    assert!(verify::available(&db.pool, &token).await?);
+    let accepted = app
+        .clone()
+        .oneshot(
+            Request::post(&en)
+                .header("cookie", &cookie)
+                .header("x-csrf-token", &csrf)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(accepted.status(), StatusCode::OK);
+    assert!(!verify::available(&db.pool, &token).await?);
+    let replay = app
+        .oneshot(
+            Request::get(&pl)
+                .header("cookie", &cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(replay.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(replay.headers()["referrer-policy"], "no-referrer");
+    let html = axum::body::to_bytes(replay.into_body(), 100_000).await?;
+    assert!(!std::str::from_utf8(&html)?.contains(&token));
+    db.close().await
+}

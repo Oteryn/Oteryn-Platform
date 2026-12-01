@@ -97,31 +97,34 @@ pub(crate) async fn message(
 #[derive(Template)]
 #[template(
     ext = "html",
-    source = r#"{% extends "account/register_base.html" %}
+    source = r#"{% extends "layout.html" %}
 {% block title %}{{ title }}{% endblock %}
 {% block content %}<h1>{{ title }}</h1>
-<form method="post" action="/{{ lang }}/verify-email?token={{ token }}">
+<form method="post" action="/{{ chrome.lang }}/verify-email?token={{ token }}">
 <input type="hidden" name="_csrf" value="{{ csrf }}">
-<button type="submit">{{ confirm }}</button></form>{% endblock %}"#
+<button class="op-button" type="submit">{{ confirm }}</button></form>{% endblock %}
+{% block footer %}
+<footer class="wrap foot-bottom">
+  <nav class="foot-langs" aria-label="{{ chrome.text("thais-foot-language") }}">
+    <a href="/{{ other }}/verify-email?token={{ token }}" lang="{{ other }}" hreflang="{{ other }}">{{ other_label }}</a>
+  </nav>
+</footer>
+{% endblock %}"#
 )]
 struct Confirmation<'a> {
-    lang: &'static str,
-    language: Language,
+    chrome: oteryn_ui::Chrome,
     title: String,
     confirm: &'static str,
+    other: &'static str,
+    other_label: &'static str,
     token: &'a str,
     csrf: String,
 }
 
-impl Confirmation<'_> {
-    fn text(&self, key: &str) -> String {
-        self.language.text(key)
-    }
-}
 async fn verification(
     State(state): State<AppState>,
     Extension(limiter): Extension<crate::ratelimit::RateLimiter>,
-    Extension(language): Extension<Language>,
+    (Extension(language), chrome): (Extension<Language>, Option<Extension<oteryn_ui::Chrome>>),
     Extension(session): Extension<BrowserSession>,
     Extension(query): Extension<Token>,
     peer: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
@@ -149,14 +152,28 @@ async fn verification(
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         {
-            return Ok(crate::render(&Confirmation {
-                lang: language.code(),
-                language,
-                title: language.text("verify-title"),
-                confirm: match language {
-                    Language::En => "Verify e-mail address",
-                    Language::Pl => "Potwierdź adres e-mail",
+            let (confirm, other, other_label) = match language {
+                Language::En => ("Verify e-mail address", "pl", "Polski"),
+                Language::Pl => ("Potwierdź adres e-mail", "en", "English"),
+            };
+            let lang = language.code();
+            let mut chrome = chrome.map_or_else(
+                || {
+                    oteryn_ui::Registry::default().chrome(
+                        lang,
+                        "/verify-email",
+                        oteryn_ui::Account::Anonymous,
+                    )
                 },
+                |Extension(chrome)| chrome,
+            );
+            chrome.lang = lang.to_owned();
+            return Ok(crate::render(&Confirmation {
+                chrome,
+                title: language.text("verify-title"),
+                confirm,
+                other,
+                other_label,
                 token,
                 csrf: session
                     .csrf_token()
@@ -535,16 +552,20 @@ async fn correct_pending_email(
     Ok(true)
 }
 
+pub(crate) fn is_verification_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/verify-email" | "/pl/verify-email" | "/en/verify-email"
+    )
+}
+
 /// Remove bearer query material before the HTTP trace layer creates its request span.
 /// The parsed value lives only in request memory and is never included in Debug output.
 pub async fn protect_token(
     mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if matches!(
-        request.uri().path(),
-        "/verify-email" | "/pl/verify-email" | "/en/verify-email"
-    ) {
+    if is_verification_path(request.uri().path()) {
         let query = serde_urlencoded::from_str::<Token>(request.uri().query().unwrap_or_default())
             .unwrap_or(Token { token: None });
         request.extensions_mut().insert(query);

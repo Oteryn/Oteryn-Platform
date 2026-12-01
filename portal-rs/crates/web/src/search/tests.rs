@@ -309,6 +309,51 @@ async fn postgres_http_success_refusal_bad_input_and_escaping() -> TestResult {
     db.close().await
 }
 #[tokio::test]
+async fn postgres_character_filter_follows_provider_availability() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let provider: Provider = Arc::new(|lang, name, page| {
+        assert_eq!(name, "Alice");
+        assert_eq!(page, 1);
+        Box::pin(async move {
+            Ok(vec![Hit {
+                title: name,
+                href: format!("/{lang}/characters/Alice"),
+                kind: "characters".into(),
+            }])
+        })
+    });
+    for lang in ["en", "pl"] {
+        let off = routes(SearchState {
+            pool: db.pool.clone(),
+            world: None,
+            characters: None,
+        });
+        let path = format!("/{lang}/search");
+        let (status, html) = get(off.clone(), &path).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!html.contains(r#"<option value="characters""#));
+
+        let path = format!("{path}?q=Alice&kind=characters");
+        let (status, html) = get(off, &path).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!html.contains(r#"<option value="characters""#));
+
+        let on = routes(SearchState {
+            pool: db.pool.clone(),
+            world: None,
+            characters: Some(provider.clone()),
+        });
+        let (status, html) = get(on, &path).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(r#"<option value="characters" selected"#));
+        assert!(html.contains(&format!("href=\"/{lang}/characters/Alice\"")));
+    }
+    db.close().await
+}
+
+#[tokio::test]
 async fn postgres_world_candidates_require_current_public_api_allow() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());
