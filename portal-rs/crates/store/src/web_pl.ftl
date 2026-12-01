@@ -33,6 +33,7 @@ test-reject = Odrzuć płatność
 test-cancel = Anuluj
 checkout-pending = Wybierz wynik płatności testowej.
 checkout-succeeded = Płatność przyjęta, środki zostaną zaksięgowane po przetworzeniu.
+checkout-delivery-exhausted = Płatność przyjęta, ale nie udało się zaksięgować coinów. Skontaktuj się z pomocą i podaj numer płatności: { $reference }
 checkout-failed = Płatność odrzucona lub anulowana. Nie przyznano coinów.
 checkout-refunded = Płatność zwrócona.
 checkout-credited = Płatność przyjęta, coiny zostały zaksięgowane.

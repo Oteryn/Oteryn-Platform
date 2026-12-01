@@ -1,11 +1,11 @@
-{% macro review_form(field, id, version) %}
+{% macro review_form(field, id, version, request, reason, reason_label, button) %}
 <form method="post" action="{{ path }}?lang={{ chrome.lang }}" class="op-stack">
 <input type="hidden" name="_csrf" value="{{ csrf }}">
 <input type="hidden" name="{{ field }}" value="{{ id }}">
-<input type="hidden" name="request_id" value="{{ request_id }}">
+<input type="hidden" name="request_id" value="{{ request }}">
 <input type="hidden" name="version" value="{{ version }}">
-<label class="op-field">{{ chrome.text("staff-action-reason") }} <select class="op-input" name="reason" required><option value=""></option><option value="evidence_reviewed">{{ chrome.text("commerce-confirm-review") }}</option></select></label>
-<button class="op-button">{{ chrome.text("commerce-record-review") }}</button>
+<label class="op-field">{{ chrome.text("staff-action-reason") }} <select class="op-input" name="reason" required><option value=""></option><option value="{{ reason }}">{{ reason_label }}</option></select></label>
+<button class="op-button">{{ button }}</button>
 </form>
 {% endmacro %}
 {% macro review_status(required, recorded) %}
@@ -34,6 +34,11 @@
 <h2>{% if detail %}{{ p.id }}{% else %}<a href="?lang={{ chrome.lang }}&amp;id={{ p.id }}">{{ p.id }}</a>{% endif %}</h2>
 <p>{{ p.price() }} · {{ chrome.text(p.status_key()) }}</p>
 <p>{{ chrome.text("commerce-updated") }} {{ p.updated_at }} UTC</p>
+{% if !detail %}
+{% if let Some(delivery) = p.topup_delivery_key() %}
+<p>{{ locale.text("qualification-top-up-job") }} · {{ locale.text(delivery) }}{% if p.credited %} · {{ locale.text("qualification-credit") }}{% endif %}</p>
+{% endif %}
+{% endif %}
 {% if detail %}
 <dl>
 <dt>{{ chrome.text("commerce-account-id") }}</dt><dd>{{ p.account_id }}</dd>
@@ -55,7 +60,10 @@
 <dt>{{ chrome.text("commerce-reconciliation") }}</dt>
 <dd>{% call review_status(p.requires_review, p.reviewed_at) %}{% endcall %}</dd>
 </dl>
-{% call review_form("id", p.id, p.review_version) %}{% endcall %}
+{% call review_form("id", p.id, p.review_version, request_id, "evidence_reviewed", chrome.text("commerce-confirm-review"), chrome.text("commerce-record-review")) %}{% endcall %}
+{% if let Some(retry) = topup_retry_request %}
+{% call review_form("id", p.id, p.review_version, retry, "retry_topup_credit", locale.text("qualification-confirm-top-up-retry"), locale.text("qualification-retry-top-up")) %}{% endcall %}
+{% endif %}
 {% endif %}
 </article>
 {% when ReviewRow::Checkout with (o) %}
@@ -74,7 +82,7 @@
 <dt>{{ chrome.text("commerce-reconciliation") }}</dt>
 <dd>{% call review_status(o.requires_review, o.reviewed_at) %}{% endcall %}</dd>
 </dl>
-{% call review_form("order", o.id, o.review_version) %}{% endcall %}
+{% call review_form("order", o.id, o.review_version, request_id, "evidence_reviewed", chrome.text("commerce-confirm-review"), chrome.text("commerce-record-review")) %}{% endcall %}
 {% endif %}
 </article>
 {% endmatch %}

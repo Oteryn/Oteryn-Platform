@@ -75,13 +75,14 @@ async fn payment(
     let row = sqlx::query(
         "SELECT p.state AS payment, p.amount, p.currency, i.id AS receipt,
                 c.state AS coin_order, c.review_required, c.id AS coin_order_id, c.exponent,
-                w.available_delta AS credit, t.state AS top_up_job,
+                w.available_delta AS credit, COALESCE(delivery.state,t.state) AS top_up_job,
                 r.state AS refund, f.state AS refund_job, v.outcome AS reversal, v.debited
          FROM payment_intents p
          LEFT JOIN invoices i ON i.intent_id=p.id AND i.account_id=p.account_id
          LEFT JOIN coin_purchase_orders c ON c.payment_intent_id=p.id AND c.payer_account_id=p.account_id
          LEFT JOIN wallet_operations wo ON wo.id=p.id AND wo.kind='top_up'
          LEFT JOIN wallet_entries w ON w.operation_id=wo.id AND w.account_id=p.account_id
+         LEFT JOIN LATERAL browser_topup_delivery(p.id,p.account_id,p.amount,p.currency) delivery ON true
          LEFT JOIN outbox t ON t.kind='wallet.top_up' AND t.idempotency_key=p.id::text
          LEFT JOIN commerce_refunds r ON r.intent_id=p.id AND r.account_id=p.account_id
          LEFT JOIN outbox f ON f.kind='commerce.refund' AND f.idempotency_key=p.id::text

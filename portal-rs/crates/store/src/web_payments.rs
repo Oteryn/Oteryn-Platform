@@ -132,8 +132,21 @@ impl TopUps for PaymentTopUps {
         action: Option<String>,
     ) -> oteryn_store::web::FutureResult<'_, Option<oteryn_store::web::Checkout>> {
         Box::pin(async move {
-            let row = sqlx::query("SELECT package_key,coins,minor_units,currency FROM store_web_topups WHERE payment_intent_id=$1 AND account_id=$2")
-                .bind(id).bind(account).fetch_optional(&self.pool).await.map_err(|_| Error::Unavailable)?;
+            let row = sqlx::query(
+                "SELECT t.package_key,t.coins,t.minor_units,t.currency FROM store_web_topups t
+                 WHERE t.account_id=$2 AND (t.payment_intent_id=$1 OR
+                    ($3 AND t.payment_intent_id IS NULL AND t.intended_payment_intent_id=$1
+                     AND EXISTS(SELECT 1 FROM payment_intents p WHERE p.id=$1 AND p.account_id=$2
+                         AND p.state IN ('succeeded','refunded','chargeback')
+                         AND p.amount=t.minor_units AND p.currency=t.currency)))
+                 ORDER BY t.payment_intent_id NULLS LAST LIMIT 1",
+            )
+            .bind(id)
+            .bind(account)
+            .bind(action.is_none())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|_| Error::Unavailable)?;
             let Some(row) = row else {
                 return Ok(None);
             };
@@ -209,12 +222,23 @@ impl TopUps for PaymentTopUps {
                     return Err(Error::Conflict);
                 }
             }
-            let credited = if intent.state == IntentState::Succeeded {
-                sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM wallet_operations WHERE id=$1 AND account_id=$2 AND kind='top_up')")
-                    .bind(id).bind(account).fetch_one(&self.pool).await.map_err(|_| Error::Unavailable)?
-            } else {
-                false
-            };
+            // Read settlement, posting and delivery in one snapshot. A refund or
+            // credit may have committed since we checked the checkout action.
+            let (state, credited, exhausted): (String, bool, bool) = sqlx::query_as(
+                "SELECT p.state,
+                        EXISTS(SELECT 1 FROM wallet_operations w
+                               WHERE w.id=p.id AND w.account_id=p.account_id AND w.kind='top_up'),
+                        d.state IS NOT DISTINCT FROM 'dead'
+                 FROM payment_intents p LEFT JOIN LATERAL browser_topup_delivery(p.id,p.account_id,p.amount,p.currency) d ON true
+                 WHERE p.id=$1 AND p.account_id=$2",
+            )
+            .bind(id)
+            .bind(account)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+            let state: IntentState = serde_json::from_value(serde_json::Value::String(state))
+                .map_err(|_| Error::Unavailable)?;
             Ok(Some(oteryn_store::web::Checkout {
                 package: Package {
                     key: row.try_get("package_key").map_err(|_| Error::Unavailable)?,
@@ -222,13 +246,14 @@ impl TopUps for PaymentTopUps {
                     minor_units: row.try_get("minor_units").map_err(|_| Error::Unavailable)?,
                     currency: row.try_get("currency").map_err(|_| Error::Unavailable)?,
                 },
-                pending: matches!(intent.state, IntentState::Created | IntentState::Pending),
+                pending: matches!(state, IntentState::Created | IntentState::Pending),
                 // The legacy test checkout credits eligible coins. Held native
                 // purchases use the separate coin-purchase provider flow.
                 transferability: oteryn_store::web::CheckoutTransferability::Immediate,
-                status: match intent.state {
+                status: match state {
                     IntentState::Created | IntentState::Pending => "checkout-pending",
                     IntentState::Succeeded if credited => "checkout-credited",
+                    IntentState::Succeeded if exhausted => "checkout-delivery-exhausted",
                     IntentState::Succeeded => "checkout-succeeded",
                     IntentState::Failed => "checkout-failed",
                     IntentState::Refunded | IntentState::Chargeback => "checkout-refunded",

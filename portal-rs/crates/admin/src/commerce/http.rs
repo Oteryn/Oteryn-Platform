@@ -67,16 +67,21 @@ fn routes<A: rbac::AccountStateReader + 'static, E: Effects + 'static>(
     service: Arc<Commerce<A, E>>,
 ) -> Router {
     let legacy_review = if service.flags.payments {
-        Router::new()
+        let review = Router::new()
             .route(
                 "/admin/commerce/reconcile",
                 get(panels::payments::review).post(panels::payments::record_review),
             )
-            .with_state(service.pool.clone())
-            .route_layer(middleware::from_fn_with_state(
-                service.clone(),
-                require_review::<A, E>,
-            ))
+            .with_state(service.pool.clone());
+        let review = if service.flags.wallet {
+            panels::payments::configure_topup_recovery(review)
+        } else {
+            review
+        };
+        review.route_layer(middleware::from_fn_with_state(
+            service.clone(),
+            require_review::<A, E>,
+        ))
     } else {
         Router::new()
     };

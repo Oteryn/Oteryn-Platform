@@ -356,6 +356,16 @@ impl Locale {
     fn maturity_date(self, date: time::OffsetDateTime) -> String {
         oteryn_wallet::view::utc_date(self.0, date)
     }
+    fn checkout_status(self, key: &str, reference: Uuid) -> String {
+        if key == "checkout-delivery-exhausted" {
+            let mut args = FluentArgs::new();
+            args.set("reference", reference.to_string());
+            self.text_args(key, Some(&args))
+        } else {
+            self.text(key)
+        }
+    }
+
     fn credited_transferability(self, date: time::OffsetDateTime) -> String {
         let mut args = FluentArgs::new();
         args.set("date", self.maturity_date(date));
@@ -814,7 +824,7 @@ async fn coins(
         if let Some(id) = status.checkout {
             match s.backend.checkout(account, id, None).await {
                 Ok(Some(checkout)) => {
-                    p.message = locale.text(&checkout.status);
+                    p.message = locale.checkout_status(&checkout.status, id);
                     if s.coin_maturity && checkout.status == "checkout-credited" {
                         // The legacy sandbox checkout credits eligible coins at posting.
                         // Read the committed posting time only for this authenticated payer.

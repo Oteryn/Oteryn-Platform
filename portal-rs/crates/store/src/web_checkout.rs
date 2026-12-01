@@ -47,7 +47,7 @@ pub(super) async fn checkout_page(
     };
     match s.backend.checkout(a, intent, None).await {
         Ok(Some(c)) => {
-            p.message = l.text(&c.status);
+            p.message = l.checkout_status(&c.status, intent);
             p.enabled = c.pending;
             p.checkout_price = l.currency(c.package.minor_units, &c.package.currency);
             if s.coin_maturity && c.pending {

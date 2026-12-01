@@ -32,6 +32,13 @@ pub enum CommerceAudit {
         intent: Uuid,
         state: IntentState,
     },
+    BrowserTopupRetried {
+        id: Uuid,
+        intent: Uuid,
+        previous_job: Uuid,
+        job: Uuid,
+        restored_binding: bool,
+    },
     CheckoutReview {
         id: Uuid,
         order: Uuid,
@@ -96,6 +103,7 @@ impl CommerceAudit {
             Self::CatalogActivationRequested { id, .. }
             | Self::CatalogActivation { id, .. }
             | Self::PaymentReview { id, .. }
+            | Self::BrowserTopupRetried { id, .. }
             | Self::CheckoutReview { id, .. }
             | Self::RefundApproval { id, .. }
             | Self::RefundCancellation { id, .. }
@@ -147,6 +155,18 @@ impl CommerceAudit {
                 intent,
                 json!({"payment_state": state}),
                 json!({"payment_state": state, "review": id}),
+            ),
+            Self::BrowserTopupRetried {
+                intent,
+                previous_job,
+                job,
+                restored_binding,
+                ..
+            } => (
+                "commerce.browser_topup.retried",
+                intent,
+                json!({"job": previous_job, "delivery": "exhausted"}),
+                json!({"job": job, "delivery": "pending", "checkout_binding_restored": restored_binding}),
             ),
             Self::CheckoutReview { id, order, version } => (
                 "commerce.checkout.reviewed",

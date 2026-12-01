@@ -315,6 +315,322 @@ async fn postgres_payment_intent_replay_conflict_and_interrupted_claim() -> Test
     Ok(())
 }
 
+#[test]
+fn postgres_paid_checkout_exhaustion_recovers_through_staff_and_worker() -> TestResult {
+    const TEST: &str =
+        "shop_web::tests::postgres_paid_checkout_exhaustion_recovers_through_staff_and_worker";
+    const CHILD: &str = "PORTAL_TEST_TOPUP_RECOVERY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .env("OTERYN_ENV", "testing")
+            .env("OTERYN_ADMIN_PANEL", "true")
+            .env("OTERYN_ADMIN_HOST", "staff.test")
+            .env("OTERYN_ADMIN_COMMERCE", "true")
+            .env("OTERYN_PAYMENTS_ENABLED", "true")
+            .env("OTERYN_WALLET_ENABLED", "true")
+            .env("OTERYN_SHOP_TEST_PAYMENTS_ENABLED", "true")
+            .env("OTERYN_SHOP_TOP_UPS_ENABLED", "true")
+            .env("OTERYN_SHOP_ENABLED", "true")
+            .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example")
+            .env(
+                "OTERYN_SHOP_TEST_PAYMENT_KEY",
+                "local-topup-test-key-32-bytes-long",
+            )
+            .env(
+                "OTERYN_SHOP_TOP_UP_PACKAGES",
+                r#"[{"key":"fixture","coins":25,"minor_units":250,"currency":"PLN"}]"#,
+            )
+            .env("OTERYN_MFA_KEY", "19".repeat(32))
+            .env_remove("OTERYN_COMMERCE_TEST_PROVIDER_KEY_FILE")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        if !result.status.success() || !stdout.contains("1 passed") {
+            return Err(format!(
+                "top-up recovery subprocess: {}\n{stdout}\n{}",
+                result.status,
+                String::from_utf8_lossy(&result.stderr),
+            )
+            .into());
+        }
+        return Ok(());
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(exercise_paid_checkout_recovery())
+}
+
+async fn exercise_paid_checkout_recovery() -> TestResult {
+    use axum::{
+        Router,
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use oteryn_db::outbox;
+    use tower::ServiceExt;
+
+    let (pool, admin, schema) = database()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL required")?;
+    let payer = Uuid::now_v7();
+    let operator = Uuid::now_v7();
+    for (account, email) in [
+        (payer, "payer@example.invalid"),
+        (operator, "staff@example.invalid"),
+    ] {
+        sqlx::query(
+            "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
+                     VALUES($1,$2,now(),'unused-test-hash','active','en')",
+        )
+        .bind(account)
+        .bind(email)
+        .execute(&pool)
+        .await?;
+    }
+    let (payer_cookie, payer_csrf) = browser_session(&pool, payer).await?;
+    let (staff_cookie, staff_csrf) = browser_session(&pool, operator).await?;
+    let (_, staff_token) = staff_cookie
+        .split_once('=')
+        .ok_or("missing staff session token")?;
+    let grant = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
+    let reconciler: Uuid =
+        sqlx::query_scalar("INSERT INTO roles(key) VALUES('topup_reconciler') RETURNING id")
+            .fetch_one(&pool)
+            .await?;
+    sqlx::query(
+        "INSERT INTO role_permissions(role_id,permission)
+                 VALUES($1,'admin.access'),($1,'payments.reconcile')",
+    )
+    .bind(reconciler)
+    .execute(&pool)
+    .await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES($1,$2)")
+        .bind(operator)
+        .bind(reconciler)
+        .execute(&pool)
+        .await?;
+    sqlx::query("WITH enrollment AS (
+                    INSERT INTO account_mfa_totp(account_id,secret,confirmed)
+                    VALUES($1,sha256('test enrollment'::bytea),true) RETURNING generation
+                 )
+                 INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,expires_at)
+                 SELECT sha256(convert_to($2,'UTF8')),$1,generation,sha256('unused-test-hash'::bytea),
+                        'grant',now()+interval '1 hour' FROM enrollment")
+        .bind(operator).bind(&grant).execute(&pool).await?;
+    // Enrollment advances the account generation. Read its committed value.
+    sqlx::query("UPDATE web_sessions SET data=jsonb_build_object('mfa_grant',$2::text),
+                     authorization_generation=(SELECT native_security_generation FROM accounts WHERE id=$1)
+                 WHERE id_hash=sha256(convert_to($3,'UTF8'))")
+        .bind(operator).bind(grant).bind(staff_token).execute(&pool).await?;
+
+    let player = router(pool.clone());
+    let staff = oteryn_admin::commerce::configured_router(pool.clone())?;
+    let create = player
+        .clone()
+        .oneshot(browser_post(
+            "/en/shop/coins",
+            &payer_cookie,
+            format!(
+                "_csrf={payer_csrf}&operation={}&package=fixture",
+                Uuid::now_v7()
+            ),
+        )?)
+        .await?;
+    assert_eq!(create.status(), StatusCode::SEE_OTHER);
+    let checkout = create.headers()["location"].to_str()?.to_owned();
+    let intent = Uuid::parse_str(checkout.rsplit('/').next().ok_or("missing intent")?)?;
+    let pay = player
+        .clone()
+        .oneshot(browser_post(
+            &checkout,
+            &payer_cookie,
+            format!("_csrf={payer_csrf}&action=pay"),
+        )?)
+        .await?;
+    assert_eq!(pay.status(), StatusCode::SEE_OTHER);
+    let receipt = pay.headers()["location"].to_str()?.to_owned();
+
+    // Exhaust the real delivery path on a transactional credit failure.
+    sqlx::query(
+        "UPDATE outbox SET max_attempts=1 WHERE kind='wallet.top_up' AND idempotency_key=$1",
+    )
+    .bind(intent.to_string())
+    .execute(&pool)
+    .await?;
+    sqlx::raw_sql("CREATE FUNCTION reject_test_wallet_posting() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN IF NEW.action='wallet.top_up.credited' THEN RAISE EXCEPTION 'wallet storage unavailable'; END IF; RETURN NEW; END $$;
+        CREATE TRIGGER reject_test_wallet_posting BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION reject_test_wallet_posting()")
+        .execute(&pool).await?;
+    let worker_pool = || {
+        pool.options()
+            .clone()
+            .connect_with((*pool.connect_options()).clone())
+    };
+    let first_pool = worker_pool().await?;
+    let mut worker = crate::worker::Registry::default();
+    crate::wallet_topup::register(&mut worker, first_pool.clone())?;
+    assert_eq!(worker.batch(&first_pool).await?, 1);
+    assert_eq!(outbox::counts(&pool).await?.dead, 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM wallet_entries WHERE operation_id=$1")
+            .bind(intent)
+            .fetch_one(&pool)
+            .await?,
+        0
+    );
+    first_pool.close().await;
+    drop(worker);
+
+    let get = |app: Router, uri: String, host: &'static str, cookie: String| async move {
+        let response = app
+            .oneshot(
+                Request::get(&uri)
+                    .header("host", host)
+                    .header("cookie", cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        Ok::<_, Box<dyn std::error::Error>>(String::from_utf8(
+            to_bytes(response.into_body(), 200_000).await?.to_vec(),
+        )?)
+    };
+    for (locale, copy) in [
+        ("en", "the coins could not be credited"),
+        ("pl", "nie udało się zaksięgować coinów"),
+    ] {
+        for uri in [
+            format!("/{locale}/shop/test-checkout/{intent}"),
+            format!("/{locale}/shop/coins?checkout={intent}"),
+        ] {
+            let html = get(player.clone(), uri, "portal.example", payer_cookie.clone()).await?;
+            assert!(html.contains(copy), "{locale} must show exhausted delivery");
+            assert!(html.contains(&intent.to_string()));
+            assert!(!html.contains("funds will be credited after processing"));
+            assert!(!html.contains("retry_topup_credit"));
+        }
+    }
+    for uri in [checkout.clone(), receipt.clone()] {
+        let other = player
+            .clone()
+            .oneshot(
+                Request::get(uri)
+                    .header("cookie", &staff_cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(other.status(), StatusCode::NOT_FOUND);
+    }
+    // A restored legacy checkout may carry only its original intent reservation.
+    sqlx::query(
+        "UPDATE store_web_topups SET payment_intent_id=NULL WHERE intended_payment_intent_id=$1",
+    )
+    .bind(intent)
+    .execute(&pool)
+    .await?;
+
+    let restored = get(
+        player.clone(),
+        receipt.clone(),
+        "portal.example",
+        payer_cookie.clone(),
+    )
+    .await?;
+    assert!(restored.contains("the coins could not be credited"));
+    let unbound_post = player
+        .clone()
+        .oneshot(browser_post(
+            &checkout,
+            &payer_cookie,
+            format!("_csrf={payer_csrf}&action=pay"),
+        )?)
+        .await?;
+    assert_eq!(unbound_post.status(), StatusCode::NOT_FOUND);
+    let review = format!("/admin/commerce/reconcile?lang=en&id={intent}");
+    let html = get(
+        staff.clone(),
+        review.clone(),
+        "staff.test",
+        staff_cookie.clone(),
+    )
+    .await?;
+    assert!(html.contains("Retry wallet credit"));
+    let form = html
+        .split("<form ")
+        .find(|form| form.contains("value=\"retry_topup_credit\""))
+        .ok_or("missing top-up recovery form")?;
+    let field = |name: &str| {
+        form.split_once(&format!("name=\"{name}\" value=\""))
+            .and_then(|(_, remainder)| remainder.split('"').next())
+            .ok_or("missing top-up recovery field")
+    };
+    assert_eq!(field("_csrf")?, staff_csrf);
+    let retry = |cookie: &str, csrf: &str| -> Result<_, Box<dyn std::error::Error>> {
+        Ok(Request::post("/admin/commerce/reconcile?lang=en")
+            .header("host", "staff.test")
+            .header("origin", "https://staff.test")
+            .header("cookie", cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "_csrf={csrf}&id={intent}&version={}&request_id={}&reason=retry_topup_credit",
+                field("version")?,
+                field("request_id")?,
+            )))?)
+    };
+    let (no_mfa_cookie, no_mfa_csrf) = browser_session(&pool, operator).await?;
+    assert_eq!(
+        staff
+            .clone()
+            .oneshot(retry(&no_mfa_cookie, &no_mfa_csrf)?)
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN,
+    );
+    let retry = retry(&staff_cookie, &staff_csrf)?;
+    assert_eq!(staff.oneshot(retry).await?.status(), StatusCode::SEE_OTHER);
+
+    sqlx::query("DROP TRIGGER reject_test_wallet_posting ON audit_log")
+        .execute(&pool)
+        .await?;
+    let restored_pool = worker_pool().await?;
+    let mut restarted = crate::worker::Registry::default();
+    crate::wallet_topup::register(&mut restarted, restored_pool.clone())?;
+    assert_eq!(restarted.batch(&restored_pool).await?, 1);
+    // Replay the browser's original successful POST with a fresh worker poll.
+    assert_eq!(
+        player
+            .clone()
+            .oneshot(browser_post(
+                &checkout,
+                &payer_cookie,
+                format!("_csrf={payer_csrf}&action=pay")
+            )?)
+            .await?
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(restarted.batch(&restored_pool).await?, 0);
+    let durable: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*),sum(available_delta)::bigint,
+                (SELECT count(*) FROM payment_events WHERE intent_id=$1),
+                (SELECT count(*) FROM audit_log WHERE action='wallet.top_up.credited' AND target=$1::uuid::text)
+         FROM wallet_entries WHERE operation_id=$1 AND account_id=$2",
+    ).bind(intent).bind(payer).fetch_one(&pool).await?;
+    assert_eq!(durable, (1, 25, 1, 1));
+    assert_eq!(outbox::counts(&pool).await?.done, 1);
+    let html = get(player, receipt, "portal.example", payer_cookie).await?;
+    assert!(html.contains("coins have been credited"));
+    restored_pool.close().await;
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
+    admin.close().await;
+    Ok(())
+}
+
 async fn browser_session(pool: &PgPool, account: Uuid) -> Result<(String, String), sqlx::Error> {
     use sha2::{Digest, Sha256};
     let token = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());

@@ -33,6 +33,7 @@ test-reject = Reject payment
 test-cancel = Cancel
 checkout-pending = Choose a test payment result.
 checkout-succeeded = Payment accepted; funds will be credited after processing.
+checkout-delivery-exhausted = Payment accepted, but the coins could not be credited. Contact support with this payment reference: { $reference }
 checkout-failed = Payment rejected or cancelled. No coins were credited.
 checkout-refunded = Payment refunded.
 checkout-credited = Payment accepted; coins have been credited.
