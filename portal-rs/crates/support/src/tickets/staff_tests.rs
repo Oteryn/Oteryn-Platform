@@ -158,6 +158,14 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
             .await?;
         return Ok(());
     }
+    if scenario == Some("typed appeals") {
+        let result = browser_typed_appeals(&pool, owner, &cookie, &csrf).await;
+        pool.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&root)
+            .await?;
+        return result;
+    }
     if matches!(scenario, Some("appeals" | "appeal_versions")) {
         if scenario == Some("appeal_versions") {
             browser_appeal_versions(&pool, app, owner, staff, &cookie, &csrf).await?;
@@ -1425,6 +1433,172 @@ async fn browser_appeal_versions(
 #[tokio::test]
 async fn postgres_browser_appeals() -> TestResult {
     configured_staff_fixture("postgres_browser_appeals", Some("appeals")).await
+}
+
+#[tokio::test]
+async fn postgres_browser_typed_appeals() -> TestResult {
+    configured_staff_fixture("postgres_browser_typed_appeals", Some("typed appeals")).await
+}
+
+async fn browser_typed_appeals(
+    pool: &PgPool,
+    owner: Uuid,
+    foreign_cookie: &str,
+    csrf: &str,
+) -> TestResult {
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+
+    let origin = "https://staff.test";
+    let app = crate::appeals::with_browser_deadline(crate::appeals::panel_web::router(
+        pool.clone(),
+        origin,
+        true,
+    ));
+    let bearer = oteryn_identity::mfa::random_token()?;
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token,authorization_generation) VALUES($1,$2,now()+interval '1 hour',now()+interval '1 hour','test',$3,(SELECT native_security_generation FROM accounts WHERE id=$2))")
+        .bind(oteryn_identity::mfa::digest(&bearer)).bind(owner).bind(csrf).execute(pool).await?;
+    let owner_cookie = format!("__Host-oteryn_session={bearer}");
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO support_enforcement_decisions
+            (id,account_id,character_id,profile,revision,local_only,revoked,
+             effective_at_ms,expires_at_ms,policy_revision,reason_code,public_reason)
+         VALUES ($1,$2,$3,'MUTE',3,true,false,
+                 (extract(epoch FROM now()-interval '1 minute')*1000)::bigint,
+                 (extract(epoch FROM now()+interval '1 hour')*1000)::bigint,
+                 1,7,'Typed chat restriction')",
+    )
+    .bind(id)
+    .bind(owner)
+    .bind(Uuid::now_v7())
+    .execute(pool)
+    .await?;
+    sqlx::query("INSERT INTO support_appeal_workflows(sanction_id,owner_id,typed_enforcement) VALUES($1,$2,true)")
+        .bind(id).bind(owner).execute(pool).await?;
+
+    let index = "/en/support/appeals";
+    let path = format!("{index}/{id}");
+    let get = |uri: &str, cookie: &str| {
+        let request = Request::get(uri)
+            .header("cookie", cookie)
+            .body(Body::empty());
+        let app = app.clone();
+        async move { Ok::<_, Box<dyn std::error::Error + Send + Sync>>(app.oneshot(request?).await?) }
+    };
+    let list = get(index, &owner_cookie).await?;
+    assert_eq!(list.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(list.into_body(), 100000).await?.to_vec())?;
+    assert!(html.contains(&path), "typed decision missing from the list");
+    assert!(html.contains("Existing sanction"));
+    let list = get(index, foreign_cookie).await?;
+    let html = String::from_utf8(to_bytes(list.into_body(), 100000).await?.to_vec())?;
+    assert!(!html.contains(&path));
+    assert_eq!(
+        get(&path, foreign_cookie).await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    let detail = get(&path, &owner_cookie).await?;
+    assert_eq!(detail.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(detail.into_body(), 100000).await?.to_vec())?;
+    assert!(html.contains("Typed chat restriction"));
+    assert!(html.contains("name=\"sanction_version\" value=\"3\""));
+    assert!(html.contains("name=\"version\" value=\"1\""));
+
+    let post = |cookie: &str, form: String, source: u8| {
+        let request = Request::post(&path)
+            .header("host", "staff.test")
+            .header("cookie", cookie)
+            .header("origin", origin)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, source], 12345))))
+            .body(Body::from(form));
+        let app = app.clone();
+        async move {
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(app.oneshot(request?).await?.status())
+        }
+    };
+    let valid = format!("_csrf={csrf}&sanction_version=3&version=1&message=Please+review");
+    assert_eq!(
+        post(foreign_cookie, valid.clone(), 1).await?,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        post(
+            &owner_cookie,
+            "sanction_version=3&version=1&message=Please+review".into(),
+            2
+        )
+        .await?,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(
+            &owner_cookie,
+            format!("_csrf={csrf}&sanction_version=3&version=1&message=+++"),
+            3
+        )
+        .await?,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        post(
+            &owner_cookie,
+            format!("_csrf={csrf}&sanction_version=2&version=1&message=Please+review"),
+            4
+        )
+        .await?,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        post(&owner_cookie, valid.clone(), 5).await?,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(post(&owner_cookie, valid, 6).await?, StatusCode::CONFLICT);
+    let workflow: (String, String, i64, bool) = sqlx::query_as(
+        "SELECT status,message,version,typed_enforcement FROM support_appeal_workflows
+         WHERE sanction_id=$1 AND owner_id=$2",
+    )
+    .bind(id)
+    .bind(owner)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(
+        workflow,
+        ("requested".into(), "Please review".into(), 2, true)
+    );
+
+    sqlx::query("UPDATE support_enforcement_decisions SET revoked=true,revision=4 WHERE id=$1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    sqlx::query("UPDATE support_appeal_workflows SET status='rejected',outcome='Appeal reviewed',version=3 WHERE sanction_id=$1")
+        .bind(id).execute(pool).await?;
+    let detail = get(&path, &owner_cookie).await?;
+    assert_eq!(detail.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(detail.into_body(), 100000).await?.to_vec())?;
+    assert!(html.contains("Please review"));
+    assert!(!html.contains("Submit appeal"));
+    assert!(html.contains("Appeal reviewed"));
+    assert_eq!(
+        post(
+            &owner_cookie,
+            format!("_csrf={csrf}&sanction_version=4&version=3&message=Please+review"),
+            7
+        )
+        .await?,
+        StatusCode::CONFLICT
+    );
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE target=$1 AND actor=$2
+         AND action='support.enforcement_appeal_submitted'",
+    )
+    .bind(id.to_string())
+    .bind(owner)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(audit_count, 1);
+    Ok(())
 }
 
 async fn browser_appeals(
