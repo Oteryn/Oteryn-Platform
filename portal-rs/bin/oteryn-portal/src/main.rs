@@ -32,6 +32,25 @@ fn parse_role(arg: Option<&str>) -> Option<Role> {
     }
 }
 
+fn image_build_revision(revision: Option<&str>) -> Option<&str> {
+    revision.filter(|sha| {
+        sha.len() == 40
+            && sha
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+#[test]
+fn image_build_revision_requires_full_lowercase_sha() {
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    assert_eq!(image_build_revision(Some(sha)), Some(sha));
+    for invalid in [None, Some(&sha[..39]), Some(""), Some(&"G".repeat(40))] {
+        assert_eq!(image_build_revision(invalid), None);
+    }
+    assert_eq!(image_build_revision(Some(&sha.to_uppercase())), None);
+}
+
 #[cfg(test)]
 #[test]
 fn legal_install_requires_an_explicit_disposable_profile() {
@@ -46,6 +65,18 @@ fn legal_install_requires_an_explicit_disposable_profile() {
 #[tokio::main]
 async fn main() -> ExitCode {
     let arg = std::env::args().nth(1);
+    if arg.as_deref() == Some("build-revision") {
+        return match image_build_revision(option_env!("OTERYN_BUILD_COMMIT")) {
+            Some(sha) => {
+                println!("{sha}");
+                ExitCode::SUCCESS
+            }
+            None => {
+                eprintln!("No valid build revision was compiled into this portal.");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if arg.as_deref() == Some("check-readiness") {
         let args: Vec<_> = std::env::args().skip(2).collect();
         return match readiness::command(&args).await {

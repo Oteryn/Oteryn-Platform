@@ -1024,6 +1024,12 @@ The sample feed refreshes short-lived read-model watermarks while staging is up.
 World registry status remains unknown without a Game server.
 
 Deploy-only runs build the serving image and finish once staging is ready.
+For qualification, the installed launcher builds the browser image and checks
+that its Playwright config reports clean ledger provenance for the selected SHA
+before it replaces the serving stack. A candidate that only reads Git metadata
+cannot qualify in this image, which ships no Git checkout. Deploy-only can still
+serve that candidate. Candidates with the compiled revision command can also
+qualify with earlier installed Dockerfiles that lack the ledger revision file.
 Qualification releases the deployment lock after readiness and uses its own
 lock and Compose project so another branch can reach staging while tests run.
 The qualification summary stays in the run directory for its SHA.

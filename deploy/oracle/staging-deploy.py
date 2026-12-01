@@ -29,6 +29,7 @@ PROJECT = 'oteryn-staging'
 REPO = 'https://github.com/Oteryn/Oteryn-Platform.git'
 REVISION = 'org.opencontainers.image.revision'
 PLAYWRIGHT_VERSION = '1.58.2'
+STAGING_PORTAL = '/usr/local/bin/staging-portal'
 SHA_RE = re.compile(r'[0-9a-f]{40}')
 DEPLOY_ONLY = '--deploy-only'
 SPEC_RE = re.compile(r'specs/[A-Za-z0-9_-][A-Za-z0-9._/-]{0,199}\.spec\.mjs')
@@ -343,6 +344,31 @@ def build(directory, sha, target):
              '--cpus', '0.3', '--memory', '512m', image, 'check-image'], timeout=120)
 
 
+def browser_preflight(sha):
+    # Import the same base config Playwright uses, inside the verified browser image.
+    probe = """
+const { default: config } = await import('./playwright.config.mjs');
+const { validateCapture } = await import('./ledger/capture.mjs');
+const capture = validateCapture(config.metadata?.ledger);
+process.exitCode = capture.revision === process.argv[1] ? 0 : 1;
+"""
+    name = f'{PROJECT}-qualification_browser_preflight'
+    try:
+        result = run(['docker', 'run', '--rm', '--name', name, '--pull=never',
+                      '--network', 'none', '--read-only', '--user', '10001:10001',
+                      '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true',
+                      '--cpus', '0.3', '--memory', '512m', '--pids-limit', '64',
+                      '--tmpfs', '/tmp:size=16m,uid=10001,gid=10001,mode=0700',
+                      '--env', 'HOME=/tmp', '--env', f'PORTAL_E2E_BINARY={STAGING_PORTAL}',
+                      image_tag(sha, 'browser'), '--input-type=module', '-e', probe, sha],
+                     check=False, timeout=60)
+    except subprocess.TimeoutExpired:
+        run(['docker', 'container', 'rm', '--force', name], check=False)
+        raise Refusal('staging browser provenance check timed out') from None
+    if result.returncode:
+        raise Refusal('staging browser image cannot provide ledger provenance for the selected SHA')
+
+
 def write(path, content):
     with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as stream:
         stream.write(content)
@@ -506,7 +532,7 @@ def configure(directory, sha):
     })
     env_file(directory, 'browser.env', {
         'PORTAL_E2E_ADMIN_DATABASE_URL': f'postgres://portal:{browser_password}@127.0.0.1:5432/postgres',
-        'PORTAL_E2E_BINARY': '/usr/local/bin/staging-portal',
+        'PORTAL_E2E_BINARY': STAGING_PORTAL,
         'PORTAL_E2E_SCRATCH': '/tmp/portal-e2e',
     })
     env_file(directory, 'pg-tests.env', {
@@ -919,9 +945,6 @@ def progress(directory, sha, phase):
 
 
 def run_qualification(directory, checkout, sha, spec, crates, password, sensitive, summary):
-    build_context(checkout, pg=bool(crates))
-    progress(directory, sha, 'building browser')
-    build(checkout, sha, 'browser')
     progress(directory, sha, 'running Playwright')
     with qualification_database(directory):
         browser_ok, lines = playwright(directory, spec, sensitive)
@@ -953,6 +976,12 @@ def deploy(directory, sha, spec, crates, lock):
         production_idle()
         progress(directory, sha, 'building runtime')
         build(checkout, sha, 'runtime')
+        if spec != DEPLOY_ONLY:
+            build_context(checkout, pg=bool(crates))
+            progress(directory, sha, 'building browser')
+            build(checkout, sha, 'browser')
+            progress(directory, sha, 'checking browser provenance')
+            browser_preflight(sha)
         progress(directory, sha, 'starting fresh staging stack')
         qualify(sha)
         production_idle()

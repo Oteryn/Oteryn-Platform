@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
 const cwd = new URL('.', import.meta.url);
+const stagingPortal = '/usr/local/bin/staging-portal';
 const git = (...args) => execFileSync('git', args, {cwd, encoding: 'utf8'}).trim();
 const mutations = new URL('../mutation/forms.json', cwd);
 const routeLocale = route => route.replaceAll('{locale}', '{lang}');
@@ -35,16 +36,21 @@ export function inventoryDigest() {
 }
 
 function sourceProvenance() {
-  // Staging copies this file from the verified build into the read-only image.
   let revision;
   try {
     revision = readFileSync('/app/ledger-revision', 'utf8');
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
-    return {
-      revision: git('rev-parse', 'HEAD'),
-      clean: git('status', '--porcelain', '--untracked-files=normal') === '',
-    };
+    if (process.env.PORTAL_E2E_BINARY !== stagingPortal) {
+      return {
+        revision: git('rev-parse', 'HEAD'),
+        clean: git('status', '--porcelain', '--untracked-files=normal') === '',
+      };
+    }
+    // Older staging images still ship the portal built with the verified SHA.
+    revision = execFileSync(stagingPortal, ['build-revision'], {
+      encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'],
+    }).replace(/\n$/, '');
   }
   if (revision.length !== 40 || !/^[a-f0-9]{40}$/.test(revision)) {
     throw new Error('Invalid staging ledger revision.');

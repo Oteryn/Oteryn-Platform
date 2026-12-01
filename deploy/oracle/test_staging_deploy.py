@@ -709,7 +709,8 @@ class StagingDeploy(unittest.TestCase):
         checkout = self.root / 'src' / SHA
         with patch.multiple(staging, qualify=DEFAULT, production_idle=DEFAULT, source=DEFAULT,
                             build_context=DEFAULT, require_capacity=DEFAULT, build=DEFAULT,
-                            replace_stack=DEFAULT, playwright=DEFAULT, pg_tests=DEFAULT) as methods, \
+                            browser_preflight=DEFAULT, replace_stack=DEFAULT, playwright=DEFAULT,
+                            pg_tests=DEFAULT) as methods, \
                 patch.object(staging, 'git', return_value='sample SQL'):
             sequence = Mock()
             for name, method in methods.items():
@@ -730,11 +731,75 @@ class StagingDeploy(unittest.TestCase):
             self.assertEqual(db.call_args_list, [call(directory), call(directory)])
         self.assertEqual([item[0] for item in sequence.mock_calls], [
             'qualify', 'source', 'build_context', 'require_capacity', 'production_idle',
-            'build', 'qualify', 'production_idle', 'replace_stack', 'build_context',
-            'build', 'playwright', 'build', 'pg_tests',
+            'build', 'build_context', 'build', 'browser_preflight', 'qualify',
+            'production_idle', 'replace_stack', 'playwright', 'build', 'pg_tests',
         ])
         self.assertEqual((directory / 'summary.txt').read_text(), 'Playwright failed\nPG oteryn-db PASS\n')
         self.assertEqual(json.loads((directory / 'status.json').read_text())['phase'], 'failed')
+
+    def test_browser_provenance_preflight_refuses_before_replacement_and_can_retry(self):
+        staging = self.staging
+        parent = self.root / 'run'
+        directory = parent / SHA
+        directory.mkdir(parents=True)
+        staging.write(parent / 'current', 'b' * 40 + '\n')
+        checkout = self.root / 'src' / SHA
+        browser = staging.image_tag(SHA, 'browser')
+        probe_exit = 1
+
+        def command(args, **kwargs):
+            if args[:2] == ['docker', 'build']:
+                return
+            if args[:3] == ['docker', 'image', 'inspect']:
+                return json.dumps([{'Architecture': 'arm64',
+                                    'Config': {'Labels': {staging.REVISION: SHA}}}])
+            if args[-1] == 'check-image':
+                return
+            self.assertEqual(args[:2], ['docker', 'run'])
+            self.assertEqual(args[-1], SHA)
+            self.assertEqual(args[args.index('--input-type=module') - 1], browser)
+            self.assertIn('--read-only', args)
+            self.assertEqual(args[args.index('--network') + 1], 'none')
+            self.assertIn('PORTAL_E2E_BINARY=/usr/local/bin/staging-portal', args)
+            self.assertNotIn('--mount', args)
+            self.assertNotIn('--volume', args)
+            self.assertFalse(kwargs['check'])
+            return subprocess.CompletedProcess(args, probe_exit)
+
+        def replace(directory, sha, *args):
+            self.assertIn('checking browser provenance', (directory / 'progress.log').read_text())
+            staging.write(parent / 'current', sha + '\n')
+
+        with patch.multiple(staging, qualify=DEFAULT, production_idle=DEFAULT,
+                            build_context=DEFAULT, require_capacity=DEFAULT), \
+                patch.object(staging, 'source', return_value=checkout), \
+                patch.object(staging, 'git', return_value='sample SQL'), \
+                patch.object(staging, 'configure', return_value=('smtp', 'test', {}, [])), \
+                patch.object(staging, 'run', side_effect=command), \
+                patch.object(staging, 'replace_stack', side_effect=replace) as replace_stack, \
+                patch.object(staging, 'qualification_database', side_effect=lambda _: nullcontext()), \
+                patch.object(staging, 'playwright', return_value=(True, ['Playwright passed'])) as playwright:
+            with staging.qualification_lock(), staging.deploy_lock() as lock:
+                self.assertFalse(staging.deploy(directory, SHA, '', [], lock))
+            replace_stack.assert_not_called()
+            playwright.assert_not_called()
+            self.assertEqual(staging.pointer('current'), 'b' * 40)
+            with patch.object(staging, 'ready', return_value=True), patch('sys.stdout', new=io.StringIO()) as out:
+                self.assertEqual(staging.observe('status', SHA), 1)
+                self.assertIn('browser image cannot provide ledger provenance', out.getvalue())
+                self.assertIn('"phase": "failed"', out.getvalue())
+
+            probe_exit = 0
+            with staging.qualification_lock(), staging.deploy_lock() as lock:
+                self.assertTrue(staging.deploy(directory, SHA, '', [], lock))
+            replace_stack.assert_called_once()
+            playwright.assert_called_once()
+            self.assertEqual(staging.pointer('current'), SHA)
+            self.assertIsNone(staging.pointer('qualifying'))
+            with patch.object(staging, 'ready', return_value=True), patch('sys.stdout', new=io.StringIO()) as out:
+                self.assertEqual(staging.observe('status', SHA), 0)
+                self.assertIn('"phase": "passed"', out.getvalue())
+                self.assertIn('Playwright passed', out.getvalue())
 
     def test_deploy_only_skips_test_suites(self):
         staging = self.staging
