@@ -276,6 +276,7 @@ struct Confirmation {
     csrf: String,
     role: String,
     staff_login: String,
+    registration_available: bool,
 }
 impl Confirmation {
     fn label(&self, key: &str) -> String {
@@ -326,6 +327,7 @@ fn confirmation(lang: &str) -> Result<Confirmation, StatusCode> {
         csrf: String::new(),
         role: String::new(),
         staff_login: String::new(),
+        registration_available: false,
     })
 }
 
@@ -336,6 +338,7 @@ async fn confirm(
     source: ClientSource,
     Path(lang): Path<String>,
     Query(link): Query<Link>,
+    signup: Option<Extension<oteryn_web::register::SignupAvailable>>,
 ) -> Result<Response, StatusCode> {
     let mut page = confirmation(&lang)?;
     if !staff::valid_token(&link.token) {
@@ -343,6 +346,7 @@ async fn confirm(
     }
     let Some(account) = session.account_id().await else {
         page.message = "invite-sign-in";
+        page.registration_available = signup.is_some_and(|Extension(signup)| signup.0);
         return Ok(page.response(StatusCode::OK));
     };
     if let Err(denial) = check_link(&limiter, source, &link.token).await {
@@ -371,6 +375,7 @@ async fn accept(
     Extension(limiter): Extension<RateLimiter>,
     source: ClientSource,
     Path(lang): Path<String>,
+    signup: Option<Extension<oteryn_web::register::SignupAvailable>>,
     Form(link): Form<Link>,
 ) -> Result<Response, StatusCode> {
     let mut page = confirmation(&lang)?;
@@ -378,6 +383,7 @@ async fn accept(
         (session.account_id().await, session.identity_hash().await)
     else {
         page.message = "invite-sign-in";
+        page.registration_available = signup.is_some_and(|Extension(signup)| signup.0);
         return Ok(page.response(StatusCode::UNAUTHORIZED));
     };
     if !staff::valid_token(&link.token) {

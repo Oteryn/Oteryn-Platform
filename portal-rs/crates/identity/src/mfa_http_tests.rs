@@ -11,6 +11,7 @@ fn challenge_links_localized_retry_guidance_to_the_code_field() -> Result<(), as
             lang: language.code(),
             language,
             staff: false,
+            registration_available: false,
             csrf: String::new(),
             mode: "challenge",
             failed: true,
