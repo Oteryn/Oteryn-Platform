@@ -29,11 +29,26 @@ async fn postgres_permanent_sanction_expiry_conflict() -> TestResult {
     .await
 }
 
+#[tokio::test]
+async fn postgres_staff_panel_without_support_mail() -> TestResult {
+    configured_staff_fixture("postgres_staff_panel_without_support_mail", Some("no-mail")).await
+}
+
+#[tokio::test]
+async fn postgres_staff_ticket_routes_notify_suspended_owners() -> TestResult {
+    configured_staff_fixture(
+        "postgres_staff_ticket_routes_notify_suspended_owners",
+        Some("suspended"),
+    )
+    .await
+}
+
 async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> TestResult {
     // Exercise the configured production composition with an isolated, explicit
     // fixture environment; never mutate process-global environment in the suite.
     if std::env::var("OTERYN_LK_STAFF_SUPPORT_FIXTURE").as_deref() != Ok("1") {
-        let status = std::process::Command::new(std::env::current_exe()?)
+        let mut child = std::process::Command::new(std::env::current_exe()?);
+        child
             .args([
                 "--exact",
                 &format!("tickets::staff_tests::{test_name}"),
@@ -50,7 +65,18 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
                 "OTERYN_NOTIFY_UNSUBSCRIBE_URL",
                 "https://portal.example.test/unsubscribe",
             )
-            .status()?;
+            .env("OTERYN_PUBLIC_ORIGIN", "https://portal.test");
+        if scenario == Some("no-mail") {
+            for key in [
+                "OTERYN_SUPPORT_TICKETS",
+                "OTERYN_REPORTS_ENABLED",
+                "OTERYN_NOTIFY_UNSUBSCRIBE_KEY",
+                "OTERYN_NOTIFY_UNSUBSCRIBE_URL",
+            ] {
+                child.env_remove(key);
+            }
+        }
+        let status = child.status()?;
         assert!(
             status.success(),
             "configured staff support fixture failed: {status}"
@@ -103,6 +129,19 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
     let sanction: Uuid = sqlx::query_scalar("INSERT INTO sanctions(account_id,category,status,public_reason,effective_at,expires_at,created_by) VALUES($1,'warning','active','Existing sanction',to_timestamp(1794000000),to_timestamp(1894000000),$2) RETURNING id").bind(owner).bind(staff).fetch_one(&pool).await?;
     sqlx::query("INSERT INTO support_appeal_workflows(sanction_id,owner_id,status,message) VALUES($1,$2,'requested','Please review')").bind(sanction).bind(owner).execute(&pool).await?;
     sqlx::query("INSERT INTO account_notification_prefs(account_id,category,email_enabled,portal_enabled) VALUES($1,'support',true,true)").bind(owner).execute(&pool).await?;
+    if matches!(scenario, Some("no-mail" | "suspended")) {
+        let result = if scenario == Some("no-mail") {
+            assert_staff_without_mail(&pool, (&cookie, &csrf), (owner, ticket, report, sanction))
+                .await
+        } else {
+            assert_suspended_ticket_notifications(&pool, (&cookie, &csrf), (owner, ticket)).await
+        };
+        pool.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&root)
+            .await?;
+        return result;
+    }
     let host = "staff.test".to_owned();
     let lookup = |key: &str| match key {
         "OTERYN_SUPPORT_TICKETS" | "OTERYN_REPORTS_ENABLED" | "OTERYN_ADMIN_PANEL" => {
@@ -843,5 +882,203 @@ async fn postgres_ticket_preparation_and_player_note_share_account_order() -> Te
         "postgres_ticket_preparation_and_player_note_share_account_order duration={:?}",
         started.elapsed()
     );
+    Ok(())
+}
+
+async fn assert_staff_without_mail(
+    pool: &PgPool,
+    (cookie, csrf): (&str, &str),
+    (owner, ticket, report, sanction): (Uuid, Uuid, Uuid, Uuid),
+) -> TestResult {
+    let http = |error: Box<dyn std::error::Error>| error.to_string();
+    let app = oteryn_admin::web::configured_router(pool.clone())
+        .map_err(http)?
+        .merge(configured_staff_router(pool.clone()).map_err(http)?)
+        .merge(configured_router(pool.clone()).map_err(http)?);
+    // Opening player reports does not enable the staff notification path.
+    let player_reports = configured_staff_router_from(pool.clone(), &|key| match key {
+        "OTERYN_REPORTS_ENABLED" => Some("true".into()),
+        _ => None,
+    })
+    .map_err(http)?;
+    let disabled_staff = player_reports
+        .oneshot(
+            Request::get(format!("/admin/moderation/reports/{report}"))
+                .header("host", "staff.test")
+                .header("cookie", cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(disabled_staff.status(), StatusCode::NOT_FOUND);
+
+    for enabled in ["OTERYN_SUPPORT_TICKETS", "OTERYN_REPORTS_ENABLED"] {
+        let missing = configured_staff_router_from(pool.clone(), &|key| match key {
+            "OTERYN_ADMIN_PANEL" => Some("true".into()),
+            "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+            _ if key == enabled => Some("true".into()),
+            _ => None,
+        });
+        assert!(missing.is_err());
+    }
+    let host = "staff.test";
+    for (path, expected) in [
+        ("/admin".to_owned(), StatusCode::OK),
+        (
+            format!("/admin/support/tickets/{ticket}"),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            format!("/pl/admin/support/tickets/{ticket}"),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            format!("/en/admin/support/tickets/{ticket}"),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            format!("/admin/moderation/reports/{report}"),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            format!("/admin/moderation/enforcement/{sanction}"),
+            StatusCode::OK,
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(&path)
+                    .header("host", host)
+                    .header("cookie", cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), expected, "{path}");
+        if path == "/admin" {
+            let html = String::from_utf8(to_bytes(response.into_body(), 200000).await?.to_vec())?;
+            assert!(!html.contains(r#"href="/admin/support/tickets""#));
+        }
+    }
+    assert_eq!(
+        staff_post(
+            app,
+            host,
+            cookie,
+            csrf,
+            "moderation/enforcement",
+            sanction,
+            "lock_version=1&action=appeal&appeal_status=rejected&appeal_outcome=Reviewed"
+        )
+        .await?,
+        StatusCode::SEE_OTHER
+    );
+    let durable: (String, i64, i64) = sqlx::query_as(
+        "SELECT status, (SELECT count(*) FROM notifications WHERE account_id=$2),
+                        (SELECT count(*) FROM email_outbox WHERE account_id=$2)
+         FROM support_appeal_workflows WHERE sanction_id=$1",
+    )
+    .bind(sanction)
+    .bind(owner)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(durable, ("rejected".into(), 1, 0));
+    Ok(())
+}
+
+async fn assert_suspended_ticket_notifications(
+    pool: &PgPool,
+    (cookie, csrf): (&str, &str),
+    (owner, ticket): (Uuid, Uuid),
+) -> TestResult {
+    use axum::extract::ConnectInfo;
+
+    let app = configured_staff_router(pool.clone())
+        .map_err(|error| error.to_string())?
+        .merge(configured_router(pool.clone()).map_err(|error| error.to_string())?);
+    sqlx::query("UPDATE accounts SET status='suspended' WHERE id=$1")
+        .bind(owner)
+        .execute(pool)
+        .await?;
+    let host = "staff.test";
+    let mut version = 1_i64;
+    for lang in ["pl", "en"] {
+        sqlx::query("UPDATE accounts SET locale=$2 WHERE id=$1")
+            .bind(owner)
+            .bind(lang)
+            .execute(pool)
+            .await?;
+        for (action, localized, queue) in [
+            (
+                "reply",
+                "body=Visible+reply",
+                "action=reply&body=Queue+reply",
+            ),
+            (
+                "status",
+                "status=open",
+                "action=ticket_status&status=waiting_staff",
+            ),
+        ] {
+            let path = format!("/{lang}/admin/support/tickets/{ticket}/{action}");
+            let request = |token: &str| {
+                Request::post(&path)
+                    .header("host", host)
+                    .header("cookie", cookie)
+                    .header("origin", "https://staff.test")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .extension(ConnectInfo(std::net::SocketAddr::from((
+                        [127, 0, 0, 1],
+                        3210,
+                    ))))
+                    .body(Body::from(format!(
+                        "_csrf={token}&lock_version={version}&{localized}"
+                    )))
+            };
+            assert_eq!(
+                app.clone().oneshot(request("invalid")?).await?.status(),
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                app.clone().oneshot(request(csrf)?).await?.status(),
+                StatusCode::FOUND
+            );
+            assert_eq!(
+                app.clone().oneshot(request(csrf)?).await?.status(),
+                StatusCode::CONFLICT
+            );
+            version += 1;
+            assert_eq!(
+                staff_post(
+                    app.clone(),
+                    host,
+                    cookie,
+                    csrf,
+                    "support/tickets",
+                    ticket,
+                    &format!("lock_version={version}&{queue}")
+                )
+                .await?,
+                StatusCode::SEE_OTHER
+            );
+            version += 1;
+        }
+        let link = format!("/{lang}/support/tickets/{ticket}");
+        for (prefix, count) in [
+            (text::text(lang, "notification-reply"), 2_i64),
+            (text::text(lang, "notification-status"), 2_i64),
+        ] {
+            let pattern = format!("%{prefix} {link}%");
+            let notices: (i64, i64) = sqlx::query_as(
+                "SELECT (SELECT count(*) FROM notifications WHERE account_id=$1 AND body LIKE $2),
+                        (SELECT count(*) FROM email_outbox WHERE account_id=$1 AND text_body LIKE $2)",
+            ).bind(owner).bind(pattern).fetch_one(pool).await?;
+            assert_eq!(notices, (count, count));
+        }
+    }
+    let durable: (i64, String, i64) = sqlx::query_as(
+        "SELECT lock_version,status,(SELECT count(*) FROM ticket_messages WHERE ticket_id=$1 AND NOT internal)
+         FROM tickets WHERE id=$1",
+    ).bind(ticket).fetch_one(pool).await?;
+    assert_eq!(durable, (version, "waiting_staff".into(), 4));
     Ok(())
 }

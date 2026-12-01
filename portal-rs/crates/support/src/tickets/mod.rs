@@ -4,7 +4,7 @@ use oteryn_admin::{
     rbac::{self, Authorizer, CheckContext, Permission},
     web::PortalIdentity,
 };
-use oteryn_notify::{EmailTemplate, Notifications};
+use oteryn_notify::Notifications;
 use sqlx::{PgPool, Postgres, Transaction};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -367,36 +367,27 @@ impl Tickets {
             audit::append(tx,audit::Entry {context:audit::AuditContext {actor:Some(actor),request_id:Uuid::now_v7()},action:match change { Change::Reply {internal:true,..}=>"support.ticket_internal_note_added",Change::Reply {..}=>"support.ticket_replied",Change::Status(_)=>"support.ticket_status_changed"},target:&id.to_string(),before:serde_json::json!({"status":before,"lock_version":version}),after:serde_json::json!({"status":ticket.status,"lock_version":ticket.lock_version})}).await.map_err(|_|Error::Denied)?;
         }
         if notify {
-            let owner_locale =
-                oteryn_identity::accounts::Accounts::find_by_id_in(tx, ticket.account_id)
-                    .await?
-                    .ok_or(Error::Denied)?
-                    .locale;
-            let body = format!(
-                "{} /{}/support/tickets/{}",
-                text::text(
-                    &owner_locale,
-                    if reply {
-                        "notification-reply"
-                    } else {
-                        "notification-status"
-                    }
-                ),
-                owner_locale,
-                id
-            );
-            if audit_staff {
-                self.notifications
-                    .enqueue(tx, ticket.account_id, &EmailTemplate::Support { body })
-                    .await
-                    .map_err(|_| Error::Notification)?;
-            } else {
-                // Queue mutations use the locked account snapshot, so a caller
-                // holding the sole pool connection never re-enters the pool.
-                staff::notify(tx, &self.notifications, ticket.account_id, |_| body)
-                    .await
-                    .map_err(|_| Error::Notification)?;
-            }
+            staff::notify(tx, Some(&self.notifications), ticket.account_id, |locale| {
+                let locale = match locale {
+                    oteryn_notify::Locale::Pl => "pl",
+                    oteryn_notify::Locale::En => "en",
+                };
+                format!(
+                    "{} /{}/support/tickets/{}",
+                    text::text(
+                        locale,
+                        if reply {
+                            "notification-reply"
+                        } else {
+                            "notification-status"
+                        }
+                    ),
+                    locale,
+                    id
+                )
+            })
+            .await
+            .map_err(|_| Error::Notification)?;
         }
         Ok((ticket, before))
     }

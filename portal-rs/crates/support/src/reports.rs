@@ -359,7 +359,7 @@ impl Reports {
         actor: Uuid,
         binding: (Uuid, i64),
         command: &oteryn_admin::support::Command,
-        notifications: &oteryn_notify::Notifications,
+        notifications: Option<&oteryn_notify::Notifications>,
     ) -> Result<(serde_json::Value, serde_json::Value), oteryn_admin::support::Error> {
         use oteryn_admin::support::{Command, Error as StaffError};
         let Command::Moderate {

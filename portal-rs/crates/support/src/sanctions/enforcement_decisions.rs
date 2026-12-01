@@ -9,6 +9,7 @@ use crate::appeals::{Action, Appeals, Status};
 use oteryn_admin::{
     audit::{self, AuditContext, Entry},
     rbac::{self, Authorizer, CheckContext, Permission},
+    support::Command as StaffCommand,
 };
 use serde_json::{Value, json};
 use sqlx::{Postgres, Transaction};
@@ -314,6 +315,9 @@ impl Service {
         };
         let enabled = self.enforcement_profiles.enabled(profile);
         let prior = state.command_revision;
+        if !enabled && prior.is_some() && intent == Some(Intent::Revoke) {
+            return Err(Error::Unavailable);
+        }
         let dispatch =
             intent.filter(|intent| enabled && (*intent == Intent::Apply || prior.is_some()));
         if intent.is_some() {
@@ -399,39 +403,90 @@ impl Service {
         if state.account_id != owner {
             return Err(Error::NotFound);
         }
-        change_appeal(&mut tx, &state, version, Action::Submit(message)).await?;
+        let (_, workflow) = lock_appeal(&mut tx, &state, version).await?;
+        apply_appeal(&mut tx, &state, workflow, Action::Submit(message)).await?;
         tx.commit().await?;
         Ok(())
     }
 
-    pub(crate) async fn staff_apply_enforcement_appeal(
+    pub(crate) async fn staff_apply_typed_enforcement(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         context: CheckContext,
-        binding: (Uuid, i64),
-        appeal_status: &str,
-        outcome: &str,
+        (id, version): (Uuid, i64),
+        command: &StaffCommand,
     ) -> Result<Option<(Uuid, Value, Value)>, Error> {
-        let (id, version) = binding;
         let Some(owner) = enforcement_owner(tx, id).await? else {
             return Ok(None);
-        };
-        let status = match appeal_status {
-            "reviewing" => Status::Reviewing,
-            "accepted" => Status::Accepted,
-            "rejected" => Status::Rejected,
-            _ => return Err(Error::InvalidInput),
         };
         let request_id = Uuid::now_v7();
         self.authorize_enforcement(tx, context, request_id, owner)
             .await?;
         let mut state = Decision::lock(tx, id).await?;
-        let appeal = change_appeal(tx, &state, version, Action::Decide { status, outcome }).await?;
+        let (old_status, workflow) = lock_appeal(tx, &state, version).await?;
         let before = state.audit();
-        let revoke = status == Status::Accepted && !state.revoked;
-        if revoke {
-            state.revoked = true;
-        }
+        let (appeal_status, appeal_version, revoke) = match command {
+            StaffCommand::Appeal {
+                appeal_status,
+                appeal_outcome,
+            } => {
+                let status = match appeal_status.as_str() {
+                    "reviewing" => Status::Reviewing,
+                    "accepted" => Status::Accepted,
+                    "rejected" => Status::Rejected,
+                    _ => return Err(Error::InvalidInput),
+                };
+                let appeal = apply_appeal(
+                    tx,
+                    &state,
+                    workflow,
+                    Action::Decide {
+                        status,
+                        outcome: appeal_outcome,
+                    },
+                )
+                .await?;
+                (
+                    appeal_status.as_str(),
+                    appeal.version,
+                    status == Status::Accepted && !state.revoked,
+                )
+            }
+            StaffCommand::Sanction {
+                create: false,
+                status,
+                target,
+                category,
+                public_reason,
+                moderator_notes,
+                effective_at,
+                expires_at,
+            } if status == "revoked" && !state.revoked => {
+                // Match the terms prefilled by the staff record.
+                let title = format!(
+                    "{} · {}{}",
+                    state.profile,
+                    state.public_reason,
+                    if state.local_only {
+                        " (Not enforced in game)"
+                    } else {
+                        ""
+                    }
+                );
+                if *target != owner
+                    || category != "restriction"
+                    || public_reason.trim() != title
+                    || !moderator_notes.trim().is_empty()
+                    || *effective_at != state.effective_at_ms / 1000
+                    || *expires_at != Some(state.expires_at_ms / 1000)
+                {
+                    return Err(Error::InvalidInput);
+                }
+                (old_status.as_str(), workflow, true)
+            }
+            _ => return Err(Error::Conflict),
+        };
+        state.revoked |= revoke;
         let decided_at_ms = decision_time(tx).await?;
         self.record_enforcement(
             tx,
@@ -445,7 +500,7 @@ impl Service {
             decided_at_ms,
         )
         .await?;
-        let version = staff_version(state.revision, appeal.version)?;
+        let version = staff_version(state.revision, appeal_version)?;
         let after = json!({
             "decision": state.audit(), "appeal_status": appeal_status, "lock_version": version
         });
@@ -529,14 +584,13 @@ fn staff_version(revision: i64, workflow: i64) -> Result<i64, Error> {
         .ok_or(Error::RevisionExhausted)
 }
 
-async fn change_appeal(
+async fn lock_appeal(
     tx: &mut Transaction<'_, Postgres>,
     state: &Decision,
     version: i64,
-    action: Action<'_>,
-) -> Result<crate::appeals::History, Error> {
-    let workflow: i64 = sqlx::query_scalar(
-        "SELECT version FROM support_appeal_workflows
+) -> Result<(String, i64), Error> {
+    let (status, workflow) = sqlx::query_as(
+        "SELECT status, version FROM support_appeal_workflows
          WHERE sanction_id=$1 AND owner_id=$2 AND typed_enforcement FOR UPDATE",
     )
     .bind(state.id)
@@ -546,6 +600,15 @@ async fn change_appeal(
     if version != staff_version(state.revision, workflow)? {
         return Err(Error::Conflict);
     }
+    Ok((status, workflow))
+}
+
+async fn apply_appeal(
+    tx: &mut Transaction<'_, Postgres>,
+    state: &Decision,
+    workflow: i64,
+    action: Action<'_>,
+) -> Result<crate::appeals::History, Error> {
     Appeals { enabled: true }
         .change(tx, state.account_id, state.id, workflow, action)
         .await

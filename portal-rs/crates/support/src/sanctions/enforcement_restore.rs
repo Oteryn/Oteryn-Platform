@@ -25,27 +25,28 @@ pub async fn reopen_in_tx(
     restored: u64,
     generation: u64,
 ) -> Result<i64, Error> {
-    let restored = i64::try_from(restored).map_err(|_| Error::Invalid)?;
-    let generation = i64::try_from(generation).map_err(|_| Error::Invalid)?;
     if restored == 0 || generation <= restored {
         return Err(Error::Invalid);
     }
     lock_restore(tx, true).await?;
-    if let Some(prior) = sqlx::query_as::<_, (i64, i64)>(
-        "SELECT restored_generation, new_generation FROM support_enforcement_restore_events
+    let restored = restored.to_string();
+    let generation_key = format!("{generation:020}");
+    let generation = generation.to_string();
+    if let Some(prior) = sqlx::query_as::<_, (String, String)>(
+        "SELECT restored_generation::text, new_generation::text FROM support_enforcement_restore_events
          WHERE restore_event_id=$1",
     )
     .bind(event)
     .fetch_optional(&mut **tx)
     .await?
     {
-        if prior != (restored, generation) {
+        if prior.0 != restored || prior.1 != generation {
             return Err(Error::Conflict);
         }
         return Ok(sqlx::query_scalar(
-            "SELECT count(*) FROM support_enforcement_reopens WHERE new_generation=$1",
+            "SELECT count(*) FROM support_enforcement_reopens WHERE new_generation=$1::text::numeric",
         )
-        .bind(generation)
+        .bind(&generation)
         .fetch_one(&mut **tx)
         .await?);
     }
@@ -53,7 +54,7 @@ pub async fn reopen_in_tx(
     let registered = sqlx::query(
         "INSERT INTO support_enforcement_restore_events
              (restore_event_id, restored_generation, new_generation)
-         SELECT restore_event_id, $2, $3 FROM character_restore_notices
+         SELECT restore_event_id, $2::text::numeric, $3::text::numeric FROM character_restore_notices
          WHERE restore_event_id=$1 AND new_recovery_generation=$4
            AND acknowledged_at IS NULL
            AND NOT EXISTS (
@@ -62,9 +63,9 @@ pub async fn reopen_in_tx(
          ON CONFLICT DO NOTHING",
     )
     .bind(event)
-    .bind(restored)
-    .bind(generation)
-    .bind(format!("{generation:020}"))
+    .bind(&restored)
+    .bind(&generation)
+    .bind(generation_key)
     .execute(&mut **tx)
     .await?;
     if registered.rows_affected() != 1 {
@@ -76,9 +77,9 @@ pub async fn reopen_in_tx(
     // reopens forward even when Game has not sent a replacement.
     let reopened = sqlx::query(
         "INSERT INTO support_enforcement_reopens (operation_id, new_generation)
-         SELECT affected.operation_id, $1 FROM (
+         SELECT affected.operation_id, $1::text::numeric FROM (
              SELECT candidate.operation_id FROM support_enforcement_current_results candidate
-             WHERE candidate.recovery_generation >= $2 AND NOT EXISTS (
+             WHERE candidate.recovery_generation >= $2::text::numeric AND NOT EXISTS (
                  SELECT 1 FROM support_enforcement_current_results later
                  WHERE later.operation_id=candidate.operation_id
                    AND later.receipt_revision > candidate.receipt_revision
@@ -92,8 +93,8 @@ pub async fn reopen_in_tx(
              )
          ) affected",
     )
-    .bind(generation)
-    .bind(restored)
+    .bind(&generation)
+    .bind(&restored)
     .execute(&mut **tx)
     .await?;
     // Original evidence retains the exact restore event which superseded it,
@@ -101,14 +102,14 @@ pub async fn reopen_in_tx(
     sqlx::query(
         "UPDATE support_enforcement_results r SET superseded_by_restore_event_id=$1
          WHERE r.superseded_by_restore_event_id IS NULL
-           AND (r.recovery_generation >= $2 OR EXISTS (
+           AND (r.recovery_generation >= $2::text::numeric OR EXISTS (
                SELECT 1 FROM support_enforcement_reopens o
-               WHERE o.operation_id=r.operation_id AND o.new_generation=$3
+               WHERE o.operation_id=r.operation_id AND o.new_generation=$3::text::numeric
            ))",
     )
     .bind(event)
-    .bind(restored)
-    .bind(generation)
+    .bind(&restored)
+    .bind(&generation)
     .execute(&mut **tx)
     .await?;
     i64::try_from(reopened.rows_affected()).map_err(|_| Error::Encoding)

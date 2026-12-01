@@ -225,10 +225,10 @@ The body is canonical (§1.4), at most 1024 bytes. Members in wire order:
 | 10 | `effective_until_ms` | `ms` or `null` | the authoritative end when `stream_state` is `PENDING` or `ACTIVE`; `null` otherwise |
 | 11 | `runtime_effect` | string | `ONLINE_APPLIED` (a live session of the character reached the profile's terminal runtime outcome) \| `ON_NEXT_ADMISSION` (no live session; Game applies the restriction when the character is next admitted) \| `NONE` (rejected, or no runtime action needed) |
 | 12 | `capability_revision` | string | `[a-z0-9._:-]{1,64}`; Game's enforcement capability and profile revision |
-| 13 | `recovery_generation` | `int64+` | Game recovery fence asserted by the deciding transaction (restore contract) |
+| 13 | `recovery_generation` | positive uint64 | Game recovery fence asserted by the deciding transaction. Encode 1 through 9223372036854775807 as a JSON integer and 9223372036854775808 through 18446744073709551615 as a decimal string without leading zeros, using the restore contract's string encoding. |
 | 14 | `decided_at_ms` | `ms` | Game transaction time; recorded, never used for ordering |
 
-Worst case: 649 bytes.
+Worst case: 652 bytes.
 
 ### 4.2 States and result codes
 

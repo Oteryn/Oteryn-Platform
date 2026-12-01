@@ -667,6 +667,9 @@ impl Database {
             include_str!(
                 "../../../../migrations/20261128134801_integration_enforcement_result_history.sql"
             ),
+            include_str!(
+                "../../../../migrations/20261215001090_support_enforcement_unsigned_recovery_generation.sql"
+            ),
         ] {
             sqlx::raw_sql(migration).execute(&self.pool).await?;
         }
@@ -1103,6 +1106,41 @@ async fn receipt_below_committed_restore_generation_conflicts_on_postgres() -> T
     Ok(())
 }
 
+#[test]
+fn receipt_generation_accepts_full_uint64() -> TestResult {
+    let wire = |generation: &str| {
+        result_with(
+            r#""recovery_generation":1"#,
+            &format!(r#""recovery_generation":{generation}"#),
+        )
+    };
+    let body = wire(r#""18446744073709551615""#);
+    let receipt = Receipt::decode(&canonical::decode_canonical(
+        body.as_bytes(),
+        1024,
+        4,
+        &RESULT_SHAPE,
+    )?)?;
+    assert_eq!(receipt.recovery_generation, u64::MAX);
+    for generation in [
+        "0",
+        "-1",
+        "18446744073709551615",
+        r#""1""#,
+        r#""018446744073709551615""#,
+        r#""18446744073709551616""#,
+    ] {
+        let malformed = wire(generation);
+        assert!(
+            canonical::decode_canonical(malformed.as_bytes(), 1024, 4, &RESULT_SHAPE)
+                .map_err(|_| Error::Invalid)
+                .and_then(|value| Receipt::decode(&value))
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
 fn receipt_at(generation: u64) -> String {
     result_with(
         r#""recovery_generation":1"#,
@@ -1275,7 +1313,7 @@ async fn restore_reopens_inclusive_generation_and_keeps_receipt_history() -> Tes
         1
     );
     let history: (i64, Vec<u8>) = sqlx::query_as(
-        "SELECT recovery_generation, result FROM support_enforcement_results WHERE operation_id=$1",
+        "SELECT recovery_generation::bigint, result FROM support_enforcement_results WHERE operation_id=$1",
     )
     .bind(apply().operation_id)
     .fetch_one(&db.pool)
@@ -1576,7 +1614,7 @@ async fn restore_reopens_affected_evidence_and_carries_unanswered_operations() -
 
     type EvidenceRow = (i32, i64, Vec<u8>, String, Option<Uuid>);
     let history: Vec<EvidenceRow> = sqlx::query_as(
-        "SELECT receipt_revision,recovery_generation,result,result_digest,superseded_by_restore_event_id
+        "SELECT receipt_revision,recovery_generation::bigint,result,result_digest,superseded_by_restore_event_id
          FROM support_enforcement_result_history WHERE operation_id=$1 ORDER BY receipt_revision",
     )
     .bind(apply().operation_id)

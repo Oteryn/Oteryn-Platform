@@ -274,6 +274,20 @@ async fn issuance_keeps_disabled_and_replayed_decisions_local_or_unchanged() -> 
         tx.commit().await?;
         assert_eq!(counts(&pool).await?, (1, 1));
 
+        let mut tx = pool.begin().await?;
+        let revoke = Decision {
+            transition: Transition::Revoke {
+                sanction_stream_id: issued.sanction_stream_id,
+            },
+            id: Uuid::now_v7(),
+            ..enabled
+        };
+        assert!(matches!(
+            issuance::issue(&mut tx, &mute_only, &revoke).await,
+            Err(Error::DispatchUnavailable)
+        ));
+        tx.commit().await?;
+        assert_eq!(counts(&pool).await?, (1, 1));
         let (_, revoked) = issue(
             &pool,
             &both,

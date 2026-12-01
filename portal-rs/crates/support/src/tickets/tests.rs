@@ -4,6 +4,7 @@ use axum::{
     extract::ConnectInfo,
     http::{Request, StatusCode},
 };
+use oteryn_notify::EmailTemplate;
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 type TestResult = std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
@@ -383,18 +384,14 @@ async fn postgres_notification_failure_rolls_back_and_preferences_apply() -> Tes
     let owner = db.account("en").await?;
     let actor = db.account("en").await?;
     sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'").bind(actor).execute(&db.pool).await?;
-    let mut t = db.tickets(10)?;
+    let t = db.tickets(10)?;
     let ticket = t
         .create(owner, Uuid::now_v7(), "payment", "Help", "body")
         .await?;
-    t.notifications = Arc::new(Notifications {
-        pool: db.pool.clone(),
-        accounts: Arc::new(oteryn_notify::DenyAccounts),
-        unsubscribe: oteryn_notify::Unsubscribe::new(
-            vec![7; 32],
-            "https://portal.example.test/unsubscribe".into(),
-        )?,
-    });
+    sqlx::query("INSERT INTO account_notification_prefs(account_id,category,email_enabled,portal_enabled) VALUES($1,'support',true,true)").bind(owner).execute(&db.pool).await?;
+    // Reject the outbox insert after the ticket, audit and portal notice writes.
+    sqlx::query("ALTER TABLE email_outbox ADD CONSTRAINT reject_support_notice CHECK (category <> 'support')")
+        .execute(&db.pool).await?;
     assert!(matches!(
         t.change(
             actor,
@@ -414,8 +411,19 @@ async fn postgres_notification_failure_rolls_back_and_preferences_apply() -> Tes
         .fetch_one(&db.pool)
         .await?;
     assert_eq!(audits, 0);
-    let t = db.tickets(10)?;
-    sqlx::query("INSERT INTO account_notification_prefs(account_id,category,email_enabled,portal_enabled) VALUES($1,'support',true,false)").bind(owner).execute(&db.pool).await?;
+    let rolled_back: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM ticket_messages WHERE ticket_id=$1 AND author_kind='staff'),
+                (SELECT count(*) FROM notifications WHERE account_id=$2)",
+    )
+    .bind(ticket.id)
+    .bind(owner)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(rolled_back, (0, 0));
+    sqlx::query("ALTER TABLE email_outbox DROP CONSTRAINT reject_support_notice")
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("UPDATE account_notification_prefs SET portal_enabled=false WHERE account_id=$1 AND category='support'").bind(owner).execute(&db.pool).await?;
     t.change(
         actor,
         staff(&db.pool, actor).await,

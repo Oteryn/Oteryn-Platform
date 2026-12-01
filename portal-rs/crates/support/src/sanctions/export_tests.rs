@@ -1182,15 +1182,18 @@ async fn typed_decision_publishes_atomically_and_never_backfills() -> TestResult
         support::{self, Area, Backend, Command},
         web::PortalIdentity,
     };
-    let staff =
+    let staff_backend = |profile: &str| {
         crate::tickets::staff::StaffSupport::configured_from(db.pool.clone(), &|key| match key {
             "OTERYN_ADMIN_PANEL" | "PORTAL_GAME_ENFORCEMENT_ENABLED" => Some("true".into()),
-            "PORTAL_GAME_ENFORCEMENT_PROFILES" => Some(r#"["MUTE","JAIL"]"#.into()),
+            "PORTAL_GAME_ENFORCEMENT_PROFILES" => Some(format!(r#"["{profile}"]"#)),
             "OTERYN_NOTIFY_UNSUBSCRIBE_KEY" => Some("x".repeat(32)),
             "OTERYN_NOTIFY_UNSUBSCRIBE_URL" => Some("https://portal.test/unsubscribe".into()),
             _ => None,
         })
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())
+    };
+    let staff = staff_backend("MUTE")?;
+    let without_mute = staff_backend("JAIL")?;
     let auth = Authorizer::new(db.pool.clone(), PortalIdentity::configured(db.pool.clone()));
     let local_record = staff
         .load(Area::Enforcement, jail.sanction_stream_id, None)
@@ -1249,6 +1252,22 @@ async fn typed_decision_publishes_atomically_and_never_backfills() -> TestResult
         .await,
         Err(support::Error::Conflict)
     );
+    assert_eq!(
+        support::execute(
+            &db.pool,
+            &auth,
+            &without_mute,
+            context,
+            id,
+            reviewed.version,
+            &accept
+        )
+        .await,
+        Err(support::Error::Unavailable),
+    );
+    let rolled_back = staff.load(Area::Enforcement, id, None).await?;
+    assert_eq!(rolled_back.version, reviewed.version);
+    assert_eq!(rolled_back.appeal_status.as_deref(), Some("reviewing"));
     support::execute(
         &db.pool,
         &auth,
@@ -1312,14 +1331,18 @@ async fn typed_decision_publishes_atomically_and_never_backfills() -> TestResult
             },
         )
         .await?;
+    let revoke_jail = EnforcementAction::Revoke {
+        current: jail_apply,
+    };
+    let revoke_request = Uuid::now_v7();
+    assert!(matches!(
+        local
+            .decide_enforcement(context, revoke_request, revoke_jail)
+            .await,
+        Err(DecisionError::Unavailable)
+    ));
     let revoked = enabled
-        .decide_enforcement(
-            context,
-            Uuid::now_v7(),
-            EnforcementAction::Revoke {
-                current: jail_apply,
-            },
-        )
+        .decide_enforcement(context, revoke_request, revoke_jail)
         .await?;
     let journal = page(&db, None, 20).await?;
     let items = journal["items"]
@@ -1333,6 +1356,60 @@ async fn typed_decision_publishes_atomically_and_never_backfills() -> TestResult
     );
     assert_eq!(last["decision_revision"], revoked.revision);
     assert_eq!(last["revoked"], true);
+
+    let direct = enabled
+        .decide_enforcement(context, Uuid::now_v7(), apply)
+        .await?;
+    let id = direct.sanction_stream_id;
+    let loaded = staff.load(Area::Enforcement, id, None).await?;
+    let detail = loaded
+        .enforcement
+        .ok_or("missing typed enforcement details")?;
+    let revoke = Command::Sanction {
+        create: false,
+        status: "revoked".into(),
+        target: detail.target,
+        category: detail.category,
+        public_reason: loaded.title,
+        moderator_notes: String::new(),
+        effective_at: detail.effective_at,
+        expires_at: detail.expires_at,
+    };
+    for (backend, expected) in [
+        (&without_mute, Err(support::Error::Unavailable)),
+        (&staff, Ok(())),
+        (&staff, Err(support::Error::Conflict)),
+    ] {
+        assert_eq!(
+            support::execute(
+                &db.pool,
+                &auth,
+                backend,
+                context,
+                id,
+                loaded.version,
+                &revoke
+            )
+            .await,
+            expected
+        );
+        let durable: (bool, i64) = sqlx::query_as(
+            "SELECT revoked, (SELECT count(*) FROM support_enforcement_commands
+                              WHERE sanction_stream_id=$1 AND intent='REVOKE')
+             FROM support_enforcement_decisions WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(
+            durable,
+            if expected == Err(support::Error::Unavailable) {
+                (false, 0)
+            } else {
+                (true, 1)
+            }
+        );
+    }
 
     let mut conn = db.pool.acquire().await?;
     super::super::require_game_access(&mut conn, db.owner, features).await?;

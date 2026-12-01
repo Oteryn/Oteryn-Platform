@@ -69,6 +69,8 @@ pub enum Error {
     NotFound,
     #[error("enforcement decision conflicts with existing lineage")]
     Conflict,
+    #[error("enforcement dispatch unavailable for this stream")]
+    DispatchUnavailable,
     #[error("enforcement decision encoding unavailable")]
     Encoding(#[from] serde_json::Error),
     #[error("enforcement decision storage unavailable")]
@@ -208,6 +210,9 @@ async fn issue_in(
         };
         if intent == Intent::Replace && display.revoked {
             return Err(Error::Conflict);
+        }
+        if intent == Intent::Revoke && !profiles.enabled(profile) {
+            return Err(Error::DispatchUnavailable);
         }
         if profiles.enabled(profile) {
             let prior_decision_revision = if intent == Intent::Apply {

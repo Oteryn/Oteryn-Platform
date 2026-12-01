@@ -33,6 +33,7 @@
     {% endif %}
     <dl>
       <dt>{{ self.text("category") }}</dt><dd>{{ self.text(&row.category) }}</dd>
+      {% if let Some(id) = row.character_id %}<dt>{{ self.text("character") }}</dt><dd>{{ id }}</dd>{% endif %}
       <dt>{{ self.text("state") }}</dt><dd>{{ self.text(&row.state) }}</dd>
       <dt>{{ self.text("starts") }}</dt>
       <dd><time datetime="{{ self.datetime(&row.effective_at) }}">{{ self.date(&row.effective_at) }}</time></dd>

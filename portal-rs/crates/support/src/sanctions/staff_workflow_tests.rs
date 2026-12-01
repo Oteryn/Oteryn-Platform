@@ -132,10 +132,13 @@ async fn typed_appeals(
     for (issue, enabled, direct) in [
         (true, true, false),
         (true, false, false),
+        (true, false, true),
         (false, true, false),
+        (false, false, false),
         (true, true, true),
     ] {
-        let should_revoke = issue && enabled;
+        let should_revoke = issue;
+        let active_backend = backend(pool, true)?;
         let backend = backend(pool, enabled)?;
         let stream = Uuid::now_v7();
         let character = Uuid::now_v7();
@@ -249,9 +252,30 @@ async fn typed_appeals(
         } else {
             (detail.version, 1)
         };
+        if issue && !enabled {
+            assert_eq!(
+                execute(pool, auth, &backend, context, stream, version, command).await,
+                Err(Error::Unavailable)
+            );
+            let rolled_back = backend.load(Area::Enforcement, stream, None).await?;
+            assert_eq!(rolled_back.version, version);
+            assert_eq!(rolled_back.status, "active");
+            let commands: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM support_enforcement_commands WHERE sanction_stream_id=$1",
+            )
+            .bind(stream)
+            .fetch_one(pool)
+            .await?;
+            assert_eq!(commands, 1);
+        }
+        let backend = if issue && !enabled {
+            active_backend
+        } else {
+            backend
+        };
         if should_revoke && !direct {
             // An outbox write failure rolls back the workflow, N009 and audit.
-            sqlx::query("ALTER TABLE support_enforcement_commands ADD CONSTRAINT fixture_reject_revoke CHECK (intent <> 'REVOKE')")
+            sqlx::query("ALTER TABLE support_enforcement_commands ADD CONSTRAINT fixture_reject_revoke CHECK (intent <> 'REVOKE') NOT VALID")
                 .execute(pool).await?;
             assert_eq!(
                 execute(pool, auth, &backend, context, stream, version, command).await,

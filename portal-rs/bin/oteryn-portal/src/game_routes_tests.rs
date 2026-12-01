@@ -1077,54 +1077,12 @@ const ENFORCEMENT_RESTORE: &str =
 
 #[tokio::test]
 async fn enforcement_restore_notice_reconciles_through_mounted_routes() -> TestResult {
-    use uuid::Uuid;
-
     let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
         eprintln!("SKIP mounted enforcement restore: PORTAL_TEST_DATABASE_URL is unset");
         return Ok(());
     };
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await?;
-    let schema = format!("enforcement_restore_{}", Uuid::now_v7().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await?;
-    let path = schema.clone();
-    let pool = PgPoolOptions::new()
-        .after_connect(move |conn, _| {
-            let path = path.clone();
-            Box::pin(async move {
-                sqlx::query("SELECT set_config('search_path',$1,false)")
-                    .bind(path)
-                    .execute(conn)
-                    .await?;
-                Ok(())
-            })
-        })
-        .connect(&url)
-        .await?;
-    oteryn_db::migrate(&pool).await?;
-
-    let command: serde_json::Value = serde_json::from_str(ENFORCEMENT_APPLY)?;
-    let id = |field: &str| -> Result<Uuid, Box<dyn std::error::Error>> {
-        Ok(command[field]
-            .as_str()
-            .ok_or("expected fixture identifier")?
-            .parse()?)
-    };
-    let operation = id("operation_id")?;
-    sqlx::query("INSERT INTO support_enforcement_commands(position,operation_id,sanction_stream_id,decision_revision,intent,profile,account_id,character_id,command,command_digest) VALUES(1,$1,$2,1,'APPLY','MUTE',$3,$4,$5,$6)")
-        .bind(operation)
-        .bind(id("sanction_stream_id")?)
-        .bind(id("account_id")?)
-        .bind(id("character_id")?)
-        .bind(ENFORCEMENT_APPLY.as_bytes())
-        .bind(enforcement::digest(ENFORCEMENT_APPLY.as_bytes()))
-        .execute(&pool)
-        .await?;
+    let (admin, pool, schema, _) = enforcement_restore_fixture(&url).await?;
     let initial = ENFORCEMENT_RESULT
         .replace("\"state\":\"APPLIED\"", "\"state\":\"ACCEPTED_PENDING\"")
         .replace(
@@ -1250,6 +1208,164 @@ async fn enforcement_restore_notice_reconciles_through_mounted_routes() -> TestR
     assert_eq!(response, (StatusCode::OK, expected));
     assert_eq!(call(&app, RESTORE, RESTORE_PATH, &notice).await?, response);
 
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
+    Ok(())
+}
+
+async fn enforcement_restore_fixture(
+    url: &str,
+) -> Result<(PgPool, PgPool, String, uuid::Uuid), Box<dyn std::error::Error>> {
+    use uuid::Uuid;
+    let admin = PgPoolOptions::new().max_connections(1).connect(url).await?;
+    let schema = format!("enforcement_restore_{}", Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await?;
+    let path = schema.clone();
+    let pool = PgPoolOptions::new()
+        .after_connect(move |conn, _| {
+            let path = path.clone();
+            Box::pin(async move {
+                sqlx::query("SELECT set_config('search_path',$1,false)")
+                    .bind(path)
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(url)
+        .await?;
+    oteryn_db::migrate(&pool).await?;
+
+    let command: serde_json::Value = serde_json::from_str(ENFORCEMENT_APPLY)?;
+    let id = |field: &str| -> Result<Uuid, Box<dyn std::error::Error>> {
+        Ok(command[field]
+            .as_str()
+            .ok_or("expected fixture identifier")?
+            .parse()?)
+    };
+    let operation = id("operation_id")?;
+    sqlx::query("INSERT INTO support_enforcement_commands(position,operation_id,sanction_stream_id,decision_revision,intent,profile,account_id,character_id,command,command_digest) VALUES(1,$1,$2,1,'APPLY','MUTE',$3,$4,$5,$6)")
+        .bind(operation)
+        .bind(id("sanction_stream_id")?)
+        .bind(id("account_id")?)
+        .bind(id("character_id")?)
+        .bind(ENFORCEMENT_APPLY.as_bytes())
+        .bind(enforcement::digest(ENFORCEMENT_APPLY.as_bytes()))
+        .execute(&pool)
+        .await?;
+    Ok((admin, pool, schema, operation))
+}
+
+#[tokio::test]
+async fn enforcement_restore_accepts_unsigned_generation_through_mounted_routes() -> TestResult {
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (admin, pool, schema, operation) = enforcement_restore_fixture(&url).await?;
+    let mut values = enforcement_on(false);
+    let app = Routes::configured(pool.clone(), &values, environment(&values))
+        .await
+        .mount(Router::new());
+    let notice = ENFORCEMENT_RESTORE
+        .replace("oteryn-game-eu1", AUTHORITY)
+        .replace(
+            r#""restored_generation":"3""#,
+            r#""restored_generation":"1""#,
+        )
+        .replace(
+            r#""new_recovery_generation":"4""#,
+            r#""new_recovery_generation":"18446744073709551615""#,
+        );
+    assert_eq!(
+        call(&app, RESTORE, RESTORE_PATH, &notice).await?.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        call(
+            &app,
+            ENFORCEMENT_RESULTS,
+            ENFORCEMENT_RESULTS_PATH,
+            ENFORCEMENT_RESULT
+        )
+        .await?,
+        (StatusCode::OK, ENFORCEMENT_ACK.into())
+    );
+
+    values.insert("PORTAL_GAME_RESTORE_NOTICE_ENABLED".into(), "true".into());
+    let app = Routes::configured(pool.clone(), &values, environment(&values))
+        .await
+        .mount(Router::new());
+    assert_eq!(
+        call(&app, STRANGER, RESTORE_PATH, &notice).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let overflow = notice.replace("18446744073709551615", "18446744073709551616");
+    assert_eq!(
+        call(&app, RESTORE, RESTORE_PATH, &overflow).await?.0,
+        StatusCode::BAD_REQUEST
+    );
+    let expected = include_str!("../../../crates/characters/src/restore/fixtures/reconciling.json")
+        .replace(r#""reopened":2"#, r#""reopened":1"#);
+    let response = call(&app, RESTORE, RESTORE_PATH, &notice).await?;
+    assert_eq!(response, (StatusCode::OK, expected));
+    assert_eq!(call(&app, RESTORE, RESTORE_PATH, &notice).await?, response);
+    assert_eq!(
+        call(
+            &app,
+            ENFORCEMENT_RESULTS,
+            ENFORCEMENT_RESULTS_PATH,
+            ENFORCEMENT_RESULT
+        )
+        .await?
+        .0,
+        StatusCode::CONFLICT
+    );
+
+    // Rebuild the listener so the byte-identical replay depends on PostgreSQL.
+    let app = Routes::configured(pool.clone(), &values, environment(&values))
+        .await
+        .mount(Router::new());
+    let replacement = ENFORCEMENT_RESULT.replace(
+        r#""recovery_generation":1"#,
+        r#""recovery_generation":"18446744073709551615""#,
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            call(
+                &app,
+                ENFORCEMENT_RESULTS,
+                ENFORCEMENT_RESULTS_PATH,
+                &replacement
+            )
+            .await?,
+            (StatusCode::OK, ENFORCEMENT_ACK.into())
+        );
+    }
+    let expected =
+        include_str!("../../../crates/characters/src/restore/fixtures/acknowledged.json")
+            .replace(r#""reopened":2"#, r#""reopened":1"#);
+    assert_eq!(
+        call(&app, RESTORE, RESTORE_PATH, &notice).await?,
+        (StatusCode::OK, expected)
+    );
+    let history: Vec<(String, bool, Vec<u8>)> = sqlx::query_as(
+        "SELECT recovery_generation::text, superseded_by_restore_event_id IS NOT NULL, result
+         FROM support_enforcement_result_history WHERE operation_id=$1 ORDER BY recovery_generation",
+    ).bind(operation).fetch_all(&pool).await?;
+    assert_eq!(
+        history,
+        [
+            ("1".into(), true, ENFORCEMENT_RESULT.as_bytes().to_vec()),
+            (u64::MAX.to_string(), false, replacement.into_bytes()),
+        ]
+    );
+    let durable: (String, bool) = sqlx::query_as(
+        "SELECT new_recovery_generation::text, acknowledged_at IS NOT NULL FROM character_restore_notices",
+    ).fetch_one(&pool).await?;
+    assert_eq!(durable, (u64::MAX.to_string(), true));
     pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)

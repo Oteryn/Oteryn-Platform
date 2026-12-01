@@ -4,6 +4,7 @@ use oteryn_admin::support::{
     Area, Backend, Command, EnforcementDetails, Error as StaffError, Message as StaffMessage,
     Record,
 };
+use oteryn_notify::EmailTemplate;
 use sqlx::Row;
 
 #[derive(Debug, Clone)]
@@ -35,20 +36,26 @@ impl StaffSupport {
             && unjustified_limit > 0;
         let sanctions_enabled = lookup("OTERYN_ADMIN_PANEL").as_deref() == Some("true");
         let enforcement = crate::sanctions::enforcement::Settings::from_lookup(lookup);
-        let notifications = if tickets_enabled || reports_enabled || sanctions_enabled {
-            Some(Arc::new(Notifications {
-                pool: pool.clone(),
-                accounts: Arc::new(web::NotifyAccounts(pool.clone())),
-                unsubscribe: oteryn_notify::Unsubscribe::new(
-                    lookup("OTERYN_NOTIFY_UNSUBSCRIBE_KEY")
-                        .ok_or("missing unsubscribe key")?
-                        .into_bytes(),
-                    lookup("OTERYN_NOTIFY_UNSUBSCRIBE_URL").ok_or("missing unsubscribe url")?,
-                )
-                .map_err(|_| "invalid notification configuration")?,
-            }))
-        } else {
-            None
+        let mail_required = tickets_enabled || (sanctions_enabled && reports_enabled);
+        let notifications = match (
+            lookup("OTERYN_NOTIFY_UNSUBSCRIBE_KEY"),
+            lookup("OTERYN_NOTIFY_UNSUBSCRIBE_URL"),
+        ) {
+            (Some(key), Some(base)) if tickets_enabled || sanctions_enabled => {
+                Some(Arc::new(Notifications {
+                    pool: pool.clone(),
+                    accounts: Arc::new(web::NotifyAccounts(pool.clone())),
+                    unsubscribe: oteryn_notify::Unsubscribe::new(key.into_bytes(), base)
+                        .map_err(|_| "invalid notification configuration")?,
+                }))
+            }
+            (None, _) if mail_required => {
+                return Err("missing unsubscribe key".into());
+            }
+            (_, None) if mail_required => {
+                return Err("missing unsubscribe url".into());
+            }
+            _ => None,
         };
         let tickets = if tickets_enabled {
             Some(Tickets {
@@ -92,7 +99,7 @@ impl StaffSupport {
     fn available(&self, area: Area) -> std::result::Result<(), StaffError> {
         if match area {
             Area::Tickets => self.tickets.is_some(),
-            Area::Reports => self.notifications.is_some(),
+            Area::Reports => self.sanctions_enabled,
             Area::Enforcement => self.sanctions_enabled,
         } {
             Ok(())
@@ -298,7 +305,9 @@ impl Backend for StaffSupport {
             }
             _ => {
                 "SELECT id,lock_version,public_reason AS title,status,message AS public_message,outcome AS public_outcome,
-                    moderator_notes AS private_message,account_id,category,effective_at,expires_at,appeal_status,character_id,profile
+                    moderator_notes AS private_message,account_id,
+                    CASE WHEN profile IS NOT NULL THEN 'restriction' ELSE category END AS category,
+                    effective_at,expires_at,appeal_status,character_id,profile
                  FROM support_staff_sanction_queue WHERE id=$1"
             }
         };
@@ -376,7 +385,7 @@ impl Backend for StaffSupport {
     ) -> std::result::Result<(serde_json::Value, serde_json::Value), StaffError> {
         let actor = context.account;
         self.available(command.area())?;
-        let notifications = self.notifications.as_ref().ok_or(StaffError::Unavailable)?;
+        let notifications = self.notifications.as_deref();
         match command {
             Command::Reply { body, .. } | Command::TicketStatus { status: body } => {
                 let tickets = self.tickets.as_ref().ok_or(StaffError::NotFound)?;
@@ -402,25 +411,25 @@ impl Backend for StaffSupport {
                     .await
             }
             _ => {
-                if let Command::Appeal {
-                    appeal_status,
-                    appeal_outcome,
-                } = command
-                    && let Some((owner, before, after)) = self
-                        .sanctions
-                        .staff_apply_enforcement_appeal(
-                            tx,
-                            context,
-                            (id, version),
+                if let Some((owner, before, after)) = self
+                    .sanctions
+                    .staff_apply_typed_enforcement(tx, context, (id, version), command)
+                    .await
+                    .map_err(enforcement_error)?
+                {
+                    let (label, body) = match command {
+                        Command::Appeal {
                             appeal_status,
                             appeal_outcome,
-                        )
-                        .await
-                        .map_err(enforcement_error)?
-                {
+                        } => (appeal_status.as_str(), appeal_outcome.as_str()),
+                        Command::Sanction { public_reason, .. } => {
+                            ("revoked", public_reason.as_str())
+                        }
+                        _ => return Err(StaffError::Invalid),
+                    };
                     notify(tx, notifications, owner, |locale| {
                         let locale = crate::reports::web::Locale::from(locale);
-                        format!("{}: {}", locale.text(appeal_status), appeal_outcome.trim())
+                        format!("{}: {}", locale.text(label), body.trim())
                     })
                     .await?;
                     return Ok((before, after));
@@ -455,12 +464,12 @@ fn ticket_error(error: Error) -> StaffError {
     }
 }
 
-/// Support can decide reports from unverified accounts and sanctions on suspended
-/// accounts. Unverified addresses receive portal notices only; verified recipients
-/// retain the notification service's email preferences and transactional outbox.
+/// Use the recipient state in the mutation transaction. Verified recipients can
+/// receive email when configured and opted in, including suspended accounts.
+/// Otherwise honor the recipient's portal preference.
 pub(crate) async fn notify(
     tx: &mut Transaction<'_, Postgres>,
-    notifications: &Notifications,
+    notifications: Option<&Notifications>,
     recipient: Uuid,
     body: impl FnOnce(oteryn_notify::Locale) -> String,
 ) -> std::result::Result<(), StaffError> {
@@ -483,15 +492,7 @@ pub(crate) async fn notify(
         _ => return Err(StaffError::Denied),
     };
     let template = EmailTemplate::Support { body: body(locale) };
-    if !verified || status == "closed" {
-        let portal:bool=sqlx::query_scalar("SELECT coalesce((SELECT portal_enabled FROM account_notification_prefs WHERE account_id=$1 AND category='support'),true)").bind(recipient).fetch_one(&mut **tx).await.map_err(|_|StaffError::Unavailable)?;
-        if portal {
-            let rendered = template
-                .render(locale)
-                .map_err(|_| StaffError::Unavailable)?;
-            sqlx::query("INSERT INTO notifications(account_id,category,subject,body) VALUES($1,'support',$2,$3)").bind(recipient).bind(rendered.subject).bind(rendered.text).execute(&mut **tx).await.map_err(|_|StaffError::Unavailable)?;
-        }
-    } else {
+    if let Some(notifications) = notifications.filter(|_| verified && status != "closed") {
         let snapshot = Notifications {
             pool: notifications.pool.clone(),
             unsubscribe: notifications.unsubscribe.clone(),
@@ -504,6 +505,30 @@ pub(crate) async fn notify(
             .enqueue(tx, recipient, &template)
             .await
             .map_err(|_| StaffError::Unavailable)?;
+    } else {
+        let portal: bool = sqlx::query_scalar(
+            "SELECT coalesce((SELECT portal_enabled FROM account_notification_prefs
+                              WHERE account_id=$1 AND category='support'),true)",
+        )
+        .bind(recipient)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|_| StaffError::Unavailable)?;
+        if portal {
+            let rendered = template
+                .render(locale)
+                .map_err(|_| StaffError::Unavailable)?;
+            sqlx::query(
+                "INSERT INTO notifications(account_id,category,subject,body)
+                 VALUES($1,'support',$2,$3)",
+            )
+            .bind(recipient)
+            .bind(rendered.subject)
+            .bind(rendered.text)
+            .execute(&mut **tx)
+            .await
+            .map_err(|_| StaffError::Unavailable)?;
+        }
     }
     Ok(())
 }

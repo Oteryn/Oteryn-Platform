@@ -606,7 +606,7 @@ pub struct Receipt {
     pub sanction_stream_id: Uuid,
     pub command_digest: String,
     pub receipt_revision: i32,
-    pub recovery_generation: i64,
+    pub recovery_generation: u64,
     pub state: String,
     pub result_code: String,
 }
@@ -685,7 +685,16 @@ impl Receipt {
         {
             return Err(Error::Invalid);
         }
-        let recovery_generation = integer(value.get("recovery_generation"), 1, i64::MAX)?;
+        // Preserve the v1 integer encoding through int64. Above that range,
+        // use the restore contract's canonical uint64 decimal string.
+        let recovery_generation = match value.get("recovery_generation") {
+            Some(Value::String(raw)) => raw
+                .parse::<u64>()
+                .ok()
+                .filter(|n| *n > i64::MAX as u64 && n.to_string() == *raw)
+                .ok_or(Error::Invalid)?,
+            other => u64::try_from(integer(other, 1, i64::MAX)?).map_err(|_| Error::Invalid)?,
+        };
         integer(value.get("decided_at_ms"), 1, i64::MAX)?;
         Ok(Self {
             operation_id,
@@ -720,7 +729,7 @@ pub async fn ingest(pool: &PgPool, receipt: &Receipt, bytes: &[u8]) -> Result<()
     restore::lock_restore(&mut tx, false).await?;
     let command = sqlx::query(
         "SELECT sanction_stream_id,intent,command_digest,
-            (SELECT max(new_generation) FROM support_enforcement_reopens
+            (SELECT max(new_generation)::text FROM support_enforcement_reopens
              WHERE operation_id=$1) AS result_epoch,
             EXISTS(SELECT 1 FROM character_restore_notices
                    WHERE new_recovery_generation>$2) AS lost_to_restore
@@ -781,19 +790,19 @@ pub async fn ingest(pool: &PgPool, receipt: &Receipt, bytes: &[u8]) -> Result<()
     {
         return Err(Error::Conflict);
     }
-    let epoch: Option<i64> = command.try_get("result_epoch")?;
+    let epoch: Option<String> = command.try_get("result_epoch")?;
     // A fresh epoch can reuse a revision from an older generation. Evidence
     // from the same or a later generation still owns its revision.
     if sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM support_enforcement_result_history
                         WHERE operation_id=$1 AND receipt_revision=$2
                           AND superseded_by_restore_event_id IS NOT NULL
-                          AND ($4::bigint IS NULL OR recovery_generation >= $3))",
+                          AND ($4::text IS NULL OR recovery_generation >= $3::text::numeric))",
     )
     .bind(receipt.operation_id)
     .bind(receipt.receipt_revision)
-    .bind(receipt.recovery_generation)
-    .bind(epoch)
+    .bind(receipt.recovery_generation.to_string())
+    .bind(&epoch)
     .fetch_one(&mut *tx)
     .await?
     {
@@ -802,7 +811,7 @@ pub async fn ingest(pool: &PgPool, receipt: &Receipt, bytes: &[u8]) -> Result<()
     let sql = match epoch {
         Some(_) => "INSERT INTO support_enforcement_replacement_results
                       (operation_id,receipt_revision,state,terminal,result,result_digest,result_epoch)
-                    VALUES ($1,$2,$3,$4,$5,$6,$7)",
+                    VALUES ($1,$2,$3,$4,$5,$6,$7::text::numeric)",
         None => "INSERT INTO support_enforcement_results
                    (operation_id,receipt_revision,state,terminal,result,result_digest)
                  VALUES ($1,$2,$3,$4,$5,$6)",
