@@ -130,7 +130,7 @@ WITH accounts AS MATERIALIZED (
       AND ($2::uuid IS NULL OR account_id > $2)
     ORDER BY account_id LIMIT 128
 ), lots AS MATERIALIZED (
-    SELECT l.account_id, l.purchase_id, l.credit_operation_id, l.matures_at, l.credited, l.remaining
+    SELECT l.account_id, l.purchase_id, l.credit_operation_id, l.matures_at, l.credited, l.reinstated, l.remaining
     FROM accounts a JOIN wallet_purchase_lots l USING (account_id)
 ), reservations AS MATERIALIZED (
     SELECT r.account_id, r.id, r.amount,
@@ -204,7 +204,7 @@ WITH accounts AS MATERIALIZED (
     FROM lots l
     LEFT JOIN wallet_bazaar_sale_allocations sale ON $3 AND sale.seller_lot_id = l.purchase_id
     CROSS JOIN LATERAL (
-        SELECT l.credited::numeric - CASE WHEN sale.seller_lot_id IS NULL THEN debt.paid
+        SELECT l.credited::numeric + l.reinstated - supplement.paid - CASE WHEN sale.seller_lot_id IS NULL THEN debt.paid
             -- Capture proceeds repay debt in position order, including untracked slices.
             ELSE least(sale.net, greatest(0, debt.paid - (
                 SELECT coalesce(sum(previous.net), 0) FROM wallet_bazaar_sale_allocations previous
@@ -215,6 +215,13 @@ WITH accounts AS MATERIALIZED (
             WHERE d.kind = 'debt_settlement' AND d.account_id = l.account_id
               AND d.reference_id = coalesce(sale.capture_operation_id, l.credit_operation_id)
         ) debt
+        CROSS JOIN LATERAL (
+            SELECT coalesce(sum(d.amount), 0) AS paid FROM wallet_operations w
+            JOIN wallet_operations d ON d.reference_id=w.id AND d.kind='debt_settlement'
+              AND d.account_id=w.account_id
+            WHERE l.reinstated>0 AND w.account_id=l.account_id AND w.reference_id=l.purchase_id
+              AND w.kind='adjustment' AND w.reason='stripe-withheld-purchase-reinstatement'
+        ) supplement
     ) credit
     CROSS JOIN LATERAL (
         -- Refunds and releases may restore less than they consume from an allocation.
@@ -360,6 +367,23 @@ mod tests {
             output,
             "Wallet lot reconciliation: 2 account(s) checked, 0 violation(s)\n"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reinstated_withheld_purchase_lot_passes_reconciliation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (code, output) = run_case(
+            "INSERT INTO wallet_operations(id,kind,account_id,amount,reference_id,reason)
+             VALUES(uuidv7(),'adjustment','00000000-0000-0000-0000-000000000001',25,
+                    '00000000-0000-0000-0000-000000000031','stripe-withheld-purchase-reinstatement');
+             INSERT INTO wallet_entries(id,operation_id,account_id,available_delta,reserved_delta)
+             SELECT uuidv7(),id,account_id,amount,0 FROM wallet_operations
+             WHERE reason='stripe-withheld-purchase-reinstatement';
+             UPDATE wallet_purchase_lots SET reinstated=25,remaining=remaining+25;",
+            Some(ACCOUNT),
+        ).await?;
+        assert_eq!(code, ExitCode::SUCCESS, "{output}");
         Ok(())
     }
 

@@ -333,8 +333,10 @@ impl CoinPurchases {
             return Err(Error::IllegalTransition);
         }
         lock_wallets(tx, order.id, payer).await?;
-        if qualified && let CapturePhase::Won(dispute) = phase {
-            return reinstate_dispute(tx, event, &order, dispute).await;
+        if let CapturePhase::Won(dispute) = phase
+            && let Some(merchant) = self.provider.merchant()
+        {
+            return reinstate_dispute(tx, event, &order, dispute, merchant).await;
         }
         let totals: CaptureTotals = sqlx::query_as(
             "SELECT COALESCE(max(minor_units) FILTER (WHERE phase='refund'),0) AS refunded,
@@ -368,7 +370,13 @@ impl CoinPurchases {
                 let needs_dispute_proof = minor < order.minor_units
                     && (1..order.minor_units).contains(&totals.disputed)
                     && !totals.dispute_debit_proven;
-                if needs_dispute_proof
+                // A closed-dispute readback can release an expired booking
+                // while the independent refund waits for the win to commit.
+                let closed_dispute_booking = matches!(
+                    payout, Some((_, crate::stripe::RefundOutcome::Refused(reference)))
+                        if totals.dispute.as_ref() == Some(reference)
+                );
+                if (needs_dispute_proof && !closed_dispute_booking)
                     || awaiting_game(tx, &order, &event.event_id).await?
                     || !crate::refund_policy::resolve_reversal_refund_in(
                         tx,
@@ -460,7 +468,7 @@ impl CoinPurchases {
         let before_credit = qualified && order.receipt_id.is_none();
         let not_credited: i64 = if qualified && order.receipt_id.is_some() {
             sqlx::query_scalar(
-                "SELECT $2 - COALESCE((SELECT credited FROM wallet_purchase_lots WHERE purchase_id=$1),$2)"
+                "SELECT $2 - COALESCE((SELECT credited+reinstated FROM wallet_purchase_lots WHERE purchase_id=$1),$2)"
             ).bind(order.id).bind(order.coins).fetch_one(&mut **tx).await?
         } else {
             0
@@ -729,25 +737,37 @@ async fn reinstate_dispute(
     event: &CoinEvent,
     order: &ReversalOrder,
     dispute: &str,
+    merchant: &str,
 ) -> Result<Option<Outcome>, Error> {
-    let (loss, refunded, reversed): (Option<i64>, i64, i64) = sqlx::query_as(
+    let (loss, refunded, reversed, loss_debits): (Option<i64>, i64, i64, i64) = sqlx::query_as(
         "SELECT max(minor_units) FILTER (WHERE phase='lost' AND dispute_id=$2),
                 COALESCE(max(minor_units) FILTER (WHERE phase='refund'),0),
-                COALESCE(sum(coins),0)::bigint
+                COALESCE(sum(coins),0)::bigint,
+                COALESCE(sum(coins) FILTER (WHERE phase='lost' AND dispute_id=$2),0)::bigint
          FROM coin_capture_reversals WHERE order_id=$1",
     )
     .bind(order.id)
     .bind(dispute)
     .fetch_one(&mut *tx)
     .await?;
-    if loss != Some(event.amount.minor_units) {
-        return Err(Error::InvalidInput);
-    }
     let voluntary = match crate::refund_policy::paid_refund_in(tx, order.id).await {
         Ok(paid) => paid,
         Err(Error::Unavailable) => return Ok(None),
         Err(error) => return Err(error),
     };
+    let legacy = loss.is_none()
+        && order.receipt_id.is_none()
+        && crate::stripe::bridge_fenced_loss(
+            tx,
+            order.id,
+            dispute,
+            event.amount.minor_units,
+            merchant,
+        )
+        .await?;
+    if loss != Some(event.amount.minor_units) && !legacy {
+        return Err(Error::InvalidInput);
+    }
     let voluntary_minor =
         crate::refund_policy::proportional_amount(order.coins, order.minor_units, voluntary.coins)
             .map_err(|_| Error::InvalidInput)?;
@@ -757,7 +777,7 @@ async fn reinstate_dispute(
             .saturating_add(voluntary_minor),
     );
     let withheld: i64 = sqlx::query_scalar(
-        "SELECT COALESCE((SELECT $2-credited FROM wallet_purchase_lots WHERE purchase_id=$1),0)",
+        "SELECT COALESCE((SELECT $2-credited-reinstated FROM wallet_purchase_lots WHERE purchase_id=$1),0)",
     )
     .bind(order.id)
     .bind(order.coins)
@@ -773,7 +793,14 @@ async fn reinstate_dispute(
         )
         .map_err(|_| Error::InvalidInput)?
     };
-    let restore = reversed - surviving.saturating_sub(withheld).max(0).min(reversed);
+    // Keep the independent refund covered by the surviving withholding and
+    // clawbacks. Refund debits are ineligible for dispute compensation.
+    let restore_debits = reversed - surviving.saturating_sub(withheld).max(0).min(reversed);
+    let restore = restore_debits.min(loss_debits);
+    let restore_withheld = (withheld - surviving).max(0) + restore_debits - restore;
+    if restore_withheld > withheld {
+        return Err(Error::InvalidInput);
+    }
     let key = oteryn_core::new_id();
     let inserted = sqlx::query(
         "INSERT INTO stripe_dispute_reinstatements(id,order_id,dispute_id,event_id,coins)
@@ -783,7 +810,7 @@ async fn reinstate_dispute(
     .bind(order.id)
     .bind(dispute)
     .bind(&event.event_id)
-    .bind(restore)
+    .bind(restore + restore_withheld)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -822,7 +849,7 @@ async fn reinstate_dispute(
          ) recovery ORDER BY created_at DESC,position DESC,id DESC",
     ).bind(order.id).bind(dispute).fetch_all(&mut *tx).await?;
     // Reopen the purchase before returning a debit to its original lot.
-    if order.receipt_id.is_some() && refunded < order.minor_units {
+    if (order.receipt_id.is_some() || legacy) && refunded < order.minor_units {
         sqlx::query("UPDATE payment_intents SET state='succeeded',updated_at=now() WHERE id=$1 AND state='chargeback'")
             .bind(event.intent_id).execute(&mut *tx).await?;
     }
@@ -886,6 +913,17 @@ async fn reinstate_dispute(
         return Err(Error::InvalidInput);
     }
 
+    if restore_withheld > 0 {
+        oteryn_wallet::bazaar_funding::restore_withheld_purchase_in(
+            tx,
+            order.payer,
+            order.id,
+            restore_withheld,
+        )
+        .await
+        .map_err(wallet_error)?;
+    }
+
     let target = (order.receipt_id.is_some() && order.intent_state == "chargeback").then_some(
         if refunded >= order.minor_units {
             OrderState::Refunded
@@ -918,7 +956,7 @@ async fn reinstate_dispute(
                           WHEN $4 IS NOT NULL THEN $4
                           WHEN o.code=$2 THEN 'COIN_ORDER_PAID' ELSE o.code END,
                 review_required=review.required,revision=revision+1,updated_at=now()
-         FROM review WHERE o.id=$1",
+         FROM review WHERE o.id=$1 AND o.receipt_id IS NOT NULL",
     )
     .bind(order.id)
     .bind(REVERSAL_REVIEW_CODE)
@@ -932,7 +970,7 @@ async fn reinstate_dispute(
         &order.id.to_string(),
         key,
         Value::Null,
-        json!({"event_id":event.event_id,"dispute":dispute,"coins":restore}),
+        json!({"event_id":event.event_id,"dispute":dispute,"coins":restore + restore_withheld}),
     )
     .await?;
     Ok(Some(Outcome::Applied))

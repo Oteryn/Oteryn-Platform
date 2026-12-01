@@ -1027,8 +1027,6 @@ impl CoinPurchases {
             "SELECT EXISTS (
                 SELECT FROM payment_events WHERE intent_id=$1 AND provider=$2 AND state='succeeded'
              ) AND NOT EXISTS (
-                SELECT FROM coin_purchase_reversals WHERE order_id=$3
-             ) AND NOT EXISTS (
                 SELECT FROM stripe_pre_credit_refunds WHERE order_id=$3 AND outcome IS DISTINCT FROM 'refused'
              )",
         )
@@ -1037,7 +1035,13 @@ impl CoinPurchases {
         .bind(order.order.order_id)
         .fetch_one(&mut *tx)
         .await?;
-        if !verified || self.try_credit(&mut tx, &order).await?.is_some() {
+        if !verified
+            || self
+                .active_reversal_in(&mut tx, order.order.order_id)
+                .await?
+                .is_some()
+            || self.try_credit(&mut tx, &order).await?.is_some()
+        {
             return Err(CoinError::Conflict);
         }
         let reconciled = Self::finish_order(&mut tx, &order, OrderState::Paid, false).await?;
@@ -1087,17 +1091,17 @@ impl CoinPurchases {
         request: &CoinOrderRequest,
     ) -> Result<Created, CoinError> {
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
-        if request.character_id.is_some() {
-            // Character Authority publishes transfers before taking account locks.
-            sqlx::query("SELECT pg_advisory_xact_lock_shared(22005160000)")
-                .execute(&mut *tx)
-                .await?;
-        }
         if let Some(reason) = self.restriction(&mut tx, payer).await? {
             tx.rollback().await?;
             self.refused(payer, request.request_id, "order", &reason)
                 .await?;
             return Err(CoinError::Conflict);
+        }
+        if request.character_id.is_some() {
+            // Share the publication fence after the retained payer account lock.
+            sqlx::query("SELECT pg_advisory_xact_lock_shared(22005160000)")
+                .execute(&mut *tx)
+                .await?;
         }
         // Share the payer lock with issuance; replays bypass allocation budgets.
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 90105))")
@@ -1518,11 +1522,7 @@ impl CoinPurchases {
         }
         let current: String = intent.try_get("state")?;
         // The order lock serializes every reversal of this order.
-        let reversal: Option<(String, String)> =
-            sqlx::query_as("SELECT kind,outcome FROM coin_purchase_reversals WHERE order_id=$1")
-                .bind(order.order.order_id)
-                .fetch_optional(&mut **tx)
-                .await?;
+        let reversal = self.active_reversal_in(tx, order.order.order_id).await?;
         match event.state {
             EventState::Succeeded | EventState::Failed if reversal.is_some() => {
                 // Fenced: a reversal (even one that arrived first) wins; the late
@@ -1557,6 +1557,27 @@ impl CoinPurchases {
             EventState::Pending => return Err(Error::IllegalTransition),
         }
         Ok(WebhookOutcome::Applied)
+    }
+
+    async fn active_reversal_in(
+        &self,
+        db: &mut PgConnection,
+        order: Uuid,
+    ) -> Result<Option<(String, String)>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT r.kind,r.outcome FROM coin_purchase_reversals r WHERE r.order_id=$1 AND NOT (
+                $2 AND r.provider='stripe' AND r.kind='chargeback' AND r.outcome='fenced'
+                AND EXISTS (
+                    SELECT FROM coin_capture_reversals loss JOIN stripe_dispute_reinstatements w
+                      ON w.order_id=loss.order_id AND w.dispute_id=loss.dispute_id
+                    WHERE loss.order_id=r.order_id AND loss.event_id=r.provider_event_id AND loss.phase='lost'
+                )
+             )",
+        )
+        .bind(order)
+        .bind(self.provider.merchant().is_some())
+        .fetch_optional(db)
+        .await
     }
 
     /// `paid` or `failed`. A payer no longer eligible (restricted, closed,
@@ -2119,7 +2140,7 @@ pub(crate) async fn sandbox_receipt_in(
 }
 
 #[cfg(test)]
-pub(super) mod cutover_tests {
+pub(crate) mod cutover_tests {
     use super::*;
     use crate::{PaymentEvent, coin::parse_packages};
     use oteryn_wallet::{

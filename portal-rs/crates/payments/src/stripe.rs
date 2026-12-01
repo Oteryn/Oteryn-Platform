@@ -1,7 +1,7 @@
 //! Stripe Checkout for the native coin purchase service.
 mod inbox;
 pub(crate) use inbox::RefundReadback;
-pub(crate) use inbox::lock_financial_evidence;
+pub(crate) use inbox::{bridge_fenced_loss, lock_financial_evidence};
 mod reconciliation;
 mod recovery;
 mod settlement;
@@ -614,13 +614,13 @@ impl StripeProvider {
                     }
                     (Some(outcome), _, _) => outcome,
                     (None, false, Some(reference)) if full => RefundOutcome::Superseded(reference),
+                    (None, false, _) if closed_dispute.is_some() => {
+                        RefundOutcome::Refused(closed_dispute.ok_or(Error::Unavailable)?)
+                    }
                     (None, false, Some(reference))
                         if succeeded > capture.principal - refund.amount.minor_units =>
                     {
                         RefundOutcome::Refused(reference)
-                    }
-                    (None, false, None) if closed_dispute.is_some() => {
-                        RefundOutcome::Refused(closed_dispute.ok_or(Error::Unavailable)?)
                     }
                     _ => return Err(Error::Unavailable),
                 };

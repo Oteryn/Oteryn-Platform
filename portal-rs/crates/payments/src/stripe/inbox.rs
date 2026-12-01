@@ -276,7 +276,6 @@ struct Binding {
     payment_intent: Option<String>,
     minor_units: i64,
     currency: String,
-    delivered: bool,
 }
 
 struct Journal {
@@ -285,7 +284,11 @@ struct Journal {
     effect: Option<Effect>,
 }
 
-fn scoped_event_id(environment: &str, merchant: &str, event_id: &str) -> Result<String, Error> {
+pub(super) fn scoped_event_id(
+    environment: &str,
+    merchant: &str,
+    event_id: &str,
+) -> Result<String, Error> {
     let scope =
         serde_json::to_vec(&(environment, merchant, event_id)).map_err(|_| Error::InvalidInput)?;
     Ok(format!("stripe:{:x}", Sha256::digest(scope)))
@@ -443,21 +446,32 @@ impl Service {
                              OR (e.effect->'action'->'Dispute'->>'capture'=c.capture_id
                                  AND e.effect->'action'->'Dispute'->>'status'='won'
                                  AND EXISTS (
-                                     SELECT FROM coin_capture_reversals r
-                                     JOIN stripe_dispute_revisions d
-                                       ON d.environment=c.environment AND d.merchant=c.merchant
-                                      AND d.order_id=c.order_id AND d.event_id=e.event_id
-                                      AND d.dispute_id=r.dispute_id AND d.capture_id=c.capture_id
-                                     WHERE r.order_id=c.order_id AND r.phase='lost'
+                                     SELECT FROM stripe_dispute_revisions d
+                                     WHERE d.environment=c.environment AND d.merchant=c.merchant
+                                       AND d.order_id=c.order_id AND d.event_id=e.event_id
+                                       AND d.capture_id=c.capture_id
+                                       AND (EXISTS (
+                                           SELECT FROM coin_capture_reversals r
+                                           WHERE r.order_id=d.order_id AND r.dispute_id=d.dispute_id AND r.phase='lost'
+                                       ) OR EXISTS (
+                                           SELECT FROM coin_purchase_reversals r
+                                           JOIN stripe_dispute_revisions prior ON prior.order_id=r.order_id
+                                           WHERE r.order_id=d.order_id AND r.provider='stripe'
+                                             AND r.kind='chargeback' AND r.outcome='fenced' AND NOT r.partial
+                                             AND prior.environment=d.environment AND prior.merchant=d.merchant
+                                             AND prior.dispute_id=d.dispute_id AND prior.capture_id=d.capture_id
+                                             AND prior.minor_units=d.minor_units AND prior.currency=d.currency
+                                             AND prior.status='lost' AND prior.provider_time<d.provider_time
+                                       ))
                                        AND NOT EXISTS (
                                            SELECT FROM stripe_dispute_revisions newer
                                            WHERE newer.order_id=c.order_id AND newer.environment=c.environment
-                                             AND newer.merchant=c.merchant AND newer.dispute_id=r.dispute_id
+                                             AND newer.merchant=c.merchant AND newer.dispute_id=d.dispute_id
                                              AND newer.status='lost' AND newer.provider_time>=d.provider_time
                                        )
                                        AND NOT EXISTS (
                                            SELECT FROM stripe_dispute_reinstatements w
-                                           WHERE w.order_id=r.order_id AND w.dispute_id=r.dispute_id
+                                           WHERE w.order_id=d.order_id AND w.dispute_id=d.dispute_id
                                        )
                                  )))
                        )))
@@ -608,8 +622,7 @@ impl Service {
         };
         let binding: Option<Binding> = sqlx::query_as(
             "SELECT r.order_id,o.payer_account_id AS payer,o.payment_intent_id AS intent,
-                    s.session_id AS session,s.payment_intent,r.minor_units,r.currency,
-                    o.receipt_id IS NOT NULL AS delivered
+                    s.session_id AS session,s.payment_intent,r.minor_units,r.currency
              FROM stripe_checkout_requests r JOIN stripe_checkouts s USING(order_id)
              JOIN coin_purchase_orders o ON o.id=r.order_id
              JOIN payment_intents i ON i.id=o.payment_intent_id AND i.provider='stripe'
@@ -636,17 +649,6 @@ impl Service {
                 .await?;
             return Ok((Some(Outcome::Rejected), false));
         }
-        let partial = effect.amount.minor_units < binding.minor_units;
-        // Once a delivery exists, even a whole loss must account for prior
-        // increments. Before delivery, a whole loss uses the original fence.
-        let delivered = binding.delivered
-            || sqlx::query_scalar::<_, bool>(
-                "SELECT receipt_id IS NOT NULL FROM coin_purchase_orders WHERE id=$1",
-            )
-            .bind(binding.order_id)
-            .fetch_one(&mut **tx)
-            .await?;
-        let incremental = partial || delivered;
         let mut missing_capture = false;
         let state = match &effect.action {
             Action::Checkout { session, state, .. } => {
@@ -800,7 +802,7 @@ impl Service {
             intent_id: binding.intent,
             provider_reference: binding.session,
             amount: Amount {
-                minor_units: if incremental && reversal {
+                minor_units: if reversal {
                     effect.amount.minor_units
                 } else {
                     binding.minor_units
@@ -809,9 +811,7 @@ impl Service {
             },
             state,
         };
-        if reversal
-            && (incremental || matches!(&effect.action, Action::Dispute(d) if d.status == "won"))
-        {
+        if reversal {
             let phase = match &effect.action {
                 Action::Refund { .. } => CapturePhase::Refund,
                 Action::Dispute(dispute) if dispute.status == "won" => {
@@ -984,9 +984,16 @@ impl Service {
         }
         if dispute.status == "won" {
             let eligible: bool = sqlx::query_scalar(
-                "SELECT EXISTS (
+                "SELECT (EXISTS (
                      SELECT FROM coin_capture_reversals WHERE order_id=$1 AND dispute_id=$2 AND phase='lost'
-                 ) AND NOT EXISTS (
+                 ) OR EXISTS (
+                     SELECT FROM coin_purchase_reversals r
+                     JOIN stripe_dispute_revisions d ON d.order_id=r.order_id
+                     WHERE r.order_id=$1 AND r.provider='stripe' AND r.kind='chargeback'
+                       AND r.outcome='fenced' AND NOT r.partial
+                       AND d.dispute_id=$2 AND d.environment=$3 AND d.merchant=$4 AND d.status='lost'
+                       AND d.minor_units=$6 AND d.capture_id=$7 AND d.currency=$8
+                 )) AND NOT EXISTS (
                      SELECT FROM stripe_dispute_revisions
                      WHERE order_id=$1 AND environment=$3 AND merchant=$4 AND dispute_id=$2
                        AND status='lost' AND provider_time >= $5
@@ -997,6 +1004,9 @@ impl Service {
             .bind(&self.provider.environment)
             .bind(merchant)
             .bind(timestamp)
+            .bind(effect.amount.minor_units)
+            .bind(&dispute.capture)
+            .bind(&effect.amount.currency)
             .fetch_one(&mut *db)
             .await?;
             return Ok(if eligible && !persisted {
@@ -1100,8 +1110,7 @@ impl Service {
         let mut tx = self.provider.pool.begin().await?;
         let binding: Option<Binding> = sqlx::query_as(
             "SELECT r.order_id,o.payer_account_id AS payer,o.payment_intent_id AS intent,
-                    s.session_id AS session,s.payment_intent,r.minor_units,r.currency,
-                    o.receipt_id IS NOT NULL AS delivered
+                    s.session_id AS session,s.payment_intent,r.minor_units,r.currency
              FROM stripe_checkout_requests r JOIN stripe_checkouts s USING(order_id)
              JOIN coin_purchase_orders o ON o.id=r.order_id
              WHERE r.environment=$1 AND r.merchant=$2 AND r.order_id=$3
@@ -1200,6 +1209,9 @@ impl StripeProvider {
             effect: Some(effect),
         };
         match service.ingest(merchant, &event, &digest).await? {
+            // The worker checks for a durable booking disposition before
+            // completing the job. The inbox owns any remaining reversal work.
+            Delivery::Queued { .. } if refund.coins > 0 => Ok(()),
             Delivery::Accepted { .. }
             | Delivery::Replay {
                 outcome: Outcome::Applied | Outcome::Ignored,
@@ -1208,4 +1220,57 @@ impl StripeProvider {
             _ => Err(Error::Unavailable),
         }
     }
+}
+
+/// Older whole losses used a native, pre-credit fence. Copy its signed loss
+/// into the capture journal only when it matches the exact original event.
+pub(crate) async fn bridge_fenced_loss(
+    db: &mut PgConnection,
+    order: Uuid,
+    dispute: &str,
+    amount: i64,
+    merchant: &str,
+) -> Result<bool, Error> {
+    let candidates: Vec<(String, String, Vec<u8>, String, Uuid)> = sqlx::query_as(
+        "SELECT d.environment,d.event_id,e.body_sha256,r.provider_event_id,r.payer_account_id
+         FROM coin_purchase_reversals r
+         JOIN stripe_capture_evidence c ON c.order_id=r.order_id
+         JOIN stripe_dispute_revisions d ON d.order_id=c.order_id AND d.environment=c.environment
+           AND d.merchant=c.merchant AND d.capture_id=c.capture_id AND d.payer=r.payer_account_id
+         JOIN stripe_verified_events e ON e.environment=d.environment AND e.merchant=d.merchant
+           AND e.event_id=d.event_id
+         WHERE r.order_id=$1 AND d.dispute_id=$2 AND d.minor_units=$3 AND c.minor_units=$3
+           AND c.merchant=$4 AND d.currency=c.currency AND d.status='lost'
+           AND r.provider='stripe' AND r.kind='chargeback' AND r.outcome='fenced' AND NOT r.partial",
+    )
+    .bind(order).bind(dispute).bind(amount).bind(merchant)
+    .fetch_all(&mut *db).await?;
+    for (environment, event, digest, scoped, payer) in candidates {
+        if scoped_event_id(&environment, merchant, &event)? != scoped {
+            continue;
+        }
+        sqlx::query(
+            "INSERT INTO stripe_events(event_id,body_sha256,outcome) VALUES($1,$2,'applied')
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&scoped)
+        .bind(digest)
+        .execute(&mut *db)
+        .await?;
+        sqlx::query(
+            "INSERT INTO coin_capture_reversals(id,order_id,event_id,payer,phase,dispute_id,
+                  minor_units,coins,allocated,debited,dispute_debit_proven)
+             VALUES($1,$2,$3,$4,'lost',$5,$6,0,0,0,false)",
+        )
+        .bind(oteryn_core::new_id())
+        .bind(order)
+        .bind(scoped)
+        .bind(payer)
+        .bind(dispute)
+        .bind(amount)
+        .execute(&mut *db)
+        .await?;
+        return Ok(true);
+    }
+    Ok(false)
 }

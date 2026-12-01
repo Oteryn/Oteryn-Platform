@@ -3663,6 +3663,21 @@ async fn pg_payment_reconciliation_view_requires_rbac_and_csrf_and_audits_resolu
     .await
     .unwrap();
 
+    let dispute: Uuid = sqlx::query_scalar(
+        "INSERT INTO payment_reconciliation_discrepancies
+           (first_run_id,environment,merchant,kind,reference,reason,
+            local_evidence,provider_evidence,evidence_sha256)
+         SELECT first_run_id,environment,merchant,'dispute','dp_fixture','status_mismatch',
+                $2,$3,repeat('b',64)
+         FROM payment_reconciliation_discrepancies WHERE id=$1 RETURNING id",
+    )
+    .bind(id)
+    .bind(json!({"fact":{"amount":499,"currency":"PLN","status":"lost"}}))
+    .bind(json!({"fact":{"amount":499,"currency":"PLN","status":"won"}}))
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+
     let make_app = |actor, flags| {
         router(
             h.pool.clone(),
@@ -3730,7 +3745,31 @@ async fn pg_payment_reconciliation_view_requires_rbac_and_csrf_and_audits_resolu
         .split('"')
         .next()
         .unwrap();
-    let post = |cookie: &str, csrf: &str, note: &str| {
+    assert!(html.contains("dp_fixture"));
+    assert!(html.contains("Dispute status mismatch"));
+    let polish = staff
+        .clone()
+        .oneshot(
+            HttpRequest::get(url)
+                .header("host", "staff.test")
+                .header("accept-language", "pl")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(polish.status(), StatusCode::OK);
+    let polish = String::from_utf8(
+        to_bytes(polish.into_body(), 100_000)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(polish.contains("dp_fixture"));
+    assert!(polish.contains("Niezgodność stanu sporu"));
+
+    let post = |id: Uuid, cookie: &str, csrf: &str, note: &str| {
         HttpRequest::post(format!("{url}/{id}/resolve"))
             .header("host", "staff.test")
             .header("origin", "https://staff.test")
@@ -3777,7 +3816,7 @@ async fn pg_payment_reconciliation_view_requires_rbac_and_csrf_and_audits_resolu
     let note = "Confirmed+outside+the+portal";
     assert_eq!(
         moderator
-            .oneshot(post(&mod_cookie, mod_csrf, note))
+            .oneshot(post(id, &mod_cookie, mod_csrf, note))
             .await
             .unwrap()
             .status(),
@@ -3793,7 +3832,7 @@ async fn pg_payment_reconciliation_view_requires_rbac_and_csrf_and_audits_resolu
         assert_eq!(
             staff
                 .clone()
-                .oneshot(post(&cookie, token, note))
+                .oneshot(post(id, &cookie, token, note))
                 .await
                 .unwrap()
                 .status(),
@@ -3815,6 +3854,15 @@ async fn pg_payment_reconciliation_view_requires_rbac_and_csrf_and_audits_resolu
     assert_eq!(
         (actor, stored.as_str(), audit_count),
         (h.actor, "Confirmed outside the portal", 1)
+    );
+    assert_eq!(
+        staff
+            .clone()
+            .oneshot(post(dispute, &cookie, csrf, note))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SEE_OTHER
     );
     let page = staff.oneshot(get()).await.unwrap();
     assert_eq!(page.status(), StatusCode::OK);

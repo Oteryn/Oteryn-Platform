@@ -141,13 +141,17 @@ impl Reconciliation {
                      ORDER BY window_end DESC LIMIT 1
                  ), '') AS after_id
              ), latest AS (
-                 SELECT DISTINCT ON (dispute_id) dispute_id,status
+                 SELECT DISTINCT ON (dispute_id) dispute_id,order_id,status
                  FROM stripe_dispute_revisions,cursor
                  WHERE environment=$1 AND merchant=$2 AND dispute_id>after_id
                  ORDER BY dispute_id,provider_time DESC,
                           (status IN ('won','lost','withdrawn','prevented')) DESC,event_id
              )
-             SELECT dispute_id FROM latest WHERE status IN ('open','inquiry')
+             SELECT dispute_id FROM latest l WHERE status IN ('open','inquiry')
+                OR (status='lost' AND NOT EXISTS (
+                    SELECT FROM stripe_dispute_reinstatements w
+                    WHERE w.order_id=l.order_id AND w.dispute_id=l.dispute_id
+                ))
              ORDER BY dispute_id LIMIT 100",
         )
         .bind(&provider.environment)

@@ -2698,15 +2698,56 @@ async fn production_lcfa_ownership_refuses_without_purchase_writes() -> TestResu
         .execute(&db.pool)
         .await?;
 
+    // Authenticate before simulating the concurrent character creation.
+    let authenticated = service.payer(&token).await?;
+    assert_eq!(authenticated, payer);
+    let request = order_body(Uuid::now_v7(), &quote, Some(mine));
+    let order_request = CoinOrderRequest::decode(request.as_bytes()).ok_or("order body")?;
+    // Character creation retains this account lock before it publishes a command.
+    let mut creation = db.pool.begin().await?;
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *creation)
+        .await?;
+    sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR NO KEY UPDATE")
+        .bind(payer)
+        .execute(&mut *creation)
+        .await?;
+    let create = tokio::spawn({
+        let service = service.clone();
+        async move { service.create_order(authenticated, &order_request).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))
+                    AND query LIKE 'SELECT id FROM accounts WHERE id=%FOR SHARE')",
+            )
+            .bind(blocker)
+            .fetch_one(&db.pool)
+            .await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    let can_publish: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(22005160000)")
+        .fetch_one(&mut *creation)
+        .await?;
+    creation.commit().await?;
+    assert!(
+        can_publish,
+        "coin order held the publication fence while waiting for the account"
+    );
+    let order = create.await??;
+    let replay = post(db.app(&service), &token, request).await;
+    assert_eq!(replay.0, StatusCode::OK);
+    assert_eq!(json(&replay.1)["order_id"], order.order_id.to_string());
     assert_eq!(
-        post(
-            db.app(&service),
-            &token,
-            order_body(Uuid::now_v7(), &quote, Some(mine))
-        )
-        .await
-        .0,
-        StatusCode::OK
+        db.count("SELECT count(*) FROM coin_purchase_orders")
+            .await?,
+        1
     );
     db.close().await?;
     eprintln!(
