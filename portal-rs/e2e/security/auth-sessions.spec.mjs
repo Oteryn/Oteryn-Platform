@@ -1,7 +1,7 @@
 import { test, expect } from '../fixtures.mjs';
 import { csrfRejected, login, logout, password, seedPasswordRange, submit, waitForLoginBudget } from '../helpers.mjs';
 import { query } from '../staff-rbac-helpers.mjs';
-import { cookie, expectSession, hash, otherBrowser, postForm, seedAccount } from './auth-fixtures.mjs';
+import { cookie, expectSession, formCookie, hash, otherBrowser, postForm, seedAccount } from './auth-fixtures.mjs';
 
 test.use({ trace: 'off', screenshot: 'off' });
 
@@ -12,7 +12,7 @@ test('login and sudo rotate sessions, and logout removes the active session', as
   const second = await otherBrowser(browser, info);
   try {
     await page.goto(`/${lang}/login`);
-    const anonymous = await cookie(context);
+    const anonymous = await cookie(context, formCookie);
     await expectSession(anonymous, null);
     // Earlier tests share the per-source login limit.
     await waitForLoginBudget();
@@ -121,7 +121,8 @@ test('session list and targeted revoke preserve the current browser, then passwo
     await expect(page).toHaveURL(/\/login$/);
     await expectSession(beforeChange);
     await expectSession(concurrent);
-    expect(await cookie(context) !== beforeChange, 'password change replaced the active session').toBe(true);
+    expect(await cookie(context), 'password change leaves the browser cookie slot alone').toBe(beforeChange);
+    await expectSession(await cookie(context, formCookie), null);
     await login(page, lang, { ...account, password: next });
     await expectSession(await cookie(context), account.id);
   } finally {

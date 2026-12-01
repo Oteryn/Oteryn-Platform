@@ -1,7 +1,7 @@
 import { test, expect } from '../fixtures.mjs';
 import { login, waitForLoginBudget } from '../helpers.mjs';
 import { query } from '../staff-rbac-helpers.mjs';
-import { cookie, expectSession, otherBrowser, seedAccount } from './auth-fixtures.mjs';
+import { cookie, expectSession, formCookie, otherBrowser, seedAccount } from './auth-fixtures.mjs';
 
 test.use({ trace: 'off', screenshot: 'off' });
 
@@ -73,7 +73,7 @@ test('Chromium WebAuthn registers, signs in with, and removes a discoverable pas
     await expect(page.locator('[data-passkey=authenticate]')).toBeVisible();
 
     const [{ id }] = await query('SELECT id FROM account_passkeys WHERE account_id=$1', [account.id]);
-    const guest = await cookie(context);
+    const guest = await cookie(context, formCookie);
     await checkCsrf('/authenticate/start');
     await finish(page.locator('[data-passkey=authenticate]'), '/authenticate/finish');
     const remove = page.locator('[data-remove]');

@@ -94,11 +94,7 @@ async fn postgres_session_page_csrf_owner_bad_input_and_signout() -> TestResult 
         .await?;
     assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(response.headers()[header::LOCATION], "/en/login");
-    assert!(
-        response.headers()[header::SET_COOKIE]
-            .to_str()?
-            .contains("Max-Age=0")
-    );
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM web_sessions WHERE account_id=$1")
         .bind(account)
         .fetch_one(&db.pool)
@@ -111,6 +107,34 @@ async fn postgres_session_page_csrf_owner_bad_input_and_signout() -> TestResult 
             .status(),
         StatusCode::FOUND
     );
+    let (bulk_owner, bulk_cookie, bulk_csrf, _) = fixture(&db.pool, "bulk revoke").await;
+    let bulk = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/pl/account/sessions/all",
+            &bulk_cookie,
+            &format!("_csrf={bulk_csrf}"),
+        ))
+        .await?;
+    assert_eq!(bulk.status(), StatusCode::FOUND);
+    assert_eq!(bulk.headers()[header::LOCATION], "/pl/login");
+    assert!(!bulk.headers().contains_key(header::SET_COOKIE));
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM web_sessions WHERE account_id=$1")
+            .bind(bulk_owner)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(remaining, 0);
+    let replay = app
+        .oneshot(request(
+            "POST",
+            "/pl/account/sessions/all",
+            &bulk_cookie,
+            &format!("_csrf={bulk_csrf}"),
+        ))
+        .await?;
+    assert_eq!(replay.status(), StatusCode::FORBIDDEN);
     db.close().await?;
     Ok(())
 }

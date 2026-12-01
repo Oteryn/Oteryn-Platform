@@ -488,3 +488,93 @@ async fn postgres_email_change_without_delivery_preserves_recovery_key_and_sessi
     db.close().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn committed_email_recovery_uses_only_anonymous_form_cookie() -> TestResult {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('current@example.invalid',$1,'active','pl',now()) RETURNING id",
+    )
+    .bind(oteryn_identity::password::hash("test-password")?)
+    .fetch_one(&db.pool)
+    .await?;
+    let raw = "a".repeat(64);
+    let csrf = "b".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+         VALUES(sha256($1::bytea),$2,$3,'email recovery',now()+interval '1 hour',now()+interval '1 day')",
+    )
+    .bind(raw.as_bytes())
+    .bind(id)
+    .bind(&csrf)
+    .execute(&db.pool)
+    .await?;
+    let service = Service {
+        pool: db.pool.clone(),
+        enabled: true,
+        origin: "https://portal.example.invalid".into(),
+        security: Arc::new(Authority),
+    };
+    let app = router(service, SessionLayer::new(db.pool.clone()), true);
+    let path = "/pl/account/security/email";
+    let old = format!("{}={raw}", session::COOKIE_NAME);
+    let fields = "email=new%40example.invalid&email_confirmation=new%40example.invalid&current_password=test-password&proof=verified-test-proof&recovery=true";
+    let denied = app
+        .clone()
+        .oneshot(req("POST", path, &old, fields)?)
+        .await?;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert!(!denied.headers().contains_key(header::SET_COOKIE));
+    let fields = format!("_csrf={csrf}&{fields}");
+    let result = app
+        .clone()
+        .oneshot(req("POST", path, &old, &fields)?)
+        .await?;
+    assert_eq!(result.status(), StatusCode::FOUND);
+    assert_eq!(
+        result.headers()[header::LOCATION],
+        "/pl/email-change/recover"
+    );
+    let mut cookies = result.headers().get_all(header::SET_COOKIE).iter();
+    let form = cookies
+        .next()
+        .ok_or("form cookie")?
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("form cookie pair")?;
+    assert_eq!(
+        form.split_once('=').ok_or("form ID")?.0,
+        session::FORM_COOKIE_NAME
+    );
+    assert!(cookies.next().is_none());
+    let replay = app
+        .clone()
+        .oneshot(req("POST", path, &format!("{old}; {form}"), &fields)?)
+        .await?;
+    assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+    let (old_resolves, pending): (bool, i64) = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM web_sessions WHERE id_hash=sha256($1::bytea)),
+                (SELECT count(*) FROM account_email_changes WHERE account_id=$2 AND immediate)",
+    )
+    .bind(raw.as_bytes())
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(!old_resolves);
+    assert_eq!(pending, 1);
+    let landing = app
+        .oneshot(req(
+            "GET",
+            "/pl/email-change/recover",
+            &format!("{old}; {form}"),
+            "",
+        )?)
+        .await?;
+    assert_eq!(landing.status(), StatusCode::OK);
+    assert!(!landing.headers().contains_key(header::SET_COOKIE));
+    db.close().await
+}

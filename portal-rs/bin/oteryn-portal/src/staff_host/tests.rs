@@ -101,7 +101,7 @@ async fn staff_host_homes_redirect_and_public_routes_keep_their_responses() -> T
 
 async fn form_page(response: Response) -> TestResult<(String, String, String)> {
     assert_eq!(response.status(), StatusCode::OK);
-    let cookie = session_cookie(&response)?;
+    let cookie = session_cookie(&response, oteryn_web::session::FORM_COOKIE_NAME)?;
     let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
     let csrf = csrf_token(&html)?.to_owned();
     Ok((cookie, csrf, html))
@@ -115,17 +115,14 @@ fn csrf_token(html: &str) -> TestResult<&str> {
         .0)
 }
 
-fn session_cookie(response: &Response) -> TestResult<String> {
+fn session_cookie(response: &Response, name: &str) -> TestResult<String> {
     Ok(response
         .headers()
         .get_all(header::SET_COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .filter_map(|value| value.split_once(';').map(|(pair, _)| pair))
-        .find(|pair| {
-            pair.strip_prefix(COOKIE_NAME)
-                .is_some_and(|value| value.len() > 1)
-        })
+        .find(|pair| pair.strip_prefix(name).is_some_and(|value| value.len() > 1))
         .ok_or("missing session cookie")?
         .to_owned())
 }
@@ -180,7 +177,7 @@ async fn finish_mfa(
         .await?;
     assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(response.headers()[header::LOCATION], "/en/mfa/challenge");
-    let pending_cookie = session_cookie(&response)?;
+    let pending_cookie = session_cookie(&response, oteryn_web::session::FORM_COOKIE_NAME)?;
     assert_ne!(pending_cookie, cookie);
     let response = app
         .clone()
@@ -213,7 +210,7 @@ async fn finish_mfa(
         }
     );
     assert_eq!(response.headers()[header::LOCATION], destination);
-    let authenticated_cookie = session_cookie(&response)?;
+    let authenticated_cookie = session_cookie(&response, COOKIE_NAME)?;
     assert_ne!(authenticated_cookie, pending_cookie);
     Ok(authenticated_cookie)
 }

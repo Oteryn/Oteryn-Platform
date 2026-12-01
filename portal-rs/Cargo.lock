@@ -3423,6 +3423,7 @@ dependencies = [
  "tracing-subscriber",
  "unic-langid",
  "uuid",
+ "webauthn-authenticator-rs",
  "x509-parser",
 ]
 

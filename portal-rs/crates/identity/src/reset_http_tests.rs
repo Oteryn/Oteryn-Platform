@@ -235,11 +235,35 @@ async fn browser_reset_success_and_bad_input() -> TestResult {
             );
         } else {
             assert_eq!(response.headers()["location"], "/en/login");
-            assert!(
-                response.headers()["set-cookie"]
-                    .to_str()?
-                    .contains("Max-Age=0")
-            );
+            assert!(!response.headers().contains_key("set-cookie"));
+        }
+    }
+    let replay = app.clone().oneshot(post(
+        "/en/reset-password", &cookie,
+        format!("_csrf={csrf}&email=browser%40example.test&token={token}&password=a+long+new+password&password_confirmation=a+long+new+password"),
+    )).await?;
+    assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+    assert!(!replay.headers().contains_key("set-cookie"));
+    for lang in ["en", "pl"] {
+        for path in [
+            "forgot-password".to_owned(),
+            "reset-password".to_owned(),
+            format!("reset-password/{token}"),
+        ] {
+            let form = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::get(format!("/{lang}/{path}"))
+                        .header("cookie", &cookie)
+                        .body(axum::body::Body::empty())?,
+                )
+                .await?;
+            assert_eq!(form.status(), StatusCode::OK);
+            let pair = form.headers()["set-cookie"]
+                .to_str()?
+                .split_once('=')
+                .ok_or("form cookie")?;
+            assert_eq!(pair.0, session::FORM_COOKIE_NAME);
         }
     }
     let hash: String = sqlx::query_scalar("SELECT password_hash FROM accounts WHERE id=$1")

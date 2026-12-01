@@ -1,6 +1,6 @@
 import { test, expect } from '../fixtures.mjs';
 import { csrfRejected, login } from '../helpers.mjs';
-import { cookie, expectSession, otherBrowser, postForm, seedAccount } from './auth-fixtures.mjs';
+import { cookie, expectSession, formCookie, otherBrowser, postForm, seedAccount } from './auth-fixtures.mjs';
 
 test.use({ trace: 'off', screenshot: 'off' });
 
@@ -27,7 +27,7 @@ test('auth form POST aliases reject missing CSRF and login rejects another brows
     for (const route of guestRoutes) await csrfRejected(page, prefix + route);
   }
 
-  const guest = await cookie(context);
+  const guest = await cookie(context, formCookie);
   const second = await otherBrowser(browser, info);
   try {
     const other = await second.newPage();

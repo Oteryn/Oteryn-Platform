@@ -469,3 +469,124 @@ async fn passkey_management_distinguishes_storage_failure_from_refusal()
     );
     db.close().await
 }
+
+#[tokio::test]
+async fn passkey_registration_and_removal_revoke_without_overwriting_cookie() {
+    use serde_json::{Value, json};
+    use webauthn_authenticator_rs::{WebauthnAuthenticator, softpasskey::SoftPasskey};
+
+    let db = database::Database::open()
+        .await
+        .unwrap()
+        .expect("PostgreSQL required");
+    let account: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+         VALUES('credential@example.test',$1,'active',now(),'en') RETURNING id",
+    )
+    .bind(oteryn_identity::password::hash("test-only-password").unwrap())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let app = app(&db, Some(account)).await;
+    let password = r#"{"password":"test-only-password"}"#;
+    let start = app
+        .clone()
+        .oneshot(request("register/start", password, CSRF, true))
+        .await
+        .unwrap();
+    assert_eq!(start.status(), StatusCode::OK);
+    let start: Value =
+        serde_json::from_slice(&to_bytes(start.into_body(), 65536).await.unwrap()).unwrap();
+    let mut options = start["options"].clone();
+    // The test authenticator provides real attestation but has no resident storage.
+    options["publicKey"]["authenticatorSelection"]["residentKey"] = json!("discouraged");
+    options["publicKey"]["authenticatorSelection"]["requireResidentKey"] = json!(false);
+    let input = SoftPasskey::new(true)
+        .do_registration(
+            "https://example.test".parse().unwrap(),
+            serde_json::from_value(options).unwrap(),
+        )
+        .unwrap();
+    let finish = json!({"token":start["token"],"credential":input}).to_string();
+    let refused = app
+        .clone()
+        .oneshot(request("register/finish", &finish, "wrong", true))
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert!(!refused.headers().contains_key("set-cookie"));
+    let response = app
+        .clone()
+        .oneshot(request("register/finish", &finish, CSRF, true))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!response.headers().contains_key("set-cookie"));
+    let key: Uuid = sqlx::query_scalar("SELECT id FROM account_passkeys WHERE account_id=$1")
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let sessions = || {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM web_sessions WHERE account_id=$1")
+            .bind(account)
+            .fetch_one(&db.pool)
+    };
+    assert_eq!(sessions().await.unwrap(), 0);
+    let replay = app
+        .clone()
+        .oneshot(request("register/finish", &finish, CSRF, true))
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+
+    for lang in ["en", "pl"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/{lang}/account/passkeys"))
+                    .header("cookie", format!("{}={COOKIE}", session::COOKIE_NAME))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let form_cookie = response.headers()["set-cookie"].to_str().unwrap();
+        assert_eq!(
+            form_cookie.split_once('=').unwrap().0,
+            session::FORM_COOKIE_NAME
+        );
+    }
+
+    seed_session(&db, Some(account)).await;
+    let path = format!("{key}/remove");
+    let refused = app
+        .clone()
+        .oneshot(request(&path, r#"{"password":"wrong"}"#, CSRF, true))
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert_eq!(sessions().await.unwrap(), 1);
+    let removed = app
+        .clone()
+        .oneshot(request(&path, password, CSRF, true))
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), StatusCode::OK);
+    assert!(!removed.headers().contains_key("set-cookie"));
+    assert_eq!(sessions().await.unwrap(), 0);
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM account_passkeys WHERE account_id=$1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, 0);
+    let replay = app
+        .oneshot(request(&path, password, CSRF, true))
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+    db.close().await.unwrap();
+}

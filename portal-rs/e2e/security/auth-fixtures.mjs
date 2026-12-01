@@ -5,6 +5,7 @@ import { login, password, pool } from '../helpers.mjs';
 import { query } from '../staff-rbac-helpers.mjs';
 
 export const sessionCookie = '__Host-oteryn_session';
+export const formCookie = '__Host-oteryn_form';
 export const deviceCookie = '__Host-oteryn_mfa_device';
 export const emailAddress = () => `auth-${randomUUID()}@example.invalid`;
 export const hash = value => createHash('sha256').update(value).digest();

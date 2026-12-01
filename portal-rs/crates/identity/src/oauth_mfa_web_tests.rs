@@ -489,7 +489,7 @@ async fn challenge_flow(db: &Database) -> Result {
     .fetch_one(&db.pool)
     .await?;
     assert_eq!(stored.as_deref(), Some(target.as_str()));
-    assert!(guest.starts_with("__Host-oteryn_session="));
+    assert!(guest.starts_with("__Host-oteryn_form="));
     let signed_in = cookie;
     let r = app
         .clone()

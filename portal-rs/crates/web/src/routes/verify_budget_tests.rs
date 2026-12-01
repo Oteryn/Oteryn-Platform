@@ -142,7 +142,7 @@ async fn verify_legacy_oauth_return(
     assert_eq!(response.status(), StatusCode::OK);
     let cookie = response.headers()["set-cookie"].to_str()?;
     let fresh = cookie
-        .strip_prefix(&format!("{}=", crate::session::COOKIE_NAME))
+        .strip_prefix(&format!("{}=", crate::session::FORM_COOKIE_NAME))
         .and_then(|rest| rest.split_once(';'))
         .ok_or("missing replacement session cookie")?
         .0;

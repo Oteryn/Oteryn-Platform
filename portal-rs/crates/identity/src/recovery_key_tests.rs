@@ -529,12 +529,34 @@ async fn postgres_browser_recovery_success_bad_input_and_no_secret_echo() -> Res
         .await?;
     assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(response.headers()[header::LOCATION], "/en/login");
-    let flash: String = sqlx::query_scalar(
-        "SELECT data->>'identity.recovery_key_flash' FROM web_sessions WHERE account_id IS NULL",
+    let mut cookies = response.headers().get_all(header::SET_COOKIE).iter();
+    let (name, new_token) = cookies
+        .next()
+        .ok_or("flash cookie")?
+        .to_str()?
+        .split(';')
+        .next()
+        .and_then(|pair| pair.split_once('='))
+        .ok_or("flash cookie pair")?;
+    assert_eq!(name, oteryn_web::session::FORM_COOKIE_NAME);
+    assert!(cookies.next().is_none());
+    let (flash, was_revoked): (String, bool) = sqlx::query_as(
+        "SELECT data->>'identity.recovery_key_flash',
+            NOT EXISTS(SELECT 1 FROM web_sessions WHERE account_id=$2)
+         FROM web_sessions WHERE account_id IS NULL AND id_hash=$1",
     )
+    .bind(token_hash(new_token))
+    .bind(id)
     .fetch_one(&db.pool)
     .await?;
     assert_eq!(flash, "recovered");
+    assert!(was_revoked);
+    let replay = db
+        .app()
+        .oneshot(post("/en/recovery-key", &cookie, &form)?)
+        .await?;
+    assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+    assert!(!replay.headers().contains_key(header::SET_COOKIE));
     db.close().await
 }
 

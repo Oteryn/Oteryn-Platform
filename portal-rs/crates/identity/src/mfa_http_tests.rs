@@ -196,11 +196,54 @@ async fn r2_mfa_rotation_preserves_cookie_against_concurrent_verification()
     assert_eq!(refused.status(), StatusCode::FORBIDDEN);
     assert!(!refused.headers().contains_key(header::SET_COOKIE));
     let accepted = app
-        .oneshot(answer(challenge_cookie, &rotated_csrf)?)
+        .clone()
+        .oneshot(answer(
+            &format!("{old_cookie}; {challenge_cookie}"),
+            &rotated_csrf,
+        )?)
         .await?;
     assert_eq!(accepted.status(), StatusCode::FOUND);
     assert_eq!(accepted.headers()[header::LOCATION], target);
     assert!(accepted.headers().contains_key(header::SET_COOKIE));
+    let primary = accepted.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("primary cookie")?;
+    assert!(primary.starts_with(session::COOKIE_NAME));
+    for path in ["/en/login", "/pl/login"] {
+        let late = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get(path)
+                    .header(header::COOKIE, challenge_cookie)
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        assert_eq!(late.status(), StatusCode::OK);
+        let form = late.headers()[header::SET_COOKIE]
+            .to_str()?
+            .split(';')
+            .next()
+            .ok_or("late form cookie")?;
+        assert!(form.starts_with(session::FORM_COOKIE_NAME));
+        let still_signed_in = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get(path)
+                    .header(header::COOKIE, format!("{primary}; {form}"))
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        assert_eq!(still_signed_in.status(), StatusCode::OK);
+        let sha = primary.split_once('=').ok_or("session ID")?.1.as_bytes();
+        let (actual, csrf): (uuid::Uuid, String) = sqlx::query_as(
+            "SELECT session_id, csrf_token FROM web_sessions WHERE id_hash=sha256($1::bytea) AND account_id IS NOT NULL",
+        ).bind(sha).fetch_one(&db.pool).await?;
+        assert_eq!(actual, session_id);
+        let html = axum::body::to_bytes(still_signed_in.into_body(), 100_000).await?;
+        assert!(std::str::from_utf8(&html)?.contains(&csrf));
+    }
     verification_pool.close().await;
     db.close().await
 }
@@ -1301,11 +1344,7 @@ async fn enrollment_renders_recovery_codes_after_transactional_session_revocatio
     let response = app.oneshot(attempt("test+password", &code)?).await?;
     assert!(mfa.enrolled(id).await?);
     assert_eq!(response.status(), StatusCode::OK);
-    assert!(
-        response.headers()[header::SET_COOKIE]
-            .to_str()?
-            .contains("Max-Age=0")
-    );
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
     let html = String::from_utf8(
         axum::body::to_bytes(response.into_body(), 100_000)
             .await?

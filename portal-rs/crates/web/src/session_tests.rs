@@ -313,7 +313,7 @@ async fn check_public_router_session_deadlines(expected_idle: i32) -> TestResult
         .next()
         .ok_or("missing session cookie")?;
     let (name, id) = cookie.split_once('=').ok_or("missing session ID")?;
-    assert_eq!(name, COOKIE_NAME);
+    assert_eq!(name, FORM_COOKIE_NAME);
     let digest = hash(id);
     let deadlines = || async {
         sqlx::query_as::<_, (i32, OffsetDateTime, OffsetDateTime, OffsetDateTime)>(
@@ -439,15 +439,7 @@ async fn database_rotation_preserves_typed_data_and_revokes_old_id() -> TestResu
     rotate(&session, PrivilegeChange::Sudo(OffsetDateTime::now_utc())).await?;
     rotate(&session, PrivilegeChange::Logout).await?;
     assert!(session.inner.lock().await.record.is_none());
-    assert!(
-        session
-            .inner
-            .lock()
-            .await
-            .cookie
-            .as_ref()
-            .is_some_and(|v| v.contains("Max-Age=0"))
-    );
+    assert!(session.inner.lock().await.cookie.is_none());
     assert_eq!(session.get(SessionKey::<String>::new("flash")).await?, None);
     let anonymous = BrowserSession::new(pool, SessionConfig::default(), None, "");
     assert!(
@@ -887,5 +879,165 @@ async fn r10_admin_logout_uses_route_origin() -> TestResult {
         .await?;
     db.close().await?;
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_public_forms_preserve_primary_session() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    sqlx::query("UPDATE registration_abuse_policy SET enabled=true WHERE singleton")
+        .execute(&db.pool)
+        .await?;
+    oteryn_db::test_support::seed_final_signup_editions(
+        &db.pool,
+        oteryn_identity::consents::DEFAULT_LEGAL_VERSION,
+    )
+    .await?;
+    let proof = "a".repeat(64);
+    let pending: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,locale)
+         VALUES('late-form@example.test','unused','en') RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_email_tokens(account_id,token_hash,purpose,expires_at)
+                 VALUES($1,$2,'verify_email',now()+interval '1 hour')",
+    )
+    .bind(pending)
+    .bind(hash(&proof))
+    .execute(&db.pool)
+    .await?;
+    let signed_in = BrowserSession::new(db.pool.clone(), SessionConfig::default(), None, "");
+    rotate(&signed_in, PrivilegeChange::Login(Uuid::from_u128(42))).await?;
+    let old_token = signed_in
+        .inner
+        .lock()
+        .await
+        .record
+        .as_ref()
+        .ok_or("prior session")?
+        .id
+        .clone();
+    let until = OffsetDateTime::now_utc() + std::time::Duration::from_secs(300);
+    rotate(&signed_in, PrivilegeChange::Sudo(until)).await?;
+    let auth_csrf = signed_in.csrf_token().await?;
+    let primary = {
+        let inner = signed_in.inner.lock().await;
+        let (_, id) = inner
+            .cookie
+            .as_deref()
+            .and_then(|value| value.split(';').next())
+            .and_then(|pair| pair.split_once('='))
+            .ok_or("sudo cookie")?;
+        format!("{COOKIE_NAME}={id}")
+    };
+    let app = crate::router(
+        crate::AppState {
+            db: db.pool.clone(),
+        },
+        "static",
+    );
+    let peer = axum::extract::ConnectInfo("192.0.2.44:1234".parse::<SocketAddr>()?);
+    for lang in ["en", "pl"] {
+        let registration = format!("/{lang}/register");
+        let verification = format!("/{lang}/verify-email?token={proof}");
+        let recovery = format!("/{lang}/recovery-key");
+        let off = app
+            .clone()
+            .oneshot(
+                HttpRequest::get(recovery.as_str())
+                    .extension(peer)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(off.status(), StatusCode::NOT_FOUND);
+        assert!(!off.headers().contains_key(header::SET_COOKIE));
+        let enabled = app.clone().layer(Extension(
+            oteryn_identity::recovery_key::FeatureFlags::from([
+                oteryn_identity::recovery_key::FEATURE.to_owned(),
+            ]),
+        ));
+        for path in [&registration, &verification, &recovery] {
+            let response = enabled
+                .clone()
+                .oneshot(
+                    HttpRequest::get(path.as_str())
+                        .header(header::COOKIE, format!("{COOKIE_NAME}={old_token}"))
+                        .extension(peer)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let form = response.headers()[header::SET_COOKIE]
+                .to_str()?
+                .split(';')
+                .next()
+                .ok_or("form cookie")?;
+            assert_eq!(
+                form.split_once('=').ok_or("cookie pair")?.0,
+                FORM_COOKIE_NAME,
+                "{path}"
+            );
+            let cookies = format!("{primary}; {form}");
+            let response = enabled
+                .clone()
+                .oneshot(
+                    HttpRequest::get(verification.as_str())
+                        .header(header::COOKIE, &cookies)
+                        .extension(peer)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(!response.headers().contains_key(header::SET_COOKIE));
+            let body = to_bytes(response.into_body(), 100_000).await?;
+            assert!(
+                std::str::from_utf8(&body)?.contains(&auth_csrf),
+                "{path} replaced sudo"
+            );
+            let refused = enabled
+                .clone()
+                .oneshot(
+                    HttpRequest::post(verification.as_str())
+                        .header(header::COOKIE, &cookies)
+                        .header("x-csrf-token", "c".repeat(64))
+                        .extension(peer)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        }
+    }
+    let pending: bool =
+        sqlx::query_scalar("SELECT email_verified_at IS NULL FROM accounts WHERE id=$1")
+            .bind(pending)
+            .fetch_one(&db.pool)
+            .await?;
+    assert!(pending);
+    db.close().await
+}
+
+#[test]
+fn session_cookie_names_validate_independently() -> TestResult {
+    let mut headers = HeaderMap::new();
+    let old = "a".repeat(64);
+    let guest = "b".repeat(64);
+    headers.insert(
+        header::COOKIE,
+        format!("{COOKIE_NAME}={old}; {FORM_COOKIE_NAME}={guest}").parse()?,
+    );
+    assert_eq!(cookie_id(&headers, COOKIE_NAME)?, Some(old.as_str()));
+    assert_eq!(cookie_id(&headers, FORM_COOKIE_NAME)?, Some(guest.as_str()));
+    headers.append(
+        header::COOKIE,
+        format!("{FORM_COOKIE_NAME}={guest}").parse()?,
+    );
+    assert!(cookie_id(&headers, FORM_COOKIE_NAME).is_err());
+    headers.insert(
+        header::COOKIE,
+        format!("{COOKIE_NAME}=invalid; {FORM_COOKIE_NAME}={guest}").parse()?,
+    );
+    assert!(cookie_id(&headers, COOKIE_NAME).is_err());
     Ok(())
 }

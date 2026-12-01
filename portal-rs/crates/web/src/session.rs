@@ -19,6 +19,9 @@ use std::{
 use tokio::sync::Mutex;
 
 pub const COOKIE_NAME: &str = "__Host-oteryn_session";
+/// Anonymous form responses can arrive after authentication. Their cookie
+/// must be independent of the cookie that carries the authenticated session.
+pub const FORM_COOKIE_NAME: &str = "__Host-oteryn_form";
 
 fn referral_activity_enabled() -> bool {
     std::env::var("PORTAL_REFERRALS_ENABLED").as_deref() == Ok("true")
@@ -161,7 +164,7 @@ impl BrowserSession {
         let csrf = random_token()?;
         let session_id = sqlx::query_scalar("INSERT INTO web_sessions (id_hash, csrf_token, ip, user_agent_summary, idle_expires_at, absolute_expires_at) VALUES ($1,$2,$3::text::inet,$4,now()+make_interval(secs=>$5),now()+make_interval(secs=>$6)) RETURNING session_id")
             .bind(hash(&id)).bind(&csrf).bind(self.ip.map(|ip| ip.to_string())).bind(&self.agent).bind(f64::from(self.config.idle_seconds)).bind(f64::from(self.config.absolute_seconds)).fetch_one(&self.pool).await?;
-        inner.cookie = Some(cookie(&id));
+        inner.cookie = Some(cookie(FORM_COOKIE_NAME, &id));
         inner.record = Some(Record {
             session_id,
             id,
@@ -291,15 +294,16 @@ impl BrowserSession {
     }
 }
 
-/// Every authentication boundary uses this single function. Logout deletes the row;
-/// login and sudo replace the identifier and CSRF token atomically without extending lifetime.
+/// Logout revokes the presented token. Login and sudo replace the identifier
+/// and CSRF token atomically without extending lifetime.
 #[derive(Debug, Clone, Copy)]
 pub enum PrivilegeChange {
     Login(Uuid),
     AuthorizedLogin(Uuid, i64),
+    /// Revoke the presented session and discard any pending cookie write.
     Logout,
-    /// Clears the browser cookie unless the resolved row now has a replacement token.
-    LogoutUnlessRotated,
+    /// Preserve local sign-out if the durable revocation fails.
+    ExplicitLogout,
     Sudo(OffsetDateTime),
     /// Replaces the identifier and CSRF token without changing the account.
     Reissue,
@@ -337,7 +341,7 @@ pub async fn rotate_in_transaction(
 }
 pub async fn apply_rotation(session: &BrowserSession, rotation: CommittedRotation) {
     let mut inner = session.inner.lock().await;
-    inner.cookie = Some(cookie(&rotation.id));
+    inner.cookie = Some(cookie(COOKIE_NAME, &rotation.id));
     inner.record = Some(Record {
         session_id: rotation.session_id,
         id: rotation.id,
@@ -396,33 +400,23 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
     let mut inner = session.inner.lock().await;
     if matches!(
         change,
-        PrivilegeChange::Logout | PrivilegeChange::LogoutUnlessRotated
+        PrivilegeChange::Logout | PrivilegeChange::ExplicitLogout
     ) {
-        // Sign-in preserves the stable row ID. Revoke the token this request resolved.
+        // Revoking the presented token cannot affect another sign-in. A
+        // successful response must leave the browser's cookie slot alone.
         let previous = inner.record.take();
-        inner.cookie = Some(format!(
-            "{COOKIE_NAME}=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
-        ));
-        let Some(previous) = previous else {
-            return Ok(());
-        };
-        let previous_hash = hash(&previous.id);
-        let deleted = sqlx::query("DELETE FROM web_sessions WHERE id_hash=$1")
-            .bind(&previous_hash)
-            .execute(&session.pool)
-            .await?;
-        // A fresh snapshot sees a rotation that committed while DELETE waited.
-        if matches!(change, PrivilegeChange::LogoutUnlessRotated)
-            && deleted.rows_affected() == 0
-            && sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM web_sessions WHERE session_id=$1 AND id_hash<>$2)",
-            )
-            .bind(previous.session_id)
-            .bind(previous_hash)
-            .fetch_one(&session.pool)
-            .await?
-        {
-            inner.cookie = None;
+        inner.cookie = None;
+        if let Some(previous) = previous {
+            let result = sqlx::query("DELETE FROM web_sessions WHERE id_hash=$1")
+                .bind(hash(&previous.id))
+                .execute(&session.pool)
+                .await;
+            if result.is_err() && matches!(change, PrivilegeChange::ExplicitLogout) {
+                inner.cookie = Some(format!(
+                    "{COOKIE_NAME}=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
+                ));
+            }
+            result?;
         }
         return Ok(());
     }
@@ -488,7 +482,12 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
         return Err(sqlx::Error::RowNotFound);
     }
     tx.commit().await?;
-    inner.cookie = Some(cookie(&id));
+    let name = if account.is_some() {
+        COOKIE_NAME
+    } else {
+        FORM_COOKIE_NAME
+    };
+    inner.cookie = Some(cookie(name, &id));
     inner.record = Some(Record {
         session_id,
         id,
@@ -497,8 +496,8 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
     });
     Ok(())
 }
-fn cookie(id: &str) -> String {
-    format!("{COOKIE_NAME}={id}; Secure; HttpOnly; SameSite=Lax; Path=/")
+fn cookie(name: &str, id: &str) -> String {
+    format!("{name}={id}; Secure; HttpOnly; SameSite=Lax; Path=/")
 }
 
 #[derive(Clone, Debug)]
@@ -576,11 +575,13 @@ async fn with_session(
         csrf,
         pool: layer.pool,
     };
-    let stale_cookie_must_not_rotate =
-        !refresh && matches!(cookie_id(request.headers()), Ok(Some(_)));
+    let passive_with_cookie = !refresh
+        && [COOKIE_NAME, FORM_COOKIE_NAME]
+            .into_iter()
+            .any(|name| matches!(cookie_id(request.headers(), name), Ok(Some(_))));
     match run(&layer, &mut request, refresh).await {
         Ok(session) => {
-            if stale_cookie_must_not_rotate && session.existing_csrf_token().await.is_none() {
+            if passive_with_cookie && session.existing_csrf_token().await.is_none() {
                 return (
                     StatusCode::NO_CONTENT,
                     [(header::CACHE_CONTROL, "private, no-store")],
@@ -623,26 +624,36 @@ async fn run(
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
     let session = BrowserSession::new(layer.pool.clone(), layer.config, ip, agent);
-    if let Some(id) = cookie_id(request.headers())? {
+    let headers = request.headers();
+    let presented = cookie_id(headers, COOKIE_NAME)?;
+    let form = cookie_id(headers, FORM_COOKIE_NAME)?;
+    // Existing primary cookies, including legacy anonymous sessions, take
+    // precedence. A form cookie can never resolve an authenticated row.
+    for (id, anonymous_only) in [(presented, false), (form, true)] {
+        let Some(id) = id else { continue };
         let row: Option<(Uuid, String, Option<Uuid>)> = if refresh {
             sqlx::query_as(
                 "UPDATE web_sessions SET last_seen_at=now(), updated_at=now(),
                 idle_expires_at=LEAST(absolute_expires_at,now()+make_interval(secs=>$2))
              WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
                 AND absolute_expires_at>clock_timestamp()
+                AND (NOT $3 OR account_id IS NULL)
              RETURNING session_id,csrf_token,account_id",
             )
             .bind(hash(id))
             .bind(f64::from(layer.config.idle_seconds))
+            .bind(anonymous_only)
             .fetch_optional(&layer.pool)
             .await?
         } else {
             sqlx::query_as(
                 "SELECT session_id,csrf_token,account_id FROM web_sessions
                  WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
-                 AND absolute_expires_at>clock_timestamp()",
+                 AND absolute_expires_at>clock_timestamp()
+                 AND (NOT $2 OR account_id IS NULL)",
             )
             .bind(hash(id))
+            .bind(anonymous_only)
             .fetch_optional(&layer.pool)
             .await?
         };
@@ -653,19 +664,27 @@ async fn run(
                 csrf,
                 account_id,
             });
+            break;
+        }
+        if !refresh && !anonymous_only {
+            // Background polls carrying a stale primary cookie stay inert.
+            break;
         }
     }
     Ok(session)
 }
 
-fn cookie_id(headers: &HeaderMap) -> Result<Option<&str>, sqlx::Error> {
+fn cookie_id<'a>(
+    headers: &'a HeaderMap,
+    cookie_name: &str,
+) -> Result<Option<&'a str>, sqlx::Error> {
     let mut identifiers = headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .filter_map(|v| v.trim().split_once('='))
-        .filter(|(name, _)| *name == COOKIE_NAME)
+        .filter(|(name, _)| *name == cookie_name)
         .map(|(_, value)| value);
     let id = identifiers.next();
     if id.is_some_and(|id| !valid_id(id)) || identifiers.next().is_some() {
@@ -696,7 +715,7 @@ async fn read_signed_in(
         .copied()
         .unwrap_or(layer.config)
         .validate()?;
-    let Some(id) = cookie_id(request.headers())? else {
+    let Some(id) = cookie_id(request.headers(), COOKIE_NAME)? else {
         return Ok(None);
     };
     let row: Option<(Uuid, String)> = sqlx::query_as(

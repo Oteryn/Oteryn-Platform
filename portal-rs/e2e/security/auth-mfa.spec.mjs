@@ -2,7 +2,7 @@ import { TOTP } from 'otpauth';
 import { test, expect } from '../fixtures.mjs';
 import { csrfRejected, login, submit } from '../helpers.mjs';
 import { query } from '../staff-rbac-helpers.mjs';
-import { cookie, deviceCookie, expectPasswordRedirect, expectSession, hash, otherBrowser, postForm, seedAccount, seedEntity } from './auth-fixtures.mjs';
+import { cookie, deviceCookie, expectPasswordRedirect, expectSession, formCookie, hash, otherBrowser, postForm, seedAccount, seedEntity } from './auth-fixtures.mjs';
 
 test.use({ trace: 'off', screenshot: 'off' });
 
@@ -32,7 +32,7 @@ test('MFA rotates the session and remembered device, and rejects reused factors'
 
   await login(page, lang, account);
   await expect(page).toHaveURL(challengePath);
-  const pending = await cookie(context);
+  const pending = await cookie(context, formCookie);
   await expectSession(pending, null);
   await csrfRejected(page, `/${lang}/mfa/email`);
 
@@ -44,7 +44,7 @@ test('MFA rotates the session and remembered device, and rejects reused factors'
     const replay = await fresh.newPage();
     await login(replay, lang, account);
     await expect(replay).toHaveURL(challengePath);
-    await expectSession(await cookie(fresh), null);
+    await expectSession(await cookie(fresh, formCookie), null);
 
     const stepMs = totp.period * 1000;
     const timestamp = Date.now();
@@ -58,7 +58,7 @@ test('MFA rotates the session and remembered device, and rejects reused factors'
     expect(response.headers().location).toBe(`/${lang}/mfa/challenge`);
     await replay.goto(response.headers().location);
     await expect(replay.locator('main [role=alert]')).toBeVisible();
-    await expectSession(await cookie(fresh), null);
+    await expectSession(await cookie(fresh, formCookie), null);
   } finally {
     await fresh.close();
   }
@@ -96,7 +96,7 @@ test('MFA rotates the session and remembered device, and rejects reused factors'
   await submit(page, challenge, { code: recovery });
   await expect(page).toHaveURL(challengePath);
   await expect(page.locator('main [role=alert]')).toBeVisible();
-  await expectSession(await cookie(context), null);
+  await expectSession(await cookie(context, formCookie), null);
 });
 
 test('MFA enrollment requires CSRF and a real authenticator confirmation', async ({ page, context }, info) => {
