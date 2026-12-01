@@ -47,6 +47,7 @@ struct BackendFixture {
     platform: bool,
     game: bool,
     request: Uuid,
+    ledger_error: bool,
 }
 
 impl Backend for BackendFixture {
@@ -77,6 +78,9 @@ impl Backend for BackendFixture {
         _: &Filter,
     ) -> Result<Option<LedgerSnapshot>, Error> {
         assert!(self.game, "Game ledger called without game.audit.read");
+        if self.ledger_error {
+            return Err(Error::Unavailable);
+        }
         Ok(Some(LedgerSnapshot {
             query_id: self.request,
             rows: vec![LedgerRow {
@@ -84,7 +88,7 @@ impl Backend for BackendFixture {
                 ledger_id: "verified-ledger-row".into(),
                 admin: actor.account.to_string(),
                 operation: "rbac.role.granted".into(),
-                target: "fixture & target".into(),
+                target: Some("fixture & target".into()),
                 status: "succeeded".into(),
                 observed_at: "2026-11-25T00:00:00Z".into(),
             }],
@@ -190,6 +194,7 @@ async fn postgres_platform_audit_pages_ties_with_filters() -> TestResult {
             platform: true,
             game: false,
             request: Uuid::now_v7(),
+            ledger_error: false,
         },
     )
     .await?;
@@ -284,6 +289,7 @@ async fn postgres_platform_audit_diff_and_game_ledger_permissions() -> TestResul
                 platform,
                 game,
                 request,
+                ledger_error: false,
             },
         )
         .await?;
@@ -329,5 +335,64 @@ async fn postgres_platform_audit_diff_and_game_ledger_permissions() -> TestResul
         assert!(!html.contains("reset_token"));
         assert!(!html.contains("fixture & target"));
     }
+    cleanup(pool, root, schema).await
+}
+
+#[tokio::test]
+async fn postgres_game_ledger_failure_preserves_authorized_platform_audit() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (pool, root, schema) = with_db()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+    let request = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO audit_log(action, target, before, after, request_id, created_at)
+         VALUES ('fixture.legacy', 'legacy-platform-row', '{}', '{}', $1, '2026-11-24T00:00:00Z')",
+    )
+    .bind(request)
+    .execute(&pool)
+    .await?;
+
+    sqlx::query(
+        "ALTER TABLE audit_log ADD CONSTRAINT fixture_refuse_ledger_read
+         CHECK (action <> 'admin.ledger.query')",
+    )
+    .execute(&pool)
+    .await?;
+
+    // Exercise a backend failure and a successful fetch whose read audit fails.
+    for ledger_error in [true, false] {
+        for platform in [true, false] {
+            let (app, _) = app(
+                &pool,
+                BackendFixture {
+                    platform,
+                    game: true,
+                    request,
+                    ledger_error,
+                },
+            )
+            .await?;
+            for (lang, unavailable) in [("en", "Unavailable"), ("pl", "Niedostępne")] {
+                let path = format!("/admin/console/audit?lang={lang}&request_id={request}");
+                let (status, html) = get(&app, &path).await?;
+                if platform {
+                    assert_eq!(status, StatusCode::OK);
+                    assert!(html.contains("legacy-platform-row"));
+                    assert!(html.contains(unavailable));
+                } else {
+                    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                    assert!(!html.contains("legacy-platform-row"));
+                }
+                assert!(!html.contains("verified-ledger-row"));
+            }
+        }
+    }
+    let recorded: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM audit_log WHERE action = 'admin.ledger.query')",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert!(!recorded);
     cleanup(pool, root, schema).await
 }

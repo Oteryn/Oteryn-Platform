@@ -70,18 +70,18 @@ async fn answer(
     key: &SigningKey,
     request: signer::RequestEnvelope,
     value: Value,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let result = signed_result(key, &request, value)?;
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let result = serde_json::to_value(signed_result(key, &request, value)?)?;
     let schema: Value = serde_json::from_str(include_str!(
         "../control/fixtures/admin-control-v1/result.schema.json"
     ))?;
-    assert!(jsonschema::validator_for(&schema)?.is_valid(&serde_json::to_value(&result)?));
+    assert!(jsonschema::validator_for(&schema)?.is_valid(&result));
     let response = internal
         .clone()
-        .oneshot(agent_request("results", serde_json::to_value(&result)?)?)
+        .oneshot(agent_request("results", result.clone())?)
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
-    Ok(())
+    Ok(result)
 }
 async fn browser_get(
     app: &Router,
@@ -220,24 +220,29 @@ async fn exercise_reads(
     agent_key: &SigningKey,
     check_correlation: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let backend = super::super::access::StoredMetadata::new(
-        pool.clone(),
-        super::super::access::Flags { console: true },
-        web::PortalIdentity::configured(pool.clone()),
-        control::Config { enabled: true },
-    )
-    .with_channel(channel.clone());
-    let reads = super::super::access::router(
-        pool.clone(),
-        super::super::access::Flags { console: true },
-        web::PanelConfig {
-            admin_panel: true,
-            host: "staff.test".into(),
-        },
-        Browser(actor),
-        web::PortalIdentity::configured(pool.clone()),
-        backend,
-    );
+    let reads_with_control = |enabled| {
+        let flags = access::Flags { console: true };
+        let accounts = web::PortalIdentity::configured(pool.clone());
+        let backend = access::StoredMetadata::new(
+            pool.clone(),
+            flags,
+            accounts.clone(),
+            control::Config { enabled },
+        )
+        .with_channel(channel.clone());
+        access::router(
+            pool.clone(),
+            flags,
+            web::PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            Browser(actor),
+            accounts,
+            backend,
+        )
+    };
+    let reads = reads_with_control(true);
     for path in ["/admin/console/audit", "/admin/console/access"] {
         reads
             .clone()
@@ -529,23 +534,79 @@ async fn exercise_reads(
             }
             "admin.ledger.query" => {
                 let ledger_request_id = Uuid::now_v7();
-                json!({"entries":[{"request_id":ledger_request_id,"admin_operation_id":ledger_request_id,"admin_id":actor,"ledger_id":"verified-ledger","operation":"world.list","risk_class":"R0","status":"succeeded","target":{"world_id":"world-a","node_id":null,"character_id":null,"account_ref":null},"started_at":"2026-11-15T00:00:00Z","finished_at":"2026-11-15T00:00:01Z","error_code":null}],"next_cursor":null})
+                let targeted = json!({
+                    "request_id":ledger_request_id,"admin_operation_id":ledger_request_id,
+                    "admin_id":actor,"ledger_id":"verified-ledger","operation":"world.list",
+                    "risk_class":"R0","status":"succeeded","target":{"world_id":"world-a","node_id":null,"character_id":null,"account_ref":null},
+                    "started_at":"2026-11-15T00:00:00Z","finished_at":"2026-11-15T00:00:01Z","error_code":null
+                });
+                let mut targetless = targeted.clone();
+                targetless["ledger_id"] = json!("verified-targetless-ledger");
+                targetless["target"] = json!({});
+                let value = json!({"entries":[targeted,targetless],"next_cursor":null});
+                if check_correlation {
+                    let mut malformed = value.clone();
+                    malformed["entries"][1]["target"] = json!([]);
+                    let rejected = signed_result(agent_key, &request, malformed)?;
+                    let response = internal
+                        .clone()
+                        .oneshot(agent_request("results", serde_json::to_value(rejected)?)?)
+                        .await?;
+                    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                }
+                value
             }
             _ => return Err(missing().into()),
         };
-        answer(internal, agent_key, request, value).await?;
+        let replay_ledger = check_correlation && request.request_id == query_id;
+        let result = answer(internal, agent_key, request, value).await?;
+        if replay_ledger {
+            let replay = internal
+                .clone()
+                .oneshot(agent_request("results", result)?)
+                .await?;
+            assert_eq!(replay.status(), StatusCode::OK);
+        }
     }
     assert!(
         browser_get(&reads, cookie, "/admin/console/access?lang=en")
             .await?
             .contains("game.world.read")
     );
-    assert!(
-        browser_get(&reads, cookie, "/admin/console/audit?lang=en")
-            .await?
-            .contains("verified-ledger")
-    );
     if check_correlation {
+        let disabled = reads_with_control(false);
+        for (lang, platform_heading) in [
+            ("en", "Platform · audit log"),
+            ("pl", "Platforma · dziennik audytu"),
+        ] {
+            let path = format!("/admin/console/audit?lang={lang}");
+            let html = browser_get(&disabled, cookie, &path).await?;
+            assert!(html.contains(platform_heading));
+            assert!(!html.contains("verified-ledger"));
+            assert!(!html.contains("verified-targetless-ledger"));
+        }
+        assert!(poll(internal).await?.is_empty());
+    }
+    let reloaded_reads = reads_with_control(true);
+    for lang in ["en", "pl"] {
+        let path = format!("/admin/console/audit?lang={lang}");
+        let html = browser_get(&reloaded_reads, cookie, &path).await?;
+        assert!(html.contains("verified-ledger"));
+        assert!(html.contains("verified-targetless-ledger"));
+        assert!(html.contains("world.list · — · succeeded"));
+        let filtered =
+            browser_get(&reloaded_reads, cookie, &format!("{path}&target=world-a")).await?;
+        assert!(filtered.contains("verified-ledger"));
+        assert!(!filtered.contains("verified-targetless-ledger"));
+    }
+    if check_correlation {
+        let received: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM admin_control_results WHERE request_id=$1")
+                .bind(query_id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(received, 1);
+        assert!(poll(internal).await?.is_empty());
         let audited: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM audit_log WHERE request_id=$1 AND action='admin.ledger.query' AND operation='admin.ledger.query' AND correlation_id=$1)").bind(query_id).fetch_one(&pool).await?;
         assert!(audited, "ledger read must reference its verified query");
     }

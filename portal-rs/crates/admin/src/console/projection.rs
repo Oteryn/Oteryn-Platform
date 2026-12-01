@@ -273,12 +273,21 @@ pub(super) fn ledger(v: &Value) -> Result<Vec<LedgerRow>, Error> {
     array(v, "entries")?
         .iter()
         .map(|r| {
+            let value = r.get("target").ok_or_else(bad)?;
+            let target = if value
+                .as_object()
+                .is_some_and(|fields| fields.values().all(Value::is_null))
+            {
+                None
+            } else {
+                Some(target(value)?)
+            };
             Ok(LedgerRow {
                 request_id: text(r, "request_id")?.parse().map_err(|_| bad())?,
                 ledger_id: text(r, "ledger_id")?,
                 admin: text(r, "admin_id")?,
                 operation: text(r, "operation")?,
-                target: target(r.get("target").ok_or_else(bad)?)?,
+                target,
                 status: text(r, "status")?,
                 observed_at: text(r, "finished_at")?,
             })
@@ -320,4 +329,47 @@ pub(super) fn preview(v: &Value) -> Result<Vec<String>, Error> {
             ))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ledger_projects_targetless_entries_and_rejects_malformed_targets() {
+        let mut result = json!({
+            "entries": [{
+                "request_id": "00000000-0000-0000-0000-000000000001",
+                "ledger_id": "entry",
+                "admin_id": "admin",
+                "operation": "world.list",
+                "status": "succeeded",
+                "finished_at": "2026-11-25T00:00:00Z",
+                "target": {}
+            }]
+        });
+        assert!(matches!(ledger(&result).as_deref(), Ok([row]) if row.target.is_none()));
+
+        result["entries"][0]["target"] = json!({"world_id": null});
+        assert!(matches!(ledger(&result).as_deref(), Ok([row]) if row.target.is_none()));
+
+        result["entries"][0]["target"] = json!({"world_id": "world-a"});
+        assert!(matches!(
+            ledger(&result).as_deref(),
+            Ok([row]) if row.target.as_deref() == Some("world-a")
+        ));
+
+        for invalid in [json!(null), json!([]), json!({"world_id": 42})] {
+            result["entries"][0]["target"] = invalid;
+            assert!(ledger(&result).is_err());
+        }
+        assert!(
+            result["entries"][0]
+                .as_object_mut()
+                .and_then(|entry| entry.remove("target"))
+                .is_some()
+        );
+        assert!(ledger(&result).is_err());
+    }
 }

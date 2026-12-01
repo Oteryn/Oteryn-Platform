@@ -52,7 +52,7 @@ impl Backend for Fake {
                     ledger_id: "test-ledger".into(),
                     admin: actor.account.to_string(),
                     operation: "player.character.get".into(),
-                    target: "c-1".into(),
+                    target: Some("c-1".into()),
                     status: "succeeded".into(),
                     observed_at: snapshot.observed_at.clone(),
                 }],
