@@ -125,13 +125,14 @@ async fn report(
     };
     match (format, dataset) {
         ("html", "sessions") => {
-            let email_enabled = if service.flags.weekly_email {
-                Some(service.email_enabled(account).await.map_err(status)?)
+            let subscribed = service.email_enabled(account).await.map_err(status)?;
+            let email_preference = if service.flags.weekly_email {
+                Some(render::EmailPreference::Edit(subscribed))
             } else {
-                None
+                subscribed.then_some(render::EmailPreference::OptOutOnly)
             };
             Ok(
-                Html(render::weekly(locale, &report, &token, email_enabled).map_err(status)?)
+                Html(render::weekly(locale, &report, &token, email_preference).map_err(status)?)
                     .into_response(),
             )
         }

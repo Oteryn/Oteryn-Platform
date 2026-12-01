@@ -133,7 +133,12 @@ fn localized_pages_escape_notes() -> TestResult {
             std::fs::write(format!("{directory}/note-{}.html", locale.code()), &html)?;
         }
         let report = build(id(1), Week::new(START, NOW)?, snapshot(id(1)))?;
-        let html = render::weekly(locale, &report, "token", Some(false))?;
+        let html = render::weekly(
+            locale,
+            &report,
+            "token",
+            Some(render::EmailPreference::Edit(false)),
+        )?;
         assert!(!html.contains("604800"));
         assert!(html.contains("action=\"reports/email\""));
         assert!(
@@ -734,6 +739,9 @@ async fn postgres_weekly_notes_follow_account_lifecycle() -> TestResult {
 
 #[tokio::test]
 async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestResult {
+    use oteryn_db::outbox::{self, Cleanup};
+    use oteryn_notify::{CaptureSender, Unsubscribe};
+
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
@@ -845,11 +853,188 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         assert!(body.contains("action=\"reports/email\""));
         assert!(body.contains("name=\"enabled\" value=\"true\" checked"));
     }
-    assert_eq!(
-        journal_request(&app, preference, "a", Some(&csrf)).await?.0,
-        StatusCode::NO_CONTENT
+    sqlx::query(
+        "INSERT INTO account_notification_prefs(account_id,category,email_enabled)
+         VALUES($1,'news',true)",
+    )
+    .bind(id(1))
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(
+        "UPDATE pd_report_preferences SET created_at=now()-interval '30 days' WHERE account_id=$1",
+    )
+    .bind(id(1))
+    .execute(&db.pool)
+    .await?;
+
+    let sender = Arc::new(CaptureSender::default());
+    let worker = |weekly_email| {
+        weekly::WeeklyEmail::new(
+            Reports::with_session_source(
+                db.pool.clone(),
+                Flags {
+                    enabled: true,
+                    weekly_email,
+                },
+                |key| (key == "PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY").then(|| "game.test".into()),
+            ),
+            sender.clone(),
+            Unsubscribe::new(
+                vec![7; 32],
+                "https://portal.example.invalid/unsubscribe".into(),
+            )
+            .map_err(|e| e.to_string())?,
+            "https://portal.example.invalid".into(),
+        )
+        .map_err(|e| e.to_string())
+    };
+    worker(false)?.clean().await?;
+    let deliveries = || {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pd_report_deliveries")
+            .fetch_one(&db.pool)
+    };
+    assert_eq!(deliveries().await?, 0);
+
+    for (lang, label) in [
+        ("en", "Stop weekly report emails"),
+        ("pl", "Zrezygnuj z e-maili z raportem tygodniowym"),
+    ] {
+        let report = report.replace("/en/", &format!("/{lang}/"));
+        let preference = preference.replace("/en/", &format!("/{lang}/"));
+        let (status, body) = journal_request(&disabled, &report, "a", None).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!body.contains("reports/email"));
+        assert_eq!(
+            journal_request(&disabled, &preference, "a", Some(&csrf))
+                .await?
+                .0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        if lang == "pl" {
+            assert_eq!(
+                journal_request(&smtp, &preference, "a", Some(&opt_in))
+                    .await?
+                    .0,
+                StatusCode::NO_CONTENT
+            );
+            worker(true)?.clean().await?;
+            assert_eq!(deliveries().await?, 1);
+        }
+
+        let (status, body) = journal_request(&app, &report, "a", None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(label), "missing paused opt-out in {lang}");
+        let (_, form) = body
+            .split_once("method=\"post\" action=\"")
+            .ok_or("missing report form")?;
+        let (action, form) = form.split_once('"').ok_or("missing form action")?;
+        let target =
+            url::Url::parse(&format!("https://portal.example.invalid{report}"))?.join(action)?;
+        assert_eq!(target.path(), preference);
+        let (form, _) = form.split_once("</form>").ok_or("unterminated form")?;
+        assert!(!form.contains("name=\"enabled\""));
+        let (_, token) = form
+            .split_once("name=\"_csrf\" value=\"")
+            .ok_or("missing form CSRF field")?;
+        let (token, _) = token.split_once('"').ok_or("missing form CSRF value")?;
+        let withdrawal = format!("_csrf={token}");
+        assert_eq!(withdrawal, csrf);
+
+        for (actor, data, expected) in [
+            ("a", "", StatusCode::FORBIDDEN),
+            ("d", csrf.as_str(), StatusCode::FORBIDDEN),
+            (
+                "a",
+                &format!("{csrf}&enabled=no"),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                "a",
+                &format!("{csrf}&account_id={}", id(2)),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            ("a", opt_in.as_str(), StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            assert_eq!(
+                journal_request(&app, target.path(), actor, Some(data))
+                    .await?
+                    .0,
+                expected
+            );
+            assert!(service.email_enabled(id(1)).await?);
+        }
+        for _ in 0..2 {
+            assert_eq!(
+                journal_request(&app, target.path(), "a", Some(&withdrawal))
+                    .await?
+                    .0,
+                StatusCode::NO_CONTENT
+            );
+            assert!(!service.email_enabled(id(1)).await?);
+        }
+        let (status, body) = journal_request(&configured(None), &report, "a", None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains("reports/email"));
+        let (status, body) = journal_request(&configured(Some("smtp")), &report, "a", None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("name=\"enabled\" value=\"true\""));
+        assert!(!body.contains("name=\"enabled\" value=\"true\" checked"));
+
+        if lang == "en" {
+            worker(true)?.clean().await?;
+            assert_eq!(deliveries().await?, 0);
+        }
+    }
+
+    let (job_id, payload): (Uuid, String) =
+        sqlx::query_as("SELECT id,payload::text FROM outbox WHERE kind=$1")
+            .bind(weekly::DELIVERY_JOB)
+            .fetch_one(&db.pool)
+            .await?;
+    let restarted = worker(true)?;
+    for attempts in [1, 2] {
+        restarted
+            .deliver(&outbox::Job {
+                id: job_id,
+                kind: weekly::DELIVERY_JOB.into(),
+                payload: payload.clone(),
+                attempts,
+            })
+            .await?;
+    }
+    assert!(
+        sender
+            .emails
+            .lock()
+            .map_err(|_| "mail capture unavailable")?
+            .is_empty()
     );
-    assert!(!service.email_enabled(id(1)).await?);
+
+    sqlx::query("UPDATE web_sessions SET sudo_until=now()+interval '1 hour' WHERE account_id=$1")
+        .bind(id(1))
+        .execute(&db.pool)
+        .await?;
+    let export_body = oteryn_identity::export::stream_download(
+        &db.pool,
+        &oteryn_identity::export::ExportConfig { enabled: true },
+        &"a".repeat(64),
+    )
+    .await
+    .map_err(|status| format!("account export returned {status}"))?;
+    let export_data: serde_json::Value =
+        serde_json::from_slice(&to_bytes(export_body, 1_048_576).await?)?;
+    assert_eq!(
+        export_data["pd_report_preferences"][0]["email_enabled"],
+        false
+    );
+    assert!(
+        export_data["notification_preferences"]
+            .as_array()
+            .ok_or("missing notification preferences")?
+            .iter()
+            .any(|pref| pref["category"] == "news" && pref["email_enabled"] == true)
+    );
 
     for (format, expected) in [
         ("html", None),
