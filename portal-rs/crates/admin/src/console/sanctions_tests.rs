@@ -1,5 +1,10 @@
 use super::*;
 
+#[path = "sanction_browser_tests.rs"]
+mod browser;
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
 #[test]
 fn validates_typed_review_inputs() {
     let now = OffsetDateTime::UNIX_EPOCH + time::Duration::hours(1);
@@ -51,7 +56,11 @@ fn review_lifecycle_requires_current_revision_and_independent_approval() {
 }
 
 #[tokio::test]
-async fn persists_scoped_reviews_and_audits() -> Result<(), Box<dyn std::error::Error>> {
+async fn persists_scoped_reviews_and_audits() -> TestResult {
+    with_review_database(exercise_review).await
+}
+
+async fn with_review_database(exercise: impl AsyncFnOnce(&PgPool) -> TestResult) -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
     let root = PgPool::connect(&url).await?;
@@ -73,7 +82,11 @@ async fn persists_scoped_reviews_and_audits() -> Result<(), Box<dyn std::error::
         })
         .connect(&url)
         .await?;
-    let result = exercise_review(&pool).await;
+    let result = async {
+        oteryn_db::migrate(&pool).await?;
+        exercise(&pool).await
+    }
+    .await;
     pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&root)
@@ -122,8 +135,7 @@ async fn staff(pool: &PgPool, seed: u8) -> Result<CheckContext, sqlx::Error> {
     })
 }
 
-async fn exercise_review(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
-    oteryn_db::migrate(pool).await?;
+async fn exercise_review(pool: &PgPool) -> TestResult {
     let service = Service {
         pool: pool.clone(),
         auth: Authorizer::new(

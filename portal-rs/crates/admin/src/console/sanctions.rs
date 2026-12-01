@@ -21,6 +21,8 @@ use std::sync::Arc;
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
+mod confirmation;
+
 const PATH: &str = "/admin/console/sanctions";
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -278,13 +280,16 @@ pub(super) fn routes<A: AccountStateReader + 'static>(pool: PgPool, accounts: A)
         enabled: true,
         deploy: false,
     });
-    Router::new()
+    let mut routes = Router::new()
         .route(PATH, get(page::<A>).post(apply::<A>))
         .route(
             "/admin/console/sanctions/{id}",
             axum::routing::post(advance::<A>),
-        )
-        .with_state(Arc::new(Service { pool, auth }))
+        );
+    if confirmation::enabled() {
+        routes = routes.merge(confirmation::routes(&pool));
+    }
+    routes.with_state(Arc::new(Service { pool, auth }))
 }
 
 fn locale(lang: Option<&str>) -> Result<&'static str, Error> {
@@ -596,6 +601,28 @@ struct Filter {
     before: Option<Uuid>,
 }
 
+impl Filter {
+    fn language(&self) -> Result<&'static str, Error> {
+        if self.id.is_some() && self.before.is_some() {
+            return Err(Error::BadInput);
+        }
+        for id in [self.id, self.before].into_iter().flatten() {
+            valid_id(id)?;
+        }
+        locale(self.lang.as_deref())
+    }
+
+    fn url(&self, path: &str, lang: &str) -> String {
+        if let Some(id) = self.id {
+            format!("{path}?lang={lang}&id={id}")
+        } else if let Some(before) = self.before {
+            format!("{path}?lang={lang}&before={before}")
+        } else {
+            format!("{path}?lang={lang}")
+        }
+    }
+}
+
 struct ReviewView {
     id: Uuid,
     target: Target,
@@ -710,6 +737,7 @@ struct Page {
     can_ban: bool,
     can_read_dossier: bool,
     confirmed: bool,
+    confirmation: Option<String>,
     csrf: String,
     next: Option<Uuid>,
 }
@@ -725,13 +753,7 @@ async fn page<A: AccountStateReader>(
     Extension(session): Extension<BrowserSession>,
     Query(filter): Query<Filter>,
 ) -> Result<Response, Error> {
-    let lang = locale(filter.lang.as_deref())?;
-    if filter.id.is_some() && filter.before.is_some() {
-        return Err(Error::BadInput);
-    }
-    for id in [filter.id, filter.before].into_iter().flatten() {
-        valid_id(id)?;
-    }
+    let lang = filter.language()?;
     service
         .auth
         .check(actor, Permission::GameSanctionRead)
@@ -814,15 +836,19 @@ async fn page<A: AccountStateReader>(
             .get(&row.target_id)
             .ok_or(Error::Unavailable)?
             .clone();
-        let can_change = confirmed
-            && if row.kind == Kind::Ban {
-                can_ban
-            } else {
-                can_write
-            };
+        let can_change = if row.kind == Kind::Ban {
+            can_ban
+        } else {
+            can_write
+        };
         reviews.push(ReviewView::new(row, target, actor.account, now, can_change));
     }
     tx.commit().await?;
+    let confirmation = (confirmation::enabled()
+        && !confirmed
+        && (!targets.is_empty()
+            || (filter.id.is_some() && reviews.iter().any(|row| row.approve || row.lift))))
+    .then(|| filter.url(confirmation::PATH, lang));
     let mut response = oteryn_web::render(&Page {
         lang,
         targets,
@@ -832,6 +858,7 @@ async fn page<A: AccountStateReader>(
         can_ban,
         can_read_dossier,
         confirmed,
+        confirmation,
         csrf,
         next,
     });

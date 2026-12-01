@@ -75,8 +75,8 @@
         {% endif %}
       </section>
     {% endif %}
-    {% if (can_write || can_ban) && !confirmed && (!targets.is_empty() || detail) %}
-      <p><a href="/{{ lang }}/account/sudo">{{ self.text("sanctions-confirm") }}</a></p>
+    {% if let Some(url) = confirmation %}
+      <p><a href="{{ url }}">{{ self.text("sanctions-confirm") }}</a></p>
     {% endif %}
     {% if detail %}
       {% for review in reviews %}
@@ -102,7 +102,7 @@
           {% if can_read_dossier %}
             <p><a href="/admin/console/players?lang={{ lang }}&amp;character={{ review.target.character_id }}">{{ self.text("sanctions-dossier") }}</a></p>
           {% endif %}
-          {% if review.approve %}
+          {% if confirmed && review.approve %}
             <form class="op-stack" method="post" action="/admin/console/sanctions/{{ review.id }}">
               <input type="hidden" name="_csrf" value="{{ csrf }}">
               <input type="hidden" name="lang" value="{{ lang }}">
@@ -111,7 +111,7 @@
               <button class="op-button" type="submit">{{ self.text("sanctions-approve") }}</button>
             </form>
           {% endif %}
-          {% if review.lift %}
+          {% if confirmed && review.lift %}
             <form class="op-stack" method="post" action="/admin/console/sanctions/{{ review.id }}">
               <input type="hidden" name="_csrf" value="{{ csrf }}">
               <input type="hidden" name="lang" value="{{ lang }}">
