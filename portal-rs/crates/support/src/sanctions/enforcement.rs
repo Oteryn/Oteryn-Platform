@@ -1349,6 +1349,7 @@ struct Latest {
     received_at: Option<String>,
     effective_until_ms: Option<i64>,
     platform_status: Option<String>,
+    typed_revision: Option<i64>,
     confirmed_revision: Option<i64>,
     confirmed: Option<String>,
     confirmed_until_ms: Option<i64>,
@@ -1366,12 +1367,18 @@ macro_rules! latest_projection {
             (r.body->>'accepted_decision_revision')::bigint AS accepted_revision,
             to_char(r.received_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS received_at,
             (r.body->>'effective_until_ms')::bigint AS effective_until_ms,
-            s.status AS platform_status,
+            CASE WHEN t.id IS NULL THEN s.status
+                 WHEN t.command_revision=c.decision_revision
+                    AND (t.account_id,t.character_id,t.profile)=(c.account_id,c.character_id,c.profile)
+                 THEN CASE WHEN t.revoked THEN 'revoked' ELSE 'active' END
+            END AS platform_status,
+            t.revision AS typed_revision,
             h.decision_revision AS confirmed_revision,h.state AS confirmed,
             h.effective_until_ms AS confirmed_until_ms,
             to_char(h.received_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS confirmed_received_at
          FROM stream_head c
          LEFT JOIN sanctions s ON s.id=c.sanction_stream_id
+         LEFT JOIN support_enforcement_decisions t ON t.id=c.sanction_stream_id
          LEFT JOIN LATERAL (
             SELECT state,received_at,receipt_revision,result_digest,convert_from(result,'UTF8')::jsonb AS body
             FROM support_enforcement_current_results WHERE operation_id=c.operation_id
@@ -1806,37 +1813,62 @@ impl Backend for BrowserJournal {
             (_, Some(last)) => (last.sanction_stream_id, last.accepted_revision),
             _ => return Err(BrowserError::Conflict),
         };
-        let now_ms = database_now(tx).await?;
-        let expires = input
-            .minutes
-            .map(|minutes| now_ms + i64::from(minutes) * 60_000);
-        let reason = input.reason.code();
-        let mut command = Command {
-            operation_id: input.operation,
-            sanction_stream_id: stream,
-            intent,
-            profile,
-            decision_revision: 1,
-            prior_decision_revision: prior,
-            policy_revision: 1,
-            account_id: target.account,
-            character_id: target.character,
-            effective_at_ms: expires.map(|_| now_ms),
-            expires_at_ms: expires,
-            reason_code: Some(reason),
-            decided_at_ms: now_ms,
-            audit_ref: Uuid::nil(), // Set by the audit writer before publication.
-            correlation_id: input.operation,
+        let (revision, expires, legacy_command) = if let Some(typed_revision) = previous
+            .as_ref()
+            .and_then(|last| last.typed_revision)
+            .filter(|_| intent != Intent::Apply)
+        {
+            let (revision, expires) = super::Service::correct_from_console(
+                tx,
+                self.profiles,
+                target,
+                &input,
+                super::EnforcementVersion {
+                    sanction_stream_id: stream,
+                    revision: typed_revision,
+                },
+                prior.ok_or(BrowserError::Conflict)?,
+            )
+            .await
+            .map_err(|error| match error {
+                super::Error::Conflict | super::Error::NotFound => BrowserError::Conflict,
+                super::Error::InvalidInput => BrowserError::BadInput,
+                _ => BrowserError::Unavailable,
+            })?;
+            (revision, expires, None)
+        } else {
+            let now_ms = database_now(tx).await?;
+            let expires = input
+                .minutes
+                .map(|minutes| now_ms + i64::from(minutes) * 60_000);
+            let mut command = Command {
+                operation_id: input.operation,
+                sanction_stream_id: stream,
+                intent,
+                profile,
+                decision_revision: 1,
+                prior_decision_revision: prior,
+                policy_revision: 1,
+                account_id: target.account,
+                character_id: target.character,
+                effective_at_ms: expires.map(|_| now_ms),
+                expires_at_ms: expires,
+                reason_code: Some(input.reason.code()),
+                decided_at_ms: now_ms,
+                audit_ref: Uuid::nil(), // Set by the audit writer before publication.
+                correlation_id: input.operation,
+            };
+            command.decision_revision =
+                persist_platform_sanction(tx, &command, input.actor, None).await?;
+            (command.decision_revision, expires, Some(command))
         };
-        let revision = persist_platform_sanction(tx, &command, input.actor, None).await?;
-        command.decision_revision = revision;
         let target_id = stream.to_string();
         let mut after = details;
         after["decision_revision"] = json!(revision);
         after["sanction_stream_id"] = json!(stream);
         after["state"] = json!("pending");
         after["effective_until_ms"] = json!(expires);
-        command.audit_ref = audit::append(
+        let audit_ref = audit::append(
             tx,
             Entry {
                 context: AuditContext {
@@ -1857,6 +1889,10 @@ impl Backend for BrowserJournal {
             },
         )
         .await?;
+        let Some(mut command) = legacy_command else {
+            return Ok(());
+        };
+        command.audit_ref = audit_ref;
         persist_typed_decision(tx, &command).await?;
         match record(tx, &self.profiles, &command).await {
             Ok(Some(_)) => Ok(()),
@@ -1881,7 +1917,7 @@ async fn database_now(tx: &mut Transaction<'_, Postgres>) -> Result<i64, sqlx::E
         .await
 }
 
-fn public_reason(code: u16, locale: &str) -> &'static str {
+pub(super) fn public_reason(code: u16, locale: &str) -> &'static str {
     let english = locale != "pl";
     match (code, english) {
         (7, false) => "Zakłócanie gry",
@@ -2234,3 +2270,7 @@ impl oteryn_db::outbox::Cleanup for Overdue {
 #[cfg(test)]
 #[path = "enforcement_tests.rs"]
 mod enforcement_tests;
+
+#[cfg(test)]
+#[path = "enforcement_correction_tests.rs"]
+mod correction_tests;
