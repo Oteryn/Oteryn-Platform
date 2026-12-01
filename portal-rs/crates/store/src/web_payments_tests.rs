@@ -353,7 +353,16 @@ async fn checkout_and_webhook_routes_absent_outside_testing_gate() -> TestResult
     use tower::ServiceExt;
     let pool = oteryn_db::lazy_pool("postgres://unused:unused@127.0.0.1:1/unused")?;
     for (testing, enabled) in [(false, false), (false, true), (true, false)] {
-        let app = router_for(pool.clone(), testing, enabled);
+        let app = router_for(pool.clone(), |name| match name {
+            "OTERYN_ENV" if testing => Some("testing".into()),
+            "OTERYN_SHOP_TEST_PAYMENTS_ENABLED" if enabled => Some("true".into()),
+            "OTERYN_SHOP_TEST_PAYMENT_KEY" => Some("sandbox-test-key".repeat(2)),
+            "OTERYN_SHOP_ENABLED"
+            | "OTERYN_SHOP_TOP_UPS_ENABLED"
+            | "OTERYN_PAYMENTS_ENABLED"
+            | "OTERYN_WALLET_ENABLED" => Some("true".into()),
+            _ => None,
+        });
         for method in [axum::http::Method::GET, axum::http::Method::POST] {
             let response = app
                 .clone()
@@ -389,12 +398,15 @@ async fn test_webhook_answers_unavailable_for_storage_failure_and_bad_request_fo
         .acquire_timeout(std::time::Duration::from_millis(500))
         .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")?;
     let provider = TestProvider::new(&[5; 32])?;
-    let payments = Arc::new(Payments::new(
-        pool.clone(),
-        provider.clone(),
-        Accounts(pool),
-        PaymentFlags { enabled: true },
-    ));
+    let webhook = Arc::new(SandboxWebhook {
+        payments: Payments::new(
+            pool.clone(),
+            provider.clone(),
+            Accounts(pool),
+            PaymentFlags { enabled: true },
+        ),
+        wallet_enabled: true,
+    });
     let event = oteryn_payments::PaymentEvent {
         event_id: "storage-down".into(),
         intent_id: Uuid::now_v7(),
@@ -412,13 +424,13 @@ async fn test_webhook_answers_unavailable_for_storage_failure_and_bad_request_fo
         )
     };
     let call = |signature: Option<axum::http::HeaderValue>, body: Vec<u8>| {
-        let payments = payments.clone();
+        let webhook = webhook.clone();
         async move {
             let mut headers = axum::http::HeaderMap::new();
             if let Some(signature) = signature {
                 headers.insert("x-test-payment-signature", signature);
             }
-            test_webhook(axum::extract::State(payments), headers, body.into()).await
+            test_webhook(axum::extract::State(webhook), headers, body.into()).await
         }
     };
     assert_eq!(
@@ -439,6 +451,325 @@ async fn test_webhook_answers_unavailable_for_storage_failure_and_bad_request_fo
         call(Some(header(provider.sign(&malformed)?)?), malformed).await,
         axum::http::StatusCode::BAD_REQUEST
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_signed_sandbox_success_waits_for_wallet_delivery() -> TestResult {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use base64::Engine;
+    use oteryn_payments::{IntentState, PaymentEvent};
+    use tower::ServiceExt;
+
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (pool, admin, schema) = database()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL required")?;
+    let key = "sandbox-fixture-key-for-postgres";
+    let signer = TestProvider::new(key.as_bytes())?;
+    let boot = |wallet| {
+        router_for(pool.clone(), |name| match name {
+            "OTERYN_ENV" => Some("testing".into()),
+            "OTERYN_SHOP_ENABLED"
+            | "OTERYN_SHOP_TEST_PAYMENTS_ENABLED"
+            | "OTERYN_SHOP_TOP_UPS_ENABLED"
+            | "OTERYN_PAYMENTS_ENABLED" => Some("true".into()),
+            "OTERYN_WALLET_ENABLED" => Some(if wallet { "true" } else { "false" }.into()),
+            "OTERYN_SHOP_TEST_PAYMENT_KEY" => Some(key.into()),
+            "OTERYN_SHOP_TOP_UP_PACKAGES" => {
+                Some(r#"[{"key":"fixture","coins":100,"minor_units":250,"currency":"PLN"}]"#.into())
+            }
+            "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.example".into()),
+            _ => None,
+        })
+    };
+    let callback = async |app: &axum::Router,
+                          event: &PaymentEvent,
+                          valid_signature|
+           -> Result<StatusCode, Box<dyn std::error::Error>> {
+        let body = serde_json::to_vec(event)?;
+        let signature = if valid_signature {
+            signer.sign(&body)?
+        } else {
+            vec![0; 32]
+        };
+        let request = Request::post("/__test/payments/webhook")
+            .header("content-type", "application/json")
+            .header(
+                "x-test-payment-signature",
+                base64::engine::general_purpose::STANDARD.encode(signature),
+            )
+            .body(Body::from(body))?;
+        Ok(app.clone().oneshot(request).await?.status())
+    };
+    let read_state = async |intent: Uuid| {
+        sqlx::query_as::<_, (String, i64, i64, i64, i64)>(
+            "SELECT p.state,
+                 (SELECT count(*) FROM payment_events WHERE intent_id=p.id),
+                 (SELECT count(*) FROM invoices WHERE intent_id=p.id),
+                 (SELECT count(*) FROM outbox WHERE kind='wallet.top_up' AND idempotency_key=p.id::text),
+                 (SELECT count(*) FROM wallet_entries WHERE operation_id=p.id)
+             FROM payment_intents p WHERE id=$1",
+        )
+        .bind(intent)
+        .fetch_one(&pool)
+        .await
+    };
+
+    let english_account = Uuid::now_v7();
+    for (lang, account, pending, credited, payment_pending, payment_paid) in [
+        (
+            "en",
+            english_account,
+            "Choose a test payment result.",
+            "Payment accepted; coins have been credited.",
+            "Pending",
+            "Paid",
+        ),
+        (
+            "pl",
+            Uuid::now_v7(),
+            "Wybierz wynik płatności testowej.",
+            "Płatność przyjęta, coiny zostały zaksięgowane.",
+            "Oczekująca",
+            "Opłacona",
+        ),
+    ] {
+        sqlx::query("INSERT INTO accounts(id,email,password_hash,status,email_verified_at,locale) VALUES($1,$2,'test','active',now(),$3)")
+            .bind(account).bind(format!("sandbox-{lang}@example.invalid")).bind(lang)
+            .execute(&pool).await?;
+        let (cookie, csrf) = browser_session(&pool, account).await?;
+        sqlx::query(
+            "UPDATE web_sessions SET sudo_until=now()+interval '5 minutes' WHERE account_id=$1",
+        )
+        .bind(account)
+        .execute(&pool)
+        .await?;
+        let (_, token) = cookie.split_once('=').ok_or("missing test session token")?;
+        let export = async || -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+            let body = oteryn_identity::export::stream_download(
+                &pool,
+                &oteryn_identity::export::ExportConfig { enabled: true },
+                token,
+            )
+            .await
+            .map_err(|status| status.to_string())?;
+            Ok(serde_json::from_slice(&to_bytes(body, 1_048_576).await?)?)
+        };
+        let get = |uri: &str| {
+            Request::get(uri)
+                .header("cookie", &cookie)
+                .body(Body::empty())
+        };
+        let page =
+            async |app: &axum::Router, uri: &str| -> Result<String, Box<dyn std::error::Error>> {
+                let response = app.clone().oneshot(get(uri)?).await?;
+                assert_eq!(response.status(), StatusCode::OK, "GET {uri}");
+                Ok(String::from_utf8(
+                    to_bytes(response.into_body(), 65536).await?.to_vec(),
+                )?)
+            };
+        let coins = format!("/{lang}/shop/coins");
+        let operation = Uuid::now_v7();
+        let created = boot(true)
+            .oneshot(browser_post(
+                &coins,
+                &cookie,
+                format!("_csrf={csrf}&operation={operation}&package=fixture"),
+            )?)
+            .await?;
+        assert_eq!(created.status(), StatusCode::SEE_OTHER);
+        let (intent, reference): (Uuid, String) = sqlx::query_as(
+            "SELECT p.id,p.provider_reference FROM store_web_topups t
+             JOIN payment_intents p ON p.id=t.payment_intent_id WHERE t.operation_id=$1",
+        )
+        .bind(operation)
+        .fetch_one(&pool)
+        .await?;
+        let checkout = format!("/{lang}/shop/test-checkout/{intent}");
+        assert_eq!(created.headers()["location"], checkout.as_str());
+        if lang == "en" {
+            // Also exercise an older row with only the final intent link.
+            sqlx::query(
+                "UPDATE store_web_topups SET intended_payment_intent_id=NULL WHERE operation_id=$1",
+            )
+            .bind(operation)
+            .execute(&pool)
+            .await?;
+        }
+        let event = PaymentEvent {
+            event_id: format!("paid:{intent}"),
+            intent_id: intent,
+            provider_reference: reference,
+            amount: Amount {
+                minor_units: 250,
+                currency: "PLN".into(),
+            },
+            state: IntentState::Succeeded,
+        };
+
+        let off = boot(false);
+        assert_eq!(
+            off.clone().oneshot(get(&checkout)?).await?.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            off.clone()
+                .oneshot(browser_post(
+                    &checkout,
+                    &cookie,
+                    format!("_csrf={csrf}&action=pay")
+                )?)
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        let status = format!("{coins}?checkout={intent}");
+        let html = page(&off, &status).await?;
+        assert!(html.contains(pending));
+        assert!(!html.contains("/shop/test-checkout/"));
+        assert!(!html.contains("name=\"package\""));
+        assert_eq!(
+            callback(&off, &event, false).await?,
+            StatusCode::BAD_REQUEST
+        );
+        let mut mismatched = event.clone();
+        mismatched.amount.minor_units += 1;
+        assert_eq!(
+            callback(&off, &mismatched, true).await?,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            (
+                callback(&off, &event, true).await?,
+                read_state(intent).await?
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                ("pending".into(), 0, 0, 0, 0)
+            )
+        );
+        drop(off);
+
+        let payments_panel = oteryn_payments::account::router(
+            pool.clone(),
+            oteryn_payments::account::Flags {
+                panel_premium_payments: true,
+            },
+        );
+        let payments = format!("/{lang}/panel/payments");
+        let html = page(&payments_panel, &payments).await?;
+        assert!(html.contains(&format!("<dd>{payment_pending}</dd>")));
+        assert!(!html.contains("/panel/payments/receipts/"));
+        let snapshot = export().await?;
+        assert_eq!(snapshot["payment_intents"][0]["state"], "pending");
+        for key in ["payment_events", "invoices", "wallet_entries"] {
+            assert_eq!(snapshot[key].as_array().map(Vec::len), Some(0), "{key}");
+        }
+
+        let restored = boot(true);
+        assert_eq!(
+            restored.clone().oneshot(get(&checkout)?).await?.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            callback(&restored, &event, true).await?,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(read_state(intent).await?, ("succeeded".into(), 1, 1, 1, 0));
+        let invoice: Uuid = sqlx::query_scalar("SELECT id FROM invoices WHERE intent_id=$1")
+            .bind(intent)
+            .fetch_one(&pool)
+            .await?;
+        let receipt = format!("{payments}/receipts/{invoice}");
+        let html = page(&payments_panel, &payments).await?;
+        assert!(html.contains(&format!("<dd>{payment_paid}</dd>")));
+        assert!(html.contains(&receipt));
+        let html = page(&payments_panel, &receipt).await?;
+        assert!(html.contains(&intent.to_string()));
+        assert!(html.contains(&format!("<dd>{payment_paid}</dd>")));
+        assert_eq!(
+            callback(&boot(false), &event, true).await?,
+            StatusCode::NO_CONTENT
+        );
+
+        let worker = || -> Result<_, String> {
+            let mut registry = crate::worker::Registry::default();
+            registry.register(
+                "wallet.top_up",
+                Arc::new(crate::wallet_topup::Delivery {
+                    pool: pool.clone(),
+                    payments_enabled: true,
+                    wallet_enabled: true,
+                }),
+            )?;
+            Ok(registry)
+        };
+        assert_eq!(worker()?.batch(&pool).await?, 1);
+        // Recreate the state left by a worker that committed credit before losing its lease.
+        sqlx::query("UPDATE outbox SET state='running',leased_until=now() WHERE kind='wallet.top_up' AND idempotency_key=$1")
+            .bind(intent.to_string()).execute(&pool).await?;
+        assert_eq!(worker()?.batch(&pool).await?, 1);
+        let job: (String, i32) = sqlx::query_as(
+            "SELECT state,attempts FROM outbox WHERE kind='wallet.top_up' AND idempotency_key=$1",
+        )
+        .bind(intent.to_string())
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(job, ("done".into(), 2));
+        assert_eq!(
+            callback(&boot(false), &event, true).await?,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(read_state(intent).await?, ("succeeded".into(), 1, 1, 1, 1));
+        assert!(page(&restored, &status).await?.contains(credited));
+        let history = page(&restored, &format!("/{lang}/shop/history")).await?;
+        assert!(history.contains("<dd>100</dd>"));
+        assert!(history.contains(&format!("data-wallet-operation=\"{intent}\"")));
+        let snapshot = export().await?;
+        assert_eq!(snapshot["payment_intents"][0]["state"], "succeeded");
+        assert_eq!(snapshot["invoices"][0]["id"], invoice.to_string());
+        assert_eq!(snapshot["payment_events"][0]["state"], "succeeded");
+        assert_eq!(
+            snapshot["wallet_entries"][0]["operation_id"],
+            intent.to_string()
+        );
+    }
+
+    // A settled intent awaiting delivery can still receive its refund.
+    let unsettled = recovery_topups(&pool, vec![recovery_package()])?;
+    let id = unsettled
+        .create(english_account, Uuid::now_v7(), "fixture".into())
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let refund_intent = unsettled.payments.intent(id).await?;
+    let mut refund = PaymentEvent {
+        event_id: format!("paid:{id}"),
+        intent_id: id,
+        provider_reference: refund_intent.provider_reference,
+        amount: refund_intent.amount,
+        state: IntentState::Succeeded,
+    };
+    assert_eq!(
+        callback(&boot(true), &refund, true).await?,
+        StatusCode::NO_CONTENT
+    );
+    refund.event_id = format!("refund:{id}");
+    refund.state = IntentState::Refunded;
+    assert_eq!(
+        callback(&boot(false), &refund, true).await?,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(read_state(id).await?, ("refunded".into(), 2, 1, 1, 0));
+
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
+    admin.close().await;
     Ok(())
 }
 

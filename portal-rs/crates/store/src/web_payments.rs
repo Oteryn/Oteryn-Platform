@@ -344,56 +344,45 @@ fn packages_for_creation(raw: Option<&str>) -> Vec<Package> {
         .unwrap_or_default()
 }
 pub(super) fn router(pool: PgPool) -> axum::Router {
+    router_for(pool, |name| std::env::var(name).ok())
+}
+fn router_for(pool: PgPool, get: impl Fn(&str) -> Option<String>) -> axum::Router {
     // T31 currently supplies a local test provider only. It is never selected in
     // production, and no payment or wallet effect is inferred from a return URL.
-    let testing = std::env::var("OTERYN_ENV").as_deref() == Ok("testing");
-    let enabled = std::env::var("OTERYN_SHOP_TEST_PAYMENTS_ENABLED").as_deref() == Ok("true");
-    router_for(pool, testing, enabled)
-}
-fn router_for(pool: PgPool, testing: bool, enabled: bool) -> axum::Router {
-    let topups = if testing && enabled {
+    let enabled = |name| get(name).as_deref() == Some("true");
+    let sandbox = get("OTERYN_ENV").as_deref() == Some("testing")
+        && enabled("OTERYN_SHOP_TEST_PAYMENTS_ENABLED");
+    let flags = PaymentFlags {
+        enabled: enabled("OTERYN_PAYMENTS_ENABLED"),
+    };
+    let topups = if sandbox {
         // Missing/removed/invalid packages disable new creation, while durable
         // operations can still resume using their persisted commercial terms.
-        let raw = std::env::var("OTERYN_SHOP_TOP_UP_PACKAGES").ok();
+        let raw = get("OTERYN_SHOP_TOP_UP_PACKAGES");
         let packages = packages_for_creation(raw.as_deref());
-        std::env::var("OTERYN_SHOP_TEST_PAYMENT_KEY")
-            .ok()
-            .and_then(|key| {
-                let provider = TestProvider::new(key.as_bytes()).ok()?;
-                Some(Arc::new(PaymentTopUps {
-                    signer: provider.clone(),
-                    payments: Payments::new(
-                        pool.clone(),
-                        provider,
-                        Accounts(pool.clone()),
-                        PaymentFlags {
-                            enabled: std::env::var("OTERYN_PAYMENTS_ENABLED").as_deref()
-                                == Ok("true"),
-                        },
-                    ),
-                    pool: pool.clone(),
-                    packages,
-                }) as Arc<dyn TopUps>)
-            })
+        get("OTERYN_SHOP_TEST_PAYMENT_KEY").and_then(|key| {
+            let provider = TestProvider::new(key.as_bytes()).ok()?;
+            Some(Arc::new(PaymentTopUps {
+                signer: provider.clone(),
+                payments: Payments::new(pool.clone(), provider, Accounts(pool.clone()), flags),
+                pool: pool.clone(),
+                packages,
+            }) as Arc<dyn TopUps>)
+        })
     } else {
         None
     };
-    let mut router = oteryn_store::web::configured_router_with_topups(pool.clone(), topups);
+    let mut router = oteryn_store::web::configured_router_from_lookup(pool.clone(), topups, &get);
     // An explicit ephemeral test key enables signed local-provider ingress only
     // in testing. Production has no route, key or real-provider integration.
-    if testing
-        && enabled
-        && let Ok(key) = std::env::var("OTERYN_SHOP_TEST_PAYMENT_KEY")
+    if sandbox
+        && let Some(key) = get("OTERYN_SHOP_TEST_PAYMENT_KEY")
         && let Ok(provider) = TestProvider::new(key.as_bytes())
     {
-        let payments = Arc::new(Payments::new(
-            pool.clone(),
-            provider,
-            Accounts(pool),
-            PaymentFlags {
-                enabled: std::env::var("OTERYN_PAYMENTS_ENABLED").as_deref() == Ok("true"),
-            },
-        ));
+        let webhook = Arc::new(SandboxWebhook {
+            payments: Payments::new(pool.clone(), provider, Accounts(pool), flags),
+            wallet_enabled: enabled("OTERYN_WALLET_ENABLED"),
+        });
         router = router.merge(
             axum::Router::new()
                 .route(
@@ -401,14 +390,19 @@ fn router_for(pool: PgPool, testing: bool, enabled: bool) -> axum::Router {
                     axum::routing::post(test_webhook),
                 )
                 .layer(axum::extract::DefaultBodyLimit::max(65536))
-                .with_state(payments),
+                .with_state(webhook),
         );
     }
     router
 }
 
+struct SandboxWebhook {
+    payments: Payments<TestProvider, Accounts>,
+    wallet_enabled: bool,
+}
+
 async fn test_webhook(
-    axum::extract::State(payments): axum::extract::State<Arc<Payments<TestProvider, Accounts>>>,
+    axum::extract::State(webhook): axum::extract::State<Arc<SandboxWebhook>>,
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> axum::http::StatusCode {
@@ -420,13 +414,19 @@ async fn test_webhook(
     let Some(signature) = signature else {
         return axum::http::StatusCode::BAD_REQUEST;
     };
-    // A storage or account-read failure is retryable: 503 makes the sender
-    // redeliver. Signature, input and state refusals stay 400.
-    match payments.webhook(&body, &signature).await {
+    // A delivery or storage outage is retryable. Signature, input and state
+    // refusals stay 400.
+    match webhook
+        .payments
+        .sandbox_webhook(&body, &signature, webhook.wallet_enabled)
+        .await
+    {
         Ok(_) => axum::http::StatusCode::NO_CONTENT,
-        Err(oteryn_payments::Error::Unavailable | oteryn_payments::Error::Database(_)) => {
-            axum::http::StatusCode::SERVICE_UNAVAILABLE
-        }
+        Err(
+            oteryn_payments::Error::Unavailable
+            | oteryn_payments::Error::Database(_)
+            | oteryn_payments::Error::WalletDeliveryDisabled,
+        ) => axum::http::StatusCode::SERVICE_UNAVAILABLE,
         Err(_) => axum::http::StatusCode::BAD_REQUEST,
     }
 }

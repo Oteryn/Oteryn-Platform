@@ -5,6 +5,8 @@ use uuid::Uuid;
 pub enum Error {
     #[error("payments are disabled")]
     Disabled,
+    #[error("sandbox wallet delivery is disabled")]
+    WalletDeliveryDisabled,
     #[error("account is not eligible")]
     AccountDenied,
     #[error("invalid payment input")]

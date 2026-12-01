@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use crate::{
     AccountReader, AccountState, Amount, Error, Intent, IntentState, PaymentFlags, PaymentProvider,
-    TopUpJob, core::identifier,
+    TestProvider, TopUpJob, core::identifier,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +47,19 @@ pub(crate) async fn prepare_intent_account(
         .execute(connection)
         .await?;
     Ok(account)
+}
+
+impl<A: AccountReader> Payments<TestProvider, A> {
+    /// Signed sandbox ingress may settle fresh success only when wallet delivery
+    /// is enabled. Previously committed events still acknowledge redelivery.
+    pub async fn sandbox_webhook(
+        &self,
+        body: &[u8],
+        signature: &[u8],
+        wallet_enabled: bool,
+    ) -> Result<WebhookOutcome, Error> {
+        self.apply_webhook(body, signature, wallet_enabled).await
+    }
 }
 
 impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
@@ -279,6 +292,15 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
     /// A duplicate event is a no-op, including concurrent deliveries. Validation, state change,
     /// invoice and outbox enqueue either all commit or all roll back.
     pub async fn webhook(&self, body: &[u8], signature: &[u8]) -> Result<WebhookOutcome, Error> {
+        self.apply_webhook(body, signature, true).await
+    }
+
+    async fn apply_webhook(
+        &self,
+        body: &[u8],
+        signature: &[u8],
+        success_enabled: bool,
+    ) -> Result<WebhookOutcome, Error> {
         self.enabled()?;
         if body.len() > 65536 {
             return Err(Error::InvalidInput);
@@ -365,6 +387,9 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             Err(_) => return Err(Error::Unavailable),
         }
         if event.state == IntentState::Succeeded {
+            if !success_enabled {
+                return Err(Error::WalletDeliveryDisabled);
+            }
             let coins: Option<i64> = sqlx::query_scalar(
                 "SELECT coins FROM store_web_topups WHERE COALESCE(payment_intent_id,intended_payment_intent_id)=$1 AND account_id=$2 FOR SHARE",
             )
