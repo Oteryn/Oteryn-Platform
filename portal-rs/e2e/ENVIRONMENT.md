@@ -540,12 +540,14 @@ The full-shell harness enables every literal `*_ENABLED` switch discovered in cr
 | `PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED` | `true` |
 | `PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED` | `true` |
 
-The internal `playerdata::reports::Flags.weekly_email` gate cannot be enabled by
-local environment settings: configured_router deliberately sets it to false
-until a current, authoritative JournalSource is wired. Journal reads therefore
-qualify the documented 503 refusal. Local preference updates still persist with
-a valid token; missing CSRF must be refused with 403 before any update. All 87 environment switches remain enabled. A runtime
-switch does not supply accepted Game data or authorize a production producer.
+The local stack sets `OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY=smtp` for the portal
+and worker and uses the loopback SMTP catcher. The route matrix checks that a
+valid CSRF token allows the account to opt in and out and verifies the stored
+preference. The PostgreSQL test
+`postgres_configured_reports_and_notes_follow_current_journal` checks that an
+unset or unsupported delivery mode refuses opt-in with 503 and that an existing
+subscriber can still opt out. Journal reads still require authoritative source
+data.
 
 The closure producer and LCFA/privacy, account-character and character-command
 readers share `characterSourceAuthority` from game-closure-producer.mjs. This

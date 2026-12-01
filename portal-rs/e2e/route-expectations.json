@@ -388,8 +388,8 @@
     "route": "/{lang}/account/bazaar/{listing}/promote",
     "actor": "player",
     "method": "GET",
-    "status": 403,
-    "reason": "authorization required"
+    "status": 404,
+    "reason": "promotion is unmounted with the qualified Bazaar runtime even when the promotion flag is set"
   },
   {
     "crate": "characters",

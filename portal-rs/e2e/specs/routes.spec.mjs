@@ -1,16 +1,24 @@
 import {test,expect} from '../fixtures.mjs';
 import fs from 'node:fs';
-import {register,login,csrfRejected,pool,waitForWikiBudget} from '../helpers.mjs';
+import {csrfRejected,exportOptions,pool,waitForWikiBudget} from '../helpers.mjs';
 import {assertShell} from '../shell.mjs';
-import {query, seededAccount, seededStaff} from '../staff-rbac-helpers.mjs';
+import {query, seededAccount, seededLogin, seededStaff, seededSudo} from '../staff-rbac-helpers.mjs';
 const rows=JSON.parse(fs.readFileSync(new URL('../route-expectations.json',import.meta.url),'utf8'));
 export const sample=(route,lang)=>route.replaceAll('{lang}',lang).replaceAll('{kind}',route.includes('stats/rankings')?'yesterday':route.includes('rankings')?'experience':'items').replaceAll('{tab}','experience').replaceAll('{slug}',route.startsWith('/admin/pages/')?'rules':'missing-e2e').replaceAll('{action}','approve').replace(/\{(?:floor|zoom|x|y)\}/g,'0').replace(/\{(?:name|slug|key|family|channel|filename|\*target|\*rest)\}/g,'missing-e2e').replace(/\{[^}]+\}/g,'019a541b-a000-7000-8000-000000000001');
 // One test per route: let the shards split this file by test, not as one block.
 test.describe.configure({mode:'parallel'});
 let cookies,account,staffCookies;
 test.beforeAll(async({browser},info)=>{
- const context=await browser.newContext({ignoreHTTPSErrors:true,baseURL:process.env.PORTAL_E2E_ORIGIN||'https://localhost:18443',locale:info.project.metadata.locale,viewport:info.project.use.viewport});
- const page=await context.newPage();account=await register(page,info.project.metadata.locale);await login(page,info.project.metadata.locale,account);cookies=await context.cookies();await context.close();
+ const lang=info.project.metadata.locale;
+ const context=await browser.newContext({ignoreHTTPSErrors:true,baseURL:process.env.PORTAL_E2E_ORIGIN||'https://localhost:18443',locale:lang,viewport:info.project.use.viewport});
+ try {
+   // Route checks need a verified player without depending on the signup character worker.
+   account=await seededAccount(lang);
+   await seededLogin(await context.newPage(),lang,account);
+   cookies=await context.cookies();
+ } finally {
+   await context.close();
+ }
 });
 for(const row of rows)test(`route ${row.crate} ${row.route}`,async({page,context},info)=>{
  const lang=info.project.metadata.locale;
@@ -79,6 +87,10 @@ for(const row of rows)test(`route ${row.crate} ${row.route}`,async({page,context
    expect(anonymousClient.status()).toBe(401);
    expect((await anonymousClient.json()).error).toBe('invalid_client');
  }
+ if(row.route==='/{lang}/account/bazaar/{listing}/promote') {
+   const response=await page.request.post(target,{form:{},maxRedirects:0});
+   expect(response.status(),'promotion submission is also unmounted').toBe(404);
+ }
  if(row.route==='/{lang}/account/journal/reports/email') {
    expect((await page.goto(`/${lang}/account/sudo`)).status()).toBe(200);
    const token=await page.locator('input[name=_csrf]').first().inputValue();
@@ -86,13 +98,24 @@ for(const row of rows)test(`route ${row.crate} ${row.route}`,async({page,context
    try {
      const enabled=async()=>(await db.query('SELECT p.email_enabled FROM pd_report_preferences p JOIN accounts a ON a.id=p.account_id WHERE a.email=$1',[account.email])).rows[0]?.email_enabled;
      const update=fields=>page.request.post(target,{form:{_csrf:token,...fields},headers:{origin:'https://localhost:18443'},maxRedirects:0});
+     const before=await enabled();
+     expect((await update({enabled:'false'})).status()).toBe(422);
+     expect(await enabled(),'invalid input cannot change the stored preference').toBe(before);
      expect((await update({enabled:'true'})).status()).toBe(204);
      expect(await enabled()).toBe(true);
+     expect((await update({enabled:'true'})).status()).toBe(204);
+     expect(await enabled(),'replayed opt-in preserves the preference').toBe(true);
      await csrfRejected(page,target,{});
      expect(await enabled(),'missing token cannot change the stored preference').toBe(true);
      expect((await update({})).status()).toBe(204);
      expect(await enabled()).toBe(false);
    }finally{await db.end();}
+   await seededSudo(page,lang,account);
+   const exported=await page.request.post(`/${lang}/account/privacy/export`,await exportOptions(page,lang));
+   expect(exported.status()).toBe(200);
+   const data=await exported.json();
+   expect(data.account.id).toBe(account.id);
+   expect(data.pd_report_preferences).toEqual([expect.objectContaining({email_enabled:false})]);
  }
  expect(errors).toEqual([]);
  await info.attach('route-coverage',{body:JSON.stringify({route:row.route,crate:row.crate,actor:row.actor,method:row.method,status:response.status(),reason:row.reason}),contentType:'application/json'});

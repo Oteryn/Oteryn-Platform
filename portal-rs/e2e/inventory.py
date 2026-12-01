@@ -10,6 +10,71 @@ def canonical(path):
     path = re.sub(r'^/(pl|en)(?=/|$)', '/{lang}', path)
     return path.replace('{locale}', '{lang}').replace('{language}', '{lang}').replace('{prefix}', '/{lang}')
 
+def navigation_sections(source, file):
+    # Match the section metadata from the end of the call so commas and
+    # strings in the enablement expression cannot be mistaken for metadata.
+    field = r'"[^"\n]+"|\w+'
+    arguments = re.compile(
+        rf'.*,\s*({field}),\s*({field}),\s*({field}),\s*Group::(\w+),'
+        r'\s*(true|false)\s*,?\s*',
+        re.S,
+    )
+    for call in re.finditer(r'registry\.section\((.*?)\);', source, re.S):
+        line = source.count('\n', 0, call.start()) + 1
+        match = arguments.fullmatch(call[1])
+        if not match:
+            raise ValueError(f'{file}:{line}: unrecognized navigation registration')
+        section, label, path, group, footer = match.groups()
+        preceding = source[:call.start()]
+        if (section, label, path) == ('section', 'label', 'path'):
+            entries = navigation_loop_entries(preceding)
+        elif path == 'path' and all(value.startswith('"') for value in (section, label)):
+            destination = optional_navigation_path(source, preceding)
+            entries = [(section[1:-1], label[1:-1], destination)] if destination else []
+        elif all(value.startswith('"') for value in (section, label, path)):
+            entries = [(section[1:-1], label[1:-1], path[1:-1])]
+        else:
+            entries = []
+        if not entries:
+            raise ValueError(f'{file}:{line}: cannot resolve navigation metadata')
+        for name, label, path in entries:
+            yield dict(section=name, label=label, path=canonical(path), crate=file.parts[1],
+                       group=group, footer=footer == 'true', source=str(file))
+
+def navigation_loop_entries(preceding):
+    loop = re.search(
+        r'for \(enabled, section, label, path\) in \[(.*?)\]\s*\{\s*$',
+        preceding, re.S,
+    )
+    if not loop:
+        return []
+    # Startup registers the default label when a tuple has a pending-state label.
+    literal = r'"[^"\n]+"'
+    conditional = rf'if pending_closure\s*\{{\s*{literal}\s*\}}\s*else\s*\{{\s*{literal}\s*\}}'
+    item = re.compile(
+        rf'\s*\(\s*[^,\n]+,\s*({literal}),\s*({literal}|{conditional}),'
+        rf'\s*({literal})\s*,?\s*\),'
+    )
+    entries = []
+    offset = 0
+    for match in item.finditer(loop[1]):
+        if match.start() != offset:
+            return []
+        section, label, path = match.groups()
+        entries.append((section[1:-1], re.findall(literal, label)[-1][1:-1], path[1:-1]))
+        offset = match.end()
+    return entries if not loop[1][offset:].strip() else []
+
+def optional_navigation_path(source, preceding):
+    binding = re.search(r'if let Some\(path\) = (\w+)\(\)\s*\{\s*$', preceding)
+    if binding:
+        helper = re.search(rf'^[^\n]*\bfn {binding[1]}\(\)[^{{]+\{{(.*?)^\}}', source, re.M | re.S)
+        if helper:
+            destination = re.search(r'\.then_some\("([^"\n]+)"\)', helper[1])
+            if destination:
+                return destination[1]
+    return None
+
 rows = {}
 for file in sorted((ROOT / 'crates').rglob('*.rs')):
     if 'tests' in file.parts or file.name == 'tests.rs' or re.search(r'(?:_tests?|_test_db)\.rs$', file.name):
@@ -87,11 +152,7 @@ for crate, paths in extra.items():
             rows.setdefault((crate,path+'/data'),dict(route=path+'/data',crate=crate,flags=['OTERYN_ADMIN_ANALYTICS_PRESENT'],methods=['GET'],sources=['crates/admin/src/analytics/web.rs']))
 sections=[]
 for file in sorted((ROOT/'crates').glob('*/src/navigation.rs')):
-    source=file.read_text()
-    for m in re.finditer(r'registry\.section\((.*?)\);',source,re.S):
-        literals=re.findall(r'"([^"\n]+)"',m[1])
-        section,label,path=literals[-3:]
-        sections.append(dict(section=section,label=label,path=canonical(path),crate=file.parts[-3],group=re.search(r'Group::(\w+)',m[1])[1],footer=m[1].strip().rstrip(',').endswith('true'),source=str(file.relative_to(ROOT))))
+    sections.extend(navigation_sections(file.read_text(), file.relative_to(ROOT)))
 order = re.findall(r'oteryn_(\w+)::navigation::register', (ROOT/'bin/oteryn-portal/src/main.rs').read_text())
 sections.sort(key=lambda row: order.index(row['crate']) if row['crate'] in order else len(order))
 for row in rows.values():
