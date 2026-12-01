@@ -282,6 +282,10 @@ impl Page {
     fn batch_limit(&self) -> u8 {
         store::BATCH_LIMIT
     }
+
+    fn job_request_id(&self) -> Uuid {
+        Uuid::now_v7()
+    }
 }
 
 async fn has<A: rbac::AccountStateReader>(
@@ -370,6 +374,7 @@ pub(super) async fn page<I: StaffSession, A: rbac::AccountStateReader>(
 pub(super) struct JobForm {
     id: Uuid,
     attempts: i32,
+    request_id: Uuid,
     #[serde(default)]
     filters: String,
     #[serde(default)]
@@ -402,7 +407,7 @@ pub(super) async fn retry<I: StaffSession, A: rbac::AccountStateReader>(
         actor,
         &auth,
         store::Action::Retry(form.id, form.attempts),
-        Uuid::now_v7(),
+        form.request_id,
         &form.filters,
         &headers,
     )
@@ -424,7 +429,7 @@ pub(super) async fn cancel<I: StaffSession, A: rbac::AccountStateReader>(
         actor,
         &auth,
         store::Action::Cancel(form.id, form.attempts),
-        Uuid::now_v7(),
+        form.request_id,
         &form.filters,
         &headers,
     )

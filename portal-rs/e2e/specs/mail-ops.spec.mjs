@@ -110,7 +110,7 @@ test('staff find and manage mail jobs from the panel', async ({ page }, info) =>
   };
   const initialMailCount = await mailCount();
   const retry = job(failed).locator('form[action$="/retry"]');
-  await csrfRejected(page, `${path}/retry`, { id: failed, attempts: 1 });
+  await csrfRejected(page, `${path}/retry`, { id: failed, attempts: 1, request_id: randomUUID() });
   await csrfRejected(page, `${path}/retry-kind`, { kind: 'email.account_exists', request_id: randomUUID() });
   const csrf = await retry.locator('[name=_csrf]').inputValue();
   const post = (action, fields) => page.request.post(`${path}/${action}`, {
@@ -125,9 +125,9 @@ test('staff find and manage mail jobs from the panel', async ({ page }, info) =>
     ]);
     expect(response.status()).toBe(303);
   };
-  expect((await post('cancel', { id: pending, attempts: 0 })).status()).toBe(403);
-  expect((await post('retry', { id: dead, attempts: 1 })).status()).toBe(409);
-  expect((await post('retry', { id: 'invalid', attempts: 1 })).status()).toBe(400);
+  expect((await post('cancel', { id: pending, attempts: 0, request_id: randomUUID() })).status()).toBe(403);
+  expect((await post('retry', { id: dead, attempts: 1, request_id: randomUUID() })).status()).toBe(409);
+  expect((await post('retry', { id: 'invalid', attempts: 1, request_id: randomUUID() })).status()).toBe(400);
   expect((await post('retry-kind', { kind: 'invalid', request_id: randomUUID() })).status()).toBe(400);
 
   await submitAction('retry', retry.locator('button'));
@@ -148,7 +148,7 @@ test('staff find and manage mail jobs from the panel', async ({ page }, info) =>
   await page.goto(recipientSearch);
   await expect(job(pending)).toContainText(recipient);
   await expect(job(otherRecipient)).toHaveCount(0);
-  await csrfRejected(page, `${path}/cancel`, { id: pending, attempts: 0 });
+  await csrfRejected(page, `${path}/cancel`, { id: pending, attempts: 0, request_id: randomUUID() });
   await submitAction('cancel', job(pending).locator('form[action$="/cancel"] button'));
   await expect(page.locator('main [role=status]')).toHaveText(lang === 'pl' ? 'Zaktualizowane zadania · 1' : 'Jobs updated · 1');
   await expect(job(pending)).toHaveAttribute('data-state', 'cancelled');

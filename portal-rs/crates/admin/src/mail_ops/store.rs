@@ -185,24 +185,35 @@ pub(super) async fn apply(
     rbac::mutation_budget(&mut tx).await?;
     rbac::authorize_mutation(&mut tx, &[], auth, actor, &permissions).await?;
 
-    if let Some(kind) = kind {
-        let (count, matches): (i64, Option<bool>) = sqlx::query_as(
-            "SELECT count(*),bool_and(after->>'kind'=$4) FROM audit_log
-             WHERE actor=$1 AND request_id=$2 AND action=$3",
-        )
-        .bind(actor.account)
-        .bind(request_id)
-        .bind(event)
-        .bind(kind)
-        .fetch_one(&mut *tx)
-        .await?;
-        if let Some(matches) = matches {
-            return if matches {
-                u8::try_from(count).map_err(|_| Error::Invalid)
-            } else {
-                Err(Error::Conflict)
-            };
-        }
+    // The staff account lock serializes submissions in this actor's request
+    // namespace. A committed receipt takes precedence over the live job state.
+    let (count, matching): (i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(*) FILTER (WHERE action=$3 AND CASE
+             WHEN $4::text IS NOT NULL THEN after->>'kind'=$4
+             ELSE target=$5::uuid::text AND after->'attempts'=to_jsonb($6::integer)
+         END)
+         FROM audit_log WHERE actor=$1 AND request_id=$2
+         AND action IN ('mail.outbox.retried','mail.outbox.batch_retried','mail.outbox.cancelled')",
+    )
+    .bind(actor.account)
+    .bind(request_id)
+    .bind(event)
+    .bind(kind)
+    .bind(id)
+    .bind(attempts)
+    .fetch_one(&mut *tx)
+    .await?;
+    if count != 0 {
+        let max = if id.is_some() {
+            1
+        } else {
+            i64::from(BATCH_LIMIT)
+        };
+        return if count == matching && count <= max {
+            u8::try_from(count).map_err(|_| Error::Invalid)
+        } else {
+            Err(Error::Conflict)
+        };
     }
 
     // Pending rows are the only candidates. Lock the actual worker rows before

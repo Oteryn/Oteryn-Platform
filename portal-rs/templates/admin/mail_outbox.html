@@ -115,6 +115,7 @@
       {% if (retry && job.state == "failed") || (cancel && job.state == "pending") %}
       <form method="post" action="/admin/mail-outbox/{% if job.state == "failed" %}retry{% else %}cancel{% endif %}">
         <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <input type="hidden" name="request_id" value="{{ self.job_request_id() }}">
         <input type="hidden" name="filters" value="{{ return_query }}">
         <input type="hidden" name="id" value="{{ job.id }}">
         <input type="hidden" name="attempts" value="{{ job.attempts }}">
