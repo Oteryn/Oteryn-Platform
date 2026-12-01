@@ -11,12 +11,9 @@ use oteryn_web::{
     Language,
     chrome::Shell,
     csrf::CsrfConfig,
-    session::{BrowserSession, SessionKey},
-    staff_host::canonical_authority,
+    staff_host::{PublicOrigin, canonical_authority},
 };
 use serde::Deserialize;
-
-const RETURN: SessionKey<Option<String>> = SessionKey::new("identity.staff_return");
 
 #[derive(Clone)]
 pub(crate) struct StaffHost {
@@ -35,31 +32,47 @@ pub(crate) fn configured(app: Router) -> Result<Router, Box<dyn std::error::Erro
     Ok(layer(app, config, public.as_deref()))
 }
 
-fn shares_public_host(host: &str, public_origin: Option<&str>) -> bool {
-    // Uri discards fragments when parsing, so reject those from the raw origin.
-    let Some(origin) = public_origin
-        .filter(|origin| !origin.contains('#'))
-        .and_then(|origin| origin.parse::<Uri>().ok())
-    else {
-        return false;
-    };
-    matches!(origin.scheme_str(), Some("https" | "http"))
+fn public_http_origin(value: &str) -> Option<Uri> {
+    // Uri discards fragments when parsing.
+    if value.contains('#') {
+        return None;
+    }
+    let origin = value.parse::<Uri>().ok()?;
+    (matches!(origin.scheme_str(), Some("https" | "http"))
         && origin.path() == "/"
         && origin.query().is_none()
-        && origin
-            .authority()
-            .and_then(|authority| canonical_authority(authority.as_str()))
-            .is_some_and(|authority| authority.eq_ignore_ascii_case(host))
+        && canonical_authority(origin.authority()?.as_str()).is_some())
+    .then_some(origin)
+}
+
+fn shares_public_host(host: &str, public_origin: Option<&str>) -> bool {
+    public_origin
+        .and_then(public_http_origin)
+        .and_then(|origin| canonical_authority(origin.authority()?.as_str()))
+        .is_some_and(|authority| authority.eq_ignore_ascii_case(host))
 }
 
 fn layer(app: Router, config: PanelConfig, public_origin: Option<&str>) -> Router {
     if !config.admin_panel || shares_public_host(&config.host, public_origin) {
         return app;
     }
-    app.layer(middleware::from_fn_with_state(config, boundary))
+    let origin = public_origin
+        .filter(|value| public_http_origin(value).is_some())
+        .unwrap_or("http://localhost:3000");
+    app.layer(middleware::from_fn_with_state(
+        (
+            config,
+            PublicOrigin(origin.trim_end_matches('/').to_owned()),
+        ),
+        boundary,
+    ))
 }
 
-async fn boundary(State(config): State<PanelConfig>, mut request: Request, next: Next) -> Response {
+async fn boundary(
+    State((config, public_origin)): State<(PanelConfig, PublicOrigin)>,
+    mut request: Request,
+    next: Next,
+) -> Response {
     if !config.matches_host(request.headers()) {
         return next.run(request).await;
     }
@@ -70,14 +83,10 @@ async fn boundary(State(config): State<PanelConfig>, mut request: Request, next:
         return Redirect::to("/admin").into_response();
     }
     if auth_path(path) {
-        let destination = if login_path(path) && request.method() == Method::GET {
-            request.uri().query().map(|query| {
-                serde_urlencoded::from_str::<LoginQuery>(query)
-                    .ok()
-                    .and_then(|input| {
-                        oteryn_admin::web::admin_return_path(&input.next).map(str::to_owned)
-                    })
-                    .unwrap_or_else(|| "/admin".to_owned())
+        let destination = if login_path(path) {
+            request.uri().query().and_then(|query| {
+                let input = serde_urlencoded::from_str::<LoginQuery>(query).ok()?;
+                oteryn_admin::web::admin_return_path(&input.next).map(str::to_owned)
             })
         } else {
             None
@@ -86,14 +95,22 @@ async fn boundary(State(config): State<PanelConfig>, mut request: Request, next:
             origin: config.csrf_origin(),
             destination,
         });
-    } else if !under(unlocalized(path), "/admin")
+    } else if !staff_stylesheet(request.method(), path)
+        && !under(unlocalized(path), "/admin")
         && !under(unlocalized(path), "/console")
         && !path.starts_with("/static/")
         && path != "/favicon.ico"
     {
         return StatusCode::NOT_FOUND.into_response();
     }
+    request.extensions_mut().insert(public_origin);
     next.run(request).await
+}
+
+// These module-owned stylesheets are shared with the public routes.
+fn staff_stylesheet(method: &Method, path: &str) -> bool {
+    matches!(*method, Method::GET | Method::HEAD)
+        && matches!(path, "/forum-assets/forum.css" | "/events/calendar.css")
 }
 
 fn under(path: &str, root: &str) -> bool {
@@ -153,51 +170,26 @@ pub(crate) async fn shell(
 }
 
 impl StaffHost {
-    pub(crate) async fn remember_return(&self, session: &BrowserSession) -> Result<(), StatusCode> {
-        if self.destination.is_some() {
-            session
-                .set(RETURN, &self.destination)
-                .await
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        }
-        Ok(())
+    pub(crate) fn destination(&self) -> Option<&str> {
+        self.destination.as_deref()
     }
 }
 
-/// Carry the staff-only target across the rotation that starts an MFA challenge.
-pub(crate) async fn pending_return(
-    session: &BrowserSession,
-) -> Result<Option<String>, sqlx::Error> {
-    Ok(session.get(RETURN).await?.flatten())
+/// The form action carries the tab's own validated destination, including on retry.
+pub(crate) fn login_query(staff: Option<&StaffHost>) -> String {
+    staff
+        .and_then(StaffHost::destination)
+        .and_then(|target| serde_urlencoded::to_string([("next", target)]).ok())
+        .map_or_else(String::new, |query| format!("?{query}"))
 }
 
-pub(crate) async fn keep_return(
-    session: &BrowserSession,
-    target: Option<String>,
-) -> Result<(), sqlx::Error> {
-    if target.is_some() {
-        session.set(RETURN, &target).await?;
-    }
-    Ok(())
-}
-
-pub(crate) async fn return_after_login(session: &BrowserSession) -> Result<Response, StatusCode> {
-    let target = pending_return(session)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    if target.is_some() {
-        session
-            .set(RETURN, &None)
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    }
-    Ok(Redirect::to(
+pub(crate) fn return_after_login(target: Option<&str>) -> Response {
+    Redirect::to(
         target
-            .as_deref()
             .and_then(oteryn_admin::web::admin_return_path)
             .unwrap_or("/admin"),
     )
-    .into_response())
+    .into_response()
 }
 
 pub(crate) fn title(language: Language) -> String {

@@ -2,6 +2,10 @@
 
 use axum::http::{HeaderMap, header, uri::Authority};
 
+/// The configured public origin supplied to pages on the dedicated staff host.
+#[derive(Clone, Debug)]
+pub struct PublicOrigin(pub String);
+
 pub const DASHBOARD_LOGIN_PATH: &str = "/login?return_to=/admin";
 
 pub fn dashboard_return_requested(query: Option<&str>, headers: &HeaderMap, host: &str) -> bool {

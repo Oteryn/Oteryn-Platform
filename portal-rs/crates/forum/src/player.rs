@@ -320,6 +320,7 @@ async fn thread(
     Extension(chrome): Extension<Chrome>,
     Extension(session): Extension<BrowserSession>,
     staff: Staff,
+    public_origin: Option<Extension<oteryn_web::staff_host::PublicOrigin>>,
 ) -> Result<Response, StatusCode> {
     let reader = Reader::new(&route, paging.lang.as_deref(), staff, chrome)?;
     Ok(reader.response(async {
@@ -327,6 +328,7 @@ async fn thread(
         let audience = reader.audience(&state.pool, &session).await?;
         let mut page = reader.page(&state, &session, audience, Screen::Thread).await?;
         if audience.staff() {
+            page.public_origin = public_origin.map_or_else(String::new, |Extension(origin)| origin.0);
             page.boards = model::boards(&state.pool, audience).await?;
         }
         let mut tx = state.pool.begin().await?;

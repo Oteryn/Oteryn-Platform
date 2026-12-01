@@ -381,6 +381,23 @@ pub async fn clear_revoked_session(session: &BrowserSession) {
 }
 
 pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result<(), sqlx::Error> {
+    rotate_with_data(session, change, None).await
+}
+
+/// Replace an anonymous challenge session in one commit, invalidating its old
+/// cookie and CSRF token while retaining the session's expiry.
+pub async fn rotate_anonymous(
+    session: &BrowserSession,
+    data: serde_json::Value,
+) -> Result<(), sqlx::Error> {
+    rotate_with_data(session, PrivilegeChange::Reissue, Some(data)).await
+}
+
+async fn rotate_with_data(
+    session: &BrowserSession,
+    change: PrivilegeChange,
+    data: Option<serde_json::Value>,
+) -> Result<(), sqlx::Error> {
     let mut inner = session.inner.lock().await;
     if matches!(
         change,
@@ -450,7 +467,19 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
     }
     let id = random_token()?;
     let csrf = random_token()?;
-    let result = if let PrivilegeChange::AuthorizedLogin(_, generation) = change {
+    let result = if let Some(data) = data {
+        sqlx::query(
+            "UPDATE web_sessions SET id_hash=$2,csrf_token=$3,data=$4,updated_at=clock_timestamp()
+             WHERE id_hash=$1 AND account_id IS NULL AND idle_expires_at>clock_timestamp()
+               AND absolute_expires_at>clock_timestamp()",
+        )
+        .bind(hash(&previous_id))
+        .bind(hash(&id))
+        .bind(&csrf)
+        .bind(data)
+        .execute(&mut *tx)
+        .await?
+    } else if let PrivilegeChange::AuthorizedLogin(_, generation) = change {
         sqlx::query("UPDATE web_sessions SET id_hash=$2,csrf_token=$3,account_id=$4,sudo_until=$5,authorization_generation=$6,updated_at=clock_timestamp() WHERE id_hash=$1 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()")
             .bind(hash(&previous_id)).bind(hash(&id)).bind(&csrf).bind(account).bind(sudo).bind(generation).execute(&mut *tx).await?
     } else {

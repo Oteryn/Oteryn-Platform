@@ -305,6 +305,7 @@ struct ReviewPage<'a> {
     lang: &'a str,
     id: Uuid,
     reply: ReviewReply,
+    public_origin: String,
     decisions: Vec<&'static str>,
     csrf: String,
     history: Vec<History>,
@@ -327,6 +328,7 @@ async fn detail(
     State(pool): State<PgPool>,
     Extension(session): Extension<BrowserSession>,
     Extension(context): Extension<CheckContext>,
+    public_origin: Option<Extension<oteryn_web::staff_host::PublicOrigin>>,
     Path(id): Path<Uuid>,
     Query(query): Query<Options>,
 ) -> Result<Html<String>, Error> {
@@ -364,6 +366,7 @@ async fn detail(
         lang: query.lang(),
         id,
         reply,
+        public_origin: public_origin.map_or_else(String::new, |Extension(origin)| origin.0),
         decisions,
         csrf: session.csrf_token().await?,
         pages: Pages::new(&query, history.len()),
