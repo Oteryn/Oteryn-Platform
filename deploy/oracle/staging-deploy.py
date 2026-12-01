@@ -1010,6 +1010,7 @@ def deploy(directory, sha, spec, crates, lock):
 
 
 def observe(command, sha=None):
+    exact_sha = sha is not None
     sha = sha or pointer('latest')
     if sha is None:
         print('No staging deployment')
@@ -1020,18 +1021,22 @@ def observe(command, sha=None):
     except FileNotFoundError:
         print(f'No retained staging deployment for {sha}')
         return 2
+    result = {'passed': 0, 'failed': 1}.get(json.loads(status)['phase'], 2)
     if command == 'status':
         active = pointer('current')
-        print(json.dumps({'current_sha': active,
-                          'ready': bool(active and ready(ROOT / 'run' / active))}))
+        active_ready = bool(active and ready(ROOT / 'run' / active)
+                            and pointer('current') == active)
+        print(json.dumps({'current_sha': active, 'ready': active_ready}))
         print(status, end='')
+        if exact_sha and result == 0 and (active != sha or not active_ready):
+            result = 1
     else:
         print((directory / 'progress.log').read_text(), end='')
     try:
         print((directory / 'summary.txt').read_text(), end='')
     except FileNotFoundError:
         pass
-    return {'passed': 0, 'failed': 1}.get(json.loads(status)['phase'], 2)
+    return result
 
 
 def launch(sha, spec, crates):

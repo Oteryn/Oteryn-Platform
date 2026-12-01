@@ -100,6 +100,73 @@ class StagingDeploy(unittest.TestCase):
                 self.assertIn('failed', output.getvalue())
                 self.assertNotIn(other, output.getvalue())
 
+    def test_exact_sha_status_fails_when_portal_stops_after_pass(self):
+        staging = self.staging
+        directory = self.root / 'run' / SHA
+        directory.mkdir(parents=True)
+        staging.progress(directory, SHA, 'passed')
+        staging.write(directory.parent / 'current', SHA + '\n')
+        staging.write(directory.parent / 'latest', SHA + '\n')
+        staging.write(directory / 'summary.txt', 'Qualification passed\n')
+
+        with patch.object(staging.os, 'geteuid', return_value=0), \
+                patch.object(staging.http.client, 'HTTPConnection') as http, \
+                patch.object(staging, 'compose') as compose, \
+                patch('sys.stdout', new=io.StringIO()) as output:
+            http.return_value.request.side_effect = ConnectionRefusedError
+            self.assertEqual(staging.main(['status', SHA]), 1)
+            lines = output.getvalue().splitlines()
+            self.assertEqual(json.loads(lines[0]), {'current_sha': SHA, 'ready': False})
+            self.assertEqual(json.loads(lines[1]), {'sha': SHA, 'phase': 'passed'})
+            self.assertEqual(lines[2], 'Qualification passed')
+            compose.assert_not_called()
+
+        for args, expected_output in (
+                (['logs', SHA], 'passed\nQualification passed\n'),
+                (['status'], 'Qualification passed\n')):
+            with self.subTest(args=args), patch.object(staging.os, 'geteuid', return_value=0), \
+                    patch.object(staging, 'ready', return_value=False), \
+                    patch('sys.stdout', new=io.StringIO()) as output:
+                self.assertEqual(staging.main(args), 0)
+                self.assertTrue(output.getvalue().endswith(expected_output))
+
+    def test_exact_sha_status_requires_the_requested_sha_to_be_current(self):
+        staging = self.staging
+        other = 'b' * 40
+        directory = self.root / 'run' / SHA
+        directory.mkdir(parents=True)
+        staging.progress(directory, SHA, 'passed')
+        current = directory.parent / 'current'
+        staging.write(current, other + '\n')
+
+        with patch.object(staging, 'ready', return_value=True) as probe, \
+                patch('sys.stdout', new=io.StringIO()) as output:
+            self.assertEqual(staging.observe('status', SHA), 1)
+            self.assertEqual(json.loads(output.getvalue().splitlines()[0]),
+                             {'current_sha': other, 'ready': True})
+            probe.assert_called_once_with(directory.parent / other)
+
+        current.unlink()
+        with patch.object(staging, 'ready') as probe, patch('sys.stdout', new=io.StringIO()):
+            self.assertEqual(staging.observe('status', SHA), 1)
+            probe.assert_not_called()
+
+    def test_exact_sha_status_refuses_success_if_current_changes_during_probe(self):
+        staging = self.staging
+        directory = self.root / 'run' / SHA
+        directory.mkdir(parents=True)
+        staging.progress(directory, SHA, 'passed')
+        current = directory.parent / 'current'
+        staging.write(current, SHA + '\n')
+
+        def replace_during_probe(_directory):
+            staging.write(current, 'b' * 40 + '\n')
+            return True
+
+        with patch.object(staging, 'ready', side_effect=replace_during_probe), \
+                patch('sys.stdout', new=io.StringIO()):
+            self.assertEqual(staging.observe('status', SHA), 1)
+
     def test_source_must_be_current_allowed_codex_or_staging_head(self):
         staging = self.staging
         listing = f'{"b" * 40}\trefs/heads/codex/other\n{SHA}\trefs/heads/staging/portal\n'
@@ -681,7 +748,7 @@ class StagingDeploy(unittest.TestCase):
                     patch.object(staging, 'run', side_effect=states) as run, \
                     patch('sys.stdout', new=io.StringIO()) as output:
                 http.return_value.getresponse.return_value.status = 200
-                self.assertEqual(staging.observe('status', SHA), 0)
+                self.assertEqual(staging.observe('status', SHA), 0 if expected else 1)
                 self.assertIs(json.loads(output.getvalue().splitlines()[0])['ready'], expected)
                 compose.assert_called_once_with(directory, 'ps', '--all', '--quiet',
                                                 '--no-trunc', 'worker', output=True, timeout=2)
