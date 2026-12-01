@@ -2227,31 +2227,6 @@ async fn r3_store_refuses_invalid_premium_tuples_at_import_and_checkout() {
         serde_json::to_string(&bad_offer).unwrap()
     );
     let bad_revision = format!("{:x}", Sha256::digest(bad_bytes.as_bytes()));
-    // Simulate an immutable revision imported before tuple validation existed.
-    sqlx::query("INSERT INTO store_price_list_imports (catalog_revision,canonical_bytes,imported_by) VALUES ($1,$2,$3)")
-        .bind(&bad_revision).bind(bad_bytes.as_bytes()).bind(account).execute(&db.pool).await.unwrap();
-    sqlx::query("INSERT INTO store_offers (catalog_revision,offer_key,currency,unit_price,max_quantity,purchasable,canonical_bytes)
-        VALUES ($1,'premium-30d','COINS',250,13,true,$2)")
-        .bind(&bad_revision).bind(serde_json::to_vec(&bad_offer).unwrap()).execute(&db.pool).await.unwrap();
-    catalog
-        .activate(&bad_revision, account, &TestAccounts)
-        .await
-        .unwrap();
-    let raw = unique(&change(
-        &request(&bad_revision),
-        "offer_key",
-        text("premium-30d"),
-    ));
-    let answer = service.purchase(&raw).await.unwrap();
-    assert_eq!(string(&value(&answer), "result"), "OFFER_UNAVAILABLE");
-    assert_eq!(db.wallet().balance(account).await.unwrap().available, 1000);
-    assert_eq!(db.count("store_orders").await, 0);
-    assert_eq!(db.count("store_operations").await, 0);
-    assert_eq!(db.count("premium_ledger").await, 0);
-    let active = catalog.active().await.unwrap().unwrap();
-    assert_eq!(active.revision(), bad_revision);
-    assert!(!active.offers()[0].available());
-
     let good_bytes = std::str::from_utf8(PREMIUM_CATALOG).unwrap();
     for (from, to) in [
         (
@@ -2276,6 +2251,60 @@ async fn r3_store_refuses_invalid_premium_tuples_at_import_and_checkout() {
             "{to}"
         );
     }
+
+    // Simulate an immutable revision imported before tuple validation existed.
+    sqlx::query("INSERT INTO store_price_list_imports (catalog_revision,canonical_bytes,imported_by) VALUES ($1,$2,$3)")
+        .bind(&bad_revision).bind(bad_bytes.as_bytes()).bind(account).execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO store_offers (catalog_revision,offer_key,currency,unit_price,max_quantity,purchasable,canonical_bytes)
+        VALUES ($1,'premium-30d','COINS',250,13,true,$2)")
+        .bind(&bad_revision).bind(serde_json::to_vec(&bad_offer).unwrap()).execute(&db.pool).await.unwrap();
+    catalog
+        .activate(&bad_revision, account, &TestAccounts)
+        .await
+        .unwrap();
+    let before = (
+        db.count("store_price_list_imports").await,
+        db.count("store_offers").await,
+        db.count("store_catalog_activations").await,
+    );
+    let disabled = CatalogStore::new(db.pool.clone(), CatalogFlags::default());
+    assert!(matches!(
+        disabled
+            .import(bad_bytes.as_bytes(), account, &TestAccounts)
+            .await,
+        Err(CatalogError::Disabled)
+    ));
+    assert_eq!(
+        catalog
+            .import(bad_bytes.as_bytes(), account, &TestAccounts)
+            .await
+            .unwrap(),
+        bad_revision
+    );
+    assert_eq!(
+        (
+            db.count("store_price_list_imports").await,
+            db.count("store_offers").await,
+            db.count("store_catalog_activations").await,
+        ),
+        before
+    );
+    let raw = unique(&change(
+        &request(&bad_revision),
+        "offer_key",
+        text("premium-30d"),
+    ));
+    let answer = service.purchase(&raw).await.unwrap();
+    assert_eq!(string(&value(&answer), "result"), "OFFER_UNAVAILABLE");
+    assert_eq!(service.purchase(&raw).await.unwrap(), answer);
+    assert_eq!(db.count("store_purchase_requests").await, 1);
+    assert_eq!(db.wallet().balance(account).await.unwrap().available, 1000);
+    assert_eq!(db.count("store_orders").await, 0);
+    assert_eq!(db.count("store_operations").await, 0);
+    assert_eq!(db.count("premium_ledger").await, 0);
+    let active = catalog.active().await.unwrap().unwrap();
+    assert_eq!(active.revision(), bad_revision);
+    assert!(!active.offers()[0].available());
 
     catalog
         .activate(&valid, account, &TestAccounts)

@@ -105,6 +105,71 @@ async fn store_catalog_imports_and_activates_once_under_the_seed_actor() -> Test
 }
 
 #[tokio::test]
+async fn store_catalog_seed_retries_historical_premium_import() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let scratch = tempfile::tempdir()?;
+    let file = scratch.path().join("historical.json");
+    let raw = std::fs::read_to_string(price_lists().join("price-list.valid.json"))?
+        .replace(r#""unit_kind":"ITEM""#, r#""unit_kind":"PREMIUM_TIME""#);
+    std::fs::write(&file, &raw)?;
+    let input = json!({"file": file.to_str().ok_or("fixture path")?});
+    assert!(is_bad(db.seed("store-catalog", input.clone()).await));
+    assert_eq!(
+        db.count("SELECT count(*) FROM store_price_list_imports")
+            .await?,
+        0
+    );
+    let revision = format!("{:x}", Sha256::digest(raw.as_bytes()));
+    let catalog = oteryn_store::catalog::Catalog::parse(raw.as_bytes())?;
+    let mut tx = db.pool.begin().await?;
+    sqlx::query("INSERT INTO store_price_list_imports(catalog_revision,canonical_bytes,imported_by) VALUES($1,$2,$3)")
+        .bind(&revision).bind(raw.as_bytes()).bind(SEED_ACTOR).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO store_offers(catalog_revision,offer_key,currency,unit_price,max_quantity,purchasable,canonical_bytes)
+                 VALUES($1,'test-supply','COINS',25,10,true,$2)")
+        .bind(&revision).bind(serde_json::to_vec(&catalog.offers()[0])?).execute(&mut *tx).await?;
+    tx.commit().await?;
+
+    let out = db.twice("store-catalog", input.clone()).await?;
+    assert_eq!(
+        out,
+        json!({"entity": "store-catalog", "catalogRevision": revision, "offers": 1, "active": true})
+    );
+    let mut disabled = db.settings();
+    disabled.testing_seed = None;
+    assert!(matches!(
+        execute(&db.pool, &disabled, "store-catalog", &input).await,
+        Err(SeedError::Unavailable(_))
+    ));
+    let store = oteryn_store::catalog::CatalogStore::new(
+        db.pool.clone(),
+        oteryn_store::catalog::CatalogFlags { enabled: true },
+    );
+    let active = store
+        .active()
+        .await?
+        .ok_or("historical revision is inactive")?;
+    assert_eq!(active.revision(), revision);
+    assert!(!active.offers()[0].available());
+    assert_eq!(
+        db.count("SELECT count(*) FROM store_price_list_imports")
+            .await?,
+        1
+    );
+    assert_eq!(db.count("SELECT count(*) FROM store_offers").await?, 1);
+    assert_eq!(
+        db.count("SELECT count(*) FROM store_catalog_activations")
+            .await?,
+        1
+    );
+    let audit: Vec<String> = sqlx::query_scalar("SELECT action FROM audit_log")
+        .fetch_all(&db.pool)
+        .await?;
+    assert_eq!(audit, ["store.catalog.activated"]);
+    db.close().await
+}
+
+#[tokio::test]
 async fn store_catalog_refuses_bad_input_and_changes_nothing() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let Some(db) = Database::new().await? else {

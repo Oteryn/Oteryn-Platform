@@ -53,7 +53,10 @@ test('Premium expiry and receipts after a settled Store purchase', async ({ page
     const offer = {
       ...item,
       offer_key: 'gap40-premium',
-      units: [{ ...item.units[0], product_id: 'oteryn.test_premium', unit_kind: 'PREMIUM_TIME' }],
+      units: [{
+        product_id: 'oteryn.premium_time', product_version: '1', unit_kind: 'PREMIUM_TIME',
+        grant_key: 'premium_time', grant_revision: '1', quantity: item.units[0].quantity,
+      }],
     };
     catalog.offers.push(offer);
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'portal-e2e-premium-'));

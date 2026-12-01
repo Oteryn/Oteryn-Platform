@@ -126,6 +126,83 @@ async fn activate(db: &Database, revision: &str) -> TestResult {
 }
 
 #[tokio::test]
+async fn catalog_cli_retries_historical_premium_import_without_writes() -> TestResult {
+    use sha2::{Digest, Sha256};
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?;
+    let directory = tempfile::tempdir()?;
+    let file = directory.path().join("historical.json");
+    let raw = std::fs::read_to_string(fixtures().join("price-list.valid.json"))?
+        .replace(r#""unit_kind":"ITEM""#, r#""unit_kind":"PREMIUM_TIME""#);
+    std::fs::write(&file, &raw)?;
+    let path = file.to_str().ok_or("fixture path")?;
+    let revision = format!("{:x}", Sha256::digest(raw.as_bytes()));
+    let import = command("import", path, db.actor)?;
+    assert_eq!(execute(&db.pool, &import).await, Err("InvalidDocument"));
+    assert_eq!(db.counts().await?, (0, 0, 0, 0));
+
+    // Restore a revision, its offer projection and audit as accepted before
+    // the tuple check. Use a transaction to model an interrupted import.
+    let catalog = oteryn_store::catalog::Catalog::parse(raw.as_bytes())?;
+    let offer_bytes = serde_json::to_vec(&catalog.offers()[0])?;
+    let mut tx = db.pool.begin().await?;
+    sqlx::query("INSERT INTO store_price_list_imports(catalog_revision,canonical_bytes,imported_by) VALUES($1,$2,$3)")
+        .bind(&revision).bind(raw.as_bytes()).bind(db.actor).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO store_offers(catalog_revision,offer_key,currency,unit_price,max_quantity,purchasable,canonical_bytes)
+                 VALUES($1,'test-supply','COINS',25,10,true,$2)")
+        .bind(&revision).bind(&offer_bytes).execute(&mut *tx).await?;
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+                 VALUES($1,'store.catalog.imported',$2,'{}',$3,$4)",
+    )
+    .bind(db.actor)
+    .bind(&revision)
+    .bind(json!({"catalog_revision": revision, "offers": 1}))
+    .bind(Uuid::now_v7())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let other_operator = command("import", path, db.approver)?;
+    let (first, concurrent) = tokio::join!(
+        execute(&db.pool, &import),
+        execute(&db.pool, &other_operator)
+    );
+    assert_eq!(first, Ok(revision.clone()));
+    assert_eq!(concurrent, Ok(revision.clone()));
+    let player = Uuid::now_v7();
+    account(&db.pool, player, "active").await?;
+    assert_eq!(
+        execute(&db.pool, &command("import", path, player)?).await,
+        Err("Denied")
+    );
+
+    let different = raw.replace("test-supply", "new-supply");
+    std::fs::write(&file, &different)?;
+    assert_eq!(execute(&db.pool, &import).await, Err("InvalidDocument"));
+    let stored: (Vec<u8>, Uuid, Vec<u8>) = sqlx::query_as(
+        "SELECT i.canonical_bytes,i.imported_by,o.canonical_bytes
+         FROM store_price_list_imports i JOIN store_offers o USING(catalog_revision)
+         WHERE i.catalog_revision=$1",
+    )
+    .bind(&revision)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(stored, (raw.as_bytes().to_vec(), db.actor, offer_bytes));
+    assert_eq!(db.counts().await?, (1, 0, 0, 1));
+
+    // Even if the lookup finds the digest, different stored bytes cannot
+    // qualify for a replay.
+    let different_revision = format!("{:x}", Sha256::digest(different.as_bytes()));
+    sqlx::query("INSERT INTO store_price_list_imports(catalog_revision,canonical_bytes,imported_by) VALUES($1,$2,$3)")
+        .bind(different_revision).bind(raw.as_bytes()).bind(db.actor).execute(&db.pool).await?;
+    assert_eq!(execute(&db.pool, &import).await, Err("Conflict"));
+    assert_eq!(db.counts().await?, (2, 0, 0, 1));
+    db.close().await
+}
+
+#[tokio::test]
 async fn catalog_cli_imports_activates_and_reads_active() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = Database::new().await?;

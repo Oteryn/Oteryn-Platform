@@ -295,29 +295,36 @@ impl CatalogStore {
             return Err(Error::Disabled);
         }
         let catalog = Catalog::parse(raw)?;
-        // Keep historical revisions readable. New imports may only describe
-        // Premium units that the account-wide v1 ledger can fulfill.
-        if catalog
-            .offers()
-            .iter()
-            .any(|offer| !offer.has_supported_grants())
-        {
-            return Err(Error::InvalidDocument);
-        }
+        let supported = catalog.offers().iter().all(Offer::has_supported_grants);
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
         self.authorize(actor, Action::Import, access, &mut tx)
             .await?;
-        let inserted = sqlx::query("INSERT INTO store_price_list_imports (catalog_revision, canonical_bytes, imported_by) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING").bind(catalog.revision()).bind(catalog.canonical_bytes()).bind(actor).execute(&mut *tx).await?.rows_affected();
-        if inserted == 0 {
-            let existing: Vec<u8> = sqlx::query_scalar(
+        // Only supported grants can be inserted. An older tuple is eligible
+        // solely for an authorized, byte-identical replay of an immutable row.
+        let inserted = supported
+            && sqlx::query(
+                "INSERT INTO store_price_list_imports (catalog_revision, canonical_bytes, imported_by)
+                 VALUES ($1,$2,$3) ON CONFLICT DO NOTHING",
+            )
+            .bind(catalog.revision())
+            .bind(catalog.canonical_bytes())
+            .bind(actor)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected() > 0;
+        if !inserted {
+            let existing: Option<Vec<u8>> = sqlx::query_scalar(
                 "SELECT canonical_bytes FROM store_price_list_imports WHERE catalog_revision=$1",
             )
             .bind(catalog.revision())
-            .fetch_one(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await?;
-            if existing != catalog.canonical_bytes {
-                return Err(Error::Conflict);
+            match existing.as_deref() {
+                Some(bytes) if bytes == catalog.canonical_bytes() => {}
+                Some(_) => return Err(Error::Conflict),
+                None if !supported => return Err(Error::InvalidDocument),
+                None => return Err(sqlx::Error::RowNotFound.into()),
             }
         } else {
             for offer in catalog.offers() {
