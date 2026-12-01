@@ -2879,9 +2879,10 @@ async fn missing_reset_smtp_refuses_browser_admission_but_preserves_other_jobs()
             .await?;
         let registry = configured(db.pool.clone()).await?;
         let reset_kind = "email.password-reset";
-        if mode == "configured" {
+        if mode != "missing" {
             assert_eq!(response.status(), axum::http::StatusCode::OK);
             assert!(registry.handlers.contains_key(reset_kind));
+            assert!(registry.handlers.contains_key(oteryn_notify::EMAIL_JOB));
         } else {
             assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
             assert!(registry.disabled.iter().any(|kind| kind == reset_kind));
@@ -2909,7 +2910,7 @@ async fn missing_reset_smtp_refuses_browser_admission_but_preserves_other_jobs()
         return db.close().await;
     }
 
-    for mode in ["configured", "missing"] {
+    for mode in ["configured", "mail-from-only", "missing"] {
         let mut cmd = std::process::Command::new(std::env::current_exe()?);
         cmd.args(["--exact", "worker::tests::missing_reset_smtp_refuses_browser_admission_but_preserves_other_jobs", "--nocapture"])
             .env(CASE, mode)
@@ -2929,12 +2930,14 @@ async fn missing_reset_smtp_refuses_browser_admission_but_preserves_other_jobs()
             .env_remove("OTERYN_SMTP_PASSWORD")
             .env_remove("OTERYN_MAIL_FROM")
             .env_remove("OTERYN_SMTP_FROM");
-        if mode == "configured" {
+        if mode != "missing" {
             cmd.env("OTERYN_SMTP_HOST", "smtp.example.test")
                 .env("OTERYN_SMTP_USERNAME", "fixture")
                 .env("OTERYN_SMTP_PASSWORD", "fixture")
-                .env("OTERYN_MAIL_FROM", "fixture@example.test")
-                .env("OTERYN_SMTP_FROM", "fixture@example.test");
+                .env("OTERYN_MAIL_FROM", "fixture@example.test");
+        }
+        if mode == "configured" {
+            cmd.env("OTERYN_SMTP_FROM", "fixture@example.test");
         }
         let output = cmd.output()?;
         assert!(output.status.success(), "{mode}: {} {}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
