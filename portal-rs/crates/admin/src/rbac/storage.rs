@@ -182,14 +182,14 @@ impl<A: AccountStateReader> Authorizer<A> {
                 }
                 _ => {}
             }
-            let protected_role = match &change {
-                Change::SetPermissions { role, .. } | Change::Grant { role, .. } => Some(*role),
-                _ => None,
-            };
-            if let Some(role) = protected_role
-                && is_protected_role(&mut tx, role).await?
-            {
-                return Err(Error::Denied);
+            match &change {
+                Change::Grant { role, .. } => ensure_panel_role_grant(&mut tx, *role).await?,
+                Change::SetPermissions { role, .. }
+                    if is_role_management_role(&mut tx, *role).await? =>
+                {
+                    return Err(Error::Denied);
+                }
+                _ => {}
             }
         }
         let mut require_recent = false;
@@ -343,7 +343,7 @@ impl<A: AccountStateReader> Authorizer<A> {
     }
 }
 
-pub(super) async fn is_protected_role(
+async fn is_role_management_role(
     connection: &mut sqlx::PgConnection,
     role: Uuid,
 ) -> Result<bool, sqlx::Error> {

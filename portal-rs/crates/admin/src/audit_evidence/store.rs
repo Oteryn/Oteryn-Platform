@@ -224,11 +224,7 @@ pub(super) async fn export(
     let read_committed = sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
     let mut tx = pool.begin().await?;
     read_committed.execute(&mut *tx).await?;
-    rbac::mutation_budget(&mut tx).await?;
     const PERMISSIONS: &[Permission] = &[Permission::Access, Permission::ViewAudit];
-    for &permission in PERMISSIONS {
-        authority.check(&mut tx, actor, permission).await?;
-    }
     let locked_day = day.to_owned();
     rbac::authorize_mutation_with_resources_domain(
         &mut tx,
@@ -239,6 +235,27 @@ pub(super) async fn export(
         PERMISSIONS,
     )
     .await?;
+    let restricted: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM audit_log
+         WHERE coalesce(evidence_day, (created_at AT TIME ZONE 'UTC')::date) = $1::text::date
+           AND action = $2)",
+    )
+    .bind(day)
+    .bind(audit::PLAYERDATA_BINDING_CONFLICT)
+    .fetch_one(&mut *tx)
+    .await?;
+    let permissions = if restricted {
+        authority
+            .check(&mut tx, actor, Permission::ReadPlayerdataBindingAlerts)
+            .await?;
+        &[
+            Permission::Access,
+            Permission::ViewAudit,
+            Permission::ReadPlayerdataBindingAlerts,
+        ][..]
+    } else {
+        PERMISSIONS
+    };
     let (evidence, digest) = chain(day, load(&mut tx, day).await?)?;
     let count = i32::try_from(evidence.entries.len()).map_err(|_| Error::Limit)?;
     let stored: Option<(Vec<u8>, i32)> = sqlx::query_as(
@@ -279,7 +296,7 @@ pub(super) async fn export(
         },
     )
     .await?;
-    for &permission in PERMISSIONS {
+    for &permission in permissions {
         authority.check(&mut tx, actor, permission).await?;
     }
     let body = serde_json::to_vec(&evidence)?;

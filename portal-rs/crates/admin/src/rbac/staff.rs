@@ -15,17 +15,21 @@ const INVITATION_LIMIT: i64 = 50;
 
 // An administrator role requiring independent approval stays on that workflow.
 // For other staff roles the grantor must hold every permission in the role.
-const DELEGABLE_ROLES: &str = "SELECT r.id,r.key FROM roles r
+const DELEGABLE_ROLES: &str = concat!(
+    "SELECT r.id,r.key FROM roles r
     WHERE ($2::uuid IS NULL OR r.id=$2)
-      AND r.key NOT IN ('owner','platform_admin')
+      AND NOT ",
+    super::protected_role_sql!(),
+    "
       AND EXISTS (SELECT FROM role_permissions p WHERE p.role_id=r.id AND p.permission='admin.access')
       AND NOT EXISTS (
           SELECT FROM role_permissions requested WHERE requested.role_id=r.id
-            AND (requested.permission='admin.roles.manage' OR NOT EXISTS (
+            AND NOT EXISTS (
                 SELECT FROM account_roles ar JOIN role_permissions held ON held.role_id=ar.role_id
-                WHERE ar.account_id=$1 AND held.permission=requested.permission))
+                WHERE ar.account_id=$1 AND held.permission=requested.permission)
       )
-    ORDER BY r.key";
+    ORDER BY r.key"
+);
 
 #[derive(Debug, thiserror::Error)]
 pub enum InviteError {
@@ -125,7 +129,7 @@ pub async fn operator_grant(pool: &PgPool, email: &str, role: &str) -> Result<bo
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Error::RoleNotFound)?;
-    if super::storage::is_protected_role(&mut tx, role).await? {
+    if super::requires_grant_approval(&mut tx, &[role]).await? {
         return Err(Error::Denied);
     }
     let granted = super::storage::grant(&mut tx, account, role).await?;
@@ -315,10 +319,11 @@ pub(crate) async fn preview(
     if !valid_token(token) {
         return Err(InviteError::Unavailable);
     }
-    sqlx::query_as("SELECT r.key, EXISTS(SELECT FROM account_mfa_totp m WHERE m.account_id=a.id AND m.confirmed)
+    sqlx::query_as(concat!("SELECT r.key, EXISTS(SELECT FROM account_mfa_totp m WHERE m.account_id=a.id AND m.confirmed)
         FROM staff_invitations i JOIN roles r ON r.id=i.role_id JOIN accounts a ON lower(a.email)=i.email
         WHERE i.token_hash=$1 AND a.id=$2 AND a.id<>i.inviter AND a.status='active' AND a.email_verified_at IS NOT NULL
-          AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at>clock_timestamp()")
+          AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at>clock_timestamp()
+          AND NOT ", super::protected_role_sql!()))
         .bind(token_hash(token)).bind(account).fetch_optional(pool).await?.ok_or(InviteError::Unavailable)
 }
 
@@ -449,12 +454,14 @@ pub async fn mail(
     origin: &str,
 ) -> Result<Option<InvitationMail>, sqlx::Error> {
     let token = key.token(invitation);
-    let recipient: Option<(String, String)> = sqlx::query_as(
+    let recipient: Option<(String, String)> = sqlx::query_as(concat!(
         "SELECT i.email,coalesce(a.locale,i.locale)
-        FROM staff_invitations i LEFT JOIN accounts a ON lower(a.email)=i.email
+        FROM staff_invitations i JOIN roles r ON r.id=i.role_id
+        LEFT JOIN accounts a ON lower(a.email)=i.email
         WHERE i.id=$1 AND i.token_hash=$2 AND i.accepted_at IS NULL AND i.revoked_at IS NULL
-          AND i.expires_at>clock_timestamp()",
-    )
+          AND i.expires_at>clock_timestamp() AND NOT ",
+        super::protected_role_sql!(),
+    ))
     .bind(invitation)
     .bind(token_hash(&token))
     .fetch_optional(pool)

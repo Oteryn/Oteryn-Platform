@@ -232,7 +232,10 @@ impl Notice {
     }
 }
 
-pub(super) fn acceptance_router(pool: PgPool) -> Router {
+#[derive(Clone)]
+struct StaffLoginOrigin(String);
+
+pub(super) fn acceptance_router(pool: PgPool, staff_login_origin: String) -> Router {
     let mut layer = SessionLayer::new(pool.clone());
     layer.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
         .ok()
@@ -247,6 +250,7 @@ pub(super) fn acceptance_router(pool: PgPool) -> Router {
             oteryn_web::session::middleware,
         ))
         .route_layer(Extension(csrf))
+        .route_layer(Extension(StaffLoginOrigin(staff_login_origin)))
         .route_layer(middleware::map_response(invitation_headers))
         .with_state(pool)
 }
@@ -367,6 +371,7 @@ async fn confirm(
 
 async fn accept(
     State(pool): State<PgPool>,
+    Extension(StaffLoginOrigin(origin)): Extension<StaffLoginOrigin>,
     Extension(session): Extension<BrowserSession>,
     Extension(limiter): Extension<RateLimiter>,
     source: ClientSource,
@@ -389,11 +394,6 @@ async fn accept(
     match staff::accept(&pool, account, &session_hash, &link.token).await {
         Ok(()) => {
             page.message = "invite-accepted";
-            let origin = super::config_from_env()
-                .ok()
-                .filter(|config| config.admin_panel)
-                .map(|config| config.csrf_origin())
-                .unwrap_or_default();
             page.staff_login = format!("{origin}/{lang}/login");
             Ok(page.response(StatusCode::OK))
         }

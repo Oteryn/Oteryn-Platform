@@ -149,14 +149,7 @@ impl PanelConfig {
     }
 
     pub fn matches_host(&self, headers: &axum::http::HeaderMap) -> bool {
-        let mut hosts = headers.get_all(header::HOST).iter();
-        self.admin_panel
-            && !self.host.is_empty()
-            && hosts
-                .next()
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| value.eq_ignore_ascii_case(&self.host))
-            && hosts.next().is_none()
+        self.admin_panel && oteryn_web::staff_host::matches(headers, &self.host)
     }
 
     fn landing_url(&self) -> Option<String> {
@@ -214,6 +207,13 @@ struct PortalNavigation {
 pub(crate) struct PrivilegedGrantsEnabled;
 
 pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
+    configured_router_with_panel(pool, config_from_env()?)
+}
+
+fn configured_router_with_panel(
+    pool: PgPool,
+    config: PanelConfig,
+) -> Result<Router, Box<dyn std::error::Error>> {
     let reports_enabled = std::env::var("OTERYN_REPORTS_ENABLED").as_deref() == Ok("true")
         && std::env::var("OTERYN_REPORTS_PENDING_LIMIT").map_or(true, |v| {
             v.parse::<u8>().is_ok_and(|n| (1..=20).contains(&n))
@@ -222,12 +222,19 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
             .map_or(true, |v| v.parse::<u8>().is_ok_and(|n| n > 0));
     let router = panel_router(
         pool.clone(),
-        config_from_env()?,
+        config.clone(),
         PortalIdentity::configured(pool.clone()),
         PortalIdentity::configured(pool.clone()),
         std::env::var("OTERYN_ADMIN_PLAYERS").is_ok_and(|value| value == "true"),
     );
-    let router = router.merge(invitations::acceptance_router(pool.clone()));
+    let router = if config.admin_panel {
+        router.merge(invitations::acceptance_router(
+            pool.clone(),
+            config.csrf_origin(),
+        ))
+    } else {
+        router
+    };
     let router = router.merge(crate::errors::configured_router(pool.clone())?);
     let router = router.merge(crate::newsletter::configured_router(pool)?);
     let router = if std::env::var("OTERYN_ADMIN_PRIVILEGED_GRANTS").as_deref() == Ok("true") {

@@ -1438,6 +1438,46 @@ async fn panel_protected_grant_requires_independent_live_approval() -> TestResul
 }
 
 #[tokio::test]
+async fn direct_panel_grant_checks_the_same_protected_role_policy() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let mut db = Fixture::open(4).await?;
+    insert_account(&db, db.actor.account, "active").await?;
+    let recipient = Uuid::now_v7();
+    insert_account(&db, recipient, "active").await?;
+    db.actor.session_proof = Some(crate::test_staff::proof(&db.pool, db.actor.account).await?);
+    let role: Uuid = sqlx::query_scalar(
+        "WITH custom AS (INSERT INTO roles(key) VALUES ('direct_grant_authority') RETURNING id),
+         permissions AS (
+             INSERT INTO role_permissions(role_id,permission)
+             SELECT id, permission FROM custom CROSS JOIN (VALUES ('admin.access'), ('admin.roles.grant')) AS p(permission)
+         ) SELECT id FROM custom",
+    ).fetch_one(&db.pool).await?;
+    let support: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='support'")
+        .fetch_one(&db.pool)
+        .await?;
+    let auth = Authorizer::new(db.pool.clone(), PortalIdentity::configured(db.pool.clone()));
+    let grant = |role| {
+        auth.change_from_panel(
+            db.actor,
+            Uuid::now_v7(),
+            super::Change::Grant {
+                account: recipient,
+                role,
+            },
+        )
+    };
+    assert!(matches!(grant(role).await, Err(super::Error::Denied)));
+    assert_eq!(grant(support).await?, Some(support));
+    let roles: Vec<Uuid> =
+        sqlx::query_scalar("SELECT role_id FROM account_roles WHERE account_id=$1")
+            .bind(recipient)
+            .fetch_all(&db.pool)
+            .await?;
+    assert_eq!(roles, [support]);
+    db.close().await
+}
+
+#[tokio::test]
 async fn panel_grant_only_role_requires_independent_approval() -> TestResult {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = Fixture::open(3).await?;

@@ -192,7 +192,7 @@ pub fn register(registry: &mut Registry, pool: PgPool) -> Result<(), Box<dyn std
         registry.cleanup("cleanup.staff-invite-rollback", 60, invite_mailer)?;
     }
     registry.register("email.verify", mailer.clone())?;
-    if InvitationKey::configured().is_some() {
+    if panel_enabled && InvitationKey::configured().is_some() {
         registry.register(staff::MAIL_JOB, mailer.clone())?;
     }
     registry.register("email.account_exists", mailer)?;

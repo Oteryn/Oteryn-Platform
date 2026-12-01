@@ -72,7 +72,19 @@ async fn operator_grant_checks_account_and_role_and_audits_once() {
     .execute(&db.pool)
     .await
     .unwrap();
-    for role in ["platform_admin", "custom_role_manager"] {
+    sqlx::query(
+        "WITH custom AS (INSERT INTO roles (key) VALUES ('custom_grant_authority') RETURNING id)
+         INSERT INTO role_permissions (role_id,permission)
+         SELECT id, permission FROM custom CROSS JOIN (VALUES ('admin.access'), ('admin.roles.grant')) AS p(permission)",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    for role in [
+        "platform_admin",
+        "custom_role_manager",
+        "custom_grant_authority",
+    ] {
         assert!(
             matches!(
                 staff::operator_grant(&db.pool, "active@example.invalid", role).await,
@@ -164,8 +176,22 @@ async fn invites_validate_scope_lifetime_and_recipient() {
             Err(InviteError::Rbac(Error::InvalidInput))
         ));
     }
+    let grant_authority: Uuid = sqlx::query_scalar(
+        "WITH custom AS (INSERT INTO roles (key) VALUES ('custom_grant_authority') RETURNING id),
+         permissions AS (
+             INSERT INTO role_permissions (role_id,permission)
+             SELECT id, permission FROM custom CROSS JOIN (VALUES ('admin.access'), ('admin.roles.grant')) AS p(permission)
+         ) SELECT id FROM custom",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let choices = staff::delegable_roles(pool, admin).await.unwrap();
+    assert!(choices.iter().any(|(id, _)| *id == support));
+    assert!(!choices.iter().any(|(id, _)| *id == grant_authority));
     for (context, email, role) in [
         (actor, "recipient@example.invalid", admin_role),
+        (actor, "recipient@example.invalid", grant_authority),
         (actor, "admin@example.invalid", support),
         (lower_actor, "recipient@example.invalid", support),
     ] {

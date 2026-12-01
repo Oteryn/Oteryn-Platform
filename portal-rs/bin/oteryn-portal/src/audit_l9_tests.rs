@@ -167,6 +167,11 @@ async fn fixture(name: &str, mode: &str) -> Result {
             .env("OTERYN_ADMIN_PANEL", "true")
             .env("OTERYN_RESET_DELIVERY_KEY", "11".repeat(32));
     }
+    if name == "legacy_invitation_worker_preserves_jobs_until_panel_reenabled" {
+        command
+            .env("OTERYN_ADMIN_PANEL", "false")
+            .env("OTERYN_MFA_KEY", "07".repeat(32));
+    }
     if name == "production_suspended_report_notification" {
         command
             .env("OTERYN_ACCOUNT_SESSIONS", "true")
@@ -190,6 +195,26 @@ async fn fixture(name: &str, mode: &str) -> Result {
     );
     let emails = messages.lock().map_err(|_| "capture lock")?;
     let count = emails.len();
+    if name == "legacy_invitation_worker_preserves_jobs_until_panel_reenabled" {
+        assert_eq!(count, 3);
+        for fragment in [
+            "/en/staff-invitation?token=",
+            "/pl/staff-invitation?token=",
+            "/en/verify-email?token=",
+        ] {
+            assert!(
+                emails
+                    .iter()
+                    .any(|email| email.replace("=\r\n", "").contains(fragment)),
+                "missing delivery for {fragment}"
+            );
+        }
+        for email in emails.iter() {
+            assert!(!email.contains("protected@example.test"));
+            assert!(!email.contains("expired@example.test"));
+        }
+    }
+
     if name == "production_registration_account_exists" {
         assert!(
             emails
@@ -1154,5 +1179,190 @@ async fn browser_account_source_budgets_separate_proxy_clients() -> Result {
         "PG browser_account_source_budgets_separate_proxy_clients {:.3}s",
         start.elapsed().as_secs_f64()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_invitation_worker_preserves_jobs_until_panel_reenabled() -> Result {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use ed25519_dalek::{Signer, SigningKey};
+    use oteryn_admin::rbac::staff;
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+
+    const NAME: &str = "legacy_invitation_worker_preserves_jobs_until_panel_reenabled";
+    const RESTART_SCHEMA: &str = "LEGACY_INVITATION_WORKER_RESTART_SCHEMA";
+    if let Ok(schema) = std::env::var(RESTART_SCHEMA) {
+        let options = std::env::var("PORTAL_TEST_DATABASE_URL")?
+            .parse::<PgConnectOptions>()?
+            .options([("search_path", schema)]);
+        let pool = PgPoolOptions::new().connect_with(options).await?;
+        legacy_grant_authority_is_absent_from_invitation_form(&pool).await?;
+        drain(&pool).await?;
+        let registry = crate::worker::configured(pool.clone()).await?;
+        assert_eq!(registry.batch(&pool).await?, 0);
+        return Ok(());
+    }
+    if std::env::var("L9_CHILD").is_err() {
+        return fixture(NAME, "starttls").await;
+    }
+
+    let db = empty_database().await?;
+    let inviter = account(&db.pool, "legacy-sender@example.test").await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(inviter).execute(&db.pool).await?;
+
+    let key_material = Sha256::digest(format!(
+        "oteryn/portal/staff-invitation/v1\0{}",
+        "07".repeat(32)
+    ));
+    let key = SigningKey::from_bytes(&key_material.into());
+    let restricted: uuid::Uuid = sqlx::query_scalar(
+        "WITH custom AS (INSERT INTO roles(key) VALUES ('legacy_grant_authority') RETURNING id),
+         permissions AS (
+             INSERT INTO role_permissions(role_id,permission)
+             SELECT id, permission FROM custom CROSS JOIN (VALUES ('admin.access'), ('admin.roles.grant')) AS p(permission)
+         ) SELECT id FROM custom",
+    ).fetch_one(&db.pool).await?;
+    let support: uuid::Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='support'")
+        .fetch_one(&db.pool)
+        .await?;
+    let mut tx = db.pool.begin().await?;
+    let pending: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,locale,status)
+         VALUES('pending-verification@example.test','unused','en','pending_verification') RETURNING id",
+    ).fetch_one(&mut *tx).await?;
+    oteryn_identity::verify::issue(&mut tx, pending, "en").await?;
+    let mut invitations = Vec::new();
+    for (email, locale, role, hour) in [
+        ("legacy-en@example.test", "en", support, 1),
+        ("legacy-pl@example.test", "pl", support, 1),
+        ("protected@example.test", "en", restricted, 1),
+        ("expired@example.test", "en", support, -1),
+    ] {
+        let id = uuid::Uuid::now_v7();
+        let token = URL_SAFE_NO_PAD.encode(key.sign(id.as_bytes()).to_bytes());
+        sqlx::query(
+            "INSERT INTO staff_invitations(id,inviter,email,role_id,locale,token_hash,created_at,expires_at)
+             VALUES($1,$2,$3,$4,$5,$6,now()-interval '2 hours',now()+($7 * interval '1 hour'))",
+        ).bind(id).bind(inviter).bind(email).bind(role).bind(locale)
+            .bind(oteryn_identity::verify::token_hash(&token)).bind(hour).execute(&mut *tx).await?;
+        let job = oteryn_db::outbox::enqueue(
+            &mut tx,
+            staff::MAIL_JOB,
+            &serde_json::json!({"invitation":id}).to_string(),
+            &id.to_string(),
+            time::OffsetDateTime::now_utc(),
+            5,
+        )
+        .await?;
+        invitations.push(job);
+    }
+    // Simulate a worker that stopped after claiming the Polish invitation.
+    sqlx::query("UPDATE outbox SET state='running',attempts=1,leased_until=now()-interval '1 second' WHERE id=$1")
+        .bind(invitations[1]).execute(&mut *tx).await?;
+    tx.commit().await?;
+
+    let load_states = || async {
+        sqlx::query_as::<_, (String, i32)>(
+            "SELECT o.state,o.attempts FROM unnest($1::uuid[]) WITH ORDINALITY AS j(id,n)
+             JOIN outbox o ON o.id=j.id ORDER BY j.n",
+        )
+        .bind(&invitations)
+        .fetch_all(&db.pool)
+        .await
+    };
+    let registry = crate::worker::configured(db.pool.clone()).await?;
+    assert_eq!(
+        registry.batch(&db.pool).await?,
+        1,
+        "only ordinary verification mail is enabled"
+    );
+    assert_eq!(registry.batch(&db.pool).await?, 0);
+    assert_eq!(
+        load_states().await?,
+        [
+            ("pending".into(), 0),
+            ("running".into(), 1),
+            ("pending".into(), 0),
+            ("pending".into(), 0)
+        ]
+    );
+    let schema: String = sqlx::query_scalar("SELECT current_schema()")
+        .fetch_one(&db.pool)
+        .await?;
+    let restart = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", &format!("audit_l9_tests::{NAME}"), "--nocapture"])
+        .env("OTERYN_ADMIN_PANEL", "true")
+        .env("OTERYN_ADMIN_HOST", "staff.example.test")
+        .env(RESTART_SCHEMA, schema)
+        .output()?;
+    assert!(
+        restart.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restart.stdout)
+    );
+    assert_eq!(
+        load_states().await?,
+        [
+            ("done".into(), 1),
+            ("done".into(), 2),
+            ("done".into(), 1),
+            ("done".into(), 1)
+        ]
+    );
+    db.close().await
+}
+
+async fn legacy_grant_authority_is_absent_from_invitation_form(pool: &sqlx::PgPool) -> Result {
+    let (actor, role): (uuid::Uuid, uuid::Uuid) = sqlx::query_as(
+        "SELECT a.id,r.id FROM accounts a CROSS JOIN roles r
+         WHERE a.email='legacy-sender@example.test' AND r.key='legacy_grant_authority'",
+    )
+    .fetch_one(pool)
+    .await?;
+    let (proof, cookie) = crate::test_staff::proof_with_cookie(pool, actor).await?;
+    let csrf: String = sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+        .bind(proof.session_hash.as_slice())
+        .fetch_one(pool)
+        .await?;
+    let app = oteryn_admin::web::configured_router(pool.clone())?;
+    let path = "/admin/roles/invitations";
+    for lang in ["en", "pl"] {
+        let listing = app
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header(header::HOST, "staff.example.test")
+                    .header(header::COOKIE, &cookie)
+                    .header(header::ACCEPT_LANGUAGE, lang)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(listing.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(listing.into_body(), 100_000).await?.to_vec())?;
+        assert!(html.contains(">support</option>"));
+        assert!(!html.contains(&format!("value=\"{role}\"")));
+        let recipient = format!("denied-{lang}@example.test");
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(path)
+                    .header(header::HOST, "staff.example.test")
+                    .header(header::ORIGIN, "https://staff.example.test")
+                    .header(header::COOKIE, &cookie)
+                    .header(header::ACCEPT_LANGUAGE, lang)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(format!("email={recipient}&role={role}&days=1")))?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let pending: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM staff_invitations WHERE email=$1")
+                .bind(recipient)
+                .fetch_one(pool)
+                .await?;
+        assert_eq!(pending, 0);
+    }
     Ok(())
 }

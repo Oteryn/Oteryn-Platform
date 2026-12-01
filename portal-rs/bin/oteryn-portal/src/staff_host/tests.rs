@@ -103,6 +103,41 @@ async fn staff_host_homes_redirect_and_public_routes_keep_their_responses() -> T
 }
 
 #[tokio::test]
+async fn dedicated_staff_host_applies_public_boundary_with_explicit_https_port() -> TestResult {
+    let pool = oteryn_db::lazy_pool("postgres://localhost/unreachable")?;
+    let routes = public_routes(pool);
+    let app = layer(
+        routes.clone(),
+        panel(true),
+        Some("https://public.example.test"),
+    );
+    for path in ["/en/", "/pl/"] {
+        let response = app
+            .clone()
+            .oneshot(browser_request(path, "STAFF.example.test:443").body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()[header::LOCATION], "/admin");
+    }
+    for (host, status) in [
+        ("STAFF.example.test:443", StatusCode::NOT_FOUND),
+        ("staff.example.test:8443", StatusCode::OK),
+        (PUBLIC, StatusCode::OK),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(browser_request("/healthz", host).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), status);
+    }
+    let response = layer(routes, panel(false), None)
+        .oneshot(browser_request("/healthz", "staff.example.test:443").body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    Ok(())
+}
+
+#[tokio::test]
 async fn staff_host_boundary_canonicalizes_public_origin() -> TestResult {
     let pool = oteryn_db::lazy_pool("postgres://localhost/unreachable")?;
     let routes = public_routes(pool);
@@ -188,12 +223,13 @@ async fn finish_mfa(
     recovery_code: &str,
     destination: &str,
 ) -> TestResult<String> {
+    let authority = canonical_authority(host).ok_or("invalid test authority")?;
     let response = app
         .clone()
         .oneshot(browser_request(sign_in, host).body(Body::empty())?)
         .await?;
     let (cookie, csrf, html) = form_page(response).await?;
-    if host == STAFF {
+    if authority == STAFF {
         assert_staff_layout(&html, "Admin panel sign-in");
     } else {
         assert!(html.contains("<title>Sign in · Oteryn</title>"));
@@ -206,7 +242,7 @@ async fn finish_mfa(
         browser_request(path, host)
             .method(Method::POST)
             .header(header::COOKIE, cookie)
-            .header(header::ORIGIN, format!("https://{host}"))
+            .header(header::ORIGIN, format!("https://{authority}"))
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(Body::from(data))
     };
@@ -232,7 +268,7 @@ async fn finish_mfa(
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
     let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
-    if host == STAFF {
+    if authority == STAFF {
         assert_staff_layout(&html, "Admin panel sign-in");
     } else {
         assert!(html.contains("<title>Account security · Oteryn</title>"));
@@ -246,7 +282,7 @@ async fn finish_mfa(
         .await?;
     assert_eq!(
         response.status(),
-        if host == STAFF {
+        if authority == STAFF {
             StatusCode::SEE_OTHER
         } else {
             StatusCode::FOUND
@@ -360,19 +396,27 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
     let (_, _, html) = form_page(response).await?;
     assert_staff_layout(&html, "Logowanie do panelu administracyjnego");
 
+    let explicit_port = format!("{STAFF}:443");
     let response = app
         .clone()
-        .oneshot(browser_request("/admin", STAFF).body(Body::empty())?)
+        .oneshot(browser_request("/admin", &explicit_port).body(Body::empty())?)
         .await?;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     let location = response.headers()[header::LOCATION].to_str()?;
     assert!(location.starts_with("/login?"));
     let mut codes = codes.iter();
-    let cookie = finish_mfa(&app, STAFF, location, codes.next().ok_or("code")?, "/admin").await?;
+    let cookie = finish_mfa(
+        &app,
+        &explicit_port,
+        location,
+        codes.next().ok_or("code")?,
+        "/admin",
+    )
+    .await?;
     let admin = app
         .clone()
         .oneshot(
-            browser_request("/admin", STAFF)
+            browser_request("/admin", &explicit_port)
                 .header(header::COOKIE, &cookie)
                 .body(Body::empty())?,
         )

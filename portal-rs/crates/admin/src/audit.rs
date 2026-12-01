@@ -4,6 +4,8 @@ use serde_json::Value;
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
+pub(crate) const PLAYERDATA_BINDING_CONFLICT: &str = "ops.playerdata_binding_conflict";
+
 /// Metadata supplied by a trusted authentication/request layer, never by a request body.
 #[derive(Debug, Clone, Copy)]
 pub struct AuditContext {

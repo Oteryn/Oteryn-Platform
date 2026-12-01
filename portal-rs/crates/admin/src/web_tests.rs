@@ -1422,3 +1422,206 @@ fn db_console_url_accepts_only_absolute_https() {
     }
     assert_eq!(db_console_url(None), None);
 }
+
+#[tokio::test]
+async fn admin_host_guard_accepts_equivalent_https_authority() {
+    let pool = PgPoolOptions::new().connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+    for path in ["/admin", "/admin/feature"] {
+        let routes = if path == "/admin" {
+            app(pool.clone(), None, true)
+        } else {
+            feature(pool.clone(), None, true)
+        };
+        for (host, status) in [
+            ("staff.test", StatusCode::SEE_OTHER),
+            ("sTaFf.TeSt:443", StatusCode::SEE_OTHER),
+            ("staff.test:8443", StatusCode::NOT_FOUND),
+            ("user@staff.test:443", StatusCode::NOT_FOUND),
+        ] {
+            assert_eq!(request(routes.clone(), path, host).await.status(), status);
+        }
+        let duplicate = Request::get(path)
+            .header(header::HOST, "staff.test:443")
+            .header(header::HOST, "staff.test")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            routes.oneshot(duplicate).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+}
+
+#[tokio::test]
+async fn legacy_invitation_routes_suspend_and_resume_in_both_languages()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    legacy_invitation_routes(false).await
+}
+
+#[tokio::test]
+async fn legacy_invitation_routes_refuse_existing_grant_authority_in_both_languages()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    legacy_invitation_routes(true).await
+}
+
+async fn legacy_invitation_routes(
+    protected: bool,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use crate::audit::control_tests::{close, database};
+    use oteryn_web::ratelimit::RateLimiter;
+    let _guard = oteryn_db::test_support::global_lock_guard()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL required")?;
+    let (pool, root, schema) = database().await.ok_or("test database required")?;
+    let inviter: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,locale,status,email_verified_at)
+         VALUES ('inviter@example.test','unused','en','active',now()) RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(inviter).execute(&pool).await?;
+    let role: Uuid =
+        sqlx::query_scalar("INSERT INTO roles(key) VALUES ('legacy_fixture') RETURNING id")
+            .fetch_one(&pool)
+            .await?;
+    sqlx::query("INSERT INTO role_permissions(role_id,permission) VALUES ($1,'admin.access')")
+        .bind(role)
+        .execute(&pool)
+        .await?;
+    if protected {
+        sqlx::query(
+            "INSERT INTO role_permissions(role_id,permission) VALUES ($1,'admin.roles.grant')",
+        )
+        .bind(role)
+        .execute(&pool)
+        .await?;
+    }
+    let config = |admin_panel| PanelConfig {
+        admin_panel,
+        host: "staff.test".into(),
+    };
+    let make_app = |enabled| {
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+            configured_router_with_panel(pool.clone(), config(enabled))
+                .map_err(|error| error.to_string())?
+                .layer(Extension(RateLimiter::new(pool.clone()))),
+        )
+    };
+    let off = make_app(false)?;
+    let on = make_app(true)?;
+    for (lang, token) in [("pl", "a".repeat(86)), ("en", "b".repeat(86))] {
+        let email = format!("invite-{lang}@example.test");
+        let recipient: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,locale,status,email_verified_at)
+             VALUES ($1,'unused',$2,'active',now()) RETURNING id",
+        )
+        .bind(&email)
+        .bind(lang)
+        .fetch_one(&pool)
+        .await?;
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO staff_invitations(inviter,email,role_id,locale,token_hash,created_at,expires_at)
+             VALUES ($1,$2,$3,$4,$5,now()-interval '1 hour',now()+interval '1 day') RETURNING id",
+        ).bind(inviter).bind(&email).bind(role).bind(lang)
+            .bind(oteryn_identity::verify::token_hash(&token)).fetch_one(&pool).await?;
+        let (proof, cookie) = crate::test_staff::proof_with_cookie(&pool, recipient).await?;
+        let csrf: String =
+            sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+                .bind(proof.session_hash.as_slice())
+                .fetch_one(&pool)
+                .await?;
+        let path = format!("/{lang}/staff-invitation");
+        let get = || {
+            Request::get(format!("{path}?token={token}"))
+                .header(header::HOST, "public.test")
+                .header(header::COOKIE, &cookie)
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                    [127, 0, 0, 1],
+                    1234,
+                ))))
+                .body(Body::empty())
+        };
+        let post = |cookie: &str, csrf: &str| {
+            Request::post(&path)
+                .header(header::HOST, "public.test")
+                .header(header::COOKIE, cookie)
+                .header("sec-fetch-site", "same-origin")
+                .header("x-csrf-token", csrf)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                    [127, 0, 0, 1],
+                    1234,
+                ))))
+                .body(Body::from(format!("token={token}")))
+        };
+        let state = || async {
+            sqlx::query_as::<_, (bool, bool, i64)>(
+                "SELECT accepted_at IS NOT NULL,
+                    EXISTS(SELECT 1 FROM account_roles WHERE account_id=$2 AND role_id=$3),
+                    (SELECT count(*) FROM audit_log WHERE action='rbac.invitation.accepted' AND target=$1::uuid::text)
+                 FROM staff_invitations WHERE id=$1",
+            ).bind(id).bind(recipient).bind(role).fetch_one(&pool).await
+        };
+        if !protected {
+            for request in [get()?, post(&cookie, &csrf)?] {
+                let response = off.clone().oneshot(request).await?;
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+                assert!(
+                    !to_bytes(response.into_body(), 100_000)
+                        .await?
+                        .windows(path.len())
+                        .any(|w| w == path.as_bytes())
+                );
+            }
+            assert_eq!(state().await?, (false, false, 0));
+        }
+        let preview = on.clone().oneshot(get()?).await?;
+        let expected = if protected {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::OK
+        };
+        assert_eq!(preview.status(), expected);
+        let html = String::from_utf8(to_bytes(preview.into_body(), 100_000).await?.to_vec())?;
+        assert_eq!(html.contains(&format!("action=\"{path}\"")), !protected);
+        assert!(html.contains(&format!("lang=\"{lang}\"")));
+        assert_eq!(
+            on.clone()
+                .oneshot(post(&cookie, "invalid")?)
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let accepted = on.clone().oneshot(post(&cookie, &csrf)?).await?;
+        assert_eq!(accepted.status(), expected);
+        let html = String::from_utf8(to_bytes(accepted.into_body(), 100_000).await?.to_vec())?;
+        assert_eq!(
+            html.contains(&format!("href=\"https://staff.test/{lang}/login\"")),
+            !protected
+        );
+        assert_eq!(
+            state().await?,
+            (!protected, !protected, i64::from(!protected))
+        );
+        if !protected {
+            let (fresh, fresh_cookie) =
+                crate::test_staff::proof_with_cookie(&pool, recipient).await?;
+            let fresh_csrf: String =
+                sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+                    .bind(fresh.session_hash.as_slice())
+                    .fetch_one(&pool)
+                    .await?;
+            assert_eq!(
+                on.clone()
+                    .oneshot(post(&fresh_cookie, &fresh_csrf)?)
+                    .await?
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(state().await?, (true, true, 1));
+        }
+    }
+    close(pool, root, schema).await;
+    Ok(())
+}
