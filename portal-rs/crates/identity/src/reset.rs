@@ -145,7 +145,10 @@ async fn request_with_policy(
         // Lock the delivery witness against a worker claim. A live link can
         // be replaced only before the first claim. SMTP acceptance can outlive
         // both the worker's acknowledgement and a subsequent terminal failure.
-        let issued: Option<bool> = sqlx::query_scalar(
+        // In that case, resend the same message to its original eligible recipient.
+        // While a browser-bound reissue grant is live, reserve the reset row
+        // for confirmation because it also carries the verified backup binding.
+        let issuance: Option<(bool, Option<String>)> = sqlx::query_as(
             "WITH owners AS (
                 SELECT a.id,a.status,b.verified_at FROM accounts a
                 LEFT JOIN account_backup_emails b ON b.account_id=a.id AND lower(b.email)=$3
@@ -154,22 +157,38 @@ async fn request_with_policy(
             ), eligible AS (
                 SELECT id,verified_at FROM owners WHERE id=$1 AND status IN ('active','pending_verification')
                     AND NOT EXISTS(SELECT FROM owners WHERE id<>$1)
-            ), replaceable_delivery AS MATERIALIZED (
-                SELECT 1 FROM outbox o
+            ), delivery AS MATERIALIZED (
+                SELECT o.payload::text AS payload, o.state, o.attempts, o.mail_cancelled_at,
+                       o.created_at, r.recovery_email, r.backup_verified_at, r.created_at AS issued_at
+                FROM outbox o
                 JOIN account_password_resets r ON r.account_id=$1
                 WHERE $4 AND EXISTS(SELECT FROM eligible)
                   AND o.kind='email.password-reset' AND o.payload->>'account_id'=$1::uuid::text
                   AND o.mail_reset_issued_at=r.created_at
                   AND r.used_at IS NULL AND r.expires_at>clock_timestamp()
-                  AND o.state='pending' AND o.attempts=0 AND o.mail_cancelled_at IS NULL
+                  AND NOT EXISTS (
+                      SELECT FROM outbox newer
+                      WHERE newer.kind=o.kind AND newer.payload->>'account_id'=o.payload->>'account_id'
+                        AND newer.mail_reset_issued_at=o.mail_reset_issued_at
+                        AND (newer.created_at,newer.id)>(o.created_at,o.id)
+                  )
                 FOR UPDATE OF o SKIP LOCKED
+            ), replaceable_delivery AS (
+                SELECT FROM delivery d WHERE d.attempts=0
+                  AND (d.state='pending' OR (d.state='dead' AND d.mail_cancelled_at IS NOT NULL))
+                  AND NOT EXISTS (
+                      SELECT FROM outbox claimed WHERE claimed.kind='email.password-reset'
+                        AND claimed.payload->>'account_id'=$1::uuid::text
+                        AND claimed.mail_reset_issued_at=d.issued_at AND claimed.attempts>0
+                  )
             ), issued AS (
                 INSERT INTO account_password_resets(account_id,token_hash,expires_at,recovery_email,backup_verified_at)
                 SELECT id,$2,clock_timestamp()+interval '60 minutes',$3,verified_at FROM eligible
                 WHERE NOT EXISTS(
                     SELECT FROM account_password_resets r
                     WHERE r.account_id=$1 AND (
-                        (r.created_at>clock_timestamp()-interval '60 seconds' AND NOT (
+                        r.key_reissue_expires_at>clock_timestamp()
+                        OR (r.created_at>clock_timestamp()-interval '60 seconds' AND NOT (
                             eligible.verified_at IS NOT NULL AND r.backup_verified_at IS NULL
                             AND r.recovery_email IS DISTINCT FROM $3
                             AND EXISTS(SELECT FROM replaceable_delivery)
@@ -191,7 +210,12 @@ async fn request_with_policy(
                     recovery_email=EXCLUDED.recovery_email,backup_verified_at=EXCLUDED.backup_verified_at,
                     key_reissue_grant_hash=NULL,key_reissue_key_hash=NULL,key_reissue_expires_at=NULL,
                     used_at=NULL,created_at=clock_timestamp(),updated_at=clock_timestamp() RETURNING account_id
-            ) SELECT EXISTS(SELECT FROM issued) FROM eligible",
+            ) SELECT EXISTS(SELECT FROM issued),
+                     (SELECT d.payload FROM delivery d
+                      WHERE d.state='dead' AND d.attempts>0 AND d.mail_cancelled_at IS NULL
+                        AND d.created_at<=clock_timestamp()-interval '60 seconds'
+                        AND d.recovery_email=$3 AND d.backup_verified_at IS NOT DISTINCT FROM eligible.verified_at)
+              FROM eligible",
         )
         .bind(id)
         .bind(token_hash(&token))
@@ -199,19 +223,27 @@ async fn request_with_policy(
         .bind(replace_live)
         .fetch_optional(&mut *tx)
         .await?;
-        actor = issued.map(|_| id);
-        if issued == Some(true) {
-            let payload =
-                serde_json::json!({"account_id": id,"ciphertext": key.seal(&token)?}).to_string();
-            oteryn_db::outbox::enqueue(
-                &mut tx,
-                "email.password-reset",
-                &payload,
-                &uuid::Uuid::now_v7().to_string(),
-                sqlx::types::time::OffsetDateTime::now_utc(),
-                5,
-            )
-            .await?;
+        if let Some((issued, retry_payload)) = issuance {
+            actor = Some(id);
+            let payload = if issued {
+                Some(
+                    serde_json::json!({"account_id": id,"ciphertext": key.seal(&token)?})
+                        .to_string(),
+                )
+            } else {
+                retry_payload
+            };
+            if let Some(payload) = payload {
+                oteryn_db::outbox::enqueue(
+                    &mut tx,
+                    "email.password-reset",
+                    &payload,
+                    &uuid::Uuid::now_v7().to_string(),
+                    sqlx::types::time::OffsetDateTime::now_utc(),
+                    5,
+                )
+                .await?;
+            }
         }
     }
     audit(&mut tx, actor, "identity.password_reset_requested").await?;

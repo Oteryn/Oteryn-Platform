@@ -20,5 +20,5 @@
 </form>
 {% endif %}
 {% if !confirmed && requests_enabled %}<a href="/{{ lang }}/forgot-password">{{ self.text("reset-reissue-new-link") }}</a>{% endif %}
-<a href="/{{ lang }}/login">{{ self.text("reset-login") }}</a>
+{% if login_available %}<a href="/{{ lang }}/login">{{ self.text("reset-login") }}</a>{% endif %}
 {% endblock %}

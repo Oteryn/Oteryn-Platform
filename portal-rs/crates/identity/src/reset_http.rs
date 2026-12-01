@@ -10,6 +10,7 @@ use axum::{
 };
 use oteryn_identity::{
     abuse::turnstile::Widget,
+    login::{BrowserLogin, recovery_completion},
     recovery_key::{Enabled, Error as KeyError},
     reset::{self, DeliveryKey, Input},
 };
@@ -34,12 +35,11 @@ pub fn configured_router(pool: PgPool) -> Router {
     }
     let key = DeliveryKey::configured_for_browser();
     let mut sessions = SessionLayer::new(pool.clone());
-    sessions.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
-        .ok()
+    sessions.csrf.trusted_origins = oteryn_notify::smtp::configured_public_origin()
         .into_iter()
         .collect();
-    let reissue = Enabled(std::env::var("OTERYN_ACCOUNT_RECOVERY_KEYS").as_deref() == Ok("true"));
-    router(pool, key, sessions, reissue)
+    let reissue = Enabled::for_browser(None);
+    router(pool, key, sessions, reissue).layer(Extension(BrowserLogin::configured()))
 }
 fn router(
     pool: PgPool,
@@ -123,6 +123,7 @@ fn router(
 struct Page {
     lang: &'static str,
     language: Language,
+    login_available: bool,
     csrf: String,
     token: String,
     email: String,
@@ -173,7 +174,7 @@ async fn page(
     reset: bool,
     token: String,
     email: String,
-    reissue: Enabled,
+    (reissue, login): (Enabled, BrowserLogin),
     turnstile: Widget,
 ) -> Result<Response, StatusCode> {
     let (notice, failed, breached) = if turnstile.error.is_empty() {
@@ -202,6 +203,7 @@ async fn page(
     let page = Page {
         lang: language.code(),
         language,
+        login_available: login.0,
         csrf: session.csrf_token().await.map_err(unavailable)?,
         reissue: reissue.0 && reset::valid_token(&token),
         token,
@@ -236,6 +238,7 @@ fn unavailable(_: sqlx::Error) -> StatusCode {
 async fn forgot(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
+    Extension(login): Extension<BrowserLogin>,
     (Extension(nonce), verifier, rejection): TurnstileForm,
 ) -> Result<Response, StatusCode> {
     page(
@@ -244,7 +247,7 @@ async fn forgot(
         false,
         String::new(),
         String::new(),
-        Enabled(false),
+        (Enabled(false), login),
         Widget::new(
             verifier.as_deref(),
             Some(&nonce.0),
@@ -264,6 +267,7 @@ async fn show_reset(
     Extension(state): Extension<RecoveryState>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
+    Extension(login): Extension<BrowserLogin>,
     Query(link): Query<Link>,
 ) -> Result<Response, StatusCode> {
     page(
@@ -272,7 +276,7 @@ async fn show_reset(
         true,
         link.token,
         link.email,
-        state.reissue,
+        (state.reissue, login),
         Widget::default(),
     )
     .await
@@ -282,6 +286,7 @@ async fn show_link(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     Path(token): Path<String>,
+    Extension(login): Extension<BrowserLogin>,
     Query(link): Query<Link>,
 ) -> Result<Response, StatusCode> {
     page(
@@ -290,7 +295,7 @@ async fn show_link(
         true,
         token,
         link.email,
-        state.reissue,
+        (state.reissue, login),
         Widget::default(),
     )
     .await
@@ -339,11 +344,15 @@ async fn submit_forgot(
         Option<Extension<ConnectInfo<SocketAddr>>>,
         HeaderMap,
     ),
-    (turnstile, admitted): (TurnstileForm, Option<Extension<TurnstileAdmission>>),
+    (turnstile, admitted, login): (
+        TurnstileForm,
+        Option<Extension<TurnstileAdmission>>,
+        Extension<BrowserLogin>,
+    ),
     form: Result<Form<Input>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
     if turnstile.2.is_some() {
-        return forgot(Extension(language), Extension(session), turnstile).await;
+        return forgot(Extension(language), Extension(session), login, turnstile).await;
     }
     let RecoveryState { pool, key, .. } = state;
     let key = key.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
@@ -380,7 +389,7 @@ async fn submit_forgot(
 }
 async fn submit_reset(
     State(pool): State<PgPool>,
-    Extension(language): Extension<Language>,
+    (Extension(language), Extension(login)): (Extension<Language>, Extension<BrowserLogin>),
     Extension(session): Extension<BrowserSession>,
     Extension(limiter): Extension<RateLimiter>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -422,7 +431,15 @@ async fn submit_reset(
             session::rotate(&session, session::PrivilegeChange::Logout)
                 .await
                 .map_err(unavailable)?;
-            return Ok(redirect(language, "login"));
+            return if login.0 {
+                Ok(redirect(language, "login"))
+            } else {
+                recovery_completion(
+                    language.code(),
+                    &text(language, "reset-title"),
+                    &text(language, "reset-completed"),
+                )
+            };
         }
         reset::Completion::Refused => {}
         reset::Completion::Breached => session.set(BREACHED, &true).await.map_err(unavailable)?,
@@ -439,6 +456,7 @@ async fn submit_reset(
 struct ReissuePage<'a> {
     lang: &'static str,
     language: Language,
+    login_available: bool,
     csrf: String,
     grant: &'a str,
     raw: &'a str,
@@ -457,6 +475,7 @@ async fn reissue_page(
     result: Result<Option<reset::KeyReissue>, KeyError>,
     retry_grant: &str,
     requests_enabled: bool,
+    login: BrowserLogin,
 ) -> Result<Response, StatusCode> {
     let (grant, raw, status, confirmed) = match &result {
         Ok(Some(issued)) => (
@@ -480,6 +499,7 @@ async fn reissue_page(
     let page = ReissuePage {
         lang: language.code(),
         language,
+        login_available: login.0,
         csrf: session.csrf_token().await.map_err(unavailable)?,
         grant,
         raw,
@@ -495,7 +515,7 @@ async fn reissue_page(
 }
 async fn start_reissue(
     Extension(state): Extension<RecoveryState>,
-    Extension(language): Extension<Language>,
+    (Extension(language), Extension(login)): (Extension<Language>, Extension<BrowserLogin>),
     Extension(session): Extension<BrowserSession>,
     Extension(limiter): Extension<RateLimiter>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -533,6 +553,7 @@ async fn start_reissue(
         issued.map(Some),
         "",
         state.key.is_some(),
+        login,
     )
     .await
 }
@@ -544,7 +565,7 @@ struct ReissueConfirmation {
 }
 async fn confirm_reissue(
     Extension(state): Extension<RecoveryState>,
-    Extension(language): Extension<Language>,
+    (Extension(language), Extension(login)): (Extension<Language>, Extension<BrowserLogin>),
     Extension(session): Extension<BrowserSession>,
     Extension(limiter): Extension<RateLimiter>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -582,6 +603,7 @@ async fn confirm_reissue(
         confirmed.map(|()| None),
         &input.grant,
         state.key.is_some(),
+        login,
     )
     .await
 }

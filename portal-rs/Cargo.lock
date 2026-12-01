@@ -3570,6 +3570,7 @@ dependencies = [
  "oteryn-gameauth",
  "oteryn-identity",
  "oteryn-internal-api",
+ "oteryn-notify",
  "oteryn-ui",
  "percent-encoding",
  "serde",

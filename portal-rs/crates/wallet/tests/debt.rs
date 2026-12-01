@@ -806,6 +806,10 @@ async fn outgoing_guard_holds_after_credential_changes() -> Result<(), Box<dyn s
         "INSERT INTO audit_log (actor,action,target,before,after,request_id)
             VALUES ($1,'mfa.enrolled','mfa','{}','{}',uuidv7())",
         "INSERT INTO account_recovery_key_events (account_id,kind) VALUES ($1,'generated')",
+        "INSERT INTO account_email_changes (account_id,kind,old_email,new_email,confirmation_hash,revert_hash,
+            immediate,apply_after,expires_at,revert_until,applied_at,reverted_at)
+         SELECT $1,'backup','old@example.test','backup@example.test',sha256(uuid_send($1)),
+            sha256(uuid_send(uuidv7())),true,instant,instant,instant,instant,instant FROM wallet_fixture_clock",
     ] {
         sqlx::query(sqlx::AssertSqlSafe(event))
             .bind(normal)
@@ -1105,12 +1109,48 @@ async fn postgres_credential_hold_migration_preserves_existing_events_and_lifts(
     .fetch_one(&db.pool)
     .await?;
 
+    // The legacy view treats both backup timestamps as credential events.
+    // Seed them before the durable hold backfill, as on an upgraded database.
+    let backup: Uuid = sqlx::query_scalar(
+        "INSERT INTO account_email_changes(account_id,kind,old_email,new_email,confirmation_hash,
+            revert_hash,immediate,apply_after,expires_at,revert_until,applied_at,reverted_at)
+         VALUES ($1,'backup','old@example.test','backup@example.test',$2,$3,true,
+            now(),now()+interval '1 day',now()+interval '2 days',now(),now())
+         RETURNING id",
+    )
+    .bind(account)
+    .bind(vec![4u8; 32])
+    .bind(vec![5u8; 32])
+    .fetch_one(&db.pool)
+    .await?;
+    let backup_events = [
+        format!("email-applied:{backup}"),
+        format!("email-reverted:{backup}"),
+    ];
+    let legacy: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM wallet_credential_changes WHERE account_id=$1 AND event_key=ANY($2)",
+    )
+    .bind(account)
+    .bind(&backup_events[..])
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(legacy, 2);
+
     let mut migrator = db.pool.acquire().await?;
     sqlx::query("SELECT set_config('oteryn.wallet_sensitive_hold_hours','12',false)")
         .execute(&mut *migrator)
         .await?;
     oteryn_db::MIGRATOR.run(&mut *migrator).await?;
     drop(migrator);
+
+    let stale: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM wallet_credential_holds WHERE account_id=$1 AND event_key=ANY($2)",
+    )
+    .bind(account)
+    .bind(&backup_events[..])
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(stale, 0);
 
     let mut view = db.pool.begin().await?;
     let snapshot = admin_view::read_in(&mut view, account, None)

@@ -33,8 +33,8 @@ pub fn mfa_enabled() -> bool {
 
 fn email_change_enabled() -> bool {
     enabled("OTERYN_ACCOUNT_EMAIL_CHANGE")
-        && std::env::var("OTERYN_PUBLIC_ORIGIN")
-            .is_ok_and(|origin| crate::email_change::valid_origin(&origin))
+        && oteryn_notify::smtp::configured_public_origin()
+            .is_some_and(|origin| crate::email_change::valid_origin(&origin))
         && std::env::var("OTERYN_MFA_KEY").is_ok_and(|key| crate::mfa::valid_token(&key))
 }
 

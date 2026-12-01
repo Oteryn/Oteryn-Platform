@@ -1,9 +1,8 @@
 use super::*;
 use crate::reset_http::tests::{
-    ForgotBrowser, RESET_PRIMARY, assert_replacement_is_single_use, db, queued_reset_tokens,
-    resend_account,
+    ForgotBrowser, RESET_PRIMARY, db, queued_reset_tokens, resend_account,
 };
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 #[tokio::test]
 async fn encrypted_delivery_renders_and_refuses_tampering_and_consumed_tokens()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -49,7 +48,7 @@ async fn encrypted_delivery_renders_and_refuses_tampering_and_consumed_tokens()
 }
 
 #[tokio::test]
-async fn forgot_password_replaces_link_after_delivery_exhausts_retries()
+async fn forgot_password_resends_link_after_delivery_exhausts_retries()
 -> Result<(), Box<dyn std::error::Error>> {
     let db = db::Database::open().await?.ok_or("PostgreSQL required")?;
     resend_account(&db.pool).await?;
@@ -115,23 +114,107 @@ async fn forgot_password_replaces_link_after_delivery_exhausts_retries()
             );
         }
     }
-    let inside_cooldown: bool = sqlx::query_scalar(
-        "SELECT created_at>clock_timestamp()-interval '60 seconds' FROM account_password_resets",
+    browser.request(RESET_PRIMARY).await?;
+    assert_eq!(
+        queued_reset_tokens(&db.pool, &key).await?,
+        std::slice::from_ref(&original)
+    );
+    sqlx::query("UPDATE outbox SET created_at=clock_timestamp()-interval '61 seconds' WHERE id=$1")
+        .bind(job)
+        .execute(&db.pool)
+        .await?;
+    // Move the fixture past the browser window as well as the mail cooldown.
+    sqlx::query("UPDATE audit_rate_clock SET instant=instant+interval '1 minute'")
+        .execute(&db.pool)
+        .await?;
+    browser.request(RESET_PRIMARY).await?;
+    browser.request(RESET_PRIMARY).await?;
+    assert_eq!(
+        queued_reset_tokens(&db.pool, &key).await?,
+        [original.clone(), original.clone()]
+    );
+    let retry_payload: String = sqlx::query_scalar("SELECT payload::text FROM outbox WHERE id<>$1 AND kind='email.password-reset' AND state='pending'")
+        .bind(job).fetch_one(&db.pool).await?;
+    let (batch, received) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(registry.batch(&db.pool), accept_reset_message(&listener))
+    })
+    .await?;
+    assert_eq!(batch?, 1);
+    let received = received?.replace("=\r\n", "");
+    assert!(received.contains(&format!("/en/reset-password/{original}")));
+    assert!(received.contains("after it was first requested"));
+
+    let delivered: bool = sqlx::query_scalar(
+        "SELECT state='done' FROM outbox WHERE id<>$1 AND kind='email.password-reset'",
     )
+    .bind(job)
     .fetch_one(&db.pool)
     .await?;
-    assert!(inside_cooldown);
-    browser.request(RESET_PRIMARY).await?;
-    assert_replacement_is_single_use(&db.pool, &key, &original, RESET_PRIMARY).await?;
-    let old_payload: String = sqlx::query_scalar("SELECT payload::text FROM outbox WHERE id=$1")
-        .bind(job)
-        .fetch_one(&db.pool)
-        .await?;
+    assert!(delivered);
+
+    let password = "a long replacement password";
+    let digest = oteryn_identity::breach::sha1_hex(password);
+    sqlx::query("INSERT INTO registration_password_ranges(prefix,suffixes,expires_at,complete,complete_xact) VALUES($1,ARRAY[]::text[],now()+interval '1 hour',true,pg_current_xact_id())")
+        .bind(&digest[..5]).execute(&db.pool).await?;
+    for (email, expected) in [
+        ("other@example.test", reset::Completion::Refused),
+        (RESET_PRIMARY, reset::Completion::Completed),
+        (RESET_PRIMARY, reset::Completion::Refused),
+    ] {
+        assert_eq!(
+            reset::complete(
+                &db.pool,
+                reset::Input {
+                    email: email.into(),
+                    token: original.clone(),
+                    password: password.into(),
+                    password_confirmation: password.into(),
+                }
+            )
+            .await?,
+            expected
+        );
+    }
     assert!(
         mailer
-            .prepare(&serde_json::from_str(&old_payload)?)
+            .prepare(&serde_json::from_str(&retry_payload)?)
             .await?
             .is_none()
     );
     db.close().await
+}
+
+// Accept a single message after the failure loop, including SMTP's final acknowledgement.
+async fn accept_reset_message(listener: &tokio::net::TcpListener) -> std::io::Result<String> {
+    let (socket, _) = listener.accept().await?;
+    let (reader, mut writer) = socket.into_split();
+    let mut lines = BufReader::new(reader);
+    writer.write_all(b"220 local test SMTP\r\n").await?;
+    let mut command = String::new();
+    let mut message = String::new();
+    loop {
+        command.clear();
+        if lines.read_line(&mut command).await? == 0 {
+            return Err(std::io::Error::other("SMTP connection ended early"));
+        }
+        let command = command.trim_end();
+        if command == "QUIT" {
+            writer.write_all(b"221 Bye\r\n").await?;
+            return Ok(message);
+        }
+        if command == "DATA" {
+            writer.write_all(b"354 End with dot\r\n").await?;
+            loop {
+                let mut line = String::new();
+                if lines.read_line(&mut line).await? == 0 {
+                    return Err(std::io::Error::other("SMTP data ended early"));
+                }
+                if line == ".\r\n" {
+                    break;
+                }
+                message.push_str(&line);
+            }
+        }
+        writer.write_all(b"250 OK\r\n").await?;
+    }
 }

@@ -80,20 +80,31 @@ impl std::fmt::Debug for AccountMail {
     }
 }
 
+/// Use the browser-serialized origin for comparison and link generation.
+pub fn configured_public_origin() -> Option<String> {
+    public_origin(&std::env::var("OTERYN_PUBLIC_ORIGIN").ok()?)
+}
+
+pub fn public_origin(value: &str) -> Option<String> {
+    let uri: http::Uri = value.parse().ok()?;
+    if !matches!(uri.scheme_str(), Some("http" | "https"))
+        || uri
+            .authority()
+            .is_none_or(|authority| authority.as_str().contains('@'))
+        || uri.path() != "/"
+        || uri.query().is_some()
+        || value.contains(['#', '\\'])
+    {
+        return None;
+    }
+    Some(url::Url::parse(value).ok()?.origin().ascii_serialization())
+}
+
 impl AccountMail {
     pub fn configured() -> crate::Result<Self> {
-        let origin = std::env::var("OTERYN_PUBLIC_ORIGIN")?;
-        let uri: http::Uri = origin.parse()?;
-        if uri.scheme_str() != Some("https")
-            || uri
-                .authority()
-                .is_none_or(|authority| authority.as_str().contains('@'))
-            || uri.path() != "/"
-            || uri.query().is_some()
-            || origin.contains('#')
-        {
-            return Err("account mail origin must be an HTTPS origin".into());
-        }
+        let origin = configured_public_origin()
+            .filter(|origin| origin.starts_with("https://"))
+            .ok_or("account mail origin must be an HTTPS origin")?;
         let _: lettre::message::Mailbox = std::env::var("OTERYN_SMTP_FROM")?.parse()?;
         Ok(Self {
             transport: transport(
@@ -102,7 +113,7 @@ impl AccountMail {
                 std::env::var("OTERYN_SMTP_PASSWORD")?,
             )?,
             from: std::env::var("OTERYN_MAIL_FROM")?.parse()?,
-            origin: origin.trim_end_matches('/').into(),
+            origin,
         })
     }
 }
@@ -110,6 +121,34 @@ impl AccountMail {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn public_origin_matches_browser_serialization_and_rejects_non_origins() {
+        for spelling in ["https://portal.example", "https://PORTAL.example:443/"] {
+            assert_eq!(
+                public_origin(spelling).as_deref(),
+                Some("https://portal.example")
+            );
+        }
+        assert_eq!(
+            public_origin("https://portal.example:8443/").as_deref(),
+            Some("https://portal.example:8443")
+        );
+        assert_eq!(
+            public_origin("http://localhost:18080/").as_deref(),
+            Some("http://localhost:18080")
+        );
+        for invalid in [
+            "ftp://portal.example",
+            "https://portal.example/path",
+            "https://portal.example/?q",
+            "https://portal.example/#",
+            "https://user@portal.example",
+            "https://portal.example//",
+        ] {
+            assert!(public_origin(invalid).is_none(), "{invalid}");
+        }
+    }
+
     #[test]
     fn shared_tls_mode_and_port_are_explicit_and_validated() {
         assert_eq!(
