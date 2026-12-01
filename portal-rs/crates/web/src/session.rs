@@ -134,6 +134,7 @@ pub struct BrowserSession {
     ip: Option<IpAddr>,
     agent: String,
     native_target: Option<(Uuid, String)>,
+    main_guest_hash: Option<Vec<u8>>,
     retired: bool,
     inner: Arc<Mutex<Inner>>,
 }
@@ -149,6 +150,7 @@ impl BrowserSession {
             config,
             ip,
             native_target: None,
+            main_guest_hash: None,
             retired: false,
             agent: agent
                 .chars()
@@ -452,6 +454,40 @@ impl BrowserSession {
         }
         Ok(())
     }
+
+    /// Carry the browser's pending return into a separate native attempt when
+    /// that attempt takes over the main cookie. The caller commits the move
+    /// together with rotation so any failed rotation keeps the original return.
+    async fn move_main_guest_return(
+        &self,
+        connection: &mut sqlx::PgConnection,
+        attempt_hash: &[u8],
+    ) -> Result<(), sqlx::Error> {
+        let Some(guest_hash) = &self.main_guest_hash else {
+            return Ok(());
+        };
+        sqlx::query(
+            "WITH guest AS MATERIALIZED (
+                 SELECT data, account_id, idle_expires_at, absolute_expires_at
+                 FROM web_sessions WHERE id_hash=$1 FOR UPDATE
+             ), moved AS (
+                 UPDATE web_sessions SET data=web_sessions.data-$3::text, updated_at=clock_timestamp()
+                 FROM guest WHERE id_hash=$1 AND guest.account_id IS NULL
+                   AND jsonb_typeof(guest.data->$3)='string'
+                   AND guest.idle_expires_at>clock_timestamp()
+                   AND guest.absolute_expires_at>clock_timestamp()
+                 RETURNING guest.data->$3 AS target
+             )
+             UPDATE web_sessions SET data=jsonb_set(data,ARRAY[$3],moved.target)
+             FROM moved WHERE id_hash=$2",
+        )
+        .bind(guest_hash)
+        .bind(attempt_hash)
+        .bind(oteryn_identity::login::RETURN_KEY)
+        .execute(connection)
+        .await?;
+        Ok(())
+    }
 }
 
 /// Replace the anonymous cookie, CSRF token and data together when beginning MFA.
@@ -467,6 +503,12 @@ pub async fn rotate_anonymous(
     }
     let id = random_token()?;
     let csrf = random_token()?;
+    let previous_hash = hash(&record.id);
+    let mut tx = session.pool.begin().await?;
+    oteryn_db::mutation_budget(&mut tx).await?;
+    session
+        .move_main_guest_return(&mut tx, &previous_hash)
+        .await?;
     let changed = sqlx::query(
         "UPDATE web_sessions SET id_hash=$2,csrf_token=$3,
              data=jsonb_strip_nulls(jsonb_build_object(
@@ -478,15 +520,16 @@ pub async fn rotate_anonymous(
          WHERE id_hash=$1 AND account_id IS NULL
            AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()",
     )
-    .bind(hash(&record.id))
+    .bind(previous_hash)
     .bind(hash(&id))
     .bind(&csrf)
     .bind(sqlx::types::Json(data))
-    .execute(&session.pool)
+    .execute(&mut *tx)
     .await?;
     if changed.rows_affected() != 1 {
         return Err(sqlx::Error::RowNotFound);
     }
+    tx.commit().await?;
     inner.record = Some(Record {
         session_id: record.session_id,
         id: id.clone(),
@@ -739,12 +782,21 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
     }
     let id = random_token()?;
     let csrf = random_token()?;
+    let previous_hash = hash(&previous_id);
+    if matches!(
+        change,
+        PrivilegeChange::Login(_) | PrivilegeChange::AuthorizedLogin(..)
+    ) {
+        session
+            .move_main_guest_return(&mut tx, &previous_hash)
+            .await?;
+    }
     let result = if let PrivilegeChange::AuthorizedLogin(_, generation) = change {
         sqlx::query("UPDATE web_sessions SET id_hash=$2,csrf_token=$3,account_id=$4,sudo_until=$5,authorization_generation=$6,updated_at=clock_timestamp(),ip=$7::text::inet,user_agent_summary=$8 WHERE id_hash=$1 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()")
-            .bind(hash(&previous_id)).bind(hash(&id)).bind(&csrf).bind(account).bind(sudo).bind(generation).bind(session.ip.map(|ip| ip.to_string())).bind(&session.agent).execute(&mut *tx).await?
+            .bind(previous_hash).bind(hash(&id)).bind(&csrf).bind(account).bind(sudo).bind(generation).bind(session.ip.map(|ip| ip.to_string())).bind(&session.agent).execute(&mut *tx).await?
     } else {
         sqlx::query("UPDATE web_sessions SET id_hash=$2, csrf_token=$3, account_id=$4, sudo_until=$5, updated_at=now() WHERE id_hash=$1 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()")
-        .bind(hash(&previous_id)).bind(hash(&id)).bind(&csrf).bind(account).bind(sudo).execute(&mut *tx).await?
+        .bind(previous_hash).bind(hash(&id)).bind(&csrf).bind(account).bind(sudo).execute(&mut *tx).await?
     };
     if result.rows_affected() != 1 {
         return Err(sqlx::Error::RowNotFound);
@@ -969,6 +1021,11 @@ async fn run(
             session.native_target = Some((attempt, target));
             let mut inner = session.inner.lock().await;
             if inner.record.as_ref().and_then(|r| r.account_id).is_none() {
+                session.main_guest_hash = inner
+                    .record
+                    .as_ref()
+                    .filter(|main| main.session_id != session_id)
+                    .map(|main| hash(&main.id));
                 inner.record = Some(Record {
                     session_id,
                     id: raw.to_owned(),

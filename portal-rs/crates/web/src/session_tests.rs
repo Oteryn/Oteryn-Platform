@@ -919,3 +919,106 @@ async fn r2_mfa_rotation_preserves_cookie_against_concurrent_verification() -> T
     assert_eq!(mfa.get(SessionKey::<bool>::new("discard")).await?, None);
     db.close().await
 }
+
+#[tokio::test]
+async fn database_native_rotation_moves_only_the_live_main_browser_return() -> TestResult {
+    const RETURN: SessionKey<String> = SessionKey::new(oteryn_identity::login::RETURN_KEY);
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let layer = SessionLayer::new(db.pool.clone());
+    let unrelated = SessionKey::<bool>::new("unrelated");
+    let account = Uuid::now_v7();
+    let generation: i64 = sqlx::query_scalar("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES($1,'rotation@example.test','test-hash','active','en') RETURNING native_security_generation")
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await?;
+
+    for (mfa, expired) in [(false, false), (true, false), (false, true)] {
+        let native = BrowserSession::new(db.pool.clone(), layer.config, None, "");
+        let id = Uuid::now_v7();
+        let target = "/oauth/authorize?response_type=code&client_id=native-test";
+        native.store_native_login(id, target).await?;
+        let main = BrowserSession::new(db.pool.clone(), layer.config, None, "");
+        let checkout = format!("/native-account/coin-checkout/{}?lang=en", Uuid::now_v7());
+        main.set(RETURN, &checkout).await?;
+        main.set(unrelated, &true).await?;
+
+        let cookie_pair = |value: &str| value.split(';').next().unwrap_or_default().to_owned();
+        let native_cookie = cookie_pair(
+            native
+                .inner
+                .lock()
+                .await
+                .cookie
+                .as_deref()
+                .ok_or("native cookie")?,
+        );
+        let main_cookie = cookie_pair(
+            main.inner
+                .lock()
+                .await
+                .cookie
+                .as_deref()
+                .ok_or("main cookie")?,
+        );
+        let mut request = HttpRequest::get(format!("/en/login?native_login={id}"))
+            .header(header::COOKIE, format!("{native_cookie}; {main_cookie}"))
+            .body(Body::empty())?;
+        let selected = run(&layer, &mut request, true).await?;
+        assert_eq!(
+            selected.native_login_target(id).await?.as_deref(),
+            Some(target)
+        );
+        assert_eq!(selected.csrf_token().await?, native.csrf_token().await?);
+        assert_eq!(selected.get(RETURN).await?, None);
+        if expired {
+            sqlx::query(
+                "UPDATE web_sessions SET idle_expires_at=clock_timestamp() WHERE id_hash=$1",
+            )
+            .bind(main.identity_hash().await)
+            .execute(&db.pool)
+            .await?;
+        }
+        if mfa {
+            rotate_anonymous(&selected, serde_json::Map::new()).await?;
+        } else {
+            if !expired {
+                let refused = rotate(
+                    &selected,
+                    PrivilegeChange::AuthorizedLogin(account, generation + 1),
+                )
+                .await;
+                assert!(matches!(refused, Err(sqlx::Error::Database(_))));
+                assert_eq!(main.get(RETURN).await?.as_deref(), Some(checkout.as_str()));
+                assert_eq!(selected.get(RETURN).await?, None);
+            }
+            rotate(
+                &selected,
+                PrivilegeChange::AuthorizedLogin(account, generation),
+            )
+            .await?;
+        }
+
+        let rotated = cookie_pair(
+            selected
+                .inner
+                .lock()
+                .await
+                .cookie
+                .as_deref()
+                .ok_or("rotated cookie")?,
+        );
+        let mut request = HttpRequest::get("/en/login")
+            .header(header::COOKIE, rotated)
+            .body(Body::empty())?;
+        let resumed = run(&SessionLayer::new(db.pool.clone()), &mut request, true).await?;
+        assert_eq!(resumed.account_id().await, (!mfa).then_some(account));
+        assert_eq!(resumed.get(unrelated).await?, None);
+        assert_eq!(
+            resumed.take(RETURN).await?.as_deref(),
+            (!expired).then_some(checkout.as_str())
+        );
+        assert_eq!(resumed.take(RETURN).await?, None);
+        assert_eq!(main.get(RETURN).await?, None);
+    }
+    db.close().await
+}

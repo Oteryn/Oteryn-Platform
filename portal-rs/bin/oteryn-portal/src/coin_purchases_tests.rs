@@ -327,6 +327,211 @@ async fn top_ups(db: &Database, payer: Uuid) -> i64 {
 }
 
 #[tokio::test]
+async fn postgres_first_native_login_resumes_checkout_from_another_tab() -> TestResult {
+    const TEST: &str =
+        "coin_purchases::tests::postgres_first_native_login_resumes_checkout_from_another_tab";
+    const CHILD: &str = "OTERYN_TEST_NATIVE_CHECKOUT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "true")
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env(
+                "PORTAL_OAUTH_CONFIG",
+                serde_json::json!({
+                    "enabled": true,
+                    "clients": [{"client_id": "native-test", "redirect_uris": ["http://127.0.0.1:1234/callback"]}]
+                })
+                .to_string(),
+            )
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return Ok(());
+    }
+
+    let db = Database::open().await?.ok_or("PostgreSQL required")?;
+    let payer = db.account().await?;
+    let email: String =
+        sqlx::query_scalar("UPDATE accounts SET password_hash=$2 WHERE id=$1 RETURNING email")
+            .bind(payer)
+            .bind(oteryn_identity::password::hash("test password")?)
+            .fetch_one(&db.pool)
+            .await?;
+    let service = db.service(vec![]);
+    let token = db.token(payer).await?;
+    let quote = quote(db.app(&service), &token).await;
+    let order_request = Uuid::now_v7();
+    let (status, order) = post(
+        db.app(&service),
+        &token,
+        order_body(order_request, &quote, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let order_id = Uuid::parse_str(json(&order)["order_id"].as_str().ok_or("order id")?)?;
+    let path = oteryn_payments::coin::checkout_path(order_id);
+    let authorize = format!(
+        "/oauth/authorize?{}",
+        serde_urlencoded::to_string([
+            ("response_type", "code"),
+            ("client_id", "native-test"),
+            ("redirect_uri", "http://127.0.0.1:40123/callback"),
+            ("scope", "game:ticket"),
+            ("state", "native-checkout-state"),
+            (
+                "code_challenge",
+                "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+            ),
+            ("code_challenge_method", "S256"),
+        ])?
+    );
+    let app = || {
+        oteryn_web::router(
+            oteryn_web::AppState {
+                db: db.pool.clone(),
+            },
+            "static",
+        )
+        .merge(crate::login_http::test_login_router(db.pool.clone()))
+        .merge(db.app(&service))
+    };
+
+    for (lang, peer) in [("en", "192.0.2.51:1234"), ("pl", "192.0.2.52:1234")] {
+        let browser =
+            |method, path: &str, cookie, form: &str| -> Result<_, Box<dyn std::error::Error>> {
+                let mut request = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(header::COOKIE, cookie)
+                    .header(header::ACCEPT_LANGUAGE, lang)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(form.to_owned()))?;
+                request.extensions_mut().insert(axum::extract::ConnectInfo(
+                    peer.parse::<std::net::SocketAddr>()?,
+                ));
+                Ok(request)
+            };
+        let cookie =
+            |response: &axum::response::Response| -> Result<String, Box<dyn std::error::Error>> {
+                Ok(response.headers()[header::SET_COOKIE]
+                    .to_str()?
+                    .split(';')
+                    .next()
+                    .ok_or("cookie")?
+                    .to_owned())
+            };
+        let checkout = format!("{path}?lang={lang}");
+        let login = format!("/{lang}/login");
+        let disabled = coin_http::router(db.pool.clone(), None)
+            .oneshot(browser("GET", &checkout, "", "")?)
+            .await?;
+        assert_eq!(disabled.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!disabled.headers().contains_key(header::LOCATION));
+        assert!(!disabled.headers().contains_key(header::SET_COOKIE));
+
+        let first = app().oneshot(browser("GET", &authorize, "", "")?).await?;
+        assert_eq!(first.status(), StatusCode::SEE_OTHER);
+        let action = first.headers()[header::LOCATION].to_str()?;
+        assert!(action.starts_with(&format!("{login}?native_login=")));
+        let proof = cookie(&first)?;
+        assert!(proof.starts_with("__Host-oteryn_native_"));
+        let form = app()
+            .oneshot(browser("GET", action, proof.as_str(), "")?)
+            .await?;
+        assert_eq!(form.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(form.into_body(), 100_000).await?.to_vec())?;
+        let csrf = html
+            .split("name=\"_csrf\" value=\"")
+            .nth(1)
+            .and_then(|value| value.split('"').next())
+            .ok_or("native CSRF token")?;
+
+        let second = app()
+            .oneshot(browser("GET", &checkout, proof.as_str(), "")?)
+            .await?;
+        assert_eq!(second.status(), StatusCode::SEE_OTHER);
+        assert_eq!(second.headers()[header::LOCATION], login);
+        let guest = cookie(&second)?;
+        let jar = format!("{proof}; {guest}");
+        let form = |csrf, password| {
+            serde_urlencoded::to_string([
+                ("_csrf", csrf),
+                ("email", email.as_str()),
+                ("password", password),
+            ])
+        };
+        let refused = app()
+            .oneshot(browser(
+                "POST",
+                action,
+                guest.as_str(),
+                &form(csrf, "test password")?,
+            )?)
+            .await?;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let refused = app()
+            .oneshot(browser(
+                "POST",
+                action,
+                jar.as_str(),
+                &form("bad", "test password")?,
+            )?)
+            .await?;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let refused = app()
+            .oneshot(browser(
+                "POST",
+                action,
+                jar.as_str(),
+                &form(csrf, "wrong password")?,
+            )?)
+            .await?;
+        assert_eq!(refused.status(), StatusCode::FOUND);
+        assert_eq!(refused.headers()[header::LOCATION], action);
+        assert!(!refused.headers().contains_key(header::SET_COOKIE));
+
+        let signed_in = app()
+            .oneshot(browser(
+                "POST",
+                action,
+                jar.as_str(),
+                &form(csrf, "test password")?,
+            )?)
+            .await?;
+        assert_eq!(signed_in.status(), StatusCode::FOUND);
+        assert_eq!(signed_in.headers()[header::LOCATION], authorize);
+        let authenticated = cookie(&signed_in)?;
+        assert_ne!(authenticated, guest);
+        let jar = format!("{proof}; {authenticated}");
+        let resumed = app()
+            .oneshot(browser("GET", &login, jar.as_str(), "")?)
+            .await?;
+        assert_eq!(resumed.status(), StatusCode::FOUND);
+        assert_eq!(resumed.headers()[header::LOCATION], checkout);
+        let page = app()
+            .oneshot(browser("GET", &checkout, jar.as_str(), "")?)
+            .await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let replay = app()
+            .oneshot(browser("GET", &login, jar.as_str(), "")?)
+            .await?;
+        assert_eq!(replay.headers()[header::LOCATION], format!("/{lang}/"));
+        assert_eq!(
+            service.order(payer, order_request).await?.state,
+            OrderState::AwaitingPayment
+        );
+        assert_eq!(top_ups(&db, payer).await, 0);
+    }
+    db.close().await
+}
+
+#[tokio::test]
 async fn every_route_answers_503_when_off() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
