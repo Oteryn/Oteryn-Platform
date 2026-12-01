@@ -491,7 +491,18 @@ async fn unavailable_defaults_and_http() -> TestResult {
         },
         Unavailable,
     ));
-    for lang in ["pl", "en"] {
+    for (lang, heading, message) in [
+        (
+            "pl",
+            "Wydarzenia świata i sezony gildii",
+            "Autorytatywne wyniki są obecnie niedostępne.",
+        ),
+        (
+            "en",
+            "World events and guild seasons",
+            "Authoritative results are currently unavailable.",
+        ),
+    ] {
         let response = app
             .clone()
             .oneshot(
@@ -501,12 +512,96 @@ async fn unavailable_defaults_and_http() -> TestResult {
             )
             .await?;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.headers().get("x-oteryn-game-data"),
+            Some(&axum::http::HeaderValue::from_static("unavailable"))
+        );
         assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(
+            response.headers()["content-type"],
+            "text/html; charset=utf-8"
+        );
         let body = to_bytes(response.into_body(), 100000).await?;
-        assert!(String::from_utf8(body.to_vec())?.contains(&format!("lang=\"{lang}\"")));
+        let html = std::str::from_utf8(&body)?;
+        assert!(html.contains(&format!("<html lang=\"{lang}\">")));
+        let (_, main) = html
+            .split_once("<main id=\"main\">")
+            .ok_or("missing main landmark")?;
+        let (main, _) = main.split_once("</main>").ok_or("unclosed main landmark")?;
+        assert!(main.contains(&format!("<h1>{heading}</h1>")));
+        assert!(main.contains(&format!("<p role=\"status\">{message}</p>")));
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn invalid_owner_policy_is_not_marked_as_missing_game_data() -> TestResult {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
+    let policy = config::owner_policy_from(true, Ok("{".into()));
+    let league = League::from_owner_policy(pool, policy, Unavailable);
+    assert!(matches!(league.read(NOW).await, Err(Error::InvalidPolicy)));
+    let response = web::router(league)
+        .oneshot(Request::get("/en/league").body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert!(!response.headers().contains_key("x-oteryn-game-data"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_league_missing_feed_response_requires_working_database() -> TestResult {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Db::new().await? else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let config = real_config(dir.path());
+    write_recovery(&config, "1")?;
+    let app = web::public_router(
+        League::new(
+            db.pool.clone(),
+            flags(),
+            runtime::GameAuthority::new(config.clone()),
+        ),
+        || NOW as i64,
+        true,
+    );
+    let request = || Request::get("/en/league").body(Body::empty());
+
+    let missing = app.clone().oneshot(request()?).await?;
+    assert_eq!(missing.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(missing.headers()["x-oteryn-game-data"], "unavailable");
+
+    std::fs::write(&config.recovery_file, "{")?;
+    let invalid_recovery = app.clone().oneshot(request()?).await?;
+    assert_eq!(invalid_recovery.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        !invalid_recovery
+            .headers()
+            .contains_key("x-oteryn-game-data")
+    );
+
+    write_recovery(&config, "1")?;
+    db.pool.close().await;
+    let failed_read = app.oneshot(request()?).await?;
+    assert_eq!(failed_read.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!failed_read.headers().contains_key("x-oteryn-game-data"));
+    db.close().await
+}
+
 #[tokio::test]
 async fn database_bad_evidence_rolls_back_and_pair_conflict_quarantines() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;

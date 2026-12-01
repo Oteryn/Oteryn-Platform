@@ -19,6 +19,10 @@ use uuid::Uuid;
 pub enum Error {
     #[error("league authority unavailable")]
     Unavailable,
+    #[error("league Game feed not admitted")]
+    MissingGameData,
+    #[error("invalid league owner policy")]
+    InvalidPolicy,
     #[error("league correction awaits its predecessor")]
     MissingPredecessor,
     #[error("league retention period expired")]

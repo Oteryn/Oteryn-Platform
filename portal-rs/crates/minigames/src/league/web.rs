@@ -218,6 +218,20 @@ impl Page {
             Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         }
     }
+
+    fn missing_game_data(lang: &str) -> Response {
+        let mut page = Self::new(lang, None, None);
+        page.title = text(lang, "title");
+        match page.render() {
+            Ok(body) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [("x-oteryn-game-data", "unavailable")],
+                Html(body),
+            )
+                .into_response(),
+            Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    }
 }
 
 struct Surface<A> {
@@ -237,7 +251,7 @@ pub(super) fn router_with_clock<A: Authority + 'static>(
     public_router(league, clock, false)
 }
 
-fn public_router<A: Authority + 'static>(
+pub(super) fn public_router<A: Authority + 'static>(
     league: League<A>,
     clock: fn() -> i64,
     sample: bool,
@@ -279,10 +293,10 @@ fn public_router<A: Authority + 'static>(
         }))
 }
 pub fn configured_router(pool: PgPool) -> Router {
-    let flags = super::config::owner_flags(super::config::enabled());
+    let policy = super::config::owner_policy(super::config::enabled());
     let authority = super::runtime::GameAuthority::configured();
     public_router(
-        League::new(pool, flags, authority),
+        League::from_owner_policy(pool, policy, authority),
         || time::OffsetDateTime::now_utc().unix_timestamp(),
         crate::staging_samples(),
     )
@@ -346,7 +360,9 @@ async fn page<A: Authority>(
         .overview(session.as_ref().map(|s| s.account_id))
         .await;
     if state.sample
+        && !matches!(&overview, Err(Error::InvalidPolicy))
         && let Ok(samples) = read_samples(&state.league.pool, now).await
+        && !samples.is_empty()
     {
         match &mut overview {
             Ok(overview) => overview.decisions.extend(samples),
@@ -370,6 +386,7 @@ async fn page<A: Authority>(
             }
             page.response(StatusCode::OK)
         }
+        Err(Error::MissingGameData) => Page::missing_game_data(&lang),
         Err(_) => Page::new(&lang, None, None).response(StatusCode::SERVICE_UNAVAILABLE),
     }
 }
