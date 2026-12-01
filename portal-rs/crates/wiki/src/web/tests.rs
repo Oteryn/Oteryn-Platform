@@ -520,6 +520,90 @@ async fn database_editorial_lifecycle_and_restore() {
     db.close().await;
 }
 #[tokio::test]
+async fn database_restore_recovers_entity_binding_and_requires_historical_confirmation() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("disposable PostgreSQL");
+    let repo = db.repo();
+    let context = db.context();
+    let original = input();
+    let id = repo.create(context, &original, None, "").await.unwrap();
+    let mut edited = original.clone();
+    edited[0].markdown = "Edited guide".into();
+    repo.edit_with_entity(context, id, 1, &edited, "", Some("items:100"))
+        .await
+        .unwrap();
+    let app = db.app();
+    let (cookie, token) = editor_session(&app).await;
+    let restore = |version| format!("/admin/wiki/articles/{id}/revisions/{version}/restore");
+    assert_eq!(
+        post(app.clone(), &restore(1), &cookie, &token, "lock_version=2")
+            .await
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    let (guide, restored) = repo.get(context, id).await.unwrap();
+    assert_eq!(guide.entity_key, None);
+    assert_eq!(restored[1].markdown, original[0].markdown);
+
+    // A pre-migration insert carries no evidence of the historical binding.
+    sqlx::query(
+        "INSERT INTO wiki_revisions(id,guide_id,version,locale,title,slug,summary,markdown,editor,change_note)
+         SELECT uuidv7(),guide_id,99,locale,title,slug,summary,'Historical guide',editor,change_note
+         FROM wiki_revisions WHERE guide_id=$1 AND version=1",
+    )
+    .bind(id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let too_long = "x".repeat(526);
+    for form in [
+        "lock_version=3&historical_entity_key=items%3A100",
+        "lock_version=3&confirm_binding=true",
+        &format!("lock_version=3&confirm_binding=true&historical_entity_key={too_long}"),
+    ] {
+        assert_eq!(
+            post(app.clone(), &restore(99), &cookie, &token, form)
+                .await
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    let (guide, _) = repo.get(context, id).await.unwrap();
+    assert_eq!((guide.version, guide.entity_key), (3, None));
+    assert_eq!(
+        post(
+            app.clone(),
+            &restore(99),
+            &cookie,
+            &token,
+            "lock_version=3&confirm_binding=true&historical_entity_key=items%3A100",
+        )
+        .await
+        .status(),
+        StatusCode::SEE_OTHER
+    );
+    let (guide, restored) = repo.get(context, id).await.unwrap();
+    assert_eq!(guide.entity_key.as_deref(), Some("items:100"));
+    assert_eq!(restored[1].markdown, "Historical guide");
+    assert_eq!(
+        post(
+            app,
+            &restore(2),
+            &cookie,
+            &token,
+            "lock_version=4&confirm_binding=true&historical_entity_key=",
+        )
+        .await
+        .status(),
+        StatusCode::SEE_OTHER
+    );
+    let (guide, restored) = repo.get(context, id).await.unwrap();
+    assert_eq!(guide.entity_key.as_deref(), Some("items:100"));
+    assert_eq!(restored[1].markdown, edited[0].markdown);
+    db.close().await;
+}
+
+#[tokio::test]
 async fn database_refusals_bad_input_and_concurrent_edits() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Some(db) = Database::open().await else {
@@ -907,6 +991,7 @@ fn revision_source_scroll_region_is_keyboard_reachable() -> Result<(), askama::E
                 editor: Uuid::now_v7(),
                 change_note: "Browser qualification".into(),
                 source_version: None,
+                entity_binding: Some(String::new()),
             }],
             csrf: "test-csrf".into(),
             editable: true,
