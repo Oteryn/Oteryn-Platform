@@ -197,6 +197,134 @@ async fn all_migrations_apply_to_an_empty_database() -> TestResult {
 }
 
 #[tokio::test]
+async fn pending_refund_upgrade_keeps_predecessor_worker_compatible_on_retry() -> TestResult {
+    let (root, pool, database) = create_migration_database().await?;
+    let result = upgrade_pending_refunds(&pool).await;
+    drop_migration_database(root, pool, database).await?;
+    result
+}
+
+async fn upgrade_pending_refunds(pool: &PgPool) -> TestResult {
+    MIGRATOR.run_to(20261205042000, pool).await?;
+    let mut predecessor = pool.acquire().await?;
+    let predecessor_read = "SELECT refund_id,charge_id FROM stripe_reconciliation_pending_refunds
+                            WHERE environment=$1 AND merchant=$2 ORDER BY refund_id";
+    let predecessor_write = "INSERT INTO stripe_reconciliation_pending_refunds
+                             (environment,merchant,refund_id,charge_id)
+                             VALUES ('stripe:testing','acct_fixture',$1,'ch_original')
+                             ON CONFLICT DO NOTHING";
+    sqlx::query(predecessor_write)
+        .bind("re_older")
+        .execute(&mut *predecessor)
+        .await?;
+    let older: (String, String) = sqlx::query_as(predecessor_read)
+        .bind("stripe:testing")
+        .bind("acct_fixture")
+        .fetch_one(&mut *predecessor)
+        .await?;
+    // Force a failure after the rename. The separate worker connection must
+    // still see the old schema and keep its prepared statements usable.
+    sqlx::query(
+        "ALTER TABLE _sqlx_migrations ADD CONSTRAINT fail_after_refund_rename
+         CHECK (version <> 20261205043001)",
+    )
+    .execute(pool)
+    .await?;
+    let failed = migrate(pool).await;
+    assert!(
+        matches!(
+            &failed,
+            Err(sqlx::migrate::MigrateError::Execute(sqlx::Error::Database(error)))
+                if error.constraint() == Some("fail_after_refund_rename")
+        ),
+        "{failed:?}"
+    );
+    let after_failure: (String, String) = sqlx::query_as(predecessor_read)
+        .bind("stripe:testing")
+        .bind("acct_fixture")
+        .fetch_one(&mut *predecessor)
+        .await?;
+    assert_eq!(after_failure, older);
+
+    sqlx::query("ALTER TABLE _sqlx_migrations DROP CONSTRAINT fail_after_refund_rename")
+        .execute(pool)
+        .await?;
+    migrate(pool).await?;
+    sqlx::query(predecessor_write)
+        .bind("re_rollback")
+        .execute(&mut *predecessor)
+        .await?;
+    let current_write = "INSERT INTO stripe_reconciliation_pending_refunds
+                         (environment,merchant,refund_id,capture_id)
+                         VALUES ('stripe:testing','acct_fixture',$1,'ch_current')
+                         ON CONFLICT DO NOTHING";
+    for id in ["re_current", "re_older", "re_current"] {
+        sqlx::query(current_write).bind(id).execute(pool).await?;
+    }
+    let predecessor_rows: Vec<(String, String)> = sqlx::query_as(predecessor_read)
+        .bind("stripe:testing")
+        .bind("acct_fixture")
+        .fetch_all(&mut *predecessor)
+        .await?;
+    let current_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT refund_id,capture_id FROM stripe_reconciliation_pending_refunds
+         WHERE environment='stripe:testing' AND merchant='acct_fixture' ORDER BY refund_id",
+    )
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(
+        current_rows,
+        [
+            ("re_current".into(), "ch_current".into()),
+            older,
+            ("re_rollback".into(), "ch_original".into()),
+        ]
+    );
+    assert_eq!(predecessor_rows, current_rows);
+
+    let conflicting_binding = sqlx::query(
+        "INSERT INTO stripe_reconciliation_pending_refunds
+            (environment,merchant,refund_id,charge_id,capture_id)
+         VALUES ('stripe:testing','acct_fixture','re_bad','ch_first','ch_second')",
+    )
+    .execute(pool)
+    .await;
+    assert!(matches!(
+        conflicting_binding,
+        Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("23514")
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_refund_upgrade_backfills_an_already_renamed_snapshot() -> TestResult {
+    let (root, pool, database) = create_migration_database().await?;
+    let result = backfill_pending_refunds(&pool).await;
+    drop_migration_database(root, pool, database).await?;
+    result
+}
+
+async fn backfill_pending_refunds(pool: &PgPool) -> TestResult {
+    MIGRATOR.run_to(20261205043000, pool).await?;
+    sqlx::query(
+        "INSERT INTO stripe_reconciliation_pending_refunds
+            (environment,merchant,refund_id,capture_id)
+         VALUES ('stripe:testing','acct_fixture','re_restored','ch_restored')",
+    )
+    .execute(pool)
+    .await?;
+    migrate(pool).await?;
+    let binding: (String, String) = sqlx::query_as(
+        "SELECT charge_id,capture_id FROM stripe_reconciliation_pending_refunds
+         WHERE environment='stripe:testing' AND merchant='acct_fixture' AND refund_id='re_restored'",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(binding, ("ch_restored".into(), "ch_restored".into()));
+    Ok(())
+}
+
+#[tokio::test]
 async fn all_migrations_apply_with_existing_purchase_reversals() -> TestResult {
     let (root, pool, database) = create_migration_database().await?;
     let result = migrate_with_reversals(&pool).await;

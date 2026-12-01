@@ -9,6 +9,9 @@ use sqlx::{
 /// Embedded migrations from `portal-rs/migrations`.
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
 
+const PENDING_REFUND_RENAME: i64 = 20261205043000;
+const PENDING_REFUND_COMPATIBILITY: i64 = 20261215000490;
+
 /// Creates a lazily connecting pool, so the web process starts without a reachable database.
 pub fn lazy_pool(database_url: &str) -> Result<PgPool, sqlx::Error> {
     let options: PgConnectOptions = database_url.parse()?;
@@ -60,6 +63,27 @@ pub async fn migrate(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
             return connection.unlock().await;
         }
         tx.rollback().await?;
+    }
+    connection
+        .ensure_migrations_table(&MIGRATOR.table_name)
+        .await?;
+    let refund_rename_pending: bool =
+        sqlx::query_scalar("SELECT NOT EXISTS (SELECT FROM _sqlx_migrations WHERE version=$1)")
+            .bind(PENDING_REFUND_RENAME)
+            .fetch_one(&mut connection)
+            .await?;
+    if refund_rename_pending {
+        MIGRATOR
+            .run_direct(Some(PENDING_REFUND_RENAME - 1), &mut connection, false)
+            .await?;
+        // Never publish the intermediate schema where running workers cannot
+        // read or insert charge_id. Keep both migrations and their ledger
+        // entries in one transaction, under the migrator's advisory lock.
+        let mut tx = connection.begin().await?;
+        MIGRATOR
+            .run_direct(Some(PENDING_REFUND_COMPATIBILITY), &mut *tx, false)
+            .await?;
+        tx.commit().await?;
     }
     MIGRATOR.run_direct(None, &mut connection, false).await?;
     connection.unlock().await
