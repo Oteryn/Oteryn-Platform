@@ -1,8 +1,8 @@
 //! Server-side browser sessions. Raw identifiers are never persisted or logged.
 
 use axum::{
-    extract::{Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    extract::{OriginalUri, Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     middleware::Next,
     response::{Html, IntoResponse, Response},
 };
@@ -842,11 +842,24 @@ async fn with_session(
         !refresh && matches!(cookie_id(request.headers()), Ok(Some(_)));
     match run(&layer, &mut request, refresh).await {
         Ok(session) => {
-            if session.retired
+            // The OAuth adapter handles retired authorize GETs after query validation.
+            if refresh
                 && matches!(*request.method(), Method::GET | Method::HEAD)
-                && let Some(conflict) = retired_navigation(&request)
+                && !(request.method() == Method::GET && request.uri().path() == OAUTH_AUTHORIZE)
             {
-                return conflict;
+                match session
+                    .retired_native_restart_link(request.uri(), request.headers())
+                    .await
+                {
+                    Ok(Some(href)) => return restart_conflict(&request, &href),
+                    Ok(None) => (),
+                    Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                }
+                if session.retired
+                    && let Some(conflict) = retired_navigation(&request)
+                {
+                    return conflict;
+                }
             }
             if stale_cookie_must_not_rotate && session.existing_csrf_token().await.is_none() {
                 return (
@@ -884,17 +897,26 @@ async fn with_session(
 
 const RESTART_SESSION_QUERY: &str = "restart_session=1";
 
+fn same_origin_get(request: &Request) -> bool {
+    let mut sites = request.headers().get_all("sec-fetch-site").iter();
+    request.method() == Method::GET
+        && sites.next().is_some_and(|site| site == "same-origin")
+        && sites.next().is_none()
+}
+
+fn login_navigation(path: &str) -> bool {
+    matches!(
+        path,
+        "/login" | "/pl/login" | "/en/login" | "/mfa/login" | "/pl/mfa/login" | "/en/mfa/login"
+    )
+}
+
 /// Show a conflict for a retired token without replacing the browser's cookie.
 /// An explicit same-origin login GET can continue with an empty session.
 fn retired_navigation(request: &Request) -> Option<Response> {
-    use crate::Language;
-
     let path = request.uri().path();
     let cache = [(header::CACHE_CONTROL, "private, no-store")];
-    if !matches!(
-        path,
-        "/login" | "/pl/login" | "/en/login" | "/mfa/login" | "/pl/mfa/login" | "/en/mfa/login"
-    ) {
+    if !login_navigation(path) {
         let message = if path.starts_with("/en/") {
             "Your session changed. Reload this page to continue."
         } else {
@@ -902,35 +924,129 @@ fn retired_navigation(request: &Request) -> Option<Response> {
         };
         return Some((StatusCode::CONFLICT, cache, message).into_response());
     }
-    let mut sites = request.headers().get_all("sec-fetch-site").iter();
-    if request.method() == Method::GET
-        && request.uri().query() == Some(RESTART_SESSION_QUERY)
-        && sites.next().is_some_and(|site| site == "same-origin")
-        && sites.next().is_none()
-    {
+    if same_origin_get(request) && request.uri().query() == Some(RESTART_SESSION_QUERY) {
         return None;
     }
+    Some(restart_conflict(
+        request,
+        &format!("?{RESTART_SESSION_QUERY}"),
+    ))
+}
+
+fn restart_conflict(request: &Request, href: &str) -> Response {
+    let path = request.uri().path();
     let language = crate::surface::path_language(path)
         .unwrap_or_else(|| crate::surface::negotiate(request.headers()));
     let (message, link) = match language {
-        Language::En => ("Your session changed.", "Start a new sign-in"),
-        Language::Pl => ("Sesja się zmieniła.", "Rozpocznij logowanie od nowa"),
+        crate::Language::En => ("Your session changed.", "Start a new sign-in"),
+        crate::Language::Pl => ("Sesja się zmieniła.", "Rozpocznij logowanie od nowa"),
     };
     let lang = language.code();
+    let Ok(href) = askama::filters::escape(href, askama::filters::Html);
     let page = Html(format!(
         "<!doctype html><html lang=\"{lang}\"><head><meta charset=\"utf-8\">\
          <title>{message}</title></head><body><main><h1>{message}</h1>\
-         <p><a href=\"?{RESTART_SESSION_QUERY}\">{link}</a></p></main></body></html>"
+         <p><a href=\"{href}\">{link}</a></p></main></body></html>"
     ));
-    Some(
-        (
-            StatusCode::CONFLICT,
-            cache,
-            [(header::CONTENT_LANGUAGE, lang)],
-            page,
-        )
-            .into_response(),
+    (
+        StatusCode::CONFLICT,
+        [
+            (header::CACHE_CONTROL, "private, no-store"),
+            (header::CONTENT_LANGUAGE, lang),
+        ],
+        page,
     )
+        .into_response()
+}
+
+const OAUTH_AUTHORIZE: &str = "/oauth/authorize";
+fn oauth_restart_link(target: &str) -> Option<String> {
+    let query = target.strip_prefix("/oauth/authorize?")?;
+    oteryn_identity::login::authorize_return(target)
+        .then(|| format!("{OAUTH_AUTHORIZE}?{RESTART_SESSION_QUERY}&{query}"))
+}
+
+/// Strip the browser restart marker before the regular OAuth query validation.
+pub(crate) fn prepare_oauth_restart(request: &mut Request) -> bool {
+    if request.uri().path() != OAUTH_AUTHORIZE || !same_origin_get(request) {
+        return false;
+    }
+    let Some(query) = request
+        .uri()
+        .query()
+        .and_then(|query| query.strip_prefix(RESTART_SESSION_QUERY)?.strip_prefix('&'))
+    else {
+        return false;
+    };
+    let Ok(uri) = format!("{OAUTH_AUTHORIZE}?{query}").parse::<Uri>() else {
+        return false;
+    };
+    *request.uri_mut() = uri.clone();
+    request.extensions_mut().insert(OriginalUri(uri));
+    true
+}
+
+impl BrowserSession {
+    pub(crate) fn oauth_restart_conflict(&self, request: &Request) -> Option<Response> {
+        if !self.retired
+            || request.method() != Method::GET
+            || request.uri().path() != OAUTH_AUTHORIZE
+        {
+            return None;
+        }
+        request
+            .uri()
+            .path_and_query()
+            .and_then(|target| oauth_restart_link(target.as_str()))
+            .map(|href| restart_conflict(request, &href))
+            .or_else(|| retired_navigation(request))
+    }
+
+    /// A retired token can recover a local authorization URL only for its own
+    /// selector. It never resolves an account, CSRF token or live session.
+    async fn retired_native_restart_link(
+        &self,
+        uri: &Uri,
+        headers: &HeaderMap,
+    ) -> Result<Option<String>, sqlx::Error> {
+        if !login_navigation(uri.path()) || self.native_target.is_some() {
+            return Ok(None);
+        }
+        let Some(attempt) = NativeLoginSelector::from_uri(uri) else {
+            return Ok(None);
+        };
+        let native = named_cookie(headers, &native_cookie_name(attempt))?;
+        let main = if self.retired {
+            cookie_id(headers)?
+        } else {
+            None
+        };
+        if (native.is_none() && main.is_none())
+            || !oteryn_gameauth::oauth::Config::from_env().enabled
+        {
+            return Ok(None);
+        }
+        let target: Option<String> = sqlx::query_scalar(
+            "SELECT attempt->>'target'
+             FROM web_retired_session_tokens retired
+             JOIN web_sessions active USING (session_id),
+                 jsonb_array_elements(active.data->'native_login_attempts') AS attempt
+             WHERE (retired.id_hash=$1 OR retired.id_hash=$2) AND attempt->>'id'=$3
+               AND active.idle_expires_at>clock_timestamp()
+               AND active.absolute_expires_at>clock_timestamp()
+             LIMIT 1",
+        )
+        .bind(native.map(hash))
+        .bind(main.map(hash))
+        .bind(attempt.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        let restart = target.as_deref().and_then(oauth_restart_link);
+        if restart.is_some() && self.native_login_target(attempt).await?.is_none() {
+            return Ok(restart);
+        }
+        Ok(None)
+    }
 }
 
 async fn run(

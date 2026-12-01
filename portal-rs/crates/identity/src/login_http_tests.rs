@@ -1313,3 +1313,304 @@ async fn native_login_attempts_child() -> TestResult {
     }
     db.close().await
 }
+
+#[test]
+fn postgres_native_oauth_recovers_lost_rotation() -> TestResult {
+    for enabled in [true, false] {
+        let config = serde_json::json!({
+            "enabled": enabled,
+            "clients": [{"client_id": "native-test", "redirect_uris": ["http://127.0.0.1:43210/callback"]}]
+        });
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "login_http::tests::native_oauth_recovery_child",
+                "--nocapture",
+            ])
+            .env("OTERYN_NATIVE_OAUTH_RECOVERY_CHILD", "true")
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("PORTAL_OAUTH_CONFIG", config.to_string())
+            .env_remove("PORTAL_NATIVE_LOGIN_CHALLENGE")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "OAuth enabled={enabled}: {stdout}\n{stderr}"
+        );
+        assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_oauth_recovery_child() -> TestResult {
+    if std::env::var_os("OTERYN_NATIVE_OAUTH_RECOVERY_CHILD").is_none() {
+        return Ok(());
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let account: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts (email,password_hash,status,locale,email_verified_at)
+         VALUES('native-restart@example.test',$1,'active','en',now()) RETURNING id",
+    )
+    .bind(oteryn_identity::password::hash("test password")?)
+    .fetch_one(&db.pool)
+    .await?;
+    let compose = || {
+        oteryn_web::router(
+            oteryn_web::AppState {
+                db: db.pool.clone(),
+            },
+            "static",
+        )
+        .merge(configured_router(db.pool.clone()))
+    };
+    let app = compose();
+    let callback = "http://127.0.0.1:43210/callback";
+    let fields = serde_urlencoded::to_string([
+        ("response_type", "code"),
+        ("client_id", "native-test"),
+        ("redirect_uri", callback),
+        ("scope", "game:ticket"),
+        ("state", "native-restart-client-state"),
+        // RFC 7636 Appendix B.
+        (
+            "code_challenge",
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+        ),
+        ("code_challenge_method", "S256"),
+    ])?;
+    let target = format!("/oauth/authorize?{fields}");
+    let credentials = "email=native-restart%40example.test&password=test+password";
+    let login_form = |html: &str| {
+        Ok::<_, Box<dyn std::error::Error>>(format!("_csrf={}&{credentials}", csrf(html)?))
+    };
+
+    if !oteryn_gameauth::oauth::Config::from_env().enabled {
+        let page = app
+            .clone()
+            .oneshot(request("GET", "/en/login", "", "")?)
+            .await?;
+        let main = cookie(&page)?;
+        let form = login_form(&body(page).await?)?;
+        let selector = uuid::Uuid::now_v7();
+        // Model a pending request left in the database when OAuth is switched off.
+        sqlx::query("UPDATE web_sessions SET data=$1")
+            .bind(
+                serde_json::json!({"native_login_attempts": [{"id": selector, "target": target}]}),
+            )
+            .execute(&db.pool)
+            .await?;
+        assert_eq!(
+            app.clone()
+                .oneshot(request("POST", "/en/login", &main, &form)?)
+                .await?
+                .status(),
+            StatusCode::FOUND
+        );
+        for proof in [
+            main.clone(),
+            format!(
+                "__Host-oteryn_native_{selector}={}",
+                main.split_once('=').ok_or("cookie")?.1
+            ),
+        ] {
+            for lang in ["en", "pl"] {
+                let path = format!("/{lang}/login?native_login={selector}");
+                let response = app
+                    .clone()
+                    .oneshot(request("GET", &path, &proof, "")?)
+                    .await?;
+                assert!(!response.headers().contains_key(header::SET_COOKIE));
+                assert!(!body(response).await?.contains("/oauth/authorize"));
+            }
+        }
+        let restart = format!("/oauth/authorize?restart_session=1&{fields}");
+        for path in [&target, &restart] {
+            let mut navigation = request("GET", path, &main, "")?;
+            navigation
+                .headers_mut()
+                .insert("sec-fetch-site", "same-origin".parse()?);
+            let response = app.clone().oneshot(navigation).await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert!(!response.headers().contains_key(header::SET_COOKIE));
+            assert!(!response.headers().contains_key(header::LOCATION));
+        }
+        return db.close().await;
+    }
+
+    for (lang, uses_main_cookie) in [("en", false), ("pl", true)] {
+        let send = |app: &Router, req| native_oauth_recovery_request(app.clone(), req, lang);
+        let mut proof = if uses_main_cookie {
+            let page = send(&app, request("GET", "/pl/login", "", "")?).await?;
+            let main = cookie(&page)?;
+            assert!(main.starts_with("__Host-oteryn_session="));
+            main
+        } else {
+            String::new()
+        };
+        let begin = send(&app, request("GET", &target, &proof, "")?).await?;
+        assert_eq!(begin.status(), StatusCode::SEE_OTHER);
+        let login_path = begin.headers()[header::LOCATION].to_str()?.to_owned();
+        assert!(login_path.starts_with(&format!("/{lang}/login?native_login=")));
+        if uses_main_cookie {
+            assert!(!begin.headers().contains_key(header::SET_COOKIE));
+        } else {
+            proof = cookie(&begin)?;
+            assert!(proof.starts_with("__Host-oteryn_native_"));
+        }
+        let page = send(&app, request("GET", &login_path, &proof, "")?).await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let stale_form = login_form(&body(page).await?)?;
+        let discarded = send(&app, request("POST", &login_path, &proof, &stale_form)?).await?;
+        assert_eq!(discarded.status(), StatusCode::FOUND);
+        assert_eq!(discarded.headers()[header::LOCATION], target);
+        let live_cookie = cookie(&discarded)?;
+
+        // Rebuild the router with the same PostgreSQL data, as after a process restart.
+        let recovered = compose();
+        let conflict = send(&recovered, request("GET", &login_path, &proof, "")?).await?;
+        let restart = format!("/oauth/authorize?restart_session=1&{fields}");
+        assert_native_restart(conflict, lang, &restart).await?;
+        if uses_main_cookie {
+            let direct = send(&recovered, request("GET", &target, &proof, "")?).await?;
+            assert_native_restart(direct, lang, &restart).await?;
+        }
+        let unbound = send(&recovered, request("GET", &login_path, "", "")?).await?;
+        assert_eq!(unbound.status(), StatusCode::BAD_REQUEST);
+        if !uses_main_cookie {
+            let wrong_selector = uuid::Uuid::now_v7();
+            let wrong_path = format!("/{lang}/login?native_login={wrong_selector}");
+            let (_, raw) = proof.split_once('=').ok_or("attempt cookie")?;
+            let wrong_proof = format!("__Host-oteryn_native_{wrong_selector}={raw}");
+            let unbound = send(&recovered, request("GET", &wrong_path, &wrong_proof, "")?).await?;
+            assert_eq!(unbound.status(), StatusCode::BAD_REQUEST);
+            assert!(!unbound.headers().contains_key(header::SET_COOKIE));
+        }
+        let stale_post = send(
+            &recovered,
+            request("POST", &login_path, &proof, &stale_form)?,
+        )
+        .await?;
+        assert_eq!(stale_post.status(), StatusCode::FORBIDDEN);
+        assert!(!stale_post.headers().contains_key(header::SET_COOKIE));
+
+        let follow = |path: &str, site: &str| {
+            let mut req = request("GET", path, &proof, "")?;
+            req.headers_mut().insert("sec-fetch-site", site.parse()?);
+            Ok::<_, Box<dyn std::error::Error>>(req)
+        };
+        let bad_client = restart.replace("native-test", "unknown-client");
+        for req in [
+            follow(&restart, "cross-site")?,
+            follow(&bad_client, "same-origin")?,
+        ] {
+            let refused = send(&recovered, req).await?;
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+            assert!(!refused.headers().contains_key(header::LOCATION));
+            assert!(!refused.headers().contains_key(header::SET_COOKIE));
+        }
+
+        let fresh = send(&recovered, follow(&restart, "same-origin")?).await?;
+        assert_eq!(fresh.status(), StatusCode::SEE_OTHER);
+        let fresh_path = fresh.headers()[header::LOCATION].to_str()?.to_owned();
+        assert!(fresh_path.starts_with(&format!("/{lang}/login?native_login=")));
+        assert_ne!(fresh_path, login_path);
+        let jar = format!("{proof}; {}", cookie(&fresh)?);
+        let page = send(&recovered, request("GET", &fresh_path, &jar, "")?).await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let fresh_form = login_form(&body(page).await?)?;
+        assert_ne!(stale_form, fresh_form);
+        let signed_in = send(&recovered, request("POST", &fresh_path, &jar, &fresh_form)?).await?;
+        assert_eq!(signed_in.status(), StatusCode::FOUND);
+        assert_eq!(signed_in.headers()[header::LOCATION], target);
+        let auth_cookie = cookie(&signed_in)?;
+        // The restart has left a browser that received the first rotation intact.
+        let original = send(&recovered, request("GET", &target, &live_cookie, "")?).await?;
+        assert_eq!(original.status(), StatusCode::OK);
+        let consent = send(&recovered, request("GET", &target, &auth_cookie, "")?).await?;
+        assert_eq!(consent.status(), StatusCode::OK);
+        let html = body(consent).await?;
+        let approval = format!("{fields}&_csrf={}&decision=approve", csrf(&html)?);
+        let approved = send(
+            &recovered,
+            request("POST", "/oauth/authorize", &auth_cookie, &approval)?,
+        )
+        .await?;
+        assert_eq!(approved.status(), StatusCode::FOUND);
+        let location = approved.headers()[header::LOCATION].to_str()?;
+        let code = location
+            .strip_prefix(&format!("{callback}?code="))
+            .and_then(|query| query.strip_suffix("&state=native-restart-client-state"))
+            .ok_or("callback with authorization code and original state")?;
+        let exchange = serde_urlencoded::to_string([
+            ("grant_type", "authorization_code"),
+            ("client_id", "native-test"),
+            ("redirect_uri", callback),
+            (
+                "code_verifier",
+                "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+            ),
+            ("code", code),
+        ])?;
+        for expected in [StatusCode::OK, StatusCode::BAD_REQUEST] {
+            let redeemed =
+                send(&recovered, request("POST", "/oauth/token", "", &exchange)?).await?;
+            assert_eq!(redeemed.status(), expected);
+        }
+    }
+    let families: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM oauth_token_families WHERE account_id=$1 AND client_id='native-test' AND scope='game:ticket'",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(families, 2);
+    db.close().await
+}
+
+async fn native_oauth_recovery_request(
+    app: Router,
+    mut request: Request<Body>,
+    lang: &str,
+) -> Result<Response, Box<dyn std::error::Error>> {
+    request
+        .headers_mut()
+        .insert(header::ACCEPT_LANGUAGE, lang.parse()?);
+    // Keep the two browser cases from sharing a login-source budget.
+    let peer = if lang == "pl" {
+        "192.0.2.45:1234"
+    } else {
+        "192.0.2.46:1234"
+    };
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(peer.parse::<SocketAddr>()?));
+    Ok(app.oneshot(request).await?)
+}
+
+async fn assert_native_restart(response: Response, lang: &str, restart: &str) -> TestResult {
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(response.headers()[header::CONTENT_LANGUAGE], lang);
+    assert!(
+        response.headers()[header::CACHE_CONTROL]
+            .to_str()?
+            .contains("no-store")
+    );
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
+    let html = body(response).await?;
+    let href = html
+        .split("href=\"")
+        .nth(1)
+        .and_then(|value| value.split('"').next())
+        .ok_or("restart link")?;
+    assert_eq!(href.replace("&#38;", "&").replace("&amp;", "&"), restart);
+    assert!(html.contains(if lang == "en" {
+        "Start a new sign-in"
+    } else {
+        "Rozpocznij logowanie od nowa"
+    }));
+    Ok(())
+}

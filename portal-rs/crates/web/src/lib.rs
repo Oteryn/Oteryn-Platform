@@ -195,16 +195,27 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                         language,
                         login_enabled,
                     });
+                let restart = if session::prepare_oauth_restart(&mut request) {
+                    None
+                } else {
+                    session.oauth_restart_conflict(&request)
+                };
                 let mut response = next.run(request).await;
                 if let Some(pending) = response
                     .extensions_mut()
                     .remove::<oteryn_gameauth::oauth::PendingLogin>()
-                    && session
+                {
+                    // Recovery links are offered only for requests OAuth has validated.
+                    if let Some(conflict) = restart {
+                        return conflict;
+                    }
+                    if session
                         .store_native_login(pending.id, &pending.target)
                         .await
                         .is_err()
-                {
-                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
                 }
                 response
             }

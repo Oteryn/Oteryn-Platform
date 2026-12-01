@@ -63,6 +63,50 @@ fn retired_navigation_requires_explicit_same_origin_login_get() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn oauth_restart_requires_same_origin_get_and_keeps_the_original_authorize_query() -> TestResult {
+    let target = "/oauth/authorize?state=a%2Bb&client_id=native-test";
+    let link = oauth_restart_link(target).ok_or("missing restart link")?;
+    for (method, sites, allowed) in [
+        (Method::GET, &["same-origin"][..], true),
+        (Method::GET, &[][..], false),
+        (Method::GET, &["cross-site"][..], false),
+        (Method::GET, &["same-origin", "same-origin"][..], false),
+        (Method::HEAD, &["same-origin"][..], false),
+        (Method::POST, &["same-origin"][..], false),
+    ] {
+        let mut request = HttpRequest::builder().method(method).uri(&link);
+        for site in sites {
+            request = request.header("sec-fetch-site", *site);
+        }
+        let mut request = request.body(Body::empty())?;
+        assert_eq!(prepare_oauth_restart(&mut request), allowed);
+        if allowed {
+            assert_eq!(request.uri(), target);
+            assert_eq!(
+                request
+                    .extensions()
+                    .get::<OriginalUri>()
+                    .ok_or("original URI")?
+                    .0,
+                target
+            );
+        } else {
+            assert_eq!(request.uri(), link.as_str());
+        }
+    }
+    for target in [
+        "https://elsewhere.test/oauth/authorize?scope=game",
+        "/oauth/challenge?state=abc",
+        "/oauth/authorize?",
+        "/oauth/authorize?state=abc#fragment",
+        "/oauth/authorize?state=abc\\xyz",
+    ] {
+        assert!(oauth_restart_link(target).is_none(), "{target}");
+    }
+    Ok(())
+}
+
 pub(crate) struct Database {
     pub(crate) pool: PgPool,
     admin: PgPool,
