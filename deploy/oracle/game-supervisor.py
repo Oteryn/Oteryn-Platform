@@ -55,9 +55,26 @@ def invoke(args, *, check=True):
     return result
 
 
+class GameInspectionError(RuntimeError):
+    pass
+
+
 def inspect():
-    result = invoke(['docker', 'inspect', CONTAINER], check=False)
-    return json.loads(result.stdout)[0] if result.returncode == 0 else None
+    try:
+        result = invoke(['docker', 'container', 'inspect', CONTAINER], check=False)
+        if result.returncode:
+            # Only a successful listing that includes stopped containers can confirm absence.
+            containers = invoke(['docker', 'container', 'ls', '--all', '--quiet',
+                                 '--filter', f'name=^/{CONTAINER}$'], check=False)
+            if containers.returncode == 0 and not containers.stdout.strip():
+                return None
+            raise GameInspectionError('Docker did not confirm Game container absence')
+        current, = json.loads(result.stdout)
+        if not isinstance(current['State']['Running'], bool):
+            raise ValueError('invalid running state')
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
+        raise GameInspectionError('could not determine Game container state') from None
+    return current
 
 
 def save(state):
@@ -254,7 +271,12 @@ def supervise():
     signal.signal(signal.SIGINT, request_stop)
     state = json.loads((ROOT / 'current.json').read_text()) if (ROOT / 'current.json').exists() else None
     while not STOP:
-        current = inspect()
+        try:
+            current = inspect()
+        except GameInspectionError as error:
+            print('oracle_game_supervisor_inspect_retry: ' + str(error), file=sys.stderr, flush=True)
+            time.sleep(3)
+            continue
         if state and state['phase'] == 'ready' and current and current['State']['Running']:
             if current['Config']['Labels'].get('io.oteryn.launch-cycle') != state['cycle']:
                 fail('running container differs from the retained ready incarnation')

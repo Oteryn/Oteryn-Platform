@@ -1,6 +1,7 @@
 """Focused custody/registration-gap tests; never contact a Docker daemon."""
 import fcntl
 import importlib.util
+import json
 import os
 import runpy
 import shutil
@@ -165,6 +166,93 @@ class CustodyTests(unittest.TestCase):
 
     def result(self, text='', code=0):
         return subprocess.CompletedProcess([], code, text)
+
+    def retained_ready(self):
+        state = self.state('ready')
+        state.update(node_id='01a13fcf-b7f0-793a-af1c-8b8061a587d5', revision='17')
+        baseline = dict(previous=state['previous'], world_id=state['previous'], channel_id=state['node_id'])
+        (self.root / 'migration-baseline.json').write_text(json.dumps(baseline))
+        with self.node.open('a') as node:
+            node.write(f'\n[scope]\nworld_id = "{baseline["world_id"]}"\nchannel_id = "{baseline["channel_id"]}"\n')
+        SUP.save(state)
+        return state
+
+    def test_ready_cycle_survives_unconfirmed_inspection_and_recovers(self):
+        state = self.retained_ready()
+        receipt = self.root / 'current.json'
+        retained = receipt.read_bytes()
+        running = {'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
+                   'State': {'Running': True}}
+        db_healthy = self.result('[{"State":{"Health":{"Status":"healthy"}}}]')
+        offline = self.result('Cannot connect to the Docker daemon', code=1)
+        missing = self.result(f'Error: No such container: {SUP.CONTAINER}', code=1)
+        timeout = subprocess.TimeoutExpired(['docker', 'container', 'inspect', SUP.CONTAINER], 180)
+        for unconfirmed in ([offline, offline], [missing, self.result('game-id\n')],
+                            [timeout], [self.result('[]')], [self.result('[{"State":{"Running":null}}]')]):
+            with self.subTest(unconfirmed=unconfirmed):
+                SUP.STOP = False
+                observations = [db_healthy, *unconfirmed, self.result(json.dumps([running]))]
+
+                def poll(_):
+                    self.assertEqual(receipt.read_bytes(), retained)
+                    if invoke.call_count == len(observations):
+                        SUP.request_stop()
+
+                with patch.object(SUP, 'invoke', side_effect=observations) as invoke, \
+                     patch.object(SUP, 'copy_certificate'), patch.object(SUP.signal, 'signal'), \
+                     patch.object(SUP.time, 'sleep', side_effect=poll), \
+                     patch.object(SUP, 'ops', side_effect=AssertionError('unexpected authorization request')) as ops, \
+                     patch.dict(SUP.os.environ):
+                    SUP.supervise()
+                self.assertEqual(invoke.call_count, len(observations))
+                self.assertEqual(receipt.read_bytes(), retained)
+                self.assertFalse((self.root / 'reconciliation-required').exists())
+                ops.assert_not_called()
+
+    def test_ready_cycle_authorizes_replacement_only_after_confirmed_absence_or_stop(self):
+        db_healthy = self.result('[{"State":{"Health":{"Status":"healthy"}}}]')
+        offline = self.result('Cannot connect to the Docker daemon', code=1)
+        missing = self.result(f'Error: No such container: {SUP.CONTAINER}', code=1)
+        for stopped in (False, True):
+            with self.subTest(stopped=stopped):
+                SUP.STOP = False
+                self.node.write_text('[launch]\nauthorization_file = "old"\n')
+                state = self.retained_ready()
+                receipt = self.root / 'current.json'
+                retained = receipt.read_bytes()
+                stopped_container = {'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
+                                     'State': {'Running': False}}
+                confirmed = [self.result(json.dumps([stopped_container]))] if stopped else [missing, self.result()]
+                observations = [db_healthy, offline, offline, *confirmed, *confirmed, self.result()]
+                receipt_at_issue = []
+
+                def poll(_):
+                    if not receipt_at_issue:
+                        self.assertEqual(receipt.read_bytes(), retained)
+                    else:
+                        SUP.request_stop()
+
+                def issue(candidate, *args):
+                    self.assertEqual(invoke.call_count, 3 + len(confirmed))
+                    saved = json.loads(receipt.read_text())
+                    receipt_at_issue.append(saved)
+                    self.assertEqual(saved, candidate)
+                    self.assertEqual(args[:2], ('authorization', 'issue'))
+                    self.assertEqual(args[-2:], ('--supersedes', state['node_id']))
+                    return self.result()
+
+                with patch.object(SUP, 'invoke', side_effect=observations) as invoke, \
+                     patch.object(SUP, 'copy_certificate'), patch.object(SUP.signal, 'signal'), \
+                     patch.object(SUP.time, 'sleep', side_effect=poll), patch.dict(SUP.os.environ), \
+                     patch.object(SUP, 'wait_registration', return_value=False), \
+                     patch.object(SUP, 'ops', side_effect=issue) as ops:
+                    SUP.supervise()
+                ops.assert_called_once()
+                invoke.assert_any_call(['docker', 'container', 'ls', '--all', '--quiet',
+                                        '--filter', f'name=^/{SUP.CONTAINER}$'], check=False)
+                self.assertEqual(receipt_at_issue[0]['phase'], 'authorizing')
+                self.assertNotEqual(receipt_at_issue[0]['cycle'], state['cycle'])
+                self.assertEqual(json.loads(receipt.read_text())['phase'], 'starting')
 
     def test_lock_contender_never_stops_the_running_game(self):
         lock = self.root / 'lock'
