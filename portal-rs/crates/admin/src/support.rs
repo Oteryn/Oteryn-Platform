@@ -19,7 +19,7 @@ pub enum Area {
     Enforcement,
 }
 impl Area {
-    pub fn permission(self) -> Permission {
+    pub const fn permission(self) -> Permission {
         match self {
             Self::Tickets => Permission::ManageSupportTickets,
             Self::Reports => Permission::ManageSupportReports,

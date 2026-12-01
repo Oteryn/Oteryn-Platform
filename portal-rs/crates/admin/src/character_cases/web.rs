@@ -1,7 +1,7 @@
 use super::{Error, Operation, REVIEW, Review, Submission, decide, load, submit};
 use crate::{
     rbac::{CheckContext, MutationAuthorization},
-    web::{self, Panel, StaffSession},
+    web::{self, Panel, PortalNavigation, StaffSession},
 };
 use askama::Template;
 use axum::{
@@ -80,6 +80,7 @@ enum View {
     Detail {
         case: Box<super::Case>,
         review_csrf: Option<String>,
+        ticket_href: Option<String>,
     },
     Failure {
         key: &'static str,
@@ -147,6 +148,7 @@ async fn page<I: StaffSession, A: crate::rbac::AccountStateReader>(
     State(panel): State<Arc<Panel<I, A>>>,
     Extension(actor): Extension<CheckContext>,
     Extension(session): Extension<BrowserSession>,
+    navigation: Option<Extension<PortalNavigation>>,
     headers: HeaderMap,
     filter: Result<Query<Filters>, QueryRejection>,
 ) -> Response {
@@ -154,7 +156,8 @@ async fn page<I: StaffSession, A: crate::rbac::AccountStateReader>(
     let Ok(Query(filter)) = filter else {
         return failure(lang, Error::Invalid);
     };
-    match view(&panel, actor, session, filter).await {
+    let tickets_enabled = navigation.is_some_and(|Extension(nav)| nav.tickets_enabled);
+    match view(&panel, actor, session, filter, tickets_enabled).await {
         Ok(view) => render(lang, view),
         Err(error) => failure(lang, error),
     }
@@ -165,6 +168,7 @@ async fn view<I, A: crate::rbac::AccountStateReader>(
     actor: CheckContext,
     session: BrowserSession,
     filter: Filters,
+    tickets_enabled: bool,
 ) -> Result<View, Error> {
     let ticket = filter.ticket;
     match (filter.id, filter.operation, filter.after, ticket) {
@@ -183,9 +187,15 @@ async fn view<I, A: crate::rbac::AccountStateReader>(
             } else {
                 None
             };
+            // The staff guard already checked the ticket area's permission for this GET.
+            let ticket_href = tickets_enabled.then(|| {
+                let base = crate::support::web::base(crate::support::Area::Tickets);
+                format!("{base}/{}", case.ticket_id)
+            });
             Ok(View::Detail {
                 case: Box::new(case),
                 review_csrf,
+                ticket_href,
             })
         }
         (None, Some(operation), None, _) => {

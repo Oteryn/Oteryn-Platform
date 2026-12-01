@@ -1,7 +1,18 @@
 use super::*;
-use crate::web::PortalIdentity;
+use crate::{
+    support::{self, Area, Record},
+    web::{self as admin_web, PortalIdentity, PortalNavigation},
+};
+use axum::{
+    Extension, Router,
+    body::{Body, to_bytes},
+    http::{Request, StatusCode, header},
+    middleware, routing,
+};
+use oteryn_web::session::{BrowserSession, SessionLayer};
 use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
 use std::sync::Arc;
+use tower::ServiceExt;
 
 #[test]
 fn character_cases_are_reachable_from_the_staff_panel() {
@@ -127,12 +138,7 @@ fn decision(revision: i64, decision: Decision) -> Review {
     }
 }
 
-#[tokio::test]
-async fn postgres_character_case_scope_review_and_audit() -> Result<(), Box<dyn std::error::Error>>
-{
-    let Some(_guard) = oteryn_db::test_support::global_lock_guard().await? else {
-        return Ok(());
-    };
+async fn case_database() -> Result<(PgPool, PgPool, String), Box<dyn std::error::Error>> {
     let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
     let root = PgPool::connect(&url).await?;
     let schema = format!("staff_cases_{}", Uuid::now_v7().simple());
@@ -153,6 +159,16 @@ async fn postgres_character_case_scope_review_and_audit() -> Result<(), Box<dyn 
         .connect(&url)
         .await?;
     oteryn_db::migrate(&pool).await?;
+    Ok((root, pool, schema))
+}
+
+#[tokio::test]
+async fn postgres_character_case_scope_review_and_audit() -> Result<(), Box<dyn std::error::Error>>
+{
+    let Some(_guard) = oteryn_db::test_support::global_lock_guard().await? else {
+        return Ok(());
+    };
+    let (root, pool, schema) = case_database().await?;
     let requester = account(&pool, Some("support")).await?;
     let reviewer = account(&pool, Some("support")).await?;
     let outsider = account(&pool, Some("support")).await?;
@@ -316,6 +332,235 @@ async fn postgres_character_case_scope_review_and_audit() -> Result<(), Box<dyn 
         Err(Error::Limited(1..=60))
     ));
     web::charge_write(&pool, reviewer).await?;
+
+    pool.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
+    Ok(())
+}
+
+#[derive(Clone)]
+struct ReadOnlyTicket(Record);
+
+impl support::Backend for ReadOnlyTicket {
+    async fn list(&self, area: Area, page: u32) -> Result<Vec<Record>, support::Error> {
+        Ok(if area == Area::Tickets && page == 1 {
+            vec![self.0.clone()]
+        } else {
+            Vec::new()
+        })
+    }
+
+    async fn load(&self, area: Area, id: Uuid, _: Option<Uuid>) -> Result<Record, support::Error> {
+        (area == Area::Tickets && id == self.0.id)
+            .then(|| self.0.clone())
+            .ok_or(support::Error::NotFound)
+    }
+
+    async fn apply(
+        &self,
+        _: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        _: CheckContext,
+        _: Uuid,
+        _: i64,
+        _: &support::Command,
+    ) -> Result<(serde_json::Value, serde_json::Value), support::Error> {
+        Err(support::Error::Denied)
+    }
+}
+
+#[tokio::test]
+async fn postgres_character_case_ticket_link_matches_staff_route()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Some(_guard) = oteryn_db::test_support::global_lock_guard().await? else {
+        return Ok(());
+    };
+    let (root, pool, schema) = case_database().await?;
+    let requester = account(&pool, Some("support")).await?;
+    let reviewer = account(&pool, Some("support")).await?;
+    let owner = account(&pool, None).await?;
+    sqlx::query(
+        "WITH r AS (INSERT INTO roles(key) VALUES ('review_only') RETURNING id),
+         p AS (INSERT INTO role_permissions(role_id,permission)
+               SELECT id,unnest($2::text[]) FROM r)
+         INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM r",
+    )
+    .bind(reviewer)
+    .bind([Permission::Access.as_str(), REVIEW.as_str()])
+    .execute(&pool)
+    .await?;
+    let (ticket, title, status, version) = sqlx::query_as(
+        "INSERT INTO tickets(account_id,request_key,category,subject)
+         VALUES ($1,uuidv7(),'character','Character support fixture')
+         RETURNING id,subject,status,lock_version",
+    )
+    .bind(owner)
+    .fetch_one(&pool)
+    .await?;
+    let mut form = submission(Operation::Create);
+    form.ticket = ticket;
+    form.reviewer = reviewer;
+    let identity = PortalIdentity::configured_from(pool.clone(), &|_| None);
+    let auth = Arc::new(Authorizer::new(pool.clone(), identity));
+    let mutation = MutationAuthorization::new(auth.clone());
+    let author = context(&pool, requester).await?;
+    let case = submit(&pool, &auth, &mutation, author, form).await?;
+    let case_path = format!("/admin/character-cases?id={case}");
+    let ticket_path = format!("/admin/support/tickets/{ticket}");
+    let anchor = format!("<a href=\"{ticket_path}\">{ticket}</a>");
+    let backend = ReadOnlyTicket(Record {
+        id: ticket,
+        version,
+        title,
+        status,
+        appeal_status: None,
+        messages: Vec::new(),
+        next_message: None,
+        forum_post: None,
+        enforcement: None,
+    });
+    let fixture_pool = pool.clone();
+    let cookie_response = Router::new()
+        .route(
+            "/fixture",
+            routing::get(
+                move |Extension(session): Extension<BrowserSession>| async move {
+                    match crate::test_staff_authenticate(&fixture_pool, &session, reviewer).await {
+                        Ok(()) => StatusCode::OK,
+                        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                    }
+                },
+            ),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            SessionLayer::new(pool.clone()),
+            oteryn_web::session::middleware,
+        ))
+        .oneshot(Request::get("/fixture").body(Body::empty())?)
+        .await?;
+    assert_eq!(cookie_response.status(), StatusCode::OK);
+    let cookie = cookie_response
+        .headers()
+        .get(header::SET_COOKIE)
+        .ok_or("missing fixture cookie")?
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("invalid fixture cookie")?;
+
+    let app = |tickets_enabled: bool| -> Result<Router, Box<dyn std::error::Error>> {
+        let lookup = |key: &str| match key {
+            "OTERYN_ADMIN_PANEL" => Some("true".into()),
+            "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+            "OTERYN_MFA_KEY" => Some("19".repeat(32)),
+            "OTERYN_SUPPORT_TICKETS" => Some(tickets_enabled.to_string()),
+            _ => None,
+        };
+        let identity = PortalIdentity::configured_from(pool.clone(), &lookup);
+        Ok(admin_web::router(
+            pool.clone(),
+            admin_web::config_from(&lookup)?,
+            identity.clone(),
+            identity,
+        )
+        .layer(Extension(PortalNavigation::configured_from(&lookup)))
+        .merge(support::web::configured_router_from(
+            pool.clone(),
+            backend.clone(),
+            &lookup,
+        )?))
+    };
+    let request = |path: &str, lang: &str| {
+        Request::get(path)
+            .header(header::HOST, "staff.test")
+            .header(header::ACCEPT_LANGUAGE, lang)
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+    };
+    for enabled in [false, true] {
+        let app = app(enabled)?;
+        for (lang, label) in [
+            ("pl", "Identyfikator zgłoszenia dotyczącego postaci"),
+            ("en", "Character support ticket ID"),
+        ] {
+            let panel = app.clone().oneshot(request("/admin", lang)?).await?;
+            assert_eq!(panel.status(), StatusCode::OK);
+            let panel = String::from_utf8(to_bytes(panel.into_body(), 100_000).await?.to_vec())?;
+            assert!(panel.contains("href=\"/admin/character-cases\""));
+            assert_eq!(panel.contains("href=\"/admin/support/tickets\""), enabled);
+
+            let tickets = app
+                .clone()
+                .oneshot(request("/admin/support/tickets", lang)?)
+                .await?;
+            if enabled {
+                assert_eq!(tickets.status(), StatusCode::OK);
+                let tickets =
+                    String::from_utf8(to_bytes(tickets.into_body(), 100_000).await?.to_vec())?;
+                assert!(tickets.contains(&format!("href=\"{ticket_path}\"")));
+            } else {
+                assert_eq!(tickets.status(), StatusCode::NOT_FOUND);
+            }
+
+            let queue = app
+                .clone()
+                .oneshot(request("/admin/character-cases", lang)?)
+                .await?;
+            assert_eq!(queue.status(), StatusCode::OK);
+            let queue = String::from_utf8(to_bytes(queue.into_body(), 100_000).await?.to_vec())?;
+            assert!(queue.contains(&format!("href=\"{case_path}\"")));
+            let detail = app.clone().oneshot(request(&case_path, lang)?).await?;
+            assert_eq!(detail.status(), StatusCode::OK);
+            let detail = String::from_utf8(to_bytes(detail.into_body(), 100_000).await?.to_vec())?;
+            assert!(detail.contains(&format!("<html lang=\"{lang}\">")));
+            assert!(detail.contains(&format!("/admin/character-cases/review?id={case}")));
+            if enabled {
+                assert!(detail.contains(&format!("<dt>{label}</dt><dd>{anchor}</dd>")));
+            } else {
+                assert!(
+                    !detail.contains(&ticket_path),
+                    "{lang}: disabled ticket is linked"
+                );
+                assert!(detail.contains(&format!("<dt>{label}</dt><dd>{ticket}</dd>")));
+            }
+            let target = app.clone().oneshot(request(&ticket_path, lang)?).await?;
+            if enabled {
+                assert_eq!(target.status(), StatusCode::OK);
+                let target =
+                    String::from_utf8(to_bytes(target.into_body(), 100_000).await?.to_vec())?;
+                assert!(target.contains(&backend.0.title));
+                assert!(
+                    target.contains(&format!("href=\"/admin/character-cases?ticket={ticket}\""))
+                );
+            } else {
+                assert_eq!(target.status(), StatusCode::NOT_FOUND);
+            }
+        }
+        assert_eq!(
+            app.oneshot(request("/admin/character-cases?id=invalid", "en")?)
+                .await?
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    // Keep case review and panel access while removing the shared ticket permission.
+    sqlx::query(
+        "DELETE FROM account_roles WHERE account_id=$1
+         AND role_id=(SELECT id FROM roles WHERE key='support')",
+    )
+    .bind(reviewer)
+    .execute(&pool)
+    .await?;
+    let app = app(true)?;
+    for path in [&case_path, &ticket_path] {
+        assert_eq!(
+            app.clone().oneshot(request(path, "en")?).await?.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(load(&pool, reviewer, case).await?.ticket_id, ticket);
 
     pool.close().await;
     sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))

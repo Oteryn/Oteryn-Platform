@@ -32,6 +32,10 @@ const MAX_PAGE: u32 = 10000;
 const APPEALS_PATH: &str = "/admin/moderation/enforcement/appeals";
 const CHARACTER_ENFORCEMENT_FLAG: &str = "PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED";
 
+pub(crate) fn tickets_enabled_from(lookup: &dyn Fn(&str) -> Option<String>) -> bool {
+    lookup("OTERYN_SUPPORT_TICKETS").as_deref() == Some("true")
+}
+
 #[derive(Clone, Copy)]
 struct AreaConfig {
     area: Area,
@@ -79,11 +83,7 @@ pub fn configured_router_from<B: Backend>(
     let character_enabled = lookup(CHARACTER_ENFORCEMENT_FLAG).as_deref() == Some("true");
     for area in [Area::Tickets, Area::Reports, Area::Enforcement] {
         // Fence disabled surfaces before staff authorization and form extraction.
-        let flag = match area {
-            Area::Tickets => Some("OTERYN_SUPPORT_TICKETS"),
-            Area::Reports | Area::Enforcement => None,
-        };
-        if flag.is_some_and(|flag| lookup(flag).as_deref() != Some("true")) {
+        if area == Area::Tickets && !tickets_enabled_from(lookup) {
             continue;
         }
         let state = Arc::new(Panel {
@@ -132,7 +132,7 @@ pub fn router<I: StaffSession, A: AccountStateReader + Clone + 'static, B: Backe
     }
     routes
 }
-fn base(area: Area) -> &'static str {
+pub(crate) fn base(area: Area) -> &'static str {
     match area {
         Area::Tickets => "/admin/support/tickets",
         Area::Reports => "/admin/moderation/reports",

@@ -192,23 +192,33 @@ pub(crate) fn config_from(
 
 /// Links to other staff routes composed by the portal.
 #[derive(Clone, Copy)]
-struct PortalNavigation {
+pub(crate) struct PortalNavigation {
     reports_enabled: bool,
     console_enabled: bool,
-    tickets_enabled: bool,
+    pub(crate) tickets_enabled: bool,
     commerce_enabled: bool,
+}
+
+impl PortalNavigation {
+    pub(crate) fn configured_from(lookup: &dyn Fn(&str) -> Option<String>) -> Self {
+        let reports_enabled = lookup("OTERYN_REPORTS_ENABLED").as_deref() == Some("true")
+            && lookup("OTERYN_REPORTS_PENDING_LIMIT")
+                .is_none_or(|v| v.parse::<u8>().is_ok_and(|n| (1..=20).contains(&n)))
+            && lookup("OTERYN_REPORTS_UNJUSTIFIED_LIMIT")
+                .is_none_or(|v| v.parse::<u8>().is_ok_and(|n| n > 0));
+        Self {
+            reports_enabled,
+            console_enabled: lookup("OTERYN_ADMIN_CONSOLE").as_deref() == Some("true"),
+            tickets_enabled: crate::support::web::tickets_enabled_from(lookup),
+            commerce_enabled: lookup("OTERYN_ADMIN_COMMERCE").as_deref() == Some("true"),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct PrivilegedGrantsEnabled;
 
 pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
-    let reports_enabled = std::env::var("OTERYN_REPORTS_ENABLED").as_deref() == Ok("true")
-        && std::env::var("OTERYN_REPORTS_PENDING_LIMIT").map_or(true, |v| {
-            v.parse::<u8>().is_ok_and(|n| (1..=20).contains(&n))
-        })
-        && std::env::var("OTERYN_REPORTS_UNJUSTIFIED_LIMIT")
-            .map_or(true, |v| v.parse::<u8>().is_ok_and(|n| n > 0));
     let router = panel_router(
         pool.clone(),
         config_from_env()?,
@@ -224,12 +234,8 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
     } else {
         router
     };
-    Ok(router.layer(Extension(PortalNavigation {
-        reports_enabled,
-        console_enabled: std::env::var("OTERYN_ADMIN_CONSOLE").as_deref() == Ok("true"),
-        tickets_enabled: std::env::var("OTERYN_SUPPORT_TICKETS").as_deref() == Ok("true"),
-        commerce_enabled: std::env::var("OTERYN_ADMIN_COMMERCE").as_deref() == Ok("true"),
-    })))
+    let navigation = PortalNavigation::configured_from(&|key| std::env::var(key).ok());
+    Ok(router.layer(Extension(navigation)))
 }
 
 /// [`guarded`] with the panel's environment configuration and the server-side
@@ -585,7 +591,7 @@ async fn authenticate<I: StaffSession, A: AccountStateReader + 'static>(
     };
     let panel_permissions: &[Permission] = match (request.uri().path(), request.method()) {
         (crate::client_build::PATH, _) => &[Permission::ManageDownloads],
-        ("/admin/character-cases", _) => &[Permission::ManageSupportTickets],
+        ("/admin/character-cases", _) => &[crate::support::Area::Tickets.permission()],
         ("/admin/public-projections", _) => &[Permission::GameCatalogAccess],
         ("/admin/native-login", _) => &[Permission::ViewAudit],
         ("/admin/roles", _) => &[Permission::ManageRoles],

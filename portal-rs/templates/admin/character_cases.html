@@ -123,10 +123,10 @@
       <button class="op-button">{{ self.label("submit") }}</button>
     </form>
 
-  {% when View::Detail { case, review_csrf } %}
+  {% when View::Detail { case, review_csrf, ticket_href } %}
     <h2>{{ self.label(case.operation.as_str()) }}</h2>
     <dl>
-      <dt>{{ self.label("ticket") }}</dt><dd><a href="/admin/support/tickets/{{ case.ticket_id }}">{{ case.ticket_id }}</a></dd>
+      <dt>{{ self.label("ticket") }}</dt><dd>{% if let Some(href) = ticket_href %}<a href="{{ href }}">{{ case.ticket_id }}</a>{% else %}{{ case.ticket_id }}{% endif %}</dd>
       <dt>{{ self.label("account") }}</dt><dd>{{ case.account_id }}</dd>
       <dt>{{ self.label("requester") }}</dt><dd>{{ case.requester }}</dd>
       <dt>{{ self.label("reviewer") }}</dt><dd>{{ case.reviewer }}</dd>
