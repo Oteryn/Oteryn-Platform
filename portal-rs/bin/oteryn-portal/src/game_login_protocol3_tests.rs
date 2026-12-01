@@ -493,8 +493,21 @@ async fn check_expired_game_evidence(db: &Database) -> TestResult {
         .await?;
     let account = db.account().await?;
     db.publish(account).await?;
+    let schema = db.schema.clone();
+    let probe_pool = PgPoolOptions::new()
+        .max_connections(3)
+        .after_connect(move |connection, _| {
+            let schema = schema.clone();
+            Box::pin(async move {
+                sqlx::query("SELECT set_config('search_path', $1, false), set_config('default_transaction_isolation', 'repeatable read', false)")
+                    .bind(schema).execute(connection).await?;
+                Ok(())
+            })
+        })
+        .connect_with((*db.pool.connect_options()).clone())
+        .await?;
     let app = release_app(
-        db.pool.clone(),
+        probe_pool.clone(),
         grants.issuance.clone(),
         Some(without_handles(&grants)),
         None,
@@ -584,6 +597,7 @@ async fn check_expired_game_evidence(db: &Database) -> TestResult {
         .fetch_one(&db.pool)
         .await?;
     assert_eq!(generation, 2);
+    probe_pool.close().await;
     Ok(())
 }
 

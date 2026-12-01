@@ -50,8 +50,9 @@ fn pool() -> Result<PgPool, Box<dyn std::error::Error>> {
     Ok(oteryn_web::session::configured_pool(config.database_url())?)
 }
 
-async fn probe_transaction(db: &PgPool) -> Result<Transaction<'_, Postgres>, sqlx::Error> {
-    let mut tx = db.begin().await?;
+async fn probe_transaction(
+    mut tx: Transaction<'_, Postgres>,
+) -> Result<Transaction<'_, Postgres>, sqlx::Error> {
     sqlx::query("SET LOCAL statement_timeout = '1500ms'")
         .execute(&mut *tx)
         .await?;
@@ -59,7 +60,7 @@ async fn probe_transaction(db: &PgPool) -> Result<Transaction<'_, Postgres>, sql
 }
 
 async fn schema(db: &PgPool) -> Result<bool, sqlx::Error> {
-    let mut tx = probe_transaction(db).await?;
+    let mut tx = probe_transaction(db.begin().await?).await?;
     let applied: Vec<(i64, Vec<u8>, bool)> =
         sqlx::query_as("SELECT version, checksum, success FROM _sqlx_migrations ORDER BY version")
             .fetch_all(&mut *tx)
@@ -90,7 +91,7 @@ async fn worker_progress(
     db: &PgPool,
     started: Option<time::OffsetDateTime>,
 ) -> Result<bool, sqlx::Error> {
-    let mut tx = probe_transaction(db).await?;
+    let mut tx = probe_transaction(db.begin().await?).await?;
     let ready = sqlx::query_scalar(
         "SELECT coalesce((
              SELECT seen_at >= coalesce($1, '-infinity'::timestamptz)
@@ -209,7 +210,13 @@ impl IssuerProbe {
     }
 
     async fn dependencies(&self) -> Result<(), Box<dyn std::error::Error>> {
-        let mut tx = probe_transaction(&self.db).await?;
+        // Like admission, observe reports committed while the probe waited
+        // for a route lock, regardless of the issuer role's default isolation.
+        let tx = self
+            .db
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
+        let mut tx = probe_transaction(tx).await?;
         admission::check_release_database(&mut tx, self.handles).await?;
         // The issuer composes the mandatory game-access guard around NativeTickets.
         sqlx::query(
