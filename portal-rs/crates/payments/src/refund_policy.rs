@@ -668,28 +668,36 @@ pub(crate) async fn resolve_reversal_refund_in(
 
 impl outbox::Cleanup for Dispatch {
     fn clean(&self) -> outbox::CleanupFuture<'_> {
-        Box::pin(async { self.recover_dead().await.map_err(|error| error.to_string()) })
+        Box::pin(async {
+            self.recover_exhausted()
+                .await
+                .map_err(|error| error.to_string())
+        })
     }
 }
 
 impl Dispatch {
-    async fn recover_dead(&self) -> Result<(), Error> {
+    async fn recover_exhausted(&self) -> Result<(), Error> {
         let Some(stripe) = &self.stripe else {
             return Ok(());
         };
-        // Settlement releases the reservation and records a durable disposition.
-        // Recover either state without resetting the POST budget.
-        let job: Option<(Uuid, String)> = sqlx::query_as(
+        // The worker leaves disabled refund leases alone. Recover expired final
+        // leases with an existing disposition, and allow readback for dead jobs.
+        let job: Option<(Uuid, String, bool)> = sqlx::query_as(
             "WITH due AS (
                  SELECT j.id FROM outbox j
                  JOIN coin_purchase_orders o ON o.id::text=j.idempotency_key
                  JOIN stripe_capture_evidence c ON c.order_id=o.id
-                 WHERE j.kind=$1 AND j.state='dead' AND j.run_after<=clock_timestamp()
+                 WHERE j.kind=$1 AND j.run_after<=clock_timestamp()
+                   AND (j.state='dead' OR (j.state='running' AND j.attempts>=j.max_attempts
+                                           AND j.leased_until<=statement_timestamp()))
                    AND o.environment=$2 AND c.environment=$2 AND c.merchant=$3
                    AND (
-                       EXISTS (SELECT FROM wallet_incoming_capacity w
-                               WHERE w.id::text=j.payload->>'request_id'
-                                 AND w.account_id=o.payer_account_id)
+                       (j.state='dead' AND EXISTS (
+                           SELECT FROM wallet_incoming_capacity w
+                           WHERE w.id::text=j.payload->>'request_id'
+                             AND w.account_id=o.payer_account_id
+                       ))
                        OR EXISTS (
                            SELECT FROM audit_log a
                            WHERE a.request_id=CASE
@@ -702,7 +710,7 @@ impl Dispatch {
                  ORDER BY j.run_after,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
              )
              UPDATE outbox j SET run_after=clock_timestamp()+interval '5 minutes'
-             FROM due WHERE j.id=due.id RETURNING j.id,j.payload::text",
+             FROM due WHERE j.id=due.id RETURNING j.id,j.payload::text,j.state='dead'",
         )
         .bind(JOB_KIND)
         .bind(&self.environment)
@@ -710,7 +718,7 @@ impl Dispatch {
         .bind(DISPOSITION_ACTIONS)
         .fetch_optional(&self.pool)
         .await?;
-        let Some((job, payload)) = job else {
+        let Some((job, payload, readback_allowed)) = job else {
             return Ok(());
         };
         let refund: Refund = serde_json::from_str(&payload).map_err(|_| Error::InvalidInput)?;
@@ -728,10 +736,19 @@ impl Dispatch {
         let settled = payout_in(&mut tx, refund.request_id).await?.is_some();
         tx.commit().await?;
         if !settled {
+            if !readback_allowed {
+                return Err(Error::Unavailable);
+            }
             self.recover_stripe(stripe, &refund, tagged).await?;
         }
-        sqlx::query("UPDATE outbox SET state='done',last_error=NULL,updated_at=now() WHERE id=$1 AND state='dead'")
-            .bind(job).execute(&self.pool).await?;
+        sqlx::query(
+            "UPDATE outbox SET state='done',leased_until=NULL,last_error=NULL,updated_at=now()
+             WHERE id=$1 AND (state='dead' OR (state='running' AND attempts>=max_attempts
+                                              AND leased_until<=statement_timestamp()))",
+        )
+        .bind(job)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 }

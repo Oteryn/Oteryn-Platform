@@ -493,6 +493,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn checkout_refund_offer_follows_availability_in_both_languages()
+    -> Result<(), axum::Error> {
+        for language in ["pl", "en"] {
+            let locale = Locale(language);
+            for refundable in [false, true] {
+                let response = CheckoutPage {
+                    locale: Locale(language),
+                    browser: false,
+                    review: false,
+                    sandbox: false,
+                    awaiting: false,
+                    refundable,
+                    refund_request: Uuid::now_v7(),
+                    csrf: "local-test-value".into(),
+                    order_id: Uuid::now_v7(),
+                    coins: 40,
+                    price: "1.99 PLN".into(),
+                    state: "Paid".into(),
+                }
+                .response();
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = to_bytes(response.into_body(), 128 * 1024).await?;
+                let html = String::from_utf8_lossy(&body);
+                assert_eq!(
+                    html.contains("name=\"action\" value=\"refund\""),
+                    refundable
+                );
+                assert_eq!(
+                    html.contains(&locale.text("coin-refund-submit")),
+                    refundable
+                );
+            }
+            let response = refund_refusal(locale, crate::refund_policy::Refusal::Disabled);
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn invalid_checkout_action_has_localized_feedback() -> Result<(), axum::Error> {
         for (lang, message) in [
             ("en", "Check the request and try again."),

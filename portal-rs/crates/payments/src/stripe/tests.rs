@@ -254,6 +254,17 @@ async fn stripe_configuration_is_off_until_every_input_is_valid() -> TestResult 
         "OTERYN_STRIPE_MERCHANT_ACCOUNT",
         "acct_qualification".into(),
     );
+    for refunds_enabled in [false, true] {
+        vars.insert("OTERYN_REFUNDS_ENABLED", refunds_enabled.to_string());
+        let lookup = |name: &str| vars.get(name).cloned();
+        assert_eq!(
+            crate::refund_policy::Dispatch::configured(pool.clone(), lookup).is_some(),
+            refunds_enabled
+        );
+        assert!(
+            crate::refund_policy::Dispatch::configured_recovery(pool.clone(), lookup).is_some()
+        );
+    }
     let (settings, stripe) =
         StripeProvider::configured(pool.clone(), |name| vars.get(name).cloned())
             .ok_or("valid Stripe settings")?;
@@ -2818,7 +2829,7 @@ async fn postgres_stripe_refund_conflict_and_exhausted_job_use_authoritative_rea
 async fn postgres_settled_refund_recovers_after_final_lease_expires() -> TestResult {
     use oteryn_db::outbox::{self, Cleanup};
 
-    for tampered in [false, true] {
+    for (disabled, tampered) in [(true, false), (true, true), (false, false), (false, true)] {
         let remote = Arc::new(QualifiedRemote::default());
         let (h, provider) = Harness::qualified(remote.clone()).await?;
         let order = h.new_order().await?;
@@ -2850,7 +2861,7 @@ async fn postgres_settled_refund_recovers_after_final_lease_expires() -> TestRes
         let dispatch = crate::refund_policy::Dispatch::for_checkout(
             h.pool.clone(),
             provider.environment.clone(),
-            Some(provider),
+            Some(provider.clone()),
         );
         dispatch.deliver(job).await?;
         let reserved: bool =
@@ -2860,26 +2871,60 @@ async fn postgres_settled_refund_recovers_after_final_lease_expires() -> TestRes
                 .await?;
         assert!(!reserved);
 
-        // Settlement committed, but the worker never acknowledged the last lease.
+        // Restart with a separate worker pool after settlement committed without acknowledgement.
+        let restarted = h
+            .pool
+            .options()
+            .clone()
+            .connect_with((*h.pool.connect_options()).clone())
+            .await?;
+        let recovery = crate::refund_policy::Dispatch::for_checkout(
+            restarted.clone(),
+            provider.environment.clone(),
+            Some(provider),
+        );
+        let status = async || -> TestResult<(String, i32, Option<String>, bool)> {
+            Ok(sqlx::query_as(
+                "SELECT state,attempts,last_error,leased_until IS NULL FROM outbox WHERE id=$1",
+            )
+            .bind(job.id)
+            .fetch_one(&restarted)
+            .await?)
+        };
+        let running = ("running".into(), 1, None, false);
+        recovery.clean().await?;
+        assert_eq!(status().await?, running);
         sqlx::query("UPDATE outbox SET leased_until=now()-interval '1 second' WHERE id=$1")
             .bind(job.id)
             .execute(&h.pool)
             .await?;
-        assert!(outbox::claim(&h.pool, 5, 60).await?.is_empty());
-        let status = async || -> TestResult<(String, i32, Option<String>)> {
-            Ok(
-                sqlx::query_as("SELECT state,attempts,last_error FROM outbox WHERE id=$1")
-                    .bind(job.id)
-                    .fetch_one(&h.pool)
-                    .await?,
+        let excluded = if disabled {
+            vec![crate::refund_policy::JOB_KIND.into()]
+        } else {
+            vec![]
+        };
+        assert!(
+            outbox::claim_excluding_with_deadline(
+                &restarted,
+                5,
+                60,
+                std::time::Duration::from_secs(30),
+                &excluded,
+            )
+            .await?
+            .is_empty()
+        );
+        let awaiting_recovery = if disabled {
+            running
+        } else {
+            (
+                "dead".into(),
+                1,
+                Some("lease expired on final attempt".into()),
+                true,
             )
         };
-        let dead = (
-            "dead".into(),
-            1,
-            Some("lease expired on final attempt".into()),
-        );
-        assert_eq!(status().await?, dead);
+        assert_eq!(status().await?, awaiting_recovery);
 
         if tampered {
             // Keep the real request ID, but break its binding to the booked coins.
@@ -2887,13 +2932,72 @@ async fn postgres_settled_refund_recovers_after_final_lease_expires() -> TestRes
                 .bind(job.id)
                 .execute(&h.pool)
                 .await?;
-            assert_eq!(dispatch.clean().await, Err(Error::InvalidInput.to_string()));
-            assert_eq!(status().await?, dead);
+            assert_eq!(recovery.clean().await, Err(Error::InvalidInput.to_string()));
+            assert_eq!(status().await?, awaiting_recovery);
+            recovery.clean().await?;
+            assert_eq!(status().await?, awaiting_recovery);
+            sqlx::query(
+                "UPDATE outbox SET payload=$2::jsonb,run_after=clock_timestamp() WHERE id=$1",
+            )
+            .bind(job.id)
+            .bind(serde_json::to_value(&booking)?)
+            .execute(&h.pool)
+            .await?;
         } else {
-            dispatch.clean().await?;
-            assert_eq!(status().await?, ("done".into(), 1, None));
+            recovery.clean().await?;
+            assert_eq!(status().await?, ("done".into(), 1, None, true));
         }
+        recovery.clean().await?;
+        assert_eq!(status().await?, ("done".into(), 1, None, true));
+        assert_eq!(
+            outbox::counts(&restarted).await?,
+            outbox::Counts {
+                done: 1,
+                ..Default::default()
+            }
+        );
         h.assert_state(&order, OrderState::Paid, 60).await?;
+        if disabled && !tampered {
+            let unsettled = h.new_order().await?;
+            h.start(&unsettled).await?;
+            bind_qualified_order(&h, &unsettled, true).await?;
+            h.deliver(
+                &charge_capture(
+                    &unsettled,
+                    "unsettled_final_lease_capture",
+                    webhook::now()?,
+                    authenticated_card(),
+                ),
+                StatusCode::OK,
+            )
+            .await?;
+            h.coins
+                .refund_order(h.payer, unsettled.order_id, Uuid::now_v7(), 40)
+                .await?;
+            let key = unsettled.order_id.to_string();
+            recovery.clean().await?;
+            let snapshot = async || -> TestResult<(String, i32)> {
+                Ok(sqlx::query_as(
+                    "SELECT state,attempts FROM outbox WHERE kind=$1 AND idempotency_key=$2",
+                )
+                .bind(crate::refund_policy::JOB_KIND)
+                .bind(&key)
+                .fetch_one(&restarted)
+                .await?)
+            };
+            assert_eq!(snapshot().await?, ("pending".into(), 0));
+            sqlx::query(
+                "UPDATE outbox SET state='running',attempts=max_attempts,
+                    leased_until=now()-interval '1 second'
+                 WHERE kind=$1 AND idempotency_key=$2",
+            )
+            .bind(crate::refund_policy::JOB_KIND)
+            .bind(&key)
+            .execute(&h.pool)
+            .await?;
+            recovery.clean().await?;
+            assert_eq!(snapshot().await?, ("running".into(), 10));
+        }
         assert_eq!(
             remote
                 .state
@@ -2902,6 +3006,7 @@ async fn postgres_settled_refund_recovers_after_final_lease_expires() -> TestRes
                 .refunds,
             [(format!("refund:{}", booking.intent), 199)],
         );
+        restarted.close().await;
         h.close().await?;
     }
     Ok(())
