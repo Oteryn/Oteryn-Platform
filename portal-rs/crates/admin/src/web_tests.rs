@@ -194,6 +194,46 @@ async fn host_flag_session_and_mfa_boundaries() {
     assert!(body.contains("wieloskładnikowe"));
 }
 #[tokio::test]
+async fn admin_route_accepts_equivalent_https_authorities_and_refuses_other_hosts() {
+    let pool = PgPoolOptions::new()
+        .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+        .unwrap();
+    let enabled = app(pool.clone(), None, true);
+    let disabled = app(pool, None, false);
+    for (router, hosts, status) in [
+        (&enabled, &["STAFF.test:443"][..], StatusCode::SEE_OTHER),
+        (&enabled, &["staff.test:8443"], StatusCode::NOT_FOUND),
+        (&enabled, &["public.test:443"], StatusCode::NOT_FOUND),
+        (&enabled, &["user@staff.test:443"], StatusCode::NOT_FOUND),
+        (&enabled, &["staff.test:"], StatusCode::NOT_FOUND),
+        (
+            &enabled,
+            &["staff.test:443", "staff.test"],
+            StatusCode::NOT_FOUND,
+        ),
+        (&enabled, &[], StatusCode::NOT_FOUND),
+        (&disabled, &["staff.test:443"], StatusCode::NOT_FOUND),
+    ] {
+        let mut request = Request::get("/admin");
+        for host in hosts {
+            request = request.header(header::HOST, *host);
+        }
+        let response = router
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{hosts:?}");
+        if status == StatusCode::SEE_OTHER {
+            assert_eq!(response.headers()[header::LOCATION], "/login?next=%2Fadmin");
+        } else {
+            assert!(!response.headers().contains_key(header::LOCATION));
+            assert!(!response.headers().contains_key(header::SET_COOKIE));
+        }
+    }
+}
+
+#[tokio::test]
 async fn client_build_qualification_uses_the_staff_session() {
     let pool = PgPoolOptions::new()
         .connect_lazy("postgres://unused@127.0.0.1:1/unused")

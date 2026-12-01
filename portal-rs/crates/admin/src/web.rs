@@ -149,14 +149,7 @@ impl PanelConfig {
     }
 
     pub fn matches_host(&self, headers: &axum::http::HeaderMap) -> bool {
-        let mut hosts = headers.get_all(header::HOST).iter();
-        self.admin_panel
-            && !self.host.is_empty()
-            && hosts
-                .next()
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| value.eq_ignore_ascii_case(&self.host))
-            && hosts.next().is_none()
+        self.admin_panel && oteryn_web::staff_host::matches(headers, &self.host)
     }
 
     fn landing_url(&self) -> Option<String> {

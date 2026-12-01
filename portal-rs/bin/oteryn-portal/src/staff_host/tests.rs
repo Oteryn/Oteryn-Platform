@@ -5,7 +5,6 @@ use axum::{
     extract::ConnectInfo,
     http::{Request, header, request::Builder},
 };
-use oteryn_admin::web::PortalIdentity;
 use oteryn_identity::mfa::Mfa;
 use oteryn_web::session::{COOKIE_NAME, SessionLayer};
 use sqlx::PgPool;
@@ -16,6 +15,7 @@ use std::{
 use tower::ServiceExt;
 
 const STAFF: &str = "staff.example.test";
+const STAFF_HTTPS: &str = "staff.example.test:443";
 const PUBLIC: &str = "public.example.test";
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -49,12 +49,14 @@ async fn staff_host_homes_redirect_and_public_routes_keep_their_responses() -> T
     let routes = public_routes(pool);
     let app = layer(routes.clone(), panel(true), None);
     for path in ["/", "/en/", "/pl/"] {
-        let staff = app
-            .clone()
-            .oneshot(browser_request(path, STAFF).body(Body::empty())?)
-            .await?;
-        assert_eq!(staff.status(), StatusCode::SEE_OTHER);
-        assert_eq!(staff.headers()[header::LOCATION], "/admin");
+        for host in [STAFF, STAFF_HTTPS] {
+            let staff = app
+                .clone()
+                .oneshot(browser_request(path, host).body(Body::empty())?)
+                .await?;
+            assert_eq!(staff.status(), StatusCode::SEE_OTHER, "{host}{path}");
+            assert_eq!(staff.headers()[header::LOCATION], "/admin");
+        }
         let old = routes
             .clone()
             .oneshot(browser_request(path, PUBLIC).body(Body::empty())?)
@@ -73,24 +75,36 @@ async fn staff_host_homes_redirect_and_public_routes_keep_their_responses() -> T
             to_bytes(old.into_body(), 1024 * 1024).await?,
         );
     }
-    let wrong_host = browser_request("/", STAFF).header(header::HOST, PUBLIC);
+    let disabled = layer(routes, panel(false), None);
     for (router, request) in [
-        (app.clone(), wrong_host),
         (
-            layer(routes, panel(false), None),
-            browser_request("/", STAFF),
+            app.clone(),
+            browser_request("/", STAFF).header(header::HOST, PUBLIC),
         ),
+        (
+            app.clone(),
+            browser_request("/", STAFF_HTTPS).header(header::HOST, PUBLIC),
+        ),
+        (app.clone(), browser_request("/", "staff.example.test:8443")),
+        (
+            app.clone(),
+            browser_request("/", "user@staff.example.test:443"),
+        ),
+        (disabled.clone(), browser_request("/", STAFF)),
+        (disabled, browser_request("/", STAFF_HTTPS)),
     ] {
         let response = router.oneshot(request.body(Body::empty())?).await?;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert_eq!(response.headers()[header::LOCATION], "/en/");
     }
     for path in ["/healthz", "/en/register", "/administrator", "/en/wiki"] {
-        let response = app
-            .clone()
-            .oneshot(browser_request(path, STAFF).body(Body::empty())?)
-            .await?;
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        for host in [STAFF, STAFF_HTTPS] {
+            let response = app
+                .clone()
+                .oneshot(browser_request(path, host).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{host}{path}");
+        }
     }
     for path in ["/favicon.ico", "/static/css/tokens.css"] {
         let response = app
@@ -199,12 +213,16 @@ async fn finish_mfa(
     recovery_code: &str,
     destination: &str,
 ) -> TestResult<String> {
+    let (staff, origin_host) = match host {
+        STAFF | STAFF_HTTPS => (true, STAFF),
+        _ => (false, host),
+    };
     let response = app
         .clone()
         .oneshot(browser_request(sign_in, host).body(Body::empty())?)
         .await?;
     let (cookie, csrf, html) = form_page(response).await?;
-    if host == STAFF {
+    if staff {
         assert_staff_layout(&html, "Admin panel sign-in");
     } else {
         assert!(html.contains("<title>Sign in · Oteryn</title>"));
@@ -217,7 +235,7 @@ async fn finish_mfa(
         browser_request(path, host)
             .method(Method::POST)
             .header(header::COOKIE, cookie)
-            .header(header::ORIGIN, format!("https://{host}"))
+            .header(header::ORIGIN, format!("https://{origin_host}"))
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(Body::from(data))
     };
@@ -243,7 +261,7 @@ async fn finish_mfa(
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
     let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
-    if host == STAFF {
+    if staff {
         assert_staff_layout(&html, "Admin panel sign-in");
     } else {
         assert!(html.contains("<title>Account security · Oteryn</title>"));
@@ -257,7 +275,7 @@ async fn finish_mfa(
         .await?;
     assert_eq!(
         response.status(),
-        if host == STAFF {
+        if staff {
             StatusCode::SEE_OTHER
         } else {
             StatusCode::FOUND
@@ -314,15 +332,9 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         .bind(account).execute(pool).await?;
     assert_eq!(grant.rows_affected(), 1);
 
-    let identity = PortalIdentity::configured(pool.clone());
     let app = public_routes(pool.clone())
         .merge(oteryn_content::news::configured_router(pool.clone())?)
-        .merge(oteryn_admin::web::router(
-            pool.clone(),
-            panel(true),
-            identity.clone(),
-            identity,
-        ))
+        .merge(oteryn_admin::web::configured_router(pool.clone())?)
         .merge(crate::login_http::configured_router(pool.clone()));
     let app = crate::mfa_http::configured(app, pool.clone(), None)?;
     let app = app.layer(middleware::from_fn_with_state(
@@ -332,28 +344,39 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         },
         shell,
     ));
-    let app = configured(oteryn_web::register::configured(app))?;
+    let app = configured(oteryn_web::secure_public(oteryn_web::register::configured(
+        app,
+    )))?;
+
+    for host in [STAFF, STAFF_HTTPS] {
+        let response = app
+            .clone()
+            .oneshot(browser_request("/pl/login", host).body(Body::empty())?)
+            .await?;
+        let (_, _, html) = form_page(response).await?;
+        assert_staff_layout(&html, "Logowanie do panelu administracyjnego");
+    }
 
     let response = app
         .clone()
-        .oneshot(browser_request("/pl/login", STAFF).body(Body::empty())?)
-        .await?;
-    let (_, _, html) = form_page(response).await?;
-    assert_staff_layout(&html, "Logowanie do panelu administracyjnego");
-
-    let response = app
-        .clone()
-        .oneshot(browser_request("/admin", STAFF).body(Body::empty())?)
+        .oneshot(browser_request("/admin", STAFF_HTTPS).body(Body::empty())?)
         .await?;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     let location = response.headers()[header::LOCATION].to_str()?;
     assert!(location.starts_with("/login?"));
     let mut codes = codes.iter();
-    let cookie = finish_mfa(&app, STAFF, location, codes.next().ok_or("code")?, "/admin").await?;
+    let cookie = finish_mfa(
+        &app,
+        STAFF_HTTPS,
+        location,
+        codes.next().ok_or("code")?,
+        "/admin",
+    )
+    .await?;
     let admin = app
         .clone()
         .oneshot(
-            browser_request("/admin", STAFF)
+            browser_request("/admin", STAFF_HTTPS)
                 .header(header::COOKIE, cookie)
                 .body(Body::empty())?,
         )
