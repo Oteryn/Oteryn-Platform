@@ -8,7 +8,7 @@ use axum::{
 use subtle::ConstantTimeEq;
 
 /// Empty API exemptions by default. Entries match exact method and path and require JSON.
-/// Origins are deployment-configured serialized origins (scheme, host, optional port).
+/// Origins are deployment-configured HTTP(S) origins (scheme, host, optional port).
 #[derive(Clone, Debug, Default)]
 pub struct CsrfConfig {
     pub trusted_origins: Vec<String>,
@@ -17,6 +17,15 @@ pub struct CsrfConfig {
 
 /// Normalize an HTTPS host and optional port for routing and serialized origins.
 pub fn https_authority(value: &str) -> Option<String> {
+    let url = parse_origin_url("https", value)?;
+    let host = url.host_str()?;
+    Some(match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    })
+}
+
+fn parse_origin_url(scheme: &str, value: &str) -> Option<url::Url> {
     let authority: axum::http::uri::Authority = value.parse().ok()?;
     if authority.host().is_empty()
         || value.contains('@')
@@ -24,12 +33,18 @@ pub fn https_authority(value: &str) -> Option<String> {
     {
         return None;
     }
-    let url = url::Url::parse(&format!("https://{authority}")).ok()?;
-    let host = url.host_str()?;
-    Some(match url.port() {
-        Some(port) => format!("{host}:{port}"),
-        None => host.to_owned(),
-    })
+    url::Url::parse(&format!("{scheme}://{authority}")).ok()
+}
+
+fn normalize_configured_origin(value: &str) -> Option<String> {
+    let (scheme, authority) = value.split_once("://")?;
+    let scheme: axum::http::uri::Scheme = scheme.parse().ok()?;
+    if !matches!(scheme.as_str(), "http" | "https") {
+        return None;
+    }
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    let url = parse_origin_url(scheme.as_str(), authority)?;
+    Some(url.origin().ascii_serialization())
 }
 
 /// Apply the origin and fetch-metadata checks without reading a body.
@@ -53,7 +68,9 @@ pub fn verify_origin(
             || uri.authority().is_none()
             || uri.path() != "/"
             || uri.query().is_some()
-            || !trusted_origins.iter().any(|v| v == origin)
+            || !trusted_origins.iter().any(|configured| {
+                normalize_configured_origin(configured).as_deref() == Some(origin)
+            })
         {
             return Err(StatusCode::FORBIDDEN);
         }
@@ -150,7 +167,91 @@ pub async fn verify(
 
 #[cfg(test)]
 mod tests {
-    use super::https_authority;
+    use super::{https_authority, verify_origin};
+    use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+
+    const BROWSER_ORIGIN: HeaderValue = HeaderValue::from_static("https://portal.example.test");
+
+    #[test]
+    fn configured_origins_match_browser_serialization() {
+        for (configured, browser) in [
+            (
+                "https://portal.example.test:443",
+                "https://portal.example.test",
+            ),
+            ("http://localhost:80", "http://localhost"),
+            (
+                "https://Portal.Example.test:8443/",
+                "https://portal.example.test:8443",
+            ),
+            ("http://localhost:443", "http://localhost:443"),
+            ("https://[0:0:0:0:0:0:0:1]:443", "https://[::1]"),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::ORIGIN, HeaderValue::from_static(browser));
+            assert_eq!(
+                verify_origin(&headers, &[configured.into()]),
+                Ok(()),
+                "{configured}"
+            );
+        }
+    }
+
+    #[test]
+    fn configured_origin_normalization_preserves_refusals() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ORIGIN, BROWSER_ORIGIN);
+        for configured in [
+            "http://portal.example.test:80",
+            "https://other.example.test:443",
+            "https://portal.example.test:8443",
+            "https://portal.example.test:",
+            "https://portal.example.test:65536",
+            "https://user@portal.example.test:443",
+            "https://@portal.example.test:443",
+            "https://portal.example.test:443/path",
+            "https://portal.example.test:443/a/..",
+            "https://portal.example.test:443/?",
+            "https://portal.example.test:443/#fragment",
+        ] {
+            assert_eq!(
+                verify_origin(&headers, &[configured.into()]),
+                Err(StatusCode::FORBIDDEN),
+                "{configured}"
+            );
+        }
+
+        let trusted = ["https://portal.example.test:443".to_owned()];
+        for origin in [
+            "null",
+            "https://portal.example.test/",
+            "https://portal.example.test/#fragment",
+            "https://portal.example.test:443",
+            "https://portal.example.test https://other.example.test",
+        ] {
+            headers.insert(header::ORIGIN, HeaderValue::from_static(origin));
+            assert_eq!(
+                verify_origin(&headers, &trusted),
+                Err(StatusCode::FORBIDDEN),
+                "{origin}"
+            );
+        }
+
+        headers.insert(header::ORIGIN, BROWSER_ORIGIN);
+        headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        assert_eq!(verify_origin(&headers, &trusted), Ok(()));
+        headers.append(header::ORIGIN, BROWSER_ORIGIN);
+        assert_eq!(
+            verify_origin(&headers, &trusted),
+            Err(StatusCode::FORBIDDEN)
+        );
+        headers.insert(header::ORIGIN, BROWSER_ORIGIN);
+        headers.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert_eq!(
+            verify_origin(&headers, &trusted),
+            Err(StatusCode::FORBIDDEN)
+        );
+    }
 
     #[test]
     fn https_authority_matches_browser_serialization() {
