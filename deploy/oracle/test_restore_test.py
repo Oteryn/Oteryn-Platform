@@ -1,10 +1,12 @@
 """Real PostgreSQL 18.6 PITR drills with a stand-in R2 transport."""
+import contextlib
 import datetime as dt
 import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -159,24 +161,31 @@ class RestoreTest(unittest.TestCase):
     def result(self):
         return {'started_at': (self.target + dt.timedelta(minutes=10)).isoformat()}
 
-    def test_restores_both_databases_to_target_and_verifies_replayed_r2_wal(self):
-        volumes = set(docker('volume', 'ls', '-q').splitlines())
-
+    def run_drill(self, code):
         def verify(scratch, receipts, status):
             status.update(self.result())
             restore.drill(scratch, receipts, status)
 
-        self.assertEqual(backup.run_job('restore-test', verify), 0)
+        self.assertEqual(backup.run_job('restore-test', verify), code)
         evidence = json.loads((backup.STATE / 'restore-test.json').read_text())
+        self.assertEqual(evidence['ok'], code == 0)
+        return evidence
+
+    def assert_restored(self, evidence, cluster):
         self.assertEqual(evidence['target_time'], self.target.isoformat())
         counts = {'platform': {'public.accounts': 1, 'public.account_characters': 0},
                   'game': {'admin_read.characters': 1}}
-        for cluster, rows in counts.items():
-            database = evidence['clusters'][cluster]
-            self.assertEqual(database['base'], self.stamp)
-            self.assertEqual(database['row_counts'], rows)
-            self.assertEqual(database['latest_migration'], 2)
-            self.assertGreater(database['remote_wal_objects'], 0)
+        database = evidence['clusters'][cluster]
+        self.assertEqual(database['base'], self.stamp)
+        self.assertEqual(database['row_counts'], counts[cluster])
+        self.assertEqual(database['latest_migration'], 2)
+        self.assertGreater(database['remote_wal_objects'], 0)
+
+    def test_restores_both_databases_to_target_and_verifies_replayed_r2_wal(self):
+        volumes = set(docker('volume', 'ls', '-q').splitlines())
+        evidence = self.run_drill(0)
+        for cluster in backup.CLUSTERS:
+            self.assert_restored(evidence, cluster)
         self.assertEqual(set(docker('volume', 'ls', '-q').splitlines()), volumes)
 
     def test_refuses_corrupt_ciphertext_and_writes_failure_status(self):
@@ -185,13 +194,67 @@ class RestoreTest(unittest.TestCase):
         self.addCleanup(target.write_bytes, original)
         target.write_bytes(original + b'corruption')
 
-        def verify(scratch, receipts, status):
-            status.update(self.result())
-            restore.drill(scratch, receipts, status)
+        evidence = self.run_drill(1)
+        self.assertIn('R2 ciphertext checksum mismatch', evidence['cluster_errors']['platform'])
+        self.assertEqual(set(evidence['clusters']), {'game'})
+        self.assert_restored(evidence, 'game')
 
-        self.assertEqual(backup.run_job('restore-test', verify), 1)
-        self.assertIn('R2 ciphertext checksum mismatch',
-                      (backup.STATE / 'restore-test.json').read_text())
+    def test_unavailable_game_spool_still_records_platform_recovery(self):
+        def lookup(cluster):
+            if cluster == 'game':
+                raise backup.BackupError('Docker backup spool lookup failed')
+            return self.roots[cluster]
+
+        with patch.object(backup, 'cluster_spool', side_effect=lookup):
+            evidence = self.run_drill(1)
+        self.assertEqual(evidence['cluster_errors'], {'game': 'Docker backup spool lookup failed'})
+        self.assertEqual(set(evidence['clusters']), {'platform'})
+        self.assert_restored(evidence, 'platform')
+
+    def test_bad_game_inventory_still_records_platform_recovery(self):
+        base = next((self.bin / 'bucket' / 'game' / 'base').rglob('*.age'))
+        duplicate = base.with_name(base.name.split('-')[0] + '-' + 'a' * 64 + '.tar.age')
+        for path, diagnostic in ((duplicate, 'duplicate R2 backup identity'),
+                                 (base.parents[1] / '20261301T000000Z' / base.name,
+                                  'invalid R2 backup timestamp')):
+            with self.subTest(diagnostic=diagnostic):
+                path.parent.mkdir(exist_ok=True)
+                path.touch()
+                try:
+                    evidence = self.run_drill(1)
+                    self.assertIn(diagnostic, evidence['cluster_errors']['game'])
+                    self.assertEqual(set(evidence['clusters']), {'platform'})
+                    self.assert_restored(evidence, 'platform')
+                finally:
+                    path.unlink()
+
+    def test_platform_receipt_failure_still_records_game_recovery(self):
+        with contextlib.closing(sqlite3.connect(backup.STATE / 'receipts.sqlite3')) as db:
+            receipts = backup.Receipts(db)
+            identity = f'platform/base/{self.stamp}'
+            item = receipts.get(identity)
+            self.assertIsNotNone(item)
+            receipts.record(item._replace(cipher='a' * 64))
+            try:
+                evidence = self.run_drill(1)
+            finally:
+                receipts.record(item)
+        self.assertIn('receipt or plaintext checksum mismatch', evidence['cluster_errors']['platform'])
+        self.assertEqual(set(evidence['clusters']), {'game'})
+        self.assert_restored(evidence, 'game')
+
+    def test_platform_restore_failure_still_records_game_recovery(self):
+        wal = self.roots['platform'] / 'wal'
+        saved = wal.rename(wal.with_name('wal-saved'))
+        wal.mkdir()
+        try:
+            evidence = self.run_drill(1)
+        finally:
+            wal.rmdir()
+            saved.rename(wal)
+        self.assertIn('platform PITR to target failed', evidence['cluster_errors']['platform'])
+        self.assertEqual(set(evidence['clusters']), {'game'})
+        self.assert_restored(evidence, 'game')
 
     def test_missing_wal_cannot_pass_target_and_scratch_is_cleaned(self):
         volumes = set(docker('volume', 'ls', '-q').splitlines())

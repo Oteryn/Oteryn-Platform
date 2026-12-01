@@ -183,28 +183,37 @@ def recover(cluster, source, target):
             docker('rm', '--force', '--volumes', name, label='scratch container and volume cleanup')
 
 
+def drill_cluster(cluster, root, target, inventory, remote, scratch, receipts):
+    group = newest_base(cluster, root, target)
+    plain = backup.fingerprint(group)
+    base = receipts.verify(group.identity, plain, inventory)
+    remote.verify(base, scratch)
+    with backup.staged(group, scratch, plain) as source:
+        wal = stage_wal(cluster, root, source.directory, start_wal(source))
+        checks, replayed = recover(cluster, source.directory, target)
+        # History files alone cannot prove replay of archived WAL beyond the base.
+        if not any(re.fullmatch(r'[0-9A-F]{24}\.gz', name) for name in replayed):
+            raise backup.BackupError(f'{cluster} reached the target without archived WAL')
+        for name in replayed:
+            group_wal = wal[name]
+            item = receipts.verify(group_wal.identity, backup.fingerprint(group_wal), inventory)
+            remote.verify(item, scratch)
+    return {'base': group.name, 'remote_wal_objects': len(replayed), **checks}
+
+
 def drill(scratch, receipts, result):
     target = dt.datetime.fromisoformat(result['started_at']) - dt.timedelta(minutes=10)
     result['target_time'] = target.isoformat()
     remote = backup.Remote()
-    inventory = remote.inventory()
+    paths = remote.list_paths()
     clusters = result['clusters'] = {}
-    for cluster, root in backup.spools().items():
-        group = newest_base(cluster, root, target)
-        plain = backup.fingerprint(group)
-        base = receipts.verify(group.identity, plain, inventory)
-        remote.verify(base, scratch)
-        with backup.staged(group, scratch, plain) as source:
-            wal = stage_wal(cluster, root, source.directory, start_wal(source))
-            checks, replayed = recover(cluster, source.directory, target)
-            # History files alone cannot prove replay of archived WAL beyond the base.
-            if not any(re.fullmatch(r'[0-9A-F]{24}\.gz', name) for name in replayed):
-                raise backup.BackupError(f'{cluster} reached the target without archived WAL')
-            for name in replayed:
-                group_wal = wal[name]
-                item = receipts.verify(group_wal.identity, backup.fingerprint(group_wal), inventory)
-                remote.verify(item, scratch)
-        clusters[cluster] = {'base': group.name, 'remote_wal_objects': len(replayed), **checks}
+    failures = {cluster: [] for cluster in backup.CLUSTERS}
+    for cluster in backup.CLUSTERS:
+        with backup.collect_failure(failures[cluster], f'{cluster} restore drill'):
+            inventory = backup.remote_inventory(paths, cluster)
+            root = backup.cluster_spool(cluster)
+            clusters[cluster] = drill_cluster(cluster, root, target, inventory, remote, scratch, receipts)
+    backup.require_cluster_success(result, failures)
 
 
 if __name__ == '__main__':

@@ -419,6 +419,10 @@ tables and migration ledger in the restored database.
 
 Monitor both systemd units for failure and check the timestamps and `ok` in
 `/opt/oteryn-oracle/state/offsite/offsite-backup.json` and `restore-test.json`.
+When either cluster fails, `ok` is false and `cluster_errors` identifies the
+affected cluster. Completed uploads and successful restore evidence for the
+other cluster are still recorded. An incomplete spool or a failed receipt
+preflight blocks retention for its cluster.
 Preserve a protected copy of `receipts.sqlite3` from that same state directory
 while both jobs are stopped. The receipts bind local plaintext hashes to
 uploaded ciphertext hashes and contain no R2 credentials or restore key.
