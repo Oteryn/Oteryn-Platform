@@ -17,6 +17,8 @@ use serde::Deserialize;
 use std::sync::Arc;
 use time::{Date, format_description::well_known::Iso8601};
 
+pub(super) const EXPORT_MINUTE_QUOTA: (&str, i64) = ("audit-evidence-export", 5);
+
 #[derive(Debug, thiserror::Error)]
 enum Error {
     #[error("invalid audit evidence date")]

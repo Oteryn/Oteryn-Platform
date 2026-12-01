@@ -192,7 +192,7 @@ async fn publish_request<A: PublicationAuthority>(
     )
     .map_err(|_| StatusCode::BAD_REQUEST)?;
     let definition = input.definition;
-    definition.validate().map_err(status)?;
+    definition.validate_publication().map_err(status)?;
     let kind = input
         .media
         .as_ref()
@@ -218,7 +218,7 @@ async fn publish_request<A: PublicationAuthority>(
     let mut tx = crate::browser::begin(&state.pool)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    // Keep the account → world evidence → staff authorization lock order.
+    // Keep the account → world evidence and UTC day → staff authorization lock order.
     let actor: Option<Uuid> = sqlx::query_scalar("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
         .bind(authority.account())
         .fetch_optional(&mut *tx)

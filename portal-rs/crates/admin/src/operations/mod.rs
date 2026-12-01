@@ -1,4 +1,7 @@
-use crate::{analytics::IngestAvailability, rbac::Permission, web};
+use crate::{
+    analytics::IngestAvailability, audit_evidence::EXPORT_MINUTE_QUOTA,
+    downloads::PUBLICATION_MINUTE_QUOTA, rbac::Permission, web,
+};
 use askama::Template;
 use axum::{
     Extension, Router,
@@ -17,6 +20,10 @@ type Rows = Vec<Vec<String>>;
 /// Presence of the private mTLS listener, reported after successful startup.
 #[derive(Clone, Copy, Debug)]
 pub struct InternalListenerRunning(pub bool);
+
+/// Whether the shared internal routing registry accepted its identity configuration.
+#[derive(Clone, Copy, Debug)]
+pub struct InternalRoutingAccepted(pub bool);
 
 /// Availability of an export with its required password-confirmation route.
 #[derive(Clone, Copy, Debug)]
@@ -272,32 +279,42 @@ async fn statistics(
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let rows = bounded(&pool, |connection| {
         Box::pin(
-            sqlx::query_as::<_, (String, i64, i64, String)>(
-                "SELECT to_char(day, 'YYYY-MM-DD'), registrations, logins,
+            sqlx::query_as::<_, (String, Option<i64>, Option<i64>, Option<String>)>(
+                "WITH dates AS (
+                     SELECT (statement_timestamp() AT TIME ZONE 'UTC')::date - n AS day
+                     FROM generate_series(0, $1::int - 1) AS n
+                 )
+                 SELECT to_char(dates.day, 'YYYY-MM-DD'), registrations, logins,
                         to_char(refreshed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
-                 FROM operations_daily_statistics
-                 WHERE day >= (statement_timestamp() AT TIME ZONE 'UTC')::date - ($1::int - 1)
-                 ORDER BY day DESC",
+                 FROM dates LEFT JOIN operations_daily_statistics USING (day)
+                 ORDER BY dates.day DESC",
             )
             .bind(i32::from(days))
             .fetch_all(connection),
         )
     })
     .await?;
-    let refreshed_at = rows.first().map(|(_, _, _, updated)| updated.clone());
+    let refreshed_at = rows.iter().find_map(|(_, _, _, updated)| updated.clone());
+    let lang = web::page_language(&headers, chrome.as_deref());
+    let unavailable = oteryn_ui::text(lang, "ops-unavailable");
     let mut page = Page::new(
-        web::page_language(&headers, chrome.as_deref()),
+        lang,
         "ops-statistics",
         &["ops-date", "ops-registrations", "ops-logins"],
         rows.into_iter()
-            .map(|(day, registrations, logins, _)| {
-                vec![day, registrations.to_string(), logins.to_string()]
-            })
+            .map(
+                |(day, registrations, logins, _)| match (registrations, logins) {
+                    (Some(registrations), Some(logins)) => {
+                        vec![day, registrations.to_string(), logins.to_string()]
+                    }
+                    _ => vec![day, unavailable.clone(), unavailable.clone()],
+                },
+            )
             .collect(),
     );
     page.days = Some(days);
     page.refreshed_at = refreshed_at;
-    if page.rows.is_empty() {
+    if page.refreshed_at.is_none() {
         page.note = "ops-statistics-unavailable";
     }
     page.response()
@@ -327,10 +344,13 @@ async fn rate_rows(pool: &PgPool) -> Result<Rows, StatusCode> {
             i64::from(registration.rate_window_seconds),
         ),
     ];
+    let admin =
+        [PUBLICATION_MINUTE_QUOTA, EXPORT_MINUTE_QUOTA].map(|(name, limit)| (name, limit, 60));
     let mut policies: Vec<_> = NamedPolicy::ALL
         .iter()
         .map(|policy| (policy.name(), policy.limit(), policy.window_seconds()))
         .chain(identity)
+        .chain(admin)
         .collect();
     policies.sort_unstable_by_key(|policy| policy.0);
     let names: Vec<_> = policies.iter().map(|policy| policy.0).collect();
@@ -437,14 +457,16 @@ fn flag_rows(enabled: impl Fn(&str) -> bool) -> Rows {
 async fn effective_flags(
     Extension(ingest): Extension<IngestAvailability>,
     listener: Option<Extension<InternalListenerRunning>>,
+    routing: Option<Extension<InternalRoutingAccepted>>,
     export: Option<Extension<AccountExportReachable>>,
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
     chrome: Option<Extension<oteryn_ui::Chrome>>,
 ) -> ReadResult {
     no_query(raw.as_deref())?;
-    let ingest_available =
-        ingest.0 && matches!(listener, Some(Extension(InternalListenerRunning(true))));
+    let ingest_available = ingest.0
+        && matches!(listener, Some(Extension(InternalListenerRunning(true))))
+        && matches!(routing, Some(Extension(InternalRoutingAccepted(true))));
     Page::new(
         web::page_language(&headers, chrome.as_deref()),
         "ops-flags",

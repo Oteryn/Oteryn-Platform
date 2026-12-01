@@ -207,14 +207,42 @@ async fn reads_success_and_bad_input() -> TestResult {
         .route(ROUTES[0].0, get(statistics))
         .with_state(pool.clone())
         .layer(Extension(StatisticsSlots::new()));
-    let response = send(statistics_app, ROUTES[0].0, "days=30").await?;
+    let response = send(statistics_app.clone(), ROUTES[0].0, "days=30").await?;
     assert_eq!(response.status(), StatusCode::OK);
     let content = to_bytes(response.into_body(), 256 * 1024).await?;
     let html = String::from_utf8_lossy(&content);
     assert_eq!(html.matches("<tr><th scope=\"row\"").count(), 30);
     assert_eq!(html.matches("<td>1</td><td>1</td>").count(), 30);
     assert!(html.contains("Last updated"));
+
+    // Model the first request after UTC midnight, before the worker refreshes.
+    let today: String = sqlx::query_scalar(
+        "DELETE FROM operations_daily_statistics
+         WHERE day = (statement_timestamp() AT TIME ZONE 'UTC')::date
+         RETURNING to_char(day, 'YYYY-MM-DD')",
+    )
+    .fetch_one(&pool)
+    .await?;
+    let response = send(statistics_app.clone(), ROUTES[0].0, "days=7").await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let content = to_bytes(response.into_body(), 256 * 1024).await?;
+    let html = String::from_utf8_lossy(&content);
+    assert_eq!(html.matches("<tr><th scope=\"row\"").count(), 7);
+    assert!(html.contains(&format!(
+        "<th scope=\"row\">{today}</th><td>Unavailable</td><td>Unavailable</td>"
+    )));
+    assert_eq!(html.matches("<td>1</td><td>1</td>").count(), 6);
+    assert!(html.contains("Last updated"));
+
     lock.rollback().await?;
+    refresh_statistics(&pool).await?;
+    let response = send(statistics_app, ROUTES[0].0, "days=7").await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let content = to_bytes(response.into_body(), 256 * 1024).await?;
+    let html = String::from_utf8_lossy(&content);
+    assert_eq!(html.matches("<td>1</td><td>1</td>").count(), 7);
+    assert!(!html.contains("Unavailable"));
+
     let account = uuid::Uuid::now_v7();
     let source = std::net::Ipv6Addr::from(account.as_u128());
     let mut keys = oteryn_web::ratelimit::Keys::source(source.into());
@@ -264,6 +292,15 @@ async fn reads_success_and_bad_input() -> TestResult {
         )
     );
     sqlx::query(
+        "INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count)
+         SELECT name, sha256(uuid_send(uuidv7())),
+                date_trunc('minute', statement_timestamp()) - interval '1 minute', count
+         FROM (VALUES ('downloads-publish', 10), ('downloads-publish', 11),
+                      ('audit-evidence-export', 5), ('audit-evidence-export', 6)) AS quota(name, count)",
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::query(
         "INSERT INTO outbox(kind, payload, idempotency_key, state, attempts, max_attempts, last_error)
          VALUES ('fixture', '{}'::jsonb, $1, 'dead', 1, 5, 'private fixture failure detail')",
     )
@@ -308,9 +345,20 @@ async fn reads_success_and_bad_input() -> TestResult {
         assert!(html.contains(expected), "{path}");
         if path == "/admin/operations/rate-limits" {
             assert!(html.contains("<th scope=\"row\">identity-registration-attempt</th><td>5</td><td>120</td><td>1</td>"));
+            assert!(html.contains(
+                "<th scope=\"row\">downloads-publish</th><td>10</td><td>60</td><td>1</td>"
+            ));
+            assert!(html.contains(
+                "<th scope=\"row\">audit-evidence-export</th><td>5</td><td>60</td><td>1</td>"
+            ));
         }
         if path == "/admin/operations/rate-limits.csv" {
             assert!(html.contains("identity-registration-attempt,5,120,1"));
+            assert!(html.lines().any(|line| line == "downloads-publish,10,60,1"));
+            assert!(
+                html.lines()
+                    .any(|line| line == "audit-evidence-export,5,60,1")
+            );
         }
         if path == "/admin/operations/health" {
             assert!(html.contains("Scheduled cleanup completed in the last 5 minutes"));
@@ -428,11 +476,13 @@ fn range_and_flag_allowlist() {
 
 #[tokio::test]
 async fn analytics_ingestion_flag_requires_a_running_internal_listener() -> TestResult {
-    for (configured, listener, enabled) in [
-        (true, None, false),
-        (true, Some(false), false),
-        (false, Some(true), false),
-        (true, Some(true), true),
+    for (configured, listener, routing, enabled) in [
+        (true, None, Some(true), false),
+        (true, Some(false), Some(true), false),
+        (false, Some(true), Some(true), false),
+        (true, Some(true), Some(true), true),
+        (true, Some(true), Some(false), false),
+        (true, Some(true), None, false),
     ] {
         let mut app = Router::new()
             .route(ROUTES[3].0, get(effective_flags))
@@ -440,9 +490,21 @@ async fn analytics_ingestion_flag_requires_a_running_internal_listener() -> Test
         if let Some(running) = listener {
             app = app.layer(Extension(InternalListenerRunning(running)));
         }
-        let body = to_bytes(send(app, ROUTES[3].0, "").await?.into_body(), 256 * 1024).await?;
+        if let Some(accepted) = routing {
+            app = app.layer(Extension(InternalRoutingAccepted(accepted)));
+        }
+        let response = send(app.clone(), ROUTES[3].0, "").await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 256 * 1024).await?;
         let expected = format!("OTERYN_ADMIN_ANALYTICS_INGEST</th><td>{enabled}</td>");
-        assert!(String::from_utf8_lossy(&body).contains(&expected));
+        assert!(
+            String::from_utf8_lossy(&body).contains(&expected),
+            "configured={configured}, listener={listener:?}, routing={routing:?}, expected {expected}"
+        );
+        assert_eq!(
+            send(app, ROUTES[3].0, "unexpected=true").await?.status(),
+            StatusCode::BAD_REQUEST
+        );
     }
     Ok(())
 }

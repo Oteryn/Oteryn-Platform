@@ -114,22 +114,24 @@ impl Puzzles {
         Ok(report.source_commit)
     }
 
-    pub(super) async fn lock_publication_day(
-        &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    /// Lock the active world and UTC day on the caller's publication transaction.
+    /// Staff entry points acquire this after the actor and before the RBAC fence.
+    pub async fn lock_publication_day(
+        connection: &mut PgConnection,
         day: Date,
-    ) -> Result<(), Error> {
-        // Match the operator path's lock order: active catalogue before day.
+    ) -> Result<(), sqlx::Error> {
+        oteryn_db::mutation_budget(connection).await?;
         sqlx::query("SELECT version_id FROM world_active_version WHERE singleton FOR SHARE")
-            .execute(&mut **tx)
+            .execute(&mut *connection)
             .await?;
         // Lock the date even when it has no slots. The subsequent INSERT sees
         // slots committed by the previous publisher before it released the lock.
+        oteryn_db::mutation_budget(connection).await?;
         sqlx::query(
             "SELECT pg_advisory_xact_lock('puzzles_daily'::regclass::oid::int, $1::date - DATE '2000-01-01')",
         )
         .bind(day)
-        .execute(&mut **tx)
+        .execute(connection)
         .await?;
         Ok(())
     }
@@ -162,7 +164,7 @@ impl Puzzles {
         definition: &Definition,
         media: Option<Media>,
     ) -> Result<Uuid, Error> {
-        self.lock_publication_day(tx, day).await?;
+        Self::lock_publication_day(tx, day).await?;
         self.insert_daily(tx, day, definition, media, None).await
     }
 

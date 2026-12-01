@@ -151,6 +151,7 @@ pub trait Backend: Clone + Send + Sync + 'static {
         &self,
         actor: CheckContext,
     ) -> impl Future<Output = Result<Option<Vec<Policy>>, Error>> + Send;
+    /// Return pending previews qualified for the reviewer and their current target owner.
     fn approvals(
         &self,
         actor: CheckContext,
@@ -474,6 +475,9 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
         if !self.permitted(actor, "admin.roles.manage").await {
             return Err(Error::Denied);
         }
+        if self.store.enabled().is_err() {
+            return Ok(None);
+        }
         let rows = sqlx::query("SELECT r.request_id,r.actor,r.operation,r.target,r.expires_at::text,p.preview_digest,p.preview,p.permission FROM admin_control_requests r JOIN admin_control_previews p ON p.id=r.request_id WHERE r.risk_class='R4' AND r.dry_run AND r.status='succeeded' AND p.requester=r.actor AND p.operation=r.operation AND EXISTS(SELECT 1 FROM admin_control_agents g WHERE g.agent_id=r.agent_id AND g.last_seen_at>clock_timestamp()-interval '30 seconds' AND g.last_seen_at<=clock_timestamp() AND (r.target->>'world_id' IS NULL OR r.target->>'world_id'=ANY(g.served_worlds)) AND (r.target->>'node_id' IS NULL OR r.target->>'node_id'=ANY(g.served_nodes)) AND g.advertised_operations @> jsonb_build_array(jsonb_build_object('operation',r.operation,'operation_version',r.operation_version,'kind',r.kind)) AND NOT EXISTS(SELECT 1 FROM admin_control_agents other WHERE other.agent_id<>g.agent_id AND other.owner_epoch>=g.owner_epoch AND (r.target->>'world_id'=ANY(other.served_worlds) OR r.target->>'node_id'=ANY(other.served_nodes)))) AND r.expires_at>clock_timestamp() AND p.requester<>$1 AND p.created_at>clock_timestamp()-interval '30 minutes' AND NOT EXISTS(SELECT 1 FROM admin_control_approvals a WHERE a.preview_id=p.id) ORDER BY p.created_at DESC LIMIT 100")
             .bind(actor.account).fetch_all(&self.pool).await?;
         use sqlx::Row;
@@ -496,7 +500,7 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
                 target: super::projection::target(&target)?,
                 expires_at: row.try_get("expires_at")?,
                 preview_digest: row.try_get("preview_digest")?,
-                preview: super::projection::preview(
+                effects: super::projection::preview(
                     &row.try_get::<serde_json::Value, _>("preview")?,
                 )?,
             });

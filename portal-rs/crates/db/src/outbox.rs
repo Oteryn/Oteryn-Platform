@@ -252,15 +252,19 @@ pub async fn schedule_with_deadline(
             .await?;
         // Delete the locked tuple locations directly so the delete itself also
         // stays bounded when the planner would favor a hash join on job IDs.
+        // The operations health page reads dead jobs by updated_at for seven days.
         sqlx::query(
             "WITH slot AS (
              SELECT floor(extract(epoch FROM statement_timestamp()) / $2)::bigint AS current_slot
          ), expired AS (
              SELECT ctid FROM outbox
              WHERE kind = $1 AND state IN ('done', 'dead') AND (schedule_slot IS NOT NULL OR payload = '{}'::jsonb)
+                 AND (CASE WHEN state = 'dead' THEN updated_at ELSE '-infinity'::timestamptz END)
+                     <= statement_timestamp() - interval '7 days'
                  AND coalesce(schedule_slot::numeric, substring(idempotency_key FROM '^schedule:([0-9]+)$')::numeric)
                      < (SELECT current_slot FROM slot)
-             ORDER BY coalesce(schedule_slot::numeric, substring(idempotency_key FROM '^schedule:([0-9]+)$')::numeric)
+             ORDER BY (CASE WHEN state = 'dead' THEN updated_at ELSE '-infinity'::timestamptz END),
+                      coalesce(schedule_slot::numeric, substring(idempotency_key FROM '^schedule:([0-9]+)$')::numeric)
              LIMIT 1000 FOR UPDATE SKIP LOCKED
          ), pruned AS (
              DELETE FROM outbox WHERE ctid = ANY(ARRAY(SELECT ctid FROM expired))
@@ -354,6 +358,9 @@ mod tests {
         )
         .execute(&pool)
         .await?;
+        query("UPDATE outbox SET updated_at = now() - interval '8 days' WHERE state = 'dead'")
+            .execute(&pool)
+            .await?;
         schedule(&pool, "recurring", 60).await?;
         let retained: Vec<String> = query_scalar(
             "SELECT kind||':'||idempotency_key FROM outbox
