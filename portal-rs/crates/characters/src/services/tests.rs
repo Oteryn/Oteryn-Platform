@@ -45,6 +45,10 @@ struct Database {
 }
 impl Database {
     async fn open() -> Option<Self> {
+        Self::open_at(None).await
+    }
+
+    async fn open_at(migration: Option<i64>) -> Option<Self> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("SKIPPED PostgreSQL T46 test: PORTAL_TEST_DATABASE_URL is unset");
             return None;
@@ -73,7 +77,14 @@ impl Database {
             .connect(&url)
             .await
             .unwrap();
-        oteryn_db::migrate(&migrator).await.unwrap();
+        if let Some(version) = migration {
+            oteryn_db::MIGRATOR
+                .run_to(version, &migrator)
+                .await
+                .unwrap();
+        } else {
+            oteryn_db::migrate(&migrator).await.unwrap();
+        }
         migrator.close().await;
         let search = schema.clone();
         let pool = PgPoolOptions::new()
@@ -1135,6 +1146,10 @@ fn identities() -> Arc<IdentityMap> {
             Binding {
                 identity: Identity::spki_sha256([2; 32]),
                 group: super::transport::PROJECTION_GROUP.into(),
+            },
+            Binding {
+                identity: Identity::spki_sha256([3; 32]),
+                group: crate::restore::GROUP.into(),
             },
         ])
         .unwrap(),
@@ -2753,6 +2768,219 @@ async fn round3_conflict_receipt_leaves_restore_outstanding() {
 #[tokio::test]
 async fn round3_upgrade_reopens_historical_conflict_receipt() {
     exercise_conflict_receipt(true).await;
+}
+
+async fn assert_restore_status(app: &axum::Router, notice: &str, expected: &str) {
+    let (status, body) = http(app.clone(), crate::restore::PATH, notice, 3).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reply["status"], expected, "{body}");
+}
+
+#[tokio::test]
+async fn round4_upgrade_reopens_notice_answered_by_archived_conflict() {
+    use crate::restore::{
+        PATH,
+        operator::{Decision, Error as OperatorError, Operator},
+    };
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open_at(Some(20261203150001))
+        .await
+        .expect("test database required");
+    let services = Services::new(db.pool.clone(), settings());
+    let account = Uuid::now_v7();
+    let character = Uuid::now_v7();
+    seed(&services, account, character, 100).await;
+    let command = services.request(account, rename(character)).await.unwrap();
+    let restore_settings = crate::restore::Settings {
+        enabled: true,
+        source_authority: COMMAND_AUTHORITY.into(),
+        exchange_available: true,
+        ..Default::default()
+    };
+    let app = |restore_settings| {
+        router_with_restore(
+            Services::new(db.pool.clone(), settings()),
+            restore_settings,
+            None,
+            None,
+            commands::Settings {
+                source_authority: COMMAND_AUTHORITY.into(),
+                ..Default::default()
+            },
+            identities(),
+        )
+    };
+    let before = app(restore_settings.clone()).await;
+    let receipt_path = "/internal/v2/game-auth/character-commands/receipt";
+    let (prior_id, prior) = restore_notice(2);
+    let (first_id, first) = restore_notice(3);
+    let (second_id, second) = restore_notice(4);
+    sqlx::query(
+        "WITH role AS (INSERT INTO roles(key) VALUES ('restore_operator') RETURNING id)
+         INSERT INTO role_permissions(role_id,permission)
+         SELECT id,unnest(ARRAY['admin.access','game.player.manage']) FROM role",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id)
+         SELECT $1,id FROM roles WHERE key='restore_operator'",
+    )
+    .bind(account)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let operator = Operator::new(db.pool.clone(), true);
+    for (generation, notice) in [(2, &prior), (3, &first)] {
+        assert_eq!(
+            http(
+                before.clone(),
+                receipt_path,
+                &receipt(&command, true, generation),
+                1
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        if generation == 3 {
+            let unavailable = app(crate::restore::Settings {
+                exchange_available: false,
+                ..restore_settings.clone()
+            })
+            .await;
+            assert_eq!(
+                http(unavailable, PATH, notice, 3).await.0,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+        assert_restore_status(&before, notice, "RECONCILING").await;
+    }
+    let conflict = receipt(&command, false, 4)
+        .replace("CHAR_CMD_INTENT_EXPIRED", "CHAR_CMD_OPERATION_CONFLICT");
+    // Only the retired receipt writer treated contradictory evidence as terminal.
+    // The actual history trigger still archives and links its exact bytes.
+    let mut legacy = db.pool.begin().await.unwrap();
+    sqlx::query("UPDATE character_commands SET state='TERMINAL',receipt_json=$2 WHERE id=$1")
+        .bind(command.operation_id)
+        .bind(&conflict)
+        .execute(&mut *legacy)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO character_restore_queue(operation_id,account_id,reason)
+         VALUES ($1,$2,'character_authority.operation_conflict')",
+    )
+    .bind(command.operation_id)
+    .bind(account)
+    .execute(&mut *legacy)
+    .await
+    .unwrap();
+    legacy.commit().await.unwrap();
+    assert_restore_status(&before, &first, "ACKNOWLEDGED").await;
+    assert_restore_status(&before, &second, "RECONCILING").await;
+
+    let stale_review = operator.inspect(account, 0, 1).await.unwrap().remove(0);
+    assert_eq!(stale_review.event_id, Some(first_id));
+    assert!(stale_review.releasable);
+    drop(before);
+    oteryn_db::migrate(&db.pool).await.unwrap();
+    let disabled = app(crate::restore::Settings {
+        enabled: false,
+        ..restore_settings.clone()
+    })
+    .await;
+    assert_eq!(
+        http(disabled.clone(), PATH, &first, 3).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let pending_path = "/internal/v2/game-auth/character-commands/pending";
+    let (status, body) = http(disabled, pending_path, &list(2), 1).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains(&command.operation_id.to_string()), "{body}");
+
+    let after = app(restore_settings).await;
+    assert_eq!(
+        http(after.clone(), PATH, &first, 1).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        http(after.clone(), PATH, "{}", 3).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        http(after.clone(), receipt_path, &conflict, 1).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_restore_status(&after, &prior, "ACKNOWLEDGED").await;
+    for notice in [&first, &second] {
+        assert_restore_status(&after, notice, "RECONCILING").await;
+    }
+    assert!(matches!(
+        operator
+            .record(
+                account,
+                stale_review.id,
+                &stale_review.version,
+                Decision::Resolve
+            )
+            .await,
+        Err(OperatorError::StaleReview)
+    ));
+    let review = operator.inspect(account, 0, 1).await.unwrap().remove(0);
+    assert_eq!(review.id, stale_review.id);
+    assert!(!review.releasable);
+    let (third_id, third) = restore_notice(5);
+    assert_restore_status(&after, &third, "RECONCILING").await;
+    let current = receipt(&command, true, 6);
+    for _ in 0..2 {
+        assert_eq!(
+            http(after.clone(), receipt_path, &current, 1).await.0,
+            StatusCode::OK
+        );
+    }
+    let linked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM character_restore_reopens x
+         JOIN character_restore_notices n USING (restore_event_id)
+         JOIN character_restore_receipts r ON r.id=x.new_receipt_id
+         WHERE x.operation_id=$1 AND x.restore_event_id=ANY($2)
+           AND n.acknowledged_at IS NOT NULL AND r.receipt_json=$3",
+    )
+    .bind(command.operation_id)
+    .bind(&[first_id, second_id, third_id][..])
+    .bind(&current)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(linked, 3);
+    for notice in [&first, &second, &third] {
+        assert_restore_status(&after, notice, "ACKNOWLEDGED").await;
+    }
+    let review = operator.inspect(account, 0, 1).await.unwrap().remove(0);
+    assert_eq!(review.id, stale_review.id);
+    assert!(review.releasable);
+    let history: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT r.receipt_json,r.superseded_at IS NOT NULL
+         FROM character_restore_receipts r JOIN character_restore_reopens x
+           ON x.new_receipt_id=r.id WHERE x.restore_event_id=$1
+         UNION ALL
+         SELECT receipt_json,superseded_at IS NOT NULL FROM character_restore_receipts
+         WHERE operation_id=$2 AND receipt_json=$3",
+    )
+    .bind(prior_id)
+    .bind(command.operation_id)
+    .bind(&conflict)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(history.len(), 2);
+    assert!(history.contains(&(receipt(&command, true, 3), true)));
+    assert!(history.contains(&(conflict, true)));
+    assert_eq!(balance(&services, account).await, (30, 0));
+    db.close().await;
 }
 
 async fn exercise_conflict_receipt(legacy: bool) {
