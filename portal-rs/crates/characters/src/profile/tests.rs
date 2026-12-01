@@ -211,7 +211,8 @@ async fn postgres_preferences_ownership_privacy_and_audit() -> Result<(), Box<dy
         .await?;
     // A queued publisher cannot replace ownership while this transaction reads it.
     let mut held = service.begin().await.map_err(|_| "profile lock failed")?;
-    crate::ownership::shared_fences(&mut held).await?;
+    crate::ownership::shared_restore_fence(&mut held).await?;
+    crate::ownership::shared_issuance_fence(&mut held).await?;
     Service::share_feed(&mut held).await?;
     let mut publisher = pool.acquire().await?;
     sqlx::query("SET lock_timeout='100ms'")
@@ -645,6 +646,119 @@ async fn wait_for_profile_lock(
         }
     })
     .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_profile_waits_for_restore_before_account_and_issuance()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(ProfileFixture {
+        admin,
+        schema,
+        pool,
+        account,
+        other,
+        settings,
+        ..
+    }) = profile_fixture().await?
+    else {
+        return Ok(());
+    };
+    let service = Service::new(pool.clone(), settings, true);
+    let preferences = Preferences {
+        comment: "Owned character".into(),
+        ..Preferences::default()
+    };
+
+    let mut disposition_locks = Vec::new();
+    for save in [false, true] {
+        let mut disposition = pool.begin().await?;
+        sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR UPDATE")
+            .execute(&mut *disposition)
+            .await?;
+        let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *disposition)
+            .await?;
+        let request = tokio::spawn({
+            let service = service.clone();
+            let preferences = preferences.clone();
+            async move {
+                if save {
+                    service.update(account, "Aldric", preferences, 1000).await
+                } else {
+                    service.edit(account, "Aldric", 1000).await.map(|_| ())
+                }
+            }
+        });
+        wait_for_profile_lock(&admin, holder).await?;
+
+        // Probe the same account and issuance locks the disposition takes.
+        sqlx::query("SET LOCAL lock_timeout='100ms'")
+            .execute(&mut *disposition)
+            .await?;
+        let staff = sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR SHARE")
+            .bind(account)
+            .fetch_one(&mut *disposition)
+            .await;
+        let issuance = if staff.is_ok() {
+            sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock(22005160000)")
+                .fetch_one(&mut *disposition)
+                .await?
+        } else {
+            false
+        };
+        disposition.rollback().await?;
+        let operation = if save { "save" } else { "edit" };
+        assert_eq!(request.await?, Ok(()), "{operation}");
+        disposition_locks.push((operation, staff.is_ok(), issuance));
+    }
+    assert_eq!(
+        disposition_locks,
+        [("edit", true, true), ("save", true, true)],
+        "disposition must lock the staff account and exclusive issuance"
+    );
+
+    let refused = Preferences {
+        hide_all_characters: true,
+        comment: "Refused change".into(),
+        ..Preferences::default()
+    };
+    assert_eq!(
+        service.update(other, "Aldric", refused, 1000).await,
+        Err(Error::NotFound)
+    );
+    assert_eq!(
+        service.edit(other, "Aldric", 1000).await,
+        Err(Error::NotFound)
+    );
+    assert_eq!(
+        service.edit(account, "Aldric", 1000).await,
+        Ok(("Aldric".into(), preferences))
+    );
+    let profiles: Vec<Uuid> = sqlx::query_scalar("SELECT account_id FROM character_profiles")
+        .fetch_all(&pool)
+        .await?;
+    assert_eq!(profiles, [account]);
+    let privacy: (bool, i64) = sqlx::query_as(
+        "SELECT character_profiles_hidden,privacy_revision FROM accounts WHERE id=$1",
+    )
+    .bind(other)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(privacy, (false, 0));
+    let events: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT account_id,event_type FROM character_profile_events")
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(
+        events,
+        [(account, "character.profile_preferences_updated".into())]
+    );
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
     Ok(())
 }
 

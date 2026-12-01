@@ -46,6 +46,8 @@ async fn load_owned(
     sqlx::query("SET LOCAL statement_timeout = '2500ms'")
         .execute(&mut *tx)
         .await?;
+    // Match the journal and restore disposition order.
+    ownership::shared_restore_fence(&mut tx).await?;
     let active: Option<String> =
         sqlx::query_scalar("SELECT status FROM accounts WHERE id=$1 FOR SHARE")
             .bind(account)
@@ -54,9 +56,8 @@ async fn load_owned(
     if active.as_deref() != Some("active") {
         return Err(Unavailable);
     }
-    // Match the journal's lock order and keep transfers and portfolio updates
-    // fenced from the facts query through the final ownership proof.
-    ownership::shared_fences(&mut tx).await?;
+    // Keep transfers and portfolio updates fenced through the ownership proof.
+    ownership::shared_issuance_fence(&mut tx).await?;
     let feed = ownership::live_feed(&mut tx).await?;
     // A portfolio refresh can occur between list_characters and this read.
     // Require the exact same row before rendering any of its fields.

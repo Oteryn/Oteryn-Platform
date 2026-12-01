@@ -771,6 +771,44 @@ async fn postgres_game_login_is_promoted_by_a_baseline_watermark_only() {
         cut.baseline_complete && cut.complete_through == 1 && cut.projection_revision == Some(12)
     );
     tx.rollback().await.unwrap();
+
+    // The mounted history reader must wait for restore before taking issuance.
+    let mut disposition = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR UPDATE")
+        .execute(&mut *disposition)
+        .await
+        .unwrap();
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *disposition)
+        .await
+        .unwrap();
+    let release_restore = async {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(blocker)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+                if waiting {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("login history did not wait on restore");
+        let available: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(22005160000)")
+            .fetch_one(&mut *disposition)
+            .await
+            .unwrap();
+        disposition.rollback().await.unwrap();
+        assert!(available, "login history blocked exclusive issuance");
+    };
+    let (visible, ()) = tokio::join!(history(&db, SELLER), release_restore);
+    assert_eq!(visible, [id(event)]);
     db.close().await;
 }
 
