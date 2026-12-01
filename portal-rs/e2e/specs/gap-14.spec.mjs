@@ -19,7 +19,9 @@ for (const localized of [true, false]) {
     const current_password = account.password;
     const _csrf = await page.locator('main input[name=_csrf]').inputValue();
     const write = fields => page.request.post(route, {
-      form: fields, headers: {origin: new URL(page.url()).origin}, maxRedirects: 0,
+      form: fields,
+      headers: {origin: new URL(page.url()).origin, 'accept-language': lang},
+      maxRedirects: 0,
     });
     const confirmations = () => query(
       "SELECT 1 AS confirmed FROM credential_security_events WHERE account_id=$1 AND kind='sudo_confirmed'",
