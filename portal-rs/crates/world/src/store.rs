@@ -357,6 +357,8 @@ async fn lock_active(
 
 /// The caller holds the active-pointer row lock. Puzzle publication takes a
 /// share lock on that same row before inserting its immutable definition.
+/// Check against the destination so older rows still pin their world even
+/// when it is no longer active. Read the UTC cutoff once, after the lock wait.
 pub(crate) async fn switch_active(
     tx: &mut Transaction<'_, Postgres>,
     version: Uuid,
@@ -366,8 +368,8 @@ pub(crate) async fn switch_active(
         "UPDATE world_active_version SET version_id=$1,previous_version_id=$2,updated_at=now()
          WHERE singleton AND NOT EXISTS (
             SELECT 1 FROM puzzles_daily
-            WHERE day=(clock_timestamp() AT TIME ZONE 'UTC')::date
-              AND world_version=$2 AND world_version<>$1
+            WHERE day >= (SELECT (clock_timestamp() AT TIME ZONE 'UTC')::date)
+              AND world_version<>$1
          )",
     )
     .bind(version)

@@ -493,6 +493,37 @@ async fn postgres_staff_publication_visibility_names_diff_and_refusals() {
     exact_snapshot_rollback(&pool, &identity, &cookie, csrf)
         .await
         .unwrap();
+    // With no puzzle today, a scheduled puzzle alone must also block publication.
+    sqlx::query(
+        "INSERT INTO puzzles_daily (day,kind,world_version,definition,image)
+         VALUES ((clock_timestamp() AT TIME ZONE 'UTC')::date+2,'atlas',$1,'{}',decode('01','hex'))",
+    )
+    .bind(two)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        post(
+            app(pool.clone(), identity.clone()),
+            &cookie,
+            csrf,
+            format!("action=publish&version={one}")
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(store.active_version_id().await.unwrap(), Some(two));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM audit_log WHERE action='world.publish' AND target=$1"
+        )
+        .bind(one.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        0
+    );
     sqlx::query(
         "INSERT INTO puzzles_daily (id,day,kind,world_version,definition)
          VALUES (uuidv7(),(clock_timestamp() AT TIME ZONE 'UTC')::date,'quiz',$1,'{}')",

@@ -98,7 +98,7 @@ pub enum WorldError {
     },
     #[error("no previous world version is available")]
     NoPreviousVersion,
-    #[error("the active world version is pinned by today's published puzzles")]
+    #[error("the target world version would leave published puzzles unavailable")]
     ReleasedPuzzles,
     // Avoid including connection information in public diagnostic text.
     #[error("world database operation failed")]

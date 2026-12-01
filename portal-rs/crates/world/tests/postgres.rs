@@ -289,6 +289,75 @@ async fn concurrent_switches_wait_for_the_same_lock_and_keep_the_actual_predeces
 }
 
 #[tokio::test]
+async fn import_refuses_a_scheduled_puzzle_committed_while_waiting_for_the_world_lock() -> TestResult
+{
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let first = db.import("valid", 'a').await?;
+    db.store.allow(KIND, "fixture.alpha").await?;
+    let mut publication = db.pool.begin().await?;
+    // Model the puzzle publisher's transaction, which keeps a share lock until commit.
+    db.store
+        .get_entity_locked(&mut publication, KIND, "fixture.alpha")
+        .await?
+        .ok_or("missing visible fixture")?;
+    let puzzle: Uuid = sqlx::query_scalar(
+        "INSERT INTO puzzles_daily (day,kind,world_version,definition)
+         VALUES ((clock_timestamp() AT TIME ZONE 'UTC')::date+2,'quiz',$1,'{}') RETURNING id",
+    )
+    .bind(first.version_id)
+    .fetch_one(&mut *publication)
+    .await?;
+    let store = db.store.clone();
+    let importing = tokio::spawn(async move {
+        store
+            .import_directory(fixture("updated"), &"b".repeat(40), vec![mapping()])
+            .await
+    });
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                 WHERE application_name=$1 AND wait_event_type='Lock'
+                   AND query LIKE 'SELECT version_id, previous_version_id FROM world_active_version%')",
+            )
+            .bind(&db.schema)
+            .fetch_one(&db.admin)
+            .await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    publication.commit().await?;
+    assert!(matches!(importing.await?, Err(WorldError::ReleasedPuzzles)));
+
+    let pointers: (Option<Uuid>, Option<Uuid>) =
+        sqlx::query_as("SELECT version_id,previous_version_id FROM world_active_version")
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(pointers, (Some(first.version_id), None));
+    let saved_version: Uuid =
+        sqlx::query_scalar("SELECT world_version FROM puzzles_daily WHERE id=$1")
+            .bind(puzzle)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(saved_version, first.version_id);
+    let failed: Uuid = sqlx::query_scalar("SELECT id FROM world_versions WHERE status='failed'")
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM world_entities WHERE version_id=$1")
+            .bind(failed)
+            .fetch_one(&db.pool)
+            .await?,
+        0
+    );
+    db.close().await
+}
+
+#[tokio::test]
 async fn database_failure_rolls_back_partial_documents_and_switch() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());
