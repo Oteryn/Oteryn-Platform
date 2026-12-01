@@ -15,6 +15,12 @@ pub struct CsrfConfig {
     pub api_allow_list: Vec<(Method, String)>,
 }
 
+/// Maximum bytes the CSRF verifier may buffer from a URL-encoded form.
+/// A route can set this extension before session middleware and give its
+/// form extractor the same limit. Other routes use the shared default.
+#[derive(Clone, Copy, Debug)]
+pub struct FormBodyLimit(pub usize);
+
 pub async fn verify(
     config: &CsrfConfig,
     session: &BrowserSession,
@@ -83,8 +89,12 @@ pub async fn verify(
         if !form {
             return Err(StatusCode::FORBIDDEN);
         }
+        let limit = request
+            .extensions()
+            .get::<FormBodyLimit>()
+            .map_or(crate::MAX_BODY_BYTES, |limit| limit.0);
         let body = std::mem::replace(request.body_mut(), Body::empty());
-        let bytes = to_bytes(body, crate::MAX_BODY_BYTES)
+        let bytes = to_bytes(body, limit)
             .await
             .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
         let fields: Vec<(String, String)> =
