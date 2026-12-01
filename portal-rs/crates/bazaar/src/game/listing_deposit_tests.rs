@@ -1997,6 +1997,98 @@ async fn review_rollback_honors_stored_winning_bid_and_payment_proof() {
 }
 
 #[tokio::test]
+async fn r2_sell_form_offers_supported_pairs_with_maturity_enabled()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let mut db = fixture(100).await;
+    std::sync::Arc::make_mut(&mut db.runtime.config).coin_maturity = true;
+    let token = "a".repeat(64);
+    let csrf = "c".repeat(64);
+    sqlx::query("UPDATE web_sessions SET id_hash=$1,csrf_token=$2 WHERE id_hash=$3")
+        .bind(Sha256::digest(token.as_bytes()).to_vec())
+        .bind(&csrf)
+        .bind([1u8; 32].as_slice())
+        .execute(&db.pool)
+        .await?;
+    let request = |method| {
+        Request::builder()
+            .method(method)
+            .uri("/pl/account/bazaar/sell")
+            .header(
+                "cookie",
+                format!("{}={token}", oteryn_web::session::COOKIE_NAME),
+            )
+    };
+    let app = db.runtime.browser_router();
+    let response = app
+        .clone()
+        .oneshot(request("GET").body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+    for value in ["character-gold", "item-coins", "item-gold"] {
+        assert!(html.contains(&format!("value=\"{value}\"")));
+    }
+    assert!(!html.contains(r#"<select name="currency""#));
+    assert!(html.contains(r#"name="currency" value="PAIR""#));
+    assert!(html.contains("Aukcje postaci za monety są obecnie niedostępne."));
+    let id = html
+        .split_once(r#"name="request_id" value=""#)
+        .ok_or("missing quote")?
+        .1
+        .split_once('"')
+        .ok_or("unclosed quote")?
+        .0;
+    for (pair, csrf, expected) in [
+        (
+            "kind=character&currency=COINS",
+            csrf.as_str(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            "kind=character-gold&currency=PAIR",
+            "invalid",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "kind=character-gold&currency=PAIR",
+            csrf.as_str(),
+            StatusCode::SEE_OTHER,
+        ),
+    ] {
+        let character = uid("61");
+        let mut post = request("POST")
+            .header("origin", "https://portal.test")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "_csrf={csrf}&request_id={id}&{pair}&world_id={}&seller_character_id={character}&asset_id={character}&expected_revision=7&quantity=1&definition_key=item&definition_revision=v1&starting_bid=100&duration_days=1&publish_snapshot=true",
+                uid("12"),
+            )))?;
+        post.extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                12345,
+            ))));
+        assert_eq!(app.clone().oneshot(post).await?.status(), expected);
+    }
+    let currency: crate::Currency = sqlx::query_scalar(
+        "SELECT currency FROM bazaar_listings WHERE owner=$1 AND kind='character'",
+    )
+    .bind(uid("11"))
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(currency, crate::Currency::Gold);
+    assert_eq!(character_count(&db).await, 1);
+    db.end().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn review_browser_must_quote_and_reconfirm_listing_deposit()
 -> Result<(), Box<dyn std::error::Error>> {
     use axum::{

@@ -62,6 +62,55 @@ pub fn configured_router(pool: PgPool, runtime: Option<crate::game::runtime::Run
     configured_router_from(pool, runtime, &|key| std::env::var(key).ok())
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Reporting {
+    enabled: bool,
+}
+
+impl Reporting {
+    pub(crate) fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Self {
+        Self {
+            enabled: lookup("OTERYN_BAZAAR_MODERATION").as_deref() == Some("true"),
+        }
+    }
+
+    fn accounts(self) -> crate::game::PlatformAccounts {
+        crate::game::PlatformAccounts {
+            enabled: self.enabled,
+            session_hash: None,
+        }
+    }
+
+    fn flags(self) -> Flags {
+        // Only reporting has qualified adapters in this runtime.
+        Flags {
+            enabled: self.enabled,
+            public_profiles: false,
+            promotions: false,
+        }
+    }
+
+    pub(crate) async fn allows_link(
+        self,
+        pool: PgPool,
+        runtime: &crate::game::runtime::Runtime,
+        actor: Uuid,
+        listing: Uuid,
+    ) -> bool {
+        self.enabled
+            && Moderation::new(
+                pool,
+                self.accounts(),
+                runtime.clone(),
+                PendingIntegration,
+                self.flags(),
+            )
+            .reportable(actor, listing)
+            .await
+            .is_ok()
+    }
+}
+
 pub(crate) fn configured_router_from(
     pool: PgPool,
     runtime: Option<crate::game::runtime::Runtime>,
@@ -70,20 +119,13 @@ pub(crate) fn configured_router_from(
     let Some(runtime) = runtime else {
         return Router::new();
     };
-    let enabled = lookup("OTERYN_BAZAAR_MODERATION").as_deref() == Some("true");
+    let reporting = Reporting::from_lookup(lookup);
     router(
         pool,
-        crate::game::PlatformAccounts {
-            enabled,
-            session_hash: None,
-        },
+        reporting.accounts(),
         runtime,
         PendingIntegration,
-        Flags {
-            enabled,
-            public_profiles: lookup("OTERYN_BAZAAR_PROFILES").as_deref() == Some("true"),
-            promotions: lookup("OTERYN_BAZAAR_PROMOTIONS").as_deref() == Some("true"),
-        },
+        reporting.flags(),
     )
 }
 pub fn router<A: Accounts + 'static, V: PublicViews + 'static, L: PromotionLedger + 'static>(
@@ -96,25 +138,28 @@ pub fn router<A: Accounts + 'static, V: PublicViews + 'static, L: PromotionLedge
     if !flags.enabled {
         return Router::new();
     }
-    Router::new()
-        .route("/{lang}/bazaar/sellers/{seller}", get(seller::<A, V, L>))
-        .route(
-            "/{lang}/account/bazaar/{listing}/report",
-            get(report_form::<A, V, L>).post(report::<A, V, L>),
-        )
-        .route(
+    let mut app = Router::new().route(
+        "/{lang}/account/bazaar/{listing}/report",
+        get(report_form::<A, V, L>).post(report::<A, V, L>),
+    );
+    if flags.public_profiles {
+        app = app.route("/{lang}/bazaar/sellers/{seller}", get(seller::<A, V, L>));
+    }
+    if flags.promotions {
+        app = app.route(
             "/{lang}/account/bazaar/{listing}/promote",
             get(promotion_form::<A, V, L>).post(promote::<A, V, L>),
-        )
-        .route_layer(middleware::from_fn_with_state(
-            SessionLayer::new(pool.clone()),
-            oteryn_web::session::middleware,
-        ))
-        .layer(axum::extract::DefaultBodyLimit::max(8192))
-        .layer(middleware::from_fn(no_store))
-        .with_state(Arc::new(Moderation::new(
-            pool, accounts, views, ledger, flags,
-        )))
+        );
+    }
+    app.route_layer(middleware::from_fn_with_state(
+        SessionLayer::new(pool.clone()),
+        oteryn_web::session::middleware,
+    ))
+    .layer(axum::extract::DefaultBodyLimit::max(8192))
+    .layer(middleware::from_fn(no_store))
+    .with_state(Arc::new(Moderation::new(
+        pool, accounts, views, ledger, flags,
+    )))
 }
 async fn no_store(req: axum::extract::Request, next: middleware::Next) -> Response {
     let mut response = next.run(req).await;
