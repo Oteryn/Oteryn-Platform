@@ -511,6 +511,13 @@ async fn audit_a210_postgres_overview_main_selection_and_removed_ownership()
     sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES ($1,$2,$3,'test',now()+interval '30 minutes',now()+interval '1 day')")
         .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(account).bind("e".repeat(64)).execute(&pool).await?;
     let app = oteryn_web::router(oteryn_web::AppState { db: pool.clone() }, "static");
+    let request = |path: &str| {
+        axum::http::Request::get(path)
+            .header("accept-language", "en")
+            .header("cookie", format!("__Host-oteryn_session={token}"))
+            .body(axum::body::Body::empty())
+    };
+    let belric_profile = "/en/account/characters/Belric/profile";
     let service = crate::profile::Service::new(pool.clone(), settings.clone(), true);
     service
         .update(
@@ -532,15 +539,7 @@ async fn audit_a210_postgres_overview_main_selection_and_removed_ownership()
                 .execute(&pool)
                 .await?;
         }
-        let response = app
-            .clone()
-            .oneshot(
-                axum::http::Request::get("/account")
-                    .header("accept-language", "en")
-                    .header("cookie", format!("__Host-oteryn_session={token}"))
-                    .body(axum::body::Body::empty())?,
-            )
-            .await?;
+        let response = app.clone().oneshot(request("/account")?).await?;
         assert_eq!(response.status(), StatusCode::OK);
         let html = String::from_utf8(
             axum::body::to_bytes(response.into_body(), 65536)
@@ -551,12 +550,54 @@ async fn audit_a210_postgres_overview_main_selection_and_removed_ownership()
             html.matches("data-main-character").count(),
             usize::from(!removed)
         );
-        assert!(html.contains("/en/account/characters/Belric/profile"));
+        assert!(html.contains(belric_profile));
         assert_eq!(
             html.contains("/en/account/characters/Aldric/profile"),
             !removed
         );
     }
+    assert_eq!(
+        app.clone()
+            .oneshot(request(belric_profile)?)
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+
+    // Issuance records a pending transfer before reconciliation updates the roster.
+    sqlx::query(
+        "INSERT INTO character_commands
+         (id,issuer_decision_id,request_key,command,account_id,target_account_id,binding_json,intent_json)
+         VALUES ($1,$1,'overview-transfer','TransferCharacterOwnership',$2,$3,
+                 jsonb_build_object('character_id',$4::uuid)::text,'{}')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(account)
+    .bind(other)
+    .bind(two)
+    .execute(&pool)
+    .await?;
+    assert_eq!(
+        app.clone()
+            .oneshot(request(belric_profile)?)
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let response = app.oneshot(request("/account")?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        axum::body::to_bytes(response.into_body(), 65536)
+            .await?
+            .to_vec(),
+    )?;
+    assert!(html.contains("data-roster-verified"));
+    assert!(html.contains("Belric"));
+    assert!(
+        !html.contains(belric_profile),
+        "a pending transfer must hide the profile edit link"
+    );
+
     pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)
