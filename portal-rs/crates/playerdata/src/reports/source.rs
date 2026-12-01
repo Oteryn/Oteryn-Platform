@@ -21,6 +21,15 @@ enum Selection {
     Note(Target),
 }
 
+impl Selection {
+    fn missing_evidence(self) -> Error {
+        match self {
+            Self::Week(_) => Error::Unavailable,
+            Self::Note(_) => Error::Denied,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Projection {
     sessions: Vec<Session>,
@@ -103,14 +112,14 @@ impl SessionSource {
         .bind(account)
         .fetch_optional(&mut **tx)
         .await?
-        .ok_or(Error::Denied)?;
+        .ok_or(selection.missing_evidence())?;
 
         let recovery = authority::session_fence(tx, account)
             .await
             .map_err(|_| Error::Unavailable)?;
         let stream_recovery: u64 = stream_recovery.parse().map_err(|_| Error::Unavailable)?;
         if stream_recovery < recovery.max(1) {
-            return Err(Error::Denied);
+            return Err(selection.missing_evidence());
         }
         let active: bool = sqlx::query_scalar(
             "SELECT status='active' AND email_verified_at IS NOT NULL FROM accounts WHERE id=$1",
@@ -234,10 +243,7 @@ impl SessionSource {
         }
         // G-9 has no time watermark that can prove an empty week.
         if projection.sessions.is_empty() {
-            return Err(match selection {
-                Selection::Week(_) => Error::Unavailable,
-                Selection::Note(_) => Error::Denied,
-            });
+            return Err(selection.missing_evidence());
         }
         if projection.drops.len() > 50000 {
             return Err(Error::Unavailable);

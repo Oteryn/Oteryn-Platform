@@ -1,7 +1,10 @@
 use super::*;
 use crate::dashboard::{Actor, Result};
 use crate::reminders::{Evidence, Kind, Reminders};
-use axum::{body::Body, http::Request};
+use axum::{
+    body::{Body, to_bytes},
+    http::Request,
+};
 use sha2::{Digest, Sha256};
 use std::sync::{
     Mutex,
@@ -151,14 +154,38 @@ async fn exercise(pool: &PgPool) -> Result<()> {
     let disabled = browser_router(pool.clone(), Flags::default(), ORIGIN, PUBLIC_KEY.into());
     let app = browser_router(pool.clone(), flags, ORIGIN, PUBLIC_KEY.into());
     let body = subscription(ENDPOINT);
-    assert_eq!(
-        request(&disabled, "GET", &cookie, &csrf, ORIGIN, body.clone()).await?,
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        request(&app, "GET", &cookie, &csrf, ORIGIN, body.clone()).await?,
-        StatusCode::OK
-    );
+    for method in ["GET", "POST", "DELETE"] {
+        assert_eq!(
+            request(&disabled, method, &cookie, &csrf, ORIGIN, body.clone()).await?,
+            StatusCode::NOT_FOUND
+        );
+    }
+    for (lang, label, disclosure) in [
+        (
+            "en",
+            "Save browser subscription",
+            "Browser reminder delivery is unavailable.",
+        ),
+        (
+            "pl",
+            "Zapisz subskrypcję przeglądarki",
+            "Wysyłanie przypomnień w przeglądarce jest niedostępne.",
+        ),
+    ] {
+        let page = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/{lang}/account/journal/reminders"))
+                    .header("cookie", &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let body = to_bytes(page.into_body(), 16384).await?;
+        let html = std::str::from_utf8(&body)?;
+        assert!(html.contains(label));
+        assert!(html.contains(disclosure));
+    }
     assert_eq!(
         request(&app, "POST", "", "", ORIGIN, body.clone()).await?,
         StatusCode::FORBIDDEN
@@ -204,6 +231,20 @@ async fn exercise(pool: &PgPool) -> Result<()> {
         request(&app, "DELETE", &other, &other_csrf, ORIGIN, revoke.clone()).await?,
         StatusCode::FORBIDDEN
     );
+
+    // Reopening the router and replaying the POST retains one subscription.
+    let restarted = browser_router(pool.clone(), flags, ORIGIN, PUBLIC_KEY.into());
+    assert_eq!(
+        request(&restarted, "POST", &cookie, &csrf, ORIGIN, body.clone()).await?,
+        StatusCode::NO_CONTENT
+    );
+    let stored: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT account_id FROM pd_journal_push_subscriptions WHERE endpoint=$1",
+    )
+    .bind(ENDPOINT)
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(stored, [owner]);
 
     let reminders = Reminders {
         pool: pool.clone(),

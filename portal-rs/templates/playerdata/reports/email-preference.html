@@ -1,0 +1,9 @@
+{% if email.weekly_email || email.email_enabled %}
+<form class="op-stack" method="post" action="reports/email">
+  <input type="hidden" name="_csrf" value="{{ email.csrf }}">
+  {% if email.weekly_email %}
+  <label><input type="checkbox" name="enabled" value="true"{% if email.email_enabled %} checked{% endif %}>{{ email.optin }}</label>
+  {% endif %}
+  <button class="op-button">{{ email.email_button }}</button>
+</form>
+{% endif %}

@@ -427,7 +427,7 @@ async fn postgres_http_owner_details_comparison_and_bad_query()
         let response = router
             .clone()
             .oneshot(
-                Request::get(path)
+                Request::get(&path)
                     .header("cookie", &cookie)
                     .body(Body::empty())?,
             )
@@ -437,6 +437,11 @@ async fn postgres_http_owner_details_comparison_and_bad_query()
         let html = String::from_utf8(to_bytes(response.into_body(), 1024 * 1024).await?.to_vec())?;
         assert!(html.contains("viewport"));
         assert!(html.contains("item:ruby"));
+        if path.contains("?character=") {
+            assert!(html.contains("max=\"10000\" step=\"50\""));
+        } else {
+            assert!(!html.contains("id=\"offset\""));
+        }
         assert!(!html.contains("<script"));
         assert!(
             html.contains("Hunt session analyzer") || html.contains("Analizator sesji polowania")
@@ -720,6 +725,105 @@ async fn postgres_reconciled_solo_hunt_is_current_and_replay_safe()
         result
     );
 
+    // Exercise the configured browser list over a multi-page retained prefix.
+    use sha2::{Digest, Sha256};
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+         VALUES($1,$2,$3,'fixture',now()+interval '1 hour',now()+interval '1 hour')",
+    )
+    .bind(Sha256::digest("a".repeat(64)).to_vec())
+    .bind(account)
+    .bind("c".repeat(64))
+    .execute(&pool)
+    .await?;
+    let mut hunt_ids = Vec::new();
+    for revision in 4..=52 {
+        let id = Uuid::now_v7();
+        let bytes = segment
+            .replace(&binding.session, &id.to_string())
+            .replace(&binding.segment, &Uuid::now_v7().to_string())
+            .replace(
+                "\"source_revision\":\"1\"",
+                &format!("\"source_revision\":\"{revision}\""),
+            )
+            .replace("\"1793836800\"", &format!("\"{start}\""))
+            .replace("\"1793836860\"", &format!("\"{}\"", start + 60))
+            .replace("\"rare_drop_count\":1", "\"rare_drop_count\":0");
+        assert_eq!(publish(&bytes).await?, StatusCode::OK);
+        hunt_ids.push(id);
+    }
+    hunt_ids.sort_unstable();
+    hunt_ids.insert(0, session);
+    let browser = web::configured_router_from(pool.clone(), |key| match key {
+        "OTERYN_PLAYERDATA_HUNTS_READ" => Some("true".into()),
+        "PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY" => Some(binding.authority.clone()),
+        _ => None,
+    });
+    let cookie = format!("{}={}", oteryn_web::session::COOKIE_NAME, "a".repeat(64));
+    let disabled_browser = web::configured_router_from(pool.clone(), |_| None);
+    for (app, uri, status) in [
+        (
+            &disabled_browser,
+            "/en/account/hunts",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            &browser,
+            "/pl/account/hunts?offset=10001",
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(uri)
+                    .header("cookie", &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), status);
+    }
+    for lang in ["en", "pl"] {
+        let mut offset = 0;
+        for expected in hunt_ids.chunks(20) {
+            let page = browser
+                .clone()
+                .oneshot(
+                    Request::get(format!(
+                        "/{lang}/account/hunts?place=place:cave&offset={offset}"
+                    ))
+                    .header("cookie", &cookie)
+                    .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(page.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(page.into_body(), 1024 * 1024).await?;
+            let html = std::str::from_utf8(&body)?;
+            let step: usize = html
+                .split_once("id=\"offset\"")
+                .ok_or("missing offset")?
+                .1
+                .split_once("step=\"")
+                .ok_or("missing step")?
+                .1
+                .split('"')
+                .next()
+                .ok_or("missing step value")?
+                .parse()?;
+            let actual: Vec<Uuid> = html
+                .split(&format!("href=\"/{lang}/account/hunts/"))
+                .skip(1)
+                .map(|link| {
+                    let (id, _) = link.split_once('"').ok_or("invalid detail link")?;
+                    Ok(Uuid::parse_str(id)?)
+                })
+                .collect::<Result<_, Box<dyn std::error::Error>>>()?;
+            assert_eq!(actual, expected);
+            offset += step;
+        }
+        assert_eq!(offset, 60);
+    }
+
     // Each member expires independently. Expiry of the earliest segment must
     // hide the entire hunt even while its final segment remains live.
     let expired_at = start + 60 + 90 * 86400;
@@ -761,6 +865,18 @@ async fn postgres_reconciled_solo_hunt_is_current_and_replay_safe()
         reader.read(account, now, &filter, &[session]).await,
         Err(Error::Unavailable)
     ));
+    let page = browser
+        .oneshot(
+            Request::get("/pl/account/hunts")
+                .header("cookie", cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(page.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(page.into_body(), 1024 * 1024).await?;
+    let html = std::str::from_utf8(&body)?;
+    assert!(html.contains("max=\"10000\" step=\"20\""));
+    assert!(!html.contains(&session.to_string()));
     cleanup(&pool, &schema).await?;
     Ok(())
 }

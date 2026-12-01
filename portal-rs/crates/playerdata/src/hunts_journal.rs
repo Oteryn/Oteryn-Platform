@@ -262,6 +262,8 @@ fn merge(id: Uuid, character: Uuid, records: Vec<Record>) -> Result<Hunt, Error>
     })
 }
 
+pub(super) const PAGE_SIZE: i64 = 20;
+
 impl Journal {
     pub async fn read(
         &self,
@@ -309,11 +311,11 @@ impl Journal {
                AND ($9::bigint IS NULL OR min((r.record->>'started_at')::bigint) < $9)
                AND ($10::boolean IS NULL OR bool_or(r.record->'party' <> 'null'::jsonb) = $10)
             ORDER BY max((r.record->>'ended_at')::bigint) DESC, r.session_id
-            LIMIT 20 OFFSET $11
+            LIMIT $12 OFFSET $11
         "#)
             .bind(&self.source).bind(account).bind(generation).bind(now).bind(ids)
             .bind(filter.character).bind(&filter.place).bind(filter.from).bind(filter.until)
-            .bind(filter.party).bind(filter.offset.unwrap_or_default())
+            .bind(filter.party).bind(filter.offset.unwrap_or_default()).bind(PAGE_SIZE)
             .fetch_all(&mut *tx).await.map_err(unavailable)?;
         let mut hunts = Vec::new();
         for (id, character) in sessions {

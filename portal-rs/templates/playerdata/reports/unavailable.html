@@ -4,12 +4,15 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>{{ title }}</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/components.css">
 </head>
 <body class="op-theme">
 <main class="op-stack">
   <h1>{{ title }}</h1>
   <p role="status">{{ unavailable }}</p>
   <a href="reports/weekly-note?week={{ week }}">{{ notes }}</a>
+  {% if let Some(email) = email %}{% include "playerdata/reports/email-preference.html" %}{% endif %}
 </main>
 </body>
 </html>

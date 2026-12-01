@@ -57,14 +57,14 @@ async function change(optIn) {
             const data = subscription.toJSON();
             if (data.expirationTime != null) data.expirationTime = Math.floor(data.expirationTime);
             await update("POST", data);
-            feedback.textContent = pl ? "Włączono przypomnienia w przeglądarce." : "Browser reminders enabled.";
+            feedback.textContent = pl ? "Zapisano subskrypcję przeglądarki." : "Browser subscription saved.";
         } else {
             await update("DELETE", current ? {endpoint: current.endpoint} : {});
             if (current) await current.unsubscribe();
-            feedback.textContent = pl ? "Wyłączono przypomnienia w przeglądarce." : "Browser reminders revoked.";
+            feedback.textContent = pl ? "Usunięto subskrypcję przeglądarki." : "Browser subscription removed.";
         }
     } catch {
-        feedback.textContent = pl ? "Nie udało się zmienić przypomnień." : "Could not update browser reminders.";
+        feedback.textContent = pl ? "Nie udało się zmienić subskrypcji przeglądarki." : "Could not update the browser subscription.";
     } finally {
         enable.disabled = !supported;
         revoke.disabled = false;

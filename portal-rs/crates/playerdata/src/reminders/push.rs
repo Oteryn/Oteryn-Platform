@@ -112,7 +112,8 @@ async fn worker() -> impl IntoResponse {
 <title>{{ title }}</title></head>
 <body><main id="journal-reminders" data-csrf="{{ csrf }}" data-key="{{ public_key }}">
 <h1>{{ title }}</h1>
-<button type="button" id="push-enable">{{ enable }}</button>
+<p>{{ storage_only }}</p>
+<button type="button" id="push-enable">{{ save }}</button>
 <button type="button" id="push-revoke">{{ revoke }}</button>
 <p id="push-status" role="status"></p>
 <script type="module" src="/static/js/journal-reminders.js"></script>
@@ -122,7 +123,8 @@ async fn worker() -> impl IntoResponse {
 struct Settings<'a> {
     lang: &'a str,
     title: &'static str,
-    enable: &'static str,
+    save: &'static str,
+    storage_only: &'static str,
     revoke: &'static str,
     csrf: String,
     public_key: &'a str,
@@ -152,17 +154,19 @@ async fn page(
     Extension(session): Extension<BrowserSession>,
 ) -> HttpResult<Html<String>> {
     owner(&state, &session, &lang).await?;
-    let (title, enable, revoke) = if lang == "pl" {
+    let (title, save, revoke, storage_only) = if lang == "pl" {
         (
             "Przypomnienia dziennika",
-            "Włącz powiadomienia",
-            "Wyłącz powiadomienia",
+            "Zapisz subskrypcję przeglądarki",
+            "Usuń subskrypcję przeglądarki",
+            "Wysyłanie przypomnień w przeglądarce jest niedostępne.",
         )
     } else {
         (
             "Journal reminders",
-            "Enable browser reminders",
-            "Revoke browser reminders",
+            "Save browser subscription",
+            "Remove browser subscription",
+            "Browser reminder delivery is unavailable.",
         )
     };
     let csrf = session
@@ -172,8 +176,9 @@ async fn page(
     Settings {
         lang: &lang,
         title,
-        enable,
+        save,
         revoke,
+        storage_only,
         csrf,
         public_key: &state.public_key,
     }

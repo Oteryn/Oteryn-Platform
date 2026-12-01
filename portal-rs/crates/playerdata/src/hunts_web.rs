@@ -92,7 +92,11 @@ fn mount(
 }
 
 pub fn configured_router(pool: PgPool) -> Router {
-    let settings = crate::sessions::Settings::from_lookup(|key| std::env::var(key).ok());
+    configured_router_from(pool, |key| std::env::var(key).ok())
+}
+
+pub(super) fn configured_router_from(pool: PgPool, get: impl Fn(&str) -> Option<String>) -> Router {
+    let settings = crate::sessions::Settings::from_lookup(&get);
     mount(
         Journal {
             pool,
@@ -100,7 +104,7 @@ pub fn configured_router(pool: PgPool) -> Router {
         },
         None,
         Flags {
-            read: std::env::var("OTERYN_PLAYERDATA_HUNTS_READ").is_ok_and(|v| v == "true"),
+            read: get("OTERYN_PLAYERDATA_HUNTS_READ").as_deref() == Some("true"),
             party: crate::sessions::party_privacy_accepted(),
         },
         Arc::new(Unpriced),
@@ -236,7 +240,7 @@ struct Card {
 struct Page {
     lang: String,
     title: String,
-    list: bool,
+    page_size: Option<i64>,
     state: String,
     first: String,
     second: String,
@@ -263,11 +267,17 @@ struct Page {
     split: String,
     cards: Vec<Card>,
 }
-fn page(lang: &str, cards: Vec<Card>, list: bool, state: &str, price_amounts: String) -> Response {
+fn page(
+    lang: &str,
+    cards: Vec<Card>,
+    page_size: Option<i64>,
+    state: &str,
+    price_amounts: String,
+) -> Response {
     let page = Page {
         lang: lang.to_owned(),
         title: text(lang, "title"),
-        list,
+        page_size,
         state: text(lang, state),
         first: text(lang, "compare-first"),
         second: text(lang, "compare-second"),
@@ -444,10 +454,6 @@ fn card(lang: &str, hunt: &Hunt, prices: &dyn Pricing, flags: Flags, full: bool)
     }
 }
 
-fn unavailable_page(lang: &str, list: bool) -> Response {
-    page(lang, Vec::new(), list, "unavailable", String::new())
-}
-
 async fn index(
     State(state): State<Web>,
     Path(lang): Path<String>,
@@ -466,6 +472,11 @@ async fn index(
         Ok(n) => n,
         Err(e) => return e.into_response(),
     };
+    let page_size = Some(if state.projected.is_some() {
+        super::store::PAGE_SIZE
+    } else {
+        super::journal::PAGE_SIZE
+    });
     match state.read(account, now, &filter, &[]).await {
         Ok(hunts) => page(
             &lang,
@@ -473,7 +484,7 @@ async fn index(
                 .iter()
                 .map(|hunt| card(&lang, hunt, state.prices.as_ref(), state.flags, false))
                 .collect(),
-            true,
+            page_size,
             if hunts.is_empty() {
                 "unavailable"
             } else {
@@ -481,7 +492,7 @@ async fn index(
             },
             String::new(),
         ),
-        Err(Error::Unavailable) => unavailable_page(&lang, true),
+        Err(Error::Unavailable) => page(&lang, Vec::new(), page_size, "unavailable", String::new()),
         Err(error) => status(error).into_response(),
     }
 }
@@ -574,7 +585,7 @@ async fn detail(
             page(
                 &lang,
                 vec![card(&lang, hunt, &prices, state.flags, true)],
-                false,
+                None,
                 "applied-prefix",
                 raw,
             )
@@ -638,7 +649,7 @@ async fn comparison(
             .iter()
             .map(|hunt| card(&lang, hunt, state.prices.as_ref(), state.flags, false))
             .collect(),
-        false,
+        None,
         "comparison-results",
         String::new(),
     )
@@ -757,7 +768,13 @@ mod tests {
                     },
                 ],
             }];
-            let response = page(lang, cards, true, "applied-prefix", String::new());
+            let response = page(
+                lang,
+                cards,
+                Some(super::super::journal::PAGE_SIZE),
+                "applied-prefix",
+                String::new(),
+            );
             let html = String::from_utf8(
                 axum::body::to_bytes(response.into_body(), 1024 * 1024)
                     .await?

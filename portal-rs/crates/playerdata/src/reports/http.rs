@@ -112,29 +112,38 @@ async fn report(
     ) {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
-    let report = match service.weekly(account, query.week, now()?).await {
-        Ok(report) => report,
-        Err(Error::Unavailable) if format == "html" => {
-            return Ok((
+    let report = service.weekly(account, query.week, now()?).await;
+    if format == "html" {
+        let report = match report {
+            Ok(report) => Some(report),
+            Err(Error::Unavailable) => None,
+            Err(error) => return Err(status(error)),
+        };
+        let email = service
+            .email_enabled(account)
+            .await
+            .and_then(|email_enabled| {
+                render::EmailPreference::new(
+                    locale,
+                    &token,
+                    service.flags.weekly_email,
+                    email_enabled,
+                )
+            });
+        return match report {
+            Some(report) => Ok(Html(
+                render::weekly(locale, &report, email.map_err(status)?).map_err(status)?,
+            )
+            .into_response()),
+            None => Ok((
                 StatusCode::SERVICE_UNAVAILABLE,
-                Html(render::unavailable(locale, query.week).map_err(status)?),
+                Html(render::unavailable(locale, query.week, email.ok()).map_err(status)?),
             )
-                .into_response());
-        }
-        Err(error) => return Err(status(error)),
-    };
+                .into_response()),
+        };
+    }
+    let report = report.map_err(status)?;
     match (format, dataset) {
-        ("html", "sessions") => Ok(Html(
-            render::weekly(
-                locale,
-                &report,
-                &token,
-                service.flags.weekly_email,
-                service.email_enabled(account).await.map_err(status)?,
-            )
-            .map_err(status)?,
-        )
-        .into_response()),
         ("json", "sessions" | "drops") => Ok((
             [(
                 header::CONTENT_DISPOSITION,
@@ -260,6 +269,7 @@ async fn weekly_note(
             &token,
             note.as_ref().map_or("", |note| &note.body),
             false,
+            service.flags.enabled,
         )
         .map_err(status)?,
     ))
@@ -283,8 +293,16 @@ async fn save_weekly_note(
     let body = form.body.replace("\r\n", "\n");
     if let Err(error) = service.save_weekly_note(account, week, &body).await {
         if error == Error::Invalid {
-            let html =
-                render::weekly_note(locale, week, clock, &token, &body, true).map_err(status)?;
+            let html = render::weekly_note(
+                locale,
+                week,
+                clock,
+                &token,
+                &body,
+                true,
+                service.flags.enabled,
+            )
+            .map_err(status)?;
             return Ok((StatusCode::UNPROCESSABLE_ENTITY, Html(html)).into_response());
         }
         return Err(status(error));
