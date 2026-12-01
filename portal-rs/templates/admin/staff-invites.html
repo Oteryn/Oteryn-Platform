@@ -56,6 +56,21 @@
       <p>{{ self.tr("staff-invite-approval-required") }}</p>
       <p><a href="/admin/staff-invites?approval={{ invite.id }}&amp;lang={{ lang }}">{{ self.tr("staff-invite-approval-link") }}</a></p>
       {% endif %}
+      {% if invite.delivery_exhausted %}
+      <p>{{ self.tr("staff-invite-delivery-exhausted") }}</p>
+      {% if mail_configured && can_issue && !invite.awaiting_approval %}
+      {% if let Some(attempts) = invite.retry_attempt %}
+      <form method="post" action="/admin/staff-invites/{{ invite.id }}/retry?lang={{ lang }}">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <input type="hidden" name="attempts" value="{{ attempts }}">
+        <a href="/{{ lang }}/admin/roles/confirm">{{ self.tr("staff-invite-password") }}</a>
+        <label for="retry-reason-{{ invite.id }}">{{ self.tr("staff-invite-reason") }}</label>
+        <input class="op-input" id="retry-reason-{{ invite.id }}" name="reason" maxlength="500" required>
+        <button class="op-button">{{ self.tr("staff-invite-retry-delivery") }}</button>
+      </form>
+      {% endif %}
+      {% endif %}
+      {% endif %}
       <form method="post" action="/admin/staff-invites/{{ invite.id }}/revoke?lang={{ lang }}">
         <input type="hidden" name="_csrf" value="{{ csrf }}">
         <label for="revoke-reason-{{ invite.id }}">{{ self.tr("staff-invite-reason") }}</label>
