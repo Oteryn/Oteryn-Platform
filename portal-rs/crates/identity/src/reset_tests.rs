@@ -865,6 +865,17 @@ async fn forgot_password_preserves_live_backup_reissue_grant()
 -> Result<(), Box<dyn std::error::Error>> {
     let db = open().await?.ok_or("PostgreSQL required")?;
     let id = account(&db.pool).await?;
+    let current = "current test password";
+    sqlx::query("UPDATE accounts SET password_hash=$2 WHERE id=$1")
+        .bind(id)
+        .bind(password::hash(current)?)
+        .execute(&db.pool)
+        .await?;
+    let mut keys = recovery_key::RecoveryKeys::new(db.pool.clone());
+    keys.enabled.0 = true;
+    let saved = keys.generate(id, current).await?;
+    keys.confirm(id, current, &saved).await?;
+    let replacement = keys.generate(id, current).await?;
     let backup = "backup@example.test";
     let browser = b"owner browser";
     sqlx::query("INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,$2,clock_timestamp())")
@@ -895,6 +906,17 @@ async fn forgot_password_preserves_live_backup_reissue_grant()
         browser,
     )
     .await?;
+    let stored: String = sqlx::query_scalar(
+        "SELECT key_hash FROM account_recovery_keys WHERE account_id=$1 AND confirmed_at IS NOT NULL",
+    ).bind(id).fetch_one(&db.pool).await?;
+    assert!(password::verify(
+        &recovery_key::normalize(&grant.recovery_key),
+        &stored
+    ));
+    assert!(matches!(
+        keys.confirm(id, current, &replacement).await,
+        Err(recovery_key::Error::Rejected)
+    ));
     assert!(matches!(
         confirm_key_reissue(
             &db.pool,

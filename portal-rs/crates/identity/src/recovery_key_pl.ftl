@@ -1,7 +1,7 @@
 title = Klucz odzyskiwania konta
 skip = Przejdź do treści
 hint = Podaj e-mail, klucz odzyskiwania i nowe hasło. Klucza można użyć tylko raz.
-manage-hint = Wygenerowanie nowego klucza zastępuje poprzedni. Wpisz nowy klucz ponownie, aby go aktywować.
+manage-hint = Obecny klucz pozostaje aktywny do czasu potwierdzenia nowego. Wpisz nowy klucz ponownie w ciągu godziny, aby go aktywować.
 save = Zapisz klucz w bezpiecznym miejscu. Jest widoczny tylko raz. Wpisz go poniżej ponownie, aby go aktywować.
 confirmed = Klucz odzyskiwania jest aktywny.
 invalid = Sprawdź e-mail, klucz i hasło. Hasła muszą być identyczne i zawierać co najmniej 10 znaków.

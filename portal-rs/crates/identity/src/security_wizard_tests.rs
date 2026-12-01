@@ -282,7 +282,8 @@ async fn audit02_production_facts_report_four_and_revocations()
     let Some(db) = database::Database::open().await? else {
         return Ok(());
     };
-    let id:uuid::Uuid=sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES('wizard-audit@example.test','unused','active','en',now()) RETURNING id").fetch_one(&db.pool).await?;
+    let current = "current wizard password";
+    let id:uuid::Uuid=sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES('wizard-audit@example.test',$1,'active','en',now()) RETURNING id").bind(crate::password::hash(current)?).fetch_one(&db.pool).await?;
     sqlx::query(
         "INSERT INTO account_recovery_keys(account_id,key_hash,confirmed_at) VALUES($1,$2,now())",
     )
@@ -292,6 +293,9 @@ async fn audit02_production_facts_report_four_and_revocations()
     .await?;
     sqlx::query("INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES($1,decode('ab','hex'),true)").bind(id).execute(&db.pool).await?;
     sqlx::query("INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,'backup-wizard@example.test',now())").bind(id).execute(&db.pool).await?;
+    let mut keys = crate::recovery_key::RecoveryKeys::new(db.pool.clone());
+    keys.enabled.0 = true;
+    let pending = keys.generate(id, current).await?;
     let app = production(db.pool.clone(), true).layer(Extension(Viewer(id)));
     let response = app
         .clone()
@@ -337,6 +341,10 @@ async fn audit02_production_facts_report_four_and_revocations()
     let loaded = facts.load(id).await?;
     assert_eq!(loaded.mfa, Evidence::Missing);
     assert_eq!(loaded.recovery_key, Evidence::Missing);
+    assert!(matches!(
+        keys.confirm(id, current, &pending).await,
+        Err(crate::recovery_key::Error::Rejected)
+    ));
     assert_eq!(loaded.backup_email, Evidence::Missing);
     db.close().await
 }

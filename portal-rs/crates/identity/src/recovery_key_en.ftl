@@ -1,7 +1,7 @@
 title = Account recovery key
 skip = Skip to content
 hint = Enter your email, recovery key and a new password. The key can only be used once.
-manage-hint = Generating a new key replaces the previous key. Re-enter the new key to activate it.
+manage-hint = Your current key remains active until you confirm a new one. Re-enter the new key within one hour to activate it.
 save = Save this key in a safe place. It is shown only once. Re-enter it below to activate it.
 confirmed = Your recovery key is active.
 invalid = Check your email, key and password. Passwords must match and contain at least 10 characters.

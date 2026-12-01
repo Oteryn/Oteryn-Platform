@@ -152,10 +152,19 @@ async fn disabled_by_default() -> Result {
         Err(Error::Disabled)
     ));
     let app = oteryn_web::router(oteryn_web::AppState { db: keys.pool }, "static");
-    let response = app
-        .oneshot(Request::get("/en/recovery-key").body(Body::empty())?)
-        .await?;
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    for locale in ["en", "pl"] {
+        for path in [
+            "recovery-key",
+            "account/recovery-key",
+            "account/recovery-key/confirm",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(Request::get(format!("/{locale}/{path}")).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+    }
     Ok(())
 }
 #[tokio::test]
@@ -614,6 +623,7 @@ async fn postgres_browser_generate_confirm_and_revoke() -> Result {
     assert_eq!(response.status(), StatusCode::OK);
     let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
     assert!(!html.contains(raw));
+    let pending = browser_candidate(&db, &cookie, "en").await?;
     let response = db
         .app()
         .oneshot(post("/en/account/recovery-key/revoke", &cookie, &form)?)
@@ -623,8 +633,264 @@ async fn postgres_browser_generate_confirm_and_revoke() -> Result {
         response.headers()[header::LOCATION],
         "/en/account/recovery-key"
     );
+    assert_eq!(
+        browser_confirm(&db, &cookie, "en", &pending).await?,
+        StatusCode::FOUND
+    );
     assert!(matches!(
         db.keys().recover("owner@example.test", raw, NEW, NEW).await,
+        Err(Error::Rejected)
+    ));
+    db.close().await
+}
+
+async fn browser_candidate(db: &Database, cookie: &str, locale: &str) -> Result<String> {
+    let form = serde_urlencoded::to_string([
+        ("_csrf", "b".repeat(64)),
+        ("current_password", CURRENT.to_owned()),
+    ])?;
+    let response = db
+        .app()
+        .oneshot(post(
+            &format!("/{locale}/account/recovery-key"),
+            cookie,
+            &form,
+        )?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::PRAGMA], "no-cache");
+    let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+    assert!(html.contains(&format!(
+        "action=\"/{locale}/account/recovery-key/confirm\""
+    )));
+    Ok(html
+        .split("<p class=\"op-code\">")
+        .nth(1)
+        .and_then(|s| s.split("</p>").next())
+        .ok_or("generated key missing")?
+        .to_owned())
+}
+
+async fn browser_confirm(
+    db: &Database,
+    cookie: &str,
+    locale: &str,
+    key: &str,
+) -> Result<StatusCode> {
+    let form = serde_urlencoded::to_string([
+        ("_csrf", "b".repeat(64)),
+        ("current_password", CURRENT.to_owned()),
+        ("recovery_key", key.to_owned()),
+    ])?;
+    Ok(db
+        .app()
+        .oneshot(post(
+            &format!("/{locale}/account/recovery-key/confirm"),
+            cookie,
+            &form,
+        )?)
+        .await?
+        .status())
+}
+
+async fn browser_recovers(db: &Database, cookie: &str, locale: &str, key: &str) -> Result<bool> {
+    let form = serde_urlencoded::to_string([
+        ("_csrf", "b".repeat(64)),
+        ("email", "owner@example.test".into()),
+        ("recovery_key", key.into()),
+        ("password", NEW.into()),
+        ("password_confirmation", NEW.into()),
+    ])?;
+    let response = db
+        .app()
+        .oneshot(post(&format!("/{locale}/recovery-key"), cookie, &form)?)
+        .await?;
+    if response.status() == StatusCode::OK {
+        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        let completion = match locale {
+            "pl" => "Twoje nowe hasło jest aktywne.",
+            _ => "Your new password is active.",
+        };
+        assert!(html.contains(completion));
+        return Ok(true);
+    }
+    assert_eq!(response.status(), StatusCode::FOUND);
+    let destination = response.headers()[header::LOCATION].to_str()?;
+    if destination == format!("/{locale}/login") {
+        return Ok(true);
+    }
+    assert_eq!(destination, format!("/{locale}/recovery-key"));
+    Ok(false)
+}
+
+#[tokio::test]
+async fn postgres_browser_abandoned_replacement_preserves_saved_key() -> Result {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let id = db.account().await?;
+    // A confirmed row in the pre-migration format.
+    let saved = "OTERYN-00000000-11111111-22222222-33333333-44444444";
+    sqlx::query(
+        "INSERT INTO account_recovery_keys(account_id,key_hash,confirmed_at) VALUES($1,$2,now())",
+    )
+    .bind(id)
+    .bind(password::hash(&normalize(saved))?)
+    .execute(&db.pool)
+    .await?;
+    let cookie = db.session(Some(id)).await?;
+    let abandoned = browser_candidate(&db, &cookie, "pl").await?;
+    assert!(!browser_recovers(&db, &cookie, "pl", &abandoned).await?);
+    assert!(
+        browser_recovers(&db, &cookie, "pl", saved).await?,
+        "starting replacement must leave the saved key usable"
+    );
+    let (hash, used): (String, bool) = sqlx::query_as(
+        "SELECT a.password_hash, k.used_at IS NOT NULL
+         FROM accounts a JOIN account_recovery_keys k ON k.account_id=a.id WHERE a.id=$1",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(password::verify(NEW, &hash));
+    assert!(used);
+    assert!(matches!(
+        db.keys().confirm(id, NEW, &abandoned).await,
+        Err(Error::Rejected)
+    ));
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_browser_replacement_tabs_promote_only_acknowledged_key() -> Result {
+    let mut db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let id = db.account().await?;
+    let saved = db.key(id).await?;
+    let cookie = db.session(Some(id)).await?;
+    let first = browser_candidate(&db, &cookie, "en").await?;
+    let retry = browser_candidate(&db, &cookie, "pl").await?;
+    assert_ne!(first, retry);
+
+    // Discard the original pool. A newly started router can acknowledge the
+    // existing candidate using only PostgreSQL and the browser session.
+    let options = db.pool.connect_options();
+    db.pool.close().await;
+    db.pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_with(
+            options
+                .as_ref()
+                .clone()
+                .options([("search_path", &db.schema)]),
+        )
+        .await?;
+
+    sqlx::query(
+        "UPDATE web_sessions SET sudo_until=now()+interval '5 minutes' WHERE account_id=$1",
+    )
+    .bind(id)
+    .execute(&db.pool)
+    .await?;
+    let snapshot = crate::export::download(
+        &db.pool,
+        &crate::export::ExportConfig { enabled: true },
+        cookie
+            .strip_prefix("__Host-oteryn_session=")
+            .ok_or("missing session token")?,
+    )
+    .await
+    .map_err(|status| status.to_string())?;
+    let rows = snapshot["account_recovery_keys"]
+        .as_array()
+        .ok_or("missing export rows")?;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0]["confirmed_at"].is_string());
+    assert!(rows[0].get("key_hash").is_none());
+    assert!(snapshot.get("account_recovery_key_candidates").is_none());
+
+    assert_eq!(
+        browser_confirm(&db, &cookie, "en", "wrong").await?,
+        StatusCode::FOUND
+    );
+    assert_eq!(
+        browser_confirm(&db, &cookie, "en", &first).await?,
+        StatusCode::OK
+    );
+    assert_eq!(
+        browser_confirm(&db, &cookie, "pl", &retry).await?,
+        StatusCode::FOUND
+    );
+    assert!(matches!(
+        db.keys().confirm(id, CURRENT, &first).await,
+        Err(Error::Rejected)
+    ));
+    assert!(!browser_recovers(&db, &cookie, "en", &saved).await?);
+    assert!(!browser_recovers(&db, &cookie, "pl", &retry).await?);
+    assert!(browser_recovers(&db, &cookie, "en", &first).await?);
+    let events: Vec<String> = sqlx::query_scalar(
+        "SELECT kind FROM account_recovery_key_events WHERE account_id=$1 ORDER BY id",
+    )
+    .bind(id)
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(
+        events,
+        [
+            "generated",
+            "confirmed",
+            "generated",
+            "generated",
+            "confirmed",
+            "used"
+        ]
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_expired_replacement_can_be_retried() -> Result {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let id = db.account().await?;
+    db.key(id).await?;
+    let cookie = db.session(Some(id)).await?;
+    let expired = browser_candidate(&db, &cookie, "en").await?;
+    sqlx::query("UPDATE account_recovery_key_candidates SET expires_at=clock_timestamp() WHERE account_id=$1")
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(
+        browser_confirm(&db, &cookie, "en", &expired).await?,
+        StatusCode::FOUND
+    );
+    let retry = browser_candidate(&db, &cookie, "en").await?;
+    assert_eq!(
+        browser_confirm(&db, &cookie, "en", &retry).await?,
+        StatusCode::OK
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_mfa_uses_saved_key_during_replacement() -> Result {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let id = db.account().await?;
+    sqlx::query("UPDATE accounts SET login_mfa_required=true WHERE id=$1")
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
+    let key = db.key(id).await?;
+    let pending = db.keys().generate(id, CURRENT).await?;
+    let mfa = crate::mfa::Mfa::new(db.pool.clone(), [7; 32]);
+    let email = "owner@example.test";
+    assert!(!mfa.disable_with_recovery_key(email, &pending).await?);
+    assert!(mfa.disable_with_recovery_key(email, &key).await?);
+    let state: (bool, bool) = sqlx::query_as(
+        "SELECT a.login_mfa_required, k.used_at IS NOT NULL
+         FROM accounts a JOIN account_recovery_keys k ON k.account_id=a.id WHERE a.id=$1",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(state, (false, true));
+    assert!(matches!(
+        db.keys().confirm(id, CURRENT, &pending).await,
         Err(Error::Rejected)
     ));
     db.close().await

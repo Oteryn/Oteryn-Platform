@@ -357,6 +357,10 @@ async fn postgres_integrated_recovery_proof_confirm_revert_and_refusals() -> Tes
     keys.enabled = crate::recovery_key::Enabled(true);
     let key = keys.generate(account, "test-password").await?;
     keys.confirm(account, "test-password", &key).await?;
+    let replacement = keys.generate(account, "test-password").await?;
+    let mut request = input(true, false);
+    request.proof = replacement.clone();
+    assert_eq!(service.request(account, request).await?, Outcome::Refused);
     let mut request = input(true, false);
     request.proof = key.clone();
     request.current_password = "wrong password".into();
@@ -390,7 +394,8 @@ async fn postgres_integrated_recovery_proof_confirm_revert_and_refusals() -> Tes
             AND (SELECT revoked_at IS NULL FROM oauth_token_families WHERE account_id=$1)
             AND (SELECT revoked_at IS NULL FROM device_sessions WHERE account_id=$1)
             AND EXISTS(SELECT 1 FROM web_sessions WHERE account_id=$1)
-            AND NOT EXISTS(SELECT 1 FROM account_email_changes WHERE account_id=$1)",
+            AND NOT EXISTS(SELECT 1 FROM account_email_changes WHERE account_id=$1)
+            AND EXISTS(SELECT 1 FROM account_recovery_key_candidates WHERE account_id=$1)",
     )
     .bind(account)
     .fetch_one(&db.pool)
@@ -416,6 +421,10 @@ async fn postgres_integrated_recovery_proof_confirm_revert_and_refusals() -> Tes
         revoked,
         "consumption must revoke authorizations before address confirmation"
     );
+    assert!(matches!(
+        keys.confirm(account, "test-password", &replacement).await,
+        Err(crate::recovery_key::Error::Rejected)
+    ));
     let mut replay = input(true, false);
     replay.proof = key;
     assert_eq!(service.request(account, replay).await?, Outcome::Refused);
