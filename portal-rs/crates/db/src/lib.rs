@@ -12,6 +12,9 @@ use tokio::time::Instant;
 /// Embedded migrations from `portal-rs/migrations`.
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
 
+const DISPLAY_NAME_SYNC: i64 = 20261207100160;
+const DISPLAY_NAME_RECONCILIATION: i64 = 20261208100390;
+
 /// Creates a lazily connecting pool, so the web process starts without a reachable database.
 pub fn lazy_pool(database_url: &str) -> Result<PgPool, sqlx::Error> {
     let options: PgConnectOptions = database_url.parse()?;
@@ -223,6 +226,25 @@ pub async fn migrate(pool: &PgPool) -> Result<(), MigrateError> {
             }
             None => {}
         }
+    }
+    if !applied
+        .iter()
+        .any(|migration| migration.version == DISPLAY_NAME_SYNC)
+    {
+        // The original backfill consumes the legacy values. Reconcile before it
+        // runs, and commit both receipts and the mirror trigger together.
+        migrator
+            .run_direct(Some(DISPLAY_NAME_SYNC - 1), connection, false)
+            .await?;
+        let mut tx = connection.begin().await?;
+        for version in [DISPLAY_NAME_RECONCILIATION, DISPLAY_NAME_SYNC] {
+            let migration = migrator
+                .iter()
+                .find(|migration| migration.version == version)
+                .ok_or(MigrateError::VersionMissing(version))?;
+            tx.apply(&migrator.table_name, migration).await?;
+        }
+        tx.commit().await?;
     }
     migrator.run_direct(None, connection, false).await?;
     connection.unlock().await?;

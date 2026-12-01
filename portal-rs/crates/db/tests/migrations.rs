@@ -369,6 +369,112 @@ async fn display_name_upgrade_preserves_edits_and_erases_closed_accounts() -> Te
     drop_migration_database(root, pool, database).await
 }
 
+#[tokio::test]
+async fn display_name_sync_preserves_preupgrade_rollback_edits() -> TestResult {
+    let (root, pool, database) = create_migration_database().await?;
+    let result = async {
+        MIGRATOR.run_to(20261202102900, &pool).await?;
+        sqlx::query(
+            "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at,display_name)
+             VALUES ('owner@example.test','fixture','active','pl',now(),'Old name'),
+                    ('clear@example.test','fixture','active','en',now(),'Old name'),
+                    ('staff@example.test','fixture','active','en',now(),'Old name'),
+                    ('untouched@example.test','fixture','active','en',now(),'Canonical only'),
+                    ('closed@example.test','fixture','closed','en',NULL,'Closed residue')",
+        )
+        .execute(&pool)
+        .await?;
+
+        // The historical owner POST writes the legacy column and audit row in one transaction.
+        for (email, name, had_name) in [
+            ("owner@example.test", "New name", false),
+            ("clear@example.test", "Temporary name", false),
+            ("clear@example.test", "", true),
+            ("staff@example.test", "Earlier owner edit", false),
+        ] {
+            let mut tx = pool.begin().await?;
+            let id: sqlx::types::Uuid = sqlx::query_scalar(
+                "UPDATE accounts SET profile_display_name=$2,updated_at=clock_timestamp()
+                 WHERE email=$1 RETURNING id",
+            )
+            .bind(email)
+            .bind(name)
+            .fetch_one(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+                 VALUES ($1,'account.profile.updated',$1::uuid::text,
+                         jsonb_build_object('has_display_name',$2::boolean),
+                         jsonb_build_object('has_display_name',$3::boolean),uuidv7())",
+            )
+            .bind(id)
+            .bind(had_name)
+            .bind(!name.is_empty())
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+        }
+        sqlx::query(
+            "WITH edited AS (
+                 UPDATE accounts SET display_name='Later staff edit' WHERE email='staff@example.test'
+                 RETURNING id
+             )
+             INSERT INTO audit_log(action,target,before,after,request_id)
+             SELECT 'players.account.edited',id::text,'{}','{\"field\":\"display-name\"}',uuidv7()
+             FROM edited",
+        )
+        .execute(&pool)
+        .await?;
+
+        // Fail the mirror DDL after reconciliation. A retry must see the same
+        // divergent input and be able to apply both migrations.
+        sqlx::query(
+            "ALTER TABLE accounts RENAME CONSTRAINT accounts_profile_display_name_check
+             TO rollback_test_profile_display_name_check",
+        )
+        .execute(&pool)
+        .await?;
+        assert!(matches!(
+            migrate(&pool).await,
+            Err(sqlx::migrate::MigrateError::ExecuteMigration(_, 20261207100160))
+        ));
+        let owner: (String, String) = sqlx::query_as(
+            "SELECT display_name,profile_display_name FROM accounts WHERE email='owner@example.test'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(owner, ("Old name".to_owned(), "New name".to_owned()));
+        assert!(!sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version IN (20261207100160, 20261208100390))",
+        )
+        .fetch_one(&pool)
+        .await?);
+        sqlx::query(
+            "ALTER TABLE accounts RENAME CONSTRAINT rollback_test_profile_display_name_check
+             TO accounts_profile_display_name_check",
+        )
+        .execute(&pool)
+        .await?;
+
+        let expected = ["", "", "New name", "Later staff edit", "Canonical only"]
+            .map(|name| (name.to_owned(), name.to_owned()));
+        for _ in 0..2 {
+            let reopened = PgPoolOptions::new().connect_lazy_with((*pool.connect_options()).clone());
+            migrate(&reopened).await?;
+            let names: Vec<(String, String)> = sqlx::query_as(
+                "SELECT display_name,profile_display_name FROM accounts ORDER BY email",
+            )
+            .fetch_all(&reopened)
+            .await?;
+            assert_eq!(names, expected);
+            reopened.close().await;
+        }
+        Ok(())
+    }
+    .await;
+    result.and(drop_migration_database(root, pool, database).await)
+}
+
 async fn migrate_with_reversals(pool: &PgPool) -> TestResult {
     MIGRATOR.run_to(20261129190000, pool).await?;
 
