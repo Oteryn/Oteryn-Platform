@@ -3013,6 +3013,168 @@ async fn postgres_settled_refund_recovers_after_final_lease_expires() -> TestRes
 }
 
 #[tokio::test]
+async fn postgres_locally_settled_refunds_clear_pending_and_early_leases() -> TestResult {
+    use oteryn_db::outbox::{self, Cleanup};
+
+    #[derive(Default)]
+    struct LocalOnly(AtomicBool);
+    impl Transport for LocalOnly {
+        fn send(&self, _request: Request<String>) -> Reply<'_> {
+            self.0.store(true, Ordering::Relaxed);
+            Box::pin(async { Err(Error::Unavailable) })
+        }
+    }
+
+    for (claimed, disabled) in [(false, true), (true, true), (false, false), (true, false)] {
+        let (h, mut provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+        let order = h.new_order().await?;
+        let timestamp = webhook::now()?;
+        h.start(&order).await?;
+        bind_qualified_order(&h, &order, true).await?;
+        h.deliver(
+            &charge_capture(
+                &order,
+                "local_settlement_capture",
+                timestamp,
+                authenticated_card(),
+            ),
+            StatusCode::OK,
+        )
+        .await?;
+        let booking = h
+            .coins
+            .refund_order(h.payer, order.order_id, Uuid::now_v7(), 40)
+            .await?;
+        let mut notice =
+            partial_reversal(&order, "local_settlement_reversal", false, timestamp, true);
+        notice["data"]["object"]["amount_refunded"] = json!(499);
+        let (state, attempts, order_state, balance) = if claimed {
+            let jobs = outbox::claim(&h.pool, 5, 60).await?;
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].attempts, 1);
+            let dispatch = crate::refund_policy::Dispatch::for_checkout(
+                h.pool.clone(),
+                provider.environment.clone(),
+                Some(provider.clone()),
+            );
+            dispatch.deliver(&jobs[0]).await?;
+            // Leave the claim unacknowledged after the payout transaction commits.
+            ("running", 1, OrderState::Paid, 60)
+        } else {
+            assert_eq!(
+                h.deliver(&notice, StatusCode::OK).await?["outcome"],
+                "applied"
+            );
+            ("pending", 0, OrderState::Refunded, 0)
+        };
+        let restarted = h
+            .pool
+            .options()
+            .clone()
+            .connect_with((*h.pool.connect_options()).clone())
+            .await?;
+        provider.pool = restarted.clone();
+        let local_only = Arc::new(LocalOnly::default());
+        provider.transport = local_only.clone();
+        let recovery = crate::refund_policy::Dispatch::for_checkout(
+            restarted.clone(),
+            provider.environment.clone(),
+            Some(provider),
+        );
+        let status = async || -> TestResult<(String, i32, i32, bool)> {
+            Ok(sqlx::query_as(
+                "SELECT state,attempts,max_attempts,leased_until IS NULL AND last_error IS NULL
+                 FROM outbox WHERE kind=$1 AND idempotency_key=$2",
+            )
+            .bind(crate::refund_policy::JOB_KIND)
+            .bind(order.order_id.to_string())
+            .fetch_one(&restarted)
+            .await?)
+        };
+        let original = (state.into(), attempts, 10, !claimed);
+        assert_eq!(status().await?, original);
+        let excluded = if disabled {
+            vec![crate::refund_policy::JOB_KIND.into()]
+        } else {
+            vec![]
+        };
+        let claim = || {
+            outbox::claim_excluding_with_deadline(
+                &restarted,
+                5,
+                60,
+                std::time::Duration::from_secs(30),
+                &excluded,
+            )
+        };
+        if claimed {
+            recovery.clean().await?;
+            assert_eq!(
+                status().await?,
+                original,
+                "cleanup must leave live leases alone"
+            );
+            sqlx::query("UPDATE outbox SET leased_until=now()-interval '1 second' WHERE kind=$1")
+                .bind(crate::refund_policy::JOB_KIND)
+                .execute(&h.pool)
+                .await?;
+        }
+        if disabled {
+            assert!(claim().await?.is_empty());
+            assert_eq!(status().await?, original);
+        }
+
+        // A real disposition cannot authorize acknowledgement of a mismatched payload.
+        sqlx::query("UPDATE outbox SET payload=jsonb_set(payload,'{coins}','41') WHERE kind=$1")
+            .bind(crate::refund_policy::JOB_KIND)
+            .execute(&h.pool)
+            .await?;
+        let refused = recovery.clean().await;
+        assert_eq!(status().await?, original);
+        recovery.clean().await?;
+        assert_eq!(
+            status().await?,
+            original,
+            "invalid rows keep the cleanup backoff"
+        );
+        sqlx::query("UPDATE outbox SET payload=$2,run_after=clock_timestamp() WHERE kind=$1")
+            .bind(crate::refund_policy::JOB_KIND)
+            .bind(serde_json::to_value(&booking)?)
+            .execute(&h.pool)
+            .await?;
+        recovery.clean().await?;
+        let done = ("done".into(), attempts, 10, true);
+        assert_eq!(
+            status().await?,
+            done,
+            "claimed={claimed}, disabled={disabled}"
+        );
+        assert_eq!(refused, Err(Error::InvalidInput.to_string()));
+        if !claimed {
+            assert_eq!(h.deliver(&notice, StatusCode::OK).await?["replay"], true);
+        }
+        assert!(claim().await?.is_empty());
+        recovery.clean().await?;
+        assert_eq!(status().await?, done);
+        assert_eq!(
+            outbox::counts(&restarted).await?,
+            outbox::Counts {
+                done: 1,
+                ..Default::default()
+            }
+        );
+        assert!(
+            !local_only.0.load(Ordering::Relaxed),
+            "local refund acknowledgement contacted Stripe"
+        );
+        h.assert_state(&order, order_state, balance).await?;
+        restarted.close().await;
+        h.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn postgres_refund_readback_applies_independent_loss_with_tagged_payout() -> TestResult {
     use oteryn_db::outbox::Cleanup;
 

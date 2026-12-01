@@ -669,7 +669,7 @@ pub(crate) async fn resolve_reversal_refund_in(
 impl outbox::Cleanup for Dispatch {
     fn clean(&self) -> outbox::CleanupFuture<'_> {
         Box::pin(async {
-            self.recover_exhausted()
+            self.recover_refund_job()
                 .await
                 .map_err(|error| error.to_string())
         })
@@ -677,20 +677,20 @@ impl outbox::Cleanup for Dispatch {
 }
 
 impl Dispatch {
-    async fn recover_exhausted(&self) -> Result<(), Error> {
+    async fn recover_refund_job(&self) -> Result<(), Error> {
         let Some(stripe) = &self.stripe else {
             return Ok(());
         };
-        // The worker leaves disabled refund leases alone. Recover expired final
-        // leases with an existing disposition, and allow readback for dead jobs.
+        // A local disposition lets cleanup acknowledge pending jobs and expired
+        // leases without claiming an attempt. Only dead jobs can use readback.
         let job: Option<(Uuid, String, bool)> = sqlx::query_as(
             "WITH due AS (
                  SELECT j.id FROM outbox j
                  JOIN coin_purchase_orders o ON o.id::text=j.idempotency_key
                  JOIN stripe_capture_evidence c ON c.order_id=o.id
                  WHERE j.kind=$1 AND j.run_after<=clock_timestamp()
-                   AND (j.state='dead' OR (j.state='running' AND j.attempts>=j.max_attempts
-                                           AND j.leased_until<=statement_timestamp()))
+                   AND (j.state IN ('pending','dead')
+                        OR (j.state='running' AND j.leased_until<=statement_timestamp()))
                    AND o.environment=$2 AND c.environment=$2 AND c.merchant=$3
                    AND (
                        (j.state='dead' AND EXISTS (
@@ -743,8 +743,8 @@ impl Dispatch {
         }
         sqlx::query(
             "UPDATE outbox SET state='done',leased_until=NULL,last_error=NULL,updated_at=now()
-             WHERE id=$1 AND (state='dead' OR (state='running' AND attempts>=max_attempts
-                                              AND leased_until<=statement_timestamp()))",
+             WHERE id=$1 AND (state IN ('pending','dead')
+                              OR (state='running' AND leased_until<=statement_timestamp()))",
         )
         .bind(job)
         .execute(&self.pool)
