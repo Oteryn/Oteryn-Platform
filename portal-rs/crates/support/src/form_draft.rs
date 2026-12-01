@@ -1,13 +1,13 @@
 use oteryn_web::session::BrowserSession;
 use serde::Serialize;
-use sqlx::PgPool;
+use sqlx::PgExecutor;
 use uuid::Uuid;
 
 /// Store a validated, domain-bounded support form in its existing session
 /// slot. Individual support forms can exceed the generic session setter's
 /// JSON size limit, especially with Unicode or JSON-escaped characters.
-pub(crate) async fn save(
-    pool: &PgPool,
+pub(crate) async fn save<'e>(
+    db: impl PgExecutor<'e>,
     session: &BrowserSession,
     account: Uuid,
     key: &str,
@@ -22,7 +22,7 @@ pub(crate) async fn save(
     .bind(account)
     .bind(key)
     .bind(sqlx::types::Json(draft))
-    .execute(pool)
+    .execute(db)
     .await?;
     if updated.rows_affected() != 1 {
         return Err(sqlx::Error::RowNotFound);

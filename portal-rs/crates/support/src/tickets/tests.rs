@@ -469,7 +469,8 @@ async fn postgres_replies_status_ownership_and_internal_privacy() -> TestResult 
                 body: "composed before resolution",
                 internal: false
             },
-            None
+            None,
+            None,
         )
         .await,
         Err(Error::StateConflict)
@@ -1988,7 +1989,7 @@ async fn postgres_screenshot_transaction() -> TestResult {
     let result = crate::attachments::store(
         &tickets,
         actor,
-        Some((context, &auth)),
+        Some(crate::attachments::UploadAuthority::Staff(context, &auth)),
         ticket.id,
         Uuid::now_v7(),
         image,
@@ -2009,3 +2010,5 @@ async fn postgres_screenshot_transaction() -> TestResult {
     assert_eq!(entries, 0);
     db.finish().await
 }
+
+mod owner_session;

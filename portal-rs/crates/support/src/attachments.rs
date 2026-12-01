@@ -250,10 +250,16 @@ fn check_capacity(status: &str, count: usize) -> Result<(), AttachmentError> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum UploadAuthority<'a> {
+    Owner(&'a BrowserSession),
+    Staff(CheckContext, &'a MutationAuthorization),
+}
+
 pub(super) async fn store(
     tickets: &Tickets,
     actor: Uuid,
-    staff: Option<(CheckContext, &MutationAuthorization)>,
+    authority: Option<UploadAuthority<'_>>,
     target: impl Into<Target>,
     request_key: Uuid,
     image: ProcessedImage,
@@ -261,7 +267,7 @@ pub(super) async fn store(
     tickets.enabled()?;
     let Target { ticket, message } = target.into();
     let mut tx = tickets.pool.begin().await?;
-    let status = if let Some((context, auth)) = staff {
+    let status = if let Some(UploadAuthority::Staff(context, auth)) = authority {
         if context.account != actor {
             return Err(Error::Denied.into());
         }
@@ -306,6 +312,9 @@ pub(super) async fn store(
         if !matches {
             return Err(Error::RequestKeyConflict.into());
         }
+        if let Some(UploadAuthority::Owner(session)) = authority {
+            super::tickets::require_owner_commit(&mut tx, session, actor).await?;
+        }
         tx.commit().await?;
         return Ok(id);
     }
@@ -344,7 +353,7 @@ pub(super) async fn store(
     .bind(image.content)
     .fetch_one(&mut *tx)
     .await?;
-    if let Some((context, auth)) = staff {
+    if let Some(UploadAuthority::Staff(context, auth)) = authority {
         audit::append(
             &mut tx,
             audit::Entry {
@@ -363,6 +372,8 @@ pub(super) async fn store(
         auth.check_in(&mut tx, context, Permission::ManageSupportTickets)
             .await
             .map_err(ticket_authority_error)?;
+    } else if let Some(UploadAuthority::Owner(session)) = authority {
+        super::tickets::require_owner_commit(&mut tx, session, actor).await?;
     }
     tx.commit().await?;
     Ok(id)
@@ -390,10 +401,10 @@ pub(super) async fn upload(
         Ok(value) => value,
         Err(status) => return status.into_response(),
     };
-    let staff_auth = match (staff, auth.as_ref()) {
-        (Some(context), Some(auth)) => Some((context, &auth.0)),
+    let authority = match (staff, auth.as_ref()) {
+        (Some(context), Some(auth)) => UploadAuthority::Staff(context, &auth.0),
         (Some(_), None) => return StatusCode::FORBIDDEN.into_response(),
-        (None, _) => None,
+        (None, _) => UploadAuthority::Owner(&session),
     };
     if let Err(error) = limited(&tickets, NamedPolicy::SupportTicketReply, actor, peer).await {
         return limiter_response(error, &lang);
@@ -429,7 +440,7 @@ pub(super) async fn upload(
     match store(
         &tickets,
         actor,
-        staff_auth,
+        Some(authority),
         Target {
             ticket,
             message: upload.message_id,

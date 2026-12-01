@@ -1,6 +1,7 @@
 //! Owner-scoped history for confirmed Platform sanctions.
 use super::{Action, Appeals, Error, Status};
 use crate::sanctions::valid_id;
+use oteryn_web::session::BrowserSession;
 use sqlx::{PgConnection, PgPool};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -107,6 +108,7 @@ pub(super) async fn change(
     id: Uuid,
     expected: i64,
     action: PlayerAction<'_>,
+    session: Option<&BrowserSession>,
 ) -> Result<(), Error> {
     valid_id(id).map_err(|_| Error::Invalid)?;
     if expected < 1 {
@@ -145,28 +147,35 @@ pub(super) async fn change(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(Error::NotFound)?;
-    if matches!(action, PlayerAction::Acknowledge)
-        && (workflow_acknowledged || acknowledged_at.is_some())
+    let replay = matches!(action, PlayerAction::Acknowledge)
+        && (workflow_acknowledged || acknowledged_at.is_some());
+    if !replay {
+        if sanction_version.checked_add(workflow_version - 1) != Some(expected) {
+            return Err(Error::Conflict);
+        }
+        Appeals { enabled: true }
+            .change(
+                &mut tx,
+                owner,
+                id,
+                workflow_version,
+                match action {
+                    PlayerAction::Acknowledge => Action::Acknowledge,
+                    PlayerAction::Appeal(message) => Action::Submit(message),
+                },
+            )
+            .await?;
+    }
+    if let Some(session) = session
+        && !crate::owner_session::authorize_commit(&mut tx, session, owner).await?
     {
+        return Err(Error::SessionRevoked);
+    }
+    if replay {
         tx.rollback().await?;
-        return Ok(());
+    } else {
+        tx.commit().await?;
     }
-    if sanction_version.checked_add(workflow_version - 1) != Some(expected) {
-        return Err(Error::Conflict);
-    }
-    Appeals { enabled: true }
-        .change(
-            &mut tx,
-            owner,
-            id,
-            workflow_version,
-            match action {
-                PlayerAction::Acknowledge => Action::Acknowledge,
-                PlayerAction::Appeal(message) => Action::Submit(message),
-            },
-        )
-        .await?;
-    tx.commit().await?;
     Ok(())
 }
 

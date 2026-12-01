@@ -559,7 +559,13 @@ async fn mark_read(
         Err(rejection) => return rejection.into_response(),
     };
     match t
-        .load_page(owner, false, id, form.after, Acknowledge::Reply(form.reply))
+        .load_page(
+            owner,
+            false,
+            id,
+            form.after,
+            Acknowledge::Reply(form.reply, &session),
+        )
         .await
     {
         Ok(_) => redirect(&language, false, id),
@@ -666,48 +672,72 @@ async fn create(
     if let Err(e) = limited(&t, NamedPolicy::SupportTicketCreate, account, peer).await {
         return limiter_response(e, &language);
     }
-    match t
-        .create(
+    match create_from_browser(&t, &session, account, form).await {
+        Ok(Some(ticket)) => redirect(&language, false, ticket.id),
+        Ok(None) => (
+            StatusCode::FOUND,
+            [(
+                header::LOCATION,
+                format!("/{language}/support/tickets/create"),
+            )],
+        )
+            .into_response(),
+        Err(e) => fail(e, &language),
+    }
+}
+
+async fn create_from_browser(
+    tickets: &Tickets,
+    session: &BrowserSession,
+    account: Uuid,
+    mut form: Create,
+) -> Result<Option<Ticket>> {
+    tickets.validate_create(form.request_key, &form.category, &form.subject, &form.body)?;
+    let mut tx = tickets.pool.begin().await?;
+    let result = tickets
+        .create_in(
+            &mut tx,
             account,
             form.request_key,
             &form.category,
             &form.subject,
             &form.body,
         )
-        .await
-    {
+        .await;
+    let ticket = match result {
         Ok(ticket) => {
-            if sqlx::query("UPDATE web_sessions SET data=data-'support.ticket.draft' WHERE id_hash=$1 AND data #>> '{support.ticket.draft,request_key}'=$2")
-                .bind(session.identity_hash().await).bind(form.request_key.to_string()).execute(&t.pool).await.is_err() {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            }
-            redirect(&language, false, ticket.id)
+            sqlx::query(
+                "UPDATE web_sessions SET data=data-'support.ticket.draft'
+                 WHERE id_hash=$1 AND account_id=$2
+                   AND data #>> '{support.ticket.draft,request_key}'=$3",
+            )
+            .bind(session.identity_hash().await)
+            .bind(account)
+            .bind(form.request_key.to_string())
+            .execute(&mut *tx)
+            .await?;
+            Some(ticket)
         }
         Err(error @ (Error::Conflict | Error::RequestKeyConflict)) => {
-            let mut form = form;
             if matches!(error, Error::RequestKeyConflict) {
-                // The edited draft is a new submission. Keep its text, but do
-                // not replay the key already bound to the original ticket.
+                // An edited draft must not replay the original ticket's key.
                 form.request_key = Uuid::now_v7();
             }
-            if crate::form_draft::save(&t.pool, &session, account, DRAFT_KEY, form)
+            crate::form_draft::save(&mut *tx, session, account, DRAFT_KEY, form)
                 .await
-                .is_err()
-            {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            }
-            (
-                StatusCode::FOUND,
-                [(
-                    header::LOCATION,
-                    format!("/{language}/support/tickets/create"),
-                )],
-            )
-                .into_response()
+                .map_err(|error| match error {
+                    sqlx::Error::RowNotFound => Error::Denied,
+                    _ => Error::Database(error),
+                })?;
+            None
         }
-        Err(e) => fail(e, &language),
-    }
+        Err(error) => return Err(error),
+    };
+    super::require_owner_commit(&mut tx, session, account).await?;
+    tx.commit().await?;
+    Ok(ticket)
 }
+
 #[derive(Deserialize)]
 struct Mutation {
     lock_version: i64,
@@ -812,7 +842,14 @@ async fn mutate(
         Change::Status(&form.status)
     };
     match t
-        .change_direct(account, staff, (id, form.lock_version), change, reason)
+        .change_direct(
+            account,
+            staff,
+            (id, form.lock_version),
+            change,
+            reason,
+            Some(&session),
+        )
         .await
     {
         Ok(_) => redirect(&language, staff.is_some(), id),

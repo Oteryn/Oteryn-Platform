@@ -1,6 +1,16 @@
 use super::*;
 use sqlx::postgres::PgPoolOptions;
 
+async fn change(
+    pool: &PgPool,
+    owner: Uuid,
+    id: Uuid,
+    expected: i64,
+    action: PlayerAction<'_>,
+) -> Result<(), Error> {
+    super::change(pool, owner, id, expected, action, None).await
+}
+
 #[tokio::test]
 async fn postgres_confirmed_sanction_history_and_player_actions()
 -> Result<(), Box<dyn std::error::Error>> {

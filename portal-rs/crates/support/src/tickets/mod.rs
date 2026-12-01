@@ -5,6 +5,7 @@ use oteryn_admin::{
     web::PortalIdentity,
 };
 use oteryn_notify::{EmailTemplate, Notifications};
+use oteryn_web::session::BrowserSession;
 use sqlx::{PgPool, Postgres, Transaction};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -88,10 +89,10 @@ fn can_reply(status: &str, staff: bool) -> bool {
         matches!(status, "open" | "waiting_user")
     }
 }
-enum Acknowledge {
+enum Acknowledge<'a> {
     Never,
     DisplayedPage,
-    Reply(Uuid),
+    Reply(Uuid, &'a BrowserSession),
 }
 
 impl Tickets {
@@ -129,14 +130,7 @@ impl Tickets {
         }
         Ok(())
     }
-    pub async fn create(
-        &self,
-        account: Uuid,
-        key: Uuid,
-        category: &str,
-        subject: &str,
-        body: &str,
-    ) -> Result<Ticket> {
+    fn validate_create(&self, key: Uuid, category: &str, subject: &str, body: &str) -> Result<()> {
         self.enabled()?;
         if key.is_nil()
             || !CATEGORIES.contains(&category)
@@ -145,21 +139,49 @@ impl Tickets {
         {
             return Err(Error::Invalid);
         }
+        Ok(())
+    }
+
+    pub async fn create(
+        &self,
+        account: Uuid,
+        key: Uuid,
+        category: &str,
+        subject: &str,
+        body: &str,
+    ) -> Result<Ticket> {
+        self.validate_create(key, category, subject, body)?;
         let mut tx = self.pool.begin().await?;
-        self.lock_account(&mut tx, account).await?;
+        let ticket = self
+            .create_in(&mut tx, account, key, category, subject, body)
+            .await?;
+        tx.commit().await?;
+        Ok(ticket)
+    }
+
+    async fn create_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        account: Uuid,
+        key: Uuid,
+        category: &str,
+        subject: &str,
+        body: &str,
+    ) -> Result<Ticket> {
+        self.lock_account(tx, account).await?;
         if let Some(ticket) = sqlx::query_as::<_, Ticket>(
             "SELECT * FROM tickets WHERE account_id=$1 AND request_key=$2",
         )
         .bind(account)
         .bind(key)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         {
             let original: String = sqlx::query_scalar(
                 "SELECT body FROM ticket_messages WHERE ticket_id=$1 ORDER BY id LIMIT 1",
             )
             .bind(ticket.id)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
             if ticket.category != category
                 || ticket.subject != subject.trim()
@@ -167,14 +189,12 @@ impl Tickets {
             {
                 return Err(Error::RequestKeyConflict);
             }
-            tx.commit().await?;
             return Ok(ticket);
         }
-        self.capacity(&mut tx, account).await?;
+        self.capacity(tx, account).await?;
         let ticket: Ticket = sqlx::query_as("INSERT INTO tickets(account_id,request_key,category,subject) VALUES($1,$2,$3,$4) RETURNING *")
-            .bind(account).bind(key).bind(category).bind(subject.trim()).fetch_one(&mut *tx).await?;
-        Self::message(&mut tx, ticket.id, account, body, false, false).await?;
-        tx.commit().await?;
+            .bind(account).bind(key).bind(category).bind(subject.trim()).fetch_one(&mut **tx).await?;
+        Self::message(tx, ticket.id, account, body, false, false).await?;
         Ok(ticket)
     }
     async fn message(
@@ -229,7 +249,7 @@ impl Tickets {
         version: i64,
         change: Change<'_>,
     ) -> Result<Ticket> {
-        self.change_direct(actor, staff, (id, version), change, None)
+        self.change_direct(actor, staff, (id, version), change, None, None)
             .await
     }
 
@@ -240,6 +260,7 @@ impl Tickets {
         binding: (Uuid, i64),
         change: Change<'_>,
         reason: Option<&str>,
+        owner_session: Option<&BrowserSession>,
     ) -> Result<Ticket> {
         self.validate_change(actor, staff, binding.1, change)?;
         let mut tx = self.pool.begin().await?;
@@ -255,6 +276,8 @@ impl Tickets {
             .await?;
         if let Some(context) = staff {
             self.check_staff_permissions(&mut tx, context).await?;
+        } else if let Some(session) = owner_session {
+            require_owner_commit(&mut tx, session, actor).await?;
         }
         tx.commit().await?;
         Ok(ticket)
@@ -498,10 +521,13 @@ impl Tickets {
         staff: bool,
         id: Uuid,
         after: Option<Uuid>,
-        acknowledge: Acknowledge,
+        acknowledge: Acknowledge<'_>,
     ) -> Result<(Ticket, Vec<Message>, Option<Uuid>)> {
         self.enabled()?;
         let mut tx = self.pool.begin().await?;
+        if matches!(acknowledge, Acknowledge::Reply(..)) {
+            self.lock_account(&mut tx, account).await?;
+        }
         let ticket: Ticket = sqlx::query_as(
             "SELECT * FROM tickets WHERE id=$1 AND ($2 OR account_id=$3) FOR UPDATE",
         )
@@ -531,17 +557,32 @@ impl Tickets {
                 && match acknowledge {
                     Acknowledge::Never => false,
                     Acknowledge::DisplayedPage => true,
-                    Acknowledge::Reply(reply) => reply == boundary,
+                    Acknowledge::Reply(reply, _) => reply == boundary,
                 }
             {
                 sqlx::query("UPDATE tickets SET unread_reply=false WHERE id=$1 AND account_id=$2 AND NOT EXISTS (SELECT 1 FROM ticket_messages WHERE ticket_id=$1 AND author_kind='staff' AND NOT internal AND id>$3)")
                     .bind(id).bind(account).bind(boundary).execute(&mut *tx).await?;
             }
         }
+        if let Acknowledge::Reply(_, session) = acknowledge {
+            require_owner_commit(&mut tx, session, account).await?;
+        }
         tx.commit().await?;
         Ok((ticket, messages, read_reply))
     }
 }
+pub(super) async fn require_owner_commit(
+    tx: &mut sqlx::PgConnection,
+    session: &BrowserSession,
+    owner: Uuid,
+) -> Result<()> {
+    if crate::owner_session::authorize_commit(tx, session, owner).await? {
+        Ok(())
+    } else {
+        Err(Error::Denied)
+    }
+}
+
 impl Ticket {
     fn audit_change(&self, message_id: Option<Uuid>) -> serde_json::Value {
         let mut after =
