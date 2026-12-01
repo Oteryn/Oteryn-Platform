@@ -187,7 +187,12 @@ impl GameBoundary {
         .ok_or(Error::UnknownState)?;
         let intent = Intent::parse(&retained.intent)?;
         let receipt = Receipt::parse(&retained.receipt)?;
-        receipt.bind(&intent, current)?;
+        let historical = if work.resolution.is_none() {
+            bind_retained_close_receipt(&receipt, &intent, current)?
+        } else {
+            receipt.bind(&intent, current)?;
+            false
+        };
         let result = receipt.result_data.as_ref().ok_or(Error::UnknownState)?;
         if digest(&retained.intent) != retained.intent_sha256
             || digest(&retained.receipt) != retained.receipt_sha256
@@ -223,9 +228,16 @@ impl GameBoundary {
             return Err(Error::UnknownState);
         }
         let projection = Projection::parse(&raw)?;
-        require_matching_projection(&projection, &wm, &receipt, result, &retained.receipt_sha256)?;
+        require_matching_projection(
+            &projection,
+            &wm,
+            &receipt,
+            result,
+            &retained.receipt_sha256,
+            historical,
+        )?;
         if work.resolution.is_none() {
-            self.require_detached_portfolio(tx, work.account_id, &receipt, result, now, false)
+            self.require_detached_portfolio(tx, work.account_id, &receipt, result, now, historical)
                 .await?;
         }
         Ok(json!({
@@ -269,12 +281,26 @@ impl GameBoundary {
     }
 }
 
+pub(super) fn bind_retained_close_receipt(
+    receipt: &Receipt,
+    intent: &Intent,
+    current: u64,
+) -> Result<bool> {
+    let decided_generation = wire::number(&receipt.recovery_generation, true)?;
+    if decided_generation > current {
+        return Err(Error::Conflict);
+    }
+    receipt.bind(intent, decided_generation)?;
+    Ok(decided_generation < current)
+}
+
 pub(super) fn require_matching_projection(
     projection: &Projection,
     wm: &Watermark,
     receipt: &Receipt,
     result: &wire::ClosureResult,
     receipt_hash: &[u8],
+    historical: bool,
 ) -> Result<()> {
     let record = projection.closures.first().ok_or(Error::UnknownState)?;
     let observed = wire::number(&projection.source_observed_at, false)?;
@@ -289,6 +315,10 @@ pub(super) fn require_matching_projection(
         || record.closure_state != result.closure_state
         || record.receipt_digest != wire::hex(receipt_hash)
         || record.proof_sha256 != result.proof_sha256
+        // A new epoch must independently attest the surviving receipt.
+        || (historical
+            && wire::number(&projection.projection_epoch, true)?
+                <= wire::number(&result.projection_epoch, true)?)
     {
         return Err(Error::UnknownState);
     }
