@@ -16,19 +16,22 @@ BEGIN
         DELETE FROM account_display_name_reconciliation WHERE account_id = NEW.id;
         RETURN NEW;
     END IF;
-    IF TG_OP = 'INSERT' THEN
-        IF NEW.display_name = '' AND NEW.profile_display_name = '' THEN
-            RETURN NEW;
-        END IF;
-    ELSIF NEW.display_name = OLD.display_name AND NEW.profile_display_name = OLD.profile_display_name THEN
+    IF TG_OP = 'INSERT' AND NEW.display_name = '' AND NEW.profile_display_name = '' THEN
         RETURN NEW;
     END IF;
     RAISE EXCEPTION 'display-name reconciliation is in progress' USING ERRCODE = '55000';
 END;
 $$;
 CREATE TRIGGER freeze_legacy_display_names
-    BEFORE INSERT OR UPDATE OF display_name, profile_display_name, status ON accounts
+    BEFORE INSERT OR UPDATE OF display_name, profile_display_name ON accounts
     FOR EACH ROW EXECUTE FUNCTION freeze_legacy_display_names();
+CREATE TRIGGER redact_frozen_display_names
+    BEFORE UPDATE OF status ON accounts
+    FOR EACH ROW WHEN (NEW.status = 'closed' AND OLD.status IS DISTINCT FROM NEW.status)
+    EXECUTE FUNCTION freeze_legacy_display_names();
+
+UPDATE accounts SET display_name = '', profile_display_name = ''
+WHERE status = 'closed' AND (display_name <> '' OR profile_display_name <> '');
 
 -- The legacy columns started empty. A populated profile value or a recorded
 -- owner clear is evidence of an owner edit. A competing staff edit makes the

@@ -47,29 +47,39 @@ pub(super) async fn apply(
         .into());
     }
 
-    // Keep the table lock through the original migration and revision setup.
-    // Equal inputs make either branch of the original CASE choose the agreed value.
+    // Run the original migration and restore the reconciled values under the
+    // same lock. The 64-character profile column cannot hold every staff name.
     sqlx::raw_sql(
         "DROP TRIGGER freeze_legacy_display_names ON accounts;
-         DROP FUNCTION freeze_legacy_display_names();
-         WITH resolved AS (
+         DROP TRIGGER IF EXISTS redact_frozen_display_names ON accounts;
+         DROP FUNCTION freeze_legacy_display_names();",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let canonical = migrator
+        .iter()
+        .find(|migration| migration.version == CANONICAL_DISPLAY_NAME)
+        .ok_or(MigrateError::VersionMissing(CANONICAL_DISPLAY_NAME))?;
+    tx.apply(&migrator.table_name, canonical).await?;
+
+    sqlx::raw_sql(
+        "WITH resolved AS (
              SELECT account_id, CASE choice WHEN 'account' THEN account_name ELSE profile_name END AS name
              FROM account_display_name_reconciliation
          )
-         UPDATE accounts SET display_name=resolved.name, profile_display_name=resolved.name
-         FROM resolved WHERE accounts.id=resolved.account_id;
+         UPDATE accounts SET display_name=resolved.name
+         FROM resolved WHERE accounts.id=resolved.account_id
+            AND accounts.display_name IS DISTINCT FROM resolved.name;
          DROP TABLE account_display_name_reconciliation;",
     )
     .execute(&mut *tx)
     .await?;
 
-    for version in [CANONICAL_DISPLAY_NAME, DISPLAY_NAME_REVISION] {
-        let migration = migrator
-            .iter()
-            .find(|migration| migration.version == version)
-            .ok_or(MigrateError::VersionMissing(version))?;
-        tx.apply(&migrator.table_name, migration).await?;
-    }
+    let revision = migrator
+        .iter()
+        .find(|migration| migration.version == DISPLAY_NAME_REVISION)
+        .ok_or(MigrateError::VersionMissing(DISPLAY_NAME_REVISION))?;
+    tx.apply(&migrator.table_name, revision).await?;
     tx.commit().await?;
     Ok(())
 }

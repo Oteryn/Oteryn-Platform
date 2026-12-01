@@ -1,5 +1,5 @@
 use super::*;
-use sqlx::types::Uuid;
+use sqlx::{migrate::Migrate, types::Uuid};
 use tokio::time::{Duration, timeout};
 
 #[derive(Clone, Copy)]
@@ -107,6 +107,7 @@ async fn display_name_cutover_gates_reversed_transaction_starts() -> TestResult 
     let owner_last = account(&pool, "owner-last@example.test").await?;
     let staff_last = account(&pool, "staff-last@example.test").await?;
     let closed = account(&pool, "close-during-cutover@example.test").await?;
+    let staff_name = "ą".repeat(80);
 
     for (id, last, first) in [
         (
@@ -116,7 +117,7 @@ async fn display_name_cutover_gates_reversed_transaction_starts() -> TestResult 
         ),
         (
             staff_last,
-            (Editor::Staff, "Latest staff name"),
+            (Editor::Staff, staff_name.as_str()),
             (Editor::Owner, "Earlier owner name"),
         ),
         (
@@ -129,9 +130,31 @@ async fn display_name_cutover_gates_reversed_transaction_starts() -> TestResult 
     }
 
     let Err(error) = migrate(&pool).await else {
-        return Err("ambiguous edits must block consolidation".into());
+        let name: String = sqlx::query_scalar("SELECT display_name FROM accounts WHERE id=$1")
+            .bind(owner_last)
+            .fetch_one(&pool)
+            .await?;
+        return Err(format!(
+            "consolidated ambiguous edits and replaced the owner clear with {name:?}"
+        )
+        .into());
     };
     assert!(error.to_string().contains("display-name reconciliation"));
+    // Calling the original SQL directly while the gate is up must also fail.
+    let canonical = MIGRATOR
+        .iter()
+        .find(|entry| entry.version == 20261202102900)
+        .ok_or("canonical migration missing")?;
+    let mut direct = pool.acquire().await?;
+    let Err(direct_error) = direct.apply(&MIGRATOR.table_name, canonical).await else {
+        return Err("the freeze must reject the original migration".into());
+    };
+    assert!(
+        direct_error
+            .to_string()
+            .contains("reconciliation is in progress")
+    );
+    drop(direct);
     let migrated: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version=20261202102900)",
     )
@@ -140,7 +163,7 @@ async fn display_name_cutover_gates_reversed_transaction_starts() -> TestResult 
     assert!(!migrated);
     for (id, account_name, profile_name) in [
         (owner_last, "Earlier staff name", ""),
-        (staff_last, "Latest staff name", "Earlier owner name"),
+        (staff_last, staff_name.as_str(), "Earlier owner name"),
     ] {
         let evidence: (String, String, Option<String>) = sqlx::query_as(
             "SELECT account_name,profile_name,choice FROM account_display_name_reconciliation
@@ -176,10 +199,7 @@ async fn display_name_cutover_gates_reversed_transaction_starts() -> TestResult 
     .bind(staff_last)
     .fetch_one(&pool)
     .await?;
-    assert_eq!(
-        state,
-        ("Latest staff name".into(), "Earlier owner name".into(), 2)
-    );
+    assert_eq!(state, (staff_name.clone(), "Earlier owner name".into(), 2));
 
     sqlx::query(
         "UPDATE accounts SET status='closed',display_name='',profile_display_name='' WHERE id=$1",
@@ -204,7 +224,7 @@ async fn display_name_cutover_gates_reversed_transaction_starts() -> TestResult 
     migrate(&pool).await?;
     for (id, expected) in [
         (owner_last, ""),
-        (staff_last, "Latest staff name"),
+        (staff_last, staff_name.as_str()),
         (closed, ""),
     ] {
         let state: (String, String, i64) = sqlx::query_as(
