@@ -4336,6 +4336,305 @@ async fn record_legacy_settlement_expiry(db: &BrowserFixture) {
         .bind(uid("30")).execute(&db.pool).await.unwrap();
 }
 
+async fn unsold_character_fixture(currency: &str) -> BrowserFixture {
+    let mut db = BrowserFixture::new().await;
+    let config = std::sync::Arc::make_mut(&mut db.runtime.config);
+    config.authority.config.escrow_account_id = Some(uid("40"));
+    config.escrow_account = Some(uid("40"));
+    let mut tx = db.pool.begin().await.unwrap();
+    let now = runtime::now(&mut tx).await.unwrap();
+    let listing = uid("30");
+    sqlx::query(
+        "INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,state,ends_at)
+         VALUES($1,$2,'character','auction',$3::text::bazaar_currency,100,false,'active',now()-interval '1 second')",
+    )
+    .bind(listing)
+    .bind(uid("11"))
+    .bind(currency)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO bazaar_authority_assets(listing_id,request_id,world_id,seller_character_id,asset_id,
+             expected_revision,session_hash,quantity,publication_consent,input_binding)
+         VALUES($1,$1,$2,$3,$3,7,$4,1,true,'character-return')",
+    )
+    .bind(listing)
+    .bind(uid("12"))
+    .bind(uid("31"))
+    .bind([1_u8; 32].as_slice())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    commit_character_lock(db.runtime.authority(), &mut tx, now).await;
+    escrow_character(&db, &mut tx, listing, now).await;
+    sqlx::query("UPDATE bazaar_game_issuer SET source_revision=103")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    db
+}
+
+async fn assert_unsold_character_pages(db: &BrowserFixture, cancelled: bool) {
+    use axum::http::StatusCode;
+
+    let app = db.runtime.browser_router();
+    let seller = character_sale_session(db, uid("11")).await;
+    let other = character_sale_session(db, uid("13")).await;
+    let state = if cancelled { "cancelled" } else { "closing" };
+    for (lang, closing, closed, activity_closed) in [
+        (
+            "en",
+            "Bidding closed. The result is pending.",
+            "Cancelled after verified safe return",
+            "Cancelled",
+        ),
+        (
+            "pl",
+            "Licytacja zakończona. Wynik jest w trakcie ustalania.",
+            "Anulowano po potwierdzonym bezpiecznym zwrocie",
+            "Anulowana",
+        ),
+    ] {
+        let listing = uid("30");
+        let index = format!("/{lang}/bazaar");
+        let detail = format!("{index}/{listing}");
+        let activity = format!("/{lang}/account/bazaar/activity");
+        for path in [
+            format!("{index}/items"),
+            format!("{index}/discovery"),
+            index,
+        ] {
+            let (status, html) = character_sale_get(&app, path, &other).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                html.contains(&uid("20").to_string()),
+                "the other listing is still visible"
+            );
+            assert!(!html.contains(&listing.to_string()));
+        }
+        assert_eq!(
+            character_sale_get(&app, detail.clone(), &other).await.0,
+            StatusCode::NOT_FOUND
+        );
+        for path in [detail.clone(), format!("/{lang}/account/bazaar")] {
+            let (status, html) = character_sale_get(&app, path, &seller).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(html.contains(&format!("href=\"{detail}\"")));
+            assert!(html.contains(&format!("data-state=\"{state}\"")));
+            assert!(html.contains(if cancelled { closed } else { closing }));
+            assert!(!html.contains(&format!("/{listing}/bids")));
+            assert!(!html.contains(&activity));
+        }
+        assert_eq!(
+            character_sale_get(&app, activity.clone(), &seller).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let activity_app = crate::activity::router(db.pool.clone(), true);
+        for path in [activity.clone(), format!("{activity}?listing={listing}")] {
+            let (status, html) = character_sale_get(&activity_app, path, &seller).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(html.contains(&format!("href=\"?listing={listing}\"")));
+            assert_eq!(html.contains(activity_closed), cancelled);
+        }
+    }
+}
+
+async fn assert_unsold_character_export(db: &BrowserFixture, account: Uuid, state: Option<&str>) {
+    use axum::{body::to_bytes, http::StatusCode};
+    use oteryn_identity::export::{ExportConfig, stream_download};
+
+    let cookie = character_sale_session(db, account).await;
+    let (_, session) = cookie.split_once('=').unwrap();
+    let config = ExportConfig { enabled: true };
+    assert!(matches!(
+        stream_download(&db.pool, &config, session).await,
+        Err(StatusCode::FORBIDDEN)
+    ));
+    sqlx::query("UPDATE web_sessions SET sudo_until=now()+interval '1 minute' WHERE id_hash=$1")
+        .bind(Sha256::digest(session.as_bytes()).to_vec())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let export = stream_download(&db.pool, &config, session).await.unwrap();
+    let json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(export, 1024 * 1024).await.unwrap()).unwrap();
+    let listing = uid("30").to_string();
+    let actual = json["bazaar_listings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"].as_str() == Some(listing.as_str()));
+    assert_eq!(actual.map(|row| row["state"].as_str().unwrap()), state);
+}
+
+#[tokio::test]
+async fn postgres_legacy_expired_unsold_return_bind_retries_and_closes_both_currencies() {
+    use oteryn_db::outbox::Cleanup;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let listing = uid("30");
+    for currency in ["coins", "gold"] {
+        let db = unsold_character_fixture(currency).await;
+        db.runtime.clean().await.unwrap();
+        let first = newest_intent(&db, listing, Command::Bind).await;
+        assert_eq!(
+            text(&first.value, "purpose").unwrap(),
+            "BAZAAR_ESCROW_RETURN"
+        );
+        let operation = id(text(&first.value, "operation_id").unwrap()).unwrap();
+        let transfer = id(text(&first.value, "transfer_operation_id").unwrap()).unwrap();
+        let mut tx = db.pool.begin().await.unwrap();
+        let now = runtime::now(&mut tx).await.unwrap();
+        let authority = db.runtime.authority();
+        let expiry =
+            receive_rejection(authority, &mut tx, &first, "CHAR_CMD_INTENT_EXPIRED", now).await;
+        tx.commit().await.unwrap();
+        // Reproduce the persisted marker left by the older worker.
+        sqlx::query("UPDATE bazaar_authority_assets SET refusal_code='CHAR_CMD_INTENT_EXPIRED' WHERE listing_id=$1")
+            .bind(listing).execute(&db.pool).await.unwrap();
+
+        let worker = runtime::Runtime {
+            pool: db.pool.clone(),
+            config: db.runtime.config.clone(),
+        };
+        worker.clean().await.unwrap();
+        assert_eq!(
+            outbox_count(&db, Command::Bind).await,
+            2,
+            "an unaudited receipt cannot trigger a retry"
+        );
+        assert_eq!(listing_state(&db).await, crate::State::Active);
+
+        let mut tx = db.pool.begin().await.unwrap();
+        assert_eq!(
+            audit(authority, &mut tx, &first, &expiry, now).await,
+            ReceiptResult::Stored
+        );
+        tx.commit().await.unwrap();
+        let mut disabled = worker.clone();
+        std::sync::Arc::make_mut(&mut disabled.config)
+            .authority
+            .config
+            .enabled = false;
+        assert!(matches!(disabled.tick().await, Err(Error::Unavailable)));
+        assert_eq!(outbox_count(&db, Command::Bind).await, 2);
+        assert_unsold_character_pages(&db, false).await;
+        assert_unsold_character_export(&db, uid("11"), Some("active")).await;
+
+        worker.clean().await.unwrap();
+        assert_eq!(
+            outbox_count(&db, Command::Bind).await,
+            3,
+            "audited expiry must leave the unsold return eligible"
+        );
+        let retry = newest_intent(&db, listing, Command::Bind).await;
+        assert_eq!(
+            text(&retry.value, "purpose").unwrap(),
+            "BAZAAR_ESCROW_RETURN"
+        );
+        assert_ne!(
+            text(&retry.value, "transfer_operation_id").unwrap(),
+            transfer.to_string()
+        );
+        let retired: (Uuid, String) = sqlx::query_as(
+            "SELECT evidence_operation_id,recovery_generation::text
+             FROM bazaar_authority_transfer_retirements WHERE operation_id=$1",
+        )
+        .bind(transfer)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(retired, (operation, "3".into()));
+
+        let mut tx = db.pool.begin().await.unwrap();
+        let now = runtime::now(&mut tx).await.unwrap();
+        assert_eq!(
+            authority
+                .receive(
+                    &mut tx,
+                    &authority.config.receipt_authority,
+                    expiry.as_bytes(),
+                    now
+                )
+                .await
+                .unwrap(),
+            ReceiptResult::Duplicate
+        );
+        tx.commit().await.unwrap();
+        worker.clean().await.unwrap();
+        assert_eq!(
+            newest_intent(&db, listing, Command::Bind).await.bytes(),
+            retry.bytes()
+        );
+        assert_eq!(listing_state(&db).await, crate::State::Active);
+        assert_eq!(outbox_count(&db, Command::Unlock).await, 0);
+
+        finish_character_handoff(&db, uid("11"), "RETURNED").await;
+        worker.clean().await.unwrap();
+        assert_eq!(listing_state(&db).await, crate::State::Cancelled);
+        assert_eq!(outbox_count(&db, Command::Bind).await, 3);
+        assert_eq!(outbox_count(&db, Command::Unlock).await, 1);
+        assert_eq!(outbox_count(&db, Command::Release).await, 0);
+        assert_eq!(outbox_count(&db, Command::Payout).await, 0);
+        assert_unsold_character_pages(&db, true).await;
+        assert_unsold_character_export(&db, uid("11"), Some("cancelled")).await;
+        assert_unsold_character_export(&db, uid("13"), None).await;
+        db.end().await;
+    }
+}
+
+#[tokio::test]
+async fn postgres_restored_unsold_return_bind_requires_current_audit() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = unsold_character_fixture("coins").await;
+    let listing = uid("30");
+    db.runtime.tick().await.unwrap();
+    let first = newest_intent(&db, listing, Command::Bind).await;
+    reject_expired(&db, &first).await;
+    let mut tx = db.pool.begin().await.unwrap();
+    sqlx::query("UPDATE bazaar_authority_assets SET refusal_code='CHAR_CMD_INTENT_EXPIRED' WHERE listing_id=$1")
+        .bind(listing).execute(&mut *tx).await.unwrap();
+    Outbox::reopen(&mut tx, 3, 4).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut config = (*db.runtime.config).clone();
+    config.fence.recovery_generation = 4;
+    config.authority.fence.recovery_generation = 4;
+    std::fs::write(
+        &config.fence_file,
+        serde_json::to_vec(&serde_json::json!({
+            "projection_epoch": 3,
+            "recovery_generation": 4,
+            "incarnation": config.fence.incarnation,
+            "character_history_complete_since": null,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let recovered = runtime::Runtime {
+        pool: db.pool.clone(),
+        config: config.into(),
+    };
+    recovered.tick().await.unwrap();
+    assert_eq!(listing_state(&db).await, crate::State::Active);
+    assert_eq!(
+        newest_intent(&db, listing, Command::Bind).await.bytes(),
+        first.bytes()
+    );
+    assert_eq!(outbox_count(&db, Command::Bind).await, 2);
+    assert_eq!(outbox_count(&db, Command::Unlock).await, 0);
+    let retired: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM bazaar_authority_transfer_retirements WHERE operation_id=$1)",
+    )
+    .bind(id(text(&first.value, "transfer_operation_id").unwrap()).unwrap())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(!retired);
+    db.end().await;
+}
+
 #[tokio::test]
 async fn postgres_legacy_settlement_bind_expiry_requires_current_audit() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();

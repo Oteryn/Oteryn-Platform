@@ -23,6 +23,7 @@ uuid = { version = "1.29.0", features = ["v7"] }
 [dev-dependencies]
 syn = { version = "2", features = ["full", "visit"] }
 oteryn-db = { workspace = true, features = ["test-support"] }
+oteryn-identity.workspace = true
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync"] }
 
 [dependencies.oteryn-internal-api]

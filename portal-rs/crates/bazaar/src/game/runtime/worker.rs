@@ -1003,6 +1003,17 @@ impl Runtime {
             .map_err(core_error)?
         {
             self.finish_cancellation(tx, l).await?;
+            if l.kind == Kind::Character && l.form == Form::Auction && l.state == State::Active {
+                // Once custody is proven, the legacy expiry no longer describes this listing.
+                sqlx::query(
+                    "UPDATE bazaar_authority_assets SET refusal_code=NULL
+                     WHERE listing_id=$1 AND NOT cancel_requested
+                       AND refusal_code='CHAR_CMD_INTENT_EXPIRED'",
+                )
+                .bind(l.id)
+                .execute(&mut **tx)
+                .await?;
+            }
         }
         Ok(())
     }
@@ -1237,7 +1248,11 @@ pub(crate) async fn listing_batch(pool: &PgPool, generation: u64) -> Result<Vec<
                                   AND p.original_reserve<p.price AND p.price<=$3))
                 AND (a.refusal_code IS NULL OR a.cancel_requested OR EXISTS(
                     SELECT 1 FROM bazaar_game_outbox o WHERE o.listing_id=l.id
-                     AND o.command IN ('ReturnBazaarItem','UnlockBazaarCharacter','PayoutBazaarGold')
+                     AND (o.command IN ('ReturnBazaarItem','UnlockBazaarCharacter','PayoutBazaarGold')
+                          OR (l.kind='character' AND l.form='auction' AND l.leader IS NULL
+                              AND a.refusal_code='CHAR_CMD_INTENT_EXPIRED'
+                              AND o.command='BindBazaarCharacterTransfer'
+                              AND o.intent::jsonb->>'purpose'='BAZAAR_ESCROW_RETURN'))
                 )))
             OR (l.kind='item' AND l.state='cancelled' AND EXISTS(
                 SELECT 1 FROM bazaar_game_outbox o
