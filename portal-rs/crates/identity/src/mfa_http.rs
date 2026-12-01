@@ -991,7 +991,8 @@ async fn settings(
     if page.mode == "enabled" {
         page.remaining_codes = context.mfa.remaining_codes(id).await.map_err(unavailable)?;
     }
-    if context.native_enabled {
+    // The native-device controls require the public revocation and sudo routes.
+    if context.native_enabled && !page.staff {
         page.native_enabled = true;
         page.native_devices =
             oteryn_gameauth::devices::remembered_for_owner(&context.mfa.pool(), id)
