@@ -119,8 +119,10 @@ pub fn router_with_portal_entry_points(state: AppState, static_dir: &str) -> Rou
 fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_pages: bool) -> Router {
     let device_routes = oteryn_gameauth::devices::routes(state.db.clone());
     let shared_limiter = ratelimit::RateLimiter::new(state.db.clone());
-    let session_layer =
-        public_sessions(state.db.clone(), std::env::var("OTERYN_PUBLIC_ORIGIN").ok());
+    let session_layer = public_sessions(
+        state.db.clone(),
+        oteryn_notify::smtp::configured_public_origin(),
+    );
     let oauth_sessions = session_layer.clone();
     // Web MFA proof for OAuth authorize: absent when MFA is not configured.
     let oauth_mfa = oteryn_identity::mfa::Mfa::configured(state.db.clone()).ok();
@@ -356,18 +358,13 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                      mut request: axum::extract::Request,
                      next: axum::middleware::Next| async move {
                         let limiter = request.extensions().get::<ratelimit::RateLimiter>().cloned().unwrap_or(default_limiter);
-                        if std::env::var("OTERYN_ACCOUNT_RECOVERY_KEYS").as_deref() != Ok("true") && !request
-                            .extensions()
-                            .get::<oteryn_identity::recovery_key::FeatureFlags>()
-                            .is_some_and(|flags| {
-                                flags.contains(oteryn_identity::recovery_key::FEATURE)
-                            })
-                        {
+                        let enabled = oteryn_identity::recovery_key::Enabled::for_browser(
+                            request.extensions().get::<oteryn_identity::recovery_key::FeatureFlags>(),
+                        );
+                        if !enabled.0 {
                             return StatusCode::NOT_FOUND.into_response();
                         }
-                        request
-                            .extensions_mut()
-                            .insert(oteryn_identity::recovery_key::Enabled(true));
+                        request.extensions_mut().insert(enabled);
                         let account = session.account_id().await;
                         let csrf = match session.csrf_token().await {
                             Ok(token) => token,

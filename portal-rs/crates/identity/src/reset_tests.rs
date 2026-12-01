@@ -798,3 +798,58 @@ async fn r2_backup_reissue_waits_for_crypto_outside_writer()
     assert!(stored);
     db.close().await
 }
+
+#[tokio::test]
+async fn forgot_password_preserves_live_backup_reissue_grant()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = open().await?.ok_or("PostgreSQL required")?;
+    let id = account(&db.pool).await?;
+    let backup = "backup@example.test";
+    let browser = b"owner browser";
+    sqlx::query("INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,$2,clock_timestamp())")
+        .bind(id).bind(backup).execute(&db.pool).await?;
+    request_with_replacement(&db.pool, backup, &key()).await?;
+    let raw = token(&db.pool).await?;
+    sqlx::query("UPDATE account_password_resets SET created_at=clock_timestamp()-interval '2 minutes' WHERE account_id=$1")
+        .bind(id).execute(&db.pool).await?;
+    let grant = issue_key_reissue(&db.pool, Enabled(true), backup, &raw, browser).await?;
+    request_with_replacement(&db.pool, "reset@example.test", &key()).await?;
+    request_with_replacement(&db.pool, backup, &key()).await?;
+    assert!(matches!(
+        confirm_key_reissue(
+            &db.pool,
+            Enabled(true),
+            &grant.grant,
+            &grant.recovery_key,
+            b"other browser"
+        )
+        .await,
+        Err(Error::Rejected)
+    ));
+    confirm_key_reissue(
+        &db.pool,
+        Enabled(true),
+        &grant.grant,
+        &grant.recovery_key,
+        browser,
+    )
+    .await?;
+    assert!(matches!(
+        confirm_key_reissue(
+            &db.pool,
+            Enabled(true),
+            &grant.grant,
+            &grant.recovery_key,
+            browser
+        )
+        .await,
+        Err(Error::Rejected)
+    ));
+    request_with_replacement(&db.pool, backup, &key()).await?;
+    let jobs: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM outbox WHERE kind='email.password-reset'")
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(jobs, 2);
+    db.close().await
+}

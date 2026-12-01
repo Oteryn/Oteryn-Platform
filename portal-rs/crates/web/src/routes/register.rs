@@ -424,7 +424,7 @@ pub(super) fn configured_with_origin(app: Router, origin: Option<&str>) -> Route
     let consents = configured_consent(allows_placeholder_editions());
     let csrf = crate::csrf::CsrfConfig {
         trusted_origins: origin
-            .and_then(oteryn_notify::smtp::canonical_origin)
+            .and_then(oteryn_notify::smtp::public_origin)
             .into_iter()
             .collect(),
         ..Default::default()
