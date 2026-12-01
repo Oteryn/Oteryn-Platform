@@ -291,9 +291,13 @@
       {
         "method": "POST",
         "status": 302,
-        "reason": "incorrect password returns to the confirmation form without recording confirmation"
+        "reason": "incorrect password returns to the confirmation form without recording confirmation",
+        "outcome": "refusal",
+        "redirect": "/{lang}/admin/moderation/enforcement/confirm"
       }
-    ]
+    ],
+    "outcome": "successful write",
+    "redirect": "/admin/moderation/enforcement/create"
   },
   {
     "crate": "atlas",
@@ -2872,5 +2876,401 @@
     "method": "GET",
     "status": 503,
     "reason": "authority or projection unavailable"
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/moderation/enforcement/appeals",
+    "actor": "staff",
+    "spec": "specs/gap-27.spec.mjs",
+    "case": "player acknowledges a restriction and sees the staff appeal decision",
+    "method": "GET",
+    "status": 200,
+    "reason": "moderator follows the separate queue link to the requested appeal",
+    "additionalChecks": [
+      {
+        "method": "GET",
+        "status": 403,
+        "reason": "players cannot open the staff queue",
+        "actor": "player"
+      }
+    ]
+  },
+  {
+    "crate": "support",
+    "route": "/{lang}/account/sanctions",
+    "actor": "player",
+    "spec": "specs/gap-27.spec.mjs",
+    "case": "player acknowledges a restriction and sees the staff appeal decision",
+    "method": "GET",
+    "status": 200,
+    "reason": "owner follows the account menu to sanction history",
+    "additionalChecks": [
+      {
+        "method": "GET",
+        "status": 400,
+        "reason": "invalid history pagination is refused"
+      }
+    ]
+  },
+  {
+    "crate": "support",
+    "route": "/{lang}/account/sanctions/{id}",
+    "actor": "player",
+    "spec": "specs/gap-27.spec.mjs",
+    "case": "player acknowledges a restriction and sees the staff appeal decision",
+    "method": "POST",
+    "status": 303,
+    "reason": "owner acknowledges and submits through the detail forms",
+    "outcome": "successful write",
+    "additionalChecks": [
+      {
+        "method": "GET",
+        "status": 200,
+        "reason": "owner opens the sanction and reads the persisted decision"
+      },
+      {
+        "method": "POST",
+        "status": 422,
+        "reason": "blank appeal is refused"
+      },
+      {
+        "method": "POST",
+        "status": 409,
+        "reason": "stale appeal replay is refused"
+      }
+    ]
+  },
+  {
+    "crate": "support",
+    "route": "/{lang}/account/sanctions/{id}/acknowledge",
+    "actor": "player",
+    "spec": "specs/gap-27.spec.mjs",
+    "case": "sanction action aliases require the owner and persist acknowledgment and appeal",
+    "method": "POST",
+    "status": 303,
+    "reason": "owner persists and safely repeats acknowledgment",
+    "outcome": "successful write",
+    "additionalChecks": [
+      {
+        "method": "POST",
+        "status": 403,
+        "reason": "missing CSRF is refused"
+      },
+      {
+        "method": "POST",
+        "status": 404,
+        "reason": "another signed-in account cannot modify the sanction"
+      }
+    ]
+  },
+  {
+    "crate": "support",
+    "route": "/{lang}/account/sanctions/{id}/appeal",
+    "actor": "player",
+    "spec": "specs/gap-27.spec.mjs",
+    "case": "sanction action aliases require the owner and persist acknowledgment and appeal",
+    "method": "POST",
+    "status": 303,
+    "reason": "owner persists an appeal and reads it back",
+    "outcome": "successful write",
+    "additionalChecks": [
+      {
+        "method": "POST",
+        "status": 403,
+        "reason": "missing CSRF is refused"
+      },
+      {
+        "method": "POST",
+        "status": 404,
+        "reason": "another signed-in account cannot modify the sanction"
+      },
+      {
+        "method": "POST",
+        "status": 422,
+        "reason": "blank appeal is refused"
+      },
+      {
+        "method": "POST",
+        "status": 409,
+        "reason": "stale appeal replay is refused"
+      }
+    ]
+  },
+  {
+    "crate": "support",
+    "route": "/{lang}/support/appeals/{id}",
+    "actor": "player",
+    "spec": "specs/appeals.spec.mjs",
+    "case": "players appeal their own sanctions and staff uphold or overturn them",
+    "method": "POST",
+    "status": 303,
+    "reason": "owner submits an appeal that appears in staff and owner views",
+    "outcome": "successful write",
+    "additionalChecks": [
+      {
+        "method": "GET",
+        "status": 200,
+        "reason": "owner opens a real appeal"
+      },
+      {
+        "method": "POST",
+        "status": 422,
+        "reason": "blank appeal is refused"
+      }
+    ]
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/moderation/enforcement/{id}",
+    "actor": "moderator",
+    "spec": "specs/gap-27.spec.mjs",
+    "case": "player acknowledges a restriction and sees the staff appeal decision",
+    "method": "POST",
+    "status": 303,
+    "reason": "platform issuance and accepted appeal both persist",
+    "outcome": "successful write",
+    "additionalChecks": [
+      {
+        "method": "GET",
+        "status": 200,
+        "reason": "moderator opens an issued sanction"
+      },
+      {
+        "method": "POST",
+        "status": 403,
+        "reason": "missing CSRF cannot issue or decide a sanction"
+      }
+    ]
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/moderation/enforcement/{id}",
+    "actor": "game_master_senior",
+    "spec": "specs/panels/gm-enforce.spec.mjs",
+    "case": "Staff moderation publishes a password-confirmed Game sanction once",
+    "method": "POST",
+    "status": 303,
+    "reason": "confirmed staff Game issuance publishes a single durable command",
+    "outcome": "successful write",
+    "additionalChecks": [
+      {
+        "method": "POST",
+        "status": 403,
+        "reason": "unconfirmed or missing CSRF Game issuance is refused"
+      },
+      {
+        "method": "POST",
+        "status": 409,
+        "reason": "modified issuance replay conflicts"
+      }
+    ]
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/moderation/enforcement/{id}",
+    "actor": "moderator",
+    "spec": "specs/appeals.spec.mjs",
+    "case": "players appeal their own sanctions and staff uphold or overturn them",
+    "method": "POST",
+    "status": 303,
+    "reason": "staff decisions to uphold and overturn each persist",
+    "outcome": "successful write",
+    "additionalChecks": [
+      {
+        "method": "POST",
+        "status": 422,
+        "reason": "blank decision outcome is refused"
+      },
+      {
+        "method": "POST",
+        "status": 409,
+        "reason": "decision replay is refused"
+      }
+    ]
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/control/step-up",
+    "actor": "staff",
+    "spec": "specs/admin-full.spec.mjs",
+    "case": "control step-up validates request binding and consumes a fresh TOTP",
+    "method": "POST",
+    "status": 200,
+    "reason": "validated TOTP records a request-bound proof and audit event",
+    "outcome": "successful write",
+    "additionalChecks": [
+      {
+        "method": "GET",
+        "status": 200,
+        "reason": "staff opens the request-bound form"
+      },
+      {
+        "method": "POST",
+        "status": 422,
+        "reason": "missing scope or invalid code is refused"
+      },
+      {
+        "method": "POST",
+        "status": 403,
+        "reason": "missing CSRF and replayed TOTP are refused"
+      }
+    ]
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/control/approvals/{id}",
+    "actor": "staff",
+    "spec": "specs/ledger-unhit-admin.spec.mjs",
+    "case": "staff approval requires an existing control preview",
+    "method": "POST",
+    "status": 403,
+    "reason": "approval without a control preview is refused and writes no row"
+  },
+  {
+    "crate": "identity",
+    "route": "/{lang}/account/sudo",
+    "actor": "player",
+    "spec": "specs/gap-14.spec.mjs",
+    "case": "password confirmation persists through the localized account sudo route",
+    "method": "POST",
+    "status": 302,
+    "reason": "correct password persists sudo and redirects to account security",
+    "outcome": "successful write",
+    "additionalChecks": [
+      {
+        "method": "GET",
+        "status": 200,
+        "reason": "owner opens the exact alias"
+      },
+      {
+        "method": "POST",
+        "status": 403,
+        "reason": "missing CSRF is refused"
+      },
+      {
+        "method": "POST",
+        "status": 302,
+        "reason": "wrong password redirects to confirmation without writing a security event",
+        "outcome": "refusal",
+        "redirect": "/{lang}/account/sudo"
+      }
+    ],
+    "redirect": "/{lang}/account/security"
+  },
+  {
+    "crate": "identity",
+    "route": "/account/sudo",
+    "actor": "player",
+    "spec": "specs/gap-14.spec.mjs",
+    "case": "password confirmation persists through the unprefixed account sudo route",
+    "method": "POST",
+    "status": 302,
+    "reason": "correct password persists sudo and redirects to account security",
+    "outcome": "successful write",
+    "additionalChecks": [
+      {
+        "method": "GET",
+        "status": 200,
+        "reason": "owner opens the exact alias"
+      },
+      {
+        "method": "POST",
+        "status": 403,
+        "reason": "missing CSRF is refused"
+      },
+      {
+        "method": "POST",
+        "status": 302,
+        "reason": "wrong password redirects to confirmation without writing a security event",
+        "outcome": "refusal",
+        "redirect": "/{lang}/account/sudo"
+      }
+    ],
+    "redirect": "/{lang}/account/security"
+  },
+  {
+    "crate": "identity",
+    "route": "/{lang}/admin/roles/confirm",
+    "actor": "staff",
+    "spec": "specs/panels/foundation.spec.mjs",
+    "case": "staff confirmation and role creation keep their own credentials boundary",
+    "method": "POST",
+    "status": 302,
+    "reason": "valid staff password records sudo and redirects to roles",
+    "outcome": "successful write",
+    "additionalChecks": [
+      {
+        "method": "GET",
+        "status": 200,
+        "reason": "staff opens the dedicated roles confirmation form"
+      },
+      {
+        "method": "POST",
+        "status": 403,
+        "reason": "player and missing CSRF are refused"
+      },
+      {
+        "method": "POST",
+        "status": 302,
+        "reason": "wrong password redirects to confirmation without a security event",
+        "outcome": "refusal",
+        "redirect": "/{lang}/admin/roles/confirm"
+      }
+    ],
+    "redirect": "/admin/roles"
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/console/enforcement",
+    "actor": "game_master_senior",
+    "spec": "specs/panels/gm-enforce.spec.mjs",
+    "case": "GM applies, replaces and revokes MUTE and JAIL through Game receipts",
+    "method": "POST",
+    "status": 303,
+    "reason": "GM publishes enforcement changes and reconciles Game receipts",
+    "outcome": "successful write",
+    "additionalChecks": [
+      {
+        "method": "GET",
+        "status": 200,
+        "reason": "GM reads the dossier"
+      },
+      {
+        "method": "POST",
+        "status": 400,
+        "reason": "invalid duration and reason are refused"
+      },
+      {
+        "method": "POST",
+        "status": 403,
+        "reason": "missing CSRF, expired proof and read-only roles are refused"
+      }
+    ]
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/console/enforcement/step-up",
+    "actor": "game_master_senior",
+    "spec": "specs/panels/gm-enforce.spec.mjs",
+    "case": "GM applies, replaces and revokes MUTE and JAIL through Game receipts",
+    "method": "POST",
+    "status": 303,
+    "reason": "fresh TOTP persists the GM session proof",
+    "outcome": "successful write",
+    "additionalChecks": [
+      {
+        "method": "POST",
+        "status": 403,
+        "reason": "forged CSRF and read-only roles are refused"
+      }
+    ]
+  },
+  {
+    "crate": "support",
+    "route": "/{lang}/account/sanctions/{id}",
+    "actor": "player",
+    "method": "GET",
+    "status": 404,
+    "reason": "missing sanction is refused"
   }
 ]

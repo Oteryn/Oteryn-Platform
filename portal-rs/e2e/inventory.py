@@ -34,13 +34,15 @@ for file in sorted((ROOT / 'crates').rglob('*.rs')):
         if related.is_file() and related != file:
             flag_source += related.read_text()
     flags = sorted(set(re.findall(r'"((?:OTERYN|PORTAL|PANEL)_[A-Z_]+(?:ENABLED|READ|MFA|LOGIN|PASSKEYS|TICKETS|CONSOLE|PANEL|CREDENTIALS|SESSIONS|RECOVERY_KEYS|EMAIL_CHANGE|PASSWORD_RESET|PAYMENTS|PRESENT|INGEST))"', flag_source)))
-    localized_paths = dict(re.findall(
-        r'\bconst\s+([A-Z][A-Z0-9_]*)\s*:\s*&str\s*=\s*"(/\{lang\}/[^"\n]+)"\s*;', source
-    ))
+    # The enforcement console also uses fixed, unlocalized path constants.
+    enforcement_console = source_path == 'crates/admin/src/console/enforcement/mod.rs'
+    constants = {name: path for name, path in CONSTANT.findall(source)
+                 if enforcement_console or source_path == SUPPORT_PANEL or path.startswith('/{lang}/')}
+    if enforcement_console:
+        flags = sorted(set(flags + ['PORTAL_GAME_ENFORCEMENT_ENABLED']))
     if source_path == SUPPORT_PANEL:
         bases = support_bases(source)
         ticket_flag = section(source, r'Area::Tickets => Some\("([^"]+)"\)')
-        constants = dict(CONSTANT.findall(source))
         for position, expression, handler in registrations(source):
             if expression == "base(area)":
                 selected = {"Tickets"} if "ticket_queue" in handler else bases.keys() - {"Tickets"}
@@ -67,7 +69,7 @@ for file in sorted((ROOT / 'crates').rglob('*.rs')):
             if m.start(1) not in explicit_literals and source[max(0,m.start()-250):m.start()].find('href=') < 0:
                 matches.append(m)
     for m in matches:
-        path = m[1] or localized_paths.get(m[2], '')
+        path = m[1] or constants.get(m[2], '')
         if not path.startswith(('/', '{prefix}')) or path.startswith('/internal/'):
             continue
         declared_path = path

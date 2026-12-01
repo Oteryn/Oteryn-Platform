@@ -8,6 +8,7 @@ import { pool } from '../../helpers.mjs';
 import { fixture } from '../../api/transport.mjs';
 import { gameJson, gamePeer, portalCommand, seededAccount, sourceTime } from '../../outbox-helpers.mjs';
 import { uuid7 } from '../../game-sim-helpers.mjs';
+import { recordedPrincipals } from '../../ledger/record.mjs';
 
 const outboxEnv = process.env.PORTAL_E2E_OUTBOX_ENV
   ? JSON.parse(await readFile(process.env.PORTAL_E2E_OUTBOX_ENV, 'utf8'))
@@ -263,6 +264,10 @@ test('GM applies, replaces and revokes MUTE and JAIL through Game receipts', asy
   expect((await post(page, step.target, { ...step.fields, _csrf: 'forged', code })).status()).toBe(403);
   await browserSubmit(page, stepForm, { code }, `${path}/step-up`);
   await expect(page).toHaveURL(url);
+  expect(await query(
+    "SELECT 1 FROM web_sessions WHERE account_id=$1 AND data#>>'{admin_control_step_up,step_up_at}' IS NOT NULL",
+    [gm.account.id],
+  )).toHaveLength(1);
 
   for (const role of ['game_viewer', 'game_support']) {
     const observer = await browser.newContext({
@@ -541,6 +546,8 @@ test('Staff moderation publishes a password-confirmed Game sanction once', async
     && response.request().method() === 'GET' && new URL(response.url()).pathname === sudo);
   await page.locator(`main a[href="${sudo}"]`).click();
   expect((await opened).status()).toBe(200);
+  await expect.poll(() => recordedPrincipals(info, '/{lang}/admin/moderation/enforcement/confirm', 'GET'))
+    .toContainEqual({actor: ['game_master_senior', 'moderator'], credential: 'session', status: 200});
   await expect(page.locator('html')).toHaveAttribute('lang', lang);
   const sudoForm = await formPayload(page.locator('form').filter({ has: page.locator('[name=current_password]') }));
   const sudoEvents = () => query(

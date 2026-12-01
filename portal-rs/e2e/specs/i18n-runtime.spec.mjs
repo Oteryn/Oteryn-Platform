@@ -36,6 +36,7 @@ for (const [route, actor, status] of [
   ['/admin/announcements/{id}/edit', 'staff', 404],
   // The default locale sweep has no configured enforcement profiles.
   ['/{lang}/admin/moderation/enforcement/confirm', 'staff', 404],
+  ['/admin/console/enforcement', 'staff', 404],
   ['/forgot-password', 'player', 200],
   ['/{lang}/shop/test-checkout/{intent}', 'player', 404],
   ['/{lang}/account/consents', 'player', 200],

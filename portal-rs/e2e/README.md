@@ -496,9 +496,12 @@ node run.mjs /absolute/scratch/env.json test specs/puzzles.spec.mjs
 The original flow specs remain. `inventory.py` scans module route declarations,
 expands locale/prefix aliases and records module-owned navigation in startup order.
 `inventory.json` retains sources, flags and methods. `route-expectations.json`
-records the explicit actor, status and refusal reason for each executed route.
-`routes.spec.mjs` exercises inventory rows by default. A row with `spec` and `case`
-uses that browser journey in each project. `navigation.spec.mjs` checks every
+records the actor, HTTP method, status and outcome for each route check.
+`routes.spec.mjs` exercises the default checks. An expectation with `spec` and
+`case` uses that journey and its recorded route responses in each project.
+Multiple journeys can witness the same route. Successful writes have their own
+checks alongside refusal probes, including password refusals that redirect.
+`navigation.spec.mjs` checks every
 registered destination, exact group links/labels, current section and keyboard
 and touch activation. `content.spec.mjs` additionally publishes bilingual news,
 events and Wiki articles and exercises media upload/read/delete. `oauth.spec.mjs`
@@ -527,8 +530,9 @@ node summarize.mjs
 ```
 
 The summarizer writes sanitized qualification.json and COVERAGE.md and fails if
-any route or registry section lacks a passing case in any project, any case was
-skipped/interrupted, any test failed, or any retry occurred. REPORT.md records
+any inventoried route method or registry section lacks qualifying evidence in
+any project, any case was skipped/interrupted, any test failed, or any retry
+occurred. REPORT.md records
 Rust acceptance and the concrete source fixes. The qualification source digest
 excludes only REPORT.md, qualification.json and COVERAGE.md so that a subsequent
 evidence-only commit can refer to the immutable tested source candidate.

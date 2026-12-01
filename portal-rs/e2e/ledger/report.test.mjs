@@ -49,6 +49,10 @@ test('coverage requires a response from the matching passing attempt', t => {
     hit,
     {...hit, route_pattern: '/admin/console/enforcement/step-up', method: 'POST', status: 303,
       form_action: {action: '/admin/console/enforcement/step-up', buttons: [null]}},
+    ...[['GET', 200], ['POST', 302], ['POST', 403]].map(([method, status]) => ({
+      ...hit, route_pattern: '/{lang}/admin/moderation/enforcement/confirm', method, status,
+      actor: ['game_master_senior', 'moderator'], credential: 'session', form_action: null,
+    })),
     {...hit, route_pattern: '/account/recovery-key', method: 'POST', form_action: null, worker: 0, retry: 0},
     {...hit, project: 'en-390', worker: 2, retry: 0},
     {...hit, test: 'search › expected failure', retry: 0},
@@ -70,7 +74,29 @@ test('coverage requires a response from the matching passing attempt', t => {
     (row.action ?? row.route) === '/admin/console/enforcement/step-up')
     .map(row => [row.id[0], row.hit]).sort(), [['F', true], ['R', true]]);
   assert.deepEqual(rows.filter(row => row.id.startsWith('R-') && row.method === 'POST' &&
-    row.route.startsWith('/admin/pages/{slug}/')).map(row => row.route), ['/admin/pages/{slug}/{lang}']);
+    row.route.startsWith('/admin/pages/{slug}/')).map(row => row.route).sort(), [
+    '/admin/pages/{slug}/{lang}',
+    '/admin/pages/{slug}/{lang}/revisions/{source}/restore',
+  ]);
+  const confirmation = rows.filter(row => row.id.startsWith('R-') &&
+    row.route === '/{lang}/admin/moderation/enforcement/confirm');
+  assert.deepEqual(confirmation.map(row => [row.method, row.http_2xx_or_3xx, row.http_selected_4xx]).sort(),
+    [['GET', true, false], ['POST', true, true]]);
+  for (const row of confirmation) {
+    assert.ok(row.evidence.every(hit => hit.credential === 'session'
+      && hit.actor.join(',') === 'game_master_senior,moderator'));
+  }
+  const instrumented = join(directory, 'llvm-run');
+  mkdirSync(join(instrumented, 'ledger-hits'), {recursive: true});
+  cpSync(results, join(instrumented, 'playwright.json'));
+  cpSync(captureFile, join(instrumented, 'ledger-hits/requests.jsonl'));
+  execFileSync(process.execPath, [join(directory, 'ledger/report.mjs')], {stdio: 'pipe', env: {
+    ...process.env,
+    PLAYWRIGHT_JSON_OUTPUT_FILE: join(instrumented, 'playwright.json'),
+    PORTAL_E2E_LEDGER_HITS: join(instrumented, 'ledger-hits'),
+    PORTAL_E2E_LEDGER_REPORT_DIR: instrumented,
+  }});
+  assert.deepEqual(JSON.parse(readFileSync(join(instrumented, 'ledger.json'))).rows, rows);
 
   saveResults(candidateCapture);
   rejects('Ledger captures do not match the Playwright run.', '--delta');

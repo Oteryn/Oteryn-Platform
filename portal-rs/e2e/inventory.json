@@ -426,6 +426,38 @@
       ]
     },
     {
+      "route": "/admin/console/enforcement",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/enforcement/mod.rs:226",
+        "crates/admin/src/console/enforcement/mod.rs:229"
+      ]
+    },
+    {
+      "route": "/admin/console/enforcement/step-up",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
+      ],
+      "methods": [
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/enforcement/mod.rs:230"
+      ]
+    },
+    {
       "route": "/denied",
       "crate": "admin",
       "flags": [

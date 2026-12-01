@@ -9,6 +9,8 @@ import { ledgerInventory } from './capture.mjs';
 
 export const inventory = ledgerInventory();
 export const forms = JSON.parse(readFileSync(new URL('./forms.json', import.meta.url)));
+const journeyRoutes = JSON.parse(readFileSync(new URL('../route-expectations.json', import.meta.url)))
+  .filter(row => row.spec);
 
 const parameter = /\{([^{}]+)\}/g;
 
@@ -36,6 +38,7 @@ function bySpecificity(a, b) {
 
 const routes = inventory.routes.map(row => row.route).sort(bySpecificity)
   .map(pattern => ({ pattern, match: matcher(pattern) }));
+const routePattern = pathname => routes.find(route => route.match.test(pathname))?.pattern ?? null;
 const destinations = forms.map(form => ({ ...form, match: matcher(form.action) }))
   .sort((a, b) => bySpecificity(a.action, b.action));
 
@@ -107,16 +110,14 @@ const directory = process.env.PORTAL_E2E_LEDGER_HITS ??
 const testDirectory = fileURLToPath(new URL('../', import.meta.url));
 const sessionCookie = /(?:^|;\s*)__Host-oteryn_session=([^;]+)/;
 const attempts = new WeakMap();
-let database;
-
-async function sessionActor(token) {
-  if (!database) {
-    database = pool();
-    database.options.allowExitOnIdle = true;
-    database.options.max = 2;
+async function sessionActor(token, fixture) {
+  if (!fixture.pool) {
+    fixture.pool = pool(fixture.database);
+    fixture.pool.options.allowExitOnIdle = true;
+    fixture.pool.options.max = 2;
   }
   const hash = createHash('sha256').update(token).digest();
-  const { rows } = await database.query(`
+  const { rows } = await fixture.pool.query(`
     SELECT s.account_id, ARRAY(SELECT r.key FROM account_roles ar JOIN roles r ON r.id = ar.role_id
                  WHERE ar.account_id = s.account_id ORDER BY r.key) AS roles
     FROM web_sessions s
@@ -149,7 +150,7 @@ function currentAttempt() {
   return attempt;
 }
 
-async function attribute(hit, headers) {
+async function attribute(hit, headers, fixture) {
   const { authorization, cookie } = await headers;
   if (authorization !== undefined) {
     hit.row.credential = /^Bearer(?:\s|$)/i.test(authorization) ? 'bearer' : 'authorization';
@@ -163,21 +164,22 @@ async function attribute(hit, headers) {
     return;
   }
   try {
-    hit.row.actor = await sessionActor(token);
+    hit.row.actor = await sessionActor(token, fixture);
   } catch {
     hit.attempt.errors.add('session actor lookup');
   }
 }
 
-function start(url, method, headers) {
+function start(url, method, headers, fixtures) {
   const attempt = currentAttempt();
   if (!attempt) return null;
   const { info } = attempt;
   const target = new URL(url);
   const origin = new URL(info.project.use.baseURL).origin;
-  const local = target.origin === origin;
+  const fixture = fixtures.outbox?.origin === target.origin ? fixtures.outbox
+    : target.origin === origin ? fixtures.main : null;
   const row = {
-    route_pattern: local ? routes.find(route => route.match.test(target.pathname))?.pattern ?? null : null,
+    route_pattern: fixture ? routePattern(target.pathname) : null,
     method,
     status: null,
     actor: null,
@@ -189,15 +191,23 @@ function start(url, method, headers) {
     worker: info.workerIndex,
     retry: info.retry,
   };
-  const hit = { attempt, row, local };
-  if (local) {
-    hit.actor = attribute(hit, headers).catch(() => {
+  const hit = { attempt, row, local: Boolean(fixture) };
+  if (fixture) {
+    hit.actor = attribute(hit, headers, fixture).catch(() => {
       // Chromium may drop header data for requests that never received a response.
       hit.missingHeaders = true;
     });
   }
   attempt.hits.push(hit);
   return hit;
+}
+
+function finish(hit, url, status, location) {
+  hit.row.status = status;
+  if (hit.local && status >= 300 && status < 400 && location && URL.canParse(location, url)) {
+    const destination = new URL(location, url);
+    if (destination.origin === new URL(url).origin) hit.redirect = routePattern(destination.pathname);
+  }
 }
 
 export async function recordedPrincipals(info, route, method) {
@@ -221,9 +231,33 @@ export async function flushRecorder(info) {
   appendFileSync(attempt.file, lines.map(row => JSON.stringify({capture, ...row}) + '\n').join(''));
   attempts.delete(info);
   if (attempt.errors.size) throw new Error(`Ledger recorder failed: ${[...attempt.errors].sort().join(', ')}`);
+  const spec = relative(testDirectory, info.file);
+  const expected = new Set(journeyRoutes.filter(row => row.spec === spec && row.case === info.title)
+    .map(row => row.route));
+  if (expected.size) {
+    const responses = new Map();
+    for (const {row, redirect} of attempt.hits) {
+      if (!expected.has(row.route_pattern) || row.status === null) continue;
+      const response = [row.route_pattern, row.method, row.status, redirect ?? null];
+      responses.set(JSON.stringify(response), response);
+    }
+    await info.attach('journey-route-responses', {
+      body: JSON.stringify([...responses.values()]),
+      contentType: 'application/json',
+    });
+  }
 }
 
 export function installRecorder() {
+  // Snapshot fixture connection settings before auto fixtures replace process.env.
+  const database = env => env.PORTAL_E2E_DATABASE_URL || env.OTERYN_DATABASE_URL;
+  const fixtures = { main: { database: database(process.env) } };
+  if (process.env.PORTAL_E2E_OUTBOX_ENV) {
+    const env = JSON.parse(readFileSync(process.env.PORTAL_E2E_OUTBOX_ENV, 'utf8'));
+    const connection = database(env);
+    if (!connection) throw new Error('The outbox fixture requires its own database URL');
+    fixtures.outbox = { origin: new URL(env.PORTAL_E2E_ORIGIN).origin, database: connection };
+  }
   // Resolve the runner's copy. Other dependencies can install a separate
   // playwright-core version alongside it.
   const require = createRequire(import.meta.url);
@@ -237,11 +271,11 @@ export function installRecorder() {
     implementation.on('request', event => {
       const { url, method, headers } = event;
       const credentials = Object.fromEntries(Object.entries(headers).map(([key, value]) => [key.toLowerCase(), value]));
-      apiRequests.set(event, start(url, method, credentials));
+      apiRequests.set(event, start(url, method, credentials, fixtures));
     });
     implementation.on('requestfinished', event => {
       const hit = apiRequests.get(event.requestEvent);
-      if (hit) hit.row.status = event.statusCode;
+      if (hit) finish(hit, event.requestEvent.url, event.statusCode, event.headers.location);
     });
   };
   const watchForms = async (context, page) => {
@@ -284,13 +318,13 @@ export function installRecorder() {
           // Attach a rejection handler immediately, including on external requests.
           return null;
         });
-        browserRequests.set(request, start(request.url(), request.method(), headers));
+        browserRequests.set(request, start(request.url(), request.method(), headers, fixtures));
       });
       context.on('response', response => {
         const request = response.request();
         const hit = browserRequests.get(request);
         if (!hit) return;
-        hit.row.status = response.status();
+        finish(hit, request.url(), response.status(), response.headers().location);
         if (!hit.local || !request.isNavigationRequest() || request.redirectedFrom()) return;
         hit.form = (async () => {
           // Chromium document IDs are CDP loader IDs. Only the original

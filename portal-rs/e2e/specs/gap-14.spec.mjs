@@ -4,6 +4,39 @@ import {readFile} from 'node:fs/promises';
 import {test, expect} from '../fixtures.mjs';
 import * as OTPAuth from 'otpauth';
 import {csrfRejected, login, password, submit, pool, waitForLoginBudget} from '../helpers.mjs';
+import {query, seededAccount, seededLogin} from '../staff-rbac-helpers.mjs';
+
+for (const localized of [true, false]) {
+  test(`password confirmation persists through the ${localized ? 'localized' : 'unprefixed'} account sudo route`, async ({page}, info) => {
+    const lang = info.project.metadata.locale;
+    const account = await seededAccount(lang);
+    await seededLogin(page, lang, account);
+    const route = localized ? `/${lang}/account/sudo` : '/account/sudo';
+    const opened = await page.goto(route);
+    expect(opened.status()).toBe(200);
+    expect(new URL(opened.url()).pathname).toBe(route);
+    await expect(page.locator('html')).toHaveAttribute('lang', lang);
+    const current_password = account.password;
+    const _csrf = await page.locator('main input[name=_csrf]').inputValue();
+    const write = fields => page.request.post(route, {
+      form: fields, headers: {origin: new URL(page.url()).origin}, maxRedirects: 0,
+    });
+    const confirmations = () => query(
+      "SELECT 1 AS confirmed FROM credential_security_events WHERE account_id=$1 AND kind='sudo_confirmed'",
+      [account.id],
+    );
+    await csrfRejected(page, route, {current_password});
+    const wrong = await write({_csrf, current_password: current_password + 'wrong'});
+    expect(wrong.status()).toBe(302);
+    expect(wrong.headers().location).toBe(`/${lang}/account/sudo`);
+    expect(await confirmations()).toEqual([]);
+    const confirmed = await write({_csrf, current_password});
+    expect(confirmed.status()).toBe(302);
+    expect(confirmed.headers().location).toBe(`/${lang}/account/security`);
+    expect(await confirmations()).toEqual([{confirmed: 1}]);
+    expect(await query('SELECT 1 FROM web_sessions WHERE account_id=$1 AND sudo_until>now()', [account.id])).toHaveLength(1);
+  });
+}
 
 function seedAccount(lang) {
   const account = {email: `account-actions-${crypto.randomUUID()}@example.invalid`, password: password(), locale: lang};

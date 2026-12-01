@@ -613,11 +613,16 @@ test('control step-up validates request binding and consumes a fresh TOTP', asyn
   await csrfRejected(staff, `${review}/${request}`);
   expect((await postAdmin(staff, `${review}/${request}`, { _csrf: token })).status()).toBe(403);
 
-  await staff.goto(scoped);
+  expect((await staff.goto(scoped)).status()).toBe(200);
   await expect.poll(() => manager.totp.counter(), { timeout: 35_000 }).toBeGreaterThan(manager.enrollmentCounter);
   const code = manager.totp.generate();
   await staff.getByLabel(codeLabel).fill(code);
-  const [success] = await Promise.all([staff.waitForNavigation(), staff.locator('main button').click()]);
+  const [success] = await Promise.all([
+    staff.waitForResponse(response => response.request().isNavigationRequest()
+      && response.request().method() === 'POST'
+      && new URL(response.url()).pathname === path),
+    staff.locator('main button').click(),
+  ]);
   expect(success.status()).toBe(200);
   await expect(staff.getByRole('heading', { level: 1 })).toHaveText(polish
     ? 'Potwierdzenie zapisane. Wróć do pierwotnej operacji i wyślij ją ponownie.'

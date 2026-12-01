@@ -554,6 +554,7 @@ function destinations(actor, locale) {
       targets.set(sample(path, locale), path.endsWith('/edit') ? 404 : 200);
     }
     targets.set(sample('/{lang}/admin/moderation/enforcement/confirm', locale), 404);
+    targets.set('/admin/console/enforcement', 404);
   } else {
     targets.set(`/${locale}/wiki/creatures`, 503);
   }
