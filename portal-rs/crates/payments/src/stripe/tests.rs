@@ -152,6 +152,25 @@ fn provider(pool: PgPool, transport: Arc<dyn Transport>, sandbox: bool) -> Strip
     }
 }
 
+pub(crate) fn refund_history_provider(
+    pool: PgPool,
+    environment: &str,
+    merchant: &str,
+) -> StripeProvider {
+    let mut provider = provider(
+        pool,
+        Arc::new(QualifiedRemote {
+            sandbox: true,
+            merchant: Some("acct_history"),
+            ..Default::default()
+        }),
+        true,
+    );
+    provider.environment = environment.into();
+    provider.merchant = Some(merchant.into());
+    provider
+}
+
 fn assert_checkout(request: &Request<String>, operation: Uuid, order: Uuid) {
     assert_eq!(request.method(), "POST");
     assert_eq!(request.uri(), "https://api.stripe.com/v1/checkout/sessions");
@@ -3331,6 +3350,16 @@ async fn postgres_staff_dispatch_refunds_verified_stripe_capture_without_credit(
             .bind(order.order_id)
             .fetch_one(&h.pool)
             .await?;
+    let mut wrong_key = provider.clone();
+    wrong_key.transport = Arc::new(QualifiedRemote {
+        merchant: Some("acct_other"),
+        ..Default::default()
+    });
+    let wrong_dispatch = crate::refund_policy::Dispatch::for_checkout(
+        h.pool.clone(),
+        provider.environment.clone(),
+        Some(wrong_key),
+    );
     let dispatch = crate::refund_policy::Dispatch::for_checkout(
         h.pool.clone(),
         provider.environment.clone(),
@@ -3353,6 +3382,21 @@ async fn postgres_staff_dispatch_refunds_verified_stripe_capture_without_credit(
             .await
             .is_err()
     );
+    use crate::refund_policy::Refusal::UnavailablePurchase;
+    assert_eq!(
+        wrong_dispatch.preview_in(&mut tx, intent, None).await,
+        Err(UnavailablePurchase)
+    );
+    assert_eq!(
+        wrong_dispatch
+            .queue_in(&mut tx, intent, request, None, actor, None)
+            .await,
+        Err(UnavailablePurchase)
+    );
+    let pre_credit: i64 = sqlx::query_scalar("SELECT count(*) FROM stripe_pre_credit_refunds")
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(pre_credit, 0);
     dispatch
         .queue_in(&mut tx, intent, request, None, actor, None)
         .await?;
@@ -3454,6 +3498,15 @@ async fn postgres_round_two_final_voluntary_refund_settles_cumulative_principal(
 
 #[tokio::test]
 async fn postgres_checkout_refuses_new_refunds_for_another_stripe_merchant() -> TestResult {
+    checkout_refund_merchant_admission(false).await
+}
+
+#[tokio::test]
+async fn postgres_checkout_refuses_new_refunds_with_a_rotated_stripe_key() -> TestResult {
+    checkout_refund_merchant_admission(true).await
+}
+
+async fn checkout_refund_merchant_admission(rotated_key: bool) -> TestResult {
     use crate::{
         account::Locale,
         refund_policy::{JOB_KIND, QUEUED_CODE},
@@ -3476,16 +3529,23 @@ async fn postgres_checkout_refuses_new_refunds_for_another_stripe_merchant() -> 
         .await?;
         h.assert_state(&order, OrderState::Paid, 100).await?;
 
-        let mut wrong_merchant = provider.clone();
-        wrong_merchant.merchant = Some("acct_other".into());
-        let wrong_app = h.checkout_app(h.service(&wrong_merchant)?);
+        let mut wrong = provider.clone();
+        if rotated_key {
+            wrong.key = "sk_live_other_merchant_fixture".into();
+            wrong.transport = Arc::new(QualifiedRemote {
+                merchant: Some("acct_other"),
+                ..Default::default()
+            });
+        } else {
+            wrong.merchant = Some("acct_other".into());
+        }
+        let wrong_app = h.checkout_app(h.service(&wrong)?);
         let disabled = CoinPurchases::with_stripe(
             h.pool.clone(),
             settings(&provider)?,
             provider,
             Arc::new(settlement::Host(h.pool.clone())),
         );
-        assert!(!disabled.refunds_enabled());
         let disabled_app = h.checkout_app(Arc::new(disabled));
         let (app, cookie) = h.checkout_browser(h.coins.clone()).await?;
         let request_id = Uuid::now_v7();
@@ -3513,10 +3573,16 @@ async fn postgres_checkout_refuses_new_refunds_for_another_stripe_merchant() -> 
                 )))
         };
 
-        let page = disabled_app.clone().oneshot(get()?).await?;
-        assert_eq!(page.status(), StatusCode::OK);
-        let html = String::from_utf8(to_bytes(page.into_body(), 65536).await?.to_vec())?;
-        assert!(!html.contains("name=\"refund_request\""));
+        let refused = wrong_app.clone().oneshot(post(40, csrf)?).await?;
+        assert_eq!(refused.status(), StatusCode::NOT_FOUND);
+        let body = String::from_utf8(to_bytes(refused.into_body(), 4096).await?.to_vec())?;
+        assert_eq!(body, locale.text("coin-refund-unavailable"));
+        for unavailable in [&disabled_app, &wrong_app] {
+            let page = unavailable.clone().oneshot(get()?).await?;
+            assert_eq!(page.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(page.into_body(), 65536).await?.to_vec())?;
+            assert!(!html.contains("name=\"refund_request\""));
+        }
         assert_eq!(
             disabled_app
                 .clone()
@@ -3533,10 +3599,6 @@ async fn postgres_checkout_refuses_new_refunds_for_another_stripe_merchant() -> 
             app.clone().oneshot(post(0, csrf)?).await?.status(),
             StatusCode::BAD_REQUEST
         );
-        let refused = wrong_app.clone().oneshot(post(40, csrf)?).await?;
-        assert_eq!(refused.status(), StatusCode::NOT_FOUND);
-        let body = String::from_utf8(to_bytes(refused.into_body(), 4096).await?.to_vec())?;
-        assert_eq!(body, locale.text("coin-refund-unavailable"));
         h.assert_state(&order, OrderState::Paid, 100).await?;
 
         let effects: (i64, i64, i64, i64, i64) = sqlx::query_as(

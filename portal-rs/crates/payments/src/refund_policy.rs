@@ -103,6 +103,13 @@ pub struct Refund {
     pub amount: Amount,
 }
 
+/// A deferred delivery needs a new lease without spending a POST attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    Complete,
+    Deferred,
+}
+
 impl Dispatch {
     pub(crate) fn for_checkout(
         pool: PgPool,
@@ -122,13 +129,36 @@ impl Dispatch {
         }
         let sandbox = CoinSettings::from_lookup(&lookup);
         if sandbox.enabled {
-            return Some(Self {
-                pool,
-                environment: sandbox.environment,
-                stripe: None,
-            });
+            return Some(Self::for_checkout(pool, sandbox.environment, None));
+        }
+        let (settings, stripe) = StripeProvider::configured(pool.clone(), lookup)?;
+        Some(Self::for_checkout(pool, settings.environment, Some(stripe)))
+    }
+
+    /// Existing jobs retain delivery credentials when the sales catalogue is removed.
+    pub fn configured_delivery(
+        pool: PgPool,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Option<Self> {
+        if lookup("OTERYN_REFUNDS_ENABLED").as_deref() != Some("true") {
+            return None;
+        }
+        let sandbox = CoinSettings::from_lookup(&lookup);
+        if sandbox.enabled {
+            return Some(Self::for_checkout(pool, sandbox.environment, None));
         }
         Self::configured_stripe(pool, lookup)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn with_test_stripe_transport(
+        mut self,
+        send: impl Fn(axum::http::Request<String>) -> Result<Vec<u8>, Error> + Send + Sync + 'static,
+    ) -> Self {
+        if let Some(stripe) = &mut self.stripe {
+            stripe.set_test_transport(send);
+        }
+        self
     }
 
     pub fn claim_scope(&self) -> outbox::CoinRefundScope {
@@ -147,7 +177,7 @@ impl Dispatch {
     pub fn configured_recovery(
         pool: PgPool,
         lookup: impl Fn(&str) -> Option<String>,
-    ) -> Option<impl outbox::Cleanup> {
+    ) -> Option<Self> {
         if CoinSettings::from_lookup(&lookup).enabled {
             return None;
         }
@@ -155,7 +185,7 @@ impl Dispatch {
     }
 
     fn configured_stripe(pool: PgPool, lookup: impl Fn(&str) -> Option<String>) -> Option<Self> {
-        let (settings, stripe) = StripeProvider::configured(pool.clone(), lookup)?;
+        let (settings, stripe) = StripeProvider::configured_settlement(pool.clone(), lookup)?;
         Some(Self {
             pool,
             environment: settings.environment,
@@ -297,11 +327,13 @@ impl Dispatch {
             .bind(purchase.id)
             .fetch_optional(&mut *tx)
             .await?;
-            if booked == Some(request_id)
-                || (booked.is_none()
-                    && state == "succeeded"
-                    && verified_pre_credit(tx, purchase.id, merchant).await?)
-            {
+            let fresh = booked.is_none()
+                && state == "succeeded"
+                && verified_pre_credit(tx, purchase.id, merchant).await?;
+            if booked == Some(request_id) || fresh {
+                if fresh {
+                    self.verify_booking_merchant().await?;
+                }
                 return Ok(Refund {
                     request_id,
                     intent,
@@ -325,15 +357,16 @@ impl Dispatch {
                 if state != "succeeded" || purchase.state != "paid" || purchase.review_required {
                     return Err(Refusal::UnavailablePurchase);
                 }
-                if let Some(merchant) = merchant
-                    && self
-                        .refund_capture(&mut *tx, purchase.id, intent, merchant)
-                        .await?
-                        .is_none()
+                if self
+                    .stripe
+                    .as_ref()
+                    .is_some_and(|stripe| stripe.merchant().is_some())
+                    && self.refund_capture(&mut *tx, purchase.id).await?.is_none()
                 {
                     return Err(Refusal::UnavailablePurchase);
                 }
                 check_in(tx, purchase.payer_account_id, purchase.id, coins).await?;
+                self.verify_booking_merchant().await?;
             }
         }
         let minor_units = proportional_amount(purchase.coins, purchase.minor_units, coins)?;
@@ -352,7 +385,60 @@ impl Dispatch {
         })
     }
 
-    pub async fn deliver(&self, job: &Job) -> Result<(), Error> {
+    async fn verify_booking_merchant(&self) -> Result<(), Refusal> {
+        if let Some(stripe) = &self.stripe {
+            stripe
+                .verify_refund_merchant()
+                .await
+                .map_err(|error| match error {
+                    Error::InvalidInput => Refusal::UnavailablePurchase,
+                    _ => Refusal::Unavailable,
+                })?;
+        }
+        Ok(())
+    }
+
+    // Only examine orders already scoped to the authenticated payer.
+    pub(crate) async fn offerable_orders(&self, orders: &[Uuid]) -> Result<Vec<Uuid>, sqlx::Error> {
+        if orders.is_empty() {
+            return Ok(Vec::new());
+        }
+        let provider = if self.stripe.is_some() {
+            "stripe"
+        } else {
+            "test"
+        };
+        let orders = sqlx::query_scalar(
+            "SELECT o.id FROM coin_purchase_orders o JOIN payment_intents p ON p.id=o.payment_intent_id
+             WHERE o.id=ANY($1) AND o.environment=$2 AND p.provider=$3
+               AND o.state='paid' AND o.code='COIN_ORDER_PAID' AND NOT o.review_required
+               AND p.state='succeeded' AND o.payer_account_id=p.account_id
+               AND o.minor_units=p.amount AND o.currency=p.currency",
+        )
+        .bind(orders)
+        .bind(&self.environment)
+        .bind(provider)
+        .fetch_all(&self.pool)
+        .await?;
+        let Some(stripe) = &self.stripe else {
+            return Ok(orders);
+        };
+        let captures = if stripe.merchant().is_some() && !orders.is_empty() {
+            self.refund_captures(&self.pool, &orders)
+                .await?
+                .into_iter()
+                .map(|capture| capture.order_id)
+                .collect()
+        } else {
+            orders
+        };
+        if captures.is_empty() || stripe.verify_refund_merchant().await.is_err() {
+            return Ok(Vec::new());
+        }
+        Ok(captures)
+    }
+
+    pub async fn deliver(&self, job: &Job) -> Result<Delivery, Error> {
         if job.kind != JOB_KIND || job.payload.len() > 1024 {
             return Err(Error::InvalidInput);
         }
@@ -360,13 +446,23 @@ impl Dispatch {
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
         let purchase = lock_delivery_in(&mut tx, &refund, &self.environment).await?;
-        if let Some(merchant) = self.stripe.as_ref().and_then(StripeProvider::merchant) {
-            self.refund_capture(&mut *tx, refund.order, refund.intent, merchant)
+        if self
+            .stripe
+            .as_ref()
+            .and_then(StripeProvider::merchant)
+            .is_some()
+        {
+            self.refund_capture(&mut *tx, refund.order)
                 .await?
                 .ok_or(Error::Unavailable)?;
         }
         if payout_in(&mut tx, refund.request_id).await?.is_some() {
-            return Ok(());
+            return Ok(Delivery::Complete);
+        }
+        if let Some(stripe) = &self.stripe
+            && stripe.verify_refund_merchant().await.is_err()
+        {
+            return Ok(Delivery::Deferred);
         }
         let send = if refund.coins == 0 {
             let merchant = self
@@ -416,7 +512,7 @@ impl Dispatch {
         let outcome = match &self.stripe {
             Some(stripe) if may_post => {
                 match stripe
-                    .refund_outcome(
+                    .post_booked_refund(
                         refund.intent,
                         &refund.amount,
                         tagged.then_some(refund.request_id),
@@ -424,42 +520,56 @@ impl Dispatch {
                     .await
                 {
                     Ok(outcome) => outcome,
-                    Err(_) => return self.recover_stripe(stripe, &refund, tagged).await,
+                    Err(_) => {
+                        self.recover_stripe(stripe, &refund, tagged).await?;
+                        return Ok(Delivery::Complete);
+                    }
                 }
             }
-            Some(stripe) => return self.recover_stripe(stripe, &refund, tagged).await,
+            Some(stripe) => {
+                self.recover_stripe(stripe, &refund, tagged).await?;
+                return Ok(Delivery::Complete);
+            }
             None if send => RefundOutcome::Paid(crate::TestProvider::refund_reference(
                 refund.intent,
                 &refund.amount,
             )?),
             None => return Err(Error::IllegalTransition),
         };
-        self.finish(&refund, outcome).await
+        self.finish(&refund, outcome).await?;
+        Ok(Delivery::Complete)
     }
 
     async fn refund_capture<'e>(
         &self,
         db: impl sqlx::PgExecutor<'e>,
         order: Uuid,
-        intent: Uuid,
-        merchant: &str,
     ) -> Result<Option<RefundReadback>, sqlx::Error> {
+        Ok(self.refund_captures(db, &[order]).await?.pop())
+    }
+
+    async fn refund_captures<'e>(
+        &self,
+        db: impl sqlx::PgExecutor<'e>,
+        orders: &[Uuid],
+    ) -> Result<Vec<RefundReadback>, sqlx::Error> {
         sqlx::query_as(
-            "SELECT c.capture_id,c.payment_intent,c.minor_units AS principal
+            "SELECT c.order_id,c.capture_id,c.payment_intent,c.minor_units AS principal
              FROM stripe_capture_evidence c
              JOIN stripe_checkouts s USING(order_id)
              JOIN coin_purchase_orders o ON o.id=c.order_id
              JOIN payment_intents i ON i.id=o.payment_intent_id
-             WHERE c.order_id=$1 AND i.id=$2 AND i.provider='stripe'
+             WHERE c.order_id=ANY($1) AND i.provider='stripe'
                AND i.provider_reference=s.session_id AND c.payment_intent=s.payment_intent
-               AND c.environment=$3 AND o.environment=$3 AND c.merchant=$4
-               AND i.currency=c.currency AND i.amount=c.minor_units",
+               AND s.captured_at IS NOT NULL
+               AND c.environment=$2 AND o.environment=$2 AND c.merchant=$3
+               AND i.currency=c.currency AND i.amount=c.minor_units
+               AND o.payer_account_id=i.account_id AND o.minor_units=i.amount AND o.currency=i.currency",
         )
-        .bind(order)
-        .bind(intent)
+        .bind(orders)
         .bind(&self.environment)
-        .bind(merchant)
-        .fetch_optional(db)
+        .bind(self.stripe.as_ref().and_then(StripeProvider::merchant))
+        .fetch_all(db)
         .await
     }
 
@@ -469,9 +579,8 @@ impl Dispatch {
         refund: &Refund,
         tagged: bool,
     ) -> Result<(), Error> {
-        let merchant = stripe.merchant().ok_or(Error::Unavailable)?;
         let capture = self
-            .refund_capture(&self.pool, refund.order, refund.intent, merchant)
+            .refund_capture(&self.pool, refund.order)
             .await?
             .ok_or(Error::Unavailable)?;
         let (refunded, outcome) = stripe.read_refund(&capture, refund, tagged).await?;
@@ -579,7 +688,7 @@ async fn verified_pre_credit(
                AND i.provider='stripe' AND i.state='succeeded' AND i.account_id=o.payer_account_id
                AND i.amount=o.minor_units AND i.currency=o.currency
                AND s.session_id=i.provider_reference AND s.payment_intent=c.payment_intent
-               AND c.environment=o.environment AND c.merchant=$2
+               AND s.captured_at IS NOT NULL AND c.environment=o.environment AND c.merchant=$2
                AND c.minor_units=i.amount AND c.currency=i.currency
                AND EXISTS (SELECT FROM payment_events e
                            WHERE e.intent_id=i.id AND e.provider='stripe' AND e.state='succeeded')
@@ -935,6 +1044,7 @@ impl Dispatch {
         let settled = payout_in(&mut tx, refund.request_id).await?.is_some();
         tx.commit().await?;
         if !settled {
+            stripe.verify_refund_merchant().await?;
             self.recover_stripe(stripe, &refund, tagged).await?;
         }
         sqlx::query("UPDATE outbox SET state='done',last_error=NULL,updated_at=now() WHERE id=$1 AND state='dead'")

@@ -386,25 +386,78 @@ async fn postgres_wallet_four_eyes_atomicity_concurrency_and_revocation() {
 #[tokio::test]
 async fn postgres_staff_approval_dispatches_the_unspent_purchase_lot_once()
 -> Result<(), Box<dyn std::error::Error>> {
+    staff_approval_dispatches_purchase_lot(false).await
+}
+
+#[tokio::test]
+async fn postgres_staff_approval_rechecks_stripe_credential_after_proposal()
+-> Result<(), Box<dyn std::error::Error>> {
+    staff_approval_dispatches_purchase_lot(true).await
+}
+
+async fn staff_approval_dispatches_purchase_lot(
+    stripe: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use oteryn_payments::refund_policy::{Dispatch, Refusal};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let h = Harness::new().await.ok_or("PostgreSQL required")?;
     let intent = Uuid::now_v7();
     let order = Uuid::now_v7();
     let invoice = Uuid::now_v7();
-    let settings = |key: &str| match key {
-        "OTERYN_REFUNDS_ENABLED" | "PORTAL_COIN_PURCHASES_ENABLED" => Some("true".into()),
+    let dir = std::env::temp_dir().join(format!("commerce-refund-{order}"));
+    std::fs::create_dir(&dir)?;
+    let key_path = dir.join("key");
+    let secret_path = dir.join("webhook");
+    std::fs::write(&key_path, "sk_test_commerce_refund_fixture")?;
+    std::fs::write(&secret_path, "whsec_commerce_refund_fixture")?;
+    let settings = |key: &str| {
+        match key {
+        "OTERYN_REFUNDS_ENABLED" => Some("true".into()),
+        "PORTAL_COIN_PURCHASES_ENABLED" if !stripe => Some("true".into()),
+        "OTERYN_STRIPE_ENABLED" if stripe => Some("true".into()),
         "OTERYN_ENV" => Some("testing".into()),
         "OTERYN_PUBLIC_ORIGIN" => Some("https://staff.test".into()),
+        "OTERYN_STRIPE_MERCHANT_ACCOUNT" => Some("acct_staff".into()),
+        "OTERYN_STRIPE_SECRET_KEY_FILE" => Some(key_path.display().to_string()),
+        "OTERYN_STRIPE_WEBHOOK_SECRET_FILE" => Some(secret_path.display().to_string()),
+        "PORTAL_COIN_PACKAGES" if stripe => Some(r#"[{"id":"01934f10-7c02-7001-805b-3b1122334402","title":"100 coins","coins":100,"price":{"minor_units":499,"currency":"PLN","exponent":2},"valid_for_seconds":120}]"#.into()),
         _ => None,
+    }
     };
-    let dispatch = oteryn_payments::refund_policy::Dispatch::configured(h.pool.clone(), settings)
-        .ok_or("coin refund fixture must be enabled")?;
+    let rotated = Arc::new(AtomicBool::new(false));
+    let key_rotated = rotated.clone();
+    let dispatch = Dispatch::configured(h.pool.clone(), settings)
+        .ok_or("coin refund fixture must be enabled")?
+        .with_test_stripe_transport(move |req| {
+            let response = match (req.method().as_str(), req.uri().path()) {
+                ("GET", "/v1/account") => serde_json::json!({
+                    "id": if key_rotated.load(Ordering::SeqCst) { "acct_other" } else { "acct_staff" },
+                }),
+                ("POST", "/v1/refunds") => serde_json::json!({
+                    "id":"re_admin", "status":"succeeded", "amount":199,
+                    "currency":"pln", "payment_intent":"pi_staff",
+                }),
+                _ => return Err(oteryn_payments::Error::InvalidInput),
+            };
+            serde_json::to_vec(&response).map_err(|_| oteryn_payments::Error::InvalidInput)
+        });
+    std::fs::remove_dir_all(&dir)?;
     let mut effects = domain_effects(h.pool.clone(), flags(), None);
     effects.payments.coin_refunds = Some(dispatch.clone());
     let service = Commerce::new(h.pool.clone(), Authority(h.pool.clone()), effects, flags());
+    let (provider, environment, reference) = if stripe {
+        ("stripe", "stripe:testing", "cs_staff".to_owned())
+    } else {
+        ("test", "testing", intent.to_string())
+    };
     sqlx::query("INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
-                 VALUES($1,$2,'test',$1::uuid::text,499,'PLN','succeeded')")
-        .bind(intent).bind(h.target).execute(&h.pool).await?;
+                 VALUES($1,$2,$3,$4,499,'PLN','succeeded')")
+        .bind(intent).bind(h.target).bind(provider).bind(&reference).execute(&h.pool).await?;
     sqlx::query(
         "INSERT INTO invoices(id,intent_id,account_id,amount,currency) VALUES($1,$2,$3,499,'PLN')",
     )
@@ -415,11 +468,26 @@ async fn postgres_staff_approval_dispatches_the_unspent_purchase_lot_once()
     .await?;
     sqlx::query("WITH quote AS (
         INSERT INTO coin_purchase_quotes(id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at)
-        VALUES(uuidv7(),$1,uuidv7(),100,499,'PLN',2,'testing',now()) RETURNING id,package_id
+        VALUES(uuidv7(),$1,uuidv7(),100,499,'PLN',2,$5,now()) RETURNING id,package_id
     ) INSERT INTO coin_purchase_orders(id,payer_account_id,request_id,quote_id,package_id,coins,
               minor_units,currency,exponent,environment,payment_intent_id,state,code,receipt_id)
-      SELECT $2,$1,uuidv7(),id,package_id,100,499,'PLN',2,'testing',$3,'paid','COIN_ORDER_PAID',$4 FROM quote")
-        .bind(h.target).bind(order).bind(intent).bind(invoice).execute(&h.pool).await?;
+      SELECT $2,$1,uuidv7(),id,package_id,100,499,'PLN',2,$5,$3,'paid','COIN_ORDER_PAID',$4 FROM quote")
+        .bind(h.target).bind(order).bind(intent).bind(invoice).bind(environment).execute(&h.pool).await?;
+    if stripe {
+        sqlx::query(
+            "WITH checkout AS (
+                INSERT INTO stripe_checkouts(order_id,session_id,payment_intent,captured_at)
+                VALUES($1,'cs_staff','pi_staff',now()) RETURNING *
+             ), request AS (
+                INSERT INTO stripe_checkout_requests(order_id,environment,merchant,request_key,minor_units,currency,request_body)
+                SELECT order_id,'stripe:testing','acct_staff',uuidv7(),499,'PLN','' FROM checkout RETURNING *
+             )
+             INSERT INTO stripe_capture_evidence(order_id,environment,merchant,capture_id,payment_intent,captured_at,
+                method,market,authentication,minor_units,currency)
+             SELECT order_id,environment,merchant,'ch_staff','pi_staff',now(),'card','PL','authenticated',
+                minor_units,currency FROM request",
+        ).bind(order).execute(&h.pool).await?;
+    }
     let ledger = h.effects().wallet.with_coin_maturity(true);
     let mut tx = h.pool.begin().await?;
     sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES($1)")
@@ -470,6 +538,17 @@ async fn postgres_staff_approval_dispatches_the_unspent_purchase_lot_once()
         Err(Error::Denied)
     ));
     assert_eq!(h.count("outbox").await, 0);
+    if stripe {
+        rotated.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            service.approve(second, requested.request_id).await,
+            Err(Error::RefundPolicy(Refusal::UnavailablePurchase))
+        ));
+        assert_eq!(h.count("outbox").await, 0);
+        assert_eq!(h.count("wallet_incoming_capacity").await, 0);
+        assert_eq!(ledger.balance(h.target).await?.available, 540);
+        rotated.store(false, Ordering::SeqCst);
+    }
     assert!(!service.approve(second, requested.request_id).await?.pending);
     assert!(
         service

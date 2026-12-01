@@ -539,6 +539,29 @@ fn register_security_notifications(
     }
     Ok(())
 }
+fn register_coin_refunds(
+    registry: &mut Registry,
+    pool: &PgPool,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<(), String> {
+    if let Some(refunds) =
+        oteryn_payments::refund_policy::Dispatch::configured_delivery(pool.clone(), &lookup)
+    {
+        registry.coin_refund_scope = Some(refunds.claim_scope());
+        registry.register(oteryn_payments::refund_policy::JOB_KIND, Arc::new(refunds))?;
+    }
+    if let Some(recovery) =
+        oteryn_payments::refund_policy::Dispatch::configured_recovery(pool.clone(), &lookup)
+    {
+        registry.cleanup(
+            oteryn_payments::refund_policy::RECOVERY_JOB,
+            60,
+            Arc::new(recovery),
+        )?;
+    }
+    Ok(())
+}
+
 const STATS_WATCHES_JOB: &str = "stats.watches";
 
 pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::error::Error>> {
@@ -553,21 +576,7 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
             Arc::new(expiry),
         )?;
     }
-    if let Some(refunds) =
-        oteryn_payments::refund_policy::Dispatch::configured(pool.clone(), lookup)
-    {
-        registry.coin_refund_scope = Some(refunds.claim_scope());
-        registry.register(oteryn_payments::refund_policy::JOB_KIND, Arc::new(refunds))?;
-    }
-    if let Some(recovery) =
-        oteryn_payments::refund_policy::Dispatch::configured_recovery(pool.clone(), lookup)
-    {
-        registry.cleanup(
-            oteryn_payments::refund_policy::RECOVERY_JOB,
-            60,
-            Arc::new(recovery),
-        )?;
-    }
+    register_coin_refunds(&mut registry, &pool, lookup)?;
     if let Some(scan) = oteryn_payments::stripe::Reconciliation::configured(pool.clone(), lookup) {
         registry.cleanup(
             oteryn_payments::stripe::Reconciliation::JOB,
@@ -849,7 +858,26 @@ impl Registry {
 
 impl Handler for oteryn_payments::refund_policy::Dispatch {
     fn run<'a>(&'a self, job: &'a Job) -> HandlerFuture<'a> {
-        Box::pin(async move { self.deliver(job).await.map_err(|error| error.to_string()) })
+        Box::pin(async move {
+            match self.deliver(job).await.map_err(|error| error.to_string())? {
+                oteryn_payments::refund_policy::Delivery::Complete => Ok(()),
+                oteryn_payments::refund_policy::Delivery::Deferred => {
+                    Err("refund delivery deferred".into())
+                }
+            }
+        })
+    }
+
+    fn deliver<'a>(&'a self, job: &'a Job) -> DeliveryFuture<'a> {
+        Box::pin(async move {
+            self.deliver(job)
+                .await
+                .map(|outcome| match outcome {
+                    oteryn_payments::refund_policy::Delivery::Complete => DeliveryOutcome::Complete,
+                    oteryn_payments::refund_policy::Delivery::Deferred => DeliveryOutcome::Deferred,
+                })
+                .map_err(|error| error.to_string())
+        })
     }
 }
 

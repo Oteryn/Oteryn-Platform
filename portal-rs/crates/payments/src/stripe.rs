@@ -419,7 +419,8 @@ impl PaymentProvider for StripeProvider {
     }
 
     async fn refund(&self, intent_id: Uuid, amount: &Amount) -> Result<String, Error> {
-        match self.refund_outcome(intent_id, amount, None).await? {
+        self.verify_refund_merchant().await?;
+        match self.post_booked_refund(intent_id, amount, None).await? {
             RefundOutcome::Paid(reference) => Ok(reference),
             RefundOutcome::Refused(_) | RefundOutcome::Superseded(_) => {
                 Err(Error::IllegalTransition)
@@ -436,7 +437,23 @@ pub(crate) enum RefundOutcome {
 }
 
 impl StripeProvider {
-    pub(crate) async fn refund_outcome(
+    #[cfg(feature = "test-support")]
+    pub(crate) fn set_test_transport(
+        &mut self,
+        send: impl Fn(axum::http::Request<String>) -> Result<Vec<u8>, Error> + Send + Sync + 'static,
+    ) {
+        self.transport = Arc::new(transport::Fixture(send));
+    }
+
+    pub(crate) async fn verify_refund_merchant(&self) -> Result<(), Error> {
+        if let Some(merchant) = &self.merchant {
+            self.verify_merchant(merchant).await?;
+        }
+        Ok(())
+    }
+
+    /// Call with the same provider instance that qualified the refund credential.
+    pub(crate) async fn post_booked_refund(
         &self,
         intent_id: Uuid,
         amount: &Amount,
@@ -473,9 +490,6 @@ impl StripeProvider {
         .fetch_optional(&self.pool)
         .await?
         .ok_or(Error::NotFound)?;
-        if let Some(merchant) = &self.merchant {
-            self.verify_merchant(merchant).await?;
-        }
         let body = {
             let mut fields = form_urlencoded::Serializer::new(String::new());
             fields
@@ -529,14 +543,14 @@ impl StripeProvider {
     /// Read the authenticated refund list for the captured charge. An
     /// untagged historical request is attributable only by its original
     /// idempotent POST, so a matching amount leaves that booking unresolved.
+    /// The caller verifies the merchant with this provider before readback.
     pub(crate) async fn read_refund(
         &self,
         capture: &RefundReadback,
         refund: &crate::refund_policy::Refund,
         tagged: bool,
     ) -> Result<(i64, RefundOutcome), Error> {
-        let merchant = self.merchant().ok_or(Error::Disabled)?;
-        self.verify_merchant(merchant).await?;
+        self.merchant().ok_or(Error::Disabled)?;
         #[derive(Deserialize)]
         struct Entry {
             #[serde(flatten)]

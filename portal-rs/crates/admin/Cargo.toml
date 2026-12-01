@@ -19,6 +19,7 @@ thiserror = "2"
 tracing = "0.1.44"
 
 [dev-dependencies]
+oteryn-payments = { path = "../payments", features = ["test-support"] }
 oteryn-db = { version = "0.1.0", path = "../db", features = ["test-support"] }
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
 

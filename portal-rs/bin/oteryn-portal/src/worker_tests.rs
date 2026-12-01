@@ -2839,3 +2839,165 @@ async fn configured_worker_schedules_and_cancels_unpaid_coin_orders() -> TestRes
     assert_eq!((code.as_str(), checkout_url, audits), ("COIN_ORDER_CANCELLED", None, 1));
     db.close().await
 }
+
+#[tokio::test]
+async fn postgres_stripe_refund_worker_defers_wrong_key_and_recovers_without_catalogue() -> TestResult {
+    use oteryn_payments::refund_policy::{Dispatch, JOB_KIND, RECOVERY_JOB};
+    use serde_json::json;
+
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let dir = tempfile::tempdir()?;
+    let key = dir.path().join("key");
+    let webhook = dir.path().join("webhook");
+    std::fs::write(&key, "sk_test_worker_refund_fixture")?;
+    std::fs::write(&webhook, "whsec_worker_refund_fixture")?;
+    let lookup = |field: &str| match field {
+        "OTERYN_REFUNDS_ENABLED" | "OTERYN_STRIPE_ENABLED" => Some("true".into()),
+        "OTERYN_ENV" => Some("testing".into()),
+        "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.example.test".into()),
+        "OTERYN_STRIPE_MERCHANT_ACCOUNT" => Some("acct_worker".into()),
+        "OTERYN_STRIPE_SECRET_KEY_FILE" => Some(key.display().to_string()),
+        "OTERYN_STRIPE_WEBHOOK_SECRET_FILE" => Some(webhook.display().to_string()),
+        _ => None,
+    };
+    let mut registry = Registry::default();
+    register_coin_refunds(&mut registry, &db.pool, lookup)?;
+    assert!(registry.handlers.contains_key(JOB_KIND));
+    assert!(registry.schedules.contains_key(RECOVERY_JOB));
+    assert!(Dispatch::configured(db.pool.clone(), lookup).is_none());
+
+    let mut disabled = Registry::default();
+    register_coin_refunds(&mut disabled, &db.pool, |name| {
+        (name != "OTERYN_REFUNDS_ENABLED").then(|| lookup(name)).flatten()
+    })?;
+    assert!(!disabled.handlers.contains_key(JOB_KIND));
+    assert!(disabled.schedules.contains_key(RECOVERY_JOB));
+
+    for (dead, prior_post) in [(false, false), (true, true), (false, true)] {
+        let id = Uuid::now_v7();
+        let suffix = id.simple();
+        let (order, payer, intent): (Uuid, Uuid, Uuid) = outbox::query_as(
+            "WITH payer AS (
+                INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
+                VALUES($1,$2,now(),'unused','active','en') RETURNING id
+             ), p AS (
+                INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+                SELECT uuidv7(),id,'stripe',$3,499,'PLN','succeeded' FROM payer RETURNING *
+             ), event AS (
+                INSERT INTO payment_events(id,provider,provider_event_id,intent_id,state)
+                SELECT uuidv7(),'stripe',$3,id,'succeeded' FROM p
+             ), quote AS (
+                INSERT INTO coin_purchase_quotes(id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at)
+                SELECT uuidv7(),id,uuidv7(),100,499,'PLN',2,'stripe:testing',now() FROM payer RETURNING *
+             ), purchase AS (
+                INSERT INTO coin_purchase_orders(id,payer_account_id,request_id,quote_id,package_id,coins,
+                    minor_units,currency,exponent,environment,payment_intent_id,state,code,review_required)
+                SELECT uuidv7(),p.account_id,uuidv7(),quote.id,quote.package_id,100,499,
+                    'PLN',2,'stripe:testing',p.id,'processing','COIN_ORDER_PROCESSING',true FROM p,quote RETURNING *
+             ), checkout AS (
+                INSERT INTO stripe_checkouts(order_id,session_id,payment_intent,captured_at)
+                SELECT id,$3,$4,now() FROM purchase RETURNING *
+             ), request AS (
+                INSERT INTO stripe_checkout_requests(order_id,environment,merchant,request_key,minor_units,currency,request_body,status)
+                SELECT order_id,'stripe:testing','acct_worker',uuidv7(),499,'PLN','','bound' FROM checkout RETURNING *
+             ), capture AS (
+                INSERT INTO stripe_capture_evidence(order_id,environment,merchant,capture_id,payment_intent,captured_at,
+                    method,market,authentication,minor_units,currency)
+                SELECT order_id,environment,merchant,$5,$4,now(),'card','PL','authenticated',minor_units,currency FROM request
+             ) SELECT id,payer_account_id,payment_intent_id FROM purchase",
+        )
+        .bind(id)
+        .bind(format!("{id}@example.invalid"))
+        .bind(format!("cs_{suffix}"))
+        .bind(format!("pi_{suffix}"))
+        .bind(format!("ch_{suffix}"))
+        .fetch_one(&db.pool)
+        .await?;
+        let rotated = Arc::new(AtomicBool::new(false));
+        let posts = Arc::new(AtomicUsize::new(0));
+        let request_id = Uuid::now_v7();
+        let send = {
+            let rotated = rotated.clone();
+            let posts = posts.clone();
+            move |request: axum::http::Request<String>| {
+                let reply = match (request.method().as_str(), request.uri().path()) {
+                    ("GET", "/v1/account") => {
+                        json!({"id": if rotated.load(Ordering::SeqCst) {"acct_other"} else {"acct_worker"}})
+                    }
+                    ("POST", "/v1/refunds") => {
+                        assert_eq!(request.headers()["idempotency-key"], format!("refund:{intent}"));
+                        posts.fetch_add(1, Ordering::SeqCst);
+                        json!({"id": format!("re_{suffix}"), "status":"succeeded", "amount":499,
+                              "currency":"pln", "payment_intent":format!("pi_{suffix}")})
+                    }
+                    ("GET", "/v1/refunds") => json!({"has_more":false, "data":[{
+                        "id":format!("re_{suffix}"), "status":"succeeded", "amount":499,
+                        "currency":"pln", "payment_intent":format!("pi_{suffix}"), "charge":format!("ch_{suffix}"),
+                        "metadata":{"oteryn_refund":request_id}
+                    }]}),
+                    _ => return Err(oteryn_payments::Error::InvalidInput),
+                };
+                serde_json::to_vec(&reply).map_err(|_| oteryn_payments::Error::InvalidInput)
+            }
+        };
+        let booking = Dispatch::configured(db.pool.clone(), |name| match name {
+            "PORTAL_COIN_PACKAGES" => Some(r#"[{"id":"01934f10-7c02-7001-805b-3b1122334402","title":"100 coins","coins":100,"price":{"minor_units":499,"currency":"PLN","exponent":2},"valid_for_seconds":120}]"#.into()),
+            _ => lookup(name),
+        }).ok_or("booking configuration")?.with_test_stripe_transport(send.clone());
+        let mut tx = db.pool.begin().await?;
+        booking.queue_in(&mut tx, intent, request_id, None, payer, None).await?;
+        tx.commit().await?;
+
+        if prior_post {
+            // An older deployment sent a tagged POST and lost the response.
+            query(r#"INSERT INTO audit_log(action,target,before,after,request_id,created_at)
+                   VALUES('coin_purchase.refund_attempted',$1,'null','{"tagged":true}',$2,now()-interval '24 hours')"#)
+                .bind(order.to_string()).bind(request_id).execute(&db.pool).await?;
+        }
+        if dead {
+            query("UPDATE outbox SET state='dead',attempts=max_attempts WHERE kind=$1 AND idempotency_key=$2")
+                .bind(JOB_KIND).bind(order.to_string()).execute(&db.pool).await?;
+            let recovery = Dispatch::configured_recovery(db.pool.clone(), lookup)
+                .ok_or("recovery configuration with no catalogue")?
+                .with_test_stripe_transport(send.clone());
+            let mut worker = Registry::default();
+            worker.cleanup(RECOVERY_JOB, 60, Arc::new(recovery))?;
+            worker.disabled.push(JOB_KIND.into());
+            worker.schedule(&db.pool).await?;
+            assert_eq!(worker.batch(&db.pool).await?, 1);
+        } else {
+            let credentials: &[bool] = if prior_post { &[false] } else { &[true, true, false] };
+            for &wrong_key in credentials {
+                rotated.store(wrong_key, Ordering::SeqCst);
+                let delivery = Dispatch::configured_delivery(db.pool.clone(), lookup)
+                    .ok_or("delivery configuration with no catalogue")?
+                    .with_test_stripe_transport(send.clone());
+                let mut worker = Registry {
+                    coin_refund_scope: Some(delivery.claim_scope()),
+                    ..Registry::default()
+                };
+                worker.register(JOB_KIND, Arc::new(delivery))?;
+                assert_eq!(worker.batch(&db.pool).await?, 1);
+                if wrong_key {
+                    let state: (String, i32, bool, bool) = outbox::query_as(
+                        "SELECT state,attempts,leased_until IS NULL,EXISTS (
+                           SELECT FROM audit_log WHERE request_id=$3 AND action='coin_purchase.refund_attempted'
+                         ) FROM outbox WHERE kind=$1 AND idempotency_key=$2",
+                    ).bind(JOB_KIND).bind(order.to_string()).bind(request_id).fetch_one(&db.pool).await?;
+                    assert_eq!(state, ("pending".into(), 0, true, false));
+                    assert_eq!(posts.load(Ordering::SeqCst), 0);
+                    query("UPDATE outbox SET run_after=now() WHERE kind=$1 AND idempotency_key=$2")
+                        .bind(JOB_KIND).bind(order.to_string()).execute(&db.pool).await?;
+                }
+            }
+        }
+        let state: (String, String, Option<String>) = outbox::query_as(
+            "SELECT j.state,o.state,p.outcome FROM coin_purchase_orders o
+             JOIN stripe_pre_credit_refunds p ON p.order_id=o.id
+             JOIN outbox j ON j.idempotency_key=o.id::text AND j.kind=$2 WHERE o.id=$1",
+        ).bind(order).bind(JOB_KIND).fetch_one(&db.pool).await?;
+        assert_eq!(state, ("done".into(), "refunded".into(), Some("paid".into())));
+        assert_eq!(posts.load(Ordering::SeqCst), usize::from(!prior_post));
+    }
+    db.close().await
+}

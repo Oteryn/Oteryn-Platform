@@ -64,3 +64,16 @@ impl Transport for HttpTransport {
         })
     }
 }
+
+#[cfg(feature = "test-support")]
+pub(super) struct Fixture<F>(pub(super) F);
+
+#[cfg(feature = "test-support")]
+impl<F> Transport for Fixture<F>
+where
+    F: Fn(Request<String>) -> Result<Vec<u8>, Error> + Send + Sync,
+{
+    fn send(&self, request: Request<String>) -> Reply<'_> {
+        Box::pin(async move { (self.0)(request) })
+    }
+}

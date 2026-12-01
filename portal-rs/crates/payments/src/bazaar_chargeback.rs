@@ -189,8 +189,14 @@ impl CoinPurchases {
         self
     }
 
-    pub(crate) fn refunds_enabled(&self) -> bool {
-        self.refunds.is_some()
+    pub(crate) async fn offers_refund(&self, order: Uuid) -> bool {
+        match &self.refunds {
+            Some(refunds) => refunds
+                .offerable_orders(&[order])
+                .await
+                .is_ok_and(|ids| !ids.is_empty()),
+            None => false,
+        }
     }
 
     pub async fn refund_order(

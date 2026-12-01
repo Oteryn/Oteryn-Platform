@@ -39,9 +39,9 @@ pub fn router(pool: PgPool, flags: Flags) -> Router {
     router_with_refunds(pool, flags, refunds)
 }
 
-type RefundSurface = Option<(String, &'static str)>;
+type RefundSurface = Option<crate::refund_policy::Dispatch>;
 
-fn router_with_refunds(pool: PgPool, flags: Flags, refunds: RefundSurface) -> Router {
+pub(crate) fn router_with_refunds(pool: PgPool, flags: Flags, refunds: RefundSurface) -> Router {
     if !flags.panel_premium_payments {
         return Router::new();
     }
@@ -362,10 +362,19 @@ fn refund_surface(pool: &PgPool, lookup: impl Fn(&str) -> Option<String>) -> Ref
     }
     let sandbox = crate::coin::CoinSettings::from_lookup(&lookup);
     if sandbox.enabled {
-        return Some((sandbox.environment, "test"));
+        return Some(crate::refund_policy::Dispatch::for_checkout(
+            pool.clone(),
+            sandbox.environment,
+            None,
+        ));
     }
-    let (settings, _) = crate::stripe::StripeProvider::configured_checkout(pool.clone(), lookup)?;
-    Some((settings.environment, "stripe"))
+    let (settings, stripe) =
+        crate::stripe::StripeProvider::configured_checkout(pool.clone(), lookup)?;
+    Some(crate::refund_policy::Dispatch::for_checkout(
+        pool.clone(),
+        settings.environment,
+        Some(stripe),
+    ))
 }
 
 async fn entries(
@@ -373,23 +382,32 @@ async fn entries(
     account: Uuid,
     page: u32,
     locale: Locale,
-    refunds: Option<(&str, &str)>,
+    refunds: Option<&crate::refund_policy::Dispatch>,
 ) -> Result<Vec<Entry>, sqlx::Error> {
-    let (environment, provider) = refunds.unzip();
     let rows = sqlx::query("SELECT p.id,p.amount,p.currency,
         CASE WHEN o.cancelled_at IS NOT NULL THEN 'cancelled'
              WHEN o.code='COIN_ORDER_REFUND_QUEUED' THEN 'coin-refund-queued'
              WHEN o.code='COIN_ORDER_PARTIALLY_REFUNDED' THEN 'coin-refund-partial'
              WHEN o.code='COIN_ORDER_REFUND_REFUSED' THEN 'coin-refund-refused'
              ELSE p.state END AS state,p.created_at,i.id AS receipt,
-        CASE WHEN o.state='paid' AND o.code='COIN_ORDER_PAID' AND NOT o.review_required
-                  AND p.state='succeeded' AND o.environment=$3 AND p.provider=$4
-             THEN o.id END AS refund_order
+        o.id AS refund_order
         FROM payment_intents p
         LEFT JOIN coin_purchase_orders o ON o.payment_intent_id=p.id AND o.payer_account_id=p.account_id
         LEFT JOIN invoices i ON i.intent_id=p.id AND i.account_id=p.account_id AND i.amount=p.amount AND i.currency=p.currency AND p.state IN ('succeeded','refunded','chargeback') WHERE p.account_id=$1 ORDER BY p.created_at DESC,p.id DESC LIMIT 21 OFFSET $2")
-        .bind(account).bind(i64::from(page - 1) * 20)
-        .bind(environment).bind(provider).fetch_all(pool).await?;
+        .bind(account).bind(i64::from(page - 1) * 20).fetch_all(pool).await?;
+    let offerable = if let Some(refunds) = refunds {
+        let candidates = rows
+            .iter()
+            .map(|row| row.try_get::<Option<Uuid>, _>("refund_order"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let candidates: Vec<_> = candidates.into_iter().flatten().collect();
+        refunds
+            .offerable_orders(&candidates)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     rows.into_iter()
         .map(|row| {
             Ok(Entry {
@@ -406,7 +424,8 @@ async fn entries(
                 payment: None,
                 refund_checkout: row
                     .try_get::<Option<Uuid>, _>("refund_order")?
-                    .map(|id| format!("{}?lang={}", crate::coin::checkout_path(id), locale.0)),
+                    .filter(|id| offerable.contains(id))
+                    .map(crate::coin::checkout_path),
             })
         })
         .collect()
@@ -426,17 +445,9 @@ async fn history(
     let number = paging(query.as_deref())?;
     let mut page = Page::new(locale, "payments");
     page.sandbox_label = crate::coin_http::browser::enabled().then(|| locale.text("sandbox-title"));
-    page.rows = entries(
-        &pool,
-        account,
-        number,
-        locale,
-        refunds
-            .as_ref()
-            .map(|(environment, provider)| (environment.as_str(), *provider)),
-    )
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    page.rows = entries(&pool, account, number, locale, refunds.as_ref())
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if page.rows.len() > 20 {
         page.rows.truncate(20);
         page.next = next_page(number);
