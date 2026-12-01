@@ -1,6 +1,6 @@
 {% extends "admin/wiki/layout.html" %}
 {% block content %}<h1>{{ self.t("edit") }}</h1><p>{{ self.t("status") }}: {{ self.t(status.as_str()) }} · {{ self.t("version") }}: {{ version }}</p>
-<form method="post" action="/admin/wiki/articles{% if existing %}/{{ id }}{% endif %}" class="op-stack"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="lock_version" value="{{ version }}">
+<form method="post" action="/admin/wiki/articles{% if existing %}/{{ id }}{% endif %}?lang={{ lang }}" class="op-stack"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="lock_version" value="{{ version }}">
 {% if existing %}
 <div class="op-field">
     <label for="entity_key">{{ self.t("entity-key") }}</label>
@@ -16,7 +16,7 @@
 <div class="op-field"><label for="{{ value.locale }}_markdown">{{ self.t("markdown") }}</label><textarea class="op-input" id="{{ value.locale }}_markdown" lang="{{ value.locale }}" name="{{ value.locale }}_markdown" rows="12" maxlength="100000">{{ value.markdown }}</textarea></div></fieldset>{% endfor %}
 <div class="op-field"><label for="note">{{ self.t("note") }}</label><input class="op-input" id="note" name="note" maxlength="500" value="{{ note }}"></div>
 {% if status == "draft" || status == "in_review" %}<button class="op-button" type="submit">{{ self.t("save") }}</button>{% endif %}</form>
-{% if existing %}<nav class="op-row"><a href="/admin/wiki/articles/{{ id }}/revisions">{{ self.t("history") }}</a><a href="/admin/wiki/articles/{{ id }}/preview/pl">{{ self.t("preview") }} (PL)</a><a href="/admin/wiki/articles/{{ id }}/preview/en">{{ self.t("preview") }} (EN)</a></nav>
+{% if existing %}<nav class="op-row"><a href="/admin/wiki/articles/{{ id }}/revisions?lang={{ lang }}">{{ self.t("history") }}</a><a href="/admin/wiki/articles/{{ id }}/preview/pl?lang={{ lang }}">{{ self.t("preview") }} (PL)</a><a href="/admin/wiki/articles/{{ id }}/preview/en?lang={{ lang }}">{{ self.t("preview") }} (EN)</a></nav>
 {% if status == "draft" %}{% set action = "submit-review" %}{% set label = "review" %}{% include "admin/wiki/action.html" %}{% endif %}
 {% if status == "in_review" %}{% set action = "return-draft" %}{% set label = "return" %}{% include "admin/wiki/action.html" %}{% if can_publish %}{% set action = "publish" %}{% set label = "publish" %}{% include "admin/wiki/action.html" %}{% endif %}{% endif %}
 {% if can_publish && status == "published" %}{% set action = "unpublish" %}{% set label = "unpublish" %}{% include "admin/wiki/action.html" %}{% endif %}

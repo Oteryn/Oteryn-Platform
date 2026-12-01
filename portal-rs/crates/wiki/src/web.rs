@@ -192,9 +192,10 @@ fn other_language(lang: &str) -> &'static str {
     if lang == "en" { "pl" } else { "en" }
 }
 
-struct StaffLocale {
-    lang: &'static str,
-    alternate: String,
+pub(crate) struct StaffLocale {
+    pub(crate) lang: &'static str,
+    pub(crate) alternate: String,
+    explicit: bool,
 }
 
 impl<S: Sync> FromRequestParts<S> for StaffLocale {
@@ -205,14 +206,15 @@ impl<S: Sync> FromRequestParts<S> for StaffLocale {
         _: &S,
     ) -> Result<Self, Self::Rejection> {
         let query = url::form_urlencoded::parse(parts.uri.query().unwrap_or_default().as_bytes());
-        let lang = query
-            .clone()
-            .find_map(|(key, value)| match (key.as_ref(), value.as_ref()) {
-                ("lang", "pl") => Some("pl"),
-                ("lang", "en") => Some("en"),
-                _ => None,
-            })
-            .unwrap_or_else(|| language(&parts.headers));
+        let selected =
+            query
+                .clone()
+                .find_map(|(key, value)| match (key.as_ref(), value.as_ref()) {
+                    ("lang", "pl") => Some("pl"),
+                    ("lang", "en") => Some("en"),
+                    _ => None,
+                });
+        let lang = selected.unwrap_or_else(|| language(&parts.headers));
         let query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("lang", other_language(lang))
             .extend_pairs(query.filter(|(key, _)| key == "before"))
@@ -220,11 +222,12 @@ impl<S: Sync> FromRequestParts<S> for StaffLocale {
         Ok(Self {
             lang,
             alternate: format!("{}?{query}", parts.uri.path()),
+            explicit: selected.is_some(),
         })
     }
 }
 
-fn language_page(template: impl Template, alternate: String) -> Response {
+pub(crate) fn language_page(template: impl Template, alternate: String) -> Response {
     let mut response = page(template);
     response
         .extensions_mut()
@@ -260,8 +263,8 @@ fn page<T: Template>(template: T) -> Response {
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
-fn failure(error: Error, lang: &str) -> Response {
-    let (status, key) = match error {
+fn failure_message(error: Error) -> (StatusCode, &'static str) {
+    match error {
         Error::Invalid => (StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
         Error::InvalidBinding => (StatusCode::UNPROCESSABLE_ENTITY, "invalid-entity-key"),
         Error::BindingChoiceRequired => {
@@ -273,8 +276,38 @@ fn failure(error: Error, lang: &str) -> Response {
             (StatusCode::FORBIDDEN, "denied")
         }
         _ => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
-    };
+    }
+}
+
+fn failure(error: Error, lang: &str) -> Response {
+    let (status, key) = failure_message(error);
     notice(status, lang, text(lang, key))
+}
+
+fn staff_failure(error: Error, lang: &str) -> Response {
+    let (status, key) = failure_message(error);
+    staff_notice(status, lang, key)
+}
+
+fn staff_notice(status: StatusCode, lang: &str, key: &str) -> Response {
+    let alternate = format!("{ARTICLES}?lang={}", other_language(lang));
+    let response = language_page(
+        StaffMessage {
+            lang,
+            alternate: &alternate,
+            message: text(lang, key),
+        },
+        alternate.clone(),
+    );
+    (status, response).into_response()
+}
+
+#[derive(Template)]
+#[template(path = "admin/wiki/message.html", config = "wiki_askama.toml")]
+struct StaffMessage<'a> {
+    lang: &'a str,
+    alternate: &'a str,
+    message: String,
 }
 /// Reuse the localized document for domain refusals without changing their status.
 pub(crate) fn notice(status: StatusCode, lang: &str, message: String) -> Response {
@@ -442,12 +475,17 @@ fn staff_cursor(value: &str) -> Result<(OffsetDateTime, Uuid), StatusCode> {
 async fn list<A: AccountStateReader>(
     State(s): State<Arc<Staff<A>>>,
     Extension(context): Extension<CheckContext>,
-    Query(query): Query<StaffListQuery>,
-    StaffLocale { lang, alternate }: StaffLocale,
+    query: Result<Query<StaffListQuery>, axum::extract::rejection::QueryRejection>,
+    StaffLocale {
+        lang, alternate, ..
+    }: StaffLocale,
 ) -> Response {
+    let Ok(Query(query)) = query else {
+        return staff_notice(StatusCode::BAD_REQUEST, lang, "invalid");
+    };
     let before = match query.before.as_deref().map(staff_cursor).transpose() {
         Ok(before) => before,
-        Err(status) => return status.into_response(),
+        Err(status) => return staff_notice(status, lang, "invalid"),
     };
     match s.repository.list_page(context, before).await {
         Ok(mut rows) => {
@@ -467,7 +505,7 @@ async fn list<A: AccountStateReader>(
                 alternate.clone(),
             )
         }
-        Err(e) => failure(e, lang),
+        Err(e) => staff_failure(e, lang),
     }
 }
 #[derive(Template)]
@@ -508,14 +546,16 @@ async fn create_form<A: AccountStateReader>(
     State(s): State<Arc<Staff<A>>>,
     Extension(context): Extension<CheckContext>,
     Extension(session): Extension<BrowserSession>,
-    StaffLocale { lang, alternate }: StaffLocale,
+    StaffLocale {
+        lang, alternate, ..
+    }: StaffLocale,
 ) -> Response {
     if let Err(e) = s
         .repository
         .authorize(context, Permission::ManageWikiArticles)
         .await
     {
-        return failure(e, lang);
+        return staff_failure(e, lang);
     }
     match session.csrf_token().await {
         Ok(csrf) => language_page(
@@ -535,7 +575,7 @@ async fn create_form<A: AccountStateReader>(
             },
             alternate.clone(),
         ),
-        Err(e) => failure(e.into(), lang),
+        Err(e) => staff_failure(e.into(), lang),
     }
 }
 async fn edit_form<A: AccountStateReader>(
@@ -553,23 +593,25 @@ async fn existing_editor<A: AccountStateReader>(
     context: CheckContext,
     session: &BrowserSession,
     id: Uuid,
-    StaffLocale { lang, alternate }: StaffLocale,
+    StaffLocale {
+        lang, alternate, ..
+    }: StaffLocale,
     rejected: Option<Write>,
 ) -> Response {
     if let Err(e) = repo
         .authorize(context, Permission::ManageWikiArticles)
         .await
     {
-        return failure(e, lang);
+        return staff_failure(e, lang);
     }
     let (guide, stored) = match repo.get(context, id).await {
         Ok(result) => result,
-        Err(e) => return failure(e, lang),
+        Err(e) => return staff_failure(e, lang),
     };
     let binding_error = rejected.is_some();
     let (mut values, entity_key, version, note) = match rejected {
         Some(input) if !guide.is_editable() || input.lock_version != guide.version => {
-            return failure(Error::Conflict, lang);
+            return staff_failure(Error::Conflict, lang);
         }
         Some(input) => (
             input.values(),
@@ -593,7 +635,7 @@ async fn existing_editor<A: AccountStateReader>(
     }
     let csrf = match session.csrf_token().await {
         Ok(csrf) => csrf,
-        Err(e) => return failure(e.into(), lang),
+        Err(e) => return staff_failure(e.into(), lang),
     };
     let can_publish = repo.can_publish(context).await;
     let mut response = language_page(
@@ -672,20 +714,20 @@ impl Write {
 async fn create<A: AccountStateReader>(
     State(s): State<Arc<Staff<A>>>,
     Extension(context): Extension<CheckContext>,
-    headers: HeaderMap,
+    StaffLocale { lang, .. }: StaffLocale,
     input: Result<Form<Write>, axum::extract::rejection::FormRejection>,
 ) -> Response {
     let Form(input) = match input {
         Ok(value) => value,
-        Err(_) => return failure(Error::Invalid, language(&headers)),
+        Err(_) => return staff_failure(Error::Invalid, lang),
     };
     match s
         .repository
         .create(context, &input.values(), None, &input.note)
         .await
     {
-        Ok(id) => Redirect::to(&format!("/admin/wiki/articles/{id}/edit")).into_response(),
-        Err(e) => failure(e, language(&headers)),
+        Ok(id) => edit_redirect(id, lang),
+        Err(e) => staff_failure(e, lang),
     }
 }
 async fn edit<A: AccountStateReader>(
@@ -693,12 +735,13 @@ async fn edit<A: AccountStateReader>(
     Extension(context): Extension<CheckContext>,
     Extension(session): Extension<BrowserSession>,
     Path(id): Path<Uuid>,
-    StaffLocale { lang, .. }: StaffLocale,
+    mut locale: StaffLocale,
     input: Result<Form<Write>, axum::extract::rejection::FormRejection>,
 ) -> Response {
+    let lang = locale.lang;
     let Form(input) = match input {
         Ok(value) => value,
-        Err(_) => return failure(Error::Invalid, lang),
+        Err(_) => return staff_failure(Error::Invalid, lang),
     };
     let result = s
         .repository
@@ -713,18 +756,19 @@ async fn edit<A: AccountStateReader>(
         .await;
     if matches!(result, Err(Error::InvalidBinding)) {
         let other = other_language(lang);
-        let locale = StaffLocale {
-            lang,
-            alternate: format!("/admin/wiki/articles/{id}/edit?lang={other}"),
-        };
+        locale.alternate = format!("{ARTICLES}/{id}/edit?lang={other}");
         return existing_editor(&s.repository, context, &session, id, locale, Some(input)).await;
     }
     changed(result, id, lang)
 }
+fn edit_redirect(id: Uuid, lang: &str) -> Response {
+    Redirect::to(&format!("{ARTICLES}/{id}/edit?lang={lang}")).into_response()
+}
+
 fn changed(result: Result<(), Error>, id: Uuid, lang: &str) -> Response {
     match result {
-        Ok(()) => Redirect::to(&format!("/admin/wiki/articles/{id}/edit")).into_response(),
-        Err(e) => failure(e, lang),
+        Ok(()) => edit_redirect(id, lang),
+        Err(e) => staff_failure(e, lang),
     }
 }
 #[derive(Debug, Deserialize)]
@@ -735,21 +779,20 @@ async fn transition<A: AccountStateReader>(
     State(s): State<Arc<Staff<A>>>,
     Extension(context): Extension<CheckContext>,
     Path((id, action)): Path<(Uuid, String)>,
-    headers: HeaderMap,
+    StaffLocale { lang, .. }: StaffLocale,
     input: Result<Form<Version>, axum::extract::rejection::FormRejection>,
 ) -> Response {
     let Form(input) = match input {
         Ok(value) => value,
-        Err(_) => return failure(Error::Invalid, language(&headers)),
+        Err(_) => return staff_failure(Error::Invalid, lang),
     };
-    let lang = language(&headers);
     let action = match action.as_str() {
         "submit-review" => Action::Submit,
         "return-draft" => Action::ReturnDraft,
         "publish" => Action::Publish,
         "unpublish" => Action::Unpublish,
         "archive" => Action::Archive,
-        _ => return failure(Error::NotFound, lang),
+        _ => return staff_failure(Error::NotFound, lang),
     };
     changed(
         s.repository
@@ -786,9 +829,14 @@ async fn history<A: AccountStateReader>(
     Extension(context): Extension<CheckContext>,
     Extension(session): Extension<BrowserSession>,
     Path(id): Path<Uuid>,
-    Query(query): Query<HistoryQuery>,
-    StaffLocale { lang, alternate }: StaffLocale,
+    query: Result<Query<HistoryQuery>, axum::extract::rejection::QueryRejection>,
+    StaffLocale {
+        lang, alternate, ..
+    }: StaffLocale,
 ) -> Response {
+    let Ok(Query(query)) = query else {
+        return staff_notice(StatusCode::BAD_REQUEST, lang, "invalid");
+    };
     let result = async {
         let (guide, _) = s.repository.get(context, id).await?;
         let rows = s.repository.history(context, id, query.before).await?;
@@ -828,7 +876,7 @@ async fn history<A: AccountStateReader>(
             },
             alternate.clone(),
         ),
-        Err(e) => failure(e, lang),
+        Err(e) => staff_failure(e, lang),
     }
 }
 #[derive(Deserialize)]
@@ -843,12 +891,12 @@ async fn restore<A: AccountStateReader>(
     State(s): State<Arc<Staff<A>>>,
     Extension(context): Extension<CheckContext>,
     Path((id, source)): Path<(Uuid, i64)>,
-    headers: HeaderMap,
+    StaffLocale { lang, .. }: StaffLocale,
     input: Result<Form<Restore>, axum::extract::rejection::FormRejection>,
 ) -> Response {
     let Form(input) = match input {
         Ok(value) => value,
-        Err(_) => return failure(Error::Invalid, language(&headers)),
+        Err(_) => return staff_failure(Error::Invalid, lang),
     };
     changed(
         s.repository
@@ -864,48 +912,60 @@ async fn restore<A: AccountStateReader>(
             )
             .await,
         id,
-        language(&headers),
+        lang,
     )
 }
 async fn preview<A: AccountStateReader>(
     State(s): State<Arc<Staff<A>>>,
     Extension(context): Extension<CheckContext>,
-    Path((id, locale)): Path<(Uuid, String)>,
-    headers: HeaderMap,
+    Path((id, edition)): Path<(Uuid, String)>,
+    staff_locale: StaffLocale,
 ) -> Response {
-    let lang = language(&headers);
+    let lang = staff_locale.lang;
     if let Err(e) = s
         .repository
         .authorize(context, Permission::ManageWikiArticles)
         .await
     {
-        return failure(e, lang);
+        return staff_failure(e, lang);
     }
     match s.repository.get(context, id).await {
         Ok((_, values)) => {
-            let other = other_language(&locale);
-            let has_alternate = values.iter().any(|value| value.locale == other);
-            let Some(value) = values.into_iter().find(|value| value.locale == locale) else {
-                return failure(Error::NotFound, lang);
+            let other_edition = other_language(&edition);
+            let has_alternate = values.iter().any(|value| value.locale == other_edition);
+            let Some(value) = values.into_iter().find(|value| value.locale == edition) else {
+                return staff_failure(Error::NotFound, lang);
             };
-            let alternate = if has_alternate {
-                format!("/admin/wiki/articles/{id}/preview/{other}")
+            // An editor can preview either edition without switching the staff UI.
+            // Unqualified preview URLs still open in the edition's language.
+            let (lang, other, alternate) = if staff_locale.explicit {
+                (lang, other_language(lang), staff_locale.alternate)
+            } else if has_alternate {
+                (
+                    edition.as_str(),
+                    other_edition,
+                    format!("{ARTICLES}/{id}/preview/{other_edition}"),
+                )
             } else {
-                format!("/admin/wiki/articles/{id}/edit?lang={other}")
+                (
+                    edition.as_str(),
+                    other_edition,
+                    format!("{ARTICLES}/{id}/edit?lang={other_edition}"),
+                )
             };
             language_page(
                 Article {
-                    lang: &locale,
+                    lang,
                     other,
                     alternate: &alternate,
-                    home: &format!("/admin/wiki/articles?lang={locale}"),
+                    home: &format!("{ARTICLES}?lang={lang}"),
                     rendered: domain::render(&value.markdown),
                     value,
                 },
                 alternate.clone(),
             )
         }
-        Err(e) => failure(e, lang),
+        Err(e) => staff_failure(e, lang),
     }
 }
 

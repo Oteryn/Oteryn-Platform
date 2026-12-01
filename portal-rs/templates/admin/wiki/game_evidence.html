@@ -1,7 +1,7 @@
-{% extends "wiki/layout.html" %}
+{% extends "admin/wiki/layout.html" %}
 {% block content %}
 <h1>{{ self.t("game-evidence")? }}</h1>
-<p><a href="/admin/wiki">{{ self.t("back-staff-wiki")? }}</a></p>
+<p><a href="/admin/wiki?lang={{ lang }}">{{ self.t("back-staff-wiki")? }}</a></p>
 <dl>
   <dt>{{ self.t("my-bestiary")? }}</dt>
   <dd>{{ self.state(bestiary_enabled)? }}</dd>
