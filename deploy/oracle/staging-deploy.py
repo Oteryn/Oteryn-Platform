@@ -30,6 +30,7 @@ REPO = 'https://github.com/Oteryn/Oteryn-Platform.git'
 REVISION = 'org.opencontainers.image.revision'
 PLAYWRIGHT_VERSION = '1.58.2'
 SHA_RE = re.compile(r'[0-9a-f]{40}')
+ATTEMPT_RE = re.compile(r'attempt-[0-9a-f]{32}')
 DEPLOY_ONLY = '--deploy-only'
 SPEC_RE = re.compile(r'specs/[A-Za-z0-9_-][A-Za-z0-9._/-]{0,199}\.spec\.mjs')
 CRATE_RE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_-]{0,99}')
@@ -892,10 +893,35 @@ def pointer(name):
     return sha
 
 
+def attempt_directory(revision, *, runner=False):
+    marker = revision / ('runner-attempt' if runner else 'latest-attempt')
+    try:
+        attempt = marker.read_text().strip()
+    except FileNotFoundError:
+        # Direct observations can still read receipts written before attempt IDs.
+        return None if runner else revision
+    if not ATTEMPT_RE.fullmatch(attempt):
+        raise Refusal('invalid staging attempt pointer')
+    return revision / attempt
+
+
 def retain(sha):
     parent = ROOT / 'run'
+    revision = parent / sha
+    selected = {attempt_directory(revision), attempt_directory(revision, runner=True)}
+    for attempt in revision.glob('attempt-*'):
+        if ATTEMPT_RE.fullmatch(attempt.name) and attempt not in selected:
+            shutil.rmtree(attempt)
+
+    def last_progress(revision):
+        try:
+            return (attempt_directory(revision) / 'status.json').stat().st_mtime
+        except FileNotFoundError:
+            # A launch can stop before publishing its queued receipt.
+            return revision.stat().st_mtime
+
     runs = sorted((path for path in parent.iterdir() if SHA_RE.fullmatch(path.name)),
-                  key=lambda path: (path / 'status.json').stat().st_mtime, reverse=True)
+                  key=last_progress, reverse=True)
     keep = {path.name for path in runs[:3]} | {sha, pointer('current'), active_qualification()}
     for directory in runs:
         old = directory.name
@@ -913,47 +939,48 @@ def retain(sha):
 
 
 def progress(directory, sha, phase):
-    write(directory / 'status.json', json.dumps({'sha': sha, 'phase': phase}) + '\n')
     with (directory / 'progress.log').open('a') as stream:
         stream.write(phase + '\n')
+    write(directory / 'status.json', json.dumps({'sha': sha, 'phase': phase}) + '\n')
 
 
-def run_qualification(directory, checkout, sha, spec, crates, password, sensitive, summary):
+def run_qualification(directory, receipt, checkout, sha, spec, crates, password, sensitive, summary):
     build_context(checkout, pg=bool(crates))
-    progress(directory, sha, 'building browser')
+    progress(receipt, sha, 'building browser')
     build(checkout, sha, 'browser')
-    progress(directory, sha, 'running Playwright')
+    progress(receipt, sha, 'running Playwright')
     with qualification_database(directory):
         browser_ok, lines = playwright(directory, spec, sensitive)
     summary.extend(lines)
     if not crates:
         return browser_ok
 
-    progress(directory, sha, 'building builder')
+    progress(receipt, sha, 'building builder')
     build(checkout, sha, 'builder')
-    progress(directory, sha, 'running PostgreSQL tests')
+    progress(receipt, sha, 'running PostgreSQL tests')
     with qualification_database(directory):
         pg_ok, lines = pg_tests(directory, crates, password, sensitive)
     summary.extend(lines)
     return browser_ok and pg_ok
 
 
-def deploy(directory, sha, spec, crates, lock):
+def deploy(receipt, sha, spec, crates, lock):
     summary = []
     outcome = 'failed'
+    directory = ROOT / 'run' / sha
     qualifying = ROOT / 'run' / 'qualifying'
     released = False
     sensitive = []
     try:
-        progress(directory, sha, 'qualifying source')
+        progress(receipt, sha, 'qualifying source')
         qualify(sha)
         checkout = source(sha)
         build_context(checkout, browser=False)
         require_capacity()
         production_idle()
-        progress(directory, sha, 'building runtime')
+        progress(receipt, sha, 'building runtime')
         build(checkout, sha, 'runtime')
-        progress(directory, sha, 'starting fresh staging stack')
+        progress(receipt, sha, 'starting fresh staging stack')
         qualify(sha)
         production_idle()
         # Read the verified Git blob, avoiding host filesystem traversal through checkout links.
@@ -968,7 +995,7 @@ def deploy(directory, sha, spec, crates, lock):
             write(qualifying, sha + '\n')
             fcntl.flock(lock, fcntl.LOCK_UN)
             released = True
-            if not run_qualification(directory, checkout, sha, spec, crates, test_password,
+            if not run_qualification(directory, receipt, checkout, sha, spec, crates, test_password,
                                      sensitive, summary):
                 outcome = 'failed'
     except Refusal as error:
@@ -985,22 +1012,25 @@ def deploy(directory, sha, spec, crates, lock):
             summary.append(f'Staging retention failed ({type(error).__name__})')
             outcome = 'failed'
     try:
-        write(directory / 'summary.txt', '\n'.join(safe_line(line, sensitive) for line in summary) + '\n')
-        progress(directory, sha, outcome)
+        write(receipt / 'summary.txt', '\n'.join(safe_line(line, sensitive) for line in summary) + '\n')
+        progress(receipt, sha, outcome)
     finally:
         if released:
             qualifying.unlink(missing_ok=True)
     return outcome == 'passed'
 
 
-def observe(command, sha=None):
+def observe(command, sha=None, *, runner=False):
     sha = sha or pointer('latest')
     if sha is None:
         print('No staging deployment')
         return 2
-    directory = ROOT / 'run' / sha
+    directory = attempt_directory(ROOT / 'run' / sha, runner=runner)
     try:
+        if directory is None:
+            raise FileNotFoundError
         status = (directory / 'status.json').read_text()
+        history = (directory / 'progress.log').read_text() if command == 'logs' else None
     except FileNotFoundError:
         print(f'No retained staging deployment for {sha}')
         return 2
@@ -1009,7 +1039,7 @@ def observe(command, sha=None):
         print(json.dumps({'current_sha': active, 'ready': bool(active and ready())}))
         print(status, end='')
     else:
-        print((directory / 'progress.log').read_text(), end='')
+        print(history, end='')
     try:
         print((directory / 'summary.txt').read_text(), end='')
     except FileNotFoundError:
@@ -1017,7 +1047,7 @@ def observe(command, sha=None):
     return {'passed': 0, 'failed': 1}.get(json.loads(status)['phase'], 2)
 
 
-def launch(sha, spec, crates):
+def launch(sha, spec, crates, *, runner=False):
     production_idle()
     qualification = qualification_lock() if spec != DEPLOY_ONLY else nullcontext()
     with qualification, deploy_lock() as lock:
@@ -1029,11 +1059,16 @@ def launch(sha, spec, crates):
             (parent / 'qualifying').unlink(missing_ok=True)
         if any(path.name != sha and SHA_RE.fullmatch(path.name) for path in parent.glob(sha[:8] + '*')):
             raise Refusal('staging image tag collides with a retained SHA')
-        directory = parent / sha
-        directory.mkdir(exist_ok=True)
-        for filename in ('summary.txt', 'progress.log'):
-            (directory / filename).unlink(missing_ok=True)
-        progress(directory, sha, 'queued')
+        revision = parent / sha
+        revision.mkdir(exist_ok=True)
+        receipt = revision / f'attempt-{secrets.token_hex(16)}'
+        receipt.mkdir()
+        progress(receipt, sha, 'queued')
+        write(revision / 'latest-attempt', receipt.name + '\n')
+        if runner:
+            # The workflow serializes runs. Only its forced SSH command advances
+            # the exact-SHA selector used during polling.
+            write(revision / 'runner-attempt', receipt.name + '\n')
         write(parent / 'latest', sha + '\n')
         if os.fork() != 0:
             # Closing the parent's descriptor leaves the child's flock held.
@@ -1045,19 +1080,23 @@ def launch(sha, spec, crates):
             with open(os.devnull, 'r+b') as null:
                 for descriptor in (0, 1, 2):
                     os.dup2(null.fileno(), descriptor)
-            os._exit(0 if deploy(directory, sha, spec, crates, lock) else 1)
+            os._exit(0 if deploy(receipt, sha, spec, crates, lock) else 1)
         finally:
             os._exit(1)
 
 
 def main(argv=None):
-    command, sha, spec, crates = parse(sys.argv[1:] if argv is None else argv)
+    argv = sys.argv[1:] if argv is None else argv
+    runner = argv[:1] == ['--runner']
+    command, sha, spec, crates = parse(argv[1:] if runner else argv)
     if os.geteuid() != 0:
         print('host root required', file=sys.stderr)
         return 1
     os.umask(0o077)
     try:
-        return launch(sha, spec, crates) if command == 'deploy' else observe(command, sha)
+        if command == 'deploy':
+            return launch(sha, spec, crates, runner=runner)
+        return observe(command, sha, runner=runner and sha is not None)
     except Refusal as error:
         print(str(error), file=sys.stderr)
         return 1

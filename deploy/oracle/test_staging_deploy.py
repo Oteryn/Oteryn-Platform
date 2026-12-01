@@ -10,7 +10,9 @@ from pathlib import Path
 from contextlib import nullcontext
 import stat
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import DEFAULT, Mock, call, patch
 
@@ -75,7 +77,7 @@ class StagingDeploy(unittest.TestCase):
                 patch.object(self.staging, 'launch', return_value=0) as launch:
             argv = adapter.parse(f'deploy {SHA} --pg-tests oteryn-db')
             self.assertEqual(self.staging.main(argv), 0)
-        launch.assert_called_once_with(SHA, '', ['oteryn-db'])
+        launch.assert_called_once_with(SHA, '', ['oteryn-db'], runner=False)
         with patch('sys.stderr', new=io.StringIO()), self.assertRaises(SystemExit):
             self.staging.parse(['deploy', SHA, '--deploy-only', '--pg-tests', 'oteryn-db'])
 
@@ -99,6 +101,110 @@ class StagingDeploy(unittest.TestCase):
                 self.assertIn(SHA, output.getvalue())
                 self.assertIn('failed', output.getvalue())
                 self.assertNotIn(other, output.getvalue())
+
+    def test_workflow_polls_its_own_attempt_after_same_sha_root_redeploy(self):
+        # Recreate the forced-command boundary with the installed CLI and a real
+        # forked worker. Stub the external workload, leaving receipts and locks real.
+        cli = self.root / 'host-cli.py'
+        cli.write_text(f"""
+import runpy
+from contextlib import nullcontext
+from pathlib import Path
+import subprocess
+import sys
+
+main = runpy.run_path({str(HERE / 'staging-deploy.py')!r})['main']
+root = Path({str(self.root)!r})
+main.__globals__.update(
+    ROOT=root, PRODUCTION_STATE=root / 'production',
+    qualify=lambda sha: None, source=lambda sha: root, build_context=lambda *a, **kw: None,
+    require_capacity=lambda: None, build=lambda *a: None, git=lambda *a: '',
+    configure=lambda *a: ('smtp', 'pg', {{}}, []), replace_stack=lambda *a: None,
+    qualification_database=lambda _: nullcontext(),
+    playwright=lambda *a: ((root / 'pass-browser').exists(), ['Browser result']),
+    run=lambda *a, **kw: subprocess.CompletedProcess([], 1),
+)
+main.__globals__['os'].geteuid = lambda: 0
+sys.exit(main())
+""")
+
+        def host(command, *args):
+            return subprocess.run(
+                [sys.executable, '-c',
+                 'import runpy, sys; main = runpy.run_path(sys.argv[1])["main"]; '
+                 'main.__globals__["CLI"] = sys.argv[2]; '
+                 'sys.exit(main({"SSH_ORIGINAL_COMMAND": " ".join(sys.argv[3:])}))',
+                 str(HERE / 'staging-ssh.py'), str(cli), command, *args],
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+
+        def wait_for_worker(lock_name):
+            deadline = time.monotonic() + 10
+            with (self.root / lock_name).open('rb') as lock:
+                while True:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        return
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            self.fail(f'worker did not release {lock_name}')
+                        time.sleep(0.01)
+
+        result = host('deploy', SHA, '--full-suite')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        wait_for_worker('qualification.lock')
+        result = subprocess.run([sys.executable, str(cli), 'deploy', SHA, '--deploy-only'],
+                                capture_output=True, text=True, timeout=10, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        wait_for_worker('deployment.lock')
+
+        for command in ('status', 'logs'):
+            # These are the workflow's exact commands, each in a fresh process.
+            result = host(command, SHA)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn('Browser result', result.stdout)
+            self.assertNotIn('Deployed without test runs', result.stdout)
+            direct = subprocess.run([sys.executable, str(cli), command, SHA],
+                                    capture_output=True, text=True, timeout=10, check=False)
+            self.assertEqual(direct.returncode, 0, direct.stderr)
+            self.assertIn('Deployed without test runs', direct.stdout)
+        revision = self.root / 'run' / SHA
+        runner_marker = revision / 'runner-attempt'
+        failed_attempt = runner_marker.read_text()
+        self.assertNotEqual((revision / 'latest-attempt').read_text(), failed_attempt)
+        latest = host('status')
+        self.assertEqual(latest.returncode, 0, latest.stderr)
+        self.assertIn('Deployed without test runs', latest.stdout)
+
+        # A fresh workflow request for the same SHA gets a fresh attempt.
+        (self.root / 'pass-browser').touch()
+        result = host('deploy', SHA, '--full-suite')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        wait_for_worker('qualification.lock')
+        self.assertNotEqual(runner_marker.read_text(), failed_attempt)
+        self.assertFalse((revision / failed_attempt.strip()).exists())
+        for command in ('status', 'logs'):
+            result = host(command, SHA)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn('Browser result', result.stdout)
+
+    def test_runner_observations_refuse_to_use_unbound_or_invalid_receipts(self):
+        staging = self.staging
+        revision = self.root / 'run' / SHA
+        revision.mkdir(parents=True)
+        staging.progress(revision, SHA, 'passed')
+        with patch.object(staging.os, 'geteuid', return_value=0), \
+                patch('sys.stdout', new=io.StringIO()), patch('sys.stderr', new=io.StringIO()) as error:
+            for command in ('status', 'logs'):
+                self.assertEqual(staging.main([command, SHA]), 0)
+                self.assertEqual(staging.main(['--runner', command, SHA]), 2)
+            marker = revision / 'runner-attempt'
+            marker.write_text('../' + SHA + '\n')
+            self.assertEqual(staging.main(['--runner', 'status', SHA]), 1)
+            self.assertIn('invalid staging attempt pointer', error.getvalue())
+            marker.write_text('attempt-' + 'b' * 32 + '\n')
+            for command in ('status', 'logs'):
+                self.assertEqual(staging.main(['--runner', command, SHA]), 2)
 
     def test_source_must_be_current_allowed_codex_or_staging_head(self):
         staging = self.staging
@@ -226,7 +332,10 @@ class StagingDeploy(unittest.TestCase):
         detach.assert_called_once()
         move.assert_called_once_with(self.root)
         self.assertEqual([item.args[1] for item in redirect.call_args_list], [0, 1, 2])
-        deploy.assert_called_once_with(self.root / 'run' / SHA, SHA, 'spec', ['oteryn-db'],
+        revision = self.root / 'run' / SHA
+        attempt = (revision / 'latest-attempt').read_text().strip()
+        self.assertRegex(attempt, r'^attempt-[0-9a-f]{32}$')
+        deploy.assert_called_once_with(revision / attempt, SHA, 'spec', ['oteryn-db'],
                                        deploy.call_args.args[-1])
         self.assertEqual(Path(deploy.call_args.args[-1].name), self.root / 'deployment.lock')
         self.assertEqual(exit_process.call_args_list[0], call(0))

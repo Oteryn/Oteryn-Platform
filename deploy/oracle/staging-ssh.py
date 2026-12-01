@@ -82,7 +82,9 @@ def main(environ=os.environ):
         if other:
             print(f'refused: deploy of {other} is still pending', file=sys.stderr)
             return 75
-    return cli(argv).returncode
+    # The forced command selects the runner's attempt for exact-SHA reads.
+    # Unqualified status/logs still report the latest deploy on the host.
+    return cli(['--runner', *argv] if len(argv) > 1 else argv).returncode
 
 
 if __name__ == '__main__':

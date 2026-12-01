@@ -42,7 +42,7 @@ class StagingSsh(unittest.TestCase):
             with self.subTest(command=command), \
                     patch.object(self.ssh.subprocess, 'run', return_value=completed(2)) as run:
                 self.assertEqual(self.ssh.main({'SSH_ORIGINAL_COMMAND': f'{command} {SHA}'}), 2)
-                self.assertEqual(run.call_args.args[0][-2:], [command, SHA])
+                self.assertEqual(run.call_args.args[0][-3:], ['--runner', command, SHA])
 
     def test_refuses_everything_else(self):
         for command in (
@@ -57,7 +57,10 @@ class StagingSsh(unittest.TestCase):
 
     def test_refused_command_never_reaches_the_cli(self):
         with patch.object(self.ssh.subprocess, 'run') as run:
-            self.assertEqual(self.ssh.main({'SSH_ORIGINAL_COMMAND': 'sh -c id'}), 64)
+            for command in ('sh -c id', f'--runner status {SHA}', f'status {SHA} --runner',
+                            f'status {SHA}/../../latest', f'logs {SHA} attempt-{"a" * 32}'):
+                with self.subTest(command=command):
+                    self.assertEqual(self.ssh.main({'SSH_ORIGINAL_COMMAND': command}), 64)
         run.assert_not_called()
 
     def test_deploy_waits_for_another_pending_sha(self):
@@ -72,7 +75,7 @@ class StagingSsh(unittest.TestCase):
         with patch.object(self.ssh.subprocess, 'run', side_effect=results) as run:
             self.assertEqual(self.ssh.main({'SSH_ORIGINAL_COMMAND': f'deploy {SHA} specs/a.spec.mjs'}), 0)
         argv = run.call_args.args[0]
-        self.assertEqual(argv[1:], [self.ssh.CLI, 'deploy', SHA, 'specs/a.spec.mjs'])
+        self.assertEqual(argv[1:], [self.ssh.CLI, '--runner', 'deploy', SHA, 'specs/a.spec.mjs'])
         self.assertNotIn('shell', run.call_args.kwargs)
 
     def test_same_sha_pending_is_left_to_the_cli(self):

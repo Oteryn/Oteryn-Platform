@@ -931,9 +931,10 @@ A successful launch returns as soon as the deploy is queued. `status` shows the
 serving SHA and live readiness, plus the latest deploy phase and summary.
 `logs` prints that deploy's phase history and summary. Both commands return 0
 for a passed run, 1 for a failed run and 2 while work is pending or before the
-first deploy. Pass a SHA to read that run even if another deploy becomes
-the latest. The detailed state is under `/opt/oteryn-staging/run/<sha>/`.
-Keep the generated environment files and captured mail private.
+first deploy. Pass a SHA to read the latest attempt for that revision even if
+another SHA becomes the latest. Each attempt writes its receipt under
+`/opt/oteryn-staging/run/<sha>/attempt-<id>/`. Keep the generated environment
+files and captured mail private.
 
 Each replacement recreates PostgreSQL, migrates it, installs the testing legal
 pages, seeds test accounts through the portal CLI and loads the sample data
@@ -1026,7 +1027,7 @@ World registry status remains unknown without a Game server.
 Deploy-only runs build the serving image and finish once staging is ready.
 Qualification releases the deployment lock after readiness and uses its own
 lock and Compose project so another branch can reach staging while tests run.
-The qualification summary stays in the run directory for its SHA.
+The qualification summary stays with its attempt receipt.
 
 Browser qualification runs the deployed revision's portal binary in a disposable
 CI fixture stack via `portal-rs/e2e/local.mjs` and `run.mjs`. The browser and its
@@ -1063,9 +1064,12 @@ still pending. Install it next to the CLI:
 install -m 0755 deploy/oracle/staging-ssh.py /opt/oteryn-staging/
 ```
 
-The workflow polls unqualified `status` while waiting for an earlier deployment.
-It then queues its own SHA, polls `status <sha>` until the run leaves the pending
-state, prints `logs <sha>` and exits with the run's result.
+Install matching versions of both staging scripts while no workflow deployment
+is in progress. The workflow polls unqualified `status` while waiting for an
+earlier deployment. When it queues its own SHA, the forced command binds
+`status <sha>` and `logs <sha>` to that attempt. A same-SHA deployment from the
+root shell leaves that binding intact. The workflow prints the bound logs and
+exits with the bound status.
 
 Optional PostgreSQL tests run one crate at a time in the staging builder image,
 each with a fresh database and a role that cannot connect to the portal database.
