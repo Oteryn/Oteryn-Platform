@@ -121,6 +121,12 @@ pub struct PreparedPublication {
     puzzles: Option<Vec<(Definition, Option<Media>)>>,
 }
 
+impl PreparedPublication {
+    pub fn day(&self) -> Date {
+        self.day
+    }
+}
+
 impl Puzzles {
     pub async fn prepare_publication(
         &self,
@@ -217,7 +223,7 @@ impl Puzzles {
                 Err(Error::Conflict)
             };
         }
-        self.lock_publication_day(tx, day).await?;
+        Self::lock_publication_day(tx, day).await?;
         let today: Date = sqlx::query_scalar("SELECT (clock_timestamp() AT TIME ZONE 'UTC')::date")
             .fetch_one(&mut **tx)
             .await?;

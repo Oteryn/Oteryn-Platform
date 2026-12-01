@@ -76,14 +76,10 @@ async fn run(args: &[String]) -> Result<Value, &'static str> {
         .map_err(publication_error)?;
 
     let mut tx = pool.begin().await.map_err(|_| "Database")?;
-    // World catalogue writers lock the active pointer before the RBAC fence.
-    rbac::lock_accounts_resources_and_mutation(&mut tx, &[actor], |connection| {
-        Box::pin(async move {
-            sqlx::query("SELECT version_id FROM world_active_version WHERE singleton FOR SHARE")
-                .execute(connection)
-                .await?;
-            Ok(())
-        })
+    // Match browser publication: account, active world, UTC day, then RBAC.
+    let day = prepared.day();
+    rbac::lock_accounts_resources_and_mutation(&mut tx, &[actor], move |connection| {
+        Box::pin(Puzzles::lock_publication_day(connection, day))
     })
     .await
     .map_err(|_| "Database")?;
