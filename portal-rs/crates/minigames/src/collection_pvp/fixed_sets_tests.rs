@@ -404,7 +404,13 @@ async fn grants(pool: &PgPool, buyer: Uuid) -> TestResult<Vec<(Uuid, i32)>> {
     .await?)
 }
 
-async fn seed_card(pool: &PgPool, world: Uuid, key: &str, en: &str, pl: &str) -> TestResult<Uuid> {
+pub(super) async fn seed_card(
+    pool: &PgPool,
+    world: Uuid,
+    key: &str,
+    en: &str,
+    pl: &str,
+) -> TestResult<Uuid> {
     let card = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO world_entities(version_id,kind,key,data,publishable)
