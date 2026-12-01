@@ -19,9 +19,10 @@ use std::sync::Arc;
 use uuid::Uuid;
 pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
     let discovery = crate::discovery::configured_router(pool.clone())?;
-    Ok(router(pool.clone())
+    let ticket_links = TicketLinks::configured();
+    Ok(public_routes(pool.clone(), ticket_links.clone())
         .merge(oteryn_admin::web::configured_guard(
-            admin_routes(pool.clone()),
+            admin_routes(pool.clone(), ticket_links),
             pool,
             Permission::ManagePages,
         )?)
@@ -35,7 +36,7 @@ pub fn staff_router<I: StaffSession, A: AccountStateReader + 'static>(
     accounts: A,
 ) -> Router {
     oteryn_admin::web::guarded(
-        admin_routes(pool.clone()),
+        admin_routes(pool.clone(), TicketLinks::configured()),
         pool,
         config,
         identity,
@@ -43,7 +44,7 @@ pub fn staff_router<I: StaffSession, A: AccountStateReader + 'static>(
         Permission::ManagePages,
     )
 }
-fn admin_routes(pool: PgPool) -> Router {
+fn admin_routes(pool: PgPool, ticket_links: TicketLinks) -> Router {
     Router::new()
         .route("/admin/pages", get(index))
         .route("/admin/pages/{slug}/{locale}", get(edit).post(save))
@@ -57,6 +58,7 @@ fn admin_routes(pool: PgPool) -> Router {
             get(preview),
         )
         .with_state(pool)
+        .layer(Extension(ticket_links))
 }
 #[derive(Template)]
 #[template(path = "admin/pages/edit.html", config = "src/pages/askama.toml")]
@@ -445,7 +447,9 @@ async fn edit(
 async fn preview(
     State(pool): State<PgPool>,
     Extension(_): Extension<CheckContext>,
+    Extension(tickets): Extension<TicketLinks>,
     Path((slug, lang, revision)): Path<(String, String, i64)>,
+    uri: Uri,
 ) -> Result<Response, StatusCode> {
     preview::locale(&lang)?;
     if !valid_slug(&slug) {
@@ -465,9 +469,10 @@ async fn preview(
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::NOT_FOUND)?;
     let draft_notice = legal_notice(&lang, &slug, &version, &title, &markdown);
+    let (body, ticket_notice) = tickets.render(&markdown, &lang, &uri);
     let page = Page {
         title,
-        body: render_markdown(&markdown),
+        body,
         version: edition_line(&version, &effective),
         draft_notice,
         preview_notice: preview::notice(&lang),
@@ -475,6 +480,8 @@ async fn preview(
         faq_label: String::new(),
         lang,
         help_links: false,
+        ticket_action: false,
+        ticket_notice,
         tickets_label: String::new(),
         password_label: String::new(),
     };

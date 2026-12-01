@@ -3,12 +3,17 @@ use askama::Template;
 use axum::{
     Extension, Router,
     extract::{Path, Query, State},
-    http::{StatusCode, header},
+    http::{StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::get,
 };
 use serde::Deserialize;
 use sqlx::{PgPool, Row};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use url::Url;
 pub mod legal;
 mod staff;
 #[cfg(test)]
@@ -95,11 +100,55 @@ struct Page {
     unpublished_notice: String,
     preview_notice: String,
     help_links: bool,
+    ticket_action: bool,
+    ticket_notice: String,
     tickets_label: String,
     password_label: String,
     faq_label: String,
 }
+
+#[derive(Clone)]
+enum TicketLinks {
+    Enabled,
+    Disabled(Option<Url>),
+}
+
+impl TicketLinks {
+    fn configured() -> Self {
+        if std::env::var("OTERYN_SUPPORT_TICKETS").as_deref() == Ok("true") {
+            return Self::Enabled;
+        }
+        let origin = std::env::var("OTERYN_PUBLIC_ORIGIN")
+            .ok()
+            .and_then(|origin| Url::parse(&origin).ok())
+            .filter(|origin| matches!(origin.scheme(), "http" | "https"))
+            .or_else(|| Url::parse("http://localhost:3000").ok());
+        Self::Disabled(origin)
+    }
+
+    fn render(&self, markdown: &str, lang: &str, uri: &Uri) -> (String, String) {
+        let base = match self {
+            Self::Enabled => None,
+            Self::Disabled(origin) => origin.clone().map(|mut base| {
+                base.set_path(uri.path());
+                base
+            }),
+        };
+        let (html, ticket_link_removed) = render_markdown(markdown, base);
+        let notice = if ticket_link_removed {
+            text(lang, "tickets-unavailable")
+        } else {
+            String::new()
+        };
+        (html, notice)
+    }
+}
+
 pub fn router(pool: PgPool) -> Router {
+    public_routes(pool, TicketLinks::configured())
+}
+
+fn public_routes(pool: PgPool, ticket_links: TicketLinks) -> Router {
     let mut app = Router::new();
     for lang in ["pl", "en"] {
         app = app.route(&format!("/{lang}/pages/{{slug}}"), get(custom));
@@ -113,30 +162,36 @@ pub fn router(pool: PgPool) -> Router {
             .route(
                 &format!("/{lang}/faq/{{slug}}"),
                 get(
-                    move |State(pool): State<PgPool>, Path(slug): Path<String>| async move {
+                    move |State(pool): State<PgPool>,
+                          Extension(tickets): Extension<TicketLinks>,
+                          Path(slug): Path<String>,
+                          uri: Uri| async move {
                         if !valid_slug(&slug) || slug.len() > MAX_SLUG_LENGTH - FAQ_PREFIX.len() {
                             return StatusCode::NOT_FOUND.into_response();
                         }
-                        show(&pool, lang, &format!("{FAQ_PREFIX}{slug}")).await
+                        show(&pool, lang, &format!("{FAQ_PREFIX}{slug}"), &tickets, &uri).await
                     },
                 ),
             );
-        app =
-            app.route(
-                &format!("/{lang}/start"),
-                get(
-                    move |State(pool): State<PgPool>,
-                          chrome: Option<Extension<oteryn_ui::Chrome>>| async move {
-                        show_page(
-                            &pool,
-                            lang,
-                            "getting-started",
-                            chrome.map(|Extension(chrome)| chrome),
-                        )
-                        .await
-                    },
-                ),
-            );
+        app = app.route(
+            &format!("/{lang}/start"),
+            get(
+                move |State(pool): State<PgPool>,
+                      Extension(tickets): Extension<TicketLinks>,
+                      uri: Uri,
+                      chrome: Option<Extension<oteryn_ui::Chrome>>| async move {
+                    show_page(
+                        &pool,
+                        lang,
+                        "getting-started",
+                        &tickets,
+                        &uri,
+                        chrome.map(|Extension(chrome)| chrome),
+                    )
+                    .await
+                },
+            ),
+        );
         for (route, slug) in [
             ("rules", "rules"),
             ("help", "support"),
@@ -149,11 +204,18 @@ pub fn router(pool: PgPool) -> Router {
         ] {
             app = app.route(
                 &format!("/{lang}/{route}"),
-                get(move |State(pool): State<PgPool>| async move { show(&pool, lang, slug).await }),
+                get(
+                    move |State(pool): State<PgPool>,
+                          Extension(tickets): Extension<TicketLinks>,
+                          uri: Uri| async move {
+                        show(&pool, lang, slug, &tickets, &uri).await
+                    },
+                ),
             );
         }
     }
     app.with_state(pool)
+        .layer(Extension(ticket_links))
         .layer(axum::middleware::from_fn(public_headers))
 }
 
@@ -221,8 +283,9 @@ async fn faq_index(pool: &PgPool, lang: &str, query: FaqQuery) -> Response {
 
 async fn custom(
     State(pool): State<PgPool>,
+    Extension(tickets): Extension<TicketLinks>,
     Path(slug): Path<String>,
-    uri: axum::http::Uri,
+    uri: Uri,
 ) -> Response {
     if !valid_slug(&slug) || reserved(&slug) {
         return StatusCode::NOT_FOUND.into_response();
@@ -232,7 +295,7 @@ async fn custom(
     } else {
         "pl"
     };
-    show(&pool, lang, &slug).await
+    show(&pool, lang, &slug, &tickets, &uri).await
 }
 #[derive(Template)]
 #[template(path = "pages/start.html", config = "src/pages/askama.toml")]
@@ -240,16 +303,19 @@ struct StartPage {
     chrome: oteryn_ui::Chrome,
     title: String,
     body: String,
+    ticket_notice: String,
 }
 
-async fn show(pool: &PgPool, lang: &str, slug: &str) -> Response {
-    show_page(pool, lang, slug, None).await
+async fn show(pool: &PgPool, lang: &str, slug: &str, tickets: &TicketLinks, uri: &Uri) -> Response {
+    show_page(pool, lang, slug, tickets, uri, None).await
 }
 
 async fn show_page(
     pool: &PgPool,
     lang: &str,
     slug: &str,
+    tickets: &TicketLinks,
+    uri: &Uri,
     chrome: Option<oteryn_ui::Chrome>,
 ) -> Response {
     let result = sqlx::query("SELECT e.title,e.body,COALESCE(e.legal_version,'') AS version,COALESCE(e.legal_effective_date::text,'') AS effective FROM pages p JOIN editorial_pages e ON e.page_id=p.id JOIN editorial_pages source ON source.page_id=p.id AND source.locale='en' WHERE p.slug=$1 AND e.locale=$2 AND e.published_at<=now() AND source.published_at<=now() AND (e.expires_at IS NULL OR now()<e.expires_at) AND (source.expires_at IS NULL OR now()<source.expires_at) AND (e.locale='en' OR e.source_revision=source.revision) AND (p.slug NOT IN ('terms-of-service','privacy-policy','cookie-policy') OR (e.legal_version IS NOT NULL AND e.legal_effective_date IS NOT NULL))").bind(slug).bind(lang).fetch_optional(pool).await;
@@ -261,16 +327,18 @@ async fn show_page(
     };
     let unpublished = matches!(&result, Ok(None));
     let help_links = unpublished && matches!(slug, "support" | "report-a-bug");
-    let (status, title, body, version, draft_notice) = match result {
+    let (status, title, body, ticket_notice, version, draft_notice) = match result {
         Ok(Some(row)) => {
             let body: String = row.get("body");
             let title: String = row.get("title");
             let version: String = row.get("version");
             let draft_notice = legal_notice(lang, slug, &version, &title, &body);
+            let (body, ticket_notice) = tickets.render(&body, lang, uri);
             (
                 StatusCode::OK,
                 title,
-                render_markdown(&body),
+                body,
+                ticket_notice,
                 edition_line(&version, &row.get::<String, _>("effective")),
                 draft_notice,
             )
@@ -294,6 +362,7 @@ async fn show_page(
             String::new(),
             String::new(),
             String::new(),
+            String::new(),
         ),
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
@@ -314,6 +383,7 @@ async fn show_page(
             chrome,
             title,
             body,
+            ticket_notice,
         });
     }
     let mut response = oteryn_web::render(&Page {
@@ -332,6 +402,8 @@ async fn show_page(
         },
         preview_notice: String::new(),
         help_links,
+        ticket_action: matches!(tickets, TicketLinks::Enabled),
+        ticket_notice,
         tickets_label: text(lang, "help-tickets"),
         password_label: text(lang, "help-password"),
         faq_label: if slug.starts_with(FAQ_PREFIX) {
@@ -365,10 +437,43 @@ fn edition_line(version: &str, effective: &str) -> String {
     format!("{version} {effective}").trim().to_owned()
 }
 
-fn render_markdown(markdown: &str) -> String {
+fn render_markdown(markdown: &str, ticket_base: Option<Url>) -> (String, bool) {
     let mut html = String::new();
     pulldown_cmark::html::push_html(&mut html, pulldown_cmark::Parser::new(markdown));
-    ammonia::clean(&html)
+    let Some(base) = ticket_base else {
+        return (ammonia::clean(&html), false);
+    };
+    let removed = Arc::new(AtomicBool::new(false));
+    let link_removed = Arc::clone(&removed);
+    // Apply the rule to parsed attributes so Markdown reference links and
+    // inline HTML go through the same filter and sanitizer.
+    let html = ammonia::Builder::default()
+        .attribute_filter(move |element, attribute, value| {
+            if element == "a" && attribute == "href" && is_ticket_link(&base, value) {
+                link_removed.store(true, Ordering::Relaxed);
+                return None;
+            }
+            Some(value.into())
+        })
+        .clean(&html)
+        .to_string();
+    (html, removed.load(Ordering::Relaxed))
+}
+
+fn is_ticket_link(base: &Url, destination: &str) -> bool {
+    let Ok(target) = base.join(destination) else {
+        return false;
+    };
+    if target.origin() != base.origin() {
+        return false;
+    }
+    let path = target.path();
+    ["/pl/support/tickets", "/en/support/tickets"]
+        .iter()
+        .any(|prefix| {
+            path.strip_prefix(prefix)
+                .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+        })
 }
 
 pub(crate) async fn public_headers(

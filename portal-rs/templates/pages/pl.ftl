@@ -18,6 +18,7 @@ final-approval = Zatwierdź tę nową wersję dokumentu jako ostateczną
 support = Pomoc dla graczy
 report-a-bug = Zgłoś błąd
 help-tickets = Wyślij zgłoszenie do pomocy
+tickets-unavailable = Zgłoszenia do pomocy są obecnie niedostępne.
 help-password = Odzyskaj dostęp do konta
 
 publication-queue = Harmonogram publikacji

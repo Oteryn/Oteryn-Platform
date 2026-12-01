@@ -1,4 +1,5 @@
 mod editorial_editions;
+mod ticket_links;
 
 use super::staff::{LegalEdition, PageForm, SaveError, persist, publish_legal_edition};
 use super::*;
@@ -390,7 +391,7 @@ Updated English source",
     let translated: i64 = sqlx::query_scalar("SELECT count(*) FROM editorial_pages e JOIN pages p ON p.id=e.page_id WHERE p.slug=$1 AND e.locale='pl'").bind(&slug).fetch_one(&pool).await?;
     assert_eq!(translated, 0);
     persist_current(&pool, &auth, ctx, &slug, "en", &form).await?;
-    let app = router(pool.clone());
+    let app = public_routes(pool.clone(), TicketLinks::Enabled);
     sqlx::query(
         "UPDATE editorial_pages SET published_at = NULL
          WHERE page_id IN (SELECT id FROM pages WHERE slug IN ('rules','support','report-a-bug','server-information'))",

@@ -24,9 +24,11 @@ fluent-bundle = "0.16"
 unic-langid = "0.9"
 pulldown-cmark = "0.13"
 ammonia = "4"
+url = "2"
 thiserror = "2"
 [dev-dependencies]
 oteryn-db = { workspace = true, features = ["test-support"] }
+oteryn-support.workspace = true
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
 
 tower = { version = "0.5.3", features = ["util"] }

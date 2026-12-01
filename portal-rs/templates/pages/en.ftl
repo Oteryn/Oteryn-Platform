@@ -18,6 +18,7 @@ final-approval = Approve this new legal edition as final
 support = Player support
 report-a-bug = Report a bug
 help-tickets = Submit a support ticket
+tickets-unavailable = Support tickets are currently unavailable.
 help-password = Recover access to your account
 
 publication-queue = Publication schedule

@@ -2973,6 +2973,7 @@ dependencies = [
  "oteryn-admin",
  "oteryn-db",
  "oteryn-identity",
+ "oteryn-support",
  "oteryn-ui",
  "oteryn-web",
  "pulldown-cmark",
@@ -2985,6 +2986,7 @@ dependencies = [
  "tokio",
  "tower",
  "unic-langid",
+ "url",
  "uuid",
 ]
 

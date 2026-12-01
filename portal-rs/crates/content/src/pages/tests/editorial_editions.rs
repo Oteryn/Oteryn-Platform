@@ -72,7 +72,7 @@ fn editorial_drafts_render_localized_headings_and_next_steps() -> Result<(), &'s
             let (title, body) = fields(markdown)?;
             assert!(!title.trim().is_empty() && title.chars().count() <= 200);
             assert!(!body.trim().is_empty() && body.chars().count() <= 100_000);
-            let html = render_markdown(body);
+            let (html, _) = render_markdown(body, None);
             assert!(html.contains("<h2>"), "{slug}/{locale}");
             assert!(html.contains("<p>"), "{slug}/{locale}");
             assert!(
@@ -103,7 +103,7 @@ async fn editorial_drafts_publish_as_audited_bilingual_pairs()
         pool.clone(),
         oteryn_admin::web::PortalIdentity::configured(pool.clone()),
     )));
-    let app = router(pool.clone());
+    let app = public_routes(pool.clone(), TicketLinks::Enabled);
     let start = time::OffsetDateTime::now_utc() - time::Duration::minutes(1);
     let start = start.format(&time::format_description::well_known::Rfc3339)?;
     let expected_window = crate::editorial::Window::parse(&start, "")?;
@@ -126,7 +126,10 @@ async fn editorial_drafts_publish_as_audited_bilingual_pairs()
             };
             persist_current(&pool, &auth, context, slug, locale, &draft).await?;
             let html = read_public(&app, locale, path).await?;
-            assert!(!html.contains(&render_markdown(body)), "{slug}/{locale}");
+            assert!(
+                !html.contains(&render_markdown(body, None).0),
+                "{slug}/{locale}"
+            );
         }
 
         let (english, polish): (String, String) = sqlx::query_as(
@@ -151,7 +154,7 @@ async fn editorial_drafts_publish_as_audited_bilingual_pairs()
         for (locale, markdown) in editions {
             let (title, body) = fields(markdown)?;
             let html = read_public(&app, locale, path).await?;
-            let rendered = render_markdown(body);
+            let (rendered, _) = render_markdown(body, None);
             assert!(
                 html.contains(&format!("<h1>{title}</h1>")),
                 "{slug}/{locale}"
