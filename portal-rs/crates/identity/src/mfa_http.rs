@@ -18,6 +18,7 @@ use oteryn_identity::{
     login::Credentials,
     mfa::{Authenticated, ManagementAction, ManagementResult, Mfa},
     mutation_actor::MutationActor,
+    navigation::SudoReturn,
     recovery_key::{FEATURE as RECOVERY_FEATURE, FeatureFlags},
 };
 use oteryn_web::{
@@ -321,6 +322,10 @@ impl Page {
 
     fn overview_enabled(&self) -> bool {
         oteryn_identity::navigation::overview_enabled()
+    }
+
+    fn recent_auth_path(&self) -> String {
+        SudoReturn::Mfa.sudo_path(self.lang)
     }
 
     fn text(&self, key: &str) -> String {
