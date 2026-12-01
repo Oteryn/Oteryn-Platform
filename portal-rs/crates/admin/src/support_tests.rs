@@ -217,6 +217,7 @@ impl Backend for TestBackend {
                 outcome,
                 confirmed: crate::console::enforcement::StateLabel::Unconfirmed,
                 managed_by_console: false,
+                legacy_editable: false,
             }),
         ))
     }

@@ -313,7 +313,7 @@ impl Service {
             _ => return Err(Error::Unavailable),
         };
         let enabled = self.enforcement_profiles.enabled(profile);
-        let prior = state.command_revision;
+        let mut prior = state.command_revision;
         let dispatch =
             intent.filter(|intent| enabled && (*intent == Intent::Apply || prior.is_some()));
         if intent.is_some() {
@@ -346,6 +346,12 @@ impl Service {
             state.publish(tx, kind).await?;
         }
         if let Some(intent) = dispatch {
+            if let Some(revision) = prior {
+                enforcement::lock_publication(tx)
+                    .await
+                    .map_err(|_| Error::Unavailable)?;
+                prior = Some(enforcement::rejected_precondition(tx, state.id, revision).await?);
+            }
             let timed = matches!(intent, Intent::Apply | Intent::Replace);
             let command = Command {
                 operation_id: Uuid::now_v7(),
@@ -431,6 +437,10 @@ impl Service {
         let revoke = status == Status::Accepted && !state.revoked;
         if revoke {
             state.revoked = true;
+            let profile = Profile::parse(&state.profile).ok_or(Error::Unavailable)?;
+            if self.enforcement_profiles.enabled(profile) && state.command_revision.is_some() {
+                state.policy_revision = self.staff_policy_revision.ok_or(Error::Unavailable)?;
+            }
         }
         let decided_at_ms = decision_time(tx).await?;
         self.record_enforcement(

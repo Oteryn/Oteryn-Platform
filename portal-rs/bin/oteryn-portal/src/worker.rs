@@ -117,6 +117,7 @@ struct EnforcementExpiry {
     pool: PgPool,
     profiles: Profiles,
     character_expiry: Option<enforcement::Expiry>,
+    wrong_policy_expiry: enforcement::WrongPolicyExpiry,
 }
 
 #[derive(serde::Deserialize)]
@@ -211,7 +212,7 @@ impl Cleanup for EnforcementExpiry {
             if let Some(character_expiry) = &self.character_expiry {
                 character_expiry.clean().await?;
             }
-            Ok(())
+            self.wrong_policy_expiry.clean().await
         })
     }
 }
@@ -830,6 +831,10 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
                 pool: pool.clone(),
                 profiles: enforcement.profiles,
                 character_expiry,
+                wrong_policy_expiry: enforcement::WrongPolicyExpiry::new(
+                    pool.clone(),
+                    enforcement.profiles,
+                ),
             }),
         )?;
         registry.cleanup(

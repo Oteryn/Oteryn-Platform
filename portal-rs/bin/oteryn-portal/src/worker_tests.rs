@@ -229,6 +229,83 @@ async fn schedules_run_all_cleanup_implementations() -> TestResult {
 }
 
 #[tokio::test]
+async fn enforcement_worker_reconciles_refused_expiry_on_postgres() -> TestResult {
+    use oteryn_internal_api::canonical::Value;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let profiles = Profiles::parse(Some(r#"["MUTE"]"#))?;
+    let apply = Command {
+        operation_id: Uuid::now_v7(),
+        sanction_stream_id: Uuid::now_v7(),
+        intent: Intent::Apply,
+        profile: Profile::Mute,
+        decision_revision: 1,
+        prior_decision_revision: None,
+        policy_revision: 9,
+        account_id: Uuid::now_v7(),
+        character_id: Uuid::now_v7(),
+        effective_at_ms: Some(1_700_000_000_000),
+        expires_at_ms: Some(1_700_003_600_000),
+        reason_code: Some(7),
+        decided_at_ms: 1_700_000_000_000,
+        audit_ref: Uuid::now_v7(),
+        correlation_id: Uuid::now_v7(),
+    };
+    let expire = Command {
+        operation_id: Uuid::now_v7(),
+        intent: Intent::Expire,
+        policy_revision: 1,
+        reason_code: None,
+        effective_at_ms: None,
+        expires_at_ms: None,
+        ..apply.clone()
+    };
+    for (command, state, code) in [
+        (&apply, "APPLIED", "OK"),
+        (&expire, "REJECTED", "CAPABILITY_CONFLICT"),
+    ] {
+        let mut tx = db.pool.begin().await?;
+        let published = enforcement::record(&mut tx, &profiles, command)
+            .await?.ok_or("command missing")?;
+        tx.commit().await?;
+        let fixture = include_str!(
+            "../../../../docs/contracts/fixtures/game-enforcement-wire-v1/result-applied.json"
+        );
+        let bytes = fixture
+            .replace("019a0000-0000-7000-8000-000000000101", &command.operation_id.to_string())
+            .replace("019a0000-0000-7000-8000-000000000201", &command.sanction_stream_id.to_string())
+            .replace("54184dd57a532cf775eb9096898f9ca22c2f258e33f5693afc3af40a3511035f", &published.command_digest)
+            .replace("\"APPLIED\"", &format!("\"{state}\""))
+            .replace("\"OK\"", &format!("\"{code}\""));
+        let receipt = enforcement::Receipt::decode(&serde_json::from_str::<Value>(&bytes)?)?;
+        enforcement::ingest(&db.pool, &receipt, bytes.as_bytes()).await?;
+    }
+
+    let mut registry = Registry::default();
+    registry.cleanup(ENFORCEMENT_EXPIRY_JOB, 10, Arc::new(EnforcementExpiry {
+        pool: db.pool.clone(),
+        profiles,
+        character_expiry: None,
+        wrong_policy_expiry: enforcement::WrongPolicyExpiry::new(
+            db.pool.clone(), profiles,
+        ),
+    }))?;
+    registry.schedule(&db.pool).await?;
+    assert_eq!(registry.batch(&db.pool).await?, 1);
+    let rows: Vec<(String, Vec<u8>)> = outbox::query_as(
+        "SELECT intent,command FROM support_enforcement_commands ORDER BY position",
+    ).fetch_all(&db.pool).await?;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1], ("EXPIRE".into(), expire.encode()?));
+    let corrected: serde_json::Value = serde_json::from_slice(&rows[2].1)?;
+    assert_eq!(corrected["policy_revision"], 9);
+    assert_eq!(corrected["decision_revision"], 1);
+    assert_eq!(outbox::counts(&db.pool).await?.done, 1);
+    db.close().await
+}
+
+#[tokio::test]
 async fn invalid_input_is_refused() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());

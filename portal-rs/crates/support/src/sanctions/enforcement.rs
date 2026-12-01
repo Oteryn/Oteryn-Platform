@@ -89,7 +89,7 @@ pub enum Profile {
     Jail,
 }
 impl Profile {
-    fn parse(value: &str) -> Option<Self> {
+    pub(super) fn parse(value: &str) -> Option<Self> {
         match value {
             "MUTE" => Some(Self::Mute),
             "JAIL" => Some(Self::Jail),
@@ -342,6 +342,17 @@ pub async fn record(
     profiles: &Profiles,
     command: &Command,
 ) -> Result<Option<Recorded>, Error> {
+    record_after(tx, profiles, command, None).await
+}
+
+// Only the reconciler can supersede a refused expiry. Its caller holds the
+// publication lock and has verified both current Game receipts.
+async fn record_after(
+    tx: &mut Transaction<'_, Postgres>,
+    profiles: &Profiles,
+    command: &Command,
+    refused_expiry: Option<Uuid>,
+) -> Result<Option<Recorded>, Error> {
     let bytes = command.encode()?;
     if !profiles.enabled(command.profile) {
         return Ok(None);
@@ -363,7 +374,7 @@ pub async fn record(
     if taken {
         return Err(Error::Conflict);
     }
-    let latest = sqlx::query("SELECT c.decision_revision,c.intent,c.profile,c.account_id,c.character_id,
+    let latest = sqlx::query("SELECT c.operation_id,c.decision_revision,c.intent,c.profile,c.account_id,c.character_id,
             (convert_from(r.result,'UTF8')::jsonb->>'accepted_decision_revision')::bigint AS refused_high_water
         FROM support_enforcement_commands c
         LEFT JOIN support_enforcement_current_results r
@@ -399,7 +410,9 @@ pub async fn record(
                 }
                 Intent::Expire => {
                     command.decision_revision == current
-                        && matches!(last, Intent::Apply | Intent::Replace)
+                        && (matches!(last, Intent::Apply | Intent::Replace)
+                            || (last == Intent::Expire
+                                && refused_expiry == Some(row.try_get("operation_id")?)))
                 }
             };
             if !fresh {
@@ -428,6 +441,27 @@ pub async fn record(
         position,
         command_digest,
     }))
+}
+
+/// Caller holds the command publication lock.
+pub(super) async fn rejected_precondition(
+    tx: &mut Transaction<'_, Postgres>,
+    stream: Uuid,
+    current: i64,
+) -> Result<i64, sqlx::Error> {
+    let accepted: Option<i64> = sqlx::query_scalar(
+        "SELECT (convert_from(r.result,'UTF8')::jsonb->>'accepted_decision_revision')::bigint
+         FROM support_enforcement_commands c
+         LEFT JOIN support_enforcement_current_results r
+            ON r.operation_id=c.operation_id AND r.terminal AND r.state='REJECTED'
+         WHERE c.sanction_stream_id=$1
+         ORDER BY c.decision_revision DESC,c.position DESC LIMIT 1",
+    )
+    .bind(stream)
+    .fetch_optional(&mut **tx)
+    .await?
+    .flatten();
+    Ok(accepted.unwrap_or(current))
 }
 
 fn text(value: impl ToString) -> Value {
@@ -865,7 +899,7 @@ pub async fn ingest(pool: &PgPool, receipt: &Receipt, bytes: &[u8]) -> Result<()
 }
 
 #[cfg(test)]
-pub(super) async fn ingest_test_receipt(pool: &PgPool, body: &[u8]) -> Result<(), Error> {
+pub(crate) async fn ingest_test_receipt(pool: &PgPool, body: &[u8]) -> Result<(), Error> {
     let value = canonical::decode_canonical(body, MAX_RESULT, 4, &RESULT_SHAPE)
         .map_err(|_| Error::Invalid)?;
     let receipt = Receipt::decode(&value)?;
@@ -1097,6 +1131,8 @@ pub fn configured_browser(
     pool: PgPool,
     profiles: Profiles,
 ) -> Result<Router, Box<dyn std::error::Error>> {
+    let lookup = |key: &str| std::env::var(key).ok();
+    validate_browser_policy(profiles, &lookup)?;
     let authority = std::env::var("OTERYN_LCFA_SOURCE_AUTHORITY")
         .ok()
         .filter(|authority| {
@@ -1106,7 +1142,7 @@ pub fn configured_browser(
         pool,
         BrowserJournal {
             profiles,
-            policy_revision: configured_policy_revision(&|key| std::env::var(key).ok()),
+            policy_revision: configured_policy_revision(&lookup),
             authority,
         },
     )
@@ -1123,11 +1159,29 @@ struct BrowserJournal {
     authority: Option<String>,
 }
 
-fn configured_policy_revision(lookup: &dyn Fn(&str) -> Option<String>) -> Option<i64> {
+pub(crate) fn configured_policy_revision(lookup: &dyn Fn(&str) -> Option<String>) -> Option<i64> {
     lookup("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION")?
         .parse::<i64>()
         .ok()
         .filter(|revision| *revision > 0)
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "set PORTAL_GAME_ENFORCEMENT_POLICY_REVISION to the positive revision accepted by Game before enabling enforcement traffic"
+)]
+pub(crate) struct MissingPolicyRevision;
+
+pub(crate) fn validate_browser_policy(
+    profiles: Profiles,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<(), MissingPolicyRevision> {
+    let qualified = profiles.enabled(Profile::Mute) || profiles.enabled(Profile::Jail);
+    let browser_enabled = lookup("OTERYN_ADMIN_PANEL").as_deref() == Some("true");
+    if qualified && browser_enabled && configured_policy_revision(lookup).is_none() {
+        return Err(MissingPolicyRevision);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -1451,14 +1505,17 @@ pub(crate) async fn staff_appeal_state(
         .execute(&mut *tx)
         .await
         .map_err(|_| StaffError::Unavailable)?;
-    let (current, character, profile, managed_by_console): (
+    let (current, character, profile, managed_by_console, legacy): (
         i64,
         Option<Uuid>,
         Option<String>,
         bool,
+        bool,
     ) = sqlx::query_as(
         "SELECT q.lock_version,coalesce(s.enforcement_character_id,q.character_id),
-                coalesce(s.enforcement_profile,q.profile),s.enforcement_profile IS NOT NULL
+                coalesce(s.enforcement_profile,q.profile),s.enforcement_profile IS NOT NULL,
+                s.id IS NULL AND coalesce(q.expires_at > floor(extract(epoch FROM statement_timestamp()))::bigint,false)
+                    AND NOT EXISTS (SELECT 1 FROM support_enforcement_decisions d WHERE d.id=q.id)
          FROM support_staff_sanction_queue q LEFT JOIN sanctions s ON s.id=q.id
          WHERE q.id=$1",
     )
@@ -1493,6 +1550,7 @@ pub(crate) async fn staff_appeal_state(
     let confirmed = head
         .as_ref()
         .map_or(StateLabel::Unconfirmed, Latest::confirmed_state);
+    let legacy_editable = legacy && head.is_none();
     let outcome = match head {
         Some(head) => head.staff_outcome()?,
         None => EnforcementOutcome::PlatformLocal,
@@ -1503,6 +1561,7 @@ pub(crate) async fn staff_appeal_state(
         outcome,
         confirmed,
         managed_by_console,
+        legacy_editable,
     }))
 }
 
@@ -2188,6 +2247,157 @@ impl oteryn_db::outbox::Cleanup for Expiry {
     }
 }
 
+/// Recovers commands issued by workers that used a fixed policy revision for EXPIRE.
+#[derive(Debug)]
+pub struct WrongPolicyExpiry {
+    pool: PgPool,
+    profiles: Profiles,
+    cursor: tokio::sync::Mutex<i64>,
+}
+
+#[derive(sqlx::FromRow)]
+struct RefusedExpiry {
+    operation_id: Uuid,
+    sanction_stream_id: Uuid,
+    decision_revision: i64,
+    profile: String,
+    account_id: Uuid,
+    character_id: Uuid,
+    policy_revision: i64,
+}
+
+impl WrongPolicyExpiry {
+    pub fn new(pool: PgPool, profiles: Profiles) -> Self {
+        Self {
+            pool,
+            profiles,
+            cursor: tokio::sync::Mutex::new(0),
+        }
+    }
+
+    async fn reconcile(&self) -> Result<(), Error> {
+        if self.profiles == Profiles::default() {
+            return Ok(());
+        }
+        let mut cursor = self.cursor.lock().await;
+        let mut tx = self.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
+        restore::lock_restore(&mut tx, false).await?;
+        // Walk positions in bounded pages. Restarting is safe because only a
+        // refused, still-current head can authorize a correction.
+        const PAGE_SIZE: i64 = 128;
+        let page: Vec<i64> = sqlx::query_scalar(
+            "SELECT position FROM support_enforcement_commands
+             WHERE intent='EXPIRE' AND position>$1 ORDER BY position LIMIT $2",
+        )
+        .bind(*cursor)
+        .bind(PAGE_SIZE)
+        .fetch_all(&mut *tx)
+        .await?;
+        let Some(&last) = page.last() else {
+            *cursor = 0;
+            return Ok(());
+        };
+        let locked: Option<bool> = sqlx::query_scalar(
+            "SELECT singleton FROM support_enforcement_counter WHERE singleton FOR UPDATE SKIP LOCKED",
+        ).fetch_optional(&mut *tx).await?;
+        if locked.is_none() {
+            return Ok(());
+        }
+        let now = database_now(&mut tx).await?;
+        let candidates = sqlx::query_as::<_, RefusedExpiry>(
+            "SELECT failed.operation_id,failed.sanction_stream_id,failed.decision_revision,
+                    failed.profile,failed.account_id,failed.character_id,original.policy_revision
+             FROM support_enforcement_commands failed
+             JOIN support_enforcement_current_results refusal
+               ON refusal.operation_id=failed.operation_id AND refusal.terminal AND refusal.state='REJECTED'
+             JOIN LATERAL (
+                 SELECT (convert_from(c.command,'UTF8')::jsonb->>'policy_revision')::bigint AS policy_revision,
+                        (convert_from(c.command,'UTF8')::jsonb->>'expires_at_ms')::bigint AS expires_at_ms
+                 FROM support_enforcement_commands c
+                 JOIN support_enforcement_current_results confirmed ON confirmed.operation_id=c.operation_id
+                 WHERE c.sanction_stream_id=failed.sanction_stream_id
+                   AND c.decision_revision=failed.decision_revision AND c.position<failed.position
+                   AND c.intent IN ('APPLY','REPLACE')
+                   AND confirmed.terminal AND confirmed.state IN ('APPLIED','REPLACED')
+                 ORDER BY c.position DESC LIMIT 1
+             ) original ON true
+             WHERE failed.position=ANY($1) AND failed.intent='EXPIRE' AND original.expires_at_ms<=$2
+               AND convert_from(refusal.result,'UTF8')::jsonb->>'result_code'='CAPABILITY_CONFLICT'
+               AND convert_from(refusal.result,'UTF8')::jsonb->>'stream_state'='ACTIVE'
+               AND (convert_from(refusal.result,'UTF8')::jsonb->>'accepted_decision_revision')::bigint
+                    =failed.decision_revision
+               AND (convert_from(failed.command,'UTF8')::jsonb->>'policy_revision')::bigint
+                    <>original.policy_revision
+               AND NOT EXISTS (
+                 SELECT 1 FROM support_enforcement_commands newer
+                 WHERE newer.sanction_stream_id=failed.sanction_stream_id
+                   AND (newer.decision_revision,newer.position)>(failed.decision_revision,failed.position)
+               )
+             ORDER BY failed.position",
+        ).bind(&page).bind(now).fetch_all(&mut *tx).await?;
+        for item in candidates {
+            let profile = Profile::parse(&item.profile).ok_or(Error::Encoding)?;
+            if !self.profiles.enabled(profile) {
+                continue;
+            }
+            let operation_id = Uuid::now_v7();
+            let audit_ref = oteryn_admin::audit::append(
+                &mut tx,
+                oteryn_admin::audit::Entry {
+                    context: oteryn_admin::audit::AuditContext { actor: None, request_id: operation_id },
+                    action: "game.enforcement.expiry_reconciled",
+                    target: &item.sanction_stream_id.to_string(),
+                    before: serde_json::json!({"refused_operation_id": item.operation_id}),
+                    after: serde_json::json!({"operation_id": operation_id, "policy_revision": item.policy_revision}),
+                },
+            ).await.map_err(|_| Error::Encoding)?;
+            let command = Command {
+                operation_id,
+                sanction_stream_id: item.sanction_stream_id,
+                intent: Intent::Expire,
+                profile,
+                decision_revision: item.decision_revision,
+                prior_decision_revision: None,
+                policy_revision: item.policy_revision,
+                account_id: item.account_id,
+                character_id: item.character_id,
+                effective_at_ms: None,
+                expires_at_ms: None,
+                reason_code: None,
+                decided_at_ms: now,
+                audit_ref,
+                correlation_id: operation_id,
+            };
+            record_after(&mut tx, &self.profiles, &command, Some(item.operation_id))
+                .await?
+                .ok_or(Error::Stale)?;
+            sqlx::query(
+                "UPDATE support_character_enforcement_decisions
+                 SET reconcile_at_ms=NULL,expiry_blocked_by=NULL
+                 WHERE sanction_id=$1 AND decision_revision=$2",
+            )
+            .bind(item.sanction_stream_id)
+            .bind(item.decision_revision)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        *cursor = if page.len() as i64 == PAGE_SIZE {
+            last
+        } else {
+            0
+        };
+        Ok(())
+    }
+}
+
+impl oteryn_db::outbox::Cleanup for WrongPolicyExpiry {
+    fn clean(&self) -> oteryn_db::outbox::CleanupFuture<'_> {
+        Box::pin(async move { self.reconcile().await.map_err(|error| error.to_string()) })
+    }
+}
+
 /// Scans a bounded prefix of the publication journal once each command reaches
 /// the receipt deadline. Keep monitoring previously published commands even
 /// when a profile has since been turned off.
@@ -2259,4 +2469,4 @@ impl oteryn_db::outbox::Cleanup for Overdue {
 
 #[cfg(test)]
 #[path = "enforcement_tests.rs"]
-mod enforcement_tests;
+pub(crate) mod enforcement_tests;

@@ -481,6 +481,7 @@ pub struct CharacterEnforcement {
     pub outcome: EnforcementOutcome,
     pub confirmed: crate::console::enforcement::StateLabel,
     pub managed_by_console: bool,
+    pub legacy_editable: bool,
 }
 
 #[derive(Debug, Clone)]

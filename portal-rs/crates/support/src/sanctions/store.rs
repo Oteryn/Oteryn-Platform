@@ -61,6 +61,9 @@ pub struct Service {
     features: Features,
     enforcement_profiles: super::enforcement::Profiles,
     staff_enforcement: enforcement::Settings,
+    staff_policy_revision: Option<i64>,
+    gm_profiles: enforcement::Profiles,
+    legacy_character_enabled: bool,
 }
 impl Service {
     pub fn new(pool: PgPool, features: Features) -> Self {
@@ -69,11 +72,26 @@ impl Service {
             features,
             enforcement_profiles: enforcement::Profiles::default(),
             staff_enforcement: enforcement::Settings::default(),
+            staff_policy_revision: None,
+            gm_profiles: enforcement::Profiles::default(),
+            legacy_character_enabled: false,
         }
     }
 
-    pub(crate) fn with_staff_enforcement(mut self, settings: enforcement::Settings) -> Self {
+    pub(crate) fn with_staff_enforcement(
+        mut self,
+        settings: enforcement::Settings,
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Self {
         self.staff_enforcement = settings;
+        self.staff_policy_revision = enforcement::configured_policy_revision(lookup);
+        self.legacy_character_enabled =
+            lookup("PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED").as_deref() == Some("true");
+        self
+    }
+
+    pub(crate) fn with_gm_profiles(mut self, profiles: enforcement::Profiles) -> Self {
+        self.gm_profiles = profiles;
         self
     }
 
@@ -581,6 +599,11 @@ impl Service {
                 create: true,
                 target,
                 ..
+            }
+            | Command::CharacterSanction {
+                create: true,
+                target,
+                ..
             } => *target,
             _ => sqlx::query_scalar(
                 "SELECT account_id FROM support_staff_sanction_queue WHERE id=$1",
@@ -624,6 +647,14 @@ impl Service {
                 .map_err(|_| StaffError::Unavailable)?;
         if !matches!(state.as_deref(), Some("active" | "suspended")) {
             return Err(StaffError::Denied);
+        }
+        if let Command::CharacterSanction { .. } = command {
+            if !self.legacy_character_enabled {
+                return Err(StaffError::NotFound);
+            }
+            return self
+                .save_legacy_character(tx, (id, target, version), command, notifications)
+                .await;
         }
         let current: Option<StaffSanction> = sqlx::query_as(
             "SELECT status,lock_version,category,
@@ -891,6 +922,140 @@ impl Service {
         ))
     }
 
+    async fn save_legacy_character(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        (id, owner, version): (Uuid, Uuid, i64),
+        command: &Command,
+        notifications: &oteryn_notify::Notifications,
+    ) -> Result<(Value, Value), StaffError> {
+        let Command::CharacterSanction {
+            create,
+            status,
+            target,
+            character_id,
+            profile,
+            public_reason,
+            moderator_notes,
+            effective_at,
+            expires_at,
+        } = command
+        else {
+            return Err(StaffError::Invalid);
+        };
+        let reason = public_reason.trim();
+        let kind = match profile {
+            oteryn_admin::support::EnforcementProfile::Mute => 1,
+            oteryn_admin::support::EnforcementProfile::Jail => 2,
+        };
+        let revoked = status == "revoked";
+        if *target != owner
+            || !matches!(status.as_str(), "active" | "revoked")
+            || !super::export::valid_reason(reason)
+        {
+            return Err(StaffError::Invalid);
+        }
+        // New decisions and edits bind to the current owner; lifting an old
+        // restriction uses its immutable identity even after a transfer.
+        if !revoked {
+            enforcement::prove_ownership(tx, owner, *character_id)
+                .await
+                .map_err(|_| StaffError::Denied)?;
+        }
+        let ends_at_ms = expires_at.checked_mul(1000).ok_or(StaffError::Invalid)?;
+        let starts_at_ms = effective_at.checked_mul(1000).ok_or(StaffError::Invalid)?;
+        let workflow: Option<(String, i64)> = sqlx::query_as(
+            "SELECT status,version FROM support_appeal_workflows WHERE sanction_id=$1 AND owner_id=$2 FOR UPDATE",
+        ).bind(id).bind(owner).fetch_optional(&mut **tx).await.map_err(|_| StaffError::Unavailable)?;
+        sqlx::query(
+            "SELECT position FROM support_sanction_export_counter WHERE singleton FOR UPDATE",
+        )
+        .execute(&mut **tx)
+        .await
+        .map_err(|_| StaffError::Unavailable)?;
+        let now: i64 =
+            sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(|_| StaffError::Unavailable)?;
+        if !revoked && ends_at_ms <= now {
+            return Err(StaffError::Invalid);
+        }
+        let (reserved, game_backed): (bool, bool) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM sanctions WHERE id=$1 UNION ALL
+                            SELECT 1 FROM support_enforcement_decisions WHERE id=$1 UNION ALL
+                            SELECT 1 FROM support_sanction_identities WHERE sanction_id=$1),
+                    EXISTS (SELECT 1 FROM support_enforcement_commands WHERE sanction_stream_id=$1)",
+        ).bind(id).fetch_one(&mut **tx).await.map_err(|_| StaffError::Unavailable)?;
+        if reserved || game_backed {
+            return Err(StaffError::Conflict);
+        }
+        let (before, appeal_status, appeal_version, reason_code) = if *create {
+            let used: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM support_appeal_workflows WHERE sanction_id=$1 UNION ALL
+                                SELECT 1 FROM support_sanction_export_revisions WHERE sanction_stream_id=$1)",
+            ).bind(id).fetch_one(&mut **tx).await.map_err(|_| StaffError::Unavailable)?;
+            if used || version != 1 || revoked {
+                return Err(StaffError::Conflict);
+            }
+            appeals::Appeals { enabled: true }
+                .register(tx, id, owner)
+                .await
+                .map_err(|_| StaffError::Unavailable)?;
+            (Value::Null, "none".to_owned(), 1, 7)
+        } else {
+            let (appeal_status, appeal_version) = workflow.ok_or(StaffError::NotFound)?;
+            let row = StaffCharacterSanction::latest(tx, id, owner).await?;
+            if row.display_version(appeal_version)? != version
+                || row.revoked
+                || (!revoked && row.ends_at_ms <= now)
+                || row.character_id != *character_id
+                || row.kind != kind
+                || (revoked
+                    && (row.starts_at_ms != starts_at_ms
+                        || row.ends_at_ms != ends_at_ms
+                        || row.reason_text != reason))
+            {
+                return Err(StaffError::Conflict);
+            }
+            (
+                row.audit(&appeal_status, appeal_version)?,
+                appeal_status,
+                appeal_version,
+                u16::try_from(row.reason_code).map_err(|_| StaffError::Unavailable)?,
+            )
+        };
+        super::export::EnforcementRevision {
+            account_id: owner,
+            character_id: *character_id,
+            kind,
+            starts_at_ms,
+            ends_at_ms,
+            revoked,
+        }
+        .append(tx, id, reason_code, reason)
+        .await
+        .map_err(|_| StaffError::Unavailable)?;
+        sqlx::query(
+            "INSERT INTO support_legacy_character_sanction_notes (sanction_id,owner_id,moderator_notes)
+             VALUES ($1,$2,nullif($3,'')) ON CONFLICT (sanction_id)
+             DO UPDATE SET moderator_notes=EXCLUDED.moderator_notes",
+        ).bind(id).bind(owner).bind(moderator_notes.trim()).execute(&mut **tx)
+            .await.map_err(|_| StaffError::Unavailable)?;
+        let next = StaffCharacterSanction::latest(tx, id, owner).await?;
+        notify(tx, notifications, owner, |locale| {
+            let locale = crate::reports::web::Locale::from(locale);
+            format!("{}: {reason}", locale.text(status))
+        })
+        .await?;
+        let mut after = next.audit(&appeal_status, appeal_version)?;
+        after["character_id"] = json!(character_id);
+        after["profile"] = json!(profile.as_str());
+        after["public_reason_sha256"] = json!(text_digest(reason));
+        after["moderator_notes_sha256"] = json!(text_digest(moderator_notes.trim()));
+        Ok((before, after))
+    }
+
     async fn apply_character_sanction(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -1003,9 +1168,11 @@ impl Service {
             .await
             .map_err(|_| StaffError::Unavailable)?;
         let before = StaffCharacterSanction::latest(tx, id, owner).await?;
-        let head: (i64, Option<String>, Option<i64>) = sqlx::query_as(
-            "SELECT (convert_from(c.command,'UTF8')::jsonb->>'policy_revision')::bigint,
-                    convert_from(r.result,'UTF8')::jsonb->>'stream_state',
+        if !self.staff_enforcement.reader_enabled || !self.gm_profiles.enabled(before.profile()?) {
+            return Err(StaffError::Unavailable);
+        }
+        let head: (Option<String>, Option<i64>) = sqlx::query_as(
+            "SELECT convert_from(r.result,'UTF8')::jsonb->>'stream_state',
                     (convert_from(r.result,'UTF8')::jsonb->>'accepted_decision_revision')::bigint
              FROM support_enforcement_commands c
              LEFT JOIN support_enforcement_current_results r ON r.operation_id=c.operation_id AND r.terminal
@@ -1016,7 +1183,7 @@ impl Service {
         .await
         .map_err(|_| StaffError::Unavailable)?
         .ok_or(StaffError::Conflict)?;
-        let prior = match (head.1.as_deref(), head.2) {
+        let prior = match (head.0.as_deref(), head.1) {
             (Some("ACTIVE"), Some(prior)) => Some(prior),
             (Some("REVOKED" | "EXPIRED" | "NONE"), _) => None,
             _ => return Err(StaffError::Conflict),
@@ -1027,7 +1194,7 @@ impl Service {
             return Err(StaffError::Unavailable);
         }
         if let Some(prior) = prior {
-            self.publish_staff_revocation(tx, context, (id, owner), &before, (prior, head.0), true)
+            self.publish_staff_revocation(tx, context, (id, owner), &before, prior, true)
                 .await?;
         }
         Ok(())
@@ -1047,27 +1214,26 @@ impl Service {
         }
         // Display-only N009 revisions can advance independently of the Game
         // precondition. Use the last issued command and the new N009 revision.
-        let prior: Option<(i64, i64)> = sqlx::query_as(
-            "SELECT decision_revision,(convert_from(command,'UTF8')::jsonb->>'policy_revision')::bigint
-             FROM support_enforcement_commands WHERE sanction_stream_id=$1
-             ORDER BY decision_revision DESC,position DESC LIMIT 1",
+        enforcement::lock_publication(tx)
+            .await
+            .map_err(|_| StaffError::Unavailable)?;
+        let prior: Option<i64> = sqlx::query_scalar(
+            "SELECT COALESCE((convert_from(r.result,'UTF8')::jsonb->>'accepted_decision_revision')::bigint,
+                             c.decision_revision)
+             FROM support_enforcement_commands c
+             LEFT JOIN support_enforcement_current_results r ON r.operation_id=c.operation_id
+                  AND r.terminal AND r.state='REJECTED'
+             WHERE c.sanction_stream_id=$1 ORDER BY c.decision_revision DESC,c.position DESC LIMIT 1",
         )
         .bind(id)
         .fetch_optional(&mut **tx)
         .await
         .map_err(|_| StaffError::Unavailable)?;
-        let Some((prior_revision, policy_revision)) = prior else {
+        let Some(prior_revision) = prior else {
             return Ok(());
         };
-        self.publish_staff_revocation(
-            tx,
-            context,
-            (id, account),
-            decision,
-            (prior_revision, policy_revision),
-            false,
-        )
-        .await
+        self.publish_staff_revocation(tx, context, (id, account), decision, prior_revision, false)
+            .await
     }
 
     async fn publish_staff_revocation(
@@ -1076,15 +1242,21 @@ impl Service {
         context: CheckContext,
         (id, account): (Uuid, Uuid),
         decision: &StaffCharacterSanction,
-        (prior_revision, policy_revision): (i64, i64),
+        prior_revision: i64,
         typed: bool,
     ) -> Result<(), StaffError> {
         use enforcement::Intent;
         let profile = decision.profile()?;
         let settings = self.staff_enforcement;
-        if !settings.reader_enabled || !settings.profiles.enabled(profile) {
+        let profiles = if typed {
+            self.gm_profiles
+        } else {
+            settings.profiles
+        };
+        if !settings.reader_enabled || !profiles.enabled(profile) {
             return Err(StaffError::Unavailable);
         }
+        let policy_revision = self.staff_policy_revision.ok_or(StaffError::Unavailable)?;
         let operation_id = Uuid::now_v7();
         let correlation_id = Uuid::now_v7();
         let audit_ref = audit::append(
@@ -1133,7 +1305,7 @@ impl Service {
                 .await
                 .map_err(|_| StaffError::Unavailable)?;
         }
-        enforcement::record(tx, &settings.profiles, &command)
+        enforcement::record(tx, &profiles, &command)
             .await
             .map_err(|error| match error {
                 enforcement::Error::Conflict | enforcement::Error::Stale => StaffError::Conflict,

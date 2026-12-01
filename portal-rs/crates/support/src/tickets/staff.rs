@@ -82,7 +82,7 @@ impl StaffSupport {
             } else {
                 Default::default()
             })
-            .with_staff_enforcement(enforcement),
+            .with_staff_enforcement(enforcement, lookup),
             pool,
             tickets,
             notifications,
@@ -91,6 +91,20 @@ impl StaffSupport {
             issuer: None,
         })
     }
+    pub(crate) fn with_qualified_enforcement(
+        mut self,
+        profiles: crate::sanctions::enforcement::Profiles,
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Self {
+        self.sanctions = self.sanctions.with_gm_profiles(profiles);
+        self.issuer = crate::sanctions::enforcement::StaffIssuer::configured_from(
+            self.pool.clone(),
+            profiles,
+            lookup,
+        );
+        self
+    }
+
     fn available(&self, area: Area) -> std::result::Result<(), StaffError> {
         if match area {
             Area::Tickets => self.tickets.is_some(),
@@ -135,7 +149,8 @@ pub fn configured_support_router_with_enforcement(
     origin: &str,
     profiles: crate::sanctions::enforcement::Profiles,
 ) -> std::result::Result<axum::Router, Box<dyn std::error::Error>> {
-    compose_support_router(pool, origin, &|key| std::env::var(key).ok(), Some(profiles))
+    let lookup = |key: &str| std::env::var(key).ok();
+    compose_support_router(pool, origin, &lookup, Some(profiles))
 }
 
 pub(crate) fn configured_support_router_from(
@@ -146,16 +161,19 @@ pub(crate) fn configured_support_router_from(
     compose_support_router(pool, origin, lookup, None)
 }
 
-pub(super) fn compose_support_router(
+pub(crate) fn compose_support_router(
     pool: PgPool,
     origin: &str,
     lookup: &dyn Fn(&str) -> Option<String>,
     profiles: Option<crate::sanctions::enforcement::Profiles>,
 ) -> std::result::Result<axum::Router, Box<dyn std::error::Error>> {
+    if let Some(profiles) = profiles {
+        crate::sanctions::enforcement::validate_browser_policy(profiles, lookup)?;
+    }
     let mut staff = StaffSupport::configured_from(pool.clone(), lookup)?;
-    staff.issuer = profiles.and_then(|profiles| {
-        crate::sanctions::enforcement::StaffIssuer::configured_from(pool.clone(), profiles, lookup)
-    });
+    if let Some(profiles) = profiles {
+        staff = staff.with_qualified_enforcement(profiles, lookup);
+    }
     let submissions = staff.available(Area::Enforcement).is_ok()
         && oteryn_identity::mfa::challenge_enabled(lookup)
         && oteryn_identity::mfa::Mfa::configured_from(pool.clone(), lookup).is_ok();
@@ -208,6 +226,11 @@ impl Backend for StaffSupport {
                 create: true,
                 target,
                 ..
+            }
+            | Command::CharacterSanction {
+                create: true,
+                target,
+                ..
             } => *target,
             Command::IssueGameSanction(sanction) => sanction.target,
             _ => sqlx::query_scalar(
@@ -235,13 +258,17 @@ impl Backend for StaffSupport {
             | Command::LinkSanction { .. } => {
                 "SELECT id FROM player_reports WHERE id=$1 FOR UPDATE"
             }
-            Command::Sanction { create: true, .. } => {
+            Command::Sanction { create: true, .. }
+            | Command::CharacterSanction { create: true, .. } => {
                 "SELECT id FROM sanctions WHERE false AND id=$1 FOR UPDATE"
             }
             _ => "SELECT id FROM sanctions WHERE id=$1 FOR UPDATE",
         };
         let enforcement = matches!(command.area(), Area::Enforcement);
-        let game_issuance = matches!(command, Command::IssueGameSanction(_));
+        let game_issuance = matches!(
+            command,
+            Command::IssueGameSanction(_) | Command::CharacterSanction { .. }
+        );
         let mut accounts = vec![actor, owner];
         if let Command::AssignTicket {
             assignee: Some(assignee),

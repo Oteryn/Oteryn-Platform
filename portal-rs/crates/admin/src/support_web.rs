@@ -47,6 +47,7 @@ struct RecordView {
     character_enabled: bool,
     can_verify: bool,
     can_link: bool,
+    can_accept_game_appeal: bool,
     character: Option<CharacterEnforcement>,
 }
 
@@ -166,7 +167,7 @@ pub fn with_browser_deadline(app: Router) -> Router {
     })
 }
 
-fn area_routes<A: AccountStateReader + 'static, B: Backend>(
+fn area_routes<A: AccountStateReader + Clone + 'static, B: Backend>(
     area: Area,
     state: Arc<Panel<A, B>>,
     character_enabled: bool,
@@ -523,7 +524,7 @@ async fn appeal_queue<A: AccountStateReader, B: Backend>(
     }
 }
 
-async fn show<A: AccountStateReader, B: Backend>(
+async fn show<A: AccountStateReader + Clone, B: Backend>(
     State(s): State<Arc<Panel<A, B>>>,
     Extension(session): Extension<BrowserSession>,
     Extension(context): Extension<CheckContext>,
@@ -594,6 +595,32 @@ async fn show<A: AccountStateReader, B: Backend>(
             .check(context, Permission::ManageSupportEnforcement)
             .await
             .is_ok();
+    let can_accept_game_appeal = if character.as_ref().is_some_and(|state| {
+        state.managed_by_console
+            && s.game_profiles()
+                .iter()
+                .any(|profile| profile.as_str() == state.profile.as_str())
+    }) && matches!(
+        record.appeal_status.as_deref(),
+        Some("requested" | "reviewing")
+    ) {
+        let game = s
+            .auth
+            .clone()
+            .with_game_flags(crate::rbac::GamePermissionFlags {
+                enabled: true,
+                deploy: false,
+            });
+        game.check(context, Permission::GameSanctionRead)
+            .await
+            .is_ok()
+            && game
+                .check(context, Permission::GameSanctionEnforce)
+                .await
+                .is_ok()
+    } else {
+        false
+    };
     render_record(
         area,
         record,
@@ -605,6 +632,7 @@ async fn show<A: AccountStateReader, B: Backend>(
             character_enabled,
             can_verify,
             can_link,
+            can_accept_game_appeal,
             character,
             ..Default::default()
         },
@@ -661,6 +689,7 @@ async fn render_record(
         character_enabled,
         can_verify,
         can_link,
+        can_accept_game_appeal,
         character,
     } = view;
     let lang = language(&headers);
@@ -815,7 +844,7 @@ async fn render_record(
                 && (create
                     || character
                         .as_ref()
-                        .is_some_and(|state| !state.managed_by_console))
+                        .is_some_and(|state| state.legacy_editable && record.status == "active"))
             {
                 actions.push(("character_sanction", CHARACTER_SANCTION_FIELDS));
             }
@@ -869,6 +898,7 @@ async fn render_record(
                 ],
                 ("status", Area::Reports) => report_status_choices(&record.status),
                 ("status", Area::Enforcement) if create => &["active"],
+                ("status", Area::Enforcement) if character_form => &["active", "revoked"],
                 ("status", Area::Enforcement) => match record.status.as_str() {
                     "expired" => &["expired"],
                     "revoked" => &["revoked"],
@@ -943,6 +973,15 @@ async fn render_record(
                     ));
                 }
                 for choice in choices {
+                    if *field == "appeal_status"
+                        && *choice == "accepted"
+                        && !can_accept_game_appeal
+                        && character
+                            .as_ref()
+                            .is_some_and(|state| state.managed_by_console)
+                    {
+                        continue;
+                    }
                     if *field == "profile" && !create && *choice != value {
                         continue;
                     }
@@ -963,7 +1002,7 @@ async fn render_record(
             text(lang, if create { "create" } else { action })
         ));
     }
-    if !game_profiles.is_empty() {
+    if create && !game_profiles.is_empty() {
         let form = GameSanctionForm {
             lang,
             path: base(Area::Enforcement),

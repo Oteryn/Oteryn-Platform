@@ -146,3 +146,26 @@ the matching verified email account and reopens the link after signing in and
 completing MFA. Each issuer sees and revokes their own pending invitations. Privileged invitations
 wait for a second role manager who currently holds the selected roles. To request
 approval, share the approval link from the pending invitations page.
+
+## Game enforcement policy rollout
+
+Before switching browser traffic to an upgraded portal with qualified Game
+enforcement profiles, confirm the accepted moderation policy revision with Game
+and set `PORTAL_GAME_ENFORCEMENT_POLICY_REVISION` to that positive integer on every
+portal serving the staff console or admin panel. An existing policy-1 deployment
+must set it explicitly to `1` if Game still accepts that revision. The portal
+refuses to start the qualified browser surfaces without it. During a policy
+change, keep staff mutation traffic on hold until Game and all serving replicas
+agree on the new revision.
+
+Fresh staff commands use the configured policy. Expiry reconciles the policy of
+the confirmed decision. The enforcement worker also scans for published
+wrong-policy expiry attempts. It appends a corrected operation when the current
+Game receipt reports `CAPABILITY_CONFLICT` and still names that confirmed
+decision as active. Restart and restore can re-evaluate the same history.
+The original command and receipt stay available through the journal.
+
+The separate `PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED` flag exposes the legacy
+character form for timed N009 display records. Creating or editing these records
+requires verified character ownership and leaves Game enforcement to the
+qualified Game sanction actions.

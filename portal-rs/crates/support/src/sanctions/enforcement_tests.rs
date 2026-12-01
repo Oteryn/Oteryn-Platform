@@ -313,6 +313,42 @@ fn settings_default_off_and_refuse_unknown_values() {
 }
 
 #[tokio::test]
+async fn qualified_staff_browser_requires_policy_before_mounting() -> TestResult {
+    let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
+    for value in [None, Some("0"), Some("-1"), Some("wrong"), Some("9")] {
+        let lookup = |key: &str| match key {
+            "OTERYN_ADMIN_PANEL" | "PORTAL_GAME_ENFORCEMENT_ENABLED" => Some("true".to_owned()),
+            "OTERYN_ADMIN_HOST" => Some("staff.test".to_owned()),
+            "OTERYN_NOTIFY_UNSUBSCRIBE_KEY" => Some("x".repeat(32)),
+            "OTERYN_NOTIFY_UNSUBSCRIBE_URL" => Some("https://portal.test/unsubscribe".to_owned()),
+            "PORTAL_GAME_ENFORCEMENT_POLICY_REVISION" => value.map(str::to_owned),
+            _ => None,
+        };
+        let router = |profiles| {
+            crate::tickets::staff::compose_support_router(
+                pool.clone(),
+                "https://portal.test",
+                &lookup,
+                Some(profiles),
+            )
+        };
+        assert!(router(Profiles::default()).is_ok());
+        let result = router(mute());
+        if value == Some("9") {
+            assert!(result.is_ok());
+        } else {
+            assert!(matches!(result, Err(error) if error.is::<MissingPolicyRevision>()));
+        }
+    }
+    assert!(
+        validate_browser_policy(mute(), &|key| (key == "OTERYN_ADMIN_CONSOLE")
+            .then(|| "true".into()))
+        .is_ok()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn staff_issuer_requires_positive_policy_revision() -> TestResult {
     let pool = lazy_pool()?;
     let issuer = |configured: Option<&str>| {
@@ -797,6 +833,16 @@ async fn confirmation(
     state: &str,
     generation: u64,
 ) -> TestResult<StatusCode> {
+    let bytes = receipt_bytes(command, state, generation, |_| {})?;
+    status(app, request(RESULTS_PATH, bytes, Some(RESULTS))).await
+}
+
+pub(crate) fn receipt_bytes(
+    command: &[u8],
+    state: &str,
+    generation: u64,
+    adjust: impl FnOnce(&mut serde_json::Value),
+) -> TestResult<Vec<u8>> {
     let decision: serde_json::Value = serde_json::from_slice(command)?;
     let mut receipt: serde_json::Value = serde_json::from_slice(RESULT_APPLIED)?;
     receipt["operation_id"] = decision["operation_id"].clone();
@@ -806,6 +852,7 @@ async fn confirmation(
     receipt["recovery_generation"] = serde_json::json!(generation);
     receipt["accepted_decision_revision"] = decision["decision_revision"].clone();
     receipt["effective_until_ms"] = decision["expires_at_ms"].clone();
+    adjust(&mut receipt);
     let Shape::Object(fields) = RESULT_SHAPE else {
         return Err("expected receipt object".into());
     };
@@ -818,8 +865,58 @@ async fn confirmation(
             ))
         })
         .collect::<Result<Vec<_>, serde_json::Error>>()?;
-    let bytes = canonical::encode(&Value::Object(ordered)).map_err(|_| "receipt encoding")?;
-    status(app, request(RESULTS_PATH, bytes, Some(RESULTS))).await
+    Ok(canonical::encode(&Value::Object(ordered)).map_err(|_| "receipt encoding")?)
+}
+
+pub(crate) async fn stage_refused_replace(
+    pool: &PgPool,
+    actor: Uuid,
+    position: i64,
+    prior: &[u8],
+) -> TestResult<Vec<u8>> {
+    use oteryn_admin::console::enforcement::Reason;
+
+    let command: serde_json::Value = serde_json::from_slice(prior)?;
+    let target = Target {
+        account: serde_json::from_value(command["account_id"].clone())?,
+        character: serde_json::from_value(command["character_id"].clone())?,
+        name: "Fixture".into(),
+    };
+    let replacement = Uuid::now_v7();
+    let journal = BrowserJournal {
+        profiles: mute(),
+        policy_revision: Some(9),
+        authority: None,
+    };
+    let mut tx = pool.begin().await?;
+    journal
+        .submit(
+            &mut tx,
+            &target,
+            Decision {
+                actor,
+                profile: BrowserProfile::Mute,
+                action: Action::Replace,
+                operation: replacement,
+                version: position,
+                minutes: Some(15),
+                reason: Reason::RuleViolation,
+            },
+        )
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    tx.commit().await?;
+    let bytes = read_command(pool, replacement)
+        .await?
+        .ok_or("missing replacement")?;
+    let refusal = receipt_bytes(&bytes, "REJECTED", 1, |receipt| {
+        receipt["accepted_decision_revision"] = command["decision_revision"].clone();
+        receipt["effective_until_ms"] = command["expires_at_ms"].clone();
+        receipt["result_code"] = "CAPABILITY_CONFLICT".into();
+        receipt["runtime_effect"] = "NONE".into();
+    })?;
+    ingest_test_receipt(pool, &refusal).await?;
+    Ok(bytes)
 }
 
 #[tokio::test]
@@ -908,6 +1005,154 @@ async fn typed_expiry_keeps_the_confirmed_policy_revision_on_postgres() -> TestR
                 .1,
             rows[0]
         );
+    }
+    db.cleanup().await
+}
+
+#[tokio::test]
+async fn wrong_policy_expiry_recovers_current_receipts_on_postgres() -> TestResult {
+    use oteryn_db::outbox::Cleanup;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::isolated().await?.ok_or("PostgreSQL required")?;
+    oteryn_db::migrate(&db.pool).await?;
+    let game = router(db.pool.clone(), on(6000), identities()?);
+    for (typed, failed_policy, result_code, recovers) in [
+        (false, 1, "CAPABILITY_CONFLICT", true),
+        (true, 9, "CAPABILITY_CONFLICT", false),
+        (true, 1, "STALE_REVISION", false),
+        (true, 1, "CAPABILITY_CONFLICT", true),
+    ] {
+        let decision = Command {
+            operation_id: Uuid::now_v7(),
+            sanction_stream_id: Uuid::now_v7(),
+            character_id: Uuid::now_v7(),
+            policy_revision: 9,
+            ..apply()
+        };
+        if typed {
+            stage_typed_apply(&db, &decision).await?;
+        } else {
+            assert!(db.record(&decision).await?.is_some());
+        }
+        let apply_bytes = decision.encode()?;
+        assert_eq!(
+            confirmation(&game, &apply_bytes, "APPLIED", 1).await?,
+            StatusCode::OK
+        );
+        let wrong = Command {
+            operation_id: Uuid::now_v7(),
+            intent: Intent::Expire,
+            policy_revision: failed_policy,
+            effective_at_ms: None,
+            expires_at_ms: None,
+            reason_code: None,
+            ..decision.clone()
+        };
+        let mut tx = db.pool.begin().await?;
+        // Simulate the deployed writer which consumed its timer on publication.
+        sqlx::query("UPDATE support_character_enforcement_decisions SET reconcile_at_ms=NULL WHERE operation_id=$1")
+            .bind(decision.operation_id).execute(&mut *tx).await?;
+        assert!(record(&mut tx, &mute(), &wrong).await?.is_some());
+        tx.commit().await?;
+        let original = wrong.encode()?;
+        let receipt = |generation| {
+            receipt_bytes(&original, "REJECTED", generation, |receipt| {
+                receipt["result_code"] = result_code.into();
+                receipt["effective_until_ms"] = decision.expires_at_ms.into();
+                receipt["runtime_effect"] = "NONE".into();
+            })
+        };
+        let initial_refusal = receipt(1)?;
+        assert_eq!(
+            status(
+                &game,
+                request(RESULTS_PATH, initial_refusal.clone(), Some(RESULTS))
+            )
+            .await?,
+            StatusCode::OK
+        );
+
+        let generation = if typed && recovers {
+            let mut tx = db.pool.begin().await?;
+            let event = Uuid::now_v7();
+            insert_restore_notice(&mut tx, event, 1, 2).await?;
+            assert!(reopen_in_tx(&mut tx, event, 1, 2).await? >= 2);
+            tx.commit().await?;
+            assert_eq!(
+                status(
+                    &game,
+                    request(RESULTS_PATH, initial_refusal.clone(), Some(RESULTS))
+                )
+                .await?,
+                StatusCode::CONFLICT
+            );
+            assert_eq!(
+                status(&game, request(RESULTS_PATH, receipt(2)?, Some(RESULTS))).await?,
+                StatusCode::OK
+            );
+            2
+        } else {
+            1
+        };
+        let copies = || {
+            sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT command FROM support_enforcement_commands WHERE sanction_stream_id=$1 AND intent='EXPIRE'
+             ORDER BY position",
+        ).bind(decision.sanction_stream_id).fetch_all(&db.pool)
+        };
+
+        let off = WrongPolicyExpiry::new(db.pool.clone(), Profiles::default());
+        off.clean().await?;
+        assert_eq!(copies().await?, vec![original.clone()]);
+        let recovery = || WrongPolicyExpiry::new(db.pool.clone(), mute());
+        recovery().clean().await?;
+        if generation == 2 {
+            assert_eq!(copies().await?, vec![original.clone()]);
+            assert_eq!(
+                confirmation(&game, &apply_bytes, "APPLIED", 2).await?,
+                StatusCode::OK
+            );
+        }
+        let first = recovery();
+        let second = recovery();
+        let (a, b) = tokio::join!(first.clean(), second.clean());
+        a?;
+        b?;
+        recovery().clean().await?;
+        let commands = copies().await?;
+        assert_eq!(commands.len(), if recovers { 2 } else { 1 });
+        assert_eq!(commands[0], original);
+        let saved: Vec<u8> = sqlx::query_scalar(
+            "SELECT result FROM support_enforcement_results WHERE operation_id=$1",
+        )
+        .bind(wrong.operation_id)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(saved, initial_refusal);
+        if recovers {
+            let corrected: serde_json::Value = serde_json::from_slice(&commands[1])?;
+            assert_eq!(corrected["policy_revision"], 9);
+            assert_eq!(corrected["decision_revision"], decision.decision_revision);
+            let expired = receipt_bytes(&commands[1], "EXPIRED", generation, |receipt| {
+                receipt["stream_state"] = "EXPIRED".into();
+                receipt["runtime_effect"] = "NONE".into();
+            })?;
+            assert_eq!(
+                status(&game, request(RESULTS_PATH, expired, Some(RESULTS))).await?,
+                StatusCode::OK
+            );
+            assert_eq!(
+                status(
+                    &game,
+                    request(RESULTS_PATH, receipt(generation)?, Some(RESULTS))
+                )
+                .await?,
+                StatusCode::OK
+            );
+            recovery().clean().await?;
+            assert_eq!(copies().await?, commands);
+        }
     }
     db.cleanup().await
 }

@@ -108,15 +108,19 @@ async fn appeal_revocation(pool: &PgPool) -> TestResult {
 }
 
 fn backend(pool: &PgPool, enabled: bool) -> Result<StaffSupport, String> {
-    StaffSupport::configured_from(pool.clone(), &|key| match key {
+    let lookup = |key: &str| match key {
         "OTERYN_ADMIN_PANEL" => Some("true".into()),
         "PORTAL_GAME_ENFORCEMENT_ENABLED" if enabled => Some("true".into()),
         "PORTAL_GAME_ENFORCEMENT_PROFILES" => Some(r#"["MUTE","JAIL"]"#.into()),
+        "PORTAL_GAME_ENFORCEMENT_POLICY_REVISION" => Some("10".into()),
         "OTERYN_NOTIFY_UNSUBSCRIBE_KEY" => Some("f".repeat(32)),
         "OTERYN_NOTIFY_UNSUBSCRIBE_URL" => Some("https://portal.example.test/unsubscribe".into()),
         _ => None,
-    })
-    .map_err(|error| error.to_string())
+    };
+    let profiles = enforcement::Settings::from_lookup(lookup);
+    StaffSupport::configured_from(pool.clone(), &lookup)
+        .map(|backend| backend.with_qualified_enforcement(profiles.profiles, &lookup))
+        .map_err(|error| error.to_string())
 }
 
 async fn typed_appeals(
@@ -301,7 +305,7 @@ async fn typed_appeals(
             assert_eq!(command["profile"], profile.as_str());
             assert_eq!(command["character_id"], character.to_string());
             assert_eq!(command["reason_code"], 7);
-            assert_eq!(command["policy_revision"], 9);
+            assert_eq!(command["policy_revision"], 10);
             let audit_ref = Uuid::parse_str(
                 command["audit_ref"]
                     .as_str()
