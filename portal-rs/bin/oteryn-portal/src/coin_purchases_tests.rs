@@ -353,6 +353,98 @@ async fn every_route_answers_503_when_off() -> TestResult {
 }
 
 #[tokio::test]
+async fn postgres_round_three_stripe_pause_keeps_native_status_and_reconcile_mounted() -> TestResult
+{
+    let db = Database::open()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+    let account = db.account().await?;
+    let payer = db.token(account).await?;
+    let other = db.token(db.account().await?).await?;
+    let dir = std::env::temp_dir().join(format!("stripe-native-pause-{}", Uuid::now_v7()));
+    std::fs::create_dir(&dir)?;
+    let key = dir.join("key");
+    let webhook = dir.join("webhook");
+    std::fs::write(&key, "sk_test_native_pause_fixture")?;
+    std::fs::write(&webhook, "whsec_native_pause_fixture")?;
+    let lookup = |name: &str| match name {
+        "OTERYN_ENV" => Some("preprod".to_owned()),
+        "OTERYN_PUBLIC_ORIGIN" => Some(ORIGIN.to_owned()),
+        "OTERYN_PAYMENTS_ENABLED" | "OTERYN_STRIPE_ENABLED" => Some("true".to_owned()),
+        "OTERYN_STRIPE_MERCHANT_ACCOUNT" => Some("acct_native_pause".to_owned()),
+        "OTERYN_STRIPE_SECRET_KEY_FILE" => Some(key.display().to_string()),
+        "OTERYN_STRIPE_WEBHOOK_SECRET_FILE" => Some(webhook.display().to_string()),
+        _ => None,
+    };
+    let host = Host {
+        pool: db.pool.clone(),
+        oauth: db.config.clone(),
+        projection: lcfa::Projection::new(
+            db.pool.clone(),
+            lcfa::Settings::default(),
+            Arc::new(lcfa::DenyAccounts),
+        ),
+    };
+    let app = configured_router_with(db.pool.clone(), lookup, Arc::new(host));
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "WITH quote AS (
+             INSERT INTO coin_purchase_quotes
+                 (id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at,consumed_at)
+             VALUES (uuidv7(),$1,uuidv7(),100,499,'PLN',2,'stripe:preprod',now()+interval '1 minute',now())
+             RETURNING id,package_id
+         ), intent AS (
+             INSERT INTO payment_intents (id,account_id,provider,provider_reference,amount,currency,state)
+             VALUES ($2,$1,'stripe','cs_native_pause',499,'PLN','pending')
+         )
+         INSERT INTO coin_purchase_orders
+             (id,payer_account_id,request_id,quote_id,package_id,coins,minor_units,currency,
+              exponent,environment,payment_intent_id,state,checkout_url,code)
+         SELECT $2,$1,$2,id,package_id,100,499,'PLN',2,'stripe:preprod',$2,
+                'awaiting_payment',$3,'COIN_ORDER_AWAITING_PAYMENT' FROM quote",
+    )
+    .bind(account)
+    .bind(id)
+    .bind(format!("{ORIGIN}/native-account/coin-checkout/{id}"))
+    .execute(&db.pool)
+    .await?;
+
+    let path = format!("{API}/requests/{id}");
+    let (status, body) = get(app.clone(), &path, &payer).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json(&body)["state"], "awaiting_payment");
+    assert!(json(&body)["checkout_url"].is_null());
+    assert_eq!(
+        get(app.clone(), &path, &other).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get(app.clone(), &format!("{API}/catalogue"), &payer)
+            .await
+            .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let reconcile = format!("{path}/reconcile");
+    for (token, status) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(other.as_str()), StatusCode::NOT_FOUND),
+        (Some(payer.as_str()), StatusCode::CONFLICT),
+    ] {
+        assert_eq!(
+            send(
+                app.clone(),
+                request("POST", &reconcile, token, Body::empty())
+            )
+            .await
+            .0,
+            status
+        );
+    }
+    std::fs::remove_dir_all(dir)?;
+    db.close().await
+}
+
+#[tokio::test]
 async fn catalogue_order_paid_credits_once() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let Some(db) = Database::open().await? else {

@@ -1144,6 +1144,8 @@ impl CoinPurchases {
             || quote.try_get::<Option<Uuid>, _>("character_id")? != request.character_id
             || quote.try_get::<Uuid, _>("package_id")? != request.package_id
             || quote.try_get::<String, _>("environment")? != self.settings.environment
+            || (!self.provider.sandbox()
+                && quote.try_get::<i64, _>("minor_units")? < crate::stripe::MIN_PLN_MINOR_UNITS)
             || (self.coin_maturity && !quote.try_get::<bool, _>("has_policy")?)
             || (self.coin_maturity
                 && quote
@@ -1237,7 +1239,7 @@ impl CoinPurchases {
         let mut row = self.find_order(payer, order).await?;
         if row.order.state == OrderState::AwaitingPayment {
             if stripe_environment(&row.environment) == self.provider.sandbox()
-                || (!self.provider.sandbox() && row.environment != self.settings.environment)
+                || row.environment != self.settings.environment
             {
                 return Err(CoinError::Unavailable);
             }
@@ -1273,11 +1275,14 @@ impl CoinPurchases {
     ) -> Result<CoinOrder, CoinError> {
         self.enabled()?;
         let row = self.find_order(payer, order).await?;
+        if !self.provider.sandbox()
+            || stripe_environment(&row.environment)
+            || row.environment != self.settings.environment
+        {
+            return Err(CoinError::Forbidden);
+        }
         if row.order.state != OrderState::AwaitingPayment {
             return Ok(row.order);
-        }
-        if stripe_environment(&row.environment) || !self.provider.sandbox() {
-            return Err(CoinError::Forbidden);
         }
         let has_policy = self.payable(payer, order, "sandbox_payment").await?;
         let intent = self
@@ -1685,8 +1690,9 @@ impl CoinPurchases {
                     WHERE e.environment=$3 AND e.merchant=$4 AND e.outcome IN ('pending','review','rejected','illegal_transition')
                       AND e.effect->>'payment_intent'=s.payment_intent
                       AND e.effect->'amount'->>'currency'=$5
-                      AND (e.effect->'amount'->>'minor_units')::bigint BETWEEN 1 AND $6
+                      AND (e.effect->'amount'->>'minor_units')::bigint > 0
                       AND ((e.effect->'action'->'Refund'->>'capture'=$2
+                            AND (e.effect->'amount'->>'minor_units')::bigint <= $6
                             AND (e.effect->'action'->'Refund'->>'charge_amount')::bigint=$6)
                         OR (e.effect->'action'->'Dispute'->>'capture'=$2
                             AND (e.effect->'action'->'Dispute'->>'status'='lost'
@@ -2362,6 +2368,51 @@ pub(super) mod cutover_tests {
         assert_eq!(counts, (1, 0));
         blocker.rollback().await?;
         fixture.service.create_order(payer, &request).await?;
+        fixture.close().await
+    }
+
+    #[tokio::test]
+    async fn postgres_round_three_sandbox_decisions_require_the_order_environment() -> TestResult {
+        let fixture = Fixture::open().await?;
+        let payer = fixture.payer;
+        let preprod = CoinPurchases::new(
+            fixture.pool.clone(),
+            CoinSettings {
+                environment: "preprod".into(),
+                ..fixture.service.settings.clone()
+            },
+            TestProvider::new(&[9; 32])?,
+            Arc::new(Host(fixture.pool.clone())),
+        );
+
+        for paid in [false, true] {
+            let request = fixture.request().await?;
+            let order = fixture.service.create_order(payer, &request).await?;
+            assert!(matches!(
+                preprod.sandbox_complete(payer, order.order_id, paid).await,
+                Err(CoinError::Forbidden)
+            ));
+            assert_eq!(
+                fixture
+                    .service
+                    .order(payer, request.request_id)
+                    .await?
+                    .state,
+                OrderState::AwaitingPayment
+            );
+            let applied = fixture
+                .service
+                .sandbox_complete(payer, order.order_id, paid)
+                .await?;
+            assert_eq!(
+                applied.state,
+                if paid {
+                    OrderState::Paid
+                } else {
+                    OrderState::Failed
+                }
+            );
+        }
         fixture.close().await
     }
 

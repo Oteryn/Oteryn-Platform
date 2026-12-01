@@ -321,7 +321,9 @@ impl CoinPurchases {
             || order.minor_units != order.order_minor_units
             || order.currency != event.amount.currency
             || order.currency != order.order_currency
-            || !(1..=order.minor_units).contains(&minor)
+            || minor <= 0
+            || (minor > order.minor_units
+                && !(qualified && matches!(phase, CapturePhase::Lost(..))))
         {
             return Err(Error::InvalidInput);
         }
@@ -518,13 +520,17 @@ impl CoinPurchases {
         .execute(&mut **tx)
         .await?;
 
-        if !before_credit && matches!(phase, CapturePhase::Refund | CapturePhase::Lost(..)) {
+        let terminal_before_credit = before_credit && covered == order.minor_units;
+        if (!before_credit || terminal_before_credit)
+            && matches!(phase, CapturePhase::Refund | CapturePhase::Lost(..))
+        {
             let target = if disputed > 0 || order.intent_state == "chargeback" {
                 OrderState::Chargeback
             } else {
                 OrderState::Refunded
             };
-            let state = if full && order.receipt_id.is_some() {
+            let terminal = terminal_before_credit || (full && order.receipt_id.is_some());
+            let state = if terminal {
                 target.as_str()
             } else {
                 order.state.as_str()
@@ -552,20 +558,28 @@ impl CoinPurchases {
                     .execute(&mut **tx)
                     .await?;
             }
-            let code = if review {
+            let code = if terminal_before_credit {
+                Some(if target == OrderState::Chargeback {
+                    "COIN_ORDER_CHARGEBACK_BEFORE_CREDIT"
+                } else {
+                    "COIN_ORDER_REFUNDED_BEFORE_CREDIT"
+                })
+            } else if review {
                 Some(REVERSAL_REVIEW_CODE)
             } else {
-                (full && order.receipt_id.is_some()).then_some(target.code())
+                terminal.then_some(target.code())
             };
             sqlx::query(
                 "UPDATE coin_purchase_orders SET state=$2,revision=revision+1,
-                        code=CASE WHEN review_required THEN code ELSE COALESCE($3,code) END,
-                        review_required=review_required OR $4,updated_at=now() WHERE id=$1",
+                        code=CASE WHEN review_required AND NOT $5 THEN code ELSE COALESCE($3,code) END,
+                        review_required=(review_required OR $4) AND NOT $5,
+                        updated_at=now() WHERE id=$1",
             )
             .bind(order.id)
             .bind(state)
             .bind(code)
             .bind(review)
+            .bind(terminal_before_credit)
             .execute(&mut **tx)
             .await?;
         }
@@ -700,10 +714,11 @@ impl CoinPurchases {
 
 fn covered_principal(total: i64, refunded: i64, disputed: i64, distinct: bool) -> i64 {
     if distinct {
-        refunded.saturating_add(disputed).min(total)
+        refunded.saturating_add(disputed)
     } else {
         refunded.max(disputed)
     }
+    .min(total)
 }
 
 /// Pre-credit losses are journaled without a Wallet debit. The lot records

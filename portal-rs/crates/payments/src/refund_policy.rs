@@ -148,7 +148,7 @@ impl Dispatch {
     }
 
     fn configured_stripe(pool: PgPool, lookup: impl Fn(&str) -> Option<String>) -> Option<Self> {
-        let (settings, stripe) = StripeProvider::configured(pool.clone(), lookup)?;
+        let (settings, stripe) = StripeProvider::configured_settlement(pool.clone(), lookup)?;
         Some(Self {
             pool,
             environment: settings.environment,

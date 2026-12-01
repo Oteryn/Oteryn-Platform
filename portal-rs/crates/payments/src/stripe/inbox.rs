@@ -435,8 +435,9 @@ impl Service {
                          WHERE c.environment=e.environment AND c.merchant=e.merchant
                            AND c.payment_intent=e.effect->>'payment_intent'
                            AND c.currency=e.effect->'amount'->>'currency'
-                           AND (e.effect->'amount'->>'minor_units')::bigint BETWEEN 1 AND c.minor_units
+                           AND (e.effect->'amount'->>'minor_units')::bigint > 0
                            AND ((e.effect->'action'->'Refund'->>'capture'=c.capture_id
+                                 AND (e.effect->'amount'->>'minor_units')::bigint <= c.minor_units
                                  AND (e.effect->'action'->'Refund'->>'charge_amount')::bigint=c.minor_units)
                              OR (e.effect->'action'->'Dispute'->>'capture'=c.capture_id
                                  AND e.effect->'action'->'Dispute'->>'status'='lost'))
@@ -609,24 +610,14 @@ impl Service {
             return Ok((None, false));
         };
         if effect.amount.currency != binding.currency
-            || effect.amount.minor_units > binding.minor_units
+            || (effect.amount.minor_units > binding.minor_units
+                && !matches!(effect.action, Action::Dispute(_)))
             || matches!((&binding.payment_intent, &effect.payment_intent), (Some(old), Some(new)) if old != new)
         {
             self.review_event(tx, merchant, event, "binding_or_amount_mismatch")
                 .await?;
             return Ok((Some(Outcome::Rejected), false));
         }
-        let partial = effect.amount.minor_units < binding.minor_units;
-        // Once a delivery exists, even a whole loss must account for prior
-        // increments. Before delivery, a whole loss uses the original fence.
-        let delivered = binding.delivered
-            || sqlx::query_scalar::<_, bool>(
-                "SELECT receipt_id IS NOT NULL FROM coin_purchase_orders WHERE id=$1",
-            )
-            .bind(binding.order_id)
-            .fetch_one(&mut **tx)
-            .await?;
-        let incremental = partial || delivered;
         let mut missing_capture = false;
         let state = match &effect.action {
             Action::Checkout { session, state, .. } => {
@@ -747,12 +738,24 @@ impl Service {
             return Ok((Some(Outcome::Ignored), false));
         }
         let reversal = matches!(state, EventState::Refunded | EventState::Chargeback);
+        // Full reversals must also account for any previous incremental effects.
+        let incremental = reversal
+            && (effect.amount.minor_units != binding.minor_units
+                || binding.delivered
+                || sqlx::query_scalar::<_, bool>(
+                    "SELECT o.receipt_id IS NOT NULL OR EXISTS (
+                         SELECT FROM coin_capture_reversals WHERE order_id=o.id
+                     ) FROM coin_purchase_orders o WHERE o.id=$1",
+                )
+                .bind(binding.order_id)
+                .fetch_one(&mut **tx)
+                .await?);
         let coin_event = CoinEvent {
             event_id: scoped_event_id(environment, merchant, &event.event_id)?,
             intent_id: binding.intent,
             provider_reference: binding.session,
             amount: Amount {
-                minor_units: if incremental && reversal {
+                minor_units: if incremental {
                     effect.amount.minor_units
                 } else {
                     binding.minor_units
@@ -761,7 +764,7 @@ impl Service {
             },
             state,
         };
-        if reversal && incremental {
+        if incremental {
             let phase = match &effect.action {
                 Action::Refund { .. } => CapturePhase::Refund,
                 Action::Dispute(dispute) => CapturePhase::Lost(&dispute.id, dispute.debit_proven),
@@ -928,7 +931,9 @@ impl Service {
             return Ok(Some(false));
         }
         let (capture, superseded): (Option<String>, bool) = sqlx::query_as(
-            "SELECT (SELECT capture_id FROM stripe_capture_evidence WHERE order_id=$1),
+            "SELECT (SELECT capture_id FROM stripe_capture_evidence
+                     WHERE order_id=$1 AND environment=$2 AND merchant=$3 AND payment_intent=$6
+                       AND currency=$7 AND minor_units=$8),
                     EXISTS (
                      SELECT FROM stripe_dispute_revisions WHERE environment=$2 AND merchant=$3
                        AND dispute_id=$4 AND order_id=$1 AND status IN ('won','withdrawn','prevented')
@@ -940,6 +945,9 @@ impl Service {
         .bind(merchant)
         .bind(&dispute.id)
         .bind(timestamp)
+        .bind(&effect.payment_intent)
+        .bind(&binding.currency)
+        .bind(binding.minor_units)
         .fetch_one(&mut *db)
         .await?;
         if superseded {
