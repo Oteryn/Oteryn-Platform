@@ -3195,7 +3195,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:126",
+          "source": "crates/identity/src/credentials_http.rs:155",
           "guard": {
             "kind": "logged-in"
           }
@@ -3208,7 +3208,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:126",
+          "source": "crates/identity/src/credentials_http.rs:155",
           "guard": {
             "kind": "logged-in"
           },
@@ -3262,7 +3262,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:127",
+          "source": "crates/identity/src/credentials_http.rs:156",
           "guard": {
             "kind": "logged-in"
           }
@@ -3275,7 +3275,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:127",
+          "source": "crates/identity/src/credentials_http.rs:156",
           "guard": {
             "kind": "logged-in"
           },
@@ -3289,7 +3289,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:127",
+          "source": "crates/identity/src/credentials_http.rs:156",
           "guard": {
             "kind": "logged-in"
           }
@@ -3394,7 +3394,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:125",
+          "source": "crates/identity/src/credentials_http.rs:144",
           "guard": {
             "kind": "logged-in"
           }
@@ -3407,7 +3407,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:125",
+          "source": "crates/identity/src/credentials_http.rs:144",
           "guard": {
             "kind": "logged-in"
           },
@@ -3421,7 +3421,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:125",
+          "source": "crates/identity/src/credentials_http.rs:144",
           "guard": {
             "kind": "logged-in"
           }
@@ -3467,7 +3467,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/identity/src/account_lifecycle_http.rs:705",
+          "source": "crates/identity/src/account_lifecycle_http.rs:733",
           "guard": {
             "kind": "staff",
             "all": [
@@ -3484,7 +3484,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/identity/src/account_lifecycle_http.rs:705",
+          "source": "crates/identity/src/account_lifecycle_http.rs:733",
           "guard": {
             "kind": "staff",
             "all": [
@@ -10796,7 +10796,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/identity/src/export_http.rs:373",
+          "source": "crates/identity/src/export_http.rs:370",
           "guard": {
             "kind": "logged-in"
           }
@@ -10809,7 +10809,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/identity/src/export_http.rs:373",
+          "source": "crates/identity/src/export_http.rs:370",
           "guard": {
             "kind": "logged-in"
           },
@@ -10823,7 +10823,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/identity/src/export_http.rs:373",
+          "source": "crates/identity/src/export_http.rs:370",
           "guard": {
             "kind": "logged-in"
           }
@@ -10942,7 +10942,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:126",
+          "source": "crates/identity/src/credentials_http.rs:155",
           "guard": {
             "kind": "logged-in"
           }
@@ -10955,7 +10955,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:126",
+          "source": "crates/identity/src/credentials_http.rs:155",
           "guard": {
             "kind": "logged-in"
           },
@@ -11009,7 +11009,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:127",
+          "source": "crates/identity/src/credentials_http.rs:156",
           "guard": {
             "kind": "logged-in"
           }
@@ -11022,7 +11022,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:127",
+          "source": "crates/identity/src/credentials_http.rs:156",
           "guard": {
             "kind": "logged-in"
           },
@@ -11036,7 +11036,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:127",
+          "source": "crates/identity/src/credentials_http.rs:156",
           "guard": {
             "kind": "logged-in"
           }
@@ -11141,7 +11141,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:125",
+          "source": "crates/identity/src/credentials_http.rs:144",
           "guard": {
             "kind": "logged-in"
           }
@@ -11154,7 +11154,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:125",
+          "source": "crates/identity/src/credentials_http.rs:144",
           "guard": {
             "kind": "logged-in"
           },
@@ -11168,7 +11168,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:125",
+          "source": "crates/identity/src/credentials_http.rs:144",
           "guard": {
             "kind": "logged-in"
           }
@@ -12281,7 +12281,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:119",
+          "source": "crates/identity/src/credentials_http.rs:149",
           "guard": {
             "kind": "logged-in"
           }
@@ -12294,7 +12294,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:119",
+          "source": "crates/identity/src/credentials_http.rs:149",
           "guard": {
             "kind": "logged-in"
           },
@@ -12308,7 +12308,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:119",
+          "source": "crates/identity/src/credentials_http.rs:149",
           "guard": {
             "kind": "logged-in"
           }
@@ -12321,7 +12321,7 @@
       "method": "PUT",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:119",
+          "source": "crates/identity/src/credentials_http.rs:149",
           "guard": {
             "kind": "logged-in"
           }
@@ -12778,7 +12778,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/routes/verify.rs:36",
+          "source": "crates/web/src/routes/verify.rs:54",
           "guard": {
             "kind": "signed-link"
           }
@@ -12791,7 +12791,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/routes/verify.rs:36",
+          "source": "crates/web/src/routes/verify.rs:54",
           "guard": {
             "kind": "signed-link"
           },
@@ -12805,7 +12805,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/web/src/routes/verify.rs:36",
+          "source": "crates/web/src/routes/verify.rs:54",
           "guard": {
             "kind": "signed-link"
           }
@@ -12818,7 +12818,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/routes/verify.rs:62",
+          "source": "crates/web/src/routes/verify.rs:80",
           "guard": {
             "kind": "anonymous"
           }
@@ -12831,7 +12831,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/routes/verify.rs:62",
+          "source": "crates/web/src/routes/verify.rs:80",
           "guard": {
             "kind": "anonymous"
           },
@@ -12845,7 +12845,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/web/src/routes/verify.rs:62",
+          "source": "crates/web/src/routes/verify.rs:80",
           "guard": {
             "kind": "anonymous"
           }
@@ -12858,7 +12858,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/routes/verify.rs:48",
+          "source": "crates/web/src/routes/verify.rs:66",
           "guard": {
             "kind": "anonymous"
           }
@@ -12871,7 +12871,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/routes/verify.rs:48",
+          "source": "crates/web/src/routes/verify.rs:66",
           "guard": {
             "kind": "anonymous"
           },
@@ -12885,7 +12885,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/web/src/routes/verify.rs:48",
+          "source": "crates/web/src/routes/verify.rs:66",
           "guard": {
             "kind": "anonymous"
           }
@@ -14304,7 +14304,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:119",
+          "source": "crates/identity/src/credentials_http.rs:149",
           "guard": {
             "kind": "logged-in"
           }
@@ -14317,7 +14317,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:119",
+          "source": "crates/identity/src/credentials_http.rs:149",
           "guard": {
             "kind": "logged-in"
           },
@@ -14331,7 +14331,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:119",
+          "source": "crates/identity/src/credentials_http.rs:149",
           "guard": {
             "kind": "logged-in"
           }
@@ -14344,7 +14344,7 @@
       "method": "PUT",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:119",
+          "source": "crates/identity/src/credentials_http.rs:149",
           "guard": {
             "kind": "logged-in"
           }
@@ -14586,7 +14586,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/identity/src/export_http.rs:367",
+          "source": "crates/identity/src/export_http.rs:364",
           "guard": {
             "kind": "logged-in"
           }
@@ -14599,7 +14599,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/identity/src/export_http.rs:367",
+          "source": "crates/identity/src/export_http.rs:364",
           "guard": {
             "kind": "logged-in"
           },
@@ -14613,7 +14613,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/identity/src/export_http.rs:367",
+          "source": "crates/identity/src/export_http.rs:364",
           "guard": {
             "kind": "logged-in"
           }
@@ -14732,7 +14732,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:126",
+          "source": "crates/identity/src/credentials_http.rs:155",
           "guard": {
             "kind": "logged-in"
           }
@@ -14745,7 +14745,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:126",
+          "source": "crates/identity/src/credentials_http.rs:155",
           "guard": {
             "kind": "logged-in"
           },
@@ -14799,7 +14799,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:127",
+          "source": "crates/identity/src/credentials_http.rs:156",
           "guard": {
             "kind": "logged-in"
           }
@@ -14812,7 +14812,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:127",
+          "source": "crates/identity/src/credentials_http.rs:156",
           "guard": {
             "kind": "logged-in"
           },
@@ -14826,7 +14826,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:127",
+          "source": "crates/identity/src/credentials_http.rs:156",
           "guard": {
             "kind": "logged-in"
           }
@@ -14931,7 +14931,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:125",
+          "source": "crates/identity/src/credentials_http.rs:144",
           "guard": {
             "kind": "logged-in"
           }
@@ -14944,7 +14944,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:125",
+          "source": "crates/identity/src/credentials_http.rs:144",
           "guard": {
             "kind": "logged-in"
           },
@@ -14958,7 +14958,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:125",
+          "source": "crates/identity/src/credentials_http.rs:144",
           "guard": {
             "kind": "logged-in"
           }
@@ -16071,7 +16071,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:119",
+          "source": "crates/identity/src/credentials_http.rs:149",
           "guard": {
             "kind": "logged-in"
           }
@@ -16084,7 +16084,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:119",
+          "source": "crates/identity/src/credentials_http.rs:149",
           "guard": {
             "kind": "logged-in"
           },
@@ -16098,7 +16098,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:119",
+          "source": "crates/identity/src/credentials_http.rs:149",
           "guard": {
             "kind": "logged-in"
           }
@@ -16111,7 +16111,7 @@
       "method": "PUT",
       "registrations": [
         {
-          "source": "crates/identity/src/credentials_http.rs:119",
+          "source": "crates/identity/src/credentials_http.rs:149",
           "guard": {
             "kind": "logged-in"
           }
@@ -16568,7 +16568,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/routes/verify.rs:32",
+          "source": "crates/web/src/routes/verify.rs:50",
           "guard": {
             "kind": "signed-link"
           }
@@ -16581,7 +16581,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/routes/verify.rs:32",
+          "source": "crates/web/src/routes/verify.rs:50",
           "guard": {
             "kind": "signed-link"
           },
@@ -16595,7 +16595,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/web/src/routes/verify.rs:32",
+          "source": "crates/web/src/routes/verify.rs:50",
           "guard": {
             "kind": "signed-link"
           }
@@ -16608,7 +16608,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/routes/verify.rs:58",
+          "source": "crates/web/src/routes/verify.rs:76",
           "guard": {
             "kind": "anonymous"
           }
@@ -16621,7 +16621,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/routes/verify.rs:58",
+          "source": "crates/web/src/routes/verify.rs:76",
           "guard": {
             "kind": "anonymous"
           },
@@ -16635,7 +16635,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/web/src/routes/verify.rs:58",
+          "source": "crates/web/src/routes/verify.rs:76",
           "guard": {
             "kind": "anonymous"
           }
@@ -16648,7 +16648,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/routes/verify.rs:44",
+          "source": "crates/web/src/routes/verify.rs:62",
           "guard": {
             "kind": "anonymous"
           }
@@ -16661,7 +16661,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/routes/verify.rs:44",
+          "source": "crates/web/src/routes/verify.rs:62",
           "guard": {
             "kind": "anonymous"
           },
@@ -16675,7 +16675,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/web/src/routes/verify.rs:44",
+          "source": "crates/web/src/routes/verify.rs:62",
           "guard": {
             "kind": "anonymous"
           }
@@ -17696,7 +17696,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/routes/verify.rs:28",
+          "source": "crates/web/src/routes/verify.rs:46",
           "guard": {
             "kind": "signed-link"
           }
@@ -17709,7 +17709,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/routes/verify.rs:28",
+          "source": "crates/web/src/routes/verify.rs:46",
           "guard": {
             "kind": "signed-link"
           },
@@ -17723,7 +17723,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/web/src/routes/verify.rs:28",
+          "source": "crates/web/src/routes/verify.rs:46",
           "guard": {
             "kind": "signed-link"
           }
@@ -17736,7 +17736,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/routes/verify.rs:54",
+          "source": "crates/web/src/routes/verify.rs:72",
           "guard": {
             "kind": "anonymous"
           }
@@ -17749,7 +17749,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/routes/verify.rs:54",
+          "source": "crates/web/src/routes/verify.rs:72",
           "guard": {
             "kind": "anonymous"
           },
@@ -17763,7 +17763,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/web/src/routes/verify.rs:54",
+          "source": "crates/web/src/routes/verify.rs:72",
           "guard": {
             "kind": "anonymous"
           }
@@ -17776,7 +17776,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/routes/verify.rs:40",
+          "source": "crates/web/src/routes/verify.rs:58",
           "guard": {
             "kind": "anonymous"
           }
@@ -17789,7 +17789,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/routes/verify.rs:40",
+          "source": "crates/web/src/routes/verify.rs:58",
           "guard": {
             "kind": "anonymous"
           },
@@ -17803,7 +17803,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/web/src/routes/verify.rs:40",
+          "source": "crates/web/src/routes/verify.rs:58",
           "guard": {
             "kind": "anonymous"
           }
@@ -18915,7 +18915,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/identity/src/account_lifecycle_http.rs:165",
+          "source": "crates/identity/src/account_lifecycle_http.rs:170",
           "guard": {
             "kind": "logged-in"
           }
@@ -18928,7 +18928,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/identity/src/account_lifecycle_http.rs:165",
+          "source": "crates/identity/src/account_lifecycle_http.rs:170",
           "guard": {
             "kind": "logged-in"
           },
@@ -18942,7 +18942,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/identity/src/account_lifecycle_http.rs:165",
+          "source": "crates/identity/src/account_lifecycle_http.rs:170",
           "guard": {
             "kind": "logged-in"
           }
@@ -19127,7 +19127,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/identity/src/account_lifecycle_http.rs:166",
+          "source": "crates/identity/src/account_lifecycle_http.rs:171",
           "guard": {
             "kind": "logged-in"
           }
@@ -19140,7 +19140,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/identity/src/account_lifecycle_http.rs:166",
+          "source": "crates/identity/src/account_lifecycle_http.rs:171",
           "guard": {
             "kind": "logged-in"
           },
@@ -19154,7 +19154,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/identity/src/account_lifecycle_http.rs:172",
+          "source": "crates/identity/src/account_lifecycle_http.rs:177",
           "guard": {
             "kind": "logged-in"
           }
@@ -19167,7 +19167,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/identity/src/account_lifecycle_http.rs:167",
+          "source": "crates/identity/src/account_lifecycle_http.rs:172",
           "guard": {
             "kind": "logged-in"
           }
@@ -22413,7 +22413,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/identity/src/account_lifecycle_http.rs:179",
+          "source": "crates/identity/src/account_lifecycle_http.rs:184",
           "guard": {
             "kind": "signed-link"
           }
@@ -22426,7 +22426,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/identity/src/account_lifecycle_http.rs:179",
+          "source": "crates/identity/src/account_lifecycle_http.rs:184",
           "guard": {
             "kind": "signed-link"
           },
@@ -22440,7 +22440,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/identity/src/account_lifecycle_http.rs:190",
+          "source": "crates/identity/src/account_lifecycle_http.rs:195",
           "guard": {
             "kind": "signed-link"
           }
@@ -22453,7 +22453,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/identity/src/account_lifecycle_http.rs:180",
+          "source": "crates/identity/src/account_lifecycle_http.rs:185",
           "guard": {
             "kind": "signed-link"
           }

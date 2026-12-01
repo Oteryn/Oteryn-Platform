@@ -1167,7 +1167,7 @@ mod tests {
     #[test]
     fn game_sanction_form_links_to_localized_staff_confirmation() -> askama::Result<()> {
         for lang in ["en", "pl"] {
-            let form = GameSanctionForm {
+            let rendered = GameSanctionForm {
                 lang,
                 path: base(Area::Enforcement),
                 request_key: Uuid::now_v7(),
@@ -1176,7 +1176,7 @@ mod tests {
                 csrf: "test-csrf",
             }
             .render()?;
-            assert!(form.contains(&format!(
+            assert!(rendered.contains(&format!(
                 "href=\"/{lang}/admin/moderation/enforcement/confirm\""
             )));
         }

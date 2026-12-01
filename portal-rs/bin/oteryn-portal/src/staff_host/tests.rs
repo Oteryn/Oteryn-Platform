@@ -509,14 +509,20 @@ async fn postgres_staff_game_enforcement_confirmation_and_issuance() -> TestResu
             .body(Body::from(data))
     };
     let make_app = |profiles| -> TestResult<Router> {
-        let routes = crate::support_routes(pool.clone(), &format!("https://{PUBLIC}"), profiles)?
-            .merge(oteryn_admin::web::configured_guard(
+        let origin = format!("https://{PUBLIC}");
+        let routes = crate::support_routes(pool.clone(), &origin, profiles)?.merge(
+            oteryn_admin::web::configured_guard(
                 crate::credentials_http::staff_confirmation_routes(pool.clone()),
                 pool.clone(),
                 oteryn_admin::rbac::Permission::GrantRoles,
-            )?);
+            )?,
+        );
         let routes = oteryn_admin::support::web::with_browser_deadline(routes);
-        Ok(layer(oteryn_web::register::configured(routes), panel(true)))
+        Ok(layer(
+            oteryn_web::register::configured(routes),
+            panel(true),
+            Some(&origin),
+        ))
     };
 
     let disabled = make_app(Profiles::default())?;
