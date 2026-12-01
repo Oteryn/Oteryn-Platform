@@ -270,6 +270,14 @@ async fn index(
         Ok(value) => value,
         Err(_) => return failure(Error::Invalid, lang),
     };
+    // World search forms also submit empty filters for unscoped searches.
+    if uri.query().is_some_and(|query| {
+        url::form_urlencoded::parse(query.as_bytes()).any(|(name, value)| {
+            matches!(name.as_ref(), "kind" | "category" | "classification") && !value.is_empty()
+        })
+    }) {
+        return crate::entities::error(StatusCode::SERVICE_UNAVAILABLE, lang);
+    }
     let number = query.page.unwrap_or(1);
     match repo
         .search(lang, &query.q, number, !uri.path().ends_with("/search"))

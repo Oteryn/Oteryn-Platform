@@ -368,9 +368,14 @@ async fn postgres_editorial_results_survive_cold_and_refused_catalogue_reads() {
             "wiki/items",
             "wiki/items/legacy",
             "wiki/search?kind=items&q=Harbor",
+            "wiki/search?category=weapon&q=Harbor",
+            "wiki/search?classification=PUBLIC&q=Harbor",
+            "wiki?category=weapon",
+            "wiki?classification=PUBLIC",
         ] {
             let (status, body) = db.get(&format!("/{lang}/{path}"), true).await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+            assert!(body.contains(&t(lang, "unavailable")));
             assert!(!body.contains("harbor-published"));
         }
     }
@@ -386,6 +391,99 @@ async fn postgres_editorial_results_survive_cold_and_refused_catalogue_reads() {
         db.get("/en/wiki/search?q=Harbor", true).await.0,
         StatusCode::TOO_MANY_REQUESTS
     );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_saved_entity_filters_refuse_guide_fallback_after_flag_rollback() {
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    db.entity(
+        "items",
+        "dragon-sword",
+        json!({
+            "names": {"en":"Dragon sword","pl":"Miecz smoka"},
+            "category":"weapon",
+            "classification":"PUBLIC"
+        }),
+        true,
+        true,
+    )
+    .await;
+    let guide = Uuid::now_v7();
+    sqlx::query("INSERT INTO wiki_guides(id,status,published_at) VALUES($1,'published',now())")
+        .bind(guide)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO wiki_revisions(id,guide_id,version,locale,title,slug,summary,markdown,editor,change_note)
+         VALUES ($1,$3,1,'en','Dragon guide','dragon-guide','Dragon','Dragon',$4,''),
+                ($2,$3,1,'pl','Poradnik smoka','poradnik-smoka','smok','smok',$4,'')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(Uuid::now_v7())
+    .bind(guide)
+    .bind(Uuid::now_v7())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let saved = [
+        ("/en/wiki/search?q=dragon&kind=items", "en"),
+        ("/pl/wiki/search?q=smok&kind=items", "pl"),
+    ];
+    for (url, lang) in saved {
+        let (status, body) = db.get(url, true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(&format!("/{lang}/wiki/items/dragon-sword")));
+    }
+
+    for (prefix, lang, query, slug) in [
+        ("/en", "en", "dragon", "dragon-guide"),
+        ("/pl", "pl", "smok", "poradnik-smoka"),
+        ("", "en", "dragon", "dragon-guide"),
+    ] {
+        for path in ["wiki/search", "wiki"] {
+            for filter in ["kind=items", "category=weapon", "%63lassification=PUBLIC"] {
+                let url = format!("{prefix}/{path}?q={query}&{filter}");
+                let (status, body) = db.get(&url, false).await;
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{url}");
+                assert!(body.contains(&format!("<html lang=\"{lang}\">")));
+                assert!(body.contains(&t(lang, "unavailable")));
+                assert!(!body.contains(slug));
+                assert!(!body.contains("/wiki/items"));
+            }
+        }
+        let url = format!("{prefix}/wiki/search?q={query}&kind=&category=&classification=&page=1");
+        let (status, body) = db.get(&url, false).await;
+        assert_eq!(status, StatusCode::OK, "{url}");
+        assert!(body.contains(&format!("/{lang}/wiki/articles/{slug}")));
+        assert!(!body.contains("/wiki/items"));
+        assert!(!body.contains("name=\"kind\""));
+    }
+
+    let response = db
+        .app(false)
+        .oneshot(
+            Request::head(saved[0].0)
+                .extension(ConnectInfo(
+                    "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(to_bytes(response.into_body(), 0).await.unwrap().is_empty());
+
+    for (url, lang) in saved {
+        let (status, body) = db.get(url, true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(&format!("/{lang}/wiki/items/dragon-sword")));
+    }
     db.close().await;
 }
 

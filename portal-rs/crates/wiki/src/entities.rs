@@ -206,7 +206,7 @@ fn t(lang: &str, key: &str) -> String {
         .map(|v| bundle.format_pattern(v, None, &mut vec![]).into_owned())
         .unwrap_or_default()
 }
-fn error(status: StatusCode, lang: &str) -> Response {
+pub(crate) fn error(status: StatusCode, lang: &str) -> Response {
     let key = match status {
         StatusCode::NOT_FOUND => "missing",
         StatusCode::UNPROCESSABLE_ENTITY => "invalid",
@@ -408,11 +408,10 @@ async fn listing(
     if let Err(status) = filters.validate() {
         return error(status, lang);
     }
-    let empty_search = search
-        && filters.q.is_empty()
-        && filters.kind.is_empty()
-        && filters.category.is_empty()
-        && filters.classification.is_empty();
+    let entity_scoped = [&filters.kind, &filters.category, &filters.classification]
+        .iter()
+        .any(|value| !value.is_empty());
+    let empty_search = search && filters.q.is_empty() && !entity_scoped;
     let result = if empty_search {
         state
             .active_version_id()
@@ -426,7 +425,7 @@ async fn listing(
     };
     let (version, rows) = match result {
         Ok((version, rows)) => (Some(version), rows),
-        Err(StatusCode::SERVICE_UNAVAILABLE) if filters.kind.is_empty() => (None, Vec::new()),
+        Err(StatusCode::SERVICE_UNAVAILABLE) if !entity_scoped => (None, Vec::new()),
         Err(s) => return error(s, lang),
     };
     let number = filters.page.unwrap_or(1);
