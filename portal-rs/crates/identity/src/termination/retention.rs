@@ -62,6 +62,10 @@ impl Retention {
             .bind(limit)
             .execute(&self.0)
             .await?;
+        sqlx::query("SELECT platform_redact_expired_legacy_staff_invitation_recipients($1)")
+            .bind(limit)
+            .execute(&self.0)
+            .await?;
         failure.map_or(Ok(()), |error| Err(error.into()))
     }
     async fn dispose(&self, closure: Uuid) -> sqlx::Result<()> {

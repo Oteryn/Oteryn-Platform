@@ -1846,3 +1846,317 @@ async fn postgres_retention_redacts_expired_staff_invite_for_later_verified_reci
     }
     Ok(())
 }
+
+/// A row and the ID-only mail job produced by the legacy staff invitation route.
+async fn legacy_staff_invitation(
+    db: &Database,
+    issuer: AccountId,
+    address: &str,
+    locale: &str,
+    role: &str,
+    days_since_expiry: i32,
+) -> TestResult<Uuid> {
+    Ok(sqlx::query_scalar(
+        "WITH invitation AS (
+            INSERT INTO staff_invitations(inviter,email,role_id,locale,token_hash,created_at,expires_at)
+            SELECT $1,$2,r.id,$3,sha256(uuidv7()::text::bytea),
+                   now()-make_interval(days=>$5+1),now()-make_interval(days=>$5)
+            FROM roles r WHERE r.key=$4 RETURNING id
+         ), job AS (
+            INSERT INTO outbox(kind,payload,idempotency_key,run_after,max_attempts)
+            SELECT 'email.staff_invitation',jsonb_build_object('invitation',id),id::text,
+                   '-infinity',10 FROM invitation
+         )
+         SELECT id FROM invitation",
+    )
+    .bind(issuer)
+    .bind(address)
+    .bind(locale)
+    .bind(role)
+    .bind(days_since_expiry)
+    .fetch_one(&db.pool)
+    .await?)
+}
+
+#[tokio::test]
+async fn postgres_legacy_staff_invitation_sweep_bounds_redaction_and_retries_delivery_locks()
+-> TestResult {
+    use crate::{
+        email_change::{Outcome, Request, Service},
+        export::{self, ExportConfig},
+    };
+    use oteryn_db::outbox::{self, Cleanup};
+
+    let db = Database::open().await?.ok_or("PostgreSQL required")?;
+    let before_fix = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            oteryn_db::MIGRATOR
+                .iter()
+                .filter(|migration| migration.version < 20261210101530)
+                .cloned()
+                .collect(),
+        ),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    before_fix.run(&db.pool).await?;
+    let issuer = db.account().await?;
+    let subject = db.account().await?;
+    let former = "former@example.test";
+    sqlx::query("UPDATE accounts SET email=$2 WHERE id=$1")
+        .bind(subject)
+        .bind(former)
+        .execute(&db.pool)
+        .await?;
+    let first = legacy_staff_invitation(&db, issuer, former, "pl", "support", 42).await?;
+    let second = legacy_staff_invitation(&db, issuer, former, "en", "content_editor", 40).await?;
+    let third = legacy_staff_invitation(&db, issuer, former, "pl", "support", 38).await?;
+    let recent = legacy_staff_invitation(&db, issuer, former, "en", "support", 34).await?;
+    let live = legacy_staff_invitation(&db, issuer, former, "pl", "content_editor", -1).await?;
+    sqlx::query("UPDATE staff_invitations SET revoked_at=created_at WHERE id=$1")
+        .bind(second)
+        .execute(&db.pool)
+        .await?;
+    let authority = Arc::new(BoundaryFixture::default());
+    let email_change = Service {
+        pool: db.pool.clone(),
+        enabled: true,
+        security: authority.clone(),
+        origin: "https://portal.example.test".into(),
+    };
+    assert_eq!(
+        email_change
+            .request(
+                subject,
+                Request {
+                    email: "current@example.test".into(),
+                    email_confirmation: "current@example.test".into(),
+                    current_password: "termination test password".into(),
+                    proof: subject.to_string(),
+                    recovery: true,
+                    ..Request::default()
+                },
+            )
+            .await?,
+        Outcome::Requested
+    );
+    let confirmation: String = sqlx::query_scalar(
+        "SELECT body FROM account_email_change_mail WHERE recipient='current@example.test'",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let token = confirmation
+        .split_whitespace()
+        .find_map(|part| part.strip_prefix("https://portal.example.test/email-change/confirm/"))
+        .ok_or("expected confirmation link")?;
+    assert_eq!(email_change.confirm(token).await?, Outcome::Changed);
+    assert_eq!(email_change.confirm(token).await?, Outcome::Refused);
+    let terminations = service(&db, authority)?;
+    let closure = request(&terminations, subject).await?;
+    db.due(closure.id).await?;
+    assert_eq!(terminations.run_worker(10).await?.finalized, 1);
+    make_disposal_due(&db, closure.id).await?;
+
+    // Simulate a closure already disposed by the base version before upgrade.
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT platform_dispose_account($1)")
+            .bind(closure.id)
+            .fetch_one(&db.pool)
+            .await?
+    );
+    oteryn_db::migrate(&db.pool).await?;
+
+    let history = |id| {
+        sqlx::query_as::<_, (String, String, Vec<u8>, bool, OffsetDateTime)>(
+            "SELECT i.email,i.locale,i.token_hash,i.revoked_at IS NOT NULL,i.expires_at
+             FROM staff_invitations i WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
+    };
+    let before = history(second).await?;
+    assert_eq!((&*before.0, &*before.1, before.3), (former, "en", true));
+
+    // Claim only the oldest invitation's delivery job.
+    sqlx::query(
+        "UPDATE outbox SET run_after=now()+interval '1 day'
+         WHERE kind <> 'email.staff_invitation' OR idempotency_key <> $1",
+    )
+    .bind(first.to_string())
+    .execute(&db.pool)
+    .await?;
+    let claims = outbox::claim(&db.pool, 1, 600).await?;
+    let claim = claims.first().ok_or("expected legacy delivery claim")?;
+    assert_eq!(claim.kind, "email.staff_invitation");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&claim.payload)?["invitation"],
+        first.to_string()
+    );
+    let mut writer = db.pool.begin().await?;
+    sqlx::query("SELECT id FROM staff_invitations WHERE id=$1 FOR UPDATE")
+        .bind(third)
+        .execute(&mut *writer)
+        .await?;
+
+    let options = (*db.pool.connect_options())
+        .clone()
+        .options([("search_path", db.schema.as_str())]);
+    let worker_pool = PgPool::connect_with(options.clone()).await?;
+    let worker = retention::Retention(worker_pool.clone());
+    assert!(matches!(worker.run(0).await, Err(Error::InvalidInput)));
+    worker.run(1).await?;
+    let redacted = history(second).await?;
+    assert_eq!(
+        redacted,
+        ("[redacted]".into(), before.1, before.2, before.3, before.4)
+    );
+    assert_eq!(history(first).await?.0, former);
+    assert_eq!(history(third).await?.0, former);
+    worker_pool.close().await;
+    writer.rollback().await?;
+
+    // A restart can progress past the leased row without changing the batch bound.
+    let worker_pool = PgPool::connect_with(options).await?;
+    let worker = retention::Retention(worker_pool.clone());
+    worker.run(1).await?;
+    assert_eq!(history(third).await?.0, "[redacted]");
+    assert_eq!(history(first).await?.0, former);
+    // Simulate a worker that died with the lease and whose deadline has passed.
+    sqlx::query("UPDATE outbox SET leased_until=clock_timestamp()-interval '1 second' WHERE id=$1")
+        .bind(claim.id)
+        .execute(&db.pool)
+        .await?;
+    worker.clean().await?;
+    assert_eq!(history(first).await?.0, "[redacted]");
+    worker.clean().await?;
+    assert_eq!(history(second).await?, redacted);
+    assert_eq!(history(recent).await?.0, former);
+    assert_eq!(history(live).await?.0, former);
+    worker_pool.close().await;
+
+    let session = "a".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,
+                                  idle_expires_at,absolute_expires_at,sudo_until)
+         VALUES($1,$2,$3,'legacy invite export test',now()+interval '1 hour',
+                now()+interval '1 day',now()+interval '5 minutes')",
+    )
+    .bind(crate::verify::token_hash(&session))
+    .bind(issuer)
+    .bind("b".repeat(64))
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(
+        export::download(&db.pool, &ExportConfig { enabled: false }, &session).await,
+        Err(axum::http::StatusCode::NOT_FOUND)
+    );
+    let exported = export::download(&db.pool, &ExportConfig { enabled: true }, &session)
+        .await
+        .map_err(|status| format!("issuer export failed with {status}"))?;
+    let records = exported["staff_invitations"]
+        .as_array()
+        .ok_or("missing legacy invitation export")?;
+    assert_eq!(records.len(), 5);
+    for (id, locale) in [(first, "pl"), (second, "en"), (third, "pl")] {
+        let record = records
+            .iter()
+            .find(|record| record["id"] == id.to_string())
+            .ok_or("missing legacy invitation history")?;
+        assert_eq!(record["locale"], locale);
+        assert!(record.get("email").is_none());
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_legacy_staff_invitation_disposal_uses_acceptance_evidence() -> TestResult {
+    use oteryn_db::outbox;
+
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let issuer = db.account().await?;
+    let subject = db.account().await?;
+    let other = db.account().await?;
+    let former = "former@example.test";
+    let current = "current@example.test";
+    let accepted = legacy_staff_invitation(&db, issuer, former, "en", "support", 32).await?;
+    let reassigned =
+        legacy_staff_invitation(&db, issuer, current, "pl", "content_editor", 32).await?;
+    let pending = legacy_staff_invitation(&db, issuer, former, "pl", "support", 32).await?;
+    let digest_match = legacy_staff_invitation(&db, issuer, current, "en", "support", 32).await?;
+
+    // Reproduce the durable outputs of staff::accept on an older invitation.
+    let mut tx = db.pool.begin().await?;
+    sqlx::query("UPDATE staff_invitations SET accepted_at=created_at WHERE id=ANY($1)")
+        .bind(vec![accepted, reassigned])
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+         VALUES($1,'rbac.invitation.accepted',$2,'{}','{\"status\":\"accepted\"}',uuidv7()),
+               ($3,'rbac.invitation.accepted',$4,'{}','{\"status\":\"accepted\"}',uuidv7()),
+               ($1,'rbac.invitation.created',$5,'null','{}',uuidv7())",
+    )
+    .bind(subject)
+    .bind(accepted.to_string())
+    .bind(other)
+    .bind(reassigned.to_string())
+    .bind(pending.to_string())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    sqlx::query("UPDATE accounts SET email=$2 WHERE id=$1")
+        .bind(subject)
+        .bind(current)
+        .execute(&db.pool)
+        .await?;
+    let terminations = service(&db, Arc::new(BoundaryFixture::default()))?;
+    let closure = request(&terminations, subject).await?;
+    db.due(closure.id).await?;
+    assert_eq!(terminations.run_worker(10).await?.finalized, 1);
+    make_disposal_due(&db, closure.id).await?;
+
+    sqlx::query(
+        "UPDATE outbox SET run_after=now()+interval '1 day'
+         WHERE kind <> 'email.staff_invitation' OR idempotency_key <> $1",
+    )
+    .bind(accepted.to_string())
+    .execute(&db.pool)
+    .await?;
+    let claims = outbox::claim(&db.pool, 1, 600).await?;
+    let claim = claims.first().ok_or("expected legacy delivery claim")?;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&claim.payload)?["invitation"],
+        accepted.to_string()
+    );
+
+    let retention = retention::Retention(db.pool.clone());
+    assert!(matches!(
+        retention.run(10).await,
+        Err(Error::Database(sqlx::Error::Database(error))) if error.code().as_deref() == Some("55P03")
+    ));
+    let disposed = || {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT disposed_at IS NOT NULL AND disposal_audit_id IS NOT NULL
+             FROM account_terminations WHERE id=$1",
+        )
+        .bind(closure.id)
+        .fetch_one(&db.pool)
+    };
+    let ids = || {
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM staff_invitations ORDER BY id")
+            .fetch_all(&db.pool)
+    };
+    let mut before = vec![accepted, reassigned, pending, digest_match];
+    before.sort_unstable();
+    assert!(!disposed().await?);
+    assert_eq!(ids().await?, before);
+    assert!(outbox::finish(&db.pool, claim, None, false).await?);
+    retention.run(10).await?;
+    assert!(disposed().await?);
+    let mut remaining = vec![reassigned, pending];
+    remaining.sort_unstable();
+    assert_eq!(ids().await?, remaining);
+    retention.run(10).await?;
+    assert_eq!(ids().await?, remaining);
+    db.close().await
+}
