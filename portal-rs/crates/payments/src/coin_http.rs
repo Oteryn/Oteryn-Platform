@@ -528,18 +528,56 @@ mod qualification_tests {
     async fn qualification_checkout_refuses_when_disabled() -> Result<(), Box<dyn std::error::Error>>
     {
         let pool = oteryn_db::lazy_pool("postgres://unused@127.0.0.1:1/unused")?;
-        for method in ["GET", "POST"] {
-            let response = router(pool.clone(), None)
-                .oneshot(
-                    Request::builder()
-                        .method(method)
-                        .uri("/en/panel/payments/coin-checkout")
-                        .body(Body::empty())?,
-                )
-                .await?;
-            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let app = router(pool, None);
+        let checkout = checkout_path(Uuid::now_v7());
+        for locale in ["en", "pl"] {
+            for path in [
+                format!("/{locale}/panel/payments/coin-checkout"),
+                format!("{checkout}?lang={locale}"),
+            ] {
+                for method in ["GET", "POST"] {
+                    let response = app
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method(method)
+                                .uri(&path)
+                                .body(Body::empty())?,
+                        )
+                        .await?;
+                    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                    assert!(response.headers().get(header::LOCATION).is_none());
+                    assert!(to_bytes(response.into_body(), 1024).await?.is_empty());
+                }
+            }
         }
         Ok(())
+    }
+
+    #[test]
+    fn sandbox_checkout_navigation_follows_configuration() {
+        let mut registry = oteryn_ui::Registry::default();
+        crate::navigation::register(&mut registry);
+        let sandbox_enabled = browser::enabled();
+        let payments_enabled = std::env::var("PANEL_PREMIUM_PAYMENTS").as_deref() == Ok("true");
+        for lang in ["en", "pl"] {
+            let chrome = registry.chrome(
+                lang,
+                &format!("/{lang}/panel"),
+                oteryn_ui::Account::SignedIn {
+                    csrf: String::new(),
+                    passkeys_eligible: false,
+                },
+            );
+            for (suffix, enabled) in [
+                ("panel/payments/coin-checkout", sandbox_enabled),
+                ("panel/payments", payments_enabled),
+                ("panel/premium", payments_enabled),
+            ] {
+                let url = format!("/{lang}/{suffix}");
+                assert_eq!(chrome.entries.iter().any(|link| link.url == url), enabled);
+            }
+        }
     }
 }
