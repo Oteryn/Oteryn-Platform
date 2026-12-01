@@ -1,10 +1,11 @@
 //! Production staff queue adapter. Domain writes share the admin authorization/audit transaction.
 use super::*;
 use oteryn_admin::support::{
-    Area, Backend, Command, EnforcementDetails, Error as StaffError, Message as StaffMessage,
-    Record,
+    Area, Backend, Command, EnforcementDetails, Error as StaffError, GameSanction,
+    GameSanctionIssuer, GameSanctionProfile, Message as StaffMessage, Record,
 };
 use sqlx::Row;
+use std::{future::Future, pin::Pin};
 
 #[derive(Debug, Clone)]
 pub struct StaffSupport {
@@ -15,6 +16,8 @@ pub struct StaffSupport {
     notifications: Option<Arc<Notifications>>,
     reports_enabled: bool,
     sanctions_enabled: bool,
+    game_profiles: Vec<GameSanctionProfile>,
+    game_policy_revision: Option<i64>,
 }
 impl StaffSupport {
     pub fn configured(pool: PgPool) -> std::result::Result<Self, Box<dyn std::error::Error>> {
@@ -35,6 +38,21 @@ impl StaffSupport {
             && unjustified_limit > 0;
         let sanctions_enabled = lookup("OTERYN_ADMIN_PANEL").as_deref() == Some("true");
         let enforcement = crate::sanctions::enforcement::Settings::from_lookup(lookup);
+        let game_policy_revision = lookup("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION")
+            .and_then(|value| value.parse::<i64>().ok())
+            .filter(|revision| *revision > 0);
+        let mut game_profiles = Vec::new();
+        if sanctions_enabled && enforcement.reader_enabled && game_policy_revision.is_some() {
+            use crate::sanctions::enforcement::Profile;
+            for (profile, form_profile) in [
+                (Profile::Mute, GameSanctionProfile::Mute),
+                (Profile::Jail, GameSanctionProfile::Jail),
+            ] {
+                if enforcement.profiles.enabled(profile) {
+                    game_profiles.push(form_profile);
+                }
+            }
+        }
         let notifications = if tickets_enabled || reports_enabled || sanctions_enabled {
             Some(Arc::new(Notifications {
                 pool: pool.clone(),
@@ -87,6 +105,8 @@ impl StaffSupport {
             notifications,
             reports_enabled,
             sanctions_enabled,
+            game_profiles,
+            game_policy_revision,
         })
     }
     fn available(&self, area: Area) -> std::result::Result<(), StaffError> {
@@ -118,7 +138,94 @@ pub fn configured_staff_router_from(
         lookup,
     )
 }
+impl GameSanctionIssuer for StaffSupport {
+    fn profiles(&self) -> &[GameSanctionProfile] {
+        &self.game_profiles
+    }
+
+    fn issue<'a>(
+        &'a self,
+        tx: &'a mut Transaction<'_, Postgres>,
+        context: CheckContext,
+        request_key: Uuid,
+        sanction: &'a GameSanction,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<(), StaffError>> + Send + 'a>> {
+        use crate::sanctions::{
+            EnforcementAction, EnforcementTarget, EnforcementTerms, enforcement::Profile,
+        };
+        Box::pin(async move {
+            let policy_revision = self
+                .game_policy_revision
+                .filter(|_| self.game_profiles.contains(&sanction.profile))
+                .ok_or(StaffError::NotFound)?;
+            let profile = match sanction.profile {
+                GameSanctionProfile::Mute => Profile::Mute,
+                GameSanctionProfile::Jail => Profile::Jail,
+            };
+            let decision = self
+                .sanctions
+                .decide_enforcement_in(
+                    tx,
+                    context,
+                    request_key,
+                    EnforcementAction::Apply {
+                        target: EnforcementTarget {
+                            account: sanction.target,
+                            character: sanction.character,
+                            profile,
+                        },
+                        terms: EnforcementTerms {
+                            effective_at_ms: sanction
+                                .effective_at
+                                .checked_mul(1000)
+                                .ok_or(StaffError::Invalid)?,
+                            expires_at_ms: sanction
+                                .expires_at
+                                .checked_mul(1000)
+                                .ok_or(StaffError::Invalid)?,
+                            reason_code: sanction.reason_code.get(),
+                            public_reason: &sanction.public_reason,
+                            policy_revision,
+                        },
+                    },
+                )
+                .await
+                .map_err(enforcement_error)?;
+
+            let note = sanction.moderator_notes.trim();
+            if !note.is_empty() {
+                sqlx::query(
+                    "UPDATE support_enforcement_decisions SET moderator_notes=$2 WHERE id=$1",
+                )
+                .bind(decision.sanction_stream_id)
+                .bind(note)
+                .execute(&mut **tx)
+                .await
+                .map_err(|_| StaffError::Unavailable)?;
+            }
+            let notifications = self.notifications.as_ref().ok_or(StaffError::Unavailable)?;
+            notify(tx, notifications, sanction.target, |locale| {
+                let locale = crate::reports::web::Locale::from(locale);
+                format!(
+                    "{}: {}",
+                    locale.text("active"),
+                    sanction.public_reason.trim()
+                )
+            })
+            .await
+        })
+    }
+}
+
 impl Backend for StaffSupport {
+    fn legacy_character_creation_available(&self) -> bool {
+        false
+    }
+
+    fn game_sanction_issuer(&self) -> Option<&dyn GameSanctionIssuer> {
+        (!self.game_profiles.is_empty()).then_some(self)
+    }
+
     async fn prepare(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -156,6 +263,7 @@ impl Backend for StaffSupport {
                 target,
                 ..
             } => *target,
+            Command::IssueGameSanction(sanction) => sanction.target,
             _ => sqlx::query_scalar(
                 "SELECT account_id FROM support_staff_sanction_queue WHERE id=$1",
             )
@@ -177,7 +285,7 @@ impl Backend for StaffSupport {
                 "SELECT id FROM atlas_map_reports WHERE id=$1 FOR UPDATE"
             }
             Command::Moderate { .. } => "SELECT id FROM player_reports WHERE id=$1 FOR UPDATE",
-            Command::Sanction { create: true, .. } => {
+            Command::Sanction { create: true, .. } | Command::IssueGameSanction(_) => {
                 "SELECT id FROM sanctions WHERE false AND id=$1 FOR UPDATE"
             }
             _ => "SELECT id FROM sanctions WHERE id=$1 FOR UPDATE",
@@ -297,9 +405,11 @@ impl Backend for StaffSupport {
                 "SELECT q.id,q.lock_version,q.target_reference AS title,q.status,q.evidence_summary AS public_message,q.public_outcome,q.moderator_notes AS private_message,NULL::text AS appeal_status,p.forum_post_id FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas' WHERE q.id=$1 AND ($2 OR p.forum_post_id IS NOT NULL)"
             }
             _ => {
-                "SELECT id,lock_version,public_reason AS title,status,message AS public_message,outcome AS public_outcome,
-                    moderator_notes AS private_message,account_id,category,effective_at,expires_at,appeal_status,character_id,profile
-                 FROM support_staff_sanction_queue WHERE id=$1"
+                "SELECT q.id,lock_version,q.public_reason AS title,status,message AS public_message,outcome AS public_outcome,
+                    coalesce(d.moderator_notes,q.moderator_notes) AS private_message,
+                    q.account_id,category,effective_at,expires_at,appeal_status,q.character_id,q.profile
+                 FROM support_staff_sanction_queue q LEFT JOIN support_enforcement_decisions d
+                    ON d.id=q.id AND d.account_id=q.account_id AND d.profile=q.profile WHERE q.id=$1"
             }
         };
         let row_query = sqlx::query(sqlx::AssertSqlSafe(query)).bind(id);

@@ -1,4 +1,4 @@
-//! Owner-scoped history for confirmed Platform sanctions.
+//! Owner-scoped history for confirmed Platform sanctions and typed decisions.
 use super::{Action, Appeals, Error, Status};
 use crate::sanctions::valid_id;
 use sqlx::{PgConnection, PgPool};
@@ -24,6 +24,20 @@ pub(super) struct Sanction {
 }
 
 const HISTORY: &str = "
+    WITH decisions AS (
+        SELECT id, account_id, category, status, public_reason, effective_at, expires_at,
+               acknowledged_at, lock_version, created_at, false AS typed
+        FROM sanctions
+        WHERE account_id = $1 AND status <> 'pending'
+          AND (expires_at IS NOT NULL OR approved_by IS NOT NULL)
+        UNION ALL
+        SELECT id, account_id, profile,
+               CASE WHEN revoked THEN 'revoked' ELSE 'active' END,
+               public_reason, to_timestamp(effective_at_ms::double precision / 1000),
+               to_timestamp(expires_at_ms::double precision / 1000), NULL::timestamptz,
+               revision, created_at, true
+        FROM support_enforcement_decisions WHERE account_id = $1
+    )
     SELECT s.id, s.category, s.public_reason, s.effective_at, s.expires_at,
         CASE
             WHEN s.status = 'active' AND s.effective_at > statement_timestamp() THEN 'scheduled'
@@ -33,9 +47,10 @@ const HISTORY: &str = "
         COALESCE(a.acknowledged_at, s.acknowledged_at) AS acknowledged_at,
         COALESCE(a.status, 'none') AS appeal_status, a.message, a.outcome,
         s.lock_version + (COALESCE(a.version, 1) - 1) AS version
-    FROM sanctions s
+    FROM decisions s
     LEFT JOIN support_appeal_workflows a ON a.sanction_id = s.id AND a.owner_id = s.account_id
-    WHERE s.account_id = $1 AND s.status <> 'pending' AND (s.expires_at IS NOT NULL OR s.approved_by IS NOT NULL) AND ($2::uuid IS NULL OR s.id = $2)
+        AND a.typed_enforcement = s.typed
+    WHERE ($2::uuid IS NULL OR s.id = $2) AND (NOT s.typed OR a.sanction_id IS NOT NULL)
     ORDER BY s.created_at DESC, s.id DESC LIMIT $3 OFFSET $4";
 
 impl Sanction {
@@ -99,32 +114,45 @@ pub(super) async fn change(
     oteryn_db::mutation_budget(&mut tx).await?;
     // Use the same account, sanction, workflow lock order as staff enforcement.
     require_account(&mut tx, owner).await?;
-    let (sanction_version, acknowledged_at): (i64, Option<OffsetDateTime>) = sqlx::query_as(
+    let legacy: Option<(i64, Option<OffsetDateTime>)> = sqlx::query_as(
         "SELECT lock_version, acknowledged_at FROM sanctions
          WHERE id = $1 AND account_id = $2 AND status <> 'pending' FOR UPDATE",
     )
     .bind(id)
     .bind(owner)
     .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(Error::NotFound)?;
-
-    // Older decisions can exist without an appeal row. Initialize on the first write.
-    sqlx::query(
-        "INSERT INTO support_appeal_workflows (sanction_id, owner_id, acknowledged_at)
-         VALUES ($1, $2, $3) ON CONFLICT (sanction_id) DO NOTHING",
-    )
-    .bind(id)
-    .bind(owner)
-    .bind(acknowledged_at)
-    .execute(&mut *tx)
     .await?;
+    let (sanction_version, acknowledged_at, typed) = if let Some((version, at)) = legacy {
+        // Older legacy decisions can exist without an appeal row.
+        sqlx::query(
+            "INSERT INTO support_appeal_workflows (sanction_id, owner_id, acknowledged_at)
+             VALUES ($1, $2, $3) ON CONFLICT (sanction_id) DO NOTHING",
+        )
+        .bind(id)
+        .bind(owner)
+        .bind(at)
+        .execute(&mut *tx)
+        .await?;
+        (version, at, false)
+    } else {
+        let revision = sqlx::query_scalar(
+            "SELECT revision FROM support_enforcement_decisions
+             WHERE id = $1 AND account_id = $2 FOR UPDATE",
+        )
+        .bind(id)
+        .bind(owner)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::NotFound)?;
+        (revision, None, true)
+    };
     let (workflow_version, workflow_acknowledged): (i64, bool) = sqlx::query_as(
         "SELECT version, acknowledged FROM support_appeal_workflows
-         WHERE sanction_id = $1 AND owner_id = $2 FOR UPDATE",
+         WHERE sanction_id = $1 AND owner_id = $2 AND typed_enforcement = $3 FOR UPDATE",
     )
     .bind(id)
     .bind(owner)
+    .bind(typed)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(Error::NotFound)?;

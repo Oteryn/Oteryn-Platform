@@ -2243,6 +2243,24 @@ async fn configured_enforcement_alarm_reads_publication_and_current_results() ->
         *alarms.0.lock().map_err(|_| "alarm capture lock poisoned")?,
         [overdue.to_string()]
     );
+    // A fresh worker and an already queued legacy kind share the durable result.
+    let restored_registry = configured(db.pool.clone()).await?;
+    for registry in [&registry, &restored_registry] {
+        for kind in [KIND, "support.enforcement.result-overdue"] {
+            registry.handlers.get(kind).ok_or("missing overdue handler")?
+                .run(&Job { id: Uuid::now_v7(), kind: kind.into(), payload: "{}".into(), attempts: 1 })
+                .await?;
+        }
+    }
+    assert_eq!(
+        *alarms.0.lock().map_err(|_| "alarm capture lock poisoned")?,
+        [overdue.to_string()]
+    );
+    assert_eq!(
+        query_scalar::<_, i64>("SELECT count(*) FROM audit_log WHERE action=$1 AND target=$2")
+            .bind(ALARM).bind(overdue.to_string()).fetch_one(&db.pool).await?,
+        1
+    );
     assert_eq!(journal().await?, before);
     db.close().await
 }
@@ -2714,20 +2732,19 @@ async fn configured_enforcement_maintenance_runs_due_work() -> TestResult {
     let registry = configured(db.pool.clone()).await?;
     registry.schedule(&db.pool).await?;
     let scheduled: Vec<String> = query_scalar(
-        "SELECT kind FROM outbox WHERE kind LIKE 'support.enforcement.%' ORDER BY kind",
+        r#"SELECT kind FROM outbox WHERE kind LIKE 'support.enforcement%' ORDER BY kind COLLATE "C""#,
     )
     .fetch_all(&db.pool)
     .await?;
     assert_eq!(
         scheduled,
-        [
-            "support.enforcement.expire",
-            "support.enforcement.result-overdue"
-        ]
+        ["support.enforcement-result-overdue", "support.enforcement.expire"]
     );
     db.enqueue("support.enforcement.expire", "parallel-expiry", 1)
         .await?;
-    query("DELETE FROM outbox WHERE kind NOT LIKE 'support.enforcement.%'")
+    db.enqueue("support.enforcement.result-overdue", "retained-alarm", 1)
+        .await?;
+    query("DELETE FROM outbox WHERE kind NOT LIKE 'support.enforcement%'")
         .execute(&db.pool)
         .await?;
 
@@ -2758,8 +2775,8 @@ async fn configured_enforcement_maintenance_runs_due_work() -> TestResult {
     alarm.run(&alarm_job).with_subscriber(subscriber).await?;
     assert_eq!(overdue.load(Ordering::SeqCst), 1);
 
-    assert_eq!(registry.batch(&db.pool).await?, 3);
-    assert_eq!(outbox::counts(&db.pool).await?.done, 3);
+    assert_eq!(registry.batch(&db.pool).await?, 4);
+    assert_eq!(outbox::counts(&db.pool).await?.done, 4);
     let expired: Vec<(Uuid, i64, Vec<u8>)> = outbox::query_as("SELECT sanction_stream_id,decision_revision,command FROM support_enforcement_commands WHERE intent='EXPIRE'")
         .fetch_all(&db.pool).await?;
     assert_eq!(expired.len(), 1);
