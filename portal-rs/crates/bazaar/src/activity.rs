@@ -87,7 +87,11 @@ impl Page {
     }
 
     fn text(&self, key: &str) -> String {
-        oteryn_ui::text(&self.lang, &format!("bazaar-activity-{key}"))
+        match key {
+            "payment-awaiting" | "payment-expired" | "payment-annulled" | "funding-failed"
+            | "funding-reversal" => crate::game::runtime::browser_text(&self.lang, key),
+            _ => oteryn_ui::text(&self.lang, &format!("bazaar-activity-{key}")),
+        }
     }
 }
 

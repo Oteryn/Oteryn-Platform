@@ -346,11 +346,12 @@ async fn page<A: Authority>(
         .overview(session.as_ref().map(|s| s.account_id))
         .await;
     if state.sample
+        && matches!(&overview, Ok(_) | Err(Error::MissingGameData))
         && let Ok(samples) = read_samples(&state.league.pool, now).await
     {
         match &mut overview {
             Ok(overview) => overview.decisions.extend(samples),
-            Err(_) => {
+            Err(Error::MissingGameData) if !samples.is_empty() => {
                 overview = Ok(Overview {
                     decisions: samples,
                     active: Vec::new(),
@@ -360,6 +361,7 @@ async fn page<A: Authority>(
                     generation: 0,
                 });
             }
+            Err(_) => {}
         }
     }
     match overview {
@@ -369,6 +371,11 @@ async fn page<A: Authority>(
                 page.title = text(&lang, "title");
             }
             page.response(StatusCode::OK)
+        }
+        Err(Error::MissingGameData) => {
+            let mut page = Page::new(&lang, None, None);
+            page.title = text(&lang, "title");
+            oteryn_ui::missing_game_data(page.response(StatusCode::SERVICE_UNAVAILABLE))
         }
         Err(_) => Page::new(&lang, None, None).response(StatusCode::SERVICE_UNAVAILABLE),
     }

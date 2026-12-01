@@ -782,6 +782,44 @@ fn enforcement_on(restore_notice: bool) -> Values {
     values
 }
 
+#[test]
+fn staff_enforcement_profiles_survive_qualified_restore_notices() -> TestResult {
+    for env in ["testing", "preprod"] {
+        for restore in [true, false] {
+            let mut values = enforcement_on(restore);
+            values.insert("OTERYN_ENV".into(), env.into());
+            assert!(
+                Configuration::new(values)?.enforcement_browser_available(),
+                "{env}, restore={restore}"
+            );
+        }
+    }
+
+    for (key, value) in [
+        ("OTERYN_ENV", "production"),
+        ("PORTAL_GAME_ENFORCEMENT_ENABLED", "false"),
+        (
+            "PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY",
+            "invalid authority",
+        ),
+        (RESTORE_IDENTITY, ENFORCEMENT_RESULTS),
+    ] {
+        let mut values = enforcement_on(true);
+        values.insert(key.into(), value.into());
+        assert!(
+            !Configuration::new(values)?.enforcement_browser_available(),
+            "{key}"
+        );
+    }
+    let mut values = enforcement_on(true);
+    values.remove(RESTORE_IDENTITY);
+    assert!(
+        !Configuration::new(values)?.enforcement_browser_available(),
+        "missing restore identity"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn enforcement_routes_bind_their_two_identities_behind_their_flag() -> TestResult {
     let app = app_without_lcfa(&enforcement_on(false)).await?;

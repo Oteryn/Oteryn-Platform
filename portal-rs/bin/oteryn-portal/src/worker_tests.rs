@@ -188,6 +188,31 @@ async fn retry_then_dead_and_unknown_kind() -> TestResult {
 }
 
 #[tokio::test]
+async fn rollback_worker_preserves_new_producer_jobs_without_claiming_them() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let invite = db.enqueue("email.staff-invite", "from-new-producer", 5).await?;
+    let unknown = db.enqueue("unknown.rollback-test", "unrelated", 5).await?;
+    assert_eq!(Registry::default().batch(&db.pool).await?, 1);
+    let state = |id| {
+        outbox::query_as::<_, (String, i32, Option<String>)>(
+            "SELECT state,attempts,last_error FROM outbox WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
+    };
+    assert_eq!(state(invite).await?, ("pending".into(), 0, None));
+    assert_eq!(
+        state(unknown).await?,
+        (
+            "dead".into(),
+            1,
+            Some("unknown job kind: unknown.rollback-test".into())
+        )
+    );
+    db.close().await
+}
+
+#[tokio::test]
 async fn lease_expiry_fences_old_owner_and_exhausts_final_attempt() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());
@@ -2110,7 +2135,8 @@ async fn configured_enforcement_alarm_reads_publication_and_current_results() ->
     };
     use tracing_subscriber::{Layer, layer::SubscriberExt};
 
-    const KIND: &str = "support.enforcement-result-overdue";
+    const KIND: &str = "support.enforcement.result-overdue";
+    const LEGACY_KIND: &str = "support.enforcement-result-overdue";
     const ALARM: &str = "support.enforcement_result_overdue";
     const FLAG: &str = "PORTAL_GAME_ENFORCEMENT_ENABLED";
     const CHILD: &str = "PORTAL_TEST_ENFORCEMENT_ALARM_CHILD";
@@ -2163,31 +2189,43 @@ async fn configured_enforcement_alarm_reads_publication_and_current_results() ->
     let db = Database::new().await?.ok_or("PostgreSQL is required")?;
     let mut registry = configured(db.pool.clone()).await?;
     if mode.as_deref() == Some("off") {
-        assert!(!registry.schedules.contains_key(KIND));
-        assert!(!registry.handlers.contains_key(KIND));
-        assert!(registry.disabled.iter().any(|kind| kind == KIND));
+        for kind in [KIND, LEGACY_KIND] {
+            assert!(!registry.schedules.contains_key(kind));
+            assert!(!registry.handlers.contains_key(kind));
+            assert!(registry.disabled.iter().any(|disabled| disabled == kind));
+        }
         return db.close().await;
     }
     assert!(
         registry.schedules.contains_key(KIND),
         "enforcement alarm must be scheduled"
     );
+    assert!(!registry.schedules.contains_key(LEGACY_KIND));
+    assert!(registry.handlers.contains_key(LEGACY_KIND));
     registry.schedules.retain(|kind, _| kind == KIND);
     let alarms = Alarms::default();
     tracing::subscriber::set_global_default(tracing_subscriber::registry().with(alarms.clone()))?;
 
     let overdue = Uuid::now_v7();
-    for (position, operation_id, age, result) in [
-        (1i64, overdue, 300, None),
-        (2, Uuid::now_v7(), 240, None),
-        (3, Uuid::now_v7(), 300, Some(("APPLIED", "OK"))),
+    let older_due: Vec<_> = (1..=64).map(|_| Uuid::now_v7()).collect();
+    let mut expected: Vec<_> = older_due.iter().chain([&overdue]).map(Uuid::to_string).collect();
+    expected.sort();
+    // Neither a page of settled history nor the former 64-row cursor limit
+    // should delay an alarm when all due candidates fit in one batch.
+    let settled_history =
+        (1i64..=1024).map(|position| (position, Uuid::now_v7(), 900, Some(("APPLIED", "OK"))));
+    let older_due = (1025..=1088).zip(older_due).map(|(position, id)| (position, id, 600, None));
+    for (position, operation_id, age, result) in settled_history.chain(older_due).chain([
+        (1089, overdue, 300, None),
+        (1090, Uuid::now_v7(), 240, None),
+        (1091, Uuid::now_v7(), 300, Some(("APPLIED", "OK"))),
         (
-            4,
+            1092,
             Uuid::now_v7(),
             300,
             Some(("ACCEPTED_PENDING", "PENDING_RUNTIME")),
         ),
-    ] {
+    ]) {
         let command = Command {
             operation_id,
             sanction_stream_id: Uuid::now_v7(),
@@ -2257,10 +2295,31 @@ async fn configured_enforcement_alarm_reads_publication_and_current_results() ->
             .fetch_one(&db.pool)
             .await?;
     assert_eq!(state, "done");
-    assert_eq!(
-        *alarms.0.lock().map_err(|_| "alarm capture lock poisoned")?,
-        [overdue.to_string()]
-    );
+    let logged = || -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let mut operations = alarms.0.lock().map_err(|_| "alarm capture lock poisoned")?.clone();
+        operations.sort();
+        Ok(operations)
+    };
+    assert_eq!(logged()?, expected);
+    assert_eq!(journal().await?, before);
+
+    // A queued legacy invocation after a worker restart shares the same
+    // durable claim and cannot raise the alarm again.
+    let restarted = configured(db.pool.clone()).await?;
+    let legacy = db.enqueue(LEGACY_KIND, "queued-legacy-alarm", 1).await?;
+    assert_eq!(restarted.batch(&db.pool).await?, 1);
+    let state: String = query_scalar("SELECT state FROM outbox WHERE id = $1")
+        .bind(legacy)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(state, "done");
+    let mut targets: Vec<String> = query_scalar("SELECT target FROM audit_log WHERE action = $1")
+        .bind(ALARM)
+        .fetch_all(&db.pool)
+        .await?;
+    targets.sort();
+    assert_eq!(targets, expected);
+    assert_eq!(logged()?, expected);
     assert_eq!(journal().await?, before);
     db.close().await
 }

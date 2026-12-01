@@ -105,6 +105,57 @@ macro_rules! awaiting_approval {
     ) };
 }
 
+/// Recover mail discarded before the rollback worker knew this kind. Delivery
+/// still decides whether the issuer and approval are current when it is claimed.
+pub async fn recover_rollback_mail(pool: &PgPool, key: &DeliveryKey) -> Result<u64, sqlx::Error> {
+    let mut recovered = 0;
+    let mut after = None;
+    let unknown_kind = format!("unknown job kind: {MAIL_KIND}");
+    loop {
+        let mut tx = pool.begin().await?;
+        let jobs: Vec<(Uuid, String, Vec<u8>)> = sqlx::query_as(concat!(
+            "SELECT o.id,o.payload::text,i.token_hash
+             FROM staff_invites i JOIN outbox o ON o.idempotency_key=i.id::text
+             WHERE o.kind=$1 AND o.state='dead' AND o.last_error=$2
+               AND o.mail_cancelled_at IS NULL AND o.payload->>'invite'=i.id::text
+               AND ($3::uuid IS NULL OR o.id>$3) AND ",
+            pending_invite!(),
+            " ORDER BY o.id LIMIT 64 FOR UPDATE OF o,i SKIP LOCKED"
+        ))
+        .bind(MAIL_KIND)
+        .bind(&unknown_kind)
+        .bind(after)
+        .fetch_all(&mut *tx)
+        .await?;
+        let Some(&(last, _, _)) = jobs.last() else {
+            tx.commit().await?;
+            return Ok(recovered);
+        };
+        after = Some(last);
+        let valid: Vec<Uuid> = jobs
+            .into_iter()
+            .filter_map(|(id, payload, expected)| {
+                let job: Delivery = serde_json::from_str(&payload).ok()?;
+                let token = key.open(&job.ciphertext)?;
+                (token_hash(&token) == expected).then_some(id)
+            })
+            .collect();
+        // Both rows are locked. Check expiry again and retain the attempt
+        // counter as a fence against acknowledgements from older claims.
+        recovered += sqlx::query(concat!(
+            "UPDATE outbox o SET state='pending',run_after=clock_timestamp(),
+                 last_error=NULL,updated_at=clock_timestamp()
+             FROM staff_invites i WHERE o.id=ANY($1) AND o.idempotency_key=i.id::text AND ",
+            pending_invite!()
+        ))
+        .bind(&valid)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+    }
+}
+
 /// Decide from current delegation authority and the exact delivery credential.
 /// A live invite that needs approval or a currently eligible issuer keeps its
 /// encrypted outbox job.

@@ -97,6 +97,42 @@ fn qualified_environment(environment: Environment) -> bool {
     matches!(environment, Environment::Testing | Environment::Preprod)
 }
 
+fn qualified_configured_environment(values: &Values) -> bool {
+    values
+        .get("OTERYN_ENV")
+        .and_then(|value| Environment::parse(value).ok())
+        .is_some_and(qualified_environment)
+}
+
+fn restore_settings(values: &Values, enabled: bool, qualified: bool) -> restore::Settings {
+    restore::Settings {
+        enabled,
+        source_authority: values
+            .get("PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY")
+            .cloned()
+            .unwrap_or_default(),
+        // Reopened intents are answerable only where the command routes may run.
+        exchange_available: qualified,
+        ..restore::Settings::default()
+    }
+}
+
+fn enforcement_exchange_configured(settings: enforcement::Settings, bindings: &[Binding]) -> bool {
+    settings.reader_enabled
+        && settings.results_enabled
+        && [enforcement::READER_GROUP, enforcement::RESULTS_GROUP]
+            .into_iter()
+            .all(|group| bindings.iter().any(|binding| binding.group == group))
+}
+
+fn restore_notice_qualified(settings: &restore::Settings, bindings: &[Binding]) -> bool {
+    settings.available()
+        && settings.exchange_available
+        && bindings
+            .iter()
+            .any(|binding| binding.group == restore::GROUP)
+}
+
 fn character_command_settings(
     values: &Values,
     qualified: bool,
@@ -168,11 +204,7 @@ impl Configuration {
                 })
                 .collect(),
         )?;
-        let qualified = config
-            .values
-            .get("OTERYN_ENV")
-            .and_then(|value| Environment::parse(value).ok())
-            .is_some_and(qualified_environment);
+        let qualified = qualified_configured_environment(&config.values);
         let mut exchange = character_command_settings(&config.values, qualified, &config.registry);
         exchange.enabled &= crate::internal_tls::Config::from_env().is_ok_and(|tls| tls.is_some());
         create_web::Settings::configure_exchange(exchange);
@@ -352,14 +384,7 @@ impl Routes {
             command_settings.source_authority.clone(),
         );
         let restore_enabled = on("PORTAL_GAME_RESTORE_NOTICE_ENABLED");
-        let restore_settings = restore::Settings {
-            enabled: valid && restore_enabled,
-            source_authority: get("PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY")
-                .unwrap_or_default(),
-            // Reopened intents are answerable only where the command routes may run.
-            exchange_available: qualified,
-            ..restore::Settings::default()
-        };
+        let restore_settings = restore_settings(values, valid && restore_enabled, qualified);
         let mut enforcement_settings = enforcement::Settings::from_lookup(get);
         enforcement_settings.reader_enabled &= valid;
         enforcement_settings.results_enabled &= valid;
@@ -372,17 +397,8 @@ impl Routes {
                     .any(|binding| binding.group == enforcement::RESULTS_GROUP)
         });
         let enforcement_exchange = enforcement_participant.map(|participant| {
-            let available = restore_settings.available()
-                && qualified
-                && enforcement_settings.reader_enabled
-                && enforcement_settings.results_enabled
-                && [
-                    restore::GROUP,
-                    enforcement::READER_GROUP,
-                    enforcement::RESULTS_GROUP,
-                ]
-                .iter()
-                .all(|group| bindings.iter().any(|binding| binding.group == *group));
+            let available = enforcement_exchange_configured(enforcement_settings, &bindings)
+                && restore_notice_qualified(&restore_settings, &bindings);
             restore::EnforcementExchange {
                 participant,
                 available,
@@ -1065,18 +1081,24 @@ impl Configuration {
     }
 
     pub fn enforcement_browser_available(&self) -> bool {
+        let Ok(bindings) = &self.registry else {
+            return false;
+        };
         let settings = enforcement::Settings::from_lookup(|key| self.values.get(key).cloned());
-        settings.reader_enabled
-            && settings.results_enabled
-            && self
-                .values
-                .get("PORTAL_GAME_RESTORE_NOTICE_ENABLED")
-                .map(String::as_str)
-                != Some("true")
-            && self.registry.as_ref().is_ok_and(|bindings| {
-                [enforcement::READER_GROUP, enforcement::RESULTS_GROUP]
-                    .into_iter()
-                    .all(|group| bindings.iter().any(|binding| binding.group == group))
-            })
+        let restore_enabled = self
+            .values
+            .get("PORTAL_GAME_RESTORE_NOTICE_ENABLED")
+            .map(String::as_str)
+            == Some("true");
+        enforcement_exchange_configured(settings, bindings)
+            && (!restore_enabled
+                || restore_notice_qualified(
+                    &restore_settings(
+                        &self.values,
+                        true,
+                        qualified_configured_environment(&self.values),
+                    ),
+                    bindings,
+                ))
     }
 }

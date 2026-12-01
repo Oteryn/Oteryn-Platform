@@ -97,6 +97,8 @@ payment-deadline = Payment deadline (UTC)
 payment-confirm = Pay from Wallet
 payment-awaiting = Awaiting payment
 payment-annulled = Annulled for nonpayment
+funding-failed = Auction funding failed
+funding-reversal = Auction funding reversal recorded
 
 coins-pending-maturity = This auction requires mature coins. Wait for your coins to become transferable or use coins that are already transferable.
 payment-reserve-applied = Bid reserve applied
