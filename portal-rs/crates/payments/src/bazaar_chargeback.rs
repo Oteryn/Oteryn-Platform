@@ -491,10 +491,8 @@ impl CoinPurchases {
             .min(remaining)
         };
         let before_credit = qualified && order.receipt_id.is_none();
-        let not_credited: i64 = if qualified && order.receipt_id.is_some() {
-            sqlx::query_scalar(
-                "SELECT $2 - COALESCE((SELECT credited FROM wallet_purchase_lots WHERE purchase_id=$1),$2)"
-            ).bind(order.id).bind(order.coins).fetch_one(&mut **tx).await?
+        let not_credited = if qualified && !before_credit {
+            withheld_lot_coins(tx, &order).await?
         } else {
             0
         };
@@ -861,13 +859,7 @@ async fn reinstate_dispute(
             .prior_capture_refunded_minor
             .saturating_add(voluntary_minor),
     );
-    let withheld: i64 = sqlx::query_scalar(
-        "SELECT COALESCE((SELECT $2-credited FROM wallet_purchase_lots WHERE purchase_id=$1),0)",
-    )
-    .bind(order.id)
-    .bind(order.coins)
-    .fetch_one(&mut *tx)
-    .await?;
+    let withheld = withheld_lot_coins(tx, order).await?;
     let covered = covered_principal(
         order.minor_units,
         refunded,
@@ -897,6 +889,10 @@ async fn reinstate_dispute(
         .saturating_sub(surviving.saturating_sub(withheld).max(0))
         .max(0)
         .min(dispute_reversed);
+    // Any posted recovery that stays in place already covers part of the
+    // surviving loss. Release only the withheld coins still in excess of it.
+    let posted_remaining = totals.reversed_coins - restore;
+    let released = (withheld - (surviving - posted_remaining).max(0)).max(0);
     let key = oteryn_core::new_id();
     let inserted = sqlx::query(
         "INSERT INTO stripe_dispute_reinstatements(id,order_id,dispute_id,event_id,coins)
@@ -906,7 +902,7 @@ async fn reinstate_dispute(
     .bind(order.id)
     .bind(dispute)
     .bind(&event.event_id)
-    .bind(restore)
+    .bind(restore + released)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -1008,6 +1004,9 @@ async fn reinstate_dispute(
     if remaining != 0 {
         return Err(Error::InvalidInput);
     }
+    if released > 0 {
+        release_withheld_coins(tx, order, key, released).await?;
+    }
 
     let target = (order.intent_state == "chargeback").then_some(if refunded >= order.minor_units {
         OrderState::Refunded
@@ -1062,10 +1061,63 @@ async fn reinstate_dispute(
         &order.id.to_string(),
         key,
         Value::Null,
-        json!({"event_id":event.event_id,"dispute":dispute,"coins":restore}),
+        json!({"event_id":event.event_id,"dispute":dispute,"coins":restore + released,"withheld_coins":released}),
     )
     .await?;
     Ok(Some(Outcome::Applied))
+}
+
+async fn withheld_lot_coins(db: &mut PgConnection, order: &ReversalOrder) -> Result<i64, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT COALESCE((SELECT $2-credited-reinstated
+                          FROM wallet_purchase_lots WHERE purchase_id=$1),0)",
+    )
+    .bind(order.id)
+    .bind(order.coins)
+    .fetch_one(db)
+    .await?)
+}
+
+async fn release_withheld_coins(
+    db: &mut PgConnection,
+    order: &ReversalOrder,
+    reinstatement: Uuid,
+    coins: i64,
+) -> Result<(), Error> {
+    // The payer's Wallet lock holds the debt fixed until the credit settles
+    // it. Attribute the net coins to the lot before Wallet snapshots maturity.
+    let debt = oteryn_wallet::outstanding_debt(db, order.payer)
+        .await
+        .map_err(wallet_error)?;
+    let updated = sqlx::query(
+        "UPDATE wallet_purchase_lots
+         SET reinstated=reinstated+$3,remaining=remaining+$4
+         WHERE purchase_id=$1 AND account_id=$2 AND credited+reinstated+$3<=$5",
+    )
+    .bind(order.id)
+    .bind(order.payer)
+    .bind(coins)
+    .bind(coins - debt.min(coins))
+    .bind(order.coins)
+    .execute(&mut *db)
+    .await?
+    .rows_affected();
+    if updated != 1 {
+        return Err(Error::InvalidInput);
+    }
+    sqlx::query(
+        "INSERT INTO wallet_operations(id,kind,account_id,amount,reference_id,reason)
+         VALUES($1,'adjustment',$2,$3,$4,'stripe-withheld-credit-reinstatement')",
+    )
+    .bind(reinstatement)
+    .bind(order.payer)
+    .bind(coins)
+    .bind(order.id)
+    .execute(&mut *db)
+    .await?;
+    oteryn_wallet::credit_in(db, reinstatement, order.payer, coins)
+        .await
+        .map_err(wallet_error)
 }
 
 pub(crate) async fn capture_principal_in(

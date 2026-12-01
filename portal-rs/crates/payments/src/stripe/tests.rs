@@ -2912,6 +2912,151 @@ async fn postgres_early_partial_stripe_reversals_credit_only_net_principal() -> 
 }
 
 #[tokio::test]
+async fn postgres_reinstatement_releases_withheld_coins_to_original_purchase() -> TestResult {
+    for surviving_refund in [false, true] {
+        let (h, provider) =
+            Harness::qualified_at(Arc::new(QualifiedRemote::default()), Some(20261206103040))
+                .await?;
+        let order = h.new_order().await?;
+        h.start(&order).await?;
+        bind_qualified_order(&h, &order, true).await?;
+        let now = webhook::now()?;
+        let mut loss = partial_reversal(&order, "withheld_loss", true, now - 10, true);
+        loss["data"]["object"]["balance_transactions"] = json!([{
+            "id": "txn_withheld_loss", "currency": "pln", "reporting_category": "dispute",
+            "amount": -125
+        }]);
+        h.deliver(&loss, StatusCode::ACCEPTED).await?;
+        h.deliver(
+            &charge_capture(&order, "withheld_capture", now - 11, authenticated_card()),
+            StatusCode::OK,
+        )
+        .await?;
+        h.run_recovery(&provider).await?;
+        h.coins.reconcile(h.payer, order.request_id).await?;
+        h.assert_state(&order, OrderState::Paid, 75).await?;
+        let initial_lot: (Uuid, i64, i64, time::OffsetDateTime) = sqlx::query_as(
+            "SELECT credit_operation_id,credited,remaining,matures_at
+             FROM wallet_purchase_lots WHERE purchase_id=$1",
+        )
+        .bind(order.order_id)
+        .fetch_one(&h.pool)
+        .await?;
+        assert_eq!((initial_lot.1, initial_lot.2), (75, 75));
+        let lost: (i64, i64) = sqlx::query_as(
+            "SELECT coins,debited FROM coin_capture_reversals WHERE order_id=$1 AND phase='lost'",
+        )
+        .bind(order.order_id)
+        .fetch_one(&h.pool)
+        .await?;
+        assert_eq!(lost, (0, 0));
+
+        oteryn_db::migrate(&h.pool).await?;
+        if surviving_refund {
+            h.deliver(
+                &partial_reversal(&order, "surviving_refund", false, now - 9, true),
+                StatusCode::OK,
+            )
+            .await?;
+        }
+        let before_win = if surviving_refund { 50 } else { 75 };
+        let mut invalid = qualified_dispute(&order, "mismatched_reinstatement", "won", now - 8);
+        invalid["data"]["object"]["amount"] = json!(126);
+        h.deliver(&invalid, StatusCode::UNPROCESSABLE_ENTITY)
+            .await?;
+        assert_eq!(
+            h.journal_status("evt_mismatched_reinstatement").await?,
+            "rejected"
+        );
+        h.assert_state(&order, OrderState::Paid, before_win).await?;
+
+        let mut win = qualified_dispute(&order, "withheld_reinstated", "won", now - 7);
+        win["type"] = json!("charge.dispute.funds_reinstated");
+        win["data"]["object"]["amount"] = json!(125);
+        h.deliver(&win, StatusCode::ACCEPTED).await?;
+        if !surviving_refund {
+            // A failure after the Wallet write must leave the event retryable
+            // and roll back the lot, the credit and the reinstatement journal.
+            sqlx::raw_sql(
+                "CREATE FUNCTION fail_reinstatement_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN RAISE EXCEPTION 'reinstatement audit unavailable'; END $$;
+                 CREATE TRIGGER fail_reinstatement_audit BEFORE INSERT ON audit_log FOR EACH ROW
+                 WHEN (NEW.action = 'coin_purchase.dispute_reinstated')
+                 EXECUTE FUNCTION fail_reinstatement_audit();",
+            )
+            .execute(&h.pool)
+            .await?;
+            assert!(h.run_recovery(&provider).await.is_err());
+            assert_eq!(
+                h.journal_status("evt_withheld_reinstated").await?,
+                "pending"
+            );
+            h.assert_state(&order, OrderState::Paid, before_win).await?;
+            sqlx::raw_sql(
+                "DROP TRIGGER fail_reinstatement_audit ON audit_log;
+                 UPDATE stripe_verified_events SET retry_at=now()
+                 WHERE event_id='evt_withheld_reinstated';",
+            )
+            .execute(&h.pool)
+            .await?;
+        }
+        h.run_recovery(&provider).await?;
+        assert_eq!(
+            h.journal_status("evt_withheld_reinstated").await?,
+            "applied"
+        );
+        let restored = before_win + 25;
+        h.assert_state(&order, OrderState::Paid, restored).await?;
+        assert_eq!(h.deliver(&win, StatusCode::OK).await?["replay"], true);
+        win["id"] = json!("evt_repeated_reinstatement");
+        h.deliver(&win, StatusCode::ACCEPTED).await?;
+        h.run_recovery(&provider).await?;
+        assert_eq!(
+            h.journal_status("evt_repeated_reinstatement").await?,
+            "ignored"
+        );
+        h.assert_state(&order, OrderState::Paid, restored).await?;
+        let final_lot: (Uuid, i64, i64, time::OffsetDateTime) = sqlx::query_as(
+            "SELECT credit_operation_id,credited,remaining,matures_at
+             FROM wallet_purchase_lots WHERE purchase_id=$1",
+        )
+        .bind(order.order_id)
+        .fetch_one(&h.pool)
+        .await?;
+        assert_eq!(final_lot, (initial_lot.0, 75, restored, initial_lot.3));
+        assert_eq!(h.coins.balance(h.payer).await?.transferable_coins, 0);
+        let (operation, coins): (Uuid, i64) =
+            sqlx::query_as("SELECT id,coins FROM stripe_dispute_reinstatements WHERE order_id=$1")
+                .bind(order.order_id)
+                .fetch_one(&h.pool)
+                .await?;
+        assert_eq!(coins, 25);
+        let mut tx = h.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *tx)
+            .await?;
+        let receipt = oteryn_wallet::purchase_maturity_receipt_in(&mut tx, operation, h.payer)
+            .await?
+            .ok_or("missing reinstatement maturity receipt")?;
+        assert_eq!((receipt.available, receipt.pending), (restored, restored));
+        let panel = oteryn_wallet::admin_view::read_in(&mut tx, h.payer, None)
+            .await?
+            .ok_or("missing wallet panel projection")?;
+        assert_eq!(panel.lots.len(), 1);
+        assert_eq!(panel.lots[0].purchase_id, order.order_id);
+        assert_eq!(panel.lots[0].remaining, restored);
+        tx.commit().await?;
+
+        let mut refund = partial_reversal(&order, "full_refund_after_win", false, now - 5, true);
+        refund["data"]["object"]["amount_refunded"] = json!(499);
+        h.deliver(&refund, StatusCode::OK).await?;
+        h.assert_state(&order, OrderState::Refunded, 0).await?;
+        h.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn postgres_signed_pending_loss_blocks_premium_time_and_own_use_reservation() -> TestResult {
     use oteryn_store::{
         catalog, purchase,

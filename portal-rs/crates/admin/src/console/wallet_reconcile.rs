@@ -209,7 +209,17 @@ WITH accounts AS MATERIALIZED (
             ELSE least(sale.net, greatest(0, debt.paid - (
                 SELECT coalesce(sum(previous.net), 0) FROM wallet_bazaar_sale_allocations previous
                 WHERE previous.sale_id = sale.sale_id AND previous.position < sale.position
-            ))) END AS credited
+            ))) END + COALESCE((
+                SELECT sum(w.amount - COALESCE((
+                    SELECT sum(d.amount) FROM wallet_operations d
+                    WHERE d.kind = 'debt_settlement' AND d.account_id = l.account_id
+                      AND d.reference_id = w.id
+                ), 0))
+                FROM stripe_dispute_reinstatements r
+                JOIN wallet_operations w ON w.id = r.id AND w.account_id = l.account_id
+                     AND w.reason = 'stripe-withheld-credit-reinstatement'
+                WHERE r.order_id = l.purchase_id
+            ), 0) AS credited
         FROM (
             SELECT coalesce(sum(d.amount), 0) AS paid FROM wallet_operations d
             WHERE d.kind = 'debt_settlement' AND d.account_id = l.account_id
