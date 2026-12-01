@@ -121,10 +121,11 @@ async fn revisions(
     State(pool): State<PgPool>,
     Extension(chrome): Extension<Chrome>,
     Extension(session): Extension<BrowserSession>,
+    Extension(actor): Extension<CheckContext>,
     Query(query): Query<Language>,
 ) -> Response {
     let chrome = localized(chrome, query.lang.as_deref());
-    match revision_page(&pool, &session, chrome.clone()).await {
+    match revision_page(&pool, &session, actor.account, chrome.clone()).await {
         Ok(page) => render(&page),
         Err(error) => error.response(&chrome),
     }
@@ -133,6 +134,7 @@ async fn revisions(
 async fn revision_page(
     pool: &PgPool,
     session: &BrowserSession,
+    approver: Uuid,
     chrome: Chrome,
 ) -> Result<Page, Error> {
     let csrf = session.csrf_token().await.map_err(|_| Error::Unavailable)?;
@@ -145,11 +147,13 @@ async fn revision_page(
     let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
         r#"SELECT catalog_revision,canonical_bytes FROM store_price_list_imports
            WHERE catalog_revision IS DISTINCT FROM $1
+             AND imported_by <> $2
              AND position(convert_to('"schema":"OTERYN_STORE_RUNTIME_CATALOGUE/v1"','UTF8')
                           IN canonical_bytes)>0
            ORDER BY created_at DESC,catalog_revision LIMIT 10"#,
     )
     .bind(&current)
+    .bind(approver)
     .fetch_all(pool)
     .await?;
     let before = if let Some(revision) = &current {
@@ -348,13 +352,19 @@ async fn activate(
             if generation != latest {
                 return Err(Error::Conflict);
             }
-            if prior.as_deref() == Some(&revision) {
-                return Ok(None);
-            }
-            let bytes: Vec<u8> = sqlx::query_scalar(DOCUMENT)
-                .bind(&revision).fetch_optional(&mut *conn).await?.ok_or(Error::Invalid)?;
+            // The immutable import binds these exact Game catalogue bytes to their importer.
+            let (bytes, imported_by): (Vec<u8>, Uuid) = sqlx::query_as(
+                "SELECT canonical_bytes, imported_by FROM store_price_list_imports WHERE catalog_revision=$1",
+            )
+            .bind(&revision).fetch_optional(&mut *conn).await?.ok_or(Error::Invalid)?;
             if !Catalog::verified_game_import(&bytes, &revision) {
                 return Err(Error::Invalid);
+            }
+            if imported_by == actor.account {
+                return Err(Error::Forbidden);
+            }
+            if prior.as_deref() == Some(&revision) {
+                return Ok(None);
             }
             let activation = Uuid::now_v7();
             sqlx::query("INSERT INTO store_catalog_activations (previous_revision,catalog_revision,actor_id,activation_id) VALUES ($1,$2,$3,$4)")
@@ -389,3 +399,6 @@ fn finish(result: Result<(), Error>, chrome: &Chrome, route: &str) -> Response {
         Err(error) => error.response(chrome),
     }
 }
+
+#[cfg(test)]
+mod tests;
