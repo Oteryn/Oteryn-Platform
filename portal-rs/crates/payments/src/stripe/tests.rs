@@ -2938,7 +2938,16 @@ async fn postgres_stripe_exhausted_undispatched_refund_settles_original_booking(
 
 #[tokio::test]
 async fn postgres_stripe_dead_refund_retries_after_merchant_timeout() -> TestResult {
-    use oteryn_db::outbox::Cleanup;
+    assert_dead_refund_retries_after_merchant_timeout(false).await
+}
+
+#[tokio::test]
+async fn postgres_stripe_dead_refund_retries_legacy_recovery_after_upgrade() -> TestResult {
+    assert_dead_refund_retries_after_merchant_timeout(true).await
+}
+
+async fn assert_dead_refund_retries_after_merchant_timeout(legacy_attempt: bool) -> TestResult {
+    use oteryn_db::outbox::{self, Cleanup};
 
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let remote = Arc::new(QualifiedRemote {
@@ -3011,13 +3020,17 @@ async fn postgres_stripe_dead_refund_retries_after_merchant_timeout() -> TestRes
         .coins
         .refund_order(h.payer, order.order_id, Uuid::now_v7(), 40)
         .await?;
-    let job = sqlx::query_scalar::<_, Uuid>(
-        "UPDATE outbox SET state='dead',attempts=max_attempts,run_after=now()
-         WHERE kind=$1 RETURNING id",
-    )
-    .bind(crate::refund_policy::JOB_KIND)
-    .fetch_one(&h.pool)
-    .await?;
+    sqlx::query("UPDATE outbox SET attempts=max_attempts-1 WHERE kind=$1")
+        .bind(crate::refund_policy::JOB_KIND)
+        .execute(&h.pool)
+        .await?;
+    let jobs = outbox::claim(&h.pool, 1, 60).await?;
+    let [claimed] = jobs.as_slice() else {
+        return Err("expected one claimed refund".into());
+    };
+    let job = claimed.id;
+    assert!(outbox::finish(&h.pool, claimed, Some("worker failed"), false).await?);
+    assert!(outbox::claim(&h.pool, 1, 60).await?.is_empty());
     let worker = |provider: StripeProvider, enabled: bool| {
         crate::refund_policy::Dispatch::for_checkout(
             h.pool.clone(),
@@ -3032,11 +3045,41 @@ async fn postgres_stripe_dead_refund_retries_after_merchant_timeout() -> TestRes
             .execute(&h.pool)
             .await
     };
+    due().await?;
     remote.merchant_check_timeout.store(true, Ordering::SeqCst);
-    assert_eq!(
-        worker(provider.clone(), true).clean().await,
-        Err(Error::Unavailable.to_string())
-    );
+    if legacy_attempt {
+        // f22559f5 wrote this marker after claiming the dead job, before
+        // checking the merchant and sending the refund to Stripe.
+        sqlx::query(
+            "UPDATE outbox SET run_after=clock_timestamp()+interval '5 minutes' WHERE id=$1",
+        )
+        .bind(job)
+        .execute(&h.pool)
+        .await?;
+        let mut tx = h.pool.begin().await?;
+        crate::coin_store::audit_order(
+            &mut tx,
+            None,
+            "coin_purchase.refund_attempted",
+            &order.order_id.to_string(),
+            booking.request_id,
+            Value::Null,
+            json!({"tagged": true}),
+        )
+        .await?;
+        tx.commit().await?;
+        assert!(matches!(
+            provider
+                .refund_outcome(booking.intent, &booking.amount, Some(booking.request_id))
+                .await,
+            Err(Error::Unavailable)
+        ));
+    } else {
+        assert_eq!(
+            worker(provider.clone(), true).clean().await,
+            Err(Error::Unavailable.to_string())
+        );
+    }
     let waiting: bool = sqlx::query_scalar(
         "SELECT state='dead' AND run_after>clock_timestamp()
             AND EXISTS (SELECT FROM wallet_incoming_capacity WHERE id=$2)
@@ -3157,10 +3200,11 @@ async fn postgres_stripe_dead_refund_reads_back_expired_and_historical_attempts(
     use oteryn_db::outbox::Cleanup;
 
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
-    for (metadata, age_hours) in [
-        (json!({"tagged": true, "recovery_started": true}), 23),
-        (json!({"tagged": true}), 0),
-        (json!({}), 0),
+    for (metadata, age_hours, died_hours_ago) in [
+        (json!({"tagged": true, "recovery_started": true}), 23, 24),
+        (json!({"tagged": true}), 23, 24),
+        (json!({"tagged": true}), 0, 0),
+        (json!({}), 0, 0),
     ] {
         let remote = Arc::new(QualifiedRemote {
             empty_refund_list: true,
@@ -3196,9 +3240,11 @@ async fn postgres_stripe_dead_refund_reads_back_expired_and_historical_attempts(
         .execute(&h.pool)
         .await?;
         sqlx::query(
-            "UPDATE outbox SET state='dead',attempts=max_attempts,run_after=now() WHERE kind=$1",
+            "UPDATE outbox SET state='dead',attempts=max_attempts,run_after=now(),
+                     updated_at=clock_timestamp() - make_interval(hours => $2) WHERE kind=$1",
         )
         .bind(crate::refund_policy::JOB_KIND)
+        .bind(died_hours_ago)
         .execute(&h.pool)
         .await?;
 

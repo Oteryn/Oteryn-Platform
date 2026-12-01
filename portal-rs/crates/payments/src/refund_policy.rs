@@ -85,7 +85,7 @@ pub struct Dispatch {
 
 enum StripePost {
     Retry,
-    Recovery,
+    Recovery { dead_since: outbox::OffsetDateTime },
     ReadOnly,
 }
 
@@ -314,23 +314,31 @@ impl Dispatch {
         let mut tagged = true;
         let mut may_post = send && !matches!(post, StripePost::ReadOnly);
         if self.stripe.is_some() {
-            // Recovery can retry attempts it started within the original key
-            // window. Older audit rows lack that provenance. Preserve the
-            // original Stripe metadata for every retry.
+            // Legacy cleanup wrote only {"tagged":true} after the job died.
+            // Its claim changed run_after and left the death timestamp intact.
+            // Preserve the original key window and metadata on every retry.
+            let dead_since = match post {
+                StripePost::Recovery { dead_since } => Some(dead_since),
+                StripePost::Retry | StripePost::ReadOnly => None,
+            };
             let attempted: Option<(bool, bool, bool)> = sqlx::query_as(
                 "SELECT created_at > clock_timestamp() - interval '23 hours',
                         COALESCE(after->>'tagged' = 'true',false),
-                        COALESCE(after->'recovery_started' = 'true'::jsonb,false)
+                        COALESCE(
+                            after->'recovery_started' = 'true'::jsonb
+                            OR (after = '{\"tagged\":true}'::jsonb AND created_at > $2),
+                            false)
                  FROM audit_log WHERE request_id=$1 AND action='coin_purchase.refund_attempted'",
             )
             .bind(refund.request_id)
+            .bind(dead_since)
             .fetch_optional(&mut *tx)
             .await?;
             match attempted {
                 Some((within_window, recorded_tag, recovery_started)) => {
                     may_post &= within_window
                         && (matches!(post, StripePost::Retry)
-                            || (matches!(post, StripePost::Recovery) && recovery_started));
+                            || (matches!(post, StripePost::Recovery { .. }) && recovery_started));
                     tagged = recorded_tag;
                 }
                 None if may_post => {
@@ -341,7 +349,7 @@ impl Dispatch {
                         &refund.order.to_string(),
                         refund.request_id,
                         Value::Null,
-                        json!({"tagged": tagged, "recovery_started": matches!(post, StripePost::Recovery)}),
+                        json!({"tagged": tagged, "recovery_started": dead_since.is_some()}),
                     )
                     .await?;
                 }
@@ -686,7 +694,7 @@ impl Dispatch {
         };
         // Back off before releasing the claim. Any replay of a recovery POST
         // uses the window measured from the original audit row.
-        let job: Option<(Uuid, Uuid, String)> = sqlx::query_as(
+        let job: Option<(Uuid, Uuid, String, outbox::OffsetDateTime)> = sqlx::query_as(
             "WITH due AS (
                  SELECT j.id,o.id AS order_id FROM outbox j
                  JOIN coin_purchase_orders o ON o.id::text=j.idempotency_key
@@ -699,14 +707,15 @@ impl Dispatch {
                  ORDER BY j.run_after,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
              )
              UPDATE outbox j SET run_after=clock_timestamp()+interval '5 minutes'
-             FROM due WHERE j.id=due.id RETURNING j.id,due.order_id,j.payload::text",
+             FROM due WHERE j.id=due.id
+             RETURNING j.id,due.order_id,j.payload::text,j.updated_at",
         )
         .bind(JOB_KIND)
         .bind(&self.environment)
         .bind(stripe.merchant())
         .fetch_optional(&self.pool)
         .await?;
-        let Some((job, order, payload)) = job else {
+        let Some((job, order, payload, dead_since)) = job else {
             return Ok(());
         };
         if payload.len() > 1024 {
@@ -717,7 +726,7 @@ impl Dispatch {
             return Err(Error::InvalidInput);
         }
         let post = if self.recovery_post_enabled {
-            StripePost::Recovery
+            StripePost::Recovery { dead_since }
         } else {
             StripePost::ReadOnly
         };
