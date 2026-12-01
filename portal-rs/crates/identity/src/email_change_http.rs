@@ -18,28 +18,26 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use uuid::Uuid;
 const FLASH: SessionKey<String> = SessionKey::new("email_change_status");
-pub fn configured_router(pool: PgPool) -> Router {
+pub fn configured_router(pool: PgPool) -> (Router, bool) {
     let enabled = std::env::var("OTERYN_ACCOUNT_EMAIL_CHANGE").as_deref() == Ok("true");
     let origin = std::env::var("OTERYN_PUBLIC_ORIGIN").unwrap_or_default();
     let mut sessions = SessionLayer::new(pool.clone());
     sessions.csrf.trusted_origins = vec![origin.clone()];
     let Ok(mfa) = oteryn_identity::mfa::Mfa::configured(pool.clone()) else {
-        return Router::new();
+        return (Router::new(), false);
     };
     let mail_ready = matches!(
         Worker::configured(pool.clone()),
         Ok(Some(worker)) if worker.service.ready()
     );
-    router(
-        Service {
-            pool,
-            enabled,
-            origin,
-            security: Arc::new(TransactionalSecurity(mfa)),
-        },
-        sessions,
-        mail_ready,
-    )
+    let service = Service {
+        pool,
+        enabled,
+        origin,
+        security: Arc::new(TransactionalSecurity(mfa)),
+    };
+    let recovery_available = service.ready() && mail_ready;
+    (router(service, sessions, mail_ready), recovery_available)
 }
 
 #[derive(Clone, Copy)]

@@ -16,7 +16,7 @@ fn challenge_links_localized_retry_guidance_to_the_code_field() -> Result<(), as
             failed: true,
             recovery_notice: String::new(),
             passkeys_enabled: false,
-            recovery_enabled: false,
+            recovery: RecoveryLinks::default(),
             secret: String::new(),
             codes: vec![],
             devices: vec![],

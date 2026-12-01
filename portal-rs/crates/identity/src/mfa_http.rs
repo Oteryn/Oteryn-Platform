@@ -1,6 +1,7 @@
 //! Composition adapter, compiled by the binary to keep identity independent of web.
 use crate::login_http::{
-    TurnstileAdmission, TurnstileForm, record_password_submission, submission_source,
+    RecoveryLinks, TurnstileAdmission, TurnstileForm, record_password_submission,
+    recovery_key_enabled, submission_source,
 };
 use crate::staff_host::{self, StaffHost};
 use askama::Template;
@@ -17,7 +18,7 @@ use oteryn_identity::{
     abuse::turnstile::{Verifier, Widget},
     login::Credentials,
     mfa::{Authenticated, Mfa},
-    recovery_key::{FEATURE as RECOVERY_FEATURE, FeatureFlags},
+    recovery_key::FeatureFlags,
 };
 use oteryn_web::{
     Language,
@@ -178,7 +179,7 @@ async fn rewrite_login(mut request: Request, next: Next) -> Response {
         return Redirect::temporary(&login).into_response();
     }
     let recovery_off = matches!(path, DISABLE_PATH | "/pl/mfa/disable" | "/en/mfa/disable")
-        && !recovery_enabled(request.extensions().get::<FeatureFlags>());
+        && !recovery_key_enabled(request.extensions().get::<FeatureFlags>());
     if ["/login", "/pl/login", "/en/login"].contains(&path) {
         let replacement = path.replace("/login", "/mfa/login");
         if let Ok(uri) = replacement.parse() {
@@ -248,7 +249,7 @@ struct Page {
     failed: bool,
     recovery_notice: String,
     passkeys_enabled: bool,
-    recovery_enabled: bool,
+    recovery: RecoveryLinks,
     secret: String,
     codes: Vec<String>,
     devices: Vec<String>,
@@ -265,7 +266,7 @@ impl Page {
             failed: false,
             recovery_notice: String::new(),
             passkeys_enabled: false,
-            recovery_enabled: false,
+            recovery: RecoveryLinks::default(),
             secret: String::new(),
             codes: vec![],
             devices: vec![],
@@ -341,7 +342,7 @@ async fn show_login(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     OriginalUri(uri): OriginalUri,
-    flags: Option<Extension<FeatureFlags>>,
+    recovery: RecoveryLinks,
     headers: HeaderMap,
     (Extension(nonce), verifier, rejection): TurnstileForm,
     staff: Option<Extension<StaffHost>>,
@@ -362,7 +363,7 @@ async fn show_login(
             },
             passkeys_enabled: staff.is_none()
                 && crate::passkeys_http::sign_in_available(&uri, &headers),
-            recovery_enabled: recovery_enabled(flags.as_deref()),
+            recovery,
             turnstile: Widget::new(
                 verifier.as_deref(),
                 Some(&nonce.0),
@@ -388,11 +389,6 @@ async fn refusal(
     session.set(failed_key, &true).await.map_err(unavailable)?;
     Ok(redirect(language, path))
 }
-fn recovery_enabled(flags: Option<&FeatureFlags>) -> bool {
-    std::env::var("OTERYN_ACCOUNT_RECOVERY_KEYS").as_deref() == Ok("true")
-        || flags.is_some_and(|flags| flags.contains(RECOVERY_FEATURE))
-}
-
 async fn show_disable(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
@@ -598,7 +594,7 @@ async fn login(
         Option<Extension<RateLimiter>>,
         Option<Extension<ConnectInfo<SocketAddr>>>,
     ),
-    (headers, uri, flags): (HeaderMap, OriginalUri, Option<Extension<FeatureFlags>>),
+    (headers, uri, recovery): (HeaderMap, OriginalUri, RecoveryLinks),
     (turnstile, admitted, staff): (
         TurnstileForm,
         Option<Extension<TurnstileAdmission>>,
@@ -611,7 +607,7 @@ async fn login(
             Extension(language),
             Extension(session),
             uri,
-            flags,
+            recovery,
             headers,
             turnstile,
             staff,

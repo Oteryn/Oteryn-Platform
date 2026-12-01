@@ -28,15 +28,15 @@ use std::{
 };
 use tokio::sync::Mutex;
 
-pub fn configured_router(pool: PgPool) -> Router {
+pub fn configured_router(pool: PgPool) -> (Router, bool) {
     if !std::env::var("OTERYN_ACCOUNT_PASSWORD_RESET").is_ok_and(|v| v == "true") {
-        return Router::new();
+        return (Router::new(), false);
     }
     let Some(key) = std::env::var("OTERYN_RESET_DELIVERY_KEY")
         .ok()
         .and_then(|s| DeliveryKey::parse(&s))
     else {
-        return Router::new();
+        return (Router::new(), false);
     };
     let mut sessions = SessionLayer::new(pool.clone());
     sessions.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
@@ -44,7 +44,7 @@ pub fn configured_router(pool: PgPool) -> Router {
         .into_iter()
         .collect();
     let reissue = Enabled(std::env::var("OTERYN_ACCOUNT_RECOVERY_KEYS").as_deref() == Ok("true"));
-    router(pool, key, sessions, reissue)
+    (router(pool, key, sessions, reissue), true)
 }
 fn router(pool: PgPool, key: DeliveryKey, sessions: SessionLayer, reissue: Enabled) -> Router {
     let limiter = RateLimiter::new(pool.clone());

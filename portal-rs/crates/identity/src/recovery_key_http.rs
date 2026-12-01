@@ -107,6 +107,10 @@ pub fn confirmation_notice(language: &str) -> String {
     text(language, "recovered")
 }
 
+pub fn recover_label(language: &str) -> String {
+    text(language, "recover")
+}
+
 fn text(language: &str, key: &str) -> String {
     let (locale, source) = if language == "en" {
         (langid!("en"), include_str!("recovery_key_en.ftl"))

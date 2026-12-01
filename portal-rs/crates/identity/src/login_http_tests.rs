@@ -921,3 +921,277 @@ async fn login_displays_recovery_confirmation_once() -> TestResult {
     }
     db.close().await
 }
+
+#[test]
+fn postgres_password_login_links_to_available_recovery_routes() -> TestResult {
+    recovery_links_in_child(false)
+}
+
+#[test]
+fn postgres_mfa_login_links_to_available_recovery_routes() -> TestResult {
+    recovery_links_in_child(true)
+}
+
+const RECOVERY_LINKS_CHILD: &str = "PORTAL_TEST_LOGIN_RECOVERY_LINKS";
+
+fn recovery_links_in_child(mfa: bool) -> TestResult {
+    for config in ["off", "unavailable", "reset-only", "keys-only", "on"] {
+        let mut child = std::process::Command::new(std::env::current_exe()?);
+        child
+            .args([
+                "--exact",
+                "login_http::tests::login_recovery_links_child",
+                "--nocapture",
+            ])
+            .env(RECOVERY_LINKS_CHILD, config)
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("OTERYN_ACCOUNT_MFA", mfa.to_string())
+            .env("OTERYN_MFA_KEY", "12".repeat(32))
+            .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test")
+            .env("OTERYN_ADMIN_PANEL", "true")
+            .env("OTERYN_ADMIN_HOST", "staff.example.test")
+            .env(
+                "OTERYN_ACCOUNT_PASSWORD_RESET",
+                (config != "off" && config != "keys-only").to_string(),
+            )
+            .env(
+                "OTERYN_RESET_DELIVERY_KEY",
+                if config == "unavailable" {
+                    "invalid".into()
+                } else {
+                    "34".repeat(32)
+                },
+            )
+            .env(
+                "OTERYN_ACCOUNT_RECOVERY_KEYS",
+                (config == "on" || config == "keys-only").to_string(),
+            )
+            .env(
+                "OTERYN_ACCOUNT_EMAIL_CHANGE",
+                (config == "on" || config == "unavailable").to_string(),
+            )
+            .env("OTERYN_SMTP_TLS_MODE", "starttls")
+            .env("OTERYN_SMTP_PORT", "587")
+            .env("OTERYN_SMTP_USERNAME", "test")
+            .env("OTERYN_SMTP_PASSWORD", "test")
+            .env("OTERYN_SMTP_FROM", "test@example.test")
+            .env_remove("OTERYN_SMTP_HOST");
+        if config == "on" {
+            child.env("OTERYN_SMTP_HOST", "mail.example.test");
+        }
+        let output = child.output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{config}: {stdout}\n{stderr}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn login_recovery_links_child() -> TestResult {
+    let Ok(config) = std::env::var(RECOVERY_LINKS_CHILD) else {
+        return Ok(());
+    };
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = db.pool.clone();
+    let (reset_routes, password_reset) = crate::reset_http::configured_router(pool.clone());
+    let (email_routes, email_recovery) = crate::email_change_http::configured_router(pool.clone());
+    let app = oteryn_web::router(oteryn_web::AppState { db: pool.clone() }, "static")
+        .merge(configured_router(pool.clone()))
+        .merge(reset_routes)
+        .merge(email_routes);
+    let app = crate::mfa_http::configured(app, pool.clone())?
+        .layer(Extension(RecoveryRouteAvailability {
+            password_reset,
+            email_recovery,
+        }))
+        .layer(axum::middleware::from_fn_with_state(
+            oteryn_web::chrome::Shell {
+                registry: Default::default(),
+                sessions: SessionLayer::new(pool.clone()),
+            },
+            staff_host::shell,
+        ));
+    let app = staff_host::configured(crate::with_proxy_policy(
+        app,
+        pool.clone(),
+        Default::default(),
+    ))?;
+    let mfa = std::env::var("OTERYN_ACCOUNT_MFA").as_deref() == Ok("true");
+    let reset = matches!(config.as_str(), "on" | "reset-only");
+    let keys = matches!(config.as_str(), "on" | "keys-only");
+    for (lang, reset_label, key_label, email_label, mfa_label) in [
+        (
+            "en",
+            "Reset password",
+            "Recover account",
+            "Recover your email address",
+            "Disable two-factor authentication",
+        ),
+        (
+            "pl",
+            "Zresetuj hasło",
+            "Odzyskaj konto",
+            "Odzyskaj adres e-mail",
+            "Wyłącz uwierzytelnianie dwuskładnikowe",
+        ),
+    ] {
+        for host in ["portal.example.test", "staff.example.test"] {
+            let staff = host == "staff.example.test";
+            // Give each host/locale combination its own browser source.
+            let octet = match (lang, staff) {
+                ("en", false) => 51,
+                ("en", true) => 52,
+                (_, false) => 53,
+                (_, true) => 54,
+            };
+            let browser_request = |method, path: &str, cookie: &str, form: &str| {
+                let mut req = request(method, path, cookie, form)?;
+                req.headers_mut().insert(header::HOST, host.parse()?);
+                req.headers_mut()
+                    .insert(header::ORIGIN, format!("https://{host}").parse()?);
+                req.extensions_mut().insert(ConnectInfo(
+                    format!("192.0.2.{octet}:1234").parse::<SocketAddr>()?,
+                ));
+                Ok::<_, Box<dyn std::error::Error>>(req)
+            };
+            let send = |method, path: &str, cookie: &str, form: &str| {
+                Ok::<_, Box<dyn std::error::Error>>(
+                    app.clone()
+                        .oneshot(browser_request(method, path, cookie, form)?),
+                )
+            };
+            let login_path = format!("/{lang}/login");
+            let login = send("GET", &login_path, "", "")?.await?;
+            assert_eq!(login.status(), StatusCode::OK);
+            let guest = cookie(&login)?;
+            let html = body(login).await?;
+            let csrf_fields = format!("_csrf={}", csrf(&html)?);
+            let verifier = Verifier::from_lookup(|key| {
+                Some(
+                    match key {
+                        "OTERYN_TURNSTILE_ENABLED" | "OTERYN_ADMIN_PANEL" => "true",
+                        "OTERYN_TURNSTILE_SITE_KEY" | "OTERYN_TURNSTILE_SECRET_KEY" => "test",
+                        "OTERYN_PUBLIC_ORIGIN" => "https://portal.example.test",
+                        "OTERYN_ADMIN_HOST" => "staff.example.test",
+                        _ => return None,
+                    }
+                    .into(),
+                )
+            })?
+            .ok_or("Turnstile fixture")?;
+            // An absent Turnstile token is denied before contacting the provider.
+            let mut denied_req = browser_request("POST", &login_path, &guest, &csrf_fields)?;
+            denied_req.extensions_mut().insert(verifier);
+            let denied = app.clone().oneshot(denied_req).await?;
+            assert_eq!(denied.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let denied_html = body(denied).await?;
+            let mfa_alias = if mfa {
+                let alias = send("GET", &format!("/{lang}/mfa/login"), &guest, "")?.await?;
+                assert_eq!(alias.status(), StatusCode::OK);
+                Some(body(alias).await?)
+            } else {
+                None
+            };
+            assert_eq!(html.contains(&format!("href=\"/{lang}/register\"")), !staff);
+            assert!(html.contains(&format!("action=\"/{lang}/login\"")));
+            for (route, label, linked, reachable) in [
+                ("forgot-password", reset_label, reset, reset),
+                ("recovery-key", key_label, keys, keys),
+                ("mfa/disable", mfa_label, mfa && keys, mfa && keys),
+                (
+                    "email-change/recover",
+                    email_label,
+                    config == "on" && !staff,
+                    matches!(config.as_str(), "on" | "unavailable") && !staff,
+                ),
+            ] {
+                let path = format!("/{lang}/{route}");
+                let href = format!("href=\"{path}\"");
+                assert_eq!(html.contains(&href), linked, "{host} {path}");
+                assert_eq!(
+                    denied_html.contains(&href),
+                    linked,
+                    "{host} {path} after Turnstile refusal"
+                );
+                if linked {
+                    assert!(
+                        html.contains(&format!("{href}>{label}</a>")),
+                        "{host} {path}"
+                    );
+                }
+                if let Some(alias) = &mfa_alias {
+                    assert_eq!(alias.contains(&href), linked, "{host} {path} via MFA alias");
+                }
+                let form = send("GET", &path, &guest, "")?.await?;
+                assert_eq!(
+                    form.status(),
+                    if reachable {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::NOT_FOUND
+                    },
+                    "{host} {path}"
+                );
+                if !reachable {
+                    assert_eq!(
+                        send("POST", &path, &guest, &csrf_fields)?.await?.status(),
+                        StatusCode::NOT_FOUND,
+                        "{host} {path}"
+                    );
+                }
+                if !linked {
+                    continue;
+                }
+                let form_html = body(form).await?;
+                let token = csrf(&form_html)?;
+                assert_eq!(
+                    send("POST", &path, &guest, "")?.await?.status(),
+                    StatusCode::FORBIDDEN
+                );
+                if route == "forgot-password" {
+                    let email = format!(
+                        "{lang}-{}@example.test",
+                        if staff { "staff" } else { "player" }
+                    );
+                    let account: uuid::Uuid = sqlx::query_scalar(
+                        "INSERT INTO accounts (email,password_hash,locale,status,email_verified_at)
+                         VALUES ($1,'unused',$2,'active',now()) RETURNING id",
+                    )
+                    .bind(&email)
+                    .bind(lang)
+                    .fetch_one(&pool)
+                    .await?;
+                    if staff {
+                        sqlx::query(
+                            "INSERT INTO account_roles (account_id,role_id)
+                                     SELECT $1,id FROM roles WHERE key='platform_admin'",
+                        )
+                        .bind(account)
+                        .execute(&pool)
+                        .await?;
+                    }
+                    let fields =
+                        serde_urlencoded::to_string([("_csrf", token), ("email", &email)])?;
+                    let response = send("POST", &path, &guest, &fields)?.await?;
+                    assert_eq!(response.status(), StatusCode::FOUND);
+                    assert_eq!(response.headers()[header::LOCATION], path);
+                    let queued: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM outbox
+                         WHERE kind='email.password-reset' AND payload->>'account_id'=$1)",
+                    )
+                    .bind(account.to_string())
+                    .fetch_one(&pool)
+                    .await?;
+                    assert!(queued, "{host} {path}");
+                }
+            }
+        }
+    }
+    db.close().await
+}

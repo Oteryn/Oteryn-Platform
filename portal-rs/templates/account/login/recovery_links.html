@@ -1,0 +1,6 @@
+{% if recovery.available.password_reset %}<p><a href="/{{ lang }}/forgot-password">{{ recovery.password_label(language) }}</a></p>
+{% endif -%}
+{% if recovery.key %}<p><a href="/{{ lang }}/recovery-key">{{ recovery.key_label(lang) }}</a></p>
+{% endif -%}
+{% if recovery.available.email_recovery && !staff %}<p><a href="/{{ lang }}/email-change/recover">{{ recovery.email_label(lang) }}</a></p>
+{% endif -%}

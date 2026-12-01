@@ -18,6 +18,7 @@ const ORIGIN: &str = "https://localhost";
 const REDIRECT: &str = "http://127.0.0.1:43210/callback";
 const WIDGET: &str = "https://challenges.cloudflare.com";
 const PROOF: &str = "fixture-siteverify-response-token";
+const RESET_LINK: &str = r#"<p><a href="/en/forgot-password">Reset password</a></p>"#;
 
 #[test]
 fn turnstile_browser_forms() -> TestResult {
@@ -267,6 +268,9 @@ pub(super) async fn exercise(pool: &PgPool) -> TestResult {
             };
             let page = http(address, "GET", page_path, "", "", "").await?;
             assert_eq!(page.status, 200, "{page_path}");
+            if path == "/en/login" {
+                assert!(page.body.contains(RESET_LINK));
+            }
             assert_eq!(
                 page.body
                     .contains("data-sitekey=\"fixture-public-site-key\""),
@@ -284,6 +288,11 @@ pub(super) async fn exercise(pool: &PgPool) -> TestResult {
                 .and_then(|(_, rest)| rest.split('\'').next());
             if mode.starts_with("off") {
                 let normalized_body = page.body.replace(browser_csrf(&page.body)?, "{csrf}");
+                let normalized_body = if page_path == "/en/login" {
+                    login_snapshot_with_verified_reset_link(&normalized_body, &mode)?
+                } else {
+                    normalized_body
+                };
                 let normalized_csp =
                     nonce.map_or_else(|| csp.clone(), |nonce| csp.replace(nonce, "{nonce}"));
                 let (digest, expected_csp) = disabled_page_baseline(page_path, &mode)?;
@@ -361,6 +370,9 @@ pub(super) async fn exercise(pool: &PgPool) -> TestResult {
                     assert_eq!(response.status, expected, "{path} {proof}");
                     if expected == 422 {
                         assert!(response.body.contains("cf-turnstile"), "{path}");
+                        if path == "/en/login" {
+                            assert!(response.body.contains(RESET_LINK));
+                        }
                         let error = if path.starts_with("/pl/") {
                             "Ukończ weryfikację"
                         } else {
@@ -521,6 +533,21 @@ pub(super) async fn exercise(pool: &PgPool) -> TestResult {
     serve.abort();
     let _ = serve.await;
     result
+}
+
+// Verify the exact insertion after the login form, then compare the remaining
+// markup byte for byte with the Turnstile-off snapshot.
+fn login_snapshot_with_verified_reset_link(html: &str, mode: &str) -> TestResult<String> {
+    const ACTION: &str = r#"action="/en/login""#;
+    let (before, form) = html.split_once(ACTION).ok_or("login form action")?;
+    let (fields, after) = form.split_once("</form>").ok_or("login form end")?;
+    let gap = if mode == "off-mfa" { "\n\n" } else { "\n" };
+    let suffix = after
+        .strip_prefix(gap)
+        .and_then(|after| after.strip_prefix(RESET_LINK))
+        .and_then(|after| after.strip_prefix('\n'))
+        .ok_or("password reset link after login form")?;
+    Ok(format!("{before}{ACTION}{fields}</form>{gap}{suffix}"))
 }
 
 // Captured on 8b8b8e21. The comparison normalizes per-request CSRF and CSP values.

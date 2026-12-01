@@ -3,8 +3,8 @@ use crate::staff_host::{self, StaffHost};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
-    extract::{ConnectInfo, Request, State},
-    http::{HeaderMap, Method, StatusCode, Uri},
+    extract::{ConnectInfo, FromRequestParts, Request, State},
+    http::{HeaderMap, Method, StatusCode, Uri, request::Parts},
     middleware::Next,
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
@@ -13,6 +13,7 @@ use fluent_bundle::{FluentBundle, FluentResource};
 use oteryn_identity::{
     abuse::turnstile::{Rejection, Verifier, Widget},
     login::{self, Credentials},
+    recovery_key::{FEATURE as RECOVERY_FEATURE, FeatureFlags},
 };
 use oteryn_web::{
     CspNonce, Language,
@@ -21,7 +22,10 @@ use oteryn_web::{
     session::{self, BrowserSession, PrivilegeChange, SessionKey, SessionLayer},
 };
 use sqlx::PgPool;
-use std::net::{IpAddr, SocketAddr};
+use std::{
+    convert::Infallible,
+    net::{IpAddr, SocketAddr},
+};
 
 pub fn configured_router(pool: PgPool) -> Router {
     let enabled = std::env::var("OTERYN_ACCOUNT_LOGIN").is_ok_and(|v| v == "true");
@@ -68,6 +72,53 @@ fn router(pool: PgPool, enabled: bool, sessions: SessionLayer) -> Router {
         .with_state(pool);
     oteryn_web::ratelimit::finish_routes(routes)
 }
+/// Availability reported when the password and email recovery routers are configured.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RecoveryRouteAvailability {
+    pub(crate) password_reset: bool,
+    pub(crate) email_recovery: bool,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct RecoveryLinks {
+    pub(crate) available: RecoveryRouteAvailability,
+    pub(crate) key: bool,
+}
+
+impl<S: Sync> FromRequestParts<S> for RecoveryLinks {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self {
+            available: parts
+                .extensions
+                .get::<RecoveryRouteAvailability>()
+                .copied()
+                .unwrap_or_default(),
+            key: recovery_key_enabled(parts.extensions.get::<FeatureFlags>()),
+        })
+    }
+}
+
+pub(crate) fn recovery_key_enabled(flags: Option<&FeatureFlags>) -> bool {
+    std::env::var("OTERYN_ACCOUNT_RECOVERY_KEYS").as_deref() == Ok("true")
+        || flags.is_some_and(|flags| flags.contains(RECOVERY_FEATURE))
+}
+
+impl RecoveryLinks {
+    pub(crate) fn password_label(&self, language: &Language) -> String {
+        crate::reset_http::text(*language, "reset-title")
+    }
+
+    pub(crate) fn key_label(&self, lang: &str) -> String {
+        oteryn_identity::recovery_key_http::recover_label(lang)
+    }
+
+    pub(crate) fn email_label(&self, lang: &str) -> String {
+        oteryn_identity::email_change::text(lang, "recover-title").unwrap_or_default()
+    }
+}
+
 #[derive(Template)]
 #[template(
     path = "identity/login.html",
@@ -80,6 +131,7 @@ struct LoginPage {
     csrf: String,
     failed: bool,
     passkeys_enabled: bool,
+    recovery: RecoveryLinks,
     recovery_notice: String,
     turnstile: Widget,
 }
@@ -126,6 +178,7 @@ async fn page(
     failed: bool,
     passkeys_enabled: bool,
     staff: bool,
+    recovery: RecoveryLinks,
     turnstile: Widget,
 ) -> Result<Response, StatusCode> {
     let page = LoginPage {
@@ -138,6 +191,7 @@ async fn page(
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
         failed,
         passkeys_enabled,
+        recovery,
         recovery_notice: if turnstile.error.is_empty() {
             take_recovery_notice(session, language).await?
         } else {
@@ -180,7 +234,7 @@ async fn show(
     headers: HeaderMap,
     Extension(nonce): Extension<CspNonce>,
     verifier: Option<Extension<Verifier>>,
-    staff: Option<Extension<StaffHost>>,
+    (staff, recovery): (Option<Extension<StaffHost>>, RecoveryLinks),
 ) -> Result<Response, StatusCode> {
     if let Some(staff) = &staff {
         staff.remember_return(&session).await?;
@@ -208,6 +262,7 @@ async fn show(
         failed,
         staff.is_none() && crate::passkeys_http::sign_in_available(&uri, &headers),
         staff.is_some(),
+        recovery,
         Widget::new(verifier.as_deref(), Some(&nonce.0), false, language.code()),
     )
     .await
@@ -235,7 +290,7 @@ async fn submit(
         TurnstileForm,
         Option<Extension<TurnstileAdmission>>,
     ),
-    staff: Option<Extension<StaffHost>>,
+    (staff, recovery): (Option<Extension<StaffHost>>, RecoveryLinks),
     form: Result<Form<Credentials>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
     if rejection.is_some() {
@@ -245,6 +300,7 @@ async fn submit(
             false,
             staff.is_none() && crate::passkeys_http::sign_in_available(&uri, &headers),
             staff.is_some(),
+            recovery,
             Widget::new(verifier.as_deref(), Some(&nonce.0), true, language.code()),
         )
         .await;
