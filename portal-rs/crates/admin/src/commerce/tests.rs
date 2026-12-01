@@ -383,14 +383,14 @@ async fn postgres_wallet_four_eyes_atomicity_concurrency_and_revocation() {
     assert_eq!(h.count("wallet_entries").await, 2);
     h.close().await;
 }
-fn native_refund_dispatch(h: &Harness) -> Option<oteryn_payments::refund_policy::Dispatch> {
+fn native_refund_dispatch(pool: PgPool) -> Option<oteryn_payments::refund_policy::Dispatch> {
     let settings = |key: &str| match key {
         "OTERYN_REFUNDS_ENABLED" | "PORTAL_COIN_PURCHASES_ENABLED" => Some("true".into()),
         "OTERYN_ENV" => Some("testing".into()),
         "OTERYN_PUBLIC_ORIGIN" => Some("https://staff.test".into()),
         _ => None,
     };
-    oteryn_payments::refund_policy::Dispatch::configured(h.pool.clone(), settings)
+    oteryn_payments::refund_policy::Dispatch::configured(pool, settings)
 }
 
 async fn paid_coin_purchase(h: &Harness) -> Result<(Uuid, Uuid), sqlx::Error> {
@@ -463,6 +463,22 @@ async fn payment_review_get(app: &axum::Router, query: &str) -> axum::response::
         .unwrap()
 }
 
+async fn payment_qualification_get(
+    app: axum::Router,
+    query: &str,
+    lang: &str,
+) -> axum::response::Response {
+    app.oneshot(
+        HttpRequest::get(format!("/admin/commerce?{query}"))
+            .header("host", "staff.test")
+            .header("accept-language", lang)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+}
+
 async fn payment_review_html(response: axum::response::Response) -> String {
     assert_eq!(response.status(), StatusCode::OK);
     String::from_utf8(
@@ -480,7 +496,8 @@ async fn postgres_staff_approval_dispatches_the_unspent_purchase_lot_once()
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let h = Harness::new().await.ok_or("PostgreSQL required")?;
     let (intent, order) = paid_coin_purchase(&h).await?;
-    let dispatch = native_refund_dispatch(&h).ok_or("coin refund fixture must be enabled")?;
+    let dispatch =
+        native_refund_dispatch(h.pool.clone()).ok_or("coin refund fixture must be enabled")?;
     let mut effects = domain_effects(h.pool.clone(), flags(), None);
     effects.payments.coin_refunds = Some(dispatch.clone());
     let service = Commerce::new(h.pool.clone(), Authority(h.pool.clone()), effects, flags());
@@ -570,7 +587,7 @@ async fn postgres_native_refund_review_rejects_stale_disposition_evidence() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let h = Harness::new().await.expect("PostgreSQL required");
     let (intent, order) = paid_coin_purchase(&h).await.unwrap();
-    let dispatch = native_refund_dispatch(&h).unwrap();
+    let dispatch = native_refund_dispatch(h.pool.clone()).unwrap();
     let request = Uuid::now_v7();
     let mut tx = h.pool.begin().await.unwrap();
     let refund = dispatch
@@ -684,6 +701,22 @@ async fn postgres_native_refund_review_rejects_stale_disposition_evidence() {
     assert!(refused.contains("Refund refused by provider"));
     assert!(!refused.contains("Refund settlement verified"));
     assert!(!refused.contains("1.99 PLN"));
+    let qualification = payment_review_html(
+        payment_qualification_get(app.clone(), &format!("intent={intent}"), "en").await,
+    )
+    .await;
+    assert!(
+        qualification.contains("<dt>Refund delivery job</dt><dd>Refund refused by provider</dd>")
+    );
+    assert_eq!(
+        h.effects()
+            .wallet
+            .balance(h.target)
+            .await
+            .unwrap()
+            .available,
+        100
+    );
     assert_eq!(
         app.oneshot(post(field(&refused, "version")))
             .await
@@ -3250,11 +3283,172 @@ async fn postgres_premium_status_lookup_requires_premium_permission() {
 }
 
 #[tokio::test]
+async fn postgres_payment_qualification_shows_bound_native_refund_evidence()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let h = Harness::new().await.ok_or("PostgreSQL required")?;
+    let (intent, order) = paid_coin_purchase(&h).await?;
+    let request_id = Uuid::now_v7();
+    let mut tx = h.pool.begin().await?;
+    native_refund_dispatch(h.pool.clone())
+        .ok_or("coin refund fixture must be enabled")?
+        .queue_in(
+            &mut tx,
+            intent,
+            request_id,
+            Some(40),
+            h.actor,
+            Some(h.target),
+        )
+        .await?;
+    tx.commit().await?;
+    assert_eq!(h.effects().wallet.balance(h.target).await?.available, 60);
+
+    let app = |flags| {
+        router(
+            h.pool.clone(),
+            crate::web::PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            Session(h.actor, h.pool.clone()),
+            Authority(h.pool.clone()),
+            h.effects(),
+            flags,
+        )
+    };
+    let query = format!("intent={intent}");
+    let lookup = |flags, lang| payment_qualification_get(app(flags), &query, lang);
+    assert_eq!(
+        lookup(Flags::default(), "en").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let lookup_en = || async { payment_review_html(lookup(flags(), "en").await).await };
+    let html = lookup_en().await;
+    assert!(
+        html.contains("<dt>Refund</dt><dd>Wallet debit booked</dd>"),
+        "{html}"
+    );
+    assert!(html.contains("<dt>Coins booked for refund</dt><dd>40</dd>"));
+    assert!(html.contains("<dt>Refund delivery job</dt><dd>Pending</dd>"));
+    let html = payment_review_html(lookup(flags(), "pl").await).await;
+    assert!(html.contains("<dt>Zwrot</dt><dd>Zaksięgowano obciążenie portfela</dd>"));
+    assert!(html.contains("<dt>Monety zaksięgowane do zwrotu</dt><dd>40</dd>"));
+    assert!(html.contains("<dt>Zadanie realizacji zwrotu</dt><dd>Oczekuje</dd>"));
+
+    let html = payment_review_html(
+        lookup(
+            Flags {
+                refunds: false,
+                ..flags()
+            },
+            "en",
+        )
+        .await,
+    )
+    .await;
+    assert!(html.contains("<dt>Refund delivery job</dt><dd>Pending</dd>"));
+    assert!(!html.contains("action=\"/admin/commerce/refund"));
+
+    // A matching order key without the exact wallet booking must not identify a job.
+    let job_id: Uuid = sqlx::query_scalar(
+        "UPDATE outbox SET payload=jsonb_set(payload,'{coins}','41'), max_attempts=2
+         WHERE kind='payments.coin_refund' AND idempotency_key=$1 RETURNING id",
+    )
+    .bind(order.to_string())
+    .fetch_one(&h.pool)
+    .await?;
+    let html = lookup_en().await;
+    assert!(html.contains("<dt>Coins booked for refund</dt><dd>40</dd>"));
+    assert!(html.contains("<dt>Refund delivery job</dt><dd>No record</dd>"));
+    sqlx::query("UPDATE outbox SET payload=jsonb_set(payload,'{coins}','40') WHERE id=$1")
+        .bind(job_id)
+        .execute(&h.pool)
+        .await?;
+
+    let worker_pool = || {
+        PgPoolOptions::new().connect_with(
+            h.pool
+                .connect_options()
+                .as_ref()
+                .clone()
+                .options([("search_path", h.schema.as_str())]),
+        )
+    };
+    use oteryn_db::outbox::{claim, finish};
+    let worker = worker_pool().await?;
+    let jobs = claim(&worker, 1, 60).await?;
+    assert_eq!(jobs[0].id, job_id);
+    assert!(finish(&worker, &jobs[0], Some("fixture retry"), false).await?);
+    worker.close().await;
+    assert!(
+        lookup_en()
+            .await
+            .contains("<dt>Refund delivery job</dt><dd>Pending</dd>")
+    );
+    sqlx::query("UPDATE outbox SET run_after=now() WHERE id=$1")
+        .bind(job_id)
+        .execute(&h.pool)
+        .await?;
+    let worker = worker_pool().await?;
+    let jobs = claim(&worker, 1, 60).await?;
+    assert_eq!((jobs[0].id, jobs[0].attempts), (job_id, 2));
+    assert!(
+        lookup_en()
+            .await
+            .contains("<dt>Refund delivery job</dt><dd>Running</dd>")
+    );
+    sqlx::query("UPDATE outbox SET leased_until=now()-interval '1 second' WHERE id=$1")
+        .bind(job_id)
+        .execute(&h.pool)
+        .await?;
+    assert!(
+        lookup_en()
+            .await
+            .contains("<dt>Refund delivery job</dt><dd>Stopped after retries</dd>")
+    );
+    assert!(claim(&worker, 1, 60).await?.is_empty());
+    assert!(
+        lookup_en()
+            .await
+            .contains("<dt>Refund delivery job</dt><dd>Stopped after retries</dd>")
+    );
+
+    // The worker can still commit settlement after losing its final lease.
+    let dispatch =
+        native_refund_dispatch(worker.clone()).ok_or("coin refund fixture must be enabled")?;
+    dispatch.deliver(&jobs[0]).await?;
+    dispatch.deliver(&jobs[0]).await?;
+    worker.close().await;
+    assert!(
+        lookup_en()
+            .await
+            .contains("<dt>Refund delivery job</dt><dd>Refund settlement verified</dd>")
+    );
+    sqlx::query("DELETE FROM outbox WHERE id=$1")
+        .bind(job_id)
+        .execute(&h.pool)
+        .await?;
+    let html = payment_review_html(lookup(flags(), "pl").await).await;
+    assert!(
+        html.contains("<dt>Zadanie realizacji zwrotu</dt><dd>Potwierdzono rozliczenie zwrotu</dd>")
+    );
+    let settlements: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE request_id=$1 AND action='coin_purchase.refund_dispatched'",
+    ).bind(request_id).fetch_one(&h.pool).await?;
+    assert_eq!(settlements, 1);
+    assert_eq!(h.effects().wallet.balance(h.target).await?.available, 60);
+    h.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn payment_qualification_requires_reconciliation_permission_and_valid_ids() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Some(h) = Harness::new().await else {
         return;
     };
+    let (_, legacy_intent) = queued_refund(&h).await;
     let id = Uuid::now_v7();
     let event = format!("refund-{id}");
     sqlx::query("INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state) VALUES($1,$2,'test',$3,499,'PLN','refunded')")
@@ -3312,16 +3506,7 @@ async fn payment_qualification_requires_reconciliation_permission_and_valid_ids(
             h.effects(),
             flags(),
         );
-        let response = app
-            .oneshot(
-                HttpRequest::get(format!("/admin/commerce?{query}"))
-                    .header("host", "staff.test")
-                    .header("accept-language", "en")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response = payment_qualification_get(app, &query, "en").await;
         assert_eq!(response.status(), expected);
         let html = String::from_utf8(
             to_bytes(response.into_body(), 200_000)
@@ -3339,6 +3524,15 @@ async fn payment_qualification_requires_reconciliation_permission_and_valid_ids(
             assert!(!html.contains("name=\"event\""));
         }
     }
+    let legacy = payment_qualification_get(
+        payment_review_app(&h),
+        &format!("intent={legacy_intent}"),
+        "en",
+    )
+    .await;
+    let html = payment_review_html(legacy).await;
+    assert!(html.contains("<dt>Refund</dt><dd>Pending</dd>"));
+    assert!(html.contains("<dt>Refund delivery job</dt><dd>Pending</dd>"));
     h.close().await;
 }
 

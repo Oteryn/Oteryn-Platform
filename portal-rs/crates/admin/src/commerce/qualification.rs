@@ -72,11 +72,22 @@ async fn payment(
     locale: Locale,
     id: Uuid,
 ) -> Result<Option<Vec<Fact>>, sqlx::Error> {
+    // Native refunds book the debit before dispatch. The payout audit is
+    // authoritative even if the worker loses its lease or the job is pruned.
     let row = sqlx::query(
         "SELECT p.state AS payment, p.amount, p.currency, i.id AS receipt,
                 c.state AS coin_order, c.review_required, c.id AS coin_order_id, c.exponent,
                 w.available_delta AS credit, t.state AS top_up_job,
-                r.state AS refund, f.state AS refund_job, v.outcome AS reversal, v.debited
+                v.outcome AS reversal, v.debited, booking.coins AS refund_coins,
+                CASE WHEN booking.request_id IS NOT NULL THEN 'wallet_debit_booked'
+                     ELSE r.state END AS refund,
+                CASE WHEN booking.request_id IS NULL THEN f.state
+                     WHEN payout.action='coin_purchase.refund_dispatched' THEN 'refund_settlement_verified'
+                     WHEN payout.action='coin_purchase.refund_refused' THEN 'refund_provider_refused'
+                     WHEN payout.action='coin_purchase.refund_superseded' THEN 'refund_superseded'
+                     WHEN native_job.state='running' AND native_job.attempts>=native_job.max_attempts
+                          AND native_job.leased_until<=statement_timestamp() THEN 'dead'
+                     ELSE native_job.state END AS refund_job
          FROM payment_intents p
          LEFT JOIN invoices i ON i.intent_id=p.id AND i.account_id=p.account_id
          LEFT JOIN coin_purchase_orders c ON c.payment_intent_id=p.id AND c.payer_account_id=p.account_id
@@ -86,6 +97,25 @@ async fn payment(
          LEFT JOIN commerce_refunds r ON r.intent_id=p.id AND r.account_id=p.account_id
          LEFT JOIN outbox f ON f.kind='commerce.refund' AND f.idempotency_key=p.id::text
          LEFT JOIN coin_purchase_reversals v ON v.order_id=c.id AND v.payer_account_id=p.account_id
+         LEFT JOIN LATERAL (
+             SELECT op.id AS request_id, a.coins
+             FROM wallet_lot_allocations a JOIN wallet_operations op ON op.id=a.operation_id
+             WHERE a.purchase_id=c.id AND op.reference_id=c.id AND op.reason='coin-purchase-refund'
+               AND op.account_id=p.account_id AND op.amount=-a.coins
+         ) booking ON true
+         LEFT JOIN outbox native_job ON native_job.kind='payments.coin_refund'
+             AND native_job.idempotency_key=c.id::text
+             AND native_job.payload->>'order'=c.id::text
+             AND native_job.payload->>'intent'=p.id::text
+             AND native_job.payload->>'request_id'=booking.request_id::text
+             AND native_job.payload->'coins'=to_jsonb(booking.coins)
+         LEFT JOIN LATERAL (
+             SELECT action FROM audit_log
+             WHERE request_id=booking.request_id AND target=c.id::text
+               AND action IN ('coin_purchase.refund_dispatched','coin_purchase.refund_refused',
+                              'coin_purchase.refund_superseded')
+             ORDER BY created_at,id LIMIT 1
+         ) payout ON true
          WHERE p.id=$1",
     )
     .bind(id)
@@ -132,7 +162,7 @@ async fn payment(
             .display(),
             None => super::http::format_refund_amount(minor_units, &currency),
         };
-        Ok(vec![
+        let mut facts = vec![
             fact("qualification-payment", state("payment")?),
             fact("qualification-price", amount),
             fact("qualification-receipt", identifier("receipt")?),
@@ -141,11 +171,17 @@ async fn payment(
             fact("qualification-credit", number("credit")?),
             fact("qualification-top-up-job", state("top_up_job")?),
             fact("qualification-refund", state("refund")?),
+        ];
+        if let Some(coins) = r.try_get::<Option<i64>, _>("refund_coins")? {
+            facts.push(fact("qualification-refund-coins", coins.to_string()));
+        }
+        facts.extend([
             fact("qualification-refund-job", state("refund_job")?),
             fact("qualification-reversal", state("reversal")?),
             fact("qualification-debited", number("debited")?),
             fact("qualification-review", status(locale, review)),
-        ])
+        ]);
+        Ok(facts)
     })
     .transpose()
 }
