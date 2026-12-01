@@ -1,4 +1,4 @@
-use super::{Entry, Error, browser_session_expiry, player_entries, submit_player};
+use super::{AppealVersions, Entry, Error, browser_session_expiry, player_entries, submit_player};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
@@ -272,6 +272,7 @@ async fn detail(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
+    sanction_version: i64,
     version: i64,
     message: String,
     #[serde(rename = "_csrf")]
@@ -319,7 +320,10 @@ async fn submit(
         actor,
         &session_hash,
         id,
-        input.version,
+        AppealVersions {
+            sanction: input.sanction_version,
+            workflow: input.version,
+        },
         &oteryn_web::normalize_textarea(&input.message),
         &deadline,
     )
