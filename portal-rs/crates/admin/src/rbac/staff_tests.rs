@@ -235,6 +235,11 @@ async fn invites_validate_scope_lifetime_and_recipient() {
         .unwrap()
         .unwrap();
     assert!(message.body.ends_with(&token));
+    let wrong_key = InvitationKey::from_secret(&"34".repeat(32)).unwrap();
+    assert!(matches!(
+        staff::mail(pool, &wrong_key, id, "https://portal.example.invalid").await,
+        Err(staff::InvitationMailError::KeyMismatch)
+    ));
 
     let foreign_proof = crate::test_staff::proof(pool, foreign).await.unwrap();
     let mut writer = pool.begin().await.unwrap();
@@ -325,6 +330,12 @@ async fn invites_validate_scope_lifetime_and_recipient() {
         Err(InviteError::Rbac(Error::Denied))
     ));
     staff::revoke(pool, &auth, actor, revoked).await.unwrap();
+    assert!(
+        staff::mail(pool, &wrong_key, revoked, "https://portal.example.invalid")
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(
         staff::mail(pool, &key, revoked, "https://portal.example.invalid")
             .await

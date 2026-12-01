@@ -73,6 +73,99 @@ impl Database {
     }
 }
 
+#[test]
+fn legacy_invitation_mail_pauses_and_defers_live_key_mismatch() -> TestResult {
+    use oteryn_admin::rbac::staff::MAIL_JOB;
+
+    const SCHEMA_ENV: &str = "PORTAL_TEST_LEGACY_INVITATION_SCHEMA";
+    if let Ok(schema) = std::env::var(SCHEMA_ENV) {
+        return tokio::runtime::Runtime::new()?.block_on(async {
+            let options: sqlx::postgres::PgConnectOptions =
+                std::env::var("PORTAL_TEST_DATABASE_URL")?.parse()?;
+            let pool = outbox::PgPoolOptions::new()
+                .connect_with(options.options([("search_path", schema)]))
+                .await?;
+            let registry = configured(pool.clone()).await?;
+            let enabled = std::env::var("OTERYN_ADMIN_PANEL").as_deref() == Ok("true");
+            assert_eq!(registry.batch(&pool).await?, usize::from(enabled));
+            Ok(())
+        });
+    }
+
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let db = Database::new().await?.ok_or("PostgreSQL required")?;
+        let invitation: Uuid = query_scalar(
+            "WITH inviter AS (
+                INSERT INTO accounts(email,password_hash,locale,status,email_verified_at)
+                VALUES ('inviter@example.test','fixture','en','active',now()) RETURNING id
+             )
+             INSERT INTO staff_invitations(inviter,email,role_id,locale,token_hash,expires_at)
+             SELECT inviter.id,'recipient@example.test',r.id,'en',sha256('different token'::bytea),
+                    now()+interval '1 hour'
+             FROM inviter,roles r WHERE r.key='support' RETURNING id",
+        )
+        .fetch_one(&db.pool)
+        .await?;
+        let mut tx = db.pool.begin().await?;
+        let job = outbox::enqueue(
+            &mut tx,
+            MAIL_JOB,
+            &serde_json::json!({"invitation": invitation}).to_string(),
+            &invitation.to_string(),
+            OffsetDateTime::now_utc(),
+            1,
+        )
+        .await?;
+        tx.commit().await?;
+
+        for (panel, expected) in [
+            ("false", ("pending", 0)),
+            ("true", ("pending", 0)),
+            ("true", ("done", 1)),
+        ] {
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "worker::tests::legacy_invitation_mail_pauses_and_defers_live_key_mismatch",
+                ])
+                .env(SCHEMA_ENV, &db.schema)
+                .env("OTERYN_ADMIN_PANEL", panel)
+                .env("OTERYN_ADMIN_HOST", "staff.example.test")
+                .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test")
+                .env("OTERYN_MFA_KEY", "12".repeat(32))
+                .env("OTERYN_SMTP_HOST", "smtp.example.test")
+                .env("OTERYN_SMTP_USERNAME", "fixture")
+                .env("OTERYN_SMTP_PASSWORD", "fixture")
+                .env("OTERYN_SMTP_FROM", "security@example.test")
+                .env("OTERYN_MAIL_FROM", "portal@example.test")
+                .output()?;
+            assert!(
+                result.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let (state, attempts): (String, i32) =
+                outbox::query_as("SELECT state,attempts FROM outbox WHERE id=$1")
+                    .bind(job)
+                    .fetch_one(&db.pool)
+                    .await?;
+            assert_eq!((state.as_str(), attempts), expected);
+            if panel == "true" && state == "pending" {
+                query("UPDATE staff_invitations SET revoked_at=clock_timestamp() WHERE id=$1")
+                    .bind(invitation)
+                    .execute(&db.pool)
+                    .await?;
+                query("UPDATE outbox SET run_after=clock_timestamp() WHERE id=$1")
+                    .bind(job)
+                    .execute(&db.pool)
+                    .await?;
+            }
+        }
+        db.close().await
+    })
+}
+
 #[tokio::test]
 async fn enqueue_rolls_back_with_caller() -> TestResult {
     let Some(db) = Database::new().await? else {
