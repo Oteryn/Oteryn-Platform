@@ -325,6 +325,11 @@ impl Dispatch {
                     return Err(Refusal::UnavailablePurchase);
                 }
                 check_in(tx, purchase.payer_account_id, purchase.id, coins).await?;
+                if let Some(merchant) = self.stripe.as_ref().and_then(StripeProvider::merchant)
+                    && capture_dispute_open(tx, purchase.id, merchant).await?
+                {
+                    return Err(Refusal::UnavailablePurchase);
+                }
             }
         }
         let minor_units = proportional_amount(purchase.coins, purchase.minor_units, coins)?;
@@ -357,7 +362,7 @@ impl Dispatch {
         if payout_in(&mut tx, refund.request_id).await?.is_some() {
             return Ok(());
         }
-        let send = if refund.coins == 0 {
+        let mut send = if refund.coins == 0 {
             let merchant = self
                 .stripe
                 .as_ref()
@@ -367,6 +372,13 @@ impl Dispatch {
         } else {
             purchase.state == "paid" && !purchase.review_required
         };
+        if let Some(merchant) = self.stripe.as_ref().and_then(StripeProvider::merchant) {
+            sqlx::query("SELECT account_id FROM wallet_accounts WHERE account_id=$1 FOR UPDATE")
+                .bind(purchase.payer_account_id)
+                .execute(&mut *tx)
+                .await?;
+            send &= !capture_dispute_open(&mut tx, refund.order, merchant).await?;
+        }
         let mut tagged = true;
         let mut may_post = send;
         if self.stripe.is_some() {
@@ -460,7 +472,44 @@ impl Dispatch {
     ) -> Result<(), Error> {
         let merchant = stripe.merchant().ok_or(Error::Unavailable)?;
         let capture = self.refund_capture(&self.pool, refund, merchant).await?;
-        let (refunded, outcome) = stripe.read_refund(&capture, refund, tagged).await?;
+        let closed_dispute: Option<String> = sqlx::query_scalar(
+            "WITH latest AS (
+                 SELECT DISTINCT ON (dispute_id) dispute_id,status,provider_time
+                 FROM stripe_dispute_revisions
+                 WHERE order_id=$1 AND environment=$2 AND merchant=$3 AND capture_id=$4
+                 ORDER BY dispute_id,provider_time DESC,
+                          (status IN ('won','lost','withdrawn','prevented')) DESC,event_id
+             )
+             SELECT dispute_id FROM latest l WHERE l.status='won'
+               AND NOT EXISTS (SELECT FROM latest WHERE status IN ('open','inquiry','lost'))
+               AND EXISTS (
+                   SELECT FROM stripe_dispute_revisions d WHERE d.order_id=$1
+                     AND d.environment=$2 AND d.merchant=$3 AND d.capture_id=$4
+                     AND d.dispute_id=l.dispute_id AND d.status='open'
+                     AND d.provider_time<=l.provider_time
+               )
+               AND EXISTS (
+                   SELECT FROM outbox j WHERE j.kind=$5 AND j.state='dead'
+                     AND j.idempotency_key=$1::uuid::text AND j.payload->>'request_id'=$6::uuid::text
+               )
+               AND NOT EXISTS (
+                   SELECT FROM audit_log WHERE request_id=$6
+                     AND action='coin_purchase.refund_attempted'
+                     AND created_at > clock_timestamp() - interval '24 hours'
+               )
+             ORDER BY dispute_id LIMIT 1",
+        )
+        .bind(refund.order)
+        .bind(&self.environment)
+        .bind(merchant)
+        .bind(&capture.capture_id)
+        .bind(JOB_KIND)
+        .bind(refund.request_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let (refunded, outcome) = stripe
+            .read_refund(&capture, refund, tagged, closed_dispute)
+            .await?;
         let payout_minor = if matches!(outcome, RefundOutcome::Paid(_)) {
             refund.amount.minor_units
         } else {
@@ -549,6 +598,56 @@ async fn lock_delivery_in(
         return Err(Error::InvalidInput);
     }
     Ok(purchase)
+}
+
+/// The payer Wallet lock precedes the financial evidence fence, as in intake.
+async fn capture_dispute_open(
+    tx: &mut PgConnection,
+    order: Uuid,
+    merchant: &str,
+) -> Result<bool, sqlx::Error> {
+    let capture: Option<(String, String, String, String, i64)> = sqlx::query_as(
+        "SELECT payment_intent,capture_id,environment,currency,minor_units
+         FROM stripe_capture_evidence WHERE order_id=$1 AND merchant=$2",
+    )
+    .bind(order)
+    .bind(merchant)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((intent, capture, environment, currency, principal)) = capture else {
+        return Ok(true);
+    };
+    crate::stripe::lock_financial_evidence(tx, &intent).await?;
+    sqlx::query_scalar(
+        "WITH revisions AS (
+             SELECT dispute_id,status,provider_time,event_id
+             FROM stripe_dispute_revisions
+             WHERE order_id=$1 AND capture_id=$2 AND environment=$3 AND merchant=$4
+             UNION ALL
+             SELECT d->>'id',d->>'status',to_timestamp((d->>'timestamp')::double precision),e.event_id
+             FROM stripe_verified_events e
+             CROSS JOIN LATERAL (SELECT e.effect->'action'->'Dispute' AS d) effect
+             WHERE e.environment=$3 AND e.merchant=$4 AND e.outcome='pending'
+               AND e.effect->>'payment_intent'=$5 AND d->>'capture'=$2
+               AND d->>'status' IN ('open','inquiry')
+               AND e.effect->'amount'->>'currency'=$6
+               AND (e.effect->'amount'->>'minor_units')::bigint BETWEEN 1 AND $7
+         ), latest AS (
+             SELECT DISTINCT ON (dispute_id) status FROM revisions
+             ORDER BY dispute_id,provider_time DESC,
+                      (status IN ('won','lost','withdrawn','prevented')) DESC,event_id
+         )
+         SELECT EXISTS (SELECT FROM latest WHERE status IN ('open','inquiry'))",
+    )
+    .bind(order)
+    .bind(capture)
+    .bind(environment)
+    .bind(merchant)
+    .bind(intent)
+    .bind(currency)
+    .bind(principal)
+    .fetch_one(tx)
+    .await
 }
 
 async fn verified_pre_credit(
@@ -892,7 +991,13 @@ impl Dispatch {
                                WHERE w.id::text=j.payload->>'request_id'
                                  AND w.account_id=o.payer_account_id)
                         OR EXISTS (SELECT FROM stripe_pre_credit_refunds p
-                                   WHERE p.order_id=o.id AND p.outcome IS NULL))
+                                   WHERE p.order_id=o.id AND p.outcome IS NULL)
+                        OR EXISTS (SELECT FROM audit_log a
+                                   WHERE a.target=j.idempotency_key
+                                     AND a.request_id::text=j.payload->>'request_id'
+                                     AND a.action IN ('coin_purchase.refund_dispatched',
+                                                      'coin_purchase.refund_refused',
+                                                      'coin_purchase.refund_superseded')))
                  ORDER BY j.run_after,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
              )
              UPDATE outbox j SET run_after=clock_timestamp()+interval '5 minutes'

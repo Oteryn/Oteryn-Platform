@@ -16,6 +16,7 @@ struct StripeMock {
     calls: AtomicUsize,
     bad_merchant: AtomicBool,
     prevented: AtomicBool,
+    late_dispute: bool,
     unavailable: AtomicBool,
     fail_charge_continuation: AtomicBool,
     refuse_charge_restart: AtomicBool,
@@ -99,6 +100,11 @@ impl Transport for StripeMock {
                 ]),
                 "/v1/charges/ch_missing" => return Err(Error::NotFound),
                 "/v1/charges/ch_older" => charge("older", 499, 200),
+                "/v1/disputes" if self.late_dispute => list(vec![]),
+                "/v1/disputes/dp_match" if self.late_dispute => json!({
+                    "id":"dp_match","charge":"ch_match","amount":499,"currency":"pln",
+                    "status":"lost","livemode":false,
+                }),
                 "/v1/disputes" => list(vec![
                     json!({
                         "id":"dp_match","charge":"ch_match","amount":499,"currency":"pln","status":if self.prevented.load(Ordering::Relaxed) { "prevented" } else { "needs_response" },"livemode":false,
@@ -549,6 +555,61 @@ async fn postgres_round_two_reconciliation_bridges_outage_from_completed_window(
     .fetch_one(&pool)
     .await?;
     assert!(following.0 <= bridged.1 && following.1 > bridged.1);
+    pool.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_reconciliation_revisits_old_open_dispute_by_id() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = reconciliation_database().await?;
+    let now = OffsetDateTime::now_utc();
+    fixture(
+        &pool,
+        Window {
+            start: now - Duration::days(33),
+            end: now - Duration::days(30),
+        },
+    )
+    .await?;
+    let mock = Arc::new(StripeMock {
+        late_dispute: true,
+        ..StripeMock::default()
+    });
+    let job = Reconciliation(StripeProvider {
+        pool: pool.clone(),
+        environment: ENVIRONMENT.into(),
+        merchant: Some(MERCHANT.into()),
+        live: false,
+        origin: "https://example.test".into(),
+        key: "sk_test_fixture".into(),
+        webhook_secret: "whsec_fixture".into(),
+        transport: mock.clone(),
+    });
+    let window = Window {
+        start: now - Duration::days(3),
+        end: now,
+    };
+    let discrepancy = || {
+        sqlx::query_as::<_, (String, String, String)>(
+            "SELECT reason,local_evidence->'fact'->>'status',provider_evidence->'fact'->>'status'
+         FROM payment_reconciliation_discrepancies WHERE reference='dp_match'",
+        )
+        .fetch_optional(&pool)
+    };
+    mock.bad_merchant.store(true, Ordering::Relaxed);
+    assert!(matches!(job.scan(window).await, Err(Error::InvalidInput)));
+    assert!(discrepancy().await?.is_none());
+    mock.bad_merchant.store(false, Ordering::Relaxed);
+    job.scan(window).await?;
+    assert_eq!(
+        discrepancy().await?,
+        Some(("status_mismatch".into(), "open".into(), "lost".into()))
+    );
+    job.scan(window).await?;
     pool.close().await;
     sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&root)

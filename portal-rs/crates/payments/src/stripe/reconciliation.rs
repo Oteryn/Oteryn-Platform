@@ -133,7 +133,37 @@ impl Reconciliation {
 
         provider.verify_merchant(merchant).await?;
         let mut remote = provider.list_facts(window, Some(window.start)).await?;
-        let local = local_facts(pool, &provider.environment, merchant, window, &remote).await?;
+        let revisits: Vec<String> = sqlx::query_scalar(
+            "WITH cursor AS (
+                 SELECT COALESCE((
+                     SELECT dispute_cursor FROM payment_reconciliation_runs
+                     WHERE environment=$1 AND merchant=$2 AND window_end<$3
+                     ORDER BY window_end DESC LIMIT 1
+                 ), '') AS after_id
+             ), latest AS (
+                 SELECT DISTINCT ON (dispute_id) dispute_id,status
+                 FROM stripe_dispute_revisions,cursor
+                 WHERE environment=$1 AND merchant=$2 AND dispute_id>after_id
+                 ORDER BY dispute_id,provider_time DESC,
+                          (status IN ('won','lost','withdrawn','prevented')) DESC,event_id
+             )
+             SELECT dispute_id FROM latest WHERE status IN ('open','inquiry')
+             ORDER BY dispute_id LIMIT 100",
+        )
+        .bind(&provider.environment)
+        .bind(merchant)
+        .bind(window.end)
+        .fetch_all(pool)
+        .await?;
+        let local = local_facts(
+            pool,
+            &provider.environment,
+            merchant,
+            window,
+            &remote,
+            &revisits,
+        )
+        .await?;
         // An object can predate the window even though its local effect falls
         // inside it. Check its ID before asserting absence. Only a 404 (or an
         // object that has no applicable money movement) counts as missing.
@@ -168,13 +198,15 @@ impl Reconciliation {
         let mut tx = pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
         let run: Option<Uuid> = sqlx::query_scalar(
-            "INSERT INTO payment_reconciliation_runs (environment, merchant, window_start, window_end)
-             VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING id",
+            "INSERT INTO payment_reconciliation_runs
+                 (environment, merchant, window_start, window_end, dispute_cursor)
+             VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING RETURNING id",
         )
         .bind(&provider.environment)
         .bind(merchant)
         .bind(window.start)
         .bind(window.end)
+        .bind(revisits.last())
         .fetch_optional(&mut *tx)
         .await?;
         let Some(run) = run else { return Ok(()) };
@@ -236,6 +268,7 @@ async fn local_facts(
     merchant: &str,
     window: Window,
     remote: &BTreeMap<Key, Remote>,
+    revisits: &[String],
 ) -> Result<BTreeMap<Key, Local>, Error> {
     let references = |kind| {
         remote
@@ -251,7 +284,12 @@ async fn local_facts(
         .bind(window.end)
         .bind(references("charge"))
         .bind(references("refund"))
-        .bind(references("dispute"))
+        .bind(
+            references("dispute")
+                .into_iter()
+                .chain(revisits.iter().map(String::as_str))
+                .collect::<Vec<_>>(),
+        )
         .fetch_all(pool)
         .await?;
     let mut local = BTreeMap::new();

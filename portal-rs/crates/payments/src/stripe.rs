@@ -534,6 +534,7 @@ impl StripeProvider {
         capture: &RefundReadback,
         refund: &crate::refund_policy::Refund,
         tagged: bool,
+        closed_dispute: Option<String>,
     ) -> Result<(i64, RefundOutcome), Error> {
         let merchant = self.merchant().ok_or(Error::Disabled)?;
         self.verify_merchant(merchant).await?;
@@ -589,8 +590,8 @@ impl StripeProvider {
                         "failed" | "canceled" => RefundOutcome::Refused(row.id.clone()),
                         _ => return Err(Error::Unavailable),
                     });
-                } else if !tagged
-                    && row.amount == refund.amount.minor_units
+                } else if ((!tagged || closed_dispute.is_some())
+                    && row.amount == refund.amount.minor_units)
                     && !matches!(row.status.as_str(), "failed" | "canceled")
                 {
                     ambiguous = true;
@@ -617,6 +618,9 @@ impl StripeProvider {
                         if succeeded > capture.principal - refund.amount.minor_units =>
                     {
                         RefundOutcome::Refused(reference)
+                    }
+                    (None, false, None) if closed_dispute.is_some() => {
+                        RefundOutcome::Refused(closed_dispute.ok_or(Error::Unavailable)?)
                     }
                     _ => return Err(Error::Unavailable),
                 };
