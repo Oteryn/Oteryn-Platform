@@ -399,7 +399,6 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
         ),
         ("unfreeze-outgoing", Command::UnfreezeOutgoing),
         ("reverse-transfer", Command::ReverseTransfer),
-        ("reconcile", Command::Reconcile),
         ("refund", Command::Refund),
         ("refund-coins", Command::RefundCoins { coins: 1 }),
     ] {

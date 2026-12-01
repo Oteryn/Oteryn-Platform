@@ -2889,7 +2889,6 @@
         "/admin/commerce/freeze-outgoing",
         "/admin/commerce/unfreeze-outgoing",
         "/admin/commerce/reverse-transfer",
-        "/admin/commerce/reconcile",
         "/admin/commerce/refund",
         "/admin/commerce/refund-coins"
       ],
@@ -2907,7 +2906,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/commerce/page.html:59",
+      "source": "crates/admin/src/commerce/page.html:64",
       "ordinal": 1,
       "action": "/admin/commerce/approvals/{{item.id}}",
       "actionVariants": [],

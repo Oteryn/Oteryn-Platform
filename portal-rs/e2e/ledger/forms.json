@@ -129,26 +129,6 @@
   {
     "template": "crates/admin/src/commerce/page.html",
     "line": 38,
-    "action": "/admin/commerce/reconcile",
-    "method": "POST",
-    "route_pattern": "/admin/commerce/reconcile",
-    "crate": "admin",
-    "fields": [
-      "_csrf",
-      "amount",
-      "days",
-      "reason",
-      "reason_code",
-      "request_id",
-      "target"
-    ],
-    "buttons": [
-      null
-    ]
-  },
-  {
-    "template": "crates/admin/src/commerce/page.html",
-    "line": 38,
     "action": "/admin/commerce/refund",
     "method": "POST",
     "route_pattern": "/admin/commerce/{action}",
@@ -248,7 +228,7 @@
   },
   {
     "template": "crates/admin/src/commerce/page.html",
-    "line": 59,
+    "line": 64,
     "action": "/admin/commerce/approvals/{id}",
     "method": "POST",
     "route_pattern": "/admin/commerce/approvals/{id}",
@@ -263,7 +243,7 @@
   },
   {
     "template": "crates/admin/src/commerce/page.html",
-    "line": 59,
+    "line": 64,
     "action": "/admin/commerce/cancellations/{id}",
     "method": "POST",
     "route_pattern": "/admin/commerce/cancellations/{id}",
@@ -278,7 +258,7 @@
   },
   {
     "template": "crates/admin/src/commerce/page.html",
-    "line": 81,
+    "line": 86,
     "action": "/admin/commerce",
     "method": "GET",
     "route_pattern": "/admin/commerce",

@@ -2901,6 +2901,15 @@ async fn reconcile_loads_charged_back_intent() {
             .to_vec(),
     )
     .unwrap();
+    assert!(!html.contains("action=\"/admin/commerce/reconcile\""));
+    let (_, link) = html
+        .split_once("href=\"/admin/commerce/reconcile?")
+        .unwrap();
+    let review_url = format!(
+        "/admin/commerce/reconcile?{}",
+        link.split_once('"').unwrap().0
+    );
+    assert_eq!(review_url, "/admin/commerce/reconcile?lang=en");
     let token = html
         .split("name=\"_csrf\" value=\"")
         .nth(1)
@@ -2911,10 +2920,25 @@ async fn reconcile_loads_charged_back_intent() {
     let payment = Uuid::now_v7();
     sqlx::query("INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state) VALUES ($1,$2,'test',$3,100,'PLN','chargeback')").bind(payment).bind(h.target).bind(payment.to_string()).execute(&h.pool).await.unwrap();
     let op = Uuid::now_v7();
+    let list = app
+        .clone()
+        .oneshot(
+            HttpRequest::get(review_url.as_str())
+                .header("host", "staff.test")
+                .header("cookie", &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list.status(), StatusCode::OK);
+    let list =
+        String::from_utf8(to_bytes(list.into_body(), 200000).await.unwrap().to_vec()).unwrap();
+    assert!(list.contains(&format!("href=\"?lang=en&amp;id={payment}\"")));
     let detail = app
         .clone()
         .oneshot(
-            HttpRequest::get(format!("/admin/commerce/reconcile?id={payment}"))
+            HttpRequest::get(format!("{review_url}&id={payment}"))
                 .header("host", "staff.test")
                 .header("cookie", &cookie)
                 .body(Body::empty())
@@ -3084,24 +3108,38 @@ async fn payment_qualification_requires_reconciliation_permission_and_valid_ids(
         .await
         .unwrap();
 
-    for (actor, query, expected) in [
+    for (actor, payments, query, expected) in [
         (
             h.actor,
+            true,
             format!("intent={id}&event={event}"),
             StatusCode::OK,
         ),
         (
             h.actor,
+            true,
             "intent=bad".to_string(),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
         (
             h.actor,
+            true,
             "event=bad%20id".to_string(),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
-        (h.second, format!("intent={id}"), StatusCode::FORBIDDEN),
-        (h.second, String::new(), StatusCode::OK),
+        (
+            h.second,
+            true,
+            format!("intent={id}"),
+            StatusCode::FORBIDDEN,
+        ),
+        (h.second, true, String::new(), StatusCode::OK),
+        (
+            h.actor,
+            false,
+            format!("intent={id}&event={event}"),
+            StatusCode::OK,
+        ),
     ] {
         let app = router(
             h.pool.clone(),
@@ -3112,7 +3150,10 @@ async fn payment_qualification_requires_reconciliation_permission_and_valid_ids(
             Session(actor, h.pool.clone()),
             Authority(h.pool.clone()),
             h.effects(),
-            flags(),
+            Flags {
+                payments,
+                ..flags()
+            },
         );
         let response = app
             .oneshot(
@@ -3132,6 +3173,10 @@ async fn payment_qualification_requires_reconciliation_permission_and_valid_ids(
                 .to_vec(),
         )
         .unwrap();
+        assert_eq!(
+            html.contains("href=\"/admin/commerce/reconcile?lang=en\""),
+            actor == h.actor && payments && expected == StatusCode::OK
+        );
         if actor == h.actor && expected == StatusCode::OK {
             assert!(html.contains("<dd>Refunded</dd>"));
             assert!(html.contains("<dd>4.99 PLN</dd>"));
