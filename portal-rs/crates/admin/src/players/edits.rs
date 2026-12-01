@@ -90,10 +90,12 @@ impl Field {
             (Self::Status, "suspended") => Ok(Edit::Status("suspended")),
             (Self::Email, address) => {
                 let origin = settings.email_origin.clone().ok_or(Error::Forbidden)?;
+                let submission = submission.filter(|id| !id.is_nil()).ok_or(Error::Invalid)?;
                 if !valid_email(address) {
                     return Err(Error::Invalid);
                 }
                 Ok(Edit::Email {
+                    submission,
                     address: normalize_email(address),
                     origin,
                 })
@@ -104,10 +106,17 @@ impl Field {
 }
 
 pub(super) enum Edit {
-    Note { submission: Uuid, body: String },
+    Note {
+        submission: Uuid,
+        body: String,
+    },
     Flag(bool),
     Status(&'static str),
-    Email { address: String, origin: String },
+    Email {
+        submission: Uuid,
+        address: String,
+        origin: String,
+    },
 }
 
 impl Edit {
@@ -208,11 +217,19 @@ impl Edit {
                     suspended: next == "suspended",
                 }
             }
-            Self::Email { address, origin } => {
+            Self::Email {
+                submission,
+                address,
+                origin,
+            } => {
                 if protected || actor == target || !verified || status != "active" {
                     return Err(Error::Forbidden);
                 }
-                let request = queue_email_change(db, target, &address, &origin).await?;
+                let Some(request) =
+                    queue_email_change(db, actor, target, submission, &address, &origin).await?
+                else {
+                    return Ok(None);
+                };
                 AuditChange::AccountEmail {
                     account: target,
                     request,
@@ -251,10 +268,32 @@ pub(super) async fn needs_review(db: &mut PgConnection, target: Uuid) -> Result<
 
 async fn queue_email_change(
     db: &mut PgConnection,
+    actor: Uuid,
     target: Uuid,
+    submission: Uuid,
     address: &str,
     origin: &str,
-) -> Result<Uuid, Error> {
+) -> Result<Option<Uuid>, Error> {
+    // The account lock serializes submissions for this target, including with
+    // password reset. A cancelled proposal still owns its submission ID.
+    let replay: Option<bool> = sqlx::query_scalar(
+        "SELECT account_id=$2 AND staff_submission_actor=$3 AND new_email=$4
+         FROM account_email_changes WHERE staff_submission_id=$1",
+    )
+    .bind(submission)
+    .bind(target)
+    .bind(actor)
+    .bind(address)
+    .fetch_optional(&mut *db)
+    .await?;
+    if let Some(matches) = replay {
+        return if matches {
+            Ok(None)
+        } else {
+            Err(Error::Conflict)
+        };
+    }
+
     // The staff action already holds the account row. Try the identity address
     // lock without waiting to avoid a lock inversion with the owner flow.
     let claimed: bool =
@@ -300,9 +339,10 @@ async fn queue_email_change(
     let id: Uuid = sqlx::query_scalar(
         "INSERT INTO account_email_changes
             (account_id, kind, old_email, new_email, confirmation_hash, revert_hash,
-             immediate, apply_after, expires_at, revert_until, initiated_by_staff)
+             immediate, apply_after, expires_at, revert_until, initiated_by_staff,
+             staff_submission_id, staff_submission_actor)
          VALUES ($1, 'primary', $2, $3, $4, $5, false, now()+interval '7 days',
-                 now()+interval '8 days', now()+interval '30 days', true)
+                 now()+interval '8 days', now()+interval '30 days', true, $6, $7)
          RETURNING id",
     )
     .bind(target)
@@ -310,6 +350,8 @@ async fn queue_email_change(
     .bind(address)
     .bind(token_hash(&confirmation))
     .bind(token_hash(&revert))
+    .bind(submission)
+    .bind(actor)
     .fetch_one(&mut *db)
     .await?;
     let body = format!(
@@ -326,7 +368,7 @@ async fn queue_email_change(
     .bind(body)
     .execute(&mut *db)
     .await?;
-    Ok(id)
+    Ok(Some(id))
 }
 
 #[cfg(test)]
@@ -383,6 +425,12 @@ mod tests {
             Field::Email.validate("invalid", &enabled, Some(Uuid::now_v7())),
             Err(Error::Invalid)
         ));
+        for submission in [None, Some(Uuid::nil())] {
+            assert!(matches!(
+                Field::Email.validate("new@example.test", &enabled, submission),
+                Err(Error::Invalid)
+            ));
+        }
         assert!(matches!(
             Field::Flag.validate("true", &enabled, Some(Uuid::now_v7())),
             Err(Error::Invalid)

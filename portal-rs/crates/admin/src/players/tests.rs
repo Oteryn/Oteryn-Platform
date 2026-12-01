@@ -2038,6 +2038,23 @@ async fn staff_security_post(
         .status()
 }
 
+fn staff_email_submission(html: &str) -> Uuid {
+    html.split_once("id=\"account-email\"")
+        .unwrap()
+        .0
+        .rsplit_once("<form")
+        .unwrap()
+        .1
+        .split_once("name=\"submission\" value=\"")
+        .unwrap()
+        .1
+        .split_once('"')
+        .unwrap()
+        .0
+        .parse()
+        .unwrap()
+}
+
 #[tokio::test]
 async fn postgres_staff_email_requires_worker_delivery() {
     const CASE: &str = "OTERYN_TEST_STAFF_EMAIL_CASE";
@@ -2170,6 +2187,7 @@ async fn postgres_staff_email_requires_worker_delivery() {
             Request::get(&path)
                 .header("host", HOST)
                 .header("cookie", &cookie)
+                .header("accept-language", locale)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2192,8 +2210,14 @@ async fn postgres_staff_email_requires_worker_delivery() {
         .split('"')
         .next()
         .unwrap();
-    let action = "action=account-email&reason=support_case&body=NEXT%40example.invalid";
-    let status = staff_security_post(&app, &path, HOST, &cookie, csrf, action).await;
+    let submission = if ready {
+        staff_email_submission(html)
+    } else {
+        Uuid::now_v7()
+    };
+    let form = "action=account-email&reason=support_case&body=NEXT%40example.invalid";
+    let action = format!("{form}&submission={submission}");
+    let status = staff_security_post(&app, &path, HOST, &cookie, csrf, &action).await;
     assert_eq!(
         status,
         if ready {
@@ -2205,17 +2229,24 @@ async fn postgres_staff_email_requires_worker_delivery() {
     );
 
     if ready {
-        let bad = "action=account-email&reason=support_case&body=invalid";
+        let bad = format!(
+            "action=account-email&reason=support_case&body=invalid&submission={submission}"
+        );
         assert_eq!(
-            staff_security_post(&app, &path, HOST, &cookie, csrf, bad).await,
+            staff_security_post(&app, &path, HOST, &cookie, csrf, &bad).await,
             StatusCode::UNPROCESSABLE_ENTITY
         );
         assert_eq!(
-            staff_security_post(&app, &path, HOST, &cookie, "invalid-csrf", action).await,
+            staff_security_post(&app, &path, HOST, &cookie, "invalid-csrf", &action).await,
             StatusCode::FORBIDDEN
         );
         assert_eq!(
-            staff_security_post(&app, &path, HOST, &cookie, csrf, action).await,
+            staff_security_post(&app, &path, HOST, &cookie, csrf, &action).await,
+            StatusCode::SEE_OTHER
+        );
+        let another = format!("{form}&submission={}", Uuid::now_v7());
+        assert_eq!(
+            staff_security_post(&app, &path, HOST, &cookie, csrf, &another).await,
             StatusCode::CONFLICT
         );
     } else if case == "split-host" {
@@ -2305,6 +2336,202 @@ async fn postgres_staff_email_requires_worker_delivery() {
     } else {
         assert_eq!(counts, (0, 0, 0));
     }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_staff_email_replay_preserves_password_reset_cancellation() {
+    use oteryn_identity::{breach, email_change, export, reset, verify::token_hash};
+    const HOST: &str = "staff.test";
+    const OWNER_EMAIL: &str = "player@example.invalid";
+    const ORIGIN: &str = "https://portal.example.invalid";
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open().await.expect("PORTAL_TEST_DATABASE_URL required");
+    for (id, email) in [
+        (db.approver, "admin@example.invalid"),
+        (db.target, OWNER_EMAIL),
+    ] {
+        sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'synthetic-hash','active','en',now())")
+            .bind(id).bind(email).execute(&db.pool).await.unwrap();
+    }
+    let cookie = staff_security_cookie(&db.pool, db.approver, 'c').await;
+    let make_app = |pool| {
+        http::configured_router_from(
+            pool,
+            &|key| match key {
+                "OTERYN_ADMIN_PANEL"
+                | "OTERYN_ADMIN_PLAYERS"
+                | "OTERYN_ADMIN_ACCOUNT_SECURITY_EDITS_ENABLED" => Some("true".into()),
+                "OTERYN_ADMIN_HOST" => Some(HOST.into()),
+                "OTERYN_MFA_KEY" => Some("ab".repeat(32)),
+                _ => None,
+            },
+            |_| Some(ORIGIN.into()),
+        )
+        .unwrap()
+    };
+    let path = format!("/admin/players/{}", db.target);
+    let csrf = "a".repeat(64);
+    let submission = Uuid::now_v7();
+    let fields = "action=account-email&reason=support_case&body=NEXT%40example.invalid";
+    let form = format!("{fields}&submission={submission}");
+    let app = make_app(db.pool.clone());
+    assert_eq!(
+        staff_security_post(&app, &path, HOST, &cookie, &csrf, &form).await,
+        StatusCode::SEE_OTHER
+    );
+    drop(app);
+    let original: Uuid = sqlx::query_scalar(
+        "SELECT id FROM account_email_changes WHERE account_id=$1 AND cancelled_at IS NULL",
+    )
+    .bind(db.target)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    let token = "b".repeat(64);
+    sqlx::query("INSERT INTO account_password_resets(account_id,token_hash,expires_at,recovery_email) VALUES($1,$2,now()+interval '1 hour',$3)")
+        .bind(db.target).bind(token_hash(&token)).bind(OWNER_EMAIL).execute(&db.pool).await.unwrap();
+    let password = "A new password for the reset fixture";
+    let digest = breach::sha1_hex(password);
+    sqlx::query("INSERT INTO registration_password_ranges(prefix,suffixes,complete,complete_xact,expires_at) VALUES($1,ARRAY[]::text[],true,pg_current_xact_id(),now()+interval '1 hour')")
+        .bind(&digest[..5]).execute(&db.pool).await.unwrap();
+    assert_eq!(
+        reset::complete(
+            &db.pool,
+            reset::Input {
+                email: OWNER_EMAIL.into(),
+                token,
+                password: password.into(),
+                password_confirmation: password.into(),
+            },
+        )
+        .await
+        .unwrap(),
+        reset::Completion::Completed
+    );
+    let cancelled_at: time::OffsetDateTime =
+        sqlx::query_scalar("SELECT cancelled_at FROM account_email_changes WHERE id=$1")
+            .bind(original)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+
+    let options = db
+        .pool
+        .connect_options()
+        .as_ref()
+        .clone()
+        .options([("search_path", &db.schema)]);
+    let restarted_pool = PgPoolOptions::new().connect_with(options).await.unwrap();
+    let app = make_app(restarted_pool.clone());
+    assert_eq!(
+        staff_security_post(&app, &path, HOST, &cookie, &csrf, &form).await,
+        StatusCode::SEE_OTHER
+    );
+    let proposals: Vec<(Uuid, Option<time::OffsetDateTime>)> = sqlx::query_as(
+        "SELECT id,cancelled_at FROM account_email_changes WHERE account_id=$1 ORDER BY id",
+    )
+    .bind(db.target)
+    .fetch_all(&restarted_pool)
+    .await
+    .unwrap();
+    assert_eq!(proposals, [(original, Some(cancelled_at))]);
+    let altered = form.replace("NEXT%40", "OTHER%40");
+    assert_eq!(
+        staff_security_post(&app, &path, HOST, &cookie, &csrf, &altered).await,
+        StatusCode::CONFLICT
+    );
+    for invalid in [
+        fields.to_owned(),
+        format!("{fields}&submission={}", Uuid::nil()),
+    ] {
+        assert_eq!(
+            staff_security_post(&app, &path, HOST, &cookie, &csrf, &invalid).await,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    assert_eq!(
+        staff_security_post(&app, &path, HOST, &cookie, "invalid-csrf", &form).await,
+        StatusCode::FORBIDDEN
+    );
+    for statement in [
+        "SELECT change_id FROM account_email_change_mail",
+        "SELECT (after->>'request')::uuid FROM audit_log WHERE action='players.email.change_requested'",
+    ] {
+        let ids: Vec<Uuid> = sqlx::query_scalar(statement)
+            .fetch_all(&restarted_pool)
+            .await
+            .unwrap();
+        assert_eq!(ids, [original]);
+    }
+
+    let sender = std::sync::Arc::new(oteryn_notify::CaptureSender::default());
+    let worker = email_change::Worker {
+        service: email_change::Service {
+            pool: restarted_pool.clone(),
+            enabled: true,
+            security: std::sync::Arc::new(email_change::DenySecurity),
+            origin: ORIGIN.into(),
+        },
+        sender: sender.clone(),
+    };
+    worker.tick().await.unwrap();
+    assert!(sender.emails.lock().unwrap().is_empty());
+
+    let owner_session = "d".repeat(64);
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until,authorization_generation) SELECT $1,id,$2,'test',now()+interval '1 hour',now()+interval '1 hour',now()+interval '5 minutes',native_security_generation FROM accounts WHERE id=$3")
+        .bind(token_hash(&owner_session)).bind(&csrf).bind(db.target).execute(&restarted_pool).await.unwrap();
+    let body = export::stream_download(
+        &restarted_pool,
+        &export::ExportConfig { enabled: true },
+        &owner_session,
+    )
+    .await
+    .unwrap();
+    let export: serde_json::Value =
+        serde_json::from_slice(&to_bytes(body, 1_000_000).await.unwrap()).unwrap();
+    let changes = export["account_email_changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0]["id"], original.to_string());
+    assert!(changes[0]["cancelled_at"].is_string());
+    assert!(changes[0].get("staff_submission_id").is_none());
+    assert!(changes[0].get("staff_submission_actor").is_none());
+
+    let page = app
+        .clone()
+        .oneshot(
+            Request::get(&path)
+                .header("host", HOST)
+                .header("cookie", &cookie)
+                .header("accept-language", "en")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = to_bytes(page.into_body(), 100_000).await.unwrap();
+    let html = std::str::from_utf8(&html).unwrap();
+    assert!(!html.contains("An email change is awaiting owner approval"));
+    let fresh_submission = staff_email_submission(html);
+    assert_ne!(submission, fresh_submission);
+    let fresh_form = format!("{fields}&submission={fresh_submission}");
+    assert_eq!(
+        staff_security_post(&app, &path, HOST, &cookie, &csrf, &fresh_form).await,
+        StatusCode::SEE_OTHER
+    );
+    let live: (i64, bool) = sqlx::query_as(
+        "SELECT count(*), bool_and(id <> $2) FROM account_email_changes
+         WHERE account_id=$1 AND cancelled_at IS NULL",
+    )
+    .bind(db.target)
+    .bind(original)
+    .fetch_one(&restarted_pool)
+    .await
+    .unwrap();
+    assert_eq!(live, (1, true));
+    restarted_pool.close().await;
     db.close().await;
 }
 

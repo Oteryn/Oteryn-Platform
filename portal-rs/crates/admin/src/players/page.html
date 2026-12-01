@@ -100,6 +100,7 @@
 {% else %}
 <form method="post" action="/admin/players/{{ row.id }}" class="op-stack">
 <input type="hidden" name="_csrf" value="{{ csrf }}">
+<input type="hidden" name="submission" value="{{ email_submission }}">
 <div class="op-field"><label for="account-email">{{ email_label }}</label><input class="op-input" id="account-email" type="email" name="body" maxlength="254" required aria-describedby="email-help"></div>
 <p id="email-help">{{ email_help }}</p>
 {% let reason_id = "email-reason" %}{% include "edit-reason.html" %}
