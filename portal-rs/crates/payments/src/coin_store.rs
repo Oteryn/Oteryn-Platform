@@ -364,6 +364,13 @@ struct OrderRow {
     sandbox_expired: bool,
     environment: String,
 }
+
+pub(crate) struct CheckoutStatus {
+    pub(crate) order: CoinOrder,
+    pub(crate) bound: bool,
+    pub(crate) sandbox_actions: bool,
+}
+
 fn stripe_environment(environment: &str) -> bool {
     environment.starts_with("stripe:")
 }
@@ -611,9 +618,12 @@ impl CoinPurchases {
         Ok(())
     }
 
-    /// Checkout and sandbox payment refuse a restricted payer before any
-    /// provider call (409, changed account eligibility).
-    async fn payable(&self, payer: Uuid, order: Uuid, stage: &str) -> Result<bool, CoinError> {
+    /// Read any payment restriction and whether the order has a maturity policy.
+    async fn payment_eligibility(
+        &self,
+        payer: Uuid,
+        order: Uuid,
+    ) -> Result<(Option<String>, bool), CoinError> {
         let mut connection = self.pool.acquire().await?;
         let restriction = self.restriction(&mut connection, payer).await?;
         let policy: Option<String> = sqlx::query_scalar(
@@ -637,7 +647,13 @@ impl CoinPurchases {
         };
         let restriction =
             restriction.or_else(|| requote.then(|| "purchase_requote_required".to_owned()));
-        drop(connection);
+        Ok((restriction, has_policy))
+    }
+
+    /// Checkout and sandbox payment refuse a restricted payer before any
+    /// provider call (409, changed account eligibility).
+    async fn payable(&self, payer: Uuid, order: Uuid, stage: &str) -> Result<bool, CoinError> {
+        let (restriction, has_policy) = self.payment_eligibility(payer, order).await?;
         match restriction {
             None => Ok(has_policy),
             Some(reason) => {
@@ -1241,14 +1257,20 @@ impl CoinPurchases {
         &self,
         payer: Uuid,
         order: Uuid,
-    ) -> Result<(CoinOrder, bool), CoinError> {
+    ) -> Result<CheckoutStatus, CoinError> {
         self.enabled()?;
         let row = self.find_order(payer, order).await?;
         let bound = self.checkout_binding(&row).await?;
-        if bound && self.sandbox_enabled() && row.order.state == OrderState::AwaitingPayment {
+        let sandbox_actions =
+            bound && self.sandbox_enabled() && row.order.state == OrderState::AwaitingPayment;
+        if sandbox_actions {
             self.payable(payer, order, "checkout").await?;
         }
-        Ok((row.order, bound))
+        Ok(CheckoutStatus {
+            order: row.order,
+            bound,
+            sandbox_actions,
+        })
     }
 
     async fn checkout_binding(&self, row: &OrderRow) -> Result<bool, CoinError> {
@@ -2548,6 +2570,134 @@ pub(super) mod cutover_tests {
         ] {
             let response = app.clone().oneshot(post(token, action)?).await?;
             assert_eq!(response.status(), status);
+            assert_eq!(has_intent().await?, status == StatusCode::SEE_OTHER);
+        }
+        assert_eq!(fixture.service.balance(payer).await?.available_coins, 100);
+        drop(app);
+        fixture.close().await
+    }
+
+    #[tokio::test]
+    async fn sandbox_checkout_hides_actions_until_hold_release() -> TestResult {
+        use axum::{
+            body::{Body, to_bytes},
+            http::{Request, StatusCode, header},
+        };
+        use sha2::{Digest, Sha256};
+        use tower::ServiceExt;
+
+        let fixture = Fixture::open().await?;
+        let payer = fixture.payer;
+        let request = fixture.request().await?;
+        let Created::Inserted(row) = fixture.service.insert_order(payer, &request).await? else {
+            return Err("expected a fresh order".into());
+        };
+        let token = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
+        let csrf = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
+        sqlx::query("INSERT INTO web_sessions(id_hash,csrf_token,account_id,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES($1,$2,$3,'test',now()+interval '30 minutes',now()+interval '1 day')")
+            .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(&csrf).bind(payer).execute(&fixture.pool).await?;
+        let cookie = format!("{}={token}", oteryn_web::session::COOKIE_NAME);
+        let path = crate::coin::checkout_path(row.order.order_id);
+        let has_intent = || {
+            sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM payment_intents WHERE id=$1)")
+                .bind(row.intent)
+                .fetch_one(&fixture.pool)
+        };
+        let origin = fixture.service.settings.origin.clone();
+        let service = crate::coin_store::CoinPurchases::new(
+            fixture.pool.clone(),
+            fixture.service.settings.clone(),
+            TestProvider::new(&[9; 32])?,
+            Arc::new(Host(fixture.pool.clone())),
+        );
+        let app = crate::coin_http::router(fixture.pool.clone(), Some(Arc::new(service)));
+        let get = async || -> TestResult<String> {
+            let request = Request::get(&path)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())?;
+            let response = app.clone().oneshot(request).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html =
+                String::from_utf8(to_bytes(response.into_body(), 16 * 1024).await?.to_vec())?;
+            assert!(html.contains("data-payment-state"));
+            Ok(html)
+        };
+        let post = |token: &str, action: &str| {
+            Request::post(&path)
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, &origin)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .extension(oteryn_web::csrf::CsrfConfig {
+                    trusted_origins: vec![origin.clone()],
+                    ..Default::default()
+                })
+                .body(Body::from(format!("_csrf={token}&action={action}")))
+        };
+        let assert_actions = |html: &str, visible| {
+            for action in ["pay", "fail"] {
+                assert_eq!(
+                    html.contains(&format!(r#"name="action" value="{action}""#)),
+                    visible,
+                    "sandbox {action} form visibility"
+                );
+            }
+        };
+        let refusal_count = || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM audit_log WHERE action='coin_purchase.payment_refused'",
+            )
+            .fetch_one(&fixture.pool)
+        };
+
+        assert_actions(&get().await?, true);
+        assert!(!has_intent().await?);
+        let hold = sqlx::query_scalar::<_, Uuid>(
+            "INSERT INTO coin_purchase_holds(account_id,order_id,reason)
+             VALUES($1,$2,'reversal_insufficient_balance') RETURNING hold_id",
+        )
+        .bind(payer)
+        .bind(row.order.order_id)
+        .fetch_one(&fixture.pool)
+        .await?;
+
+        let held = Request::get(&path)
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())?;
+        let response = app.clone().oneshot(held).await?;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let html = String::from_utf8(to_bytes(response.into_body(), 16 * 1024).await?.to_vec())?;
+        assert_actions(&html, false);
+        assert!(!has_intent().await?);
+        assert_eq!(refusal_count().await?, 1);
+        for action in ["pay", "fail"] {
+            let response = app.clone().oneshot(post(&csrf, action)?).await?;
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+        }
+        assert_eq!(refusal_count().await?, 3);
+        assert_eq!(
+            fixture.service.order(payer, request.request_id).await?,
+            row.order
+        );
+        assert!(!has_intent().await?);
+
+        let mut tx = fixture.pool.begin().await?;
+        assert!(
+            release_purchase_hold_in(&mut tx, payer, Uuid::now_v7(), hold, "review completed")
+                .await?
+                .is_some()
+        );
+        tx.commit().await?;
+        assert_actions(&get().await?, true);
+        assert!(!has_intent().await?);
+        for (token, action, status) in [
+            ("bad", "pay", StatusCode::FORBIDDEN),
+            (csrf.as_str(), "unknown", StatusCode::BAD_REQUEST),
+            (csrf.as_str(), "pay", StatusCode::SEE_OTHER),
+        ] {
+            assert_eq!(
+                app.clone().oneshot(post(token, action)?).await?.status(),
+                status
+            );
             assert_eq!(has_intent().await?, status == StatusCode::SEE_OTHER);
         }
         assert_eq!(fixture.service.balance(payer).await?.available_coins, 100);

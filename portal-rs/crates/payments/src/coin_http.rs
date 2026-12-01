@@ -21,7 +21,7 @@ use crate::account::Locale;
 use crate::coin::{
     CHECKOUT_PATH, CoinOrderRequest, MAX_REQUEST_BYTES, OrderState, canonical_id, checkout_path,
 };
-use crate::coin_store::{CoinError, CoinPurchases};
+use crate::coin_store::{CheckoutStatus, CoinError, CoinPurchases};
 
 pub(crate) mod browser;
 
@@ -246,7 +246,7 @@ struct CheckoutPage {
     coins: i64,
     price: String,
     state: String,
-    awaiting: bool,
+    sandbox_actions: bool,
     sandbox: bool,
     start_stripe: bool,
     refundable: bool,
@@ -301,7 +301,11 @@ async fn page(
         return Redirect::to(&format!("/{}/login", query.lang.as_deref().unwrap_or("pl")))
             .into_response();
     };
-    let (order, bound) = match service.checkout_status(account, order).await {
+    let CheckoutStatus {
+        order,
+        bound,
+        sandbox_actions,
+    } = match service.checkout_status(account, order).await {
         Ok(status) => status,
         Err(error) => return refusal(error),
     };
@@ -320,7 +324,7 @@ async fn page(
         coins: order.coins,
         price: order.price.display(),
         state: locale.text(order.display_state()),
-        awaiting: sandbox && awaiting,
+        sandbox_actions,
         start_stripe: bound && !sandbox && awaiting && !returned,
         refundable: service.refunds_enabled()
             && order.state == OrderState::Paid
