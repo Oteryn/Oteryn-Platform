@@ -99,6 +99,7 @@ struct Discussion<'a> {
     signed_in: bool,
     login_mounted: bool,
     csrf: Option<String>,
+    submission_id: Uuid,
     page: i64,
     pages: Pages,
 }
@@ -156,6 +157,7 @@ async fn show(
             chrome.login_mounted
         }),
         csrf,
+        submission_id: Uuid::now_v7(),
         page: query.page.unwrap_or(1),
         pages,
     })
@@ -164,6 +166,7 @@ async fn show(
 #[derive(Deserialize)]
 struct ReplyForm {
     body: String,
+    submission_id: Option<Uuid>,
 }
 
 async fn submit(
@@ -181,7 +184,10 @@ async fn submit(
         &slug,
         account,
         &hash,
-        Write::Reply(&form.body),
+        Write::Reply {
+            body: &form.body,
+            submission_id: form.submission_id,
+        },
     )
     .await
     .map_err(|error| failure(&lang, error))?;

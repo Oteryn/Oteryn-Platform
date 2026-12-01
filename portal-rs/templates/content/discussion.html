@@ -6,6 +6,7 @@
 {% if let Some(token) = csrf %}
 <form method="post" action="/{{ lang }}/news/{{ slug }}/discussion" class="op-stack">
   <input type="hidden" name="_csrf" value="{{ token }}">
+  <input type="hidden" name="submission_id" value="{{ submission_id }}">
   <label for="discussion-body">{{ self.text("discussion-new") }}</label>
   <p id="discussion-guidance">{{ self.text("discussion-guidance") }}</p>
   <textarea id="discussion-body" name="body" class="op-input" rows="4" maxlength="2000" required aria-describedby="discussion-guidance"></textarea>

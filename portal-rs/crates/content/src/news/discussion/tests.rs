@@ -1,10 +1,14 @@
 use super::*;
 use axum::{
+    Router,
     body::Body,
     http::{Request, StatusCode, header},
 };
 use sha2::{Digest, Sha256};
-use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
+use sqlx::{
+    AssertSqlSafe,
+    postgres::{PgPoolCopyExt, PgPoolOptions},
+};
 use tower::ServiceExt;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -72,16 +76,11 @@ async fn postgres_article_discussion_lifecycle() -> TestResult {
     sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&root)
         .await?;
-    let path = format!("SET search_path TO {schema}");
     let pool = PgPoolOptions::new()
-        .after_connect(move |conn, _| {
-            let path = path.clone();
-            Box::pin(async move {
-                sqlx::query(AssertSqlSafe(path)).execute(conn).await?;
-                Ok(())
-            })
-        })
-        .connect(&url)
+        .connect_with(
+            url.parse::<sqlx::postgres::PgConnectOptions>()?
+                .options([("search_path", &schema)]),
+        )
         .await?;
     let result = lifecycle(&pool).await;
     pool.close().await;
@@ -92,7 +91,7 @@ async fn postgres_article_discussion_lifecycle() -> TestResult {
 }
 
 async fn lifecycle(pool: &PgPool) -> TestResult {
-    oteryn_db::migrate(pool).await?;
+    oteryn_db::MIGRATOR.run_to(20261205101200, pool).await?;
     let author = account(pool, None).await?;
     let editor = account(pool, Some("content_editor")).await?;
     let author_hash = author.session_proof.ok_or("author session")?.session_hash;
@@ -107,12 +106,21 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
     .bind(slug)
     .execute(pool)
     .await?;
+    let legacy: Uuid = sqlx::query_scalar(
+        "INSERT INTO news_discussion_replies(news_id,author_id,body,status,created_at)
+         SELECT id,$2,'An older reply','published',now()-interval '2 hours'
+         FROM news WHERE slug=$1 RETURNING id",
+    )
+    .bind(slug)
+    .bind(author.account)
+    .fetch_one(pool)
+    .await?;
+    oteryn_db::migrate(pool).await?;
     let auth =
         MutationAuthorization::new(std::sync::Arc::new(oteryn_admin::rbac::Authorizer::new(
             pool.clone(),
             oteryn_admin::web::PortalIdentity::configured(pool.clone()),
         )));
-    let article_reply = Write::Reply("A reply with 2 < 3");
     assert!(matches!(
         write(
             pool,
@@ -120,7 +128,7 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
             "draft",
             author.account,
             &author_hash,
-            Write::Reply("Draft reply")
+            new_reply("Draft reply")
         )
         .await,
         Err(Error::NotFound)
@@ -132,7 +140,7 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
             slug,
             author.account,
             &author_hash,
-            Write::Reply("**markup**")
+            new_reply("**markup**")
         )
         .await,
         Err(Error::Invalid)
@@ -144,58 +152,85 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
             slug,
             author.account,
             &[],
-            Write::Reply("Stale session")
+            new_reply("Stale session")
         )
         .await,
         Err(Error::Forbidden)
     ));
-    write(
-        pool,
-        "en",
-        slug,
-        author.account,
-        &author_hash,
-        article_reply,
-    )
-    .await?;
-    let id: Uuid = sqlx::query_scalar("SELECT id FROM news_discussion_replies")
-        .fetch_one(pool)
-        .await?;
-
-    let app = super::super::configured_router_from(pool.clone(), &|key| match key {
-        "OTERYN_PUBLIC_ORIGIN" => Some("https://players.example.test/".into()),
-        "OTERYN_ADMIN_PANEL" => Some("true".into()),
-        "OTERYN_ADMIN_HOST" => Some("staff.example.test".into()),
-        "OTERYN_MFA_KEY" => Some("11".repeat(32)),
-        _ => None,
-    })?;
-    let staff_path = format!("/admin/news/discussions/{id}?lang=pl");
-    let visit_review = async |host, cookie: &str| {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::get(&staff_path)
-                    .header(header::HOST, host)
-                    .header(header::COOKIE, cookie)
-                    .body(Body::empty())?,
-            )
+    let posting_app = discussion_app(pool.clone(), "https://players.example.test", false)?;
+    let author_cookie = browser_cookie(pool, author.account).await?;
+    let path = format!("/en/news/{slug}/discussion");
+    let (csrf, submission_id) = reply_form(&posting_app, &path, &author_cookie).await?;
+    let form = format!("_csrf={csrf}&submission_id={submission_id}");
+    let fields = format!("{form}&body=A+reply+with+2+%3C+3");
+    let first = post_reply(&posting_app, &path, &author_cookie, &fields).await?;
+    assert_eq!(first.status(), StatusCode::SEE_OTHER);
+    let id: Uuid =
+        sqlx::query_scalar("SELECT id FROM news_discussion_replies WHERE status='pending'")
+            .fetch_one(pool)
             .await?;
-        Ok::<_, Box<dyn std::error::Error>>(response)
-    };
+    let worker_pool = PgPoolOptions::new()
+        .connect_with((*pool.connect_options()).clone())
+        .await?;
+    let worker = discussion_app(worker_pool.clone(), "https://players.example.test", false)?;
+    let retry = post_reply(&worker, &path, &author_cookie, &fields).await?;
+    assert_eq!(retry.status(), first.status());
+    assert_eq!(
+        retry.headers()[header::LOCATION],
+        first.headers()[header::LOCATION]
+    );
+    let replies: Vec<(Uuid, String, i64)> =
+        sqlx::query_as("SELECT id,status,revision FROM news_discussion_replies ORDER BY id")
+            .fetch_all(pool)
+            .await?;
+    assert_eq!(
+        replies,
+        [(legacy, "published".into(), 1), (id, "pending".into(), 1)]
+    );
+    let pl_path = format!("/pl/news/{slug}/discussion");
+    let retry_pl = post_reply(&worker, &pl_path, &author_cookie, &fields).await?;
+    assert_eq!(retry_pl.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        retry_pl.headers()[header::LOCATION],
+        format!("{pl_path}#replies")
+    );
+    for (invalid, expected) in [
+        (format!("{form}&body=Changed+body"), StatusCode::CONFLICT),
+        (
+            format!("{form}&body=%2A%2Amarkup%2A%2A"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            format!("_csrf={csrf}&body=Missing+key"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            format!("_csrf={csrf}&submission_id=invalid&body=Invalid+key"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            fields.replace(&csrf, &"0".repeat(64)),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let refused = post_reply(&worker, &pl_path, &author_cookie, &invalid).await?;
+        assert_eq!(refused.status(), expected);
+    }
+    let app = discussion_app(pool.clone(), "https://players.example.test/", true)?;
+    let staff_path = format!("/admin/news/discussions/{id}?lang=pl");
+    let visit_review = async |host, cookie: &str| get(&app, &staff_path, host, cookie).await;
     let anonymous = visit_review("staff.example.test", "").await?;
     assert_eq!(anonymous.status(), StatusCode::SEE_OTHER);
 
-    let bearer = format!("{:x}", Sha256::digest(Uuid::now_v7().as_bytes()));
-    sqlx::query(
-        "INSERT INTO web_sessions(id_hash,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token)
-         VALUES($1,now()+interval '1 hour',now()+interval '1 day','discussion-review',$2)",
-    )
-    .bind(Sha256::digest(bearer.as_bytes()).to_vec())
-    .bind("a".repeat(64))
-    .execute(pool)
-    .await?;
-    let cookie = format!("{}={bearer}", oteryn_web::session::COOKIE_NAME);
-    crate::test_staff::browser(pool, editor.account, &cookie).await?;
+    let cookie = browser_cookie(pool, editor.account).await?;
+    for staff_path in ["/admin/news", "/admin/news/discussions", &staff_path] {
+        assert_eq!(
+            get(&posting_app, staff_path, "staff.example.test", &cookie)
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
     let wrong_host = visit_review("players.example.test", &cookie).await?;
     assert_eq!(wrong_host.status(), StatusCode::NOT_FOUND);
     let review = visit_review("staff.example.test", &cookie).await?;
@@ -211,6 +246,44 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
 
     let encoded = "A reply with 2 &#60; 3";
     for lang in ["en", "pl"] {
+        let article_path = format!("/{lang}/news/{slug}");
+        let discussion_path = format!("{article_path}/discussion");
+        let article = get_html(&posting_app, &article_path, "players.example.test", "").await?;
+        assert!(article.contains(&format!("href=\"{discussion_path}\"")));
+        assert!(!article.contains("/admin/news/discussions"));
+        let own = get_html(
+            &app,
+            &discussion_path,
+            "players.example.test",
+            &author_cookie,
+        )
+        .await?;
+        assert_eq!(own.matches(&format!("id=\"reply-{id}\"")).count(), 1);
+        assert!(own.contains(encoded));
+        assert!(own.contains("An older reply"));
+        let pending_label = if lang == "pl" {
+            "Oczekuje na moderację"
+        } else {
+            "Awaiting review"
+        };
+        assert!(own.contains(pending_label));
+
+        let queue_path = format!("/admin/news/discussions?lang={lang}");
+        let panel = get_html(
+            &app,
+            &format!("/admin/news?lang={lang}"),
+            "staff.example.test",
+            &cookie,
+        )
+        .await?;
+        assert!(panel.contains(&format!("href=\"{queue_path}\"")));
+        let queue = get_html(&app, &queue_path, "staff.example.test", &cookie).await?;
+        let detail_path = format!("/admin/news/discussions/{id}?lang={lang}");
+        assert_eq!(queue.matches(&format!("href=\"{detail_path}\"")).count(), 1);
+        assert_eq!(queue.matches(encoded).count(), 1);
+        let detail = get_html(&app, &detail_path, "staff.example.test", &cookie).await?;
+        assert!(detail.contains(encoded));
+
         let response = app
             .clone()
             .oneshot(Request::get(format!("/{lang}/news/{slug}/discussion")).body(Body::empty())?)
@@ -218,7 +291,9 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
         assert_eq!(response.status(), StatusCode::OK);
         let html = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
         assert!(!String::from_utf8_lossy(&html).contains("A reply with"));
+        assert!(String::from_utf8_lossy(&html).contains("An older reply"));
     }
+    assert_reply_export(pool, &author_cookie, id, legacy).await?;
     let malformed = app
         .clone()
         .oneshot(Request::get("/en/news/not_a_slug/discussion").body(Body::empty())?)
@@ -313,14 +388,32 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
         .await,
         Err(Error::Conflict)
     ));
-    for _ in 1..HOURLY_LIMIT {
+    let (pl_csrf, pl_submission_id) = reply_form(&worker, &pl_path, &author_cookie).await?;
+    assert_ne!(pl_submission_id, submission_id);
+    let pl_fields =
+        format!("_csrf={pl_csrf}&submission_id={pl_submission_id}&body=A+reply+with+2+%3C+3");
+    let (one, two) = tokio::join!(
+        post_reply(&posting_app, &pl_path, &author_cookie, &pl_fields),
+        post_reply(&worker, &pl_path, &author_cookie, &pl_fields)
+    );
+    assert_eq!(one?.status(), StatusCode::SEE_OTHER);
+    assert_eq!(two?.status(), StatusCode::SEE_OTHER);
+    let pending_matching: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM news_discussion_replies WHERE status='pending' AND body='A reply with 2 < 3'",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(pending_matching, 1);
+    worker_pool.close().await;
+
+    for _ in 2..HOURLY_LIMIT {
         write(
             pool,
             "en",
             slug,
             author.account,
             &author_hash,
-            Write::Reply("Another reply"),
+            new_reply("Another reply"),
         )
         .await?;
     }
@@ -331,11 +424,44 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
             slug,
             author.account,
             &author_hash,
-            Write::Reply("Over quota")
+            new_reply("Over quota")
         )
         .await,
         Err(Error::Limit)
     ));
+    let (current_csrf, current_submission_id) =
+        reply_form(&posting_app, &path, &author_cookie).await?;
+    let over_quota =
+        format!("_csrf={current_csrf}&submission_id={current_submission_id}&body=Over+quota");
+    assert_eq!(
+        post_reply(&posting_app, &path, &author_cookie, &over_quota)
+            .await?
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    restore_reply_rows(pool).await?;
+    let restarted_pool = PgPoolOptions::new()
+        .connect_with((*pool.connect_options()).clone())
+        .await?;
+    let restarted = discussion_app(
+        restarted_pool.clone(),
+        "https://players.example.test",
+        false,
+    )?;
+    assert_eq!(
+        post_reply(&restarted, &path, &author_cookie, &fields)
+            .await?
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    let restored: (String, String, i64) =
+        sqlx::query_as("SELECT body,status,revision FROM news_discussion_replies WHERE id=$1")
+            .bind(id)
+            .fetch_one(&restarted_pool)
+            .await?;
+    assert_eq!(restored, ("A corrected reply".into(), "hidden".into(), 5));
+    restarted_pool.close().await;
     sqlx::query(
         "UPDATE news SET published_at=now()-interval '2 days',
                          translation_published_at=now()-interval '2 days',
@@ -362,7 +488,7 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
             slug,
             author.account,
             &author_hash,
-            Write::Reply("Expired reply")
+            new_reply("Expired reply")
         )
         .await,
         Err(Error::NotFound)
@@ -401,11 +527,17 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
             slug,
             author.account,
             &author_hash,
-            Write::Reply("Suspended reply")
+            new_reply("Suspended reply")
         )
         .await,
         Err(Error::Forbidden)
     ));
+    assert_eq!(
+        post_reply(&posting_app, &path, &author_cookie, &fields)
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
     sqlx::query("DELETE FROM news WHERE slug=$1")
         .bind(slug)
         .execute(pool)
@@ -422,5 +554,155 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
     .fetch_all(pool)
     .await?;
     assert_eq!(history, ["published", "published", "hidden"]);
+    Ok(())
+}
+
+fn new_reply(body: &str) -> Write<'_> {
+    Write::Reply {
+        body,
+        submission_id: Some(Uuid::now_v7()),
+    }
+}
+
+fn discussion_app(pool: PgPool, origin: &str, admin_panel: bool) -> TestResult<Router> {
+    super::super::configured_router_from(pool, &|key| match key {
+        "OTERYN_PUBLIC_ORIGIN" => Some(origin.into()),
+        "OTERYN_ADMIN_PANEL" => Some(admin_panel.to_string()),
+        "OTERYN_ADMIN_HOST" => Some("staff.example.test".into()),
+        "OTERYN_MFA_KEY" => Some("11".repeat(32)),
+        _ => None,
+    })
+}
+
+async fn browser_cookie(pool: &PgPool, account: Uuid) -> TestResult<String> {
+    let bearer = format!("{:x}", Sha256::digest(Uuid::now_v7().as_bytes()));
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token)
+         VALUES($1,now()+interval '1 hour',now()+interval '1 day','discussion-review',$2)",
+    )
+    .bind(Sha256::digest(bearer.as_bytes()).to_vec())
+    .bind("a".repeat(64))
+    .execute(pool)
+    .await?;
+    let cookie = format!("{}={bearer}", oteryn_web::session::COOKIE_NAME);
+    crate::test_staff::browser(pool, account, &cookie).await?;
+    Ok(cookie)
+}
+
+async fn post_reply(
+    app: &Router,
+    path: &str,
+    cookie: &str,
+    fields: &str,
+) -> TestResult<axum::response::Response> {
+    Ok(app
+        .clone()
+        .oneshot(
+            Request::post(path)
+                .header(header::HOST, "players.example.test")
+                .header(header::ORIGIN, "https://players.example.test")
+                .header(header::COOKIE, cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(fields.to_owned()))?,
+        )
+        .await?)
+}
+
+async fn get(
+    app: &Router,
+    path: &str,
+    host: &str,
+    cookie: &str,
+) -> TestResult<axum::response::Response> {
+    Ok(app
+        .clone()
+        .oneshot(
+            Request::get(path)
+                .header(header::HOST, host)
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())?,
+        )
+        .await?)
+}
+
+async fn get_html(app: &Router, path: &str, host: &str, cookie: &str) -> TestResult<String> {
+    let response = get(app, path, host, cookie).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
+    Ok(String::from_utf8(bytes.to_vec())?)
+}
+
+async fn reply_form(app: &Router, path: &str, cookie: &str) -> TestResult<(String, Uuid)> {
+    let html = get_html(app, path, "players.example.test", cookie).await?;
+    let hidden_value = |name: &str| -> TestResult<&str> {
+        let marker = format!("name=\"{name}\" value=\"");
+        let (_, rest) = html.split_once(&marker).ok_or("missing hidden field")?;
+        Ok(rest.split_once('"').ok_or("unterminated hidden field")?.0)
+    };
+    Ok((
+        hidden_value("_csrf")?.into(),
+        hidden_value("submission_id")?.parse()?,
+    ))
+}
+
+async fn assert_reply_export(pool: &PgPool, cookie: &str, id: Uuid, legacy: Uuid) -> TestResult {
+    use oteryn_identity::export::{ExportConfig, stream_download};
+
+    let bearer = cookie.split_once('=').ok_or("missing session bearer")?.1;
+    assert!(matches!(
+        stream_download(pool, &ExportConfig::default(), bearer).await,
+        Err(StatusCode::NOT_FOUND)
+    ));
+    let enabled = ExportConfig { enabled: true };
+    assert!(matches!(
+        stream_download(pool, &enabled, bearer).await,
+        Err(StatusCode::FORBIDDEN)
+    ));
+    let session_hash: [u8; 32] = Sha256::digest(bearer.as_bytes()).into();
+    sqlx::query("UPDATE web_sessions SET sudo_until=now()+interval '5 minutes' WHERE id_hash=$1")
+        .bind(session_hash.as_slice())
+        .execute(pool)
+        .await?;
+    let body = stream_download(pool, &enabled, bearer)
+        .await
+        .map_err(|status| format!("reply export returned {status}"))?;
+    let bytes = axum::body::to_bytes(body, 1024 * 1024).await?;
+    let document: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let rows = document["news_discussion_replies"]
+        .as_array()
+        .ok_or("missing reply export")?;
+    assert_eq!(rows.len(), 2);
+    for (reply, status, body) in [
+        (id, "pending", "A reply with 2 < 3"),
+        (legacy, "published", "An older reply"),
+    ] {
+        let row = rows
+            .iter()
+            .find(|row| row["id"] == reply.to_string())
+            .ok_or("reply missing from export")?;
+        assert_eq!(row["status"], status);
+        assert_eq!(row["body"], body);
+        assert!(row.get("submission_id").is_none());
+        assert!(row.get("submission_digest").is_none());
+    }
+    Ok(())
+}
+
+async fn restore_reply_rows(pool: &PgPool) -> TestResult {
+    let backup = pool
+        .copy_out_raw("COPY news_discussion_replies TO STDOUT")
+        .await?;
+    let bytes = axum::body::to_bytes(Body::from_stream(backup), 64 * 1024).await?;
+    let mut tx = pool.begin().await?;
+    let deleted = sqlx::query("DELETE FROM news_discussion_replies")
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    let mut restore = tx
+        .copy_in_raw("COPY news_discussion_replies FROM STDIN")
+        .await?;
+    restore.send(bytes).await?;
+    assert_eq!(restore.finish().await?, deleted);
+    tx.commit().await?;
     Ok(())
 }

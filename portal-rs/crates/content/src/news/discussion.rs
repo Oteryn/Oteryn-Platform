@@ -10,6 +10,7 @@ use oteryn_admin::{
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -135,8 +136,61 @@ struct Edit {
 }
 
 enum Write<'a> {
-    Reply(&'a str),
+    Reply {
+        body: &'a str,
+        submission_id: Option<Uuid>,
+    },
     Edit(Uuid, &'a Edit),
+}
+
+async fn submit_reply(
+    conn: &mut PgConnection,
+    article: Uuid,
+    account: Uuid,
+    submission_id: Uuid,
+    body: &str,
+) -> Result<(), Error> {
+    // The account lock in write serializes this lookup with inserts and quota checks.
+    // Keep the original digest so that editing a reply cannot change its replay identity.
+    let digest: [u8; 32] = Sha256::digest(body.as_bytes()).into();
+    let original: Option<(Option<Uuid>, Vec<u8>)> = sqlx::query_as(
+        "SELECT news_id,submission_digest FROM news_discussion_replies
+         WHERE author_id=$1 AND submission_id=$2",
+    )
+    .bind(account)
+    .bind(submission_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some((news_id, original_digest)) = original {
+        return if news_id == Some(article) && original_digest == digest.as_slice() {
+            Ok(())
+        } else {
+            Err(Error::Conflict)
+        };
+    }
+
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM news_discussion_replies
+         WHERE author_id=$1 AND created_at>clock_timestamp()-interval '1 hour'",
+    )
+    .bind(account)
+    .fetch_one(&mut *conn)
+    .await?;
+    if count >= HOURLY_LIMIT {
+        return Err(Error::Limit);
+    }
+    sqlx::query(
+        "INSERT INTO news_discussion_replies(news_id,author_id,body,submission_id,submission_digest)
+         VALUES($1,$2,$3,$4,$5)",
+    )
+    .bind(article)
+    .bind(account)
+    .bind(body)
+    .bind(submission_id)
+    .bind(digest.as_slice())
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 async fn write(
@@ -148,7 +202,7 @@ async fn write(
     change: Write<'_>,
 ) -> Result<(), Error> {
     let body = plain_reply(match change {
-        Write::Reply(body) => body,
+        Write::Reply { body, .. } => body,
         Write::Edit(_, edit) => &edit.body,
     })?;
     let mut tx = pool.begin().await?;
@@ -162,24 +216,14 @@ async fn write(
     }
 
     match change {
-        Write::Reply(_) => {
-            let count: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM news_discussion_replies
-                 WHERE author_id=$1 AND created_at>clock_timestamp()-interval '1 hour'",
+        Write::Reply { submission_id, .. } => {
+            submit_reply(
+                &mut tx,
+                thread.id,
+                account,
+                submission_id.ok_or(Error::Invalid)?,
+                body,
             )
-            .bind(account)
-            .fetch_one(&mut *tx)
-            .await?;
-            if count >= HOURLY_LIMIT {
-                return Err(Error::Limit);
-            }
-            sqlx::query(
-                "INSERT INTO news_discussion_replies(news_id,author_id,body) VALUES($1,$2,$3)",
-            )
-            .bind(thread.id)
-            .bind(account)
-            .bind(body)
-            .execute(&mut *tx)
             .await?;
         }
         Write::Edit(id, edit) => {
