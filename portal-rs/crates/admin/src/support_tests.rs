@@ -554,11 +554,247 @@ async fn postgres_support_atomic_audit_and_refusal() {
         .unwrap();
     assert_eq!(count, 1);
     character_enforcement_requests(&pool, actor).await;
+    staff_ticket_conflict_responses(&pool, actor).await;
     pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&root)
         .await
         .unwrap();
+}
+
+#[derive(Clone)]
+struct TicketConflictBackend(PgPool);
+
+impl Backend for TicketConflictBackend {
+    async fn list(&self, _: Area, _: u32) -> Result<Vec<Record>, Error> {
+        Ok(vec![])
+    }
+
+    async fn load(&self, _: Area, id: Uuid, _: Option<Uuid>) -> Result<Record, Error> {
+        let (title, status, version) =
+            sqlx::query_as("SELECT subject,status,lock_version FROM tickets WHERE id=$1")
+                .bind(id)
+                .fetch_one(&self.0)
+                .await
+                .unwrap();
+        Ok(Record {
+            id,
+            version,
+            title,
+            status,
+            appeal_status: None,
+            messages: vec![],
+            next_message: None,
+            forum_post: None,
+            enforcement: None,
+        })
+    }
+
+    // Supply the support backend's typed outcomes at the admin boundary.
+    async fn apply(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        _: CheckContext,
+        id: Uuid,
+        version: i64,
+        command: &Command,
+    ) -> Result<(serde_json::Value, serde_json::Value), Error> {
+        let (state, current): (String, i64) =
+            sqlx::query_as("SELECT status,lock_version FROM tickets WHERE id=$1 FOR UPDATE")
+                .bind(id)
+                .fetch_one(&mut **tx)
+                .await
+                .unwrap();
+        if matches!(command, Command::Reply { .. }) && state == "resolved" {
+            return Err(Error::TicketStateConflict);
+        }
+        if version != current {
+            return Err(Error::StaleTicketVersion);
+        }
+        let Command::TicketStatus { status } = command else {
+            return Err(Error::Invalid);
+        };
+        sqlx::query("UPDATE tickets SET status=$2,lock_version=lock_version+1 WHERE id=$1")
+            .bind(id)
+            .bind(status)
+            .execute(&mut **tx)
+            .await
+            .unwrap();
+        Ok((
+            serde_json::json!({"status":state,"lock_version":version}),
+            serde_json::json!({"status":status,"lock_version":version+1}),
+        ))
+    }
+}
+
+async fn staff_ticket_conflict_responses(pool: &PgPool, actor: Uuid) {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Method, Request, StatusCode, header},
+    };
+    use tower::ServiceExt;
+
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin' ON CONFLICT DO NOTHING")
+        .bind(actor).execute(pool).await.unwrap();
+    let (proof, cookie) = crate::test_staff::proof_with_cookie(pool, actor)
+        .await
+        .unwrap();
+    let csrf: String = sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+        .bind(proof.session_hash.as_slice())
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let id: Uuid = sqlx::query_scalar("INSERT INTO tickets(account_id,request_key,category,subject) VALUES($1,$2,'account','Existing ticket') RETURNING id")
+        .bind(actor).bind(Uuid::now_v7()).fetch_one(pool).await.unwrap();
+    let path = format!("/admin/support/tickets/{id}");
+    let app = |admin, tickets| {
+        web::configured_router_from(pool.clone(), TicketConflictBackend(pool.clone()), &|key| {
+            match key {
+                "OTERYN_ADMIN_PANEL" if admin => Some("true".into()),
+                "OTERYN_SUPPORT_TICKETS" if tickets => Some("true".into()),
+                "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+                "OTERYN_MFA_KEY" => Some("12".repeat(32)),
+                _ => None,
+            }
+        })
+        .unwrap()
+    };
+    let request = |app: axum::Router, method, lang: &str, token: &str, form: &str| {
+        app.oneshot(
+            Request::builder()
+                .method(method)
+                .uri(&path)
+                .header("host", "staff.test")
+                .header("origin", "https://staff.test")
+                .header("cookie", &cookie)
+                .header("accept-language", lang)
+                .header("x-csrf-token", token)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(form.to_owned()))
+                .unwrap(),
+        )
+    };
+    let post =
+        |app, lang: &str, token: &str, form: &str| request(app, Method::POST, lang, token, form);
+    let status_form = "lock_version=1&action=ticket_status&status=waiting_user";
+    for (admin, tickets) in [(false, true), (true, false)] {
+        assert_eq!(
+            post(app(admin, tickets), "en", &csrf, status_form)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    let enabled = app(true, true);
+    assert_eq!(
+        post(enabled.clone(), "en", "bad-token", status_form)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(
+            enabled.clone(),
+            "pl",
+            &csrf,
+            "lock_version=1&action=unknown"
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    let success = post(enabled.clone(), "en", &csrf, status_form)
+        .await
+        .unwrap();
+    assert_eq!(success.status(), StatusCode::SEE_OTHER);
+    assert_eq!(success.headers()[header::LOCATION], path);
+
+    let html = |response: axum::response::Response| async {
+        String::from_utf8(
+            to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap()
+    };
+    let reply_form = "lock_version=1&action=reply&body=Stale+reply";
+    for (lang, message, label) in [
+        ("en", "The form is out of date.", "Open current form"),
+        (
+            "pl",
+            "Formularz jest nieaktualny.",
+            "Otwórz aktualny formularz",
+        ),
+    ] {
+        for form in [reply_form, status_form] {
+            let stale = post(enabled.clone(), lang, &csrf, form).await.unwrap();
+            assert_eq!(stale.status(), StatusCode::CONFLICT);
+            assert_eq!(
+                stale.headers()[header::CONTENT_TYPE],
+                "text/html; charset=utf-8"
+            );
+            let body = html(stale).await;
+            assert!(body.contains(message));
+            assert!(body.contains(&format!("<a href=\"{path}\">{label}</a>")));
+        }
+        let current = request(enabled.clone(), Method::GET, lang, &csrf, "")
+            .await
+            .unwrap();
+        assert_eq!(current.status(), StatusCode::OK);
+        assert!(
+            html(current)
+                .await
+                .contains("name=\"lock_version\" value=\"2\"")
+        );
+    }
+
+    let resolve = "lock_version=2&action=ticket_status&status=resolved";
+    assert_eq!(
+        post(enabled.clone(), "pl", &csrf, resolve)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    for (lang, message) in [
+        (
+            "en",
+            "This action is unavailable in the current ticket state.",
+        ),
+        (
+            "pl",
+            "Ta czynność jest niedostępna w obecnym stanie zgłoszenia.",
+        ),
+    ] {
+        let blocked = post(
+            enabled.clone(),
+            lang,
+            &csrf,
+            "lock_version=3&action=reply&body=Blocked+reply",
+        )
+        .await
+        .unwrap();
+        assert_eq!(blocked.status(), StatusCode::CONFLICT);
+        let body = html(blocked).await;
+        assert!(body.contains(message));
+        assert!(!body.contains("<a "));
+    }
+    let record = TicketConflictBackend(pool.clone())
+        .load(Area::Tickets, id, None)
+        .await
+        .unwrap();
+    assert_eq!((record.version, record.status.as_str()), (3, "resolved"));
+    let audits: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE target=$1")
+        .bind(id.to_string())
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(audits, 2);
 }
 
 async fn character_enforcement_requests(pool: &PgPool, actor: Uuid) {

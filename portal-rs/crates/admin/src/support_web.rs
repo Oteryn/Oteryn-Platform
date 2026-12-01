@@ -239,6 +239,19 @@ fn status(error: Error, lang: &str) -> Response {
     };
     (code, text(lang, key)).into_response()
 }
+
+fn ticket_conflict(lang: &str, message: &str, current_ticket: Option<&str>) -> Response {
+    let mut body = format!("<p>{}</p>", escape(&oteryn_ui::text(lang, message)));
+    if let Some(path) = current_ticket {
+        body.push_str(&format!(
+            "<p><a href=\"{}\">{}</a></p>",
+            escape(path),
+            escape(&oteryn_ui::text(lang, "error-409-open-form"))
+        ));
+    }
+    (StatusCode::CONFLICT, shell(lang, body)).into_response()
+}
+
 fn invalid_mutation(headers: &HeaderMap) -> Response {
     let language = if language(headers) == "en" {
         oteryn_web::Language::En
@@ -1125,6 +1138,12 @@ async fn change<A: AccountStateReader, B: Backend>(
     .await
     {
         Ok(()) => Redirect::to(&destination).into_response(),
+        Err(Error::StaleTicketVersion) if area == Area::Tickets => {
+            ticket_conflict(lang, "error-409-stale-description", Some(&destination))
+        }
+        Err(Error::TicketStateConflict) if area == Area::Tickets => {
+            ticket_conflict(lang, "error-409-ticket-state-description", None)
+        }
         Err(e) => status(e, lang),
     }
 }
