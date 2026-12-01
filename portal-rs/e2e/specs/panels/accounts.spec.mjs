@@ -120,8 +120,19 @@ test('staff account forms enforce input, permission, MFA session and CSRF', asyn
           [target.id],
         );
         expect(pending).toEqual({email: target.email, confirmed: true, waiting: true});
-        // Advance the stored deadline in the disposable database. The real
-        // worker has to apply the verified request and keep the address verified.
+        // Wait for SMTP acceptance to be recorded before advancing the disposable
+        // database clocks. The worker still has to install the verified address.
+        const notice = `FROM account_email_change_mail m JOIN account_email_changes c ON c.id=m.change_id
+          WHERE c.account_id=$1 AND c.owner_approved_at IS NOT NULL
+            AND m.recipient=c.old_email AND m.delivered_at IS NOT NULL`;
+        await expect.poll(async () => {
+          const [receipt] = await query(`SELECT count(*)::int AS count ${notice}`, [target.id]);
+          return receipt.count;
+        }).toBe(1);
+        await query(
+          `UPDATE account_email_change_mail SET delivered_at=now()-interval '168 hours'
+           WHERE id IN (SELECT m.id ${notice})`, [target.id],
+        );
         await query("UPDATE account_email_changes SET apply_after=now()-interval '1 second' WHERE account_id=$1 AND owner_approved_at IS NOT NULL", [target.id]);
         await expect.poll(async () => {
           const [applied] = await query(

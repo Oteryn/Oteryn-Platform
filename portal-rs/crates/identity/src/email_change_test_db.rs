@@ -4,7 +4,7 @@ use sqlx::PgPool;
 pub struct Database {
     pub pool: PgPool,
     admin: PgPool,
-    schema: String,
+    pub schema: String,
 }
 impl Database {
     pub async fn open() -> Result<Option<Self>, Box<dyn std::error::Error>> {
@@ -17,8 +17,21 @@ impl Database {
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await?;
-        let path = schema.clone();
-        let pool = sqlx::postgres::PgPoolOptions::new()
+        let pool = Self::connect(&schema, &admin.connect_options()).await?;
+        oteryn_db::migrate(&pool).await?;
+        Ok(Some(Self {
+            pool,
+            admin,
+            schema,
+        }))
+    }
+
+    pub async fn connect(
+        schema: &str,
+        options: &sqlx::postgres::PgConnectOptions,
+    ) -> Result<PgPool, sqlx::Error> {
+        let path = schema.to_owned();
+        sqlx::postgres::PgPoolOptions::new()
             .max_connections(4)
             .after_connect(move |conn, _| {
                 let path = path.clone();
@@ -30,14 +43,8 @@ impl Database {
                     Ok(())
                 })
             })
-            .connect(&url)
-            .await?;
-        oteryn_db::migrate(&pool).await?;
-        Ok(Some(Self {
-            pool,
-            admin,
-            schema,
-        }))
+            .connect_with(options.clone())
+            .await
     }
     pub async fn close(self) -> Result<(), Box<dyn std::error::Error>> {
         self.pool.close().await;

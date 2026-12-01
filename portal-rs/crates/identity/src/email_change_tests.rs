@@ -59,6 +59,25 @@ async fn tokens(pool: &PgPool) -> Result<(String, String), sqlx::Error> {
     };
     Ok((find("/confirm/"), find("/revert/")))
 }
+// Advance only the delivery clock after the real sender accepts the notice.
+async fn age_delivered_notice(service: &Service) -> TestResult {
+    Worker {
+        service: service.clone(),
+        sender: Arc::new(oteryn_notify::CaptureSender::default()),
+    }
+    .tick()
+    .await?;
+    let aged = sqlx::query(
+        "UPDATE account_email_change_mail m SET delivered_at=now()-interval '168 hours'
+         FROM account_email_changes c WHERE c.id=m.change_id AND c.kind='primary' AND NOT c.immediate
+           AND c.cancelled_at IS NULL AND m.recipient=c.old_email AND m.delivered_at IS NOT NULL",
+    )
+    .execute(&service.pool)
+    .await?;
+    assert_eq!(aged.rows_affected(), 1);
+    Ok(())
+}
+
 #[test]
 fn validation_and_translations() {
     assert!(input(false, false).valid());
@@ -91,6 +110,45 @@ fn validation_and_translations() {
     }
     assert!(mail::text("unknown", "title").is_err());
 }
+#[test]
+fn email_change_navigation_respects_flag_in_both_languages() -> TestResult {
+    const CHILD: &str = "OTERYN_TEST_EMAIL_CHANGE_NAVIGATION";
+    let Ok(flag) = std::env::var(CHILD) else {
+        for flag in ["false", "true"] {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "email_change::tests::email_change_navigation_respects_flag_in_both_languages",
+                ])
+                .env(CHILD, flag)
+                .env("OTERYN_ACCOUNT_EMAIL_CHANGE", flag)
+                .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.invalid")
+                .env("OTERYN_MFA_KEY", "a".repeat(64))
+                .env("OTERYN_ACCOUNT_SESSIONS", "true")
+                .status()?;
+            assert!(status.success());
+        }
+        return Ok(());
+    };
+    for locale in ["pl", "en"] {
+        let actions = crate::navigation::overview_actions(locale, false, false);
+        assert!(
+            actions
+                .iter()
+                .any(|link| link.section == "account-sessions")
+        );
+        let email = actions
+            .iter()
+            .find(|link| link.section == "account-email-change");
+        let expected = format!("/{locale}/account/security/email");
+        assert_eq!(
+            email.map(|link| link.url.as_str()),
+            (flag == "true").then_some(expected.as_str())
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn immediate_change_revert_and_cooldown() -> TestResult {
     let Some((db, s, id)) = setup().await? else {
@@ -135,6 +193,7 @@ async fn delayed_change_requires_confirmation_and_worker() -> TestResult {
     sqlx::query("UPDATE account_email_changes SET apply_after=now()-interval '1 second'")
         .execute(&db.pool)
         .await?;
+    age_delivered_notice(&s).await?;
     assert_eq!(s.apply_due().await?, 1);
     assert_eq!(s.apply_due().await?, 0);
     db.close().await?;
@@ -469,6 +528,14 @@ async fn audit02_worker_pages_past_hundred_blocked_changes() -> TestResult {
     .bind(id)
     .execute(&db.pool)
     .await?;
+    age_delivered_notice(&s).await?;
+    sqlx::query(
+        "INSERT INTO account_email_change_mail(change_id,recipient,subject,body,delivered_at)
+         SELECT c.id,c.old_email,'Delivered fixture','',now()-interval '8 days'
+         FROM account_email_changes c JOIN accounts a ON a.id=c.account_id WHERE a.status='suspended'",
+    )
+    .execute(&db.pool)
+    .await?;
     assert_eq!(s.apply_due().await?, 1);
     assert_eq!(s.apply_due().await?, 0);
     db.close().await?;
@@ -748,6 +815,319 @@ async fn bzb_failed_email_does_not_starve_later_delivery() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn delayed_primary_requires_old_address_notice_and_cancellation_window() -> TestResult {
+    for (locale, assisted, confirm_late, cancel) in [
+        ("en", false, false, false),
+        ("pl", true, false, false),
+        ("pl", false, true, true),
+        ("en", true, true, true),
+    ] {
+        let (db, service, account) = setup().await?.ok_or("PostgreSQL required")?;
+        sqlx::query("UPDATE accounts SET locale=$2 WHERE id=$1")
+            .bind(account)
+            .bind(locale)
+            .execute(&db.pool)
+            .await?;
+        let worker_pool =
+            database::Database::connect(&db.schema, &db.pool.connect_options()).await?;
+        if assisted {
+            // Seed the staff panel's unapproved proposal and deliver its settings link.
+            // Owner proof must create a separate request with a separate cancellation link.
+            let mut tx = db.pool.begin().await?;
+            let proposal: Uuid = sqlx::query_scalar(
+                "INSERT INTO account_email_changes(account_id,kind,old_email,new_email,
+                    confirmation_hash,revert_hash,immediate,apply_after,expires_at,revert_until,
+                    initiated_by_staff)
+                 VALUES($1,'primary','old@example.invalid','new@example.invalid',
+                    $2,$3,false,now()+interval '7 days',now()+interval '8 days',
+                    now()+interval '30 days',true) RETURNING id",
+            )
+            .bind(account)
+            .bind(token_hash(&"a".repeat(64)))
+            .bind(token_hash(&"b".repeat(64)))
+            .fetch_one(&mut *tx)
+            .await?;
+            mail::enqueue(
+                &mut tx,
+                proposal,
+                "old@example.invalid",
+                locale,
+                "assisted",
+                &format!("{}/{locale}/account/security/email", service.origin),
+            )
+            .await?;
+            tx.commit().await?;
+            let worker = Worker {
+                service: Service {
+                    pool: worker_pool.clone(),
+                    ..service.clone()
+                },
+                sender: Arc::new(oteryn_notify::CaptureSender::default()),
+            };
+            oteryn_db::outbox::Cleanup::clean(&worker).await?;
+            assert_eq!(service.confirm(&"a".repeat(64)).await?, Outcome::Refused);
+            // Age the unrelated receipt so it would otherwise satisfy the wait.
+            sqlx::query("UPDATE account_email_change_mail SET delivered_at=delivered_at-interval '8 days' WHERE change_id=$1")
+                .bind(proposal)
+                .execute(&db.pool)
+                .await?;
+        }
+
+        assert_eq!(
+            service.request(account, input(false, false)).await?,
+            Outcome::Requested
+        );
+        let (confirm, _) = tokens(&db.pool).await?;
+        let change: Uuid = sqlx::query_scalar(
+            "SELECT id FROM account_email_changes WHERE account_id=$1
+               AND cancelled_at IS NULL AND initiated_by_staff=$2
+               AND (NOT initiated_by_staff OR owner_approved_at IS NOT NULL)",
+        )
+        .bind(account)
+        .bind(assisted)
+        .fetch_one(&db.pool)
+        .await?;
+        let state = || {
+            sqlx::query_as::<_, (String, bool, bool)>(
+                "SELECT a.email, c.applied_at IS NOT NULL, c.cancelled_at IS NOT NULL
+                 FROM account_email_changes c JOIN accounts a ON a.id=c.account_id WHERE c.id=$1",
+            )
+            .bind(change)
+            .fetch_one(&db.pool)
+        };
+        let mail_state = || {
+            sqlx::query_as::<_, (bool, bool, i32)>(
+                "SELECT
+                    count(*) FILTER (WHERE recipient='new@example.invalid' AND delivered_at IS NOT NULL)=1,
+                    count(*) FILTER (WHERE recipient='old@example.invalid' AND delivered_at IS NOT NULL)=1,
+                    max(delivery_attempts)
+                 FROM account_email_change_mail WHERE change_id=$1",
+            )
+            .bind(change)
+            .fetch_one(&db.pool)
+        };
+        let worker = Worker {
+            service: Service {
+                pool: worker_pool.clone(),
+                ..service.clone()
+            },
+            sender: Arc::new(RejectOld),
+        };
+        oteryn_db::outbox::Cleanup::clean(&worker).await?;
+        assert_eq!(mail_state().await?, (true, false, 1));
+        if !confirm_late {
+            assert_eq!(service.confirm(&confirm).await?, Outcome::Confirmed);
+        }
+        sqlx::query(
+            "UPDATE account_email_changes SET apply_after=now()-interval '1 second' WHERE id=$1",
+        )
+        .bind(change)
+        .execute(&db.pool)
+        .await?;
+        if confirm_late {
+            assert_eq!(service.confirm(&confirm).await?, Outcome::Confirmed);
+        }
+        assert_eq!(service.confirm(&confirm).await?, Outcome::Refused);
+        oteryn_db::outbox::Cleanup::clean(&worker).await?;
+        assert_eq!(state().await?, ("old@example.invalid".into(), false, false));
+        assert_eq!(mail_state().await?, (true, false, 1));
+
+        // Restart with a fresh database connection and allow the old-address retry.
+        drop(worker);
+        worker_pool.close().await;
+        let sender = Arc::new(oteryn_notify::CaptureSender::default());
+        let mut worker = Worker {
+            service: Service {
+                pool: database::Database::connect(&db.schema, &db.pool.connect_options()).await?,
+                enabled: false,
+                ..service.clone()
+            },
+            sender: sender.clone(),
+        };
+        sqlx::query(
+            "UPDATE account_email_change_mail SET next_attempt_at=now() WHERE change_id=$1",
+        )
+        .bind(change)
+        .execute(&db.pool)
+        .await?;
+        assert!(oteryn_db::outbox::Cleanup::clean(&worker).await.is_err());
+        assert_eq!(mail_state().await?, (true, false, 1));
+        worker.service.enabled = true;
+        oteryn_db::outbox::Cleanup::clean(&worker).await?;
+        assert_eq!(mail_state().await?, (true, true, 1));
+        oteryn_db::outbox::Cleanup::clean(&worker).await?;
+        assert_eq!(state().await?, ("old@example.invalid".into(), false, false));
+        let revert = {
+            let sent = sender.emails.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].recipient, "old@example.invalid");
+            let (message, url) = sent[0].text.rsplit_once("\n\n").unwrap();
+            assert_eq!(message, mail::text(locale, "revert")?);
+            url.strip_prefix(&format!("{}/email-change/revert/", service.origin))
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(service.revert("malformed").await?, Outcome::Refused);
+        if cancel {
+            assert_eq!(service.revert(&revert).await?, Outcome::Cancelled);
+        }
+        sqlx::query("UPDATE account_email_change_mail SET delivered_at=now()-interval '168 hours' WHERE change_id=$1 AND recipient='old@example.invalid'")
+            .bind(change)
+            .execute(&db.pool)
+            .await?;
+        oteryn_db::outbox::Cleanup::clean(&worker).await?;
+        assert_eq!(
+            state().await?,
+            (
+                if cancel {
+                    "old@example.invalid"
+                } else {
+                    "new@example.invalid"
+                }
+                .into(),
+                !cancel,
+                cancel
+            )
+        );
+        oteryn_db::outbox::Cleanup::clean(&worker).await?;
+        assert_eq!(sender.emails.lock().unwrap().len(), 1);
+        if cancel {
+            assert_eq!(service.revert(&revert).await?, Outcome::Refused);
+        } else {
+            assert_eq!(service.revert(&revert).await?, Outcome::Reverted);
+            assert_eq!(service.revert(&revert).await?, Outcome::Refused);
+        }
+        worker.service.pool.close().await;
+        db.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn delayed_primary_restored_receipt_and_request_expiry() -> TestResult {
+    use futures_util::TryStreamExt;
+    use sqlx::postgres::PgPoolCopyExt;
+
+    for expired in [false, true] {
+        let (db, service, account) = setup().await?.ok_or("PostgreSQL required")?;
+        assert_eq!(
+            service.request(account, input(false, false)).await?,
+            Outcome::Requested
+        );
+        let (confirm, _) = tokens(&db.pool).await?;
+        assert_eq!(service.confirm(&confirm).await?, Outcome::Confirmed);
+        age_delivered_notice(&service).await?;
+        sqlx::query(
+            "UPDATE account_email_changes SET apply_after=now()-interval '1 day',
+               expires_at=now()+CASE WHEN $1 THEN interval '-1 second' ELSE interval '1 day' END",
+        )
+        .bind(expired)
+        .execute(&db.pool)
+        .await?;
+
+        let snapshot: Vec<_> = db.pool.copy_out_raw(
+            "COPY (SELECT * FROM account_email_change_mail WHERE recipient='old@example.invalid')
+             TO STDOUT (FORMAT binary)",
+        )
+        .await?
+        .try_collect()
+        .await?;
+        let deleted = sqlx::query(
+            "DELETE FROM account_email_change_mail WHERE recipient='old@example.invalid'",
+        )
+        .execute(&db.pool)
+        .await?;
+        assert_eq!(deleted.rows_affected(), 1);
+        let worker = Worker {
+            service: Service {
+                pool: database::Database::connect(&db.schema, &db.pool.connect_options()).await?,
+                ..service.clone()
+            },
+            sender: Arc::new(oteryn_notify::CaptureSender::default()),
+        };
+        let applied = || {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT applied_at IS NOT NULL FROM account_email_changes",
+            )
+            .fetch_one(&db.pool)
+        };
+        worker.tick().await?;
+        assert!(
+            !applied().await?,
+            "a restored request without the old receipt must stay pending"
+        );
+
+        let mut restore = db
+            .pool
+            .copy_in_raw("COPY account_email_change_mail FROM STDIN (FORMAT binary)")
+            .await?;
+        for chunk in snapshot {
+            restore.send(chunk).await?;
+        }
+        assert_eq!(restore.finish().await?, 1);
+        worker.tick().await?;
+        assert_eq!(applied().await?, !expired);
+        worker.service.pool.close().await;
+        db.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn delayed_primary_pending_state_in_owner_export() -> TestResult {
+    use crate::export::{ExportConfig, stream_download};
+
+    let (db, service, account) = setup().await?.ok_or("PostgreSQL required")?;
+    let session = "d".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,
+            absolute_expires_at,sudo_until)
+         VALUES($1,$2,$3,'test',now()+interval '1 hour',now()+interval '1 day',
+            now()+interval '5 minutes')",
+    )
+    .bind(token_hash(&session))
+    .bind(account)
+    .bind("c".repeat(64))
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(
+        service.request(account, input(false, false)).await?,
+        Outcome::Requested
+    );
+    let (confirm, _) = tokens(&db.pool).await?;
+    assert_eq!(service.confirm(&confirm).await?, Outcome::Confirmed);
+    sqlx::query("UPDATE account_email_changes SET apply_after=now()-interval '1 second'")
+        .execute(&db.pool)
+        .await?;
+    Worker {
+        service,
+        sender: Arc::new(RejectOld),
+    }
+    .tick()
+    .await?;
+
+    let body = stream_download(&db.pool, &ExportConfig { enabled: true }, &session)
+        .await
+        .map_err(|status| format!("export failed with {status}"))?;
+    let bytes = axum::body::to_bytes(body, 1024 * 1024).await?;
+    let export: serde_json::Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(export["account"]["email"], "old@example.invalid");
+    let change = &export["account_email_changes"][0];
+    assert!(change["confirmed_at"].is_string());
+    assert_eq!(change["applied_at"], serde_json::Value::Null);
+    let mail = export["account_email_change_mail"]
+        .as_array()
+        .ok_or("missing mail section")?;
+    let old_notice = mail
+        .iter()
+        .find(|row| row["recipient"] == "old@example.invalid")
+        .ok_or("missing old-address notice")?;
+    assert_eq!(old_notice["delivered_at"], serde_json::Value::Null);
+    assert!(old_notice.get("body").is_none());
+    db.close().await
+}
+
 /// r4 lockemail: the normalized address claim precedes the account row, so a
 /// request or confirmation waiting on the claim retains no account lock.
 #[tokio::test]
@@ -908,6 +1288,7 @@ async fn d1_recovery_cancels_confirmed_change_waiting_for_worker() -> TestResult
     );
     let (confirmation, _) = tokens(&db.pool).await?;
     assert_eq!(s.confirm(&confirmation).await?, Outcome::Confirmed);
+    age_delivered_notice(&s).await?;
     // The owner recovers the account before the delayed change is applied.
     keys.recover(
         "old@example.invalid",
@@ -1042,6 +1423,7 @@ async fn pending_primary_changes_cannot_displace_live_revert() -> TestResult {
             )
             .execute(&db.pool)
             .await?;
+            age_delivered_notice(&s).await?;
             assert_eq!(s.apply_due().await?, 0);
         }
         assert_eq!(s.revert(&first_revert).await?, Outcome::Reverted);
@@ -1143,9 +1525,7 @@ async fn delayed_primary_revert_removes_backup_confirmed_during_wait() -> TestRe
         );
         let (confirm, revert) = tokens(&db.pool).await?;
         assert_eq!(s.confirm(&confirm).await?, Outcome::Confirmed);
-        sqlx::query("DELETE FROM account_email_change_mail")
-            .execute(&db.pool)
-            .await?;
+        age_delivered_notice(&s).await?;
 
         let mut request = input(false, true);
         request.email = backup.into();
@@ -1222,6 +1602,7 @@ async fn primary_revert_removes_backup_confirmed_after_waiting_for_address_claim
     assert_eq!(task.await??, Outcome::BackupConfirmed);
     sqlx::query("UPDATE account_email_changes SET apply_after=clock_timestamp() WHERE account_id=$1 AND kind='primary'")
         .bind(id).execute(&db.pool).await?;
+    age_delivered_notice(&service).await?;
     assert_eq!(service.apply_due().await?, 1);
     assert_eq!(service.revert(&revert).await?, Outcome::Reverted);
     let remains: bool =
