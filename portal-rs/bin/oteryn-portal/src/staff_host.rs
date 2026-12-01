@@ -2,7 +2,7 @@
 use axum::{
     Router,
     extract::{Request, State},
-    http::{Method, StatusCode},
+    http::{Method, StatusCode, uri::Authority},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
 };
@@ -39,10 +39,41 @@ pub(crate) fn configured(app: Router) -> Result<Router, Box<dyn std::error::Erro
 }
 
 fn shares_public_host(host: &str, public_origin: Option<&str>) -> bool {
-    public_origin
-        .and_then(|origin| origin.split_once("://"))
-        .map(|(_, authority)| authority.trim_end_matches('/'))
-        .is_some_and(|authority| !host.is_empty() && authority.eq_ignore_ascii_case(host))
+    let Some((scheme, public)) = public_origin.and_then(|origin| origin.split_once("://")) else {
+        return false;
+    };
+    let default_port = if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else if scheme.eq_ignore_ascii_case("http") {
+        80
+    } else {
+        return false;
+    };
+    let public = public.strip_suffix('/').unwrap_or(public);
+    authority_with_port(host, default_port)
+        .zip(authority_with_port(public, default_port))
+        .is_some_and(|((staff, staff_port), (public, public_port))| {
+            staff_port == public_port && staff.eq_ignore_ascii_case(public)
+        })
+}
+
+fn authority_with_port(authority: &str, default_port: u16) -> Option<(&str, u16)> {
+    if authority.contains('@') {
+        return None;
+    }
+    let parsed: Authority = authority.parse().ok()?;
+    let (host, suffix) = authority.split_at_checked(parsed.host().len())?;
+    if host.is_empty() {
+        return None;
+    }
+    if suffix.is_empty() {
+        return Some((host, default_port));
+    }
+    let port = suffix.strip_prefix(':')?;
+    if !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some((host, port.parse().ok()?))
 }
 
 fn layer(app: Router, config: PanelConfig) -> Router {

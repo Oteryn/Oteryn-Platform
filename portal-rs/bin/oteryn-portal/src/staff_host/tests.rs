@@ -369,3 +369,192 @@ fn the_public_host_is_not_a_dedicated_staff_host() {
     assert!(!shares_public_host("staff.example", None));
     assert!(!shares_public_host("", Some("https://portal.example")));
 }
+
+#[test]
+fn equivalent_default_ports_share_the_public_host() {
+    for (host, origin) in [
+        ("portal.example", "https://portal.example:443"),
+        ("Portal.Example:443", "https://portal.example/"),
+        ("portal.example", "http://portal.example:80"),
+        ("portal.example", "HTTPS://portal.example:0443/"),
+        ("[::1]", "https://[::1]:443"),
+    ] {
+        assert!(shares_public_host(host, Some(origin)), "{host} {origin}");
+    }
+}
+
+#[test]
+fn different_or_invalid_authorities_keep_the_staff_boundary() {
+    for (host, origin) in [
+        ("portal.example", "https://portal.example:8443"),
+        ("portal.example:8443", "https://portal.example:443"),
+        ("portal.example", "http://portal.example:443"),
+        ("portal.example", "https://portal.example:80"),
+        ("staff.example", "https://portal.example:443"),
+        ("portal.example", "ftp://portal.example:443"),
+        ("portal.example", "https://staff@portal.example:443"),
+        ("portal.example", "https://portal.example:443/path"),
+        ("portal.example", "https://portal.example:443/?query"),
+        ("portal.example", "https://portal.example:443/#fragment"),
+        ("portal.example", "https://portal.example:+443"),
+        ("portal.example", "https://portal.example:"),
+        ("portal.example:65536", "https://portal.example:65536"),
+        ("staff@portal.example", "https://portal.example:443"),
+    ] {
+        assert!(!shares_public_host(host, Some(origin)), "{host} {origin}");
+    }
+}
+
+#[tokio::test]
+async fn postgres_review_link_uses_public_host_with_explicit_default_port() -> TestResult {
+    const CHILD: &str = "STAFF_HOST_REVIEW_LINK_TEST_CHILD";
+    const HOST: &str = "portal.example.test";
+    const ORIGIN: &str = "https://portal.example.test:443";
+    const REPLY: &str = "Published before startup";
+    if std::env::var_os(CHILD).is_none() {
+        for enabled in ["true", "false"] {
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "staff_host::tests::postgres_review_link_uses_public_host_with_explicit_default_port",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("OTERYN_ADMIN_PANEL", enabled)
+                .env("OTERYN_ADMIN_HOST", HOST)
+                .env("OTERYN_PUBLIC_ORIGIN", ORIGIN)
+                .env("OTERYN_MFA_KEY", "07".repeat(32))
+                .status()?;
+            assert!(result.success(), "OTERYN_ADMIN_PANEL={enabled}");
+        }
+        return Ok(());
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let reviewer: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('reviewer@example.test','test-only','active','en',now()) RETURNING id",
+    )
+    .fetch_one(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='content_editor'",
+    )
+    .bind(reviewer)
+    .execute(pool)
+    .await?;
+    let bearer = oteryn_identity::mfa::random_token()?;
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token)
+         VALUES($1,now()+interval '1 hour',now()+interval '1 day','discussion-review',$2)",
+    )
+    .bind(oteryn_identity::mfa::digest(&bearer))
+    .bind("a".repeat(64))
+    .execute(pool)
+    .await?;
+    let cookie = format!("{COOKIE_NAME}={bearer}");
+    crate::test_staff::browser(pool, reviewer, &cookie).await?;
+    let id: uuid::Uuid = sqlx::query_scalar(
+        "WITH article AS (
+             INSERT INTO news(slug,title,body,published_at,title_pl,body_pl,
+                              translation_published_at,translation_source_updated_at,updated_at)
+             VALUES('publication','Publication','Body',now()-interval '1 day','Publikacja','Treść',
+                    now()-interval '1 day',now()-interval '1 day',now()-interval '1 day') RETURNING id
+         )
+         INSERT INTO news_discussion_replies(news_id,author_id,body,status,created_at)
+         SELECT id,$1,$2,'published',now()-interval '1 day' FROM article RETURNING id",
+    )
+    .bind(reviewer)
+    .bind(REPLY)
+    .fetch_one(pool)
+    .await?;
+
+    let app = configured(
+        public_routes(pool.clone()).merge(oteryn_content::news::configured_router(pool.clone())?),
+    )?;
+    let request = async |path: &str, host: &str, cookie: &str| -> TestResult<Response> {
+        Ok(app
+            .clone()
+            .oneshot(
+                browser_request(path, host)
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())?,
+            )
+            .await?)
+    };
+
+    let enabled = PanelConfig::configured()?.admin_panel;
+    for lang in ["en", "pl"] {
+        let review_path = format!("/admin/news/discussions/{id}?lang={lang}");
+        let review = request(&review_path, HOST, &cookie).await?;
+        let queue_path = format!("/admin/news/discussions?lang={lang}&status=published");
+        let queue = request(&queue_path, HOST, &cookie).await?;
+        let index = request(&format!("/admin/news?lang={lang}"), HOST, &cookie).await?;
+        if enabled {
+            assert_eq!(index.status(), StatusCode::OK);
+            let html = to_bytes(index.into_body(), 128 * 1024).await?;
+            assert!(
+                String::from_utf8_lossy(&html)
+                    .contains(&format!("href=\"/admin/news/discussions?lang={lang}\""))
+            );
+            assert_eq!(queue.status(), StatusCode::OK);
+            let html = to_bytes(queue.into_body(), 128 * 1024).await?;
+            assert!(String::from_utf8_lossy(&html).contains(&format!("href=\"{review_path}\"")));
+            assert_eq!(review.status(), StatusCode::OK);
+            let html = to_bytes(review.into_body(), 128 * 1024).await?;
+            let html = std::str::from_utf8(&html)?;
+            assert!(html.contains(&format!("<html lang=\"{lang}\">")));
+            let (_, link) = html
+                .split_once("href=\"https://")
+                .ok_or("review link missing")?;
+            let (link, _) = link.split_once('"').ok_or("review link is unterminated")?;
+            let href: axum::http::Uri = format!("https://{link}").parse()?;
+            assert_eq!(
+                href.to_string(),
+                format!("{ORIGIN}/en/news/publication/discussion")
+            );
+            // The browser omits the scheme's default port from Host.
+            let host = href.host().ok_or("review link host missing")?;
+            let response = request(href.path(), host, &cookie).await?;
+            assert_eq!(response.status(), StatusCode::OK, "followed {href}");
+            let html = to_bytes(response.into_body(), 128 * 1024).await?;
+            assert!(String::from_utf8_lossy(&html).contains(REPLY));
+            assert_eq!(
+                request(&review_path, HOST, "").await?.status(),
+                StatusCode::SEE_OTHER
+            );
+            assert_eq!(
+                request(&review_path, STAFF, &cookie).await?.status(),
+                StatusCode::NOT_FOUND
+            );
+        } else {
+            for response in [index, queue, review] {
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            }
+        }
+        let article = format!("/{lang}/news/publication");
+        let discussion = format!("{article}/discussion");
+        let list = request(&format!("/{lang}/news"), HOST, "").await?;
+        assert_eq!(list.status(), StatusCode::OK);
+        let html = to_bytes(list.into_body(), 128 * 1024).await?;
+        assert!(String::from_utf8_lossy(&html).contains(&format!("href=\"{article}\"")));
+        let feed = request(&format!("/{lang}/news/rss.xml"), HOST, "").await?;
+        assert_eq!(feed.status(), StatusCode::OK);
+        let xml = to_bytes(feed.into_body(), 128 * 1024).await?;
+        assert!(String::from_utf8_lossy(&xml).contains(&format!("<link>{ORIGIN}{article}</link>")));
+        let response = request(&article, HOST, "").await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = to_bytes(response.into_body(), 128 * 1024).await?;
+        let html = String::from_utf8_lossy(&html);
+        assert!(html.contains(&format!("href=\"{discussion}\"")));
+        assert!(!html.contains("/admin/news"));
+        let response = request(&discussion, HOST, "").await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = to_bytes(response.into_body(), 128 * 1024).await?;
+        assert!(String::from_utf8_lossy(&html).contains(REPLY));
+    }
+    db.close().await?;
+    Ok(())
+}
