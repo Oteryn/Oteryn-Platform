@@ -303,11 +303,38 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         .clone()
         .oneshot(
             browser_request("/admin", STAFF)
-                .header(header::COOKIE, cookie)
+                .header(header::COOKIE, &cookie)
                 .body(Body::empty())?,
         )
         .await?;
     assert_eq!(admin.status(), StatusCode::OK);
+    for lang in ["en", "pl"] {
+        let charts = app
+            .clone()
+            .oneshot(
+                browser_request(&format!("/admin/charts?lang={lang}"), STAFF)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(charts.status(), StatusCode::OK);
+        let page = to_bytes(charts.into_body(), 256 * 1024).await?;
+        assert!(std::str::from_utf8(&page)?.contains("/admin/charts/web-sessions.csv"));
+        let csv = app
+            .clone()
+            .oneshot(
+                browser_request(
+                    &format!("/admin/charts/web-sessions.csv?lang={lang}"),
+                    STAFF,
+                )
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(csv.status(), StatusCode::OK);
+        let csv = to_bytes(csv.into_body(), 32768).await?;
+        assert!(std::str::from_utf8(&csv)?.ends_with(",web-sessions,1\r\n"));
+    }
 
     let path = "/admin/roles?view=active";
     let response = app

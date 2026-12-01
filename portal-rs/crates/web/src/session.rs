@@ -39,7 +39,7 @@ pub fn configured_pool(database_url: &str) -> Result<PgPool, sqlx::Error> {
     Ok(pool.options().clone().connect_lazy_with(options))
 }
 
-/// Durations in seconds. A new session or an anonymous reset starts a new absolute lifetime.
+/// Durations in seconds. Session creation, anonymous reset and authorized login start a new lifetime.
 #[derive(Clone, Copy, Debug)]
 pub struct SessionConfig {
     pub idle_seconds: i32,
@@ -296,6 +296,7 @@ impl BrowserSession {
 #[derive(Debug, Clone, Copy)]
 pub enum PrivilegeChange {
     Login(Uuid),
+    /// Rotates the browser token and starts the authenticated session lifetime.
     AuthorizedLogin(Uuid, i64),
     Logout,
     /// Clears the browser cookie unless the resolved row now has a replacement token.
@@ -465,14 +466,40 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
     }
     let id = random_token()?;
     let csrf = random_token()?;
-    let result = if let PrivilegeChange::AuthorizedLogin(_, generation) = change {
-        sqlx::query("UPDATE web_sessions SET id_hash=$2,csrf_token=$3,account_id=$4,sudo_until=$5,authorization_generation=$6,updated_at=clock_timestamp() WHERE id_hash=$1 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()")
-            .bind(hash(&previous_id)).bind(hash(&id)).bind(&csrf).bind(account).bind(sudo).bind(generation).execute(&mut *tx).await?
+    let idle_seconds = session
+        .config
+        .idle_seconds
+        .min(session.config.absolute_seconds);
+    let result = if let PrivilegeChange::AuthorizedLogin(account_id, generation) = change {
+        // Lock the old token before sampling the clock. A session that expired
+        // while waiting for the lock must not acquire a fresh lifetime.
+        sqlx::query(
+            "WITH locked AS MATERIALIZED (
+                 SELECT id_hash, idle_expires_at, absolute_expires_at
+                 FROM web_sessions WHERE id_hash=$1 FOR UPDATE
+             ), rotation AS MATERIALIZED (
+                 SELECT id_hash, idle_expires_at, absolute_expires_at,
+                        clock_timestamp() AS rotated_at FROM locked
+             )
+             UPDATE web_sessions AS s
+             SET id_hash=$2, csrf_token=$3, account_id=$4, sudo_until=NULL,
+                 authorization_generation=$5, updated_at=rotation.rotated_at,
+                 idle_expires_at=rotation.rotated_at+make_interval(secs=>$6),
+                 absolute_expires_at=rotation.rotated_at+make_interval(secs=>$7)
+             FROM rotation WHERE s.id_hash=rotation.id_hash
+               AND rotation.idle_expires_at>rotation.rotated_at
+               AND rotation.absolute_expires_at>rotation.rotated_at",
+        )
+        .bind(hash(&previous_id))
+        .bind(hash(&id))
+        .bind(&csrf)
+        .bind(account_id)
+        .bind(generation)
+        .bind(f64::from(idle_seconds))
+        .bind(f64::from(session.config.absolute_seconds))
+        .execute(&mut *tx)
+        .await?
     } else if matches!(change, PrivilegeChange::ResetAnonymous) {
-        let idle_seconds = session
-            .config
-            .idle_seconds
-            .min(session.config.absolute_seconds);
         sqlx::query(
             "UPDATE web_sessions SET id_hash=$2, csrf_token=$3, data='{}'::jsonb,
                  sudo_until=NULL, authorization_generation=NULL, updated_at=clock_timestamp(),

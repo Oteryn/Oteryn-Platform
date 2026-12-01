@@ -813,6 +813,77 @@ async fn r7_logout_revokes_rotated_row() -> TestResult {
 }
 
 #[tokio::test]
+async fn authorized_login_refuses_guest_expired_while_waiting_for_row_lock() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let account: (Uuid, i64) = sqlx::query_as(
+        "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+         VALUES ('rotation-expiry@example.test','test','active',clock_timestamp(),'en')
+         RETURNING id,native_security_generation",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let session = BrowserSession::new(db.pool.clone(), SessionConfig::default(), None, "login");
+    let csrf = session.csrf_token().await?;
+    let hash = session.identity_hash().await.ok_or("missing guest token")?;
+    let deadline: OffsetDateTime = sqlx::query_scalar(
+        "UPDATE web_sessions SET absolute_expires_at=clock_timestamp()+interval '1 second'
+         WHERE id_hash=$1 RETURNING absolute_expires_at",
+    )
+    .bind(&hash)
+    .fetch_one(&db.pool)
+    .await?;
+    let mut writer = db.pool.begin().await?;
+    let blocker: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM web_sessions WHERE id_hash=$1 FOR UPDATE")
+            .bind(&hash)
+            .fetch_one(&mut *writer)
+            .await?;
+    let rotating_session = session.clone();
+    let rotating = tokio::spawn(async move {
+        rotate(
+            &rotating_session,
+            PrivilegeChange::AuthorizedLogin(account.0, account.1),
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(blocker)
+            .fetch_one(&db.pool)
+            .await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    sqlx::query("SELECT pg_sleep(greatest(0,extract(epoch FROM ($1-clock_timestamp())))+0.02)")
+        .bind(deadline)
+        .execute(&mut *writer)
+        .await?;
+    writer.commit().await?;
+    let result = rotating.await?;
+    let guest: Option<(Option<Uuid>, String, OffsetDateTime)> = sqlx::query_as(
+        "SELECT account_id,csrf_token,absolute_expires_at FROM web_sessions WHERE id_hash=$1",
+    )
+    .bind(hash)
+    .fetch_optional(&db.pool)
+    .await?;
+    db.close().await?;
+    assert!(
+        matches!(result, Err(sqlx::Error::RowNotFound)),
+        "{result:?}"
+    );
+    assert_eq!(guest, Some((None, csrf, deadline)));
+    assert_eq!(session.account_id().await, None);
+    Ok(())
+}
+
+#[tokio::test]
 async fn h175_stale_logout_preserves_concurrent_sign_in() -> TestResult {
     let db = Database::new().await?.ok_or("PostgreSQL required")?;
     let (account, generation): (Uuid, i64) = sqlx::query_as(

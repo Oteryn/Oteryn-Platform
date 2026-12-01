@@ -314,7 +314,10 @@ async fn postgres_passkey_navigation_matches_route_eligibility() {
     db.close().await.unwrap();
 }
 
-async fn finish_browser_login(db: &database::Database) -> (Uuid, serde_json::Value) {
+async fn finish_browser_login(
+    db: &database::Database,
+    near_expiry: bool,
+) -> (Uuid, serde_json::Value, String) {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as b64};
     use serde_json::json;
     use sha2::{Digest, Sha256};
@@ -369,20 +372,85 @@ async fn finish_browser_login(db: &database::Database) -> (Uuid, serde_json::Val
         "response":{"userHandle":b64.encode(id),"authenticatorData":b64.encode(data),
         "clientDataJSON":b64.encode(client),"signature":b64.encode(signing.sign(&signed).unwrap())}
     }});
+    let finish = finish.to_string();
+    if near_expiry {
+        sqlx::query(
+            "UPDATE web_sessions SET idle_expires_at=clock_timestamp()+interval '20 seconds',
+                 absolute_expires_at=clock_timestamp()+interval '20 seconds'",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let response = app
+            .clone()
+            .oneshot(request("authenticate/finish", &finish, "invalid", true))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
     let response = app
-        .oneshot(request(
-            "authenticate/finish",
-            &finish.to_string(),
-            CSRF,
-            true,
-        ))
+        .clone()
+        .oneshot(request("authenticate/finish", &finish, CSRF, true))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    if near_expiry {
+        let replay = app
+            .oneshot(request("authenticate/finish", &finish, CSRF, true))
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+    }
     (
         account,
         serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap(),
+        cookie,
     )
+}
+
+#[tokio::test]
+async fn postgres_passkey_login_starts_fresh_session() {
+    let db = database::Database::open()
+        .await
+        .unwrap()
+        .expect("PostgreSQL required");
+    let (account, _, cookie) = finish_browser_login(&db, true).await;
+    sqlx::query(
+        "UPDATE web_sessions SET idle_expires_at=idle_expires_at-interval '30 seconds',
+             absolute_expires_at=absolute_expires_at-interval '30 seconds' WHERE account_id=$1",
+    )
+    .bind(account)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let app = test_router(&db);
+    for lang in ["pl", "en"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/{lang}/account/passkeys"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = to_bytes(response.into_body(), 65536).await.unwrap();
+        assert!(
+            std::str::from_utf8(&html)
+                .unwrap()
+                .contains("data-passkey=\"register\"")
+        );
+    }
+    db.close().await.unwrap();
 }
 
 const RETURN_TARGET: &str = "/oauth/authorize?response_type=code&client_id=c&state=s";
@@ -393,7 +461,7 @@ async fn passkey_login_discards_pending_mfa_and_grant() {
         .await
         .unwrap()
         .expect("PostgreSQL required");
-    let (account, _) = finish_browser_login(&db).await;
+    let (account, _, _) = finish_browser_login(&db, false).await;
     let data: serde_json::Value =
         sqlx::query_scalar("SELECT data FROM web_sessions WHERE account_id=$1")
             .bind(account)
@@ -415,7 +483,7 @@ async fn passkey_login_consumes_oauth_return() {
         .await
         .unwrap()
         .expect("PostgreSQL required");
-    let (account, result) = finish_browser_login(&db).await;
+    let (account, result, _) = finish_browser_login(&db, false).await;
     assert_eq!(result["location"], RETURN_TARGET);
     let stored: Option<String> =
         sqlx::query_scalar("SELECT data->>'oauth_return' FROM web_sessions WHERE account_id=$1")
