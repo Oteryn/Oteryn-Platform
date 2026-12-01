@@ -73,6 +73,19 @@ struct Session {
 impl StripeProvider {
     /// The caller gives the configured sandbox precedence. Stripe requires an
     /// explicit flag, both secret files, an HTTPS origin and a PLN catalogue.
+    /// Checkout admission and the provider-to-ledger scan share the same gates.
+    pub fn configured_checkout(
+        pool: PgPool,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Option<(CoinSettings, Self)> {
+        if lookup("OTERYN_PAYMENTS_ENABLED").as_deref() != Some("true")
+            || CoinSettings::from_lookup(&lookup).enabled
+        {
+            return None;
+        }
+        Self::configured(pool, lookup)
+    }
+
     pub fn configured(
         pool: PgPool,
         lookup: impl Fn(&str) -> Option<String>,
@@ -411,11 +424,16 @@ impl StripeProvider {
             "SELECT s.payment_intent FROM stripe_checkouts s
              JOIN coin_purchase_orders o ON s.order_id=o.id
              JOIN payment_intents i ON i.id=o.payment_intent_id
-             JOIN wallet_lot_allocations a ON a.purchase_id=o.id
-             JOIN wallet_operations w ON w.id=a.operation_id AND w.reference_id=o.id
-                AND w.account_id=o.payer_account_id AND w.reason='coin-purchase-refund'
              WHERE i.id=$1 AND i.provider='stripe' AND i.currency=$3
-               AND floor(i.amount::numeric * (-w.amount) / o.coins)=$2
+               AND (EXISTS (
+                   SELECT FROM wallet_lot_allocations a
+                   JOIN wallet_operations w ON w.id=a.operation_id AND w.reference_id=o.id
+                      AND w.account_id=o.payer_account_id AND w.reason='coin-purchase-refund'
+                   WHERE a.purchase_id=o.id AND floor(i.amount::numeric * (-w.amount) / o.coins)=$2
+               ) OR ($5::text IS NOT NULL AND i.amount=$2 AND EXISTS (
+                   SELECT FROM stripe_pre_credit_refunds p
+                   WHERE p.order_id=o.id AND p.request_id=$6 AND p.outcome IS NULL
+               )))
                AND o.environment=$4 AND s.captured_at IS NOT NULL
                AND ($5::text IS NULL OR EXISTS (
                    SELECT 1 FROM stripe_capture_evidence c WHERE c.order_id=o.id
@@ -428,6 +446,7 @@ impl StripeProvider {
         .bind(&amount.currency)
         .bind(&self.environment)
         .bind(&self.merchant)
+        .bind(request)
         .fetch_optional(&self.pool)
         .await?
         .ok_or(Error::NotFound)?;

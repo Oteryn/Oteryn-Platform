@@ -1111,3 +1111,49 @@ async fn acknowledged_notice_binds_new_store_receipts() {
         .unwrap();
     db.close().await;
 }
+
+#[tokio::test]
+async fn postgres_restore_refuses_v2_operations_outside_the_delivery_world()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Db::new().await else {
+        return Ok(());
+    };
+    let (id, _, receipt) = db.seed(false).await;
+    db.delivery.receipt(&receipt).await?;
+    // Use the v1 receipt fixture for the same retained operation identity,
+    // then qualify its delivery scope as a v2 operation.
+    sqlx::raw_sql("ALTER TABLE store_operations DISABLE TRIGGER store_operations_wire_version_immutable;
+                  UPDATE store_operations SET wire_version=2;
+                  ALTER TABLE store_operations ENABLE TRIGGER store_operations_wire_version_immutable")
+        .execute(&db.pool).await?;
+    let world: Uuid = sqlx::query_scalar(
+        "SELECT s.world_id FROM store_operations o JOIN store_fulfilment_units u USING(entitlement_id)
+         JOIN store_order_lines l USING(line_id) JOIN store_orders s USING(order_id) WHERE o.operation_id=$1"
+    ).bind(id).fetch_one(&db.pool).await?;
+    for scope in [None, Some(Uuid::now_v7()), Some(world)] {
+        let mut settings = settings();
+        settings.v2_capability = scope
+            .map(|world| {
+                serde_json::from_value(serde_json::json!({
+                    "contract_version":2, "peer_identity":PEER, "source_authority":SOURCE,
+                    "world_id":world, "catalog_revision":"c".repeat(64),
+                }))
+            })
+            .transpose()?;
+        let delivery = Delivery::new(db.pool.clone(), settings);
+        let mut tx = db.pool.begin().await?;
+        let result = delivery.reopen_in(&mut tx, Uuid::now_v7(), 7, 8).await;
+        if scope == Some(world) {
+            assert_eq!(result?, 1);
+            tx.commit().await?;
+        } else {
+            assert_eq!(result, Err(Error::Unavailable));
+            tx.rollback().await?;
+            assert_eq!(db.count("store_reconcile_state").await, 0);
+        }
+    }
+    assert_eq!(db.count("store_reconcile_state").await, 1);
+    db.close().await;
+    Ok(())
+}
