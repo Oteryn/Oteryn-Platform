@@ -587,10 +587,8 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_minigames::collection_pvp::http::configured_router(
                 db.clone(),
             ));
-            // Puzzle and fixed-set publication lanes supply separate staff routers.
-            let app = operator_routes::mount(app, db.clone(), None, None, &|key| {
-                std::env::var(key).ok()
-            })?;
+            let app =
+                operator_routes::mount_configured(app, db.clone(), &|key| std::env::var(key).ok())?;
             let app = app.merge(oteryn_minigames::collection::configured_router(db.clone()));
             let app = app.merge(oteryn_admin::control_http::configured_router(db.clone())?);
             let app = app.merge(oteryn_atlas::bestiary::web::configured_router(db.clone()));
@@ -1134,6 +1132,31 @@ mod refund_reconcile_cli;
 
 #[cfg(test)]
 mod browser_configuration_tests {
+    #[test]
+    fn serve_mounts_both_staff_publication_routes_under_their_permissions()
+    -> Result<(), &'static str> {
+        let (_, serve) = include_str!("main.rs")
+            .split_once("async fn run(role: Role)")
+            .ok_or("missing serve composition")?;
+        let (serve, _) = serve
+            .split_once("\ntype ListenerCompletion")
+            .ok_or("missing listener boundary")?;
+        assert!(serve.contains("operator_routes::mount_configured(app, db.clone(),"));
+        let routes = include_str!("operator_routes.rs");
+        assert!(routes.contains("mount(app, pool, puzzles, fixed_sets, lookup)"));
+        for (factory, permission) in [
+            ("puzzles::publication_router", "Permission::PublishWiki"),
+            (
+                "fixed_sets::configured_operator_routes",
+                "Permission::ActivateStoreCatalog",
+            ),
+        ] {
+            assert!(routes.contains(factory));
+            assert!(routes.contains(permission));
+        }
+        Ok(())
+    }
+
     #[test]
     fn csrf_configuration_wraps_coin_and_moderation_routes() {
         let source = include_str!("main.rs");
