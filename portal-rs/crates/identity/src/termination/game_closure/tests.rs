@@ -2541,3 +2541,107 @@ async fn postgres_operator_reconciles_only_matching_current_closure_evidence() -
     assert!(!s.finalize(account).await?);
     db.close().await
 }
+
+#[tokio::test]
+async fn postgres_operator_reconciles_retained_close_only_with_fresh_restore_projections()
+-> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let recovery = Arc::new(Recovery(AtomicU64::new(3)));
+    let b = boundary(settings(), recovery.clone());
+    let s = service(&db, b.clone());
+    let actor = db.account().await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(actor).execute(&db.pool).await?;
+    let account = db.account().await?;
+    let (termination, intent) = issue(&db, &s, account).await;
+    let (_, mut projection) = publish(&db, &b, &intent, true).await;
+
+    let mut conflicting = projection.clone();
+    conflicting.closures.clear();
+    let raw = serde_json::to_vec(&conflicting)?;
+    assert!(matches!(
+        b.ingest_projection(&db.pool, &raw, &seed().sign(&raw).to_bytes())
+            .await,
+        Err(Error::Conflict)
+    ));
+    recovery.0.store(5, Ordering::SeqCst);
+    let now: i64 = sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::bigint")
+        .fetch_one(&db.pool)
+        .await?;
+    let (_, _, mut watermark) = publications(&intent, now, &b.authority);
+    projection.source_observed_at = now.to_string();
+    projection.projection_revision =
+        (wire::number(&projection.projection_revision, true)? + 1).to_string();
+    let same_epoch = serde_json::to_vec(&projection)?;
+    assert!(matches!(
+        b.ingest_projection(&db.pool, &same_epoch, &seed().sign(&same_epoch).to_bytes())
+            .await,
+        Err(Error::UnknownState)
+    ));
+    let raw = serde_json::to_vec(&watermark)?;
+    b.ingest_watermark(&db.pool, &raw, &seed().sign(&raw).to_bytes())
+        .await?;
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='4',watermark_epoch='4',complete_through=$1,observed_at=$1 WHERE id=1")
+        .bind(now).execute(&db.pool).await?;
+    sqlx::query("UPDATE account_character_snapshots SET projection_epoch='4',projection_revision='1',source_observed_at=$2 WHERE account_id=$1")
+        .bind(account).bind(now).execute(&db.pool).await?;
+    // A fresh roster cannot make a same-epoch closure projection usable after restore.
+    let hash = digest(&same_epoch);
+    assert!(matches!(
+        b.reconcile_quarantine(&db.pool, actor, termination.id, &hash)
+            .await,
+        Err(Error::UnknownState | Error::Conflict)
+    ));
+
+    projection.projection_epoch = "4".into();
+    projection.projection_revision = "1".into();
+    let fresh = serde_json::to_vec(&projection)?;
+    assert!(matches!(
+        b.ingest_projection(&db.pool, &fresh, &seed().sign(&fresh).to_bytes())
+            .await,
+        Err(Error::UnknownState)
+    ));
+    watermark.projection_epoch = projection.projection_epoch;
+    let watermark = serde_json::to_vec(&watermark)?;
+    b.ingest_watermark(&db.pool, &watermark, &seed().sign(&watermark).to_bytes())
+        .await?;
+    // An epoch advance withdraws the roster cut until its snapshot catches up.
+    sqlx::query(
+        "UPDATE account_character_feed SET highest_epoch='5',watermark_epoch='5' WHERE id=1",
+    )
+    .execute(&db.pool)
+    .await?;
+    let hash = digest(&fresh);
+    assert!(matches!(
+        b.reconcile_quarantine(&db.pool, actor, termination.id, &hash)
+            .await,
+        Err(Error::UnknownState | Error::Conflict)
+    ));
+
+    sqlx::query("UPDATE account_character_snapshots SET projection_epoch='5' WHERE account_id=$1")
+        .bind(account)
+        .execute(&db.pool)
+        .await?;
+    assert!(matches!(
+        b.reconcile_quarantine(&db.pool, actor, termination.id, &hash[..31])
+            .await,
+        Err(Error::InvalidInput)
+    ));
+    assert!(
+        b.inspect_quarantine(&db.pool, actor, termination.id)
+            .await?
+            .ok_or("quarantine cleared without both fresh projections")?
+            .projection_quarantined
+    );
+    assert!(
+        b.reconcile_quarantine(&db.pool, actor, termination.id, &hash)
+            .await?
+    );
+    assert!(
+        b.inspect_quarantine(&db.pool, actor, termination.id)
+            .await?
+            .is_none()
+    );
+    assert_eq!(s.run_worker(100).await?.finalized, 1);
+    db.close().await
+}
