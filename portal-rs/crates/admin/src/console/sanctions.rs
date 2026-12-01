@@ -13,7 +13,12 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
-use oteryn_web::session::BrowserSession;
+use oteryn_identity::credentials;
+use oteryn_web::{
+    Language,
+    ratelimit::{self, ClientSource, Keys, NamedPolicy, RateLimiter},
+    session::{self, BrowserSession},
+};
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
@@ -22,6 +27,7 @@ use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 const PATH: &str = "/admin/console/sanctions";
+const CONFIRM_PATH: &str = "/admin/console/sanctions/confirm";
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 enum Error {
@@ -29,6 +35,8 @@ enum Error {
     BadInput,
     #[error("review access denied")]
     Denied,
+    #[error("password confirmation refused")]
+    PasswordRefused,
     #[error("review state has changed or expired")]
     Conflict,
     #[error("review submission limit reached")]
@@ -54,6 +62,7 @@ impl Error {
         match self {
             Self::BadInput => StatusCode::BAD_REQUEST,
             Self::Denied => StatusCode::FORBIDDEN,
+            Self::PasswordRefused => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Conflict => StatusCode::CONFLICT,
             Self::Limited => StatusCode::TOO_MANY_REQUESTS,
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
@@ -64,6 +73,7 @@ impl Error {
         match self {
             Self::BadInput => "sanctions-invalid",
             Self::Denied => "sanctions-denied",
+            Self::PasswordRefused => "sanctions-password-refused",
             Self::Conflict => "sanctions-conflict",
             Self::Limited => "sanctions-limited",
             Self::Unavailable => "unavailable",
@@ -278,7 +288,11 @@ pub(super) fn routes<A: AccountStateReader + 'static>(pool: PgPool, accounts: A)
         enabled: true,
         deploy: false,
     });
+    let confirmation = axum::routing::post(confirm::<A>).layer(
+        axum::middleware::from_fn_with_state(RateLimiter::new(pool.clone()), ratelimit::supply),
+    );
     Router::new()
+        .route(CONFIRM_PATH, confirmation)
         .route(PATH, get(page::<A>).post(apply::<A>))
         .route(
             "/admin/console/sanctions/{id}",
@@ -590,10 +604,104 @@ async fn advance<A: AccountStateReader>(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct PasswordConfirmation {
+    _csrf: String,
+    current_password: String,
+}
+
+async fn confirm<A: AccountStateReader>(
+    State(service): State<Arc<Service<A>>>,
+    Extension(actor): Extension<CheckContext>,
+    Extension(session): Extension<BrowserSession>,
+    (Extension(limiter), ClientSource(peer)): (Extension<RateLimiter>, ClientSource),
+    Query(filter): Query<Filter>,
+    Form(input): Form<PasswordConfirmation>,
+) -> Result<Response, Error> {
+    let lang = filter.validate()?;
+    let back = format!("{PATH}{}", filter.query(lang));
+    let mut keys = Keys::source(peer);
+    keys.account = Some(actor.account.to_string());
+    if let Err(denial) = limiter
+        .check(NamedPolicy::IdentitySecurityMutation, &[keys])
+        .await
+    {
+        return Ok(denial.response(
+            if lang == "en" {
+                Language::En
+            } else {
+                Language::Pl
+            },
+            false,
+        ));
+    }
+    let proof = actor.session_proof.ok_or(Error::Denied)?;
+    let mut tx = service.pool.begin().await?;
+    rbac::mutation_budget(&mut tx).await?;
+    // The credential check retains the account lock before we acquire the RBAC fence.
+    let Some((account, hash)) = credentials::authenticated(&mut tx, &proof.session_hash).await?
+    else {
+        return Err(Error::Denied);
+    };
+    if account != actor.account {
+        return Err(Error::Denied);
+    }
+    let verified = credentials::verify(input.current_password, hash).await?;
+    rbac::lock_mutation(&mut tx).await?;
+    for permission in [Permission::Access, Permission::GameSanctionRead] {
+        service.auth.check_in(&mut tx, actor, permission).await?;
+    }
+    match service
+        .auth
+        .check_in(&mut tx, actor, Permission::GameSanctionWrite)
+        .await
+    {
+        Ok(()) => {}
+        Err(rbac::Error::Denied) => {
+            service
+                .auth
+                .check_in(&mut tx, actor, Kind::Ban.permission())
+                .await?
+        }
+        Err(error) => return Err(error.into()),
+    }
+    if !verified {
+        tx.rollback().await?;
+        return Ok(Error::PasswordRefused.render(lang, back));
+    }
+    let until = credentials::record_sudo_confirmation(&mut tx, account).await?;
+    let rotation = session::rotate_in_transaction(&session, &mut tx, until).await?;
+    tx.commit().await?;
+    session::apply_rotation(&session, rotation).await;
+    Ok(Redirect::to(&back).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Filter {
     lang: Option<String>,
     id: Option<Uuid>,
     before: Option<Uuid>,
+}
+
+impl Filter {
+    fn validate(&self) -> Result<&'static str, Error> {
+        let lang = locale(self.lang.as_deref())?;
+        if self.id.is_some() && self.before.is_some() {
+            return Err(Error::BadInput);
+        }
+        for id in [self.id, self.before].into_iter().flatten() {
+            valid_id(id)?;
+        }
+        Ok(lang)
+    }
+
+    fn query(&self, lang: &str) -> String {
+        match (self.id, self.before) {
+            (Some(id), _) => format!("?lang={lang}&id={id}"),
+            (_, Some(before)) => format!("?lang={lang}&before={before}"),
+            _ => format!("?lang={lang}"),
+        }
+    }
 }
 
 struct ReviewView {
@@ -710,6 +818,7 @@ struct Page {
     can_ban: bool,
     can_read_dossier: bool,
     confirmed: bool,
+    confirmation_action: String,
     csrf: String,
     next: Option<Uuid>,
 }
@@ -725,13 +834,7 @@ async fn page<A: AccountStateReader>(
     Extension(session): Extension<BrowserSession>,
     Query(filter): Query<Filter>,
 ) -> Result<Response, Error> {
-    let lang = locale(filter.lang.as_deref())?;
-    if filter.id.is_some() && filter.before.is_some() {
-        return Err(Error::BadInput);
-    }
-    for id in [filter.id, filter.before].into_iter().flatten() {
-        valid_id(id)?;
-    }
+    let lang = filter.validate()?;
     service
         .auth
         .check(actor, Permission::GameSanctionRead)
@@ -832,6 +935,7 @@ async fn page<A: AccountStateReader>(
         can_ban,
         can_read_dossier,
         confirmed,
+        confirmation_action: format!("{CONFIRM_PATH}{}", filter.query(lang)),
         csrf,
         next,
     });

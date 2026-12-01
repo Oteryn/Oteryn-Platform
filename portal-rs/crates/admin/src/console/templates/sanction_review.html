@@ -76,7 +76,15 @@
       </section>
     {% endif %}
     {% if (can_write || can_ban) && !confirmed && (!targets.is_empty() || detail) %}
-      <p><a href="/{{ lang }}/account/sudo">{{ self.text("sanctions-confirm") }}</a></p>
+      <form class="op-card op-stack" method="post" action="{{ confirmation_action }}">
+        <p id="review-confirm-help">{{ self.text("sanctions-confirm") }}</p>
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <div>
+          <label for="review-password">{{ self.text("sanctions-current-password") }}</label>
+          <input class="op-input" type="password" name="current_password" id="review-password" autocomplete="current-password" maxlength="1024" aria-describedby="review-confirm-help" required>
+        </div>
+        <button class="op-button" type="submit">{{ self.text("sanctions-confirm-submit") }}</button>
+      </form>
     {% endif %}
     {% if detail %}
       {% for review in reviews %}
