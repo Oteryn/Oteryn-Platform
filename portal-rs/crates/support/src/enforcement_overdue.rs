@@ -17,7 +17,8 @@ impl Scan {
         Self { pool }
     }
 
-    /// Record one batch of due alarms using the database clock.
+    /// Record one batch of due alarms using the database clock. An operation
+    /// appears once per alarm when more than one result epoch breached.
     pub async fn overdue(&self) -> Result<Vec<Uuid>, Error> {
         let now = sqlx::query_scalar("SELECT statement_timestamp()")
             .fetch_one(&self.pool)
@@ -34,40 +35,46 @@ impl Scan {
         // Match receipt admission's lock order. Exclude restores until after
         // committing the alarms and skip any receipt currently being written.
         lock_restore(&mut tx, false).await?;
-        let operations: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT locked.operation_id
+        let candidates: Vec<(Uuid, i64)> = sqlx::query_as(
+            "SELECT locked.operation_id, due.result_epoch
              FROM support_enforcement_result_candidates due
              CROSS JOIN LATERAL (
                  SELECT operation_id FROM support_enforcement_commands
                  WHERE operation_id = due.operation_id FOR UPDATE SKIP LOCKED
              ) locked
              WHERE due.published_at <= $1::timestamptz - interval '5 minutes'
-             ORDER BY due.published_at, due.operation_id LIMIT $2",
+             ORDER BY due.published_at, due.operation_id, due.result_epoch LIMIT $2",
         )
         .bind(now)
         .bind(BATCH_SIZE)
         .fetch_all(&mut *tx)
         .await?;
-        if operations.is_empty() {
+        if candidates.is_empty() {
             return Ok(Vec::new());
         }
 
         // Recheck the queue after locking. Another worker or an on-time receipt
         // may have retired a candidate. A late receipt leaves the breach queued.
+        let (operations, epochs): (Vec<_>, Vec<_>) = candidates.into_iter().unzip();
         let alarms = sqlx::query_scalar(
             "WITH retired AS (
-                 DELETE FROM support_enforcement_result_candidates
-                 WHERE operation_id = ANY($1) RETURNING operation_id, published_at
+                 DELETE FROM support_enforcement_result_candidates candidate
+                 USING unnest($1::uuid[], $2::bigint[]) AS locked(operation_id, result_epoch)
+                 WHERE (candidate.operation_id, candidate.result_epoch) =
+                       (locked.operation_id, locked.result_epoch)
+                 RETURNING candidate.operation_id, candidate.published_at, candidate.result_epoch
              ), alarms AS (
                  INSERT INTO audit_log (action, target, before, after, request_id, created_at)
                  SELECT 'support.enforcement_result_overdue', operation_id::text, 'null'::jsonb,
-                        jsonb_build_object('published_at', published_at), uuidv7(), $2
+                        jsonb_build_object('published_at', published_at, 'result_epoch', result_epoch),
+                        uuidv7(), $3
                  FROM retired
                  RETURNING id, target::uuid AS operation_id
              )
              SELECT operation_id, pg_notify('oteryn_operator_alerts', id::text) FROM alarms",
         )
         .bind(&operations)
+        .bind(&epochs)
         .bind(now)
         .fetch_all(&mut *tx)
         .await?;
