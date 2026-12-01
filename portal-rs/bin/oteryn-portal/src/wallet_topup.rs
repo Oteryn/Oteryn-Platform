@@ -129,8 +129,19 @@ impl Delivery {
         if refund_approved {
             return Err("top-up refund approved");
         }
-        let topup = sqlx::query("SELECT account_id,coins,minor_units,currency FROM store_web_topups WHERE payment_intent_id=$1 FOR SHARE")
-            .bind(payload.intent_id).fetch_optional(&mut *tx).await.map_err(|_| "top-up checkout unavailable")?.ok_or("top-up checkout missing")?;
+        let topups = sqlx::query(
+            "SELECT account_id,coins,minor_units,currency FROM store_web_topups
+             WHERE payment_intent_id=$1
+                OR (payment_intent_id IS NULL AND intended_payment_intent_id=$1)
+             FOR UPDATE",
+        )
+        .bind(payload.intent_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|_| "top-up checkout unavailable")?;
+        let [topup] = topups.as_slice() else {
+            return Err("top-up checkout missing or ambiguous");
+        };
         let matches = intent.try_get::<Uuid, _>("account_id").ok() == Some(payload.account_id)
             && topup.try_get::<Uuid, _>("account_id").ok() == Some(payload.account_id)
             && intent.try_get::<i64, _>("amount").ok() == Some(payload.amount)
@@ -144,7 +155,7 @@ impl Delivery {
             return Err("top-up checkout/intent/job mismatch");
         }
         let coins: i64 = topup.try_get("coins").map_err(|_| "invalid top-up coins")?;
-        if coins <= 0 {
+        if !(1..=wallet::MAX_BALANCE).contains(&coins) {
             return Err("invalid top-up coins");
         }
         let ledger = Ledger::new(
@@ -171,6 +182,17 @@ impl Delivery {
             .await;
         if matches!(
             &credit,
+            Err(wallet::Error::Refused(wallet::Refusal::Overflow))
+        ) {
+            // Accepted legacy payments can be overbooked. Keep the same
+            // outbox job pending without spending an attempt or claiming credit.
+            tx.rollback()
+                .await
+                .map_err(|_| "top-up rollback unavailable")?;
+            return Ok(DeliveryOutcome::Deferred);
+        }
+        if matches!(
+            &credit,
             Err(wallet::Error::Refused(wallet::Refusal::AccountDenied))
         ) {
             // Only new credits reach this gate. Read the shared policy reason
@@ -192,6 +214,17 @@ impl Delivery {
             }
         }
         credit.map_err(|_| "top-up wallet refused")?;
+        // A paid webhook can arrive after intent creation but before the
+        // browser saves the final link. Publish the link with the credit so
+        // checkout and financial reporting see the same committed payment.
+        sqlx::query(
+            "UPDATE store_web_topups SET payment_intent_id=$1,updated_at=now()
+             WHERE intended_payment_intent_id=$1 AND payment_intent_id IS NULL",
+        )
+        .bind(payload.intent_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| "top-up checkout link unavailable")?;
         tx.commit().await.map_err(|_| "top-up commit unavailable")?;
         Ok(DeliveryOutcome::Complete)
     }

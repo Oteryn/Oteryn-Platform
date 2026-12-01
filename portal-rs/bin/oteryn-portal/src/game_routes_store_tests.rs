@@ -3204,3 +3204,260 @@ async fn db_native_coin_issuer_routes_and_binds_first_effect_and_settlement() {
     );
     db.finish().await;
 }
+#[tokio::test]
+async fn db_native_timed_coin_operations_reauthorize_after_oauth_family_expiry() {
+    use oteryn_gameauth::oauth::ACCOUNT_SERVICES_SCOPE;
+    use oteryn_wallet::{native_intent::COIN_PATH, wire};
+    const COINS: &str = "coins.oteryn.internal";
+    let db = Database::new().await.expect("PostgreSQL fixture required");
+    db.fund(100).await;
+    let account = Uuid::parse_str(ACCOUNT).unwrap();
+    let buyer = Uuid::parse_str(MODERATOR).unwrap();
+    sqlx::query(
+        "INSERT INTO wallet_purchase_lots(
+            purchase_id,account_id,credit_operation_id,provider,capture_id,method_code,
+            sandbox,purchased_at,matures_at,hold_days,policy_revision,credited,remaining)
+         SELECT uuidv7(),account_id,id,'test','native-retry-capture','test',true,
+                clock.at,clock.at+interval '720 hours',30,'fixture',80,80
+         FROM wallet_operations CROSS JOIN (SELECT clock_timestamp() AS at) clock
+         WHERE account_id=$1 AND kind='adjustment'",
+    )
+    .bind(account)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let publisher = [
+        vec![1, COINS.len().try_into().unwrap()],
+        COINS.as_bytes().to_vec(),
+    ]
+    .concat();
+    sqlx::query(
+        "INSERT INTO wallet_market_scopes(publisher,authority,world,generation)
+         VALUES ($1,'game','world','00000000000000000001')",
+    )
+    .bind(publisher)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let identities = IdentityMap::new(vec![Binding {
+        identity: Identity::san(COINS).unwrap(),
+        group: "game-coins".into(),
+    }])
+    .unwrap();
+    let policy = wire::DatabasePolicy;
+    let build = |enabled| {
+        Ledger::new(
+            db.pool.clone(),
+            WalletFlags { enabled },
+            policy,
+            policy,
+            policy,
+        )
+        .coin_v2_router(enabled, identities.clone())
+        .merge(crate::coin_purchases::intent_router(
+            db.pool.clone(),
+            enabled,
+            identities.clone(),
+            serde_json::from_str(NATIVE_OAUTH).unwrap(),
+        ))
+    };
+    let token = native_token(&db, ACCOUNT_SERVICES_SCOPE).await;
+    let old_family: Uuid = sqlx::query_scalar(
+        "SELECT id FROM oauth_token_families
+         WHERE account_id=$1 AND expires_at=created_at+interval '1 hour'",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let app = build(true);
+    let mut pending = Vec::new();
+    for sell in [true, false] {
+        let key = Uuid::now_v7();
+        let (path, request) = if sell {
+            (
+                "/internal/v2/coins/market/offers",
+                oteryn_internal_api::coins_v2::object([
+                    ("operation_id", text(key)),
+                    ("seller_account_id", text(account)),
+                    ("amount", text(25)),
+                    ("gold_price", text(15)),
+                ]),
+            )
+        } else {
+            (
+                "/internal/v2/coins/transfers",
+                oteryn_internal_api::coins_v2::object([
+                    ("operation_id", text(key)),
+                    ("sender_account_id", text(account)),
+                    ("recipient_account_id", text(buyer)),
+                    ("amount", text(25)),
+                ]),
+            )
+        };
+        assert_eq!(
+            native_call(
+                &build(false),
+                COINS,
+                COIN_PATH,
+                &intent_envelope(request.clone(), []),
+                Some(&token)
+            )
+            .await
+            .0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let mut options = if sell {
+            vec![("buyer_account_id", text(buyer))]
+        } else {
+            vec![]
+        };
+        let action = native_call(
+            &app,
+            COINS,
+            COIN_PATH,
+            &intent_envelope(request.clone(), options.clone()),
+            Some(&token),
+        )
+        .await;
+        assert_eq!(decode(&action.1).get("factor"), Some(&text("email")));
+        let mail: String = sqlx::query_scalar(
+            "SELECT text_body FROM email_outbox WHERE account_id=$1
+             AND text_body LIKE '%' || $2 || '%' ORDER BY id DESC LIMIT 1",
+        )
+        .bind(account)
+        .bind(key.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        options.push(("confirmation", text(mail.rsplit_once("Code: ").unwrap().1)));
+        let proof = issued(
+            native_call(
+                &app,
+                COINS,
+                COIN_PATH,
+                &intent_envelope(request.clone(), options),
+                Some(&token),
+            )
+            .await,
+            path,
+        );
+        let proof = canonical::encode(&proof).unwrap();
+        let response = call(&app, COINS, path, &proof).await;
+        assert_eq!(response.0, StatusCode::CONFLICT);
+        assert_eq!(result(&response.1), "coins_pending_maturity");
+        pending.push((sell, key, path, request, proof));
+    }
+    sqlx::query("UPDATE oauth_token_families SET expires_at=clock_timestamp()-interval '1 second' WHERE id=$1")
+        .bind(old_family).execute(&db.pool).await.unwrap();
+    // Age only the previous purchase lot. The newly issued OAuth family
+    // and access token use their normal database defaults.
+    sqlx::raw_sql(
+        "BEGIN;
+         ALTER TABLE wallet_purchase_lots DISABLE TRIGGER wallet_purchase_lot_evidence_immutable;
+         UPDATE wallet_purchase_lots SET purchased_at=purchased_at-interval '31 days',
+                                        matures_at=matures_at-interval '31 days';
+         ALTER TABLE wallet_purchase_lots ENABLE TRIGGER wallet_purchase_lot_evidence_immutable;
+         COMMIT;",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let new_token = native_token(&db, ACCOUNT_SERVICES_SCOPE).await;
+    sqlx::query("UPDATE accounts SET mail_locale='pl' WHERE id=$1")
+        .bind(account)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let app = build(true);
+    for (sell, key, path, request, old_proof) in pending {
+        let options = if sell {
+            vec![("buyer_account_id", text(buyer))]
+        } else {
+            vec![]
+        };
+        let envelope = intent_envelope(request.clone(), options.clone());
+        assert_eq!(
+            native_call(&app, COINS, COIN_PATH, &envelope, Some(&token))
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        let mut changed = request.clone();
+        set(
+            &mut changed,
+            if sell { "gold_price" } else { "amount" },
+            text(26),
+        );
+        assert_eq!(
+            result(
+                &native_call(
+                    &app,
+                    COINS,
+                    COIN_PATH,
+                    &intent_envelope(changed, options.clone()),
+                    Some(&new_token)
+                )
+                .await
+                .1
+            ),
+            "idempotency_conflict"
+        );
+        if sell {
+            assert_eq!(
+                result(
+                    &native_call(
+                        &app,
+                        COINS,
+                        COIN_PATH,
+                        &intent_envelope(request.clone(), []),
+                        Some(&new_token)
+                    )
+                    .await
+                    .1
+                ),
+                "idempotency_conflict"
+            );
+        }
+        let renewed = native_call(&app, COINS, COIN_PATH, &envelope, Some(&new_token)).await;
+        assert_eq!(decode(&renewed.1).get("factor"), Some(&text("email")));
+        let mail: String = sqlx::query_scalar(
+            "SELECT text_body FROM email_outbox WHERE account_id=$1
+             AND text_body LIKE '%' || $2 || '%' AND text_body LIKE '%Kod: %' LIMIT 1",
+        )
+        .bind(account)
+        .bind(key.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        let mut options = options;
+        options.push(("confirmation", text(mail.rsplit_once("Kod: ").unwrap().1)));
+        let proof = issued(
+            native_call(
+                &app,
+                COINS,
+                COIN_PATH,
+                &intent_envelope(request, options),
+                Some(&new_token),
+            )
+            .await,
+            path,
+        );
+        let proof = canonical::encode(&proof).unwrap();
+        assert_ne!(proof, old_proof);
+        assert_eq!(
+            result(&call(&app, COINS, path, &old_proof).await.1),
+            "outgoing_confirmation_required"
+        );
+        assert_eq!(result(&call(&app, COINS, path, &proof).await.1), "ok");
+        assert_eq!(result(&call(&app, COINS, path, &proof).await.1), "replay");
+    }
+    assert_eq!(db.available().await, 50);
+    assert_eq!(db.available_of(MODERATOR).await, 25);
+    assert_eq!(db.count("SELECT count(*) FROM wallet_transfers").await, 1);
+    assert_eq!(
+        db.count("SELECT count(*) FROM wallet_reservations").await,
+        1
+    );
+    db.finish().await;
+}

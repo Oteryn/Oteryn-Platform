@@ -11,6 +11,10 @@ pub(super) struct Database {
 }
 impl Database {
     pub(super) async fn new() -> Result<Option<Self>, Box<dyn std::error::Error>> {
+        Self::new_at(None).await
+    }
+
+    async fn new_at(migration: Option<i64>) -> Result<Option<Self>, Box<dyn std::error::Error>> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("SKIPPED PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return Ok(None);
@@ -39,7 +43,11 @@ impl Database {
             })
             .connect(&url)
             .await?;
-        oteryn_db::migrate(&pool).await?;
+        if let Some(version) = migration {
+            oteryn_db::MIGRATOR.run_to(version, &pool).await?;
+        } else {
+            oteryn_db::migrate(&pool).await?;
+        }
         Ok(Some(Self {
             pool,
             admin,
@@ -2837,5 +2845,166 @@ async fn configured_worker_schedules_and_cancels_unpaid_coin_orders() -> TestRes
          FROM coin_purchase_orders WHERE id=$1",
     ).bind(older).fetch_one(&db.pool).await?;
     assert_eq!((code.as_str(), checkout_url, audits), ("COIN_ORDER_CANCELLED", None, 1));
+    db.close().await
+}
+
+#[tokio::test]
+async fn legacy_overbooked_paid_topup_defers_until_capacity_returns() -> TestResult {
+    const CHILD_SCHEMA: &str = "OTERYN_TEST_OVERBOOKED_TOPUP_SCHEMA";
+    const TEST: &str = "worker::tests::legacy_overbooked_paid_topup_defers_until_capacity_returns";
+    if let Ok(schema) = std::env::var(CHILD_SCHEMA) {
+        let pool = outbox::PgPoolOptions::new()
+            .after_connect(move |connection, _| {
+                let schema = schema.clone();
+                Box::pin(async move {
+                    query("SELECT set_config('search_path',$1,false)")
+                        .bind(schema)
+                        .execute(connection)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&std::env::var("PORTAL_TEST_DATABASE_URL")?)
+            .await?;
+        assert_eq!(configured(pool.clone()).await?.batch(&pool).await?, 1);
+        return Ok(());
+    }
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let (intent, mut tx) = locked_topup(&db).await?;
+    let account: Uuid = query_scalar("SELECT account_id FROM payment_intents WHERE id=$1")
+        .bind(intent).fetch_one(&mut *tx).await?;
+    query("UPDATE outbox SET max_attempts=1 WHERE kind='wallet.top_up' AND idempotency_key=$1")
+        .bind(intent.to_string()).execute(&mut *tx).await?;
+    query("UPDATE store_web_topups SET coins=9 WHERE payment_intent_id=$1")
+        .bind(intent).execute(&mut *tx).await?;
+    query("INSERT INTO wallet_accounts(account_id) VALUES ($1)")
+        .bind(account).execute(&mut *tx).await?;
+    // The old checkout accepted a nine-coin package with ten coins of headroom,
+    // then a legacy grant put the account one coin short of capacity.
+    for amount in [oteryn_wallet::MAX_BALANCE - 10, 2] {
+        query(
+            "WITH op AS (
+                 INSERT INTO wallet_operations(id,kind,account_id,amount)
+                 VALUES (uuidv7(),'adjustment',$1,$2) RETURNING id
+             )
+             INSERT INTO wallet_entries(id,operation_id,account_id,available_delta,reserved_delta)
+             SELECT uuidv7(),id,$1,$2,0 FROM op",
+        ).bind(account).bind(amount).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    let key = intent.to_string();
+    let run_worker = || -> TestResult {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST])
+            .env(CHILD_SCHEMA, &db.schema)
+            .env("OTERYN_PAYMENTS_ENABLED", "true")
+            .env("OTERYN_WALLET_ENABLED", "true")
+            .status()?;
+        assert!(status.success());
+        Ok(())
+    };
+    for _ in 0..2 {
+        run_worker()?;
+        let state: (String, i32, bool, bool) = sqlx::query_as(
+            "SELECT state,attempts,leased_until IS NULL,
+                    NOT EXISTS (SELECT FROM wallet_operations WHERE id=$2)
+             FROM outbox WHERE kind='wallet.top_up' AND idempotency_key=$1",
+        ).bind(&key).bind(intent).fetch_one(&db.pool).await?;
+        assert_eq!(state, ("pending".into(), 0, true, true));
+        query("UPDATE outbox SET run_after=now() WHERE kind='wallet.top_up' AND idempotency_key=$1")
+            .bind(&key).execute(&db.pool).await?;
+    }
+    // The account spends one coin, then a fresh worker credits the same job.
+    let wallet = oteryn_wallet::Ledger::new(
+        db.pool.clone(),
+        oteryn_wallet::WalletFlags { enabled: true },
+        crate::wallet_topup::Policy,
+        oteryn_wallet::wire::DatabasePolicy,
+        crate::wallet_topup::Policy,
+    );
+    let recipient: Uuid = query_scalar(
+        "INSERT INTO accounts(email,email_verified_at,password_hash,status,locale)
+         VALUES('headroom@example.invalid',now(),'test','active','en') RETURNING id",
+    ).fetch_one(&db.pool).await?;
+    wallet.transfer(Uuid::now_v7(), account, recipient, 1).await?;
+    run_worker()?;
+    assert_eq!(topup_registry(&db)?.batch(&db.pool).await?, 0);
+    assert_eq!(wallet.balance(account).await?.available, oteryn_wallet::MAX_BALANCE);
+    let credited: i64 = query_scalar("SELECT count(*) FROM audit_log WHERE action='wallet.top_up.credited' AND request_id=$1")
+        .bind(intent).fetch_one(&db.pool).await?;
+    assert_eq!(credited, 1);
+    db.close().await
+}
+
+#[tokio::test]
+async fn paid_checkout_delivery_uses_retained_intended_link() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let (intent, mut tx) = locked_topup(&db).await?;
+    query(
+        "UPDATE store_web_topups SET intended_payment_intent_id=payment_intent_id,
+                                    payment_intent_id=NULL WHERE payment_intent_id=$1",
+    )
+    .bind(intent)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    assert_eq!(topup_registry(&db)?.batch(&db.pool).await?, 1);
+    let (state, amount, linked): (String, i64, bool) = sqlx::query_as(
+        "SELECT j.state,w.amount,EXISTS(SELECT FROM store_web_topups WHERE payment_intent_id=w.id)
+         FROM outbox j JOIN wallet_operations w ON j.idempotency_key=w.id::text
+         WHERE j.kind='wallet.top_up' AND w.kind='top_up' AND w.id=$1",
+    )
+    .bind(intent)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!((state.as_str(), amount, linked), ("done", 1234, true));
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_upgrade_retries_only_verified_uncredited_dead_topups() -> TestResult {
+    let db = Database::new_at(Some(20261205053000)).await?.ok_or("PostgreSQL required")?;
+    let (intent, mut tx) = locked_topup(&db).await?;
+    query(
+        "INSERT INTO invoices(id,intent_id,account_id,amount,currency)
+         SELECT uuidv7(),id,account_id,amount,currency FROM payment_intents WHERE id=$1",
+    )
+    .bind(intent)
+    .execute(&mut *tx)
+    .await?;
+    query(
+        "INSERT INTO payment_events(id,provider,provider_event_id,intent_id,state)
+         SELECT uuidv7(),provider,'old-verified-success',id,state FROM payment_intents WHERE id=$1",
+    )
+    .bind(intent)
+    .execute(&mut *tx)
+    .await?;
+    let job: Uuid = query_scalar(
+        "UPDATE outbox SET state='dead',last_error='top-up wallet refused',attempts=max_attempts
+         WHERE kind='wallet.top_up' AND idempotency_key=$1 RETURNING id",
+    )
+    .bind(intent.to_string())
+    .fetch_one(&mut *tx)
+    .await?;
+    let unrelated: Uuid = query_scalar(
+        "INSERT INTO outbox(kind,payload,idempotency_key,state,last_error,attempts)
+         SELECT kind,payload,'unbound','dead',last_error,attempts FROM outbox WHERE id=$1 RETURNING id",
+    )
+    .bind(job)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    oteryn_db::migrate(&db.pool).await?;
+    assert_eq!(topup_registry(&db)?.batch(&db.pool).await?, 1);
+    let states: (String, String, i64) = sqlx::query_as(
+        "SELECT (SELECT state FROM outbox WHERE id=$1), (SELECT state FROM outbox WHERE id=$2),
+                (SELECT count(*) FROM wallet_operations WHERE id=$3 AND kind='top_up')",
+    )
+    .bind(job)
+    .bind(unrelated)
+    .bind(intent)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(states, ("done".into(), "dead".into(), 1));
     db.close().await
 }

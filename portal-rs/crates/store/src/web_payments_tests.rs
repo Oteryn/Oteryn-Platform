@@ -1232,3 +1232,202 @@ async fn postgres_competing_checkout_decisions_conflict_and_winner_replays() -> 
     admin.close().await;
     Ok(())
 }
+fn checkout_worker(pool: &PgPool) -> Result<crate::worker::Registry, String> {
+    let mut worker = crate::worker::Registry::default();
+    worker.register(
+        "wallet.top_up",
+        Arc::new(crate::wallet_topup::Delivery {
+            pool: pool.clone(),
+            payments_enabled: true,
+            wallet_enabled: true,
+        }),
+    )?;
+    Ok(worker)
+}
+
+#[tokio::test]
+async fn postgres_checkout_accepts_and_delivers_a_package_across_debt_batches() -> TestResult {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let (pool, admin, schema) = database().await?.ok_or("PostgreSQL required")?;
+    let account = Uuid::now_v7();
+    let sender = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
+         VALUES($1,'debtor@example.invalid',now(),'test','active','pl'),
+               ($2,'sender@example.invalid',now(),'test','active','en')",
+    )
+    .bind(account)
+    .bind(sender)
+    .execute(&pool)
+    .await?;
+    sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES($1),($2)")
+        .bind(account)
+        .bind(sender)
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "WITH original AS (
+             INSERT INTO wallet_operations(id,kind,account_id,counterparty_id,amount)
+             SELECT uuidv7(),'transfer',$2,$1,1 FROM generate_series(1,129) RETURNING id
+         ), transfers AS (
+             INSERT INTO wallet_transfers(id,sender_id,recipient_id,amount)
+             SELECT id,$2,$1,1 FROM original RETURNING id
+         ), reversals AS (
+             INSERT INTO wallet_operations(id,kind,account_id,counterparty_id,amount,reference_id)
+             SELECT uuidv7(),'transfer_reversal',$2,$1,1,id FROM transfers RETURNING id,reference_id
+         )
+         INSERT INTO wallet_transfer_reversals(id,transfer_id,actor_id,debited)
+         SELECT id,reference_id,$2,0 FROM reversals",
+    )
+    .bind(account)
+    .bind(sender)
+    .execute(&pool)
+    .await?;
+    let topups = recovery_topups(
+        &pool,
+        vec![Package {
+            coins: 129,
+            ..recovery_package()
+        }],
+    )?;
+    let router = |enabled| {
+        oteryn_store::web::router(
+            pool.clone(),
+            oteryn_store::web::Flags {
+                shop: true,
+                top_ups: enabled,
+                ..Default::default()
+            },
+            oteryn_store::web::configured_backend(
+                pool.clone(),
+                enabled.then(|| topups.clone() as Arc<dyn TopUps>),
+            ),
+            vec!["https://portal.example".into()],
+        )
+    };
+    let (cookie, csrf) = browser_session(&pool, account).await?;
+    let (other_cookie, other_csrf) = browser_session(&pool, sender).await?;
+    let operation = Uuid::now_v7();
+    let form = format!("_csrf={csrf}&operation={operation}&package=fixture");
+    let app = router(true);
+    let response = app
+        .clone()
+        .oneshot(browser_post("/pl/shop/coins", &cookie, form)?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let location = response.headers()["location"].to_str()?.to_owned();
+    let intent = Uuid::parse_str(location.rsplit('/').next().ok_or("missing intent")?)?;
+
+    for path in ["/pl/shop/coins".to_owned(), location.clone()] {
+        let response = router(false)
+            .oneshot(
+                Request::get(path)
+                    .header("cookie", &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        let body = String::from_utf8(
+            axum::body::to_bytes(response.into_body(), 65536)
+                .await?
+                .to_vec(),
+        )?;
+        assert!(!body.contains("value=\"fixture\""));
+        assert!(!body.contains(&location));
+    }
+    for (session, token, status) in [
+        (&cookie, "invalid", StatusCode::FORBIDDEN),
+        (&other_cookie, other_csrf.as_str(), StatusCode::NOT_FOUND),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(browser_post(
+                &location,
+                session,
+                format!("_csrf={token}&action=pay"),
+            )?)
+            .await?;
+        assert_eq!(response.status(), status);
+    }
+    for _ in 0..2 {
+        let response = app
+            .clone()
+            .oneshot(browser_post(
+                &location,
+                &cookie,
+                format!("_csrf={csrf}&action=pay"),
+            )?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    }
+    let count: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM payment_events WHERE intent_id=$1),
+                (SELECT count(*) FROM outbox WHERE kind='wallet.top_up' AND idempotency_key=$1::uuid::text)",
+    )
+    .bind(intent).fetch_one(&pool).await?;
+    assert_eq!(count, (1, 1));
+
+    for credited in [false, true] {
+        let labels = if credited {
+            [
+                ("pl", "coiny zostały zaksięgowane"),
+                ("en", "coins have been credited"),
+            ]
+        } else {
+            [
+                ("pl", "środki zostaną zaksięgowane"),
+                ("en", "funds will be credited"),
+            ]
+        };
+        for (locale, expected) in labels {
+            for path in [
+                format!("/{locale}/shop/test-checkout/{intent}"),
+                format!("/{locale}/shop/coins?checkout={intent}"),
+                format!("/{locale}/shop/history"),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::get(&path)
+                            .header("cookie", &cookie)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(response.status(), StatusCode::OK, "{path}");
+                let body = String::from_utf8(
+                    axum::body::to_bytes(response.into_body(), 65536)
+                        .await?
+                        .to_vec(),
+                )?;
+                if path.ends_with("/history") {
+                    assert_eq!(
+                        body.contains(&format!("data-wallet-operation=\"{intent}\"")),
+                        credited
+                    );
+                } else {
+                    assert!(body.contains(expected), "{path}");
+                }
+            }
+        }
+        if !credited {
+            assert_eq!(checkout_worker(&pool)?.batch(&pool).await?, 1);
+        }
+    }
+    let settled: (i64, i64, String) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM coin_debt_settlements WHERE credit_operation_id=$1),
+                (SELECT COALESCE(sum(available_delta),0)::bigint FROM wallet_entries WHERE account_id=$2),
+                (SELECT state FROM outbox WHERE kind='wallet.top_up' AND idempotency_key=$1::uuid::text)",
+    )
+    .bind(intent).bind(account).fetch_one(&pool).await?;
+    assert_eq!(settled, (129, 0, "done".into()));
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
+    admin.close().await;
+    Ok(())
+}

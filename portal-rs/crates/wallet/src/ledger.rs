@@ -272,7 +272,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
                     .await?;
                 crate::debt::check_spendable_balance_in(&mut tx, sender).await?;
             } else {
-                check_wire_recovery(&mut tx, sender, Some(amount), wire).await?;
+                check_wire_recovery(&mut tx, key, sender, Some(amount), wire).await?;
                 crate::debt::check_payer_in(&mut tx, sender).await?;
             }
         }
@@ -315,7 +315,10 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
                 result?;
             }
         }
-        maturity::allocate(&mut tx, key, sender, amount, Spend::Eligible, as_of).await?;
+        let allocation =
+            maturity::allocate(&mut tx, key, sender, amount, Spend::Eligible, as_of).await;
+        check_wire_maturity_refusal(&mut tx, key, sender, wire, &allocation).await?;
+        allocation?;
         consume_coin_proof(&mut tx, wire, key, sender).await?;
         entry(&mut tx, key, sender, -amount, 0).await?;
         credit(&mut tx, key, recipient, amount).await?;
@@ -968,7 +971,19 @@ async fn apply_credit(
         0
     };
     let after = before.apply(amount - repaid, reserved)?;
-    let incoming = incoming_capacity_in(tx, account).await?;
+    let incoming = if paid_topup {
+        // Delivery converts its own pending promise into balance without
+        // increasing projected usage. Existing overbooked packages can settle
+        // as room opens, while explicit payout reservations stay protected.
+        sqlx::query_scalar(
+            "SELECT COALESCE(sum(amount),0)::bigint FROM wallet_incoming_capacity WHERE account_id=$1",
+        )
+        .bind(account)
+        .fetch_one(tx)
+        .await?
+    } else {
+        incoming_capacity_in(tx, account).await?
+    };
     after.apply(incoming, 0)?;
     Ok(repaid)
 }
@@ -1466,7 +1481,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
                 .await?;
             }
             market_inventory::check_account(&mut tx, account).await?;
-            check_wire_recovery(&mut tx, account, Some(amount), wire).await?;
+            check_wire_recovery(&mut tx, key, account, Some(amount), wire).await?;
             crate::debt::check_payer_in(&mut tx, account).await?;
             let as_of = maturity::clock_if(&mut tx, self.coin_maturity).await?;
             let allocation =
@@ -1497,6 +1512,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
                 }
                 .into());
             }
+            check_wire_maturity_refusal(&mut tx, key, account, wire, &allocation).await?;
             allocation?;
             consume_coin_proof(&mut tx, wire, key, account).await?;
             entry(&mut tx, key, account, -amount, amount).await?;
@@ -1657,7 +1673,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
                     }
                 }
             }
-            check_wire_recovery(&mut tx, seller, None, wire).await?;
+            check_wire_recovery(&mut tx, trade, seller, None, wire).await?;
             crate::debt::check_payer_in(&mut tx, seller).await?;
             let row = sqlx::query("SELECT amount-consumed AS remaining,status FROM wallet_reservations WHERE id=$1 FOR UPDATE").bind(reservation).fetch_one(&mut *tx).await?;
             let remaining: i64 = row.try_get("remaining")?;
@@ -1757,6 +1773,7 @@ pub async fn incoming_capacity_in(db: &mut PgConnection, account: Uuid) -> Resul
 /// browser checkout. A succeeded checkout promises its package until delivery
 /// claims the intent's top_up operation. Refunds before delivery end the promise.
 /// All pending packages share the debt that is still available to repay.
+/// Paid packages settle in batches, so capacity uses the full repayable debt.
 pub async fn incoming_capacity_with_topup_in(
     db: &mut PgConnection,
     account: Uuid,
@@ -1764,9 +1781,6 @@ pub async fn incoming_capacity_with_topup_in(
 ) -> Result<i64, Error> {
     if proposed_coins < 0 {
         return Err(Refusal::InvalidAmount.into());
-    }
-    if proposed_coins > 0 {
-        crate::debt::repayable_debts(db, account, proposed_coins).await?;
     }
     Ok(sqlx::query_scalar(
         "WITH packages AS (
@@ -3303,6 +3317,257 @@ mod coin_wire_tests {
         db.close().await
     }
 
+    fn native_retry_router(db: &Fixture, family: Uuid, enabled: bool) -> TestResult<Router> {
+        let identities = wire::identities(vec![(
+            "PORTAL_GAME_COINS_IDENTITIES".into(),
+            format!(r#"{{"{PEER}":[]}}"#),
+        )])?;
+        Ok(db
+            .router(enabled, enabled)?
+            .merge(native_intent::coin_issuer(
+                db.pool.clone(),
+                enabled,
+                identities,
+                IssuerAuth(native_intent::Session {
+                    account: db.sender,
+                    family,
+                }),
+            )))
+    }
+
+    async fn expire_proof(db: &Fixture, key: Uuid) -> TestResult {
+        // Move only the fixture's proof clock, independently of its OAuth family.
+        let mut tx = db.pool.begin().await?;
+        sqlx::raw_sql(
+            "ALTER TABLE wallet_coin_wire_intents DISABLE TRIGGER wallet_coin_wire_intent_renewal",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE wallet_coin_wire_intents SET expires_at=clock_timestamp()-interval '1 second'
+             WHERE operation_id=$1",
+        )
+        .bind(key)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::raw_sql(
+            "ALTER TABLE wallet_coin_wire_intents ENABLE TRIGGER wallet_coin_wire_intent_renewal",
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_sell_renewal_applies_current_step_up_threshold() -> TestResult {
+        let db = Fixture::open_at(Some(20261205053000)).await?;
+        let now = install_test_clock(&db).await?;
+        db.pending().await?;
+        market_tests::provision_scope(&db).await?;
+        let mut tx = db.pool.begin().await?;
+        lock(&mut tx, db.sender).await?;
+        let adjustment: Uuid = sqlx::query_scalar(
+            "INSERT INTO wallet_operations(id,kind,account_id,amount)
+             VALUES(uuidv7(),'adjustment',$1,10) RETURNING id",
+        )
+        .bind(db.sender)
+        .fetch_one(&mut *tx)
+        .await?;
+        entry(&mut tx, adjustment, db.sender, 10, 0).await?;
+        tx.commit().await?;
+        let family = wire_session(&db).await?;
+        // This case isolates policy changes within one live family. The
+        // binary's OAuth regression tests renewal using the production TTL.
+        sqlx::query("UPDATE oauth_token_families SET expires_at=$1 WHERE id=$2")
+            .bind(now + time::Duration::days(31) + time::Duration::hours(1))
+            .bind(family)
+            .execute(&db.pool)
+            .await?;
+
+        let router = native_retry_router(&db, family, true)?;
+        let key = Uuid::now_v7();
+        let intent = Uuid::now_v7();
+        let offer = format!(
+            r#"{{"operation_id":"{key}","seller_account_id":"{}","amount":"101","gold_price":"15"}}"#,
+            db.sender
+        );
+        let original = format!(
+            r#"{},"intent_id":"{intent}","session_id":"{family}"}}"#,
+            offer.trim_end_matches('}')
+        );
+        // A proof issued when the threshold allowed 101 coins, stored in the
+        // base schema with its original exact terms.
+        let publisher = [vec![1, PEER.len().try_into()?], PEER.as_bytes().to_vec()].concat();
+        sqlx::query(
+            "INSERT INTO wallet_coin_wire_intents
+                 (operation_id,intent_id,route,publisher,account_id,security_generation,
+                  session_id,request_digest,expires_at,native_factor,confirmed_at)
+             SELECT $1,$2,'market/offers',$3,id,native_security_generation,$4,sha256($5),
+                    clock_timestamp()+interval '10 minutes','none',clock_timestamp()
+             FROM accounts WHERE id=$6",
+        )
+        .bind(key)
+        .bind(intent)
+        .bind(publisher)
+        .bind(family)
+        .bind(original.as_bytes())
+        .bind(db.sender)
+        .execute(&db.pool)
+        .await?;
+        let path = "/internal/v2/coins/market/offers";
+        let blocked = call(&router, path, Some(&original), true).await?;
+        assert_eq!(
+            canonical::decode(&blocked.1, 2048, 4)?.get("result"),
+            Some(&text("coins_pending_maturity"))
+        );
+        expire_proof(&db, key).await?;
+        oteryn_db::migrate(&db.pool).await?;
+        sqlx::query("UPDATE fixture_clock SET instant=$1")
+            .bind(now + time::Duration::days(31))
+            .execute(&db.pool)
+            .await?;
+
+        let router = native_retry_router(&db, family, true)?;
+        let response = issue_gift(&router, &offer, Some("invalid")).await?;
+        assert_eq!(response.0, StatusCode::CONFLICT);
+        assert_eq!(response.1.get("factor"), Some(&text("email")));
+        let stale = call(&router, path, Some(&original), true).await?;
+        assert_eq!(
+            canonical::decode(&stale.1, 2048, 4)?.get("result"),
+            Some(&text("outgoing_confirmation_required"))
+        );
+        let mail = confirmation_message(&db).await?;
+        let (_, code) = mail.rsplit_once("Code: ").ok_or("missing email code")?;
+        let renewed = proof_bytes(&issue_gift(&router, &offer, Some(code)).await?.1)?;
+        for _ in 0..2 {
+            assert_eq!(
+                call(&router, path, Some(&renewed), true).await?.0,
+                StatusCode::OK
+            );
+        }
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM wallet_reservations WHERE id=$1")
+                .bind(key)
+                .fetch_one(&db.pool)
+                .await?,
+            1
+        );
+        db.close().await
+    }
+
+    #[tokio::test]
+    async fn native_timed_refusal_requires_live_proof_and_retains_recovery_retry() -> TestResult {
+        let db = Fixture::open().await?;
+        db.pending().await?;
+        recovery_hold(&db).await?;
+        let family = wire_session(&db).await?;
+        let router = native_retry_router(&db, family, true)?;
+        let path = "/internal/v2/coins/transfers";
+        let key = Uuid::now_v7();
+        let request = db.transfer(key, 25);
+        assert_eq!(
+            issue_gift(&router, &request, None).await?.0,
+            StatusCode::CONFLICT
+        );
+        let mail = confirmation_message(&db).await?;
+        let (_, code) = mail.rsplit_once("Code: ").ok_or("missing email code")?;
+        let original = proof_bytes(&issue_gift(&router, &request, Some(code)).await?.1)?;
+        let wrong_proof = original.replace(r#""amount":"25""#, r#""amount":"26""#);
+        let bad = call(&router, path, Some(&wrong_proof), true).await?;
+        assert_eq!(
+            canonical::decode(&bad.1, 2048, 4)?.get("result"),
+            Some(&text("outgoing_confirmation_required"))
+        );
+        let blocked = call(&router, path, Some(&original), true).await?;
+        let refusal = canonical::decode(&blocked.1, 2048, 4)?;
+        assert_eq!(refusal.get("result"), Some(&text("outgoing_recovery_hold")));
+        let maturity: time::OffsetDateTime =
+            sqlx::query_scalar("SELECT matures_at FROM wallet_purchase_lots")
+                .fetch_one(&db.pool)
+                .await?;
+        assert_eq!(
+            refusal.get("eligible_at"),
+            Some(&text(wire_timestamp(maturity)))
+        );
+        expire_proof(&db, key).await?;
+        let stale = call(&router, path, Some(&original), true).await?;
+        assert_eq!(
+            canonical::decode(&stale.1, 2048, 4)?.get("result"),
+            Some(&text("outgoing_confirmation_required"))
+        );
+
+        let renewed = issue_gift(&router, &request, None).await?;
+        assert_eq!(renewed.0, StatusCode::CONFLICT);
+        assert_eq!(renewed.1.get("factor"), Some(&text("email")));
+        let retained: bool = sqlx::query_scalar(
+            "SELECT recovery_retry_at=$2 AND consumed_at IS NULL
+                    AND NOT EXISTS (SELECT FROM wallet_operations WHERE id=$1)
+             FROM wallet_coin_wire_intents WHERE operation_id=$1",
+        )
+        .bind(key)
+        .bind(maturity)
+        .fetch_one(&db.pool)
+        .await?;
+        assert!(retained);
+        db.close().await
+    }
+
+    #[tokio::test]
+    async fn native_maturity_refusal_survives_proof_expiry_during_rollback() -> TestResult {
+        let db = Fixture::open().await?;
+        install_test_clock(&db).await?;
+        db.pending().await?;
+        let family = wire_session(&db).await?;
+        let router = native_retry_router(&db, family, true)?;
+        let key = Uuid::now_v7();
+        let gift = db.transfer(key, 25);
+        assert_eq!(
+            issue_gift(&router, &gift, None).await?.0,
+            StatusCode::CONFLICT
+        );
+        let mail = confirmation_message(&db).await?;
+        let (_, code) = mail.rsplit_once("Code: ").ok_or("missing email code")?;
+        let proof = proof_bytes(&issue_gift(&router, &gift, Some(code)).await?.1)?;
+
+        // The sequence survives rollback. Keep the proof live in the debit
+        // transaction, then advance time when its transfer row disappears.
+        sqlx::raw_sql(
+            "CREATE SEQUENCE fixture_transfer_entered;
+             CREATE FUNCTION mark_fixture_transfer() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN PERFORM nextval('fixture_transfer_entered'); RETURN NEW; END
+             $$;
+             CREATE TRIGGER mark_fixture_transfer AFTER INSERT ON wallet_transfers
+                FOR EACH ROW EXECUTE FUNCTION mark_fixture_transfer();
+             CREATE OR REPLACE FUNCTION clock_timestamp() RETURNS timestamptz LANGUAGE SQL VOLATILE AS $$
+                SELECT instant + CASE WHEN is_called AND NOT EXISTS(SELECT FROM wallet_transfers)
+                                     THEN interval '11 minutes' ELSE interval '0' END
+                FROM fixture_clock CROSS JOIN fixture_transfer_entered
+             $$;",
+        )
+        .execute(&db.pool)
+        .await?;
+        let blocked = call(&router, "/internal/v2/coins/transfers", Some(&proof), true).await?;
+        assert_eq!(blocked.0, StatusCode::CONFLICT);
+        assert_eq!(
+            canonical::decode(&blocked.1, 2048, 4)?.get("result"),
+            Some(&text("coins_pending_maturity"))
+        );
+        assert_eq!(
+            call(
+                &router,
+                &format!("/internal/v2/coins/operations/{key}"),
+                None,
+                true
+            )
+            .await?,
+            (StatusCode::OK, blocked.1)
+        );
+        let renewed = issue_gift(&router, &gift, None).await?;
+        assert_eq!(renewed.1.get("factor"), Some(&text("email")));
+        db.close().await
+    }
+
     #[tokio::test]
     async fn round3_browser_step_up_uses_completed_native_recipient_history() -> TestResult {
         let db = Fixture::open().await?;
@@ -4160,30 +4425,44 @@ impl<A: AccountStateReader + Clone, B: TransferBlockCheck + Clone, H: AuditHook 
                     .await
             }
         };
-        if let Some(&(transferable, date)) = wire.recovery.get() {
+        let timed = match &outcome {
+            Err(Error::Refused(Refusal::SensitiveHold { .. })) => wire
+                .recovery
+                .get()
+                .map(|&refusal| (refusal, true, "outgoing_recovery_hold")),
+            Err(Error::Refused(Refusal::CoinsPendingMaturity {
+                transferable,
+                eligible_at,
+            })) => Some((
+                (*transferable, *eligible_at),
+                false,
+                "coins_pending_maturity",
+            )),
+            _ => None,
+        };
+        if let Some(((transferable, eligible_at), recovery, result)) = timed {
+            let actor = match route {
+                Mutation::Transfer => Some(id("sender_account_id", false)?),
+                Mutation::Offer => Some(id("seller_account_id", false)?),
+                Mutation::Settlement | Mutation::Cancel => None,
+            };
+            if let Some(actor) = actor {
+                let proof = wire.proof(key, actor).ok_or(Refusal::AuditDenied)?;
+                let mut tx = self.pool.begin().await?;
+                if !proof
+                    .retain_timed(&mut tx, (transferable, eligible_at), recovery)
+                    .await?
+                {
+                    return Err(Refusal::AuditDenied.into());
+                }
+                tx.commit().await?;
+            }
             return Ok(wire_timed_refusal(
                 StatusCode::CONFLICT,
-                "outgoing_recovery_hold",
+                result,
                 transferable,
-                date,
+                eligible_at,
             ));
-        }
-        if let Err(Error::Refused(Refusal::CoinsPendingMaturity {
-            transferable,
-            eligible_at,
-        })) = &outcome
-        {
-            let actor = match route {
-                Mutation::Transfer => id("sender_account_id", false)?,
-                Mutation::Offer => id("seller_account_id", false)?,
-                _ => return Err(Refusal::TransferStateUnknown.into()),
-            };
-            let mut db = self.pool.acquire().await?;
-            if let Some(proof) = wire.proof(key, actor) {
-                proof
-                    .retain_maturity(&mut db, (*transferable, *eligible_at))
-                    .await?;
-            }
         }
         let r = outcome?;
         let bytes = sqlx::query_scalar(
@@ -4354,10 +4633,41 @@ async fn check_settlement_scope(
     Ok(())
 }
 
-/// Record the recovery refusal from the same Wallet lock and database time
-/// that qualify the attempted effect.
+async fn check_timed_refusal_proof(
+    tx: &mut Transaction<'_, Postgres>,
+    key: Uuid,
+    account: Uuid,
+    wire: &CoinWireMutation,
+) -> Result<(), Error> {
+    let proof = wire.proof(key, account).ok_or(Refusal::AuditDenied)?;
+    if !proof.check(tx, false).await? {
+        return Err(Refusal::AuditDenied.into());
+    }
+    Ok(())
+}
+
+async fn check_wire_maturity_refusal(
+    tx: &mut Transaction<'_, Postgres>,
+    key: Uuid,
+    account: Uuid,
+    wire: Option<&CoinWireMutation>,
+    allocation: &Result<(), Error>,
+) -> Result<(), Error> {
+    if let Some(wire) = wire
+        && matches!(
+            allocation,
+            Err(Error::Refused(Refusal::CoinsPendingMaturity { .. }))
+        )
+    {
+        check_timed_refusal_proof(tx, key, account, wire).await?;
+    }
+    Ok(())
+}
+
+/// Sample the recovery refusal under the same Wallet lock as the attempted effect.
 async fn check_wire_recovery(
-    db: &mut PgConnection,
+    tx: &mut Transaction<'_, Postgres>,
+    key: Uuid,
     account: Uuid,
     amount: Option<i64>,
     wire: Option<&CoinWireMutation>,
@@ -4365,9 +4675,12 @@ async fn check_wire_recovery(
     let Some(wire) = wire else {
         return Ok(());
     };
-    let check = crate::outgoing::check(db, account).await;
+    let check = outgoing::check(tx, account).await;
     if let Err(Error::Refused(Refusal::SensitiveHold { until })) = &check {
-        let (balance, deadline) = outgoing::recovery_deadline(db, account, amount, *until).await?;
+        if matches!(wire.route, Mutation::Transfer | Mutation::Offer) {
+            check_timed_refusal_proof(tx, key, account, wire).await?;
+        }
+        let (balance, deadline) = outgoing::recovery_deadline(tx, account, amount, *until).await?;
         let _ = wire.recovery.set((balance.transferable, deadline));
     }
     check
