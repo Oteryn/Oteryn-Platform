@@ -329,12 +329,11 @@ def build(directory, sha, target):
             '--build-arg', 'CARGO_BUILD_JOBS=2', '--build-arg', f'OTERYN_BUILD_COMMIT={sha}',
             '--label', f'{REVISION}={sha}',
             '-f', str(ROOT / 'staging.Dockerfile'), '-t', image]
-    if target == 'browser':
+    if target in ('browser', 'builder'):
         args += ['--build-context', f'e2e={portal / "e2e"}',
                  '--build-context', f'contracts={directory / "docs/contracts"}']
-    elif target == 'builder':
-        args += ['--build-context', f'contracts={directory / "docs/contracts"}',
-                 '--build-context', f'oracle={directory / "deploy/oracle"}']
+    if target == 'builder':
+        args += ['--build-context', f'oracle={directory / "deploy/oracle"}']
     run([*args, str(portal)], timeout=7200)
     verify_image(image, sha)
     if target == 'runtime':
