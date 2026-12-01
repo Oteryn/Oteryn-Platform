@@ -366,7 +366,7 @@ impl Dispatch {
             if booked == Some(request_id)
                 || (booked.is_none()
                     && state == "succeeded"
-                    && verified_pre_credit(tx, purchase.id, merchant).await?)
+                    && verified_pre_credit(tx, purchase.id, merchant, None).await?)
             {
                 return Ok(Refund {
                     request_id,
@@ -477,7 +477,8 @@ impl Dispatch {
                         .as_ref()
                         .and_then(StripeProvider::merchant)
                         .ok_or(Error::Disabled)?;
-                    verified_pre_credit(&mut tx, refund.order, merchant).await?
+                    verified_pre_credit(&mut tx, refund.order, merchant, Some(refund.request_id))
+                        .await?
                 } else {
                     purchase.state == "paid" && !purchase.review_required
                 };
@@ -814,10 +815,13 @@ async fn capture_dispute_open(
     .await
 }
 
+/// Delivery has already checked the latest disputes for the bound capture under
+/// the financial evidence lock. A new booking still requires clean dispute history.
 async fn verified_pre_credit(
     tx: &mut PgConnection,
     order: Uuid,
     merchant: &str,
+    booked_request: Option<Uuid>,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (
@@ -838,12 +842,17 @@ async fn verified_pre_credit(
                AND NOT EXISTS (SELECT FROM coin_purchase_reversals WHERE order_id=o.id)
                AND NOT EXISTS (SELECT FROM coin_capture_reversals
                                WHERE order_id=o.id AND phase IN ('refund','open','lost'))
-               AND NOT EXISTS (SELECT FROM stripe_dispute_revisions
-                               WHERE order_id=o.id AND status IN ('open','inquiry','lost'))
+               AND ($3::uuid IS NULL OR EXISTS (SELECT FROM stripe_pre_credit_refunds p
+                    WHERE p.order_id=o.id AND p.request_id=$3 AND p.outcome IS NULL))
+               AND NOT EXISTS (SELECT FROM stripe_dispute_revisions d
+                    WHERE d.order_id=o.id AND d.status IN ('open','inquiry','lost')
+                      AND (d.status='lost' OR $3 IS NULL OR
+                           (d.environment,d.merchant,d.capture_id) <> (c.environment,c.merchant,c.capture_id)))
          )",
     )
     .bind(order)
     .bind(merchant)
+    .bind(booked_request)
     .fetch_one(tx)
     .await
 }
@@ -1210,8 +1219,7 @@ impl Dispatch {
         let Some(stripe) = &self.stripe else {
             return Ok(());
         };
-        // Claim a bounded read-only recovery attempt. Never reset the POST
-        // budget or use a new provider key after an exhausted delivery.
+        // Claim bounded recovery. Only an unattempted booking can start a POST.
         let job: Option<(Uuid, String, String)> = sqlx::query_as(
             "WITH due AS (
                  SELECT j.id FROM outbox j
@@ -1278,12 +1286,14 @@ impl Dispatch {
                 Some(tagged) => tagged,
                 None => booking_uses_tag(&mut tx, &refund).await?,
             };
-            if allow_initial_post && refund.coins > 0 && attempt.is_none() && !dispute_open {
+            if allow_initial_post && attempt.is_none() && !dispute_open {
                 tx.commit().await?;
                 self.deliver_refund(&refund, StripePosting::FirstAttempt)
                     .await?;
             } else {
-                let closed_dispute = if dispute_open {
+                // A closure without a payout does not resolve a pre-credit
+                // booking that has never been sent. Keep the payer credit fenced.
+                let closed_dispute = if dispute_open || (refund.coins == 0 && attempt.is_none()) {
                     None
                 } else {
                     self.closed_dispute_for_dead_refund(&mut tx, &refund, merchant, &capture)
