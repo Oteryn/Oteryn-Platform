@@ -508,6 +508,7 @@ async fn signup_delivery_controls_localized_links_and_forms() -> Result {
             );
             let html = String::from_utf8(to_bytes(page.into_body(), 1_000_000).await?.to_vec())?;
             assert_eq!(html.contains(&format!("action=\"{action}\"")), signup);
+            assert_eq!(html.contains("src=\"/register/abuse.js\""), signup);
             assert_eq!(
                 html.contains(&language.text("register-paused-title")),
                 !signup,
@@ -561,6 +562,72 @@ async fn signup_delivery_controls_localized_links_and_forms() -> Result {
             .fetch_one(&db.pool)
             .await?;
         assert_eq!(accounts, if signup { 3 } else { 0 });
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn signup_challenge_admission_preserves_work_and_budget() -> Result {
+    let db = database().await?;
+    sqlx::query("UPDATE registration_abuse_policy SET enabled=true")
+        .execute(&db.pool)
+        .await?;
+    let browser = browser(&db.pool, None).await?;
+    let prefixes = ["", "/pl", "/en"];
+    let mut last_token_hash = None;
+    let mut charges = 0_i64;
+    // Build a fresh router for each startup decision over the same durable state.
+    for (delivery, login, aliases) in [
+        (true, true, &prefixes[..1]),
+        (true, false, prefixes.as_slice()),
+        (false, true, prefixes.as_slice()),
+        (true, true, prefixes.as_slice()),
+    ] {
+        let signup = delivery && login;
+        let app = crate::registration_delivery::admission(app(db.pool.clone()), delivery, signup);
+        for prefix in aliases {
+            let path = format!("{prefix}/register/abuse/challenge");
+            let challenge = || request("POST", &path, &browser, "192.0.2.2:1234", "192.0.2.2", "");
+            if signup {
+                let mut invalid = challenge()?;
+                invalid
+                    .headers_mut()
+                    .insert("x-csrf-token", "a".repeat(64).parse()?);
+                let response = app.clone().oneshot(invalid).await?;
+                assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+            }
+            let response = app.clone().oneshot(challenge()?).await?;
+            assert_eq!(
+                response.status(),
+                if signup {
+                    StatusCode::OK
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                },
+                "{path} (delivery={delivery}, login={login})"
+            );
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            if signup {
+                let body: serde_json::Value =
+                    serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+                let token = body["token"].as_str().ok_or("challenge token")?;
+                let hash = Sha256::digest(token.as_bytes()).to_vec();
+                assert_ne!(last_token_hash.as_ref(), Some(&hash), "{path}");
+                last_token_hash = Some(hash);
+                charges += 1;
+            }
+            let work: Vec<Vec<u8>> = sqlx::query_scalar("SELECT token_hash FROM registration_work")
+                .fetch_all(&db.pool)
+                .await?;
+            assert_eq!(work, last_token_hash.as_slice(), "{path}");
+            let charged: i64 = sqlx::query_scalar(
+                "SELECT coalesce(sum(count), 0)::bigint FROM web_rate_limits
+                 WHERE limiter_name = 'identity-registration-challenge'",
+            )
+            .fetch_one(&db.pool)
+            .await?;
+            assert_eq!(charged, charges, "{path}");
+        }
     }
     db.close().await
 }
@@ -1162,15 +1229,17 @@ async fn missing_mail_refuses_admission() -> Result {
         .await?;
     let delivery = crate::registration_delivery::ready();
     let signup = oteryn_identity::login::enabled() && delivery;
-    let app = crate::registration_delivery::admission(app(db.pool.clone()), delivery, signup);
+    // The browser already obtained a proof before delivery was disabled.
+    let enabled = crate::registration_delivery::admission(app(db.pool.clone()), true, true);
     let body = registration_body(
-        &app,
+        &enabled,
         &db.pool,
         &browser,
         "delivery-unavailable@example.test",
         "192.0.2.90",
     )
     .await?;
+    let app = crate::registration_delivery::admission(app(db.pool.clone()), delivery, signup);
     assert_eq!(
         app.oneshot(request(
             "POST",

@@ -619,7 +619,15 @@ pub fn admission(app: axum::Router, delivery: bool, signup: bool) -> axum::Route
                 response::IntoResponse,
             };
             let path = request.uri().path();
-            let registration = matches!(path, "/register" | "/pl/register" | "/en/register");
+            let registration = matches!(
+                path,
+                "/register"
+                    | "/pl/register"
+                    | "/en/register"
+                    | "/register/abuse/challenge"
+                    | "/pl/register/abuse/challenge"
+                    | "/en/register/abuse/challenge"
+            );
             if request.method() == Method::POST
                 && ((!signup && registration)
                     || (!delivery
