@@ -2701,6 +2701,14 @@ pub(super) mod cutover_tests {
         );
         assert_eq!(job_state().await?, "dead");
 
+        // Restore the row as it was before the delivery poller expired the lease.
+        // The restarted recovery worker must be able to take it over on its own.
+        sqlx::query(
+            "UPDATE outbox SET state='running',leased_until=now()-interval '1 second' WHERE id=$1",
+        )
+        .bind(job.id)
+        .execute(&db.pool)
+        .await?;
         let restarted_pool = worker_pool
             .options()
             .clone()
@@ -2717,7 +2725,7 @@ pub(super) mod cutover_tests {
             .ok_or("preprod refund recovery")?
             .clean()
             .await?;
-        assert_eq!(job_state().await?, "dead");
+        assert_eq!(job_state().await?, "running");
         // Even for the correct order and provider, the worker must prove the booked amount.
         sqlx::query(
             "UPDATE outbox SET payload=jsonb_set(payload,'{amount,minor_units}','1') WHERE id=$1",

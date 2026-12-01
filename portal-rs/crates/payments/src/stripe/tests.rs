@@ -1259,6 +1259,7 @@ struct QualifiedRemote {
     refund_conflict: bool,
     external_refund_on_post: bool,
     lose_refund_response: bool,
+    pause_refund_response: Option<tokio::sync::Notify>,
     external_refunded: AtomicBool,
     external_refund_amount: Option<i64>,
     state: Mutex<RemoteState>,
@@ -1297,21 +1298,29 @@ impl Transport for QualifiedRemote {
                         .and_then(|value| value.to_str().ok())
                         .ok_or(Error::InvalidInput)?
                         .to_owned();
-                    let mut state = self.state.lock().map_err(|_| Error::Unavailable)?;
-                    state.refunds.push((key, amount));
-                    if self.external_refund_on_post {
-                        self.external_refunded.store(true, Ordering::SeqCst);
-                    }
-                    if self.refund_conflict {
-                        return Err(Error::Unavailable);
-                    }
                     let refund = json!({"id":"re_qualified","status":"succeeded","amount":amount,
                                        "currency":"pln","payment_intent":form.get("payment_intent")});
+                    {
+                        let mut state = self.state.lock().map_err(|_| Error::Unavailable)?;
+                        state.refunds.push((key, amount));
+                        if self.external_refund_on_post {
+                            self.external_refunded.store(true, Ordering::SeqCst);
+                        }
+                        if self.refund_conflict {
+                            return Err(Error::Unavailable);
+                        }
+                        if self.lose_refund_response || self.pause_refund_response.is_some() {
+                            let mut refund = refund.clone();
+                            refund["metadata"] =
+                                json!({"oteryn_refund":form.get("metadata[oteryn_refund]")});
+                            state.successful_refund = Some(refund);
+                        }
+                    }
+                    if let Some(accepted) = &self.pause_refund_response {
+                        accepted.notify_one();
+                        std::future::pending::<()>().await;
+                    }
                     if self.lose_refund_response {
-                        let mut refund = refund.clone();
-                        refund["metadata"] =
-                            json!({"oteryn_refund":form.get("metadata[oteryn_refund]")});
-                        state.successful_refund = Some(refund);
                         return Err(Error::Unavailable);
                     }
                     refund
@@ -4805,6 +4814,188 @@ async fn postgres_open_dispute_refuses_new_refund_and_recovers_legacy_booking() 
             .refunds
             .is_empty(),
     );
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_paused_stripe_refunds_recover_expired_final_lease_by_readback() -> TestResult {
+    use crate::refund_policy::{Dispatch, JOB_KIND, PARTIAL_CODE, QUEUED_CODE};
+    use oteryn_db::outbox::{self, Cleanup};
+    use std::time::Duration;
+
+    let remote = Arc::new(QualifiedRemote {
+        pause_refund_response: Some(tokio::sync::Notify::new()),
+        ..Default::default()
+    });
+    let (h, provider) = Harness::qualified(remote.clone()).await?;
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, true).await?;
+    h.deliver(
+        &charge_capture(
+            &order,
+            "paused_lease",
+            webhook::now()?,
+            authenticated_card(),
+        ),
+        StatusCode::OK,
+    )
+    .await?;
+    let booking = h
+        .coins
+        .refund_order(h.payer, order.order_id, Uuid::now_v7(), 40)
+        .await?;
+    let worker_pool = h
+        .pool
+        .options()
+        .clone()
+        .connect_with((*h.pool.connect_options()).clone())
+        .await?;
+    let dispatch = Dispatch::for_checkout(
+        worker_pool.clone(),
+        provider.environment.clone(),
+        Some(provider.clone()),
+    );
+    sqlx::query("UPDATE outbox SET attempts=max_attempts-2 WHERE kind=$1")
+        .bind(JOB_KIND)
+        .execute(&h.pool)
+        .await?;
+    let claim = || {
+        outbox::claim_filtered_with_deadline(
+            &worker_pool,
+            1,
+            60,
+            Duration::from_secs(5),
+            &[],
+            |query| dispatch.restrict_claim(query),
+        )
+    };
+    let previous = claim().await?.pop().ok_or("penultimate delivery claim")?;
+    let expire = || {
+        sqlx::query("UPDATE outbox SET leased_until=now()-interval '1 second' WHERE id=$1")
+            .bind(previous.id)
+            .execute(&h.pool)
+    };
+    let state = || {
+        sqlx::query_as::<_, (String, i32, bool)>(
+            "SELECT state,attempts,leased_until IS NULL FROM outbox WHERE id=$1",
+        )
+        .bind(previous.id)
+        .fetch_one(&h.pool)
+    };
+    expire().await?;
+    dispatch.clone().recovery(false).clean().await?;
+    assert_eq!(state().await?, ("running".into(), previous.attempts, false));
+    let job = claim().await?.pop().ok_or("final delivery claim")?;
+    assert_eq!(job.attempts, previous.attempts + 1);
+    dispatch.clone().recovery(false).clean().await?;
+    assert_eq!(state().await?, ("running".into(), job.attempts, false));
+
+    let accepted = remote
+        .pause_refund_response
+        .as_ref()
+        .ok_or("Stripe POST gate")?;
+    tokio::select! {
+        result = dispatch.deliver(&job) => return Err(format!("delivery completed before worker interruption: {result:?}").into()),
+        result = tokio::time::timeout(Duration::from_secs(5), accepted.notified()) => result?,
+    }
+    worker_pool.close().await;
+    assert_eq!(
+        h.coins.order(h.payer, order.request_id).await?.code,
+        QUEUED_CODE
+    );
+    expire().await?;
+
+    let restarted_pool = h
+        .pool
+        .options()
+        .clone()
+        .connect_with((*h.pool.connect_options()).clone())
+        .await?;
+    let disabled = [JOB_KIND.to_owned()];
+    assert!(
+        outbox::claim_excluding_with_deadline(
+            &restarted_pool,
+            1,
+            60,
+            Duration::from_secs(5),
+            &disabled
+        )
+        .await?
+        .is_empty()
+    );
+    let mut foreign = provider.clone();
+    foreign.merchant = Some("acct_foreign".into());
+    Dispatch::for_checkout(
+        restarted_pool.clone(),
+        foreign.environment.clone(),
+        Some(foreign),
+    )
+    .recovery(false)
+    .clean()
+    .await?;
+    assert_eq!(state().await?, ("running".into(), job.attempts, false));
+    assert!(!outbox::finish(&restarted_pool, &job, None, false).await?);
+
+    let recovery = Dispatch::for_checkout(
+        restarted_pool.clone(),
+        provider.environment.clone(),
+        Some(provider),
+    )
+    .recovery(false);
+    // Force the first local settlement to roll back after the Stripe GET.
+    sqlx::query(
+        "ALTER TABLE audit_log ADD CONSTRAINT abort_refund_settlement
+         CHECK (action <> 'coin_purchase.refund_dispatched')",
+    )
+    .execute(&h.pool)
+    .await?;
+    assert!(recovery.clean().await.is_err());
+    assert_eq!(state().await?, ("dead".into(), job.attempts, true));
+    assert_eq!(
+        h.coins.order(h.payer, order.request_id).await?.code,
+        QUEUED_CODE
+    );
+    sqlx::query("ALTER TABLE audit_log DROP CONSTRAINT abort_refund_settlement")
+        .execute(&h.pool)
+        .await?;
+    recovery.clean().await?;
+    assert_eq!(state().await?, ("dead".into(), job.attempts, true));
+    sqlx::query("UPDATE outbox SET run_after=now() WHERE id=$1")
+        .bind(job.id)
+        .execute(&h.pool)
+        .await?;
+    let (first, second) = tokio::join!(recovery.clean(), recovery.clean());
+    first?;
+    second?;
+    recovery.clean().await?;
+    assert_eq!(state().await?, ("done".into(), job.attempts, true));
+    assert_eq!(
+        h.coins.order(h.payer, order.request_id).await?.code,
+        PARTIAL_CODE
+    );
+    h.assert_state(&order, OrderState::Paid, 60).await?;
+    let settlement: (i64, bool) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM audit_log WHERE request_id=$1
+                   AND action='coin_purchase.refund_dispatched'),
+                EXISTS (SELECT FROM wallet_incoming_capacity WHERE id=$1)",
+    )
+    .bind(booking.request_id)
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(settlement, (1, false));
+    assert_eq!(
+        remote
+            .state
+            .lock()
+            .map_err(|_| "remote fixture lock")?
+            .refunds,
+        [(
+            format!("refund:{}", booking.intent),
+            booking.amount.minor_units
+        )]
+    );
+    restarted_pool.close().await;
     h.close().await
 }
 

@@ -1217,11 +1217,17 @@ impl Dispatch {
                  JOIN coin_purchase_orders o ON o.id=CASE
                      WHEN pg_input_is_valid(j.idempotency_key,'uuid') THEN j.idempotency_key::uuid END
                  JOIN payment_intents i ON i.id=o.payment_intent_id
-                 WHERE j.kind=$1 AND j.state='dead' AND j.run_after<=clock_timestamp()
+                 WHERE j.kind=$1
+                   AND ((j.state='dead' AND j.run_after<=clock_timestamp())
+                     OR (j.state='running' AND j.attempts>=j.max_attempts
+                         AND j.leased_until<=statement_timestamp()))
                    AND o.environment=$2 AND i.provider='test'
                  ORDER BY j.run_after,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
              )
-             UPDATE outbox j SET run_after=clock_timestamp()+interval '5 minutes'
+             UPDATE outbox j SET state='dead', leased_until=NULL,
+                 last_error=CASE WHEN j.state='running' THEN 'lease expired on final attempt' ELSE j.last_error END,
+                 updated_at=CASE WHEN j.state='running' THEN statement_timestamp() ELSE j.updated_at END,
+                 run_after=clock_timestamp()+interval '5 minutes'
              FROM due WHERE j.id=due.id RETURNING j.id,j.idempotency_key,j.payload::text",
         )
         .bind(JOB_KIND)
@@ -1245,14 +1251,17 @@ impl Dispatch {
         let Some(stripe) = &self.stripe else {
             return self.recover_dead_sandbox().await;
         };
-        // Claim a bounded read-only recovery attempt. Never reset the POST
-        // budget or use a new provider key after an exhausted delivery.
+        // Retire an expired final lease and reserve recovery in one update.
+        // Delivery polling can be disabled while Stripe readback is enabled.
         let job: Option<(Uuid, String, String)> = sqlx::query_as(
             "WITH due AS (
                  SELECT j.id FROM outbox j
                  JOIN coin_purchase_orders o ON o.id::text=j.idempotency_key
                  JOIN stripe_capture_evidence c ON c.order_id=o.id
-                 WHERE j.kind=$1 AND j.state='dead' AND j.run_after<=clock_timestamp()
+                 WHERE j.kind=$1
+                   AND ((j.state='dead' AND j.run_after<=clock_timestamp())
+                     OR (j.state='running' AND j.attempts>=j.max_attempts
+                         AND j.leased_until<=statement_timestamp()))
                    AND j.payload->>'order'=j.idempotency_key
                    AND o.environment=$2 AND c.environment=$2 AND c.merchant=$3
                    AND (EXISTS (SELECT FROM audit_log a WHERE a.target=o.id::text
@@ -1267,7 +1276,10 @@ impl Dispatch {
                                    WHERE p.order_id=o.id AND p.outcome IS NULL))
                  ORDER BY j.run_after,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
              )
-             UPDATE outbox j SET run_after=clock_timestamp()+interval '5 minutes'
+             UPDATE outbox j SET state='dead', leased_until=NULL,
+                 last_error=CASE WHEN j.state='running' THEN 'lease expired on final attempt' ELSE j.last_error END,
+                 updated_at=CASE WHEN j.state='running' THEN statement_timestamp() ELSE j.updated_at END,
+                 run_after=clock_timestamp()+interval '5 minutes'
              FROM due WHERE j.id=due.id RETURNING j.id,j.idempotency_key,j.payload::text",
         )
         .bind(JOB_KIND)
