@@ -1,9 +1,11 @@
 """Focused custody/registration-gap tests; never contact a Docker daemon."""
 import fcntl
 import importlib.util
+import json
 import os
 import runpy
 import shutil
+import signal
 from pathlib import Path
 import subprocess
 import tempfile
@@ -189,10 +191,13 @@ class CustodyTests(unittest.TestCase):
         with patch.object(SUP.os, 'geteuid', return_value=0), \
              patch.object(SUP.sys, 'argv', ['game-supervisor.py']), \
              patch.object(SUP.subprocess, 'run') as docker, \
+             patch.object(SUP, 'invoke', return_value=self.result()) as verify, \
+             patch.object(SUP.signal, 'signal'), \
              self.assertRaisesRegex(RuntimeError, 'retained operation'):
             SUP.main()
         docker.assert_called_once()
         self.assertEqual(docker.call_args.args[0], ['docker', 'stop', '-t', '60', SUP.CONTAINER])
+        verify.assert_called_once()
 
     def test_atomic_never_follows_destination_symlink(self):
         protected = self.root / 'protected'
@@ -254,6 +259,110 @@ class CustodyTests(unittest.TestCase):
         self.assertEqual(ops.call_count, 1)
         self.assertEqual(ops.call_args.args[1:3], ('assignment', 'reconcile'))
 
+
+    def test_sigterm_before_compose_refuses_launch(self):
+        with patch.object(SUP, 'inspect', side_effect=lambda: SUP.request_stop()), \
+             patch.object(SUP, 'invoke') as invoke:
+            SUP.start(self.state('starting'), {})
+        invoke.assert_not_called()
+
+    def test_sigterm_during_compose_stops_container_before_unlock(self):
+        state = self.state('starting')
+        scope = dict(previous=state['previous'], world_id=state['previous'],
+                     channel_id=state['previous'])
+        (self.root / 'migration-baseline.json').write_text(json.dumps(scope))
+        self.node.write_text(f"[scope]\nworld_id = '{scope['world_id']}'\n"
+                             f"channel_id = '{scope['channel_id']}'\n")
+        SUP.save(state)
+        events = []
+        running = False
+
+        def invoke(args, **_):
+            nonlocal running
+            if args[0:2] == ['docker', 'inspect']:
+                return self.result('[{"State":{"Health":{"Status":"healthy"}}}]')
+            if 'up' in args:
+                events.append('launch')
+                handlers[signal.SIGTERM](signal.SIGTERM, None)
+                running = True
+                return self.result()
+            self.assertEqual(args[0:2], ['docker', 'ps'])
+            events.append('verify')
+            return self.result('container' if running else '')
+
+        def run(args, **_):
+            nonlocal running
+            self.assertEqual(args, ['docker', 'stop', '-t', '60', SUP.CONTAINER])
+            with (self.root / 'lock').open('r+') as contender:
+                with self.assertRaises(BlockingIOError):
+                    SUP.fcntl.flock(contender, SUP.fcntl.LOCK_EX | SUP.fcntl.LOCK_NB)
+            events.append('stop')
+            running = False
+            return self.result()
+
+        handlers = {}
+        with patch.object(SUP.os, 'geteuid', return_value=0), \
+             patch.object(SUP.sys, 'argv', ['game-supervisor.py']), \
+             patch.object(SUP.signal, 'signal', side_effect=handlers.__setitem__), \
+             patch.object(SUP, 'copy_certificate'), \
+             patch.object(SUP, 'inspect', return_value=None), \
+             patch.object(SUP, 'invoke', side_effect=invoke), \
+             patch.object(SUP.subprocess, 'run', side_effect=run), \
+             patch.object(SUP.time, 'sleep'):
+            SUP.main()
+        self.assertFalse(running)
+        self.assertEqual(events, ['launch', 'stop', 'verify'])
+
+    def test_shutdown_reports_a_container_still_running(self):
+        with patch.object(SUP.subprocess, 'run', return_value=self.result(code=1)), \
+             patch.object(SUP, 'invoke', return_value=self.result('container')):
+            with self.assertRaisesRegex(RuntimeError, 'still running'):
+                SUP.stop_game()
+
+    def test_certificate_restart_retries_until_renewed_incarnation_is_ready(self):
+        certificates = self.root / 'certificates'
+        source = certificates / 'issuer/game.oteryn.com/game.oteryn.com.crt'
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b'renewed certificate')
+        source.with_suffix('.key').write_bytes(b'renewed key')
+        targets = self.node.parent / 'secrets'
+        targets.mkdir()
+        (targets / 'gameplay.crt').write_bytes(b'old certificate')
+        (targets / 'gameplay.key').write_bytes(b'old key')
+        restarts = 0
+
+        def invoke(args, **_):
+            nonlocal restarts
+            if args[0] == 'systemctl':
+                self.assertEqual(args, ['systemctl', 'try-restart', 'oteryn-game.service'])
+                restarts += 1
+                self.assertEqual((targets / 'gameplay.crt').read_bytes(), b'renewed certificate')
+                self.assertEqual((targets / 'gameplay.key').read_bytes(), b'renewed key')
+                if restarts == 1:
+                    raise RuntimeError('restart failed')
+            return self.result('readiness ready=true')
+
+        def registered(state):
+            state.update(phase='assigning', node_id=state['previous'], revision='1')
+            return True
+
+        with patch.object(Path, 'glob', return_value=[source]), \
+             patch.object(SUP.os, 'geteuid', return_value=0), \
+             patch.object(SUP.sys, 'argv', ['game-supervisor.py', '--refresh-certificate']), \
+             patch.object(SUP, 'invoke', side_effect=invoke), \
+             patch.object(SUP, 'inspect', side_effect=[None, {'State': {'Running': True}}]), \
+             patch.object(SUP, 'wait_registration', side_effect=registered), \
+             patch.object(SUP, 'ops', return_value=self.result()):
+            with self.assertRaisesRegex(RuntimeError, 'restart failed'):
+                SUP.main()
+            SUP.main()
+            self.assertEqual(restarts, 2)
+            self.assertTrue((self.root / SUP.CERTIFICATE_PENDING).exists())
+            SUP.start(self.state('starting'), dict(node_identity='oracle', world_id='world',
+                                                   channel_id='channel'))
+            SUP.main()
+        self.assertEqual(restarts, 2)
+        self.assertFalse((self.root / SUP.CERTIFICATE_PENDING).exists())
 
     def marker(self, data):
         (self.base / 'run').mkdir(exist_ok=True)

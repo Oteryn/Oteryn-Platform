@@ -79,8 +79,14 @@ impl Restore {
                 .await?;
                 return Err(Error::Conflict);
             }
+            // Legacy receipt triggers could acknowledge before every participant
+            // finished. Check persisted evidence even with enforcement disabled.
             if self.enforcement.is_none()
                 && row.try_get::<bool, _>("acknowledged")?
+                && !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT FROM character_restore_reopens
+                     WHERE restore_event_id=$1 AND new_receipt_id IS NULL)",
+                ).bind(notice.id).fetch_one(&mut *tx).await?
                 && (!store_installed || store_outstanding(&mut tx, notice.id).await? == 0)
                 && !enforcement_outstanding(&mut tx, Some(notice.id)).await?
             {
@@ -192,6 +198,11 @@ impl Restore {
         }
         let row=sqlx::query("SELECT reopened_count,(SELECT count(*) FROM character_restore_reopens WHERE restore_event_id=$1 AND new_receipt_id IS NULL) AS outstanding FROM character_restore_notices WHERE restore_event_id=$1").bind(notice.id).fetch_one(&mut *tx).await?;
         let mut outstanding: i64 = row.try_get("outstanding")?;
+        if outstanding > 0 && unservable_create(&mut tx, notice.id).await? {
+            return self
+                .reject_unavailable_exchange(tx, notice.id, EXCHANGE_UNAVAILABLE)
+                .await;
+        }
         if store_installed {
             let pending = store_outstanding(&mut tx, notice.id).await?;
             if pending > 0 {
@@ -217,7 +228,10 @@ impl Restore {
             }
             outstanding = add_count(outstanding, pending)?;
         } else if enforcement_outstanding(&mut tx, Some(notice.id)).await?
-            || enforcement_results_exist(&mut tx).await?
+            || (enforcement_results_exist(&mut tx).await?
+                && !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT FROM support_enforcement_restore_events WHERE restore_event_id=$1)",
+                ).bind(notice.id).fetch_one(&mut *tx).await?)
         {
             // Historical results cannot be qualified without the participant.
             return self
@@ -242,6 +256,23 @@ impl Restore {
         alarm(&self.pool, Some(event), None, reason).await?;
         Err(Error::Unavailable)
     }
+}
+
+// Use the same create-intent decoder as commands/read. Receipt reconciliation
+// can still settle a historical reopen, but Game cannot fetch this intent.
+async fn unservable_create(tx: &mut Transaction<'_, Postgres>, event: Uuid) -> Result<bool, Error> {
+    let intents: Vec<String> = sqlx::query_scalar(
+        "SELECT c.intent_json FROM character_restore_reopens r
+         JOIN character_commands c ON c.id=r.operation_id
+         WHERE r.restore_event_id=$1 AND r.new_receipt_id IS NULL AND c.command=$2",
+    )
+    .bind(event)
+    .bind(crate::commands::CREATE)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(intents
+        .iter()
+        .any(|intent| crate::commands::create_intent(intent.as_bytes()).is_err()))
 }
 
 async fn store_needs_exchange(

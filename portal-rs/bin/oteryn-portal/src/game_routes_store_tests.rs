@@ -1011,6 +1011,38 @@ async fn db_binary_refuses_restore_with_committed_store_generation_seven() {
         .await,
         1
     );
+    let mut opaque = values.clone();
+    opaque.insert(
+        "PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED".into(),
+        "true".into(),
+    );
+    opaque.insert(STORE_IDENTITY.into(), "oteryn:store".into());
+    Configuration::new(opaque.clone()).unwrap();
+    let opaque_app = db.app(&opaque).await;
+    assert_eq!(
+        call(
+            &opaque_app,
+            "restore.oteryn.internal",
+            restore::PATH,
+            notice
+        )
+        .await,
+        (StatusCode::SERVICE_UNAVAILABLE, Vec::new())
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM character_restore_notices")
+            .await,
+        0
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM store_operations WHERE state='COMMITTED'")
+            .await,
+        1
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM character_restore_queue WHERE reason='character_authority.restore_notice_store_exchange_unavailable'").await,
+        1
+    );
     // The same committed receipt is harmless when the restore cut is later.
     let surviving = std::str::from_utf8(notice)
         .unwrap()
@@ -1064,10 +1096,21 @@ async fn db_binary_refuses_restore_with_committed_store_generation_seven() {
         );
     // Seed a character receipt through the real history writer. Its replacement
     // will settle before Store receives a replacement.
-    let command = Uuid::now_v7();
-    let account = Uuid::parse_str(ACCOUNT).unwrap();
-    sqlx::query("INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,binding_json,intent_json) VALUES ($1,uuidv7(),'mixed-restore','CreateCharacter',$2,'{}','{}')")
-        .bind(command).bind(account).execute(&db.pool).await.unwrap();
+    let intent = include_str!(
+        "../../../../docs/contracts/fixtures/character-create-v2/create-intent-knight.json"
+    );
+    let value = decode(intent.as_bytes());
+    let field = |key| {
+        Uuid::parse_str(oteryn_internal_api::playerdata::text(value.get(key).unwrap()).unwrap())
+            .unwrap()
+    };
+    let command = field("operation_id");
+    sqlx::query(
+        "INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,binding_json,intent_json)
+         VALUES ($1,$2,'mixed-restore','CreateCharacter',$3,'{}',$4)",
+    )
+    .bind(command).bind(field("issuer_decision_id")).bind(field("account_id")).bind(intent)
+    .execute(&db.pool).await.unwrap();
     let character_receipt = |generation: u64| {
         serde_json::json!({"recovery_generation":generation.to_string(),"outcome":"COMMITTED"})
             .to_string()
@@ -1254,6 +1297,47 @@ async fn g9_goldens_case(regression: &str) {
     .collect();
     let app = db.app(&settings).await;
     let accepted = br#"{"contract_version":1,"result":"accepted"}"#.to_vec();
+    if regression == "all" {
+        for (path, valid) in [
+            (
+                sessions::RECORDS,
+                String::from_utf8(segment.clone()).unwrap(),
+            ),
+            (
+                sessions::COMMANDS[0],
+                String::from_utf8(G9_PENDING.to_vec()).unwrap(),
+            ),
+            (
+                sessions::COMMANDS[1],
+                g9_read("019a5000-0000-7000-8000-000000000001"),
+            ),
+            (
+                sessions::COMMANDS[2],
+                g9_receipt(
+                    "019a5000-0000-7000-8000-000000000001",
+                    &intent,
+                    "1793836800",
+                ),
+            ),
+        ] {
+            let bad = r#"{"source_authority":"wrong.test"}"#;
+            assert_eq!(
+                call(&app, san, path, bad.as_bytes()).await,
+                (StatusCode::BAD_REQUEST, Vec::new()),
+                "{path}"
+            );
+            let wrong_source = valid.replace(
+                r#""source_authority":"game.test""#,
+                r#""source_authority":"wrong.test""#,
+            );
+            assert_ne!(valid, wrong_source);
+            assert_eq!(
+                call(&app, san, path, wrong_source.as_bytes()).await,
+                (StatusCode::UNAUTHORIZED, Vec::new()),
+                "{path}"
+            );
+        }
+    }
     if regression == "replay_lifecycle" {
         g9_replay_lifecycle(&db, &app, &settings, san, &segment, &drop, &intent).await;
         db.finish().await;

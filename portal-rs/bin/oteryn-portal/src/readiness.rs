@@ -8,9 +8,7 @@ const BUDGET: Duration = Duration::from_secs(2);
 
 pub async fn command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let ready = match args {
-        [role] if role == "gateway" => {
-            gateway(&oteryn_gateway::config::Config::from_env()?).await?
-        }
+        [role] if role == "gateway" => crate::gateway::check_release().await?,
         [role] if role == "serve" => serve(false).await?,
         [role, option] if role == "serve" && option == "--require-signup" => serve(true).await?,
         [role, started] if role == "worker" => {
@@ -121,19 +119,6 @@ pub fn worker_route(db: PgPool) -> Router {
     )
 }
 
-async fn gateway(
-    config: &oteryn_gateway::config::Config,
-) -> Result<bool, Box<dyn std::error::Error>> {
-    if !config.enabled {
-        return Ok(true);
-    }
-    let mut config = config.clone();
-    config.ready_timeout = config.ready_timeout.min(BUDGET);
-    Ok(oteryn_gateway::issuer::IssuerClient::from_config(&config)?
-        .release_ready(config.protocol3)
-        .await)
-}
-
 pub fn issuer_routes(
     db: PgPool,
     issuance: &Issuance,
@@ -191,12 +176,12 @@ async fn issuer(
             let Some(signer) = signer else {
                 return false;
             };
-            if issuer_schema(&db).await.is_err() || signer.prepare().await.is_err() {
+            if issuer_schema(&db).await.is_err() || signer.release_ready().await.is_err() {
                 return false;
             }
             match recovery {
                 None => true,
-                Some(Some(signer)) => signer.prepare().await.is_ok(),
+                Some(Some(signer)) => signer.release_ready().await.is_ok(),
                 Some(None) => false,
             }
         })

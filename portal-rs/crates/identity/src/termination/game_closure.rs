@@ -763,12 +763,7 @@ impl GameBoundary {
         }
         let intent = Intent::parse(&intent_raw)?;
         let receipt = Receipt::parse(&receipt_raw)?;
-        let decided_generation = wire::number(&receipt.recovery_generation, true)?;
-        if decided_generation > current {
-            return Err(Error::Conflict);
-        }
-        let historical = decided_generation < current;
-        receipt.bind(&intent, decided_generation)?;
+        let historical = reconcile::bind_retained_close_receipt(&receipt, &intent, current)?;
         if receipt.source_authority != self.authority
             || receipt.outcome != "COMMITTED"
             || digest(&receipt_raw) != hash
@@ -794,15 +789,14 @@ impl GameBoundary {
         if invalid {
             return Err(Error::UnknownState);
         }
-        reconcile::require_matching_projection(&projection, &wm, &receipt, result, &hash)?;
-        // Historical receipt bytes are only binding evidence. A new closure
-        // projection must independently attest the same operation and digest.
-        if historical
-            && wire::number(&projection.projection_epoch, true)?
-                <= wire::number(&result.projection_epoch, true)?
-        {
-            return Err(Error::UnknownState);
-        }
+        reconcile::require_matching_projection(
+            &projection,
+            &wm,
+            &receipt,
+            result,
+            &hash,
+            historical,
+        )?;
         self.require_detached_portfolio(
             tx,
             termination.account_id,

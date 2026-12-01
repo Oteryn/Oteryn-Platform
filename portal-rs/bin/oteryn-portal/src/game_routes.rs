@@ -375,7 +375,6 @@ struct Diverted {
     stats: Router,
     families: Router,
     sessions: Router,
-    journal: Router,
     identities: Arc<IdentityMap>,
     community: Router,
 }
@@ -465,7 +464,11 @@ impl Routes {
                 .as_ref()
                 .is_some_and(|exchange| exchange.available);
         }
-        let store_settings = store_settings(values, environment, valid);
+        let store_settings = store_settings(
+            values,
+            environment,
+            valid && values.get(STORE_IDENTITY).is_some_and(|san| Identity::dns_san(san).is_ok()),
+        );
         let store_delivery = delivery::Delivery::new(pool.clone(), store_settings.clone());
         let store_reconciliation = store_delivery.enabled().then(|| {
             Arc::new(StoreRestore(store_delivery.clone())) as Arc<dyn restore::StoreReconciliation>
@@ -628,7 +631,9 @@ impl Routes {
                 .merge(loyalty)
                 .merge(profile_b)
                 .merge(delivery)
-                .merge(journal.clone())
+                // The pinned ingress handles Bazaar routes when its runtime is enabled.
+                .merge(oteryn_internal_api::bazaar::router())
+                .merge(journal)
                 .merge(replay_commands)
                 .merge(purchase)
                 .merge(enforcement)
@@ -638,7 +643,6 @@ impl Routes {
                 stats,
                 families: g4,
                 sessions,
-                journal,
                 identities,
                 community: oteryn_community::v2_watermark::configured_router(pool.clone()),
             },
@@ -785,24 +789,27 @@ struct Peek {
 /// other families, continues unchanged.
 async fn watermark(State(diverted): State<Diverted>, request: Request, next: Next) -> Response {
     if request.method() == Method::POST && request.uri().path() == sessions::RECORDS {
-        let probe = oteryn_community::v2_watermark::probe(
-            &diverted.sessions,
-            oteryn_community::v2_watermark::probe_request(&request),
-        )
-        .await;
-        let own_peer = request
+        let peer = request
             .extensions()
-            .get::<oteryn_internal_api::guard::VerifiedClient>()
-            .is_some_and(|peer| diverted.identities.peer_in_group(peer, sessions::GROUP));
-        let g10 = oteryn_community::v2_watermark::probe(
-            &diverted.journal,
-            oteryn_community::v2_watermark::probe_request(&request),
-        )
-        .await;
-        if own_peer
-            || probe.status() == StatusCode::NO_CONTENT
-            || (probe.status() == StatusCode::UNAUTHORIZED
-                && g10.status() != StatusCode::NO_CONTENT)
+            .get::<oteryn_internal_api::guard::VerifiedClient>();
+        // Select by configured purpose even when its route is disabled.
+        if peer.is_some_and(|peer| {
+            diverted
+                .identities
+                .peer_in_group(peer, journal::ITEMS_GROUP)
+        }) {
+            return next.run(request).await;
+        }
+        let sessions_peer =
+            peer.is_some_and(|peer| diverted.identities.peer_in_group(peer, sessions::GROUP));
+        if sessions_peer
+            || oteryn_community::v2_watermark::probe(
+                &diverted.sessions,
+                oteryn_community::v2_watermark::probe_request(&request),
+            )
+            .await
+            .status()
+                == StatusCode::UNAUTHORIZED
         {
             return match diverted.sessions.oneshot(request).await {
                 Ok(response) => response,

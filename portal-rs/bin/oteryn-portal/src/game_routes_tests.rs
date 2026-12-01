@@ -694,6 +694,84 @@ async fn journal_ingest_binds_its_purpose_source_and_environment() -> TestResult
 }
 
 #[tokio::test]
+async fn journal_records_use_the_configured_peer_purpose_while_paused() -> TestResult {
+    let sessions_san = "sessions.oteryn.internal";
+    let mut values = enabled();
+    values.insert(sessions::IDENTITY.into(), sessions_san.into());
+    values.insert(
+        "PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY".into(),
+        "game.test".into(),
+    );
+    for (sessions_on, items_on) in [(true, false), (false, true), (true, true)] {
+        values.insert(
+            "PORTAL_PLAYERDATA_G9_INGEST_ENABLED".into(),
+            sessions_on.to_string(),
+        );
+        values.insert(
+            "PORTAL_PLAYERDATA_G10_INGEST_ENABLED".into(),
+            items_on.to_string(),
+        );
+        let app = app_without_lcfa(&values).await?;
+        for (san, on) in [(sessions_san, sessions_on), (JOURNAL_ITEMS, items_on)] {
+            let expected = if on {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            assert_eq!(status(&app, san, sessions::RECORDS).await?, expected);
+        }
+        assert_eq!(
+            status(&app, STRANGER, sessions::RECORDS).await?,
+            StatusCode::UNAUTHORIZED
+        );
+        if !items_on {
+            assert_eq!(
+                status(&app, JOURNAL_ITEMS, JOURNAL_ITEMS_PATHS[1]).await?,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn disabled_bazaar_routes_are_mounted_on_the_san_listener() -> TestResult {
+    let app = app_without_lcfa(&Values::new()).await?;
+    for suffix in [
+        "commands/pending",
+        "commands/read",
+        "commands/reconcile",
+        "transferability",
+        "status",
+        "watermark",
+    ] {
+        let scoped = crate::internal_tls::scoped(
+            app.clone(),
+            Some(VerifiedClient::from_verified_tls13_http11(
+                Identity::dns_san(STRANGER)?,
+            )),
+            None,
+            "127.0.0.1:9".parse()?,
+        );
+        let request =
+            Request::post(format!("/internal/v1/bazaar/{suffix}")).body(Body::from("bad input"))?;
+        let response = scoped.oneshot(request).await?;
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{suffix}"
+        );
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(to_bytes(response.into_body(), 1).await?.is_empty());
+    }
+    assert_eq!(
+        status(&app, STRANGER, "/internal/v1/bazaar/unknown").await?,
+        StatusCode::NOT_FOUND
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn store_purchases_stay_off_outside_testing_and_preproduction() -> TestResult {
     // On, a stranger is refused at the identity check: the route is mounted.
     let app = app_without_lcfa(&enabled()).await?;

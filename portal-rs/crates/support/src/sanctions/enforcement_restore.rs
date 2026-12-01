@@ -25,27 +25,31 @@ pub async fn reopen_in_tx(
     restored: u64,
     generation: u64,
 ) -> Result<i64, Error> {
-    let restored = i64::try_from(restored).map_err(|_| Error::Invalid)?;
-    let generation = i64::try_from(generation).map_err(|_| Error::Invalid)?;
     if restored == 0 || generation <= restored {
         return Err(Error::Invalid);
     }
+    let restored = restored.to_string();
+    let generation_key = format!("{generation:020}");
+    let receipt_epoch = i64::try_from(generation).ok();
+    let generation = generation.to_string();
     lock_restore(tx, true).await?;
-    if let Some(prior) = sqlx::query_as::<_, (i64, i64)>(
-        "SELECT restored_generation, new_generation FROM support_enforcement_restore_events
-         WHERE restore_event_id=$1",
+    if let Some(exact) = sqlx::query_scalar::<_, bool>(
+        "SELECT restored_generation=$2::text::numeric AND new_generation=$3::text::numeric
+         FROM support_enforcement_restore_events WHERE restore_event_id=$1",
     )
     .bind(event)
+    .bind(&restored)
+    .bind(&generation)
     .fetch_optional(&mut **tx)
     .await?
     {
-        if prior != (restored, generation) {
+        if !exact {
             return Err(Error::Conflict);
         }
         return Ok(sqlx::query_scalar(
-            "SELECT count(*) FROM support_enforcement_reopens WHERE new_generation=$1",
+            "SELECT count(*) FROM support_enforcement_reopens WHERE new_generation=$1::text::numeric",
         )
-        .bind(generation)
+        .bind(&generation)
         .fetch_one(&mut **tx)
         .await?);
     }
@@ -53,7 +57,7 @@ pub async fn reopen_in_tx(
     let registered = sqlx::query(
         "INSERT INTO support_enforcement_restore_events
              (restore_event_id, restored_generation, new_generation)
-         SELECT restore_event_id, $2, $3 FROM character_restore_notices
+         SELECT restore_event_id, $2::text::numeric, $3::text::numeric FROM character_restore_notices
          WHERE restore_event_id=$1 AND new_recovery_generation=$4
            AND acknowledged_at IS NULL
            AND NOT EXISTS (
@@ -62,9 +66,9 @@ pub async fn reopen_in_tx(
          ON CONFLICT DO NOTHING",
     )
     .bind(event)
-    .bind(restored)
-    .bind(generation)
-    .bind(format!("{generation:020}"))
+    .bind(&restored)
+    .bind(&generation)
+    .bind(generation_key)
     .execute(&mut **tx)
     .await?;
     if registered.rows_affected() != 1 {
@@ -74,11 +78,10 @@ pub async fn reopen_in_tx(
     // Only the highest revision defines the operation's current state. Losing
     // a late, lower revision does not undo a surviving result. Carry unresolved
     // reopens forward even when Game has not sent a replacement.
-    let reopened = sqlx::query(
-        "INSERT INTO support_enforcement_reopens (operation_id, new_generation)
-         SELECT affected.operation_id, $1 FROM (
+    let reopened: i64 = sqlx::query_scalar(
+        "WITH affected AS (
              SELECT candidate.operation_id FROM support_enforcement_current_results candidate
-             WHERE candidate.recovery_generation >= $2 AND NOT EXISTS (
+             WHERE candidate.recovery_generation >= $2::text::numeric AND NOT EXISTS (
                  SELECT 1 FROM support_enforcement_current_results later
                  WHERE later.operation_id=candidate.operation_id
                    AND later.receipt_revision > candidate.receipt_revision
@@ -90,28 +93,38 @@ pub async fn reopen_in_tx(
                  WHERE r.operation_id=reopen.operation_id AND r.terminal
                    AND r.result_epoch >= reopen.new_generation
              )
-         ) affected",
+         ), reopened AS (
+             INSERT INTO support_enforcement_reopens (operation_id, new_generation)
+             SELECT operation_id, $1::bigint FROM affected WHERE $1 IS NOT NULL
+         )
+         SELECT count(*) FROM affected",
     )
-    .bind(generation)
-    .bind(restored)
-    .execute(&mut **tx)
+    .bind(receipt_epoch)
+    .bind(&restored)
+    .fetch_one(&mut **tx)
     .await?;
+    // The notice can advance an empty ledger, but A3 cannot express a
+    // replacement above its signed range. The caller must roll back if any
+    // operation would reopen at such an epoch.
+    if reopened > 0 && receipt_epoch.is_none() {
+        return Err(Error::Encoding);
+    }
     // Original evidence retains the exact restore event which superseded it,
     // including a lost historical receipt whose operation did not reopen.
     sqlx::query(
         "UPDATE support_enforcement_results r SET superseded_by_restore_event_id=$1
          WHERE r.superseded_by_restore_event_id IS NULL
-           AND (r.recovery_generation >= $2 OR EXISTS (
+           AND (r.recovery_generation >= $2::text::numeric OR EXISTS (
                SELECT 1 FROM support_enforcement_reopens o
-               WHERE o.operation_id=r.operation_id AND o.new_generation=$3
+               WHERE o.operation_id=r.operation_id AND o.new_generation=$3::text::numeric
            ))",
     )
     .bind(event)
-    .bind(restored)
-    .bind(generation)
+    .bind(&restored)
+    .bind(&generation)
     .execute(&mut **tx)
     .await?;
-    i64::try_from(reopened.rows_affected()).map_err(|_| Error::Encoding)
+    Ok(reopened)
 }
 
 /// Count operations still awaiting a terminal replacement for this notice.
@@ -122,13 +135,8 @@ pub async fn outstanding_count_in_tx(
     event: Uuid,
 ) -> Result<i64, Error> {
     Ok(sqlx::query_scalar(
-        "SELECT count(*) FROM support_enforcement_restore_events event
-         JOIN support_enforcement_reopens reopen USING (new_generation)
-         WHERE event.restore_event_id=$1 AND NOT EXISTS (
-             SELECT 1 FROM support_enforcement_replacement_results r
-             WHERE r.operation_id=reopen.operation_id AND r.terminal
-               AND r.result_epoch >= reopen.new_generation
-         )",
+        "SELECT count(*) FROM support_enforcement_outstanding_restore_operations
+         WHERE restore_event_id=$1",
     )
     .bind(event)
     .fetch_one(&mut **tx)

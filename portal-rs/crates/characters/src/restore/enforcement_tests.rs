@@ -457,3 +457,119 @@ async fn restore_replay_refuses_premature_acknowledgement_until_enforcement_is_r
     assert!(acknowledged().await?);
     cleanup(pool, admin, schema).await
 }
+
+#[tokio::test]
+async fn legacy_enforcement_acknowledgement_requires_terminal_evidence() -> TestResult {
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let (pool, admin, schema) = database(url.parse()?).await?;
+    sqlx::raw_sql(concat!(
+        include_str!("../../../../migrations/20261117200005_r7_chr.sql"),
+        include_str!("../../../../migrations/20261128130700_gap_ctl_18_enforcement_recovery.sql"),
+        include_str!("../../../../migrations/20261128130701_integration_reconcile_enforcement_generations.sql"),
+        include_str!("../../../../migrations/20261128134200_gap_contract_7_enforcement_result_generations.sql"),
+        include_str!("../../../../migrations/20261128134801_integration_enforcement_result_history.sql"),
+    ))
+    .execute(&pool)
+    .await?;
+    seed_result(&pool, 3).await?;
+    let intent = include_str!(
+        "../../../../../docs/contracts/fixtures/character-create-v2/create-intent-knight.json"
+    );
+    sqlx::query(
+        "INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,binding_json,intent_json)
+         SELECT operation_id,issuer_decision_id,'legacy-enforcement',command,account_id,$1,$1
+         FROM jsonb_to_record($1::text::jsonb) AS c(operation_id uuid,issuer_decision_id uuid,command text,account_id uuid)",
+    )
+    .bind(intent)
+    .execute(&pool)
+    .await?;
+    publish_character_receipt(&pool, CHARACTER_RECEIPT).await?;
+    let restore = Restore::new(pool.clone(), settings());
+    let event = super::wire::decode(NOTICE.as_bytes())?.id;
+    let unrelated = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO character_restore_notices
+            (restore_event_id,notice_json,new_recovery_generation,reopened_count,acknowledged_at)
+         VALUES ($1,$2,'00000000000000000004',2,NULL),($3,'{}','00000000000000000002',0,now())",
+    )
+    .bind(event)
+    .bind(NOTICE)
+    .bind(unrelated)
+    .execute(&pool)
+    .await?;
+    sqlx::query("INSERT INTO support_enforcement_restore_events VALUES ($1,3,4)")
+        .bind(event)
+        .execute(&pool)
+        .await?;
+    sqlx::query("INSERT INTO support_enforcement_reopens SELECT operation_id,4 FROM support_enforcement_commands")
+        .execute(&pool)
+        .await?;
+
+    sqlx::query(
+        "INSERT INTO character_restore_reopens(restore_event_id,operation_id,superseded_receipt_id)
+         SELECT $1,operation_id,id FROM character_restore_receipts",
+    )
+    .bind(event)
+    .execute(&pool)
+    .await?;
+    sqlx::query("UPDATE character_commands SET receipt_json=NULL,state='PENDING'")
+        .execute(&pool)
+        .await?;
+    let character_replacement = CHARACTER_RECEIPT.replace(
+        "\"recovery_generation\":\"3\"",
+        "\"recovery_generation\":\"4\"",
+    );
+    publish_character_receipt(&pool, &character_replacement).await?;
+
+    let acknowledged = async |event| {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT acknowledged_at IS NOT NULL FROM character_restore_notices WHERE restore_event_id=$1",
+        )
+        .bind(event)
+        .fetch_one(&pool)
+        .await
+    };
+    assert!(
+        acknowledged(event).await?,
+        "the historical trigger must reproduce the premature acknowledgement"
+    );
+    sqlx::raw_sql(concat!(
+        include_str!(
+            "../../../../migrations/20261204111000_support_enforcement_unsigned_generations.sql"
+        ),
+        include_str!(
+            "../../../../migrations/20261204111001_restore_enforcement_acknowledgements.sql"
+        ),
+    ))
+    .execute(&pool)
+    .await?;
+    assert!(!acknowledged(event).await?);
+    assert!(acknowledged(unrelated).await?);
+    // Simulate a persisted acknowledgement from an older binary after the repair.
+    sqlx::query(
+        "UPDATE character_restore_notices SET acknowledged_at=now() WHERE restore_event_id=$1",
+    )
+    .bind(event)
+    .execute(&pool)
+    .await?;
+    assert!(matches!(
+        restore.notice(NOTICE.as_bytes()).await,
+        Err(Error::Unavailable)
+    ));
+
+    let result = std::str::from_utf8(RESULT)?
+        .replace("\"recovery_generation\":1", "\"recovery_generation\":4");
+    sqlx::query(
+        "INSERT INTO support_enforcement_replacement_results
+             (operation_id,receipt_revision,state,terminal,result,result_digest,result_epoch)
+         SELECT operation_id,1,'APPLIED',true,$1,$2,4 FROM support_enforcement_commands",
+    )
+    .bind(result.as_bytes())
+    .bind(format!("{:x}", Sha256::digest(result.as_bytes())))
+    .execute(&pool)
+    .await?;
+    let replay: serde_json::Value =
+        serde_json::from_str(&restore.notice(NOTICE.as_bytes()).await?)?;
+    assert_eq!(replay["status"], "ACKNOWLEDGED");
+    cleanup(pool, admin, schema).await
+}
