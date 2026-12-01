@@ -514,6 +514,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             ));
             let app = app.merge(oteryn_bazaar::moderation::web::configured_router(
                 db.clone(),
+                bazaar.clone(),
             ));
             let app = app.merge(oteryn_admin::bazaar::configured_router(db.clone())?);
             let app = app.merge(oteryn_playerdata::places::configured_router(db.clone()));

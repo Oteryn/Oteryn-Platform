@@ -36,7 +36,7 @@ CRATE_RE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_-]{0,99}')
 CARGO_FAILURE = re.compile(r'^test (\S{1,500}) \.\.\. FAILED$')
 ORIGIN = 'https://localhost:18443'
 # The owner may put https://<hostname> in ROOT/public-origin for the
-# tunnel-facing portal-public service; without it both use ORIGIN.
+# tunnel-facing portal-public service and worker email links.
 PUBLIC_ORIGIN_RE = re.compile(r'https://(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}')
 PORTAL_DB = 'portal_e2e_staging'
 TEST_DB = 'portal_staging_crate_tests'
@@ -501,6 +501,7 @@ def configure(directory, sha):
         'OTERYN_WEBAUTHN_RP_ID': host.split(':', 1)[0],
         'OTERYN_NOTIFY_UNSUBSCRIBE_URL': f'{origin}/en/unsubscribe',
     })
+    env_file(directory, 'worker.env', {'OTERYN_PUBLIC_ORIGIN': origin})
     env_file(directory, 'browser-postgres.env', {
         'POSTGRES_USER': 'portal', 'POSTGRES_DB': 'postgres', 'POSTGRES_PASSWORD': browser_password,
     })
