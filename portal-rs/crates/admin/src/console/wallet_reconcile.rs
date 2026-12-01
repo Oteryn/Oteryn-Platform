@@ -375,15 +375,21 @@ mod tests {
         let (code, output) = run_case(
             "INSERT INTO wallet_operations (id,kind,account_id,amount,reason) VALUES
                  ('00000000-0000-0000-0000-000000000015','adjustment',
-                  '00000000-0000-0000-0000-000000000001',10,'stripe-dispute-reinstatement');
+                  '00000000-0000-0000-0000-000000000001',10,'stripe-dispute-reinstatement'),
+                 ('00000000-0000-0000-0000-000000000016','adjustment',
+                  '00000000-0000-0000-0000-000000000001',-10,'coin-purchase-reversal');
              INSERT INTO wallet_entries (id,operation_id,account_id,available_delta,reserved_delta) VALUES
                  ('00000000-0000-0000-0000-000000000025','00000000-0000-0000-0000-000000000015',
-                  '00000000-0000-0000-0000-000000000001',10,0);
+                  '00000000-0000-0000-0000-000000000001',10,0),
+                 ('00000000-0000-0000-0000-000000000026','00000000-0000-0000-0000-000000000016',
+                  '00000000-0000-0000-0000-000000000001',-10,0);
+             INSERT INTO wallet_lot_allocations (operation_id,position,purchase_id,coins,was_pending) VALUES
+                 ('00000000-0000-0000-0000-000000000016',1,
+                  '00000000-0000-0000-0000-000000000031',10,true);
              INSERT INTO wallet_lot_allocations
                  (operation_id,position,purchase_id,coins,was_pending,source_operation_id,source_position) VALUES
                  ('00000000-0000-0000-0000-000000000015',1,'00000000-0000-0000-0000-000000000031',10,true,
-                  '00000000-0000-0000-0000-000000000013',1);
-             UPDATE wallet_purchase_lots SET remaining=80;",
+                  '00000000-0000-0000-0000-000000000016',1);",
             Some(ACCOUNT),
         )
         .await?;
