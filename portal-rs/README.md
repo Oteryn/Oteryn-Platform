@@ -65,6 +65,13 @@ Gateway login contract §19 (N4P-4) runs only behind these default-off flags. Pr
 - Features that touch the game or money are off by default behind a flag.
 - Never commit secrets. Configuration comes from `OTERYN_*` environment variables.
 
+For staff to issue MUTE/JAIL from the support enforcement creation page, enable
+`OTERYN_ADMIN_PANEL` and `PORTAL_GAME_ENFORCEMENT_ENABLED`, configure the accepted profiles
+as a JSON list in `PORTAL_GAME_ENFORCEMENT_PROFILES`, and set `PORTAL_GAME_ENFORCEMENT_POLICY_REVISION`
+to the positive revision of the current Platform moderation policy. The form offers
+only the accepted profiles. Issuance verifies the character against the current
+LCFA snapshot and commits the decision, audit, and Game command together.
+
 ## Game journal flags (T72)
 
 All default to off; `bin/oteryn-portal` mounts the ingest only on a qualified internal mTLS listener and keeps refusing it in production.

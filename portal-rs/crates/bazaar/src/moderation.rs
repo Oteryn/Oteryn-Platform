@@ -171,6 +171,30 @@ impl<A: Accounts, V: PublicViews, L: PromotionLedger> Moderation<A, V, L> {
         tx.commit().await?;
         Ok(profile)
     }
+    pub(crate) async fn reportable(&self, actor: Uuid, listing: Uuid) -> Result<(), Error> {
+        self.enabled()?;
+        let mut tx = self.pool.begin().await?;
+        crate::locking::listing_gate(&mut tx).await?;
+        self.authorize(&mut tx, actor).await?;
+        self.require_reportable(&mut tx, actor, listing).await
+    }
+
+    async fn require_reportable(
+        &self,
+        db: &mut PgConnection,
+        actor: Uuid,
+        listing: Uuid,
+    ) -> Result<(), Error> {
+        let (owner, state) = lock_listing(db, listing).await?;
+        if actor == owner
+            || state != State::Active
+            || !self.views.listing_visible(db, listing).await?
+        {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+
     /// Idempotency is bound to the reporter, listing, category and exact detail.
     pub async fn report(&self, actor: Uuid, input: ReportInput) -> Result<Uuid, Error> {
         self.enabled()?;
@@ -195,13 +219,8 @@ impl<A: Accounts, V: PublicViews, L: PromotionLedger> Moderation<A, V, L> {
                 Err(Error::IdempotencyConflict)
             };
         }
-        let (owner, state) = lock_listing(&mut tx, input.listing).await?;
-        if actor == owner
-            || state != State::Active
-            || !self.views.listing_visible(&mut tx, input.listing).await?
-        {
-            return Err(Error::Denied);
-        }
+        self.require_reportable(&mut tx, actor, input.listing)
+            .await?;
         let (pending, daily): (i64,i64) = sqlx::query_as("SELECT count(*) FILTER(WHERE state='pending'), count(*) FILTER(WHERE created_at>clock_timestamp()-interval '1 day') FROM bazaar_reports WHERE reporter=$1")
             .bind(actor).fetch_one(&mut *tx).await?;
         let duplicate: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM bazaar_reports WHERE reporter=$1 AND listing_id=$2 AND state='pending')").bind(actor).bind(input.listing).fetch_one(&mut *tx).await?;

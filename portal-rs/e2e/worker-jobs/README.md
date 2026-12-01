@@ -49,7 +49,8 @@ family row is deleted. Live families retain used refresh tokens for replay
 detection.
 
 With `PORTAL_GAME_ENFORCEMENT_ENABLED=true`, the worker registers
-`support.enforcement.expire` and `support.enforcement.result-overdue`.
+`support.enforcement.expire` and `support.enforcement-result-overdue`.
+Already queued `support.enforcement.result-overdue` jobs use the same scan.
 The PostgreSQL worker tests verify that a due restriction in an enabled profile
 publishes one `EXPIRE` at the existing decision revision and that a command
 with no receipt after five minutes emits `support.enforcement_result_overdue`.

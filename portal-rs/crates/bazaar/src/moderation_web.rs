@@ -58,17 +58,31 @@ pub fn status(error: Error) -> StatusCode {
         Error::Database(_) => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
-pub fn configured_router(pool: PgPool) -> Router {
-    // Proposed Game producers are not shipped. No runtime adapter grants authority.
+pub fn configured_router(pool: PgPool, runtime: Option<crate::game::runtime::Runtime>) -> Router {
+    configured_router_from(pool, runtime, &|key| std::env::var(key).ok())
+}
+
+pub(crate) fn configured_router_from(
+    pool: PgPool,
+    runtime: Option<crate::game::runtime::Runtime>,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Router {
+    let Some(runtime) = runtime else {
+        return Router::new();
+    };
+    let enabled = lookup("OTERYN_BAZAAR_MODERATION").as_deref() == Some("true");
     router(
         pool,
-        PendingIntegration,
-        PendingIntegration,
+        crate::game::PlatformAccounts {
+            enabled,
+            session_hash: None,
+        },
+        runtime,
         PendingIntegration,
         Flags {
-            enabled: std::env::var("OTERYN_BAZAAR_MODERATION").as_deref() == Ok("true"),
-            public_profiles: std::env::var("OTERYN_BAZAAR_PROFILES").as_deref() == Ok("true"),
-            promotions: std::env::var("OTERYN_BAZAAR_PROMOTIONS").as_deref() == Ok("true"),
+            enabled,
+            public_profiles: lookup("OTERYN_BAZAAR_PROFILES").as_deref() == Some("true"),
+            promotions: lookup("OTERYN_BAZAAR_PROMOTIONS").as_deref() == Some("true"),
         },
     )
 }
@@ -86,7 +100,7 @@ pub fn router<A: Accounts + 'static, V: PublicViews + 'static, L: PromotionLedge
         .route("/{lang}/bazaar/sellers/{seller}", get(seller::<A, V, L>))
         .route(
             "/{lang}/account/bazaar/{listing}/report",
-            get(report_form).post(report::<A, V, L>),
+            get(report_form::<A, V, L>).post(report::<A, V, L>),
         )
         .route(
             "/{lang}/account/bazaar/{listing}/promote",
@@ -176,10 +190,16 @@ async fn form(
     }
     .response()
 }
-async fn report_form(
-    Path((lang, _)): Path<(String, Uuid)>,
+async fn report_form<A: Accounts, V: PublicViews, L: PromotionLedger>(
+    State(api): State<Arc<Moderation<A, V, L>>>,
+    Path((lang, listing)): Path<(String, Uuid)>,
     Extension(session): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
+    Locale::parse(&lang)?;
+    let Some(actor) = session.account_id().await else {
+        return Ok(Redirect::to(&format!("/{lang}/login")).into_response());
+    };
+    api.reportable(actor, listing).await.map_err(status)?;
     form(lang, session, "report", None).await
 }
 async fn promotion_form<A: Accounts, V: PublicViews, L: PromotionLedger>(
