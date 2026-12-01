@@ -482,7 +482,8 @@ async fn create_page<A: AccountStateReader, B: Backend>(
         headers,
         RecordView {
             create: true,
-            character_enabled: config.character_enabled,
+            character_enabled: config.character_enabled
+                && s.backend.supports_character_sanction_creation(),
             ..Default::default()
         },
         s.game_profiles(),
@@ -853,7 +854,9 @@ async fn change<A: AccountStateReader, B: Backend>(
     if input.command.area() != area {
         return status(Error::Invalid);
     }
-    if !character_enabled && matches!(input.command, Command::CharacterSanction { .. }) {
+    if let Command::CharacterSanction { create, .. } = &input.command
+        && (!character_enabled || (*create && !s.backend.supports_character_sanction_creation()))
+    {
         return status(Error::NotFound);
     }
     let destination = if let Command::IssueGameSanction(sanction) = &input.command {
