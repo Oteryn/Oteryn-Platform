@@ -195,14 +195,42 @@ async fn reads_success_and_bad_input() -> TestResult {
         .route(ROUTES[0].0, get(statistics))
         .with_state(pool.clone())
         .layer(Extension(StatisticsSlots::new()));
-    let response = send(statistics_app, ROUTES[0].0, "days=30").await?;
+    let response = send(statistics_app.clone(), ROUTES[0].0, "days=30").await?;
     assert_eq!(response.status(), StatusCode::OK);
     let content = to_bytes(response.into_body(), 256 * 1024).await?;
     let html = String::from_utf8_lossy(&content);
     assert_eq!(html.matches("<tr><th scope=\"row\"").count(), 30);
     assert_eq!(html.matches("<td>1</td><td>1</td>").count(), 30);
     assert!(html.contains("Last updated"));
+
+    // Model the first request after UTC midnight, before the worker refreshes.
+    let today: String = sqlx::query_scalar(
+        "DELETE FROM operations_daily_statistics
+         WHERE day = (statement_timestamp() AT TIME ZONE 'UTC')::date
+         RETURNING to_char(day, 'YYYY-MM-DD')",
+    )
+    .fetch_one(&pool)
+    .await?;
+    let response = send(statistics_app.clone(), ROUTES[0].0, "days=7").await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let content = to_bytes(response.into_body(), 256 * 1024).await?;
+    let html = String::from_utf8_lossy(&content);
+    assert_eq!(html.matches("<tr><th scope=\"row\"").count(), 7);
+    assert!(html.contains(&format!(
+        "<th scope=\"row\">{today}</th><td>Unavailable</td><td>Unavailable</td>"
+    )));
+    assert_eq!(html.matches("<td>1</td><td>1</td>").count(), 6);
+    assert!(html.contains("Last updated"));
+
     lock.rollback().await?;
+    refresh_statistics(&pool).await?;
+    let response = send(statistics_app, ROUTES[0].0, "days=7").await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let content = to_bytes(response.into_body(), 256 * 1024).await?;
+    let html = String::from_utf8_lossy(&content);
+    assert_eq!(html.matches("<td>1</td><td>1</td>").count(), 7);
+    assert!(!html.contains("Unavailable"));
+
     let account = uuid::Uuid::now_v7();
     let source = std::net::Ipv6Addr::from(account.as_u128());
     let mut keys = oteryn_web::ratelimit::Keys::source(source.into());
