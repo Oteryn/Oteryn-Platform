@@ -549,13 +549,15 @@ async fn dispatch(
     }
 }
 async fn policy(request: Request, next: Next) -> Response {
-    let wiki = request.uri().path().split('/').any(|part| part == "wiki");
+    let path = request.uri().path();
+    let wiki = path.split('/').any(|part| part == "wiki");
+    let vary = crate::web::language_vary(path);
     let head = request.method() == axum::http::Method::HEAD;
     let mut response = next.run(request).await;
     if wiki {
         for (name, value) in [
             ("cache-control", "no-store"),
-            ("vary", "Accept-Language"),
+            ("vary", vary),
             (
                 "content-security-policy",
                 "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
@@ -598,7 +600,7 @@ async fn dispatch_listing(
     );
     response.headers_mut().insert(
         header::VARY,
-        header::HeaderValue::from_static("Accept-Language"),
+        header::HeaderValue::from_static(crate::web::language_vary(request.uri().path())),
     );
     response
 }

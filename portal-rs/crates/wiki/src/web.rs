@@ -185,6 +185,13 @@ fn locale(uri: &axum::http::Uri, headers: &HeaderMap) -> Result<&'static str, Er
         _ => Err(Error::NotFound),
     }
 }
+pub(crate) fn language_vary(path: &str) -> &'static str {
+    if path.split('/').nth(1) == Some("wiki") {
+        "Accept-Language, Cookie"
+    } else {
+        "Accept-Language"
+    }
+}
 fn text(lang: &str, key: &str) -> String {
     let Ok(id) = lang.parse::<unic_langid::LanguageIdentifier>() else {
         return String::new();
@@ -713,6 +720,7 @@ async fn preview<A: AccountStateReader>(
 }
 
 async fn response_policy(mut request: Request, next: Next) -> Response {
+    let vary = language_vary(request.uri().path());
     let lang = locale(request.uri(), request.headers()).unwrap_or(language(request.headers()));
     request.extensions_mut().insert(if lang == "pl" {
         oteryn_web::Language::Pl
@@ -735,7 +743,7 @@ async fn response_policy(mut request: Request, next: Next) -> Response {
             "strict-transport-security",
             "max-age=63072000; includeSubDomains",
         ),
-        ("vary", "Accept-Language"),
+        ("vary", vary),
     ] {
         response
             .headers_mut()
