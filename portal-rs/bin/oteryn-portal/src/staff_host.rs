@@ -2,11 +2,12 @@
 use axum::{
     Router,
     extract::{Request, State},
-    http::{Method, StatusCode},
+    http::{Method, StatusCode, uri::Authority},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
 };
 use oteryn_admin::web::PanelConfig;
+use oteryn_notify::smtp::canonical_origin;
 use oteryn_web::{
     Language,
     chrome::Shell,
@@ -39,10 +40,18 @@ pub(crate) fn configured(app: Router) -> Result<Router, Box<dyn std::error::Erro
 }
 
 fn shares_public_host(host: &str, public_origin: Option<&str>) -> bool {
-    public_origin
-        .and_then(|origin| origin.split_once("://"))
-        .map(|(_, authority)| authority.trim_end_matches('/'))
-        .is_some_and(|authority| !host.is_empty() && authority.eq_ignore_ascii_case(host))
+    let Some(public) = public_origin.and_then(canonical_origin) else {
+        return false;
+    };
+    let Some((scheme, _)) = public.split_once("://") else {
+        return false;
+    };
+    // The panel config names an authority. Interpret its default port in the
+    // public origin's scheme when deciding whether both use the same host.
+    host.parse::<Authority>()
+        .ok()
+        .and_then(|host| canonical_origin(&format!("{scheme}://{host}")))
+        .is_some_and(|staff| staff == public)
 }
 
 fn layer(app: Router, config: PanelConfig) -> Router {
