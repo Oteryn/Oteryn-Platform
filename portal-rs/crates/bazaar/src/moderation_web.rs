@@ -59,6 +59,10 @@ pub fn status(error: Error) -> StatusCode {
     }
 }
 pub fn configured_router(pool: PgPool) -> Router {
+    configured_router_from(pool, |key| std::env::var(key).ok())
+}
+
+pub(super) fn configured_router_from(pool: PgPool, get: impl Fn(&str) -> Option<String>) -> Router {
     // Proposed Game producers are not shipped. No runtime adapter grants authority.
     router(
         pool,
@@ -66,9 +70,10 @@ pub fn configured_router(pool: PgPool) -> Router {
         PendingIntegration,
         PendingIntegration,
         Flags {
-            enabled: std::env::var("OTERYN_BAZAAR_MODERATION").as_deref() == Ok("true"),
-            public_profiles: std::env::var("OTERYN_BAZAAR_PROFILES").as_deref() == Ok("true"),
-            promotions: std::env::var("OTERYN_BAZAAR_PROMOTIONS").as_deref() == Ok("true"),
+            enabled: get("OTERYN_BAZAAR_MODERATION").as_deref() == Some("true"),
+            public_profiles: get("OTERYN_BAZAAR_PROFILES").as_deref() == Some("true"),
+            // Mount checkout only once real account, listing visibility and ledger adapters are wired.
+            promotions: false,
         },
     )
 }

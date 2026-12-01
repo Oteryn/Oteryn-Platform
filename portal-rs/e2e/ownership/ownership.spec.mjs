@@ -798,34 +798,32 @@ ownership('Atlas bestiary and Collection fail closed with only a verified roster
   await check(a.page, collection, {...options, status: 403});
 });
 
-ownership('Bazaar promotion form is scoped to the seller', async ({players: {a, b, lang}, operator, request}) => {
+ownership('Configured Bazaar promotion checkout stays unavailable after a fee revision', async ({players: {a, b, lang}, operator, request}) => {
   await view(operator, `/admin/${lang}/bazaar`);
+  const reason = `Disposable ownership promotion quote ${uuid7()}`;
   await submit(operator, 'form:has(input[value=fees])', {
-    promotion_price: '50', reason: 'Disposable ownership promotion quote',
+    promotion_price: '50', reason,
   });
-  expect(await query('SELECT id FROM bazaar_fee_revisions WHERE promotion_price=50')).not.toHaveLength(0);
+  const [fee] = await query('SELECT id FROM bazaar_fee_revisions WHERE promotion_price=50 AND reason=$1', [reason]);
+  expect(fee, 'staff fee revision persisted').toBeDefined();
   await enroll(a, lang);
   await view(a.page, `/${lang}/account/sudo`);
   await submit(a.page, 'main form', {current_password: a.password});
   const {id} = await listing(a, b, lang);
   const path = `/${lang}/account/bazaar/${id}/promote`;
-  const guest = await request.get(path, {maxRedirects: 0});
-  expect(guest.status()).toBe(303);
-  expect(guest.headers().location).toBe(`/${lang}/login`);
-  await view(a.page, path);
-  const form = await a.page.locator('main form').first().evaluate((node) => {
-    const {id, fee_revision, amount} = Object.fromEntries(new FormData(node));
-    return {id, fee_revision, amount};
-  });
-  expect(form.amount).toBe('50');
+  await expect(a.page.locator('main a[href$="/promote"], main form[action$="/promote"]')).toHaveCount(0);
+  expect((await request.get(path, {maxRedirects: 0})).status()).toBe(404);
+  const form = {id: uuid7(), fee_revision: fee.id, amount: '50'};
   const snapshot = () => query(`
     SELECT (SELECT jsonb_agg(p ORDER BY p.id) FROM bazaar_promotions p WHERE listing_id=$1) AS promotions,
            (SELECT jsonb_agg(e ORDER BY e.id) FROM wallet_entries e WHERE operation_id=$2) AS debits
   `, [id, form.id]);
-  const options = {status: 403, privateValues: [form.fee_revision, id, form.id], snapshot};
-  await check(b.page, path, options);
-  const token = await csrf(b.page, `/${lang}/shop/coins`);
-  await check(b.page, path, {...options, method: 'POST', token, form});
+  const options = {privateValues: [form.fee_revision, id, form.id], snapshot};
+  for (const {page} of [a, b]) {
+    await check(page, path, options);
+    const token = await csrf(page, `/${lang}/shop/coins`);
+    await check(page, path, {...options, method: 'POST', token, form});
+  }
 });
 
 ownership('MFA trusted-device removal requires the device owner', async ({players: {a, b, lang}}) => {

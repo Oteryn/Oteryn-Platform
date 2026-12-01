@@ -1,10 +1,19 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
+use axum::{
+    Extension, Router,
+    body::{Body, to_bytes},
+    http::{Request, StatusCode, header},
+    middleware,
+    routing::get,
+};
+use oteryn_web::session::{self, BrowserSession, PrivilegeChange, SessionLayer};
 use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use tower::ServiceExt;
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 struct Db {
     pool: PgPool,
@@ -403,21 +412,9 @@ async fn postgres_changed_hold_and_started_transfer_refuse_invalidation() -> Tes
     db.end().await;
     Ok(())
 }
-#[tokio::test]
-async fn postgres_promotion_router_binds_session_actor_and_path_listing() -> TestResult {
-    use axum::{
-        Extension, Router,
-        body::{Body, to_bytes},
-        extract::State,
-        http::{Request, StatusCode, header},
-        middleware,
-        routing::get,
-    };
-    use oteryn_web::session::{self, BrowserSession, PrivilegeChange, SessionLayer};
-    use tower::ServiceExt;
-
+async fn browser_actor(pool: &PgPool) -> TestResult<(Uuid, String, String)> {
     async fn login(
-        State(id): State<Uuid>,
+        axum::extract::State(id): axum::extract::State<Uuid>,
         Extension(session): Extension<BrowserSession>,
     ) -> String {
         session::rotate(&session, PrivilegeChange::Login(id))
@@ -426,34 +423,138 @@ async fn postgres_promotion_router_binds_session_actor_and_path_listing() -> Tes
         session.csrf_token().await.unwrap()
     }
 
-    async fn actor(pool: &PgPool) -> TestResult<(Uuid, String, String)> {
-        let id: Uuid = sqlx::query_scalar(
-            "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
-             VALUES($1,'unused','active',now(),'en') RETURNING id",
-        )
-        .bind(format!("{}@example.invalid", Uuid::now_v7()))
-        .fetch_one(pool)
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+         VALUES($1,'unused','active',now(),'en') RETURNING id",
+    )
+    .bind(format!("{}@example.invalid", Uuid::now_v7()))
+    .fetch_one(pool)
+    .await?;
+    let response = Router::new()
+        .route("/test-login", get(login))
+        .route_layer(middleware::from_fn_with_state(
+            SessionLayer::new(pool.clone()),
+            session::middleware,
+        ))
+        .with_state(id)
+        .oneshot(Request::get("/test-login").body(Body::empty())?)
         .await?;
-        let response = Router::new()
-            .route("/test-login", get(login))
-            .route_layer(middleware::from_fn_with_state(
-                SessionLayer::new(pool.clone()),
-                session::middleware,
-            ))
-            .with_state(id)
-            .oneshot(Request::get("/test-login").body(Body::empty())?)
-            .await?;
-        assert_eq!(response.status(), StatusCode::OK);
-        let cookie = response.headers()[header::SET_COOKIE]
-            .to_str()?
-            .split(';')
-            .next()
-            .unwrap()
-            .into();
-        let csrf = String::from_utf8(to_bytes(response.into_body(), 128).await?.to_vec())?;
-        Ok((id, cookie, csrf))
-    }
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .unwrap()
+        .into();
+    let csrf = String::from_utf8(to_bytes(response.into_body(), 128).await?.to_vec())?;
+    Ok((id, cookie, csrf))
+}
 
+#[tokio::test]
+async fn postgres_configured_promotion_checkout_is_unavailable_without_adapters() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Db::new().await? else {
+        return Ok(());
+    };
+    let (owner, owner_cookie, owner_csrf) = browser_actor(&db.pool).await?;
+    let (_, foreign_cookie, foreign_csrf) = browser_actor(&db.pool).await?;
+    let listing = db.listing(owner).await;
+    let previously_promoted = db.listing(owner).await;
+    db.staff(Uuid::now_v7(), fees()).await?;
+    let api = db.api(View::default(), Ledger::default());
+    let quote = api.promotion_quote(owner, listing).await?;
+    let old_operation = Uuid::now_v7();
+    api.promote(owner, previously_promoted, old_operation, quote)
+        .await?;
+    let operation = Uuid::now_v7();
+    let persisted = || async {
+        sqlx::query_as::<_, (Vec<Uuid>, Vec<Uuid>, Vec<Uuid>, i64)>(
+            "SELECT ARRAY(SELECT id FROM bazaar_fee_revisions ORDER BY id),
+                    ARRAY(SELECT id FROM bazaar_promotions ORDER BY id),
+                    ARRAY(SELECT id FROM test_promotion_debits ORDER BY id),
+                    (SELECT count(*) FROM wallet_entries WHERE operation_id IN ($1, $2))",
+        )
+        .bind(operation)
+        .bind(old_operation)
+        .fetch_one(&db.pool)
+        .await
+    };
+    let expected = (
+        vec![quote.revision],
+        vec![old_operation],
+        vec![old_operation],
+        0,
+    );
+    assert_eq!(persisted().await?, expected);
+
+    for (enabled, promotions) in [(false, false), (false, true), (true, false), (true, true)] {
+        let app = web::configured_router_from(db.pool.clone(), |key| match key {
+            "OTERYN_BAZAAR_MODERATION" => Some(enabled.to_string()),
+            "OTERYN_BAZAAR_PROMOTIONS" => Some(promotions.to_string()),
+            _ => None,
+        });
+        for lang in ["en", "pl"] {
+            let report = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/{lang}/account/bazaar/{listing}/report"))
+                        .header(header::COOKIE, &owner_cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            if enabled {
+                assert_eq!(report.status(), StatusCode::OK);
+                let html = String::from_utf8(to_bytes(report.into_body(), 8192).await?.to_vec())?;
+                assert!(html.contains(&format!("<html lang=\"{lang}\">")));
+                assert!(html.contains("name=\"category\""));
+                assert!(!html.contains("/promote"));
+            } else {
+                assert_eq!(report.status(), StatusCode::NOT_FOUND);
+            }
+
+            for (listing, id) in [(listing, operation), (previously_promoted, old_operation)] {
+                let path = format!("/{lang}/account/bazaar/{listing}/promote");
+                let post = |cookie: &str, csrf: &str| {
+                    Request::post(&path)
+                        .header(header::COOKIE, cookie)
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(format!(
+                            "_csrf={csrf}&id={id}&fee_revision={}&amount={}",
+                            quote.revision, quote.amount
+                        )))
+                };
+                for request in [
+                    Request::get(&path)
+                        .header(header::COOKIE, &owner_cookie)
+                        .body(Body::empty())?,
+                    post(&owner_cookie, &owner_csrf)?,
+                    post(&owner_cookie, &owner_csrf)?,
+                    Request::get(&path)
+                        .header(header::COOKIE, &foreign_cookie)
+                        .body(Body::empty())?,
+                    post(&foreign_cookie, &foreign_csrf)?,
+                    Request::get(&path).body(Body::empty())?,
+                    Request::post(&path).body(Body::from("malformed"))?,
+                ] {
+                    let method = request.method().clone();
+                    let response = app.clone().oneshot(request).await?;
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::NOT_FOUND,
+                        "{method} {path} with moderation={enabled}, promotions={promotions}"
+                    );
+                    assert!(to_bytes(response.into_body(), 8192).await?.is_empty());
+                }
+            }
+        }
+        assert_eq!(persisted().await?, expected);
+    }
+    db.end().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_promotion_router_binds_session_actor_and_path_listing() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Some(db) = Db::new().await? else {
         return Ok(());
@@ -483,8 +584,8 @@ async fn postgres_promotion_router_binds_session_actor_and_path_listing() -> Tes
     }
 
     db.staff(Uuid::now_v7(), fees()).await?;
-    let (owner, owner_cookie, owner_csrf) = actor(&db.pool).await?;
-    let (foreign, foreign_cookie, foreign_csrf) = actor(&db.pool).await?;
+    let (owner, owner_cookie, owner_csrf) = browser_actor(&db.pool).await?;
+    let (foreign, foreign_cookie, foreign_csrf) = browser_actor(&db.pool).await?;
     let other_listing = db.listing(foreign).await;
     let effect_counts = || async {
         sqlx::query_as::<_, (i64, i64)>(
@@ -501,6 +602,23 @@ async fn postgres_promotion_router_binds_session_actor_and_path_listing() -> Tes
             .promotion_quote(owner, listing)
             .await?;
         let path = format!("/{lang}/account/bazaar/{listing}/promote");
+        let form = app
+            .clone()
+            .oneshot(
+                Request::get(&path)
+                    .header(header::COOKIE, &owner_cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(form.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(form.into_body(), 8192).await?.to_vec())?;
+        assert!(html.contains(&format!("<html lang=\"{lang}\">")));
+        assert!(html.contains(&format!(
+            "name=\"fee_revision\" value=\"{}\"",
+            quote.revision
+        )));
+        assert!(html.contains(&format!("name=\"amount\" value=\"{}\"", quote.amount)));
+
         let id = Uuid::now_v7();
         let post = |cookie: &str, csrf: &str, path: &str| {
             Request::post(path)
@@ -513,6 +631,7 @@ async fn postgres_promotion_router_binds_session_actor_and_path_listing() -> Tes
         };
         let (promotions, debits) = effect_counts().await?;
         for request in [
+            post(&owner_cookie, "invalid-csrf", &path)?,
             post(&foreign_cookie, &foreign_csrf, &path)?,
             post(
                 &owner_cookie,
@@ -526,6 +645,15 @@ async fn postgres_promotion_router_binds_session_actor_and_path_listing() -> Tes
             );
             assert_eq!(effect_counts().await?, (promotions, debits));
         }
+        let bad_input = Request::post(&path)
+            .header(header::COOKIE, &owner_cookie)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!("_csrf={owner_csrf}&id={id}")))?;
+        assert_eq!(
+            app.clone().oneshot(bad_input).await?.status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(effect_counts().await?, (promotions, debits));
 
         let response = app
             .clone()

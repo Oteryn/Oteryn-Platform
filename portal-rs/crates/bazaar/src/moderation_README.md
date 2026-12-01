@@ -27,20 +27,22 @@ ledger using only the supplied transaction and promotion ID. Never commit the
 transaction or perform external I/O inside an adapter. Featuring binds the
 seller's displayed quote to an immutable fee revision; replay cannot debit twice.
 
-Configured public adapters use `PendingIntegration`, and the configured staff
-surface uses the panel's `PendingAuthentication`. Both deny authority. Tests
-inject deterministic adapters to exercise the complete service and staff HTTP
-paths. Replacing adapters requires integrating the owning dependencies, not
-trusting request headers or form-supplied actor identities.
+Configured public adapters use `PendingIntegration` and deny authority. The
+configured staff surface uses portal staff identity and requires
+`ManageMarketplace`. Tests inject deterministic adapters to exercise the
+complete service and staff HTTP paths. Replacement adapters must integrate the
+owning dependencies and use server-authorized actor identities.
 
 ## Flags and compensation
 
 `OTERYN_BAZAAR_MODERATION`, `OTERYN_BAZAAR_PROFILES` and
 `OTERYN_BAZAAR_PROMOTIONS` require the exact value `true`; all default off.
-The first gates local moderation/reporting. The others independently gate
-public profiles and paid featuring. Approval can be recorded while the Game
-runtime is disabled. The immutable moderation outbox contains Platform work
-requests and is never dispatched to Game as a wire command.
+The first gates local moderation/reporting. The profile flag gates public
+profiles. Paid featuring requires the promotion flag and working account,
+listing visibility and Wallet adapters. The configured portal returns 404 for
+both checkout methods until those adapters are wired. Approval can be recorded
+while the Game runtime is disabled. The immutable moderation outbox contains
+Platform work requests and is never dispatched to Game as a wire command.
 
 Suspension retains custody, reservations and proceeds. Database triggers fence
 trading writes, including offer acceptance and settlement. Staff suspension
