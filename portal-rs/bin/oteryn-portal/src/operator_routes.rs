@@ -1,13 +1,16 @@
 //! Composition boundary for the separate minigame publication routers.
 
-use axum::{Router, http::Extensions};
+use axum::Router;
+use axum::http::Extensions;
+use oteryn_admin::rbac::Permission;
+use oteryn_admin::web::configured_guard_from;
 use oteryn_admin::{
     audit::{self, AuditContext, Entry},
-    rbac::{CheckContext, Error as RbacError, MutationAuthorization, Permission},
-    web::configured_guard_from,
+    rbac::{CheckContext, Error as RbacError, MutationAuthorization},
 };
 use oteryn_minigames::puzzles::{self, Publication, PublicationAuthority, PublicationDirectories};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::PgPool;
+use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 type StaffRoutes = (Router, Permission);
@@ -70,6 +73,7 @@ impl PublicationAuthority for PuzzlePublisher {
 pub(crate) fn mount_configured(
     app: Router,
     pool: PgPool,
+    fixed_sets: Option<StaffRoutes>,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Router, Box<dyn std::error::Error>> {
     let enabled = |key| lookup(key).as_deref() == Some("true");
@@ -101,7 +105,7 @@ pub(crate) fn mount_configured(
             PUZZLE_PERMISSION,
         )
     });
-    mount(app, pool, puzzles, None, lookup)
+    mount(app, pool, puzzles, fixed_sets, lookup)
 }
 
 /// Each contribution supplies its staff-only routes and required permission.

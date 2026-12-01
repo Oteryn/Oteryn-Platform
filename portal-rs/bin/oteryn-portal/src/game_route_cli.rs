@@ -11,6 +11,8 @@
 //! computed, never taken from input; a higher `version` rotates the record;
 //! the same version with other route values, or a lower one, is a conflict.
 //! An identical legacy route can acquire its Registry key at the existing version.
+//! Optional `directory` metadata can also be updated in place. Omission preserves
+//! metadata and explicit null withdraws it.
 //!
 //! `--actor` is the operator's staff account: active and holding
 //! `game.world.admin`. A run that changes anything writes one `audit_log` row
@@ -23,7 +25,10 @@
 //! | 2 | bad input or a conflicting stored record |
 //! | 4 | the actor is not an active account holding `game.world.admin` |
 //! | 1 | configuration or database unavailable |
-use crate::seed::{Args, SeedError, bad, bounded, ensure_route, ensure_world, route_world_id};
+use crate::seed::{
+    Args, SeedError, bad, bounded, directory_metadata, ensure_route, ensure_world, route_world_id,
+    write_channel_directory,
+};
 use oteryn_admin::{
     audit::{self, AuditContext, Entry},
     rbac::Permission,
@@ -111,12 +116,24 @@ pub async fn execute(pool: &PgPool, actor: Uuid, input: &Value) -> Result<Value,
         "version",
         "nativeLoginEnabled",
         "channelKey",
+        "directory",
     ])?;
     let world = route_world_id(&args)?;
     let name = args.required("name")?;
-    bounded("name", name, 96)?;
     let region = args.text("region")?.unwrap_or("local");
     bounded("region", region, 96)?;
+    let channel = args
+        .uuid("channelId", true)?
+        .ok_or_else(|| bad("channelId is required"))?;
+    let directory = match args.value("directory") {
+        None => None,
+        Some(Value::Null) => Some((None, None, None)),
+        Some(input) => {
+            let args = Args::new(input)?;
+            args.only(&["name", "pvpType", "region"])?;
+            Some(directory_metadata(&args)?)
+        }
+    };
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
         .await?;
@@ -131,7 +148,42 @@ pub async fn execute(pool: &PgPool, actor: Uuid, input: &Value) -> Result<Value,
     }
     oteryn_gameauth::admission::lock_route_publication(&mut tx, world).await?;
     let world_changed = ensure_world(&mut tx, world, name, region).await?;
-    let (before, after) = ensure_route(&mut tx, &args, world).await?;
+    let (mut before, mut after) = ensure_route(&mut tx, &args, world).await?;
+    let (old_name, old_pvp_type, old_region): (Option<String>, Option<String>, Option<String>) =
+        sqlx::query_as(
+            "SELECT directory_name,directory_pvp_type,directory_region
+                        FROM game_channels WHERE world_id=$1 AND channel_id=$2",
+        )
+        .bind(world)
+        .bind(channel)
+        .fetch_one(&mut *tx)
+        .await?;
+    let old_directory = (
+        old_name.as_deref(),
+        old_pvp_type.as_deref(),
+        old_region.as_deref(),
+    );
+    if args.value("channelKey") == Some(&Value::Null) && !after["channelKey"].is_null() {
+        sqlx::query("UPDATE game_channels SET channel_key=NULL,updated_at=now() WHERE world_id=$1 AND channel_id=$2")
+            .bind(world).bind(channel).execute(&mut *tx).await?;
+        after["channelKey"] = Value::Null;
+    }
+    let new_directory = directory.unwrap_or(old_directory);
+    if old_directory != new_directory {
+        write_channel_directory(&mut tx, world, channel, new_directory).await?;
+    }
+    for (record, (name, pvp_type, region)) in
+        [(&mut before, old_directory), (&mut after, new_directory)]
+    {
+        if record.get("channelKey").is_none() {
+            record["channelKey"] = Value::Null;
+        }
+        record["directory"] = name.map_or(Value::Null, |name| {
+            json!({
+                "name": name, "pvpType": pvp_type, "region": region,
+            })
+        });
+    }
     if world_changed || before != after {
         let target = format!(
             "game_channels:{}/{}",

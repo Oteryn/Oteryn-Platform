@@ -857,6 +857,43 @@ async fn db_binary_refuses_restore_with_committed_store_generation_seven() {
         .await,
         1
     );
+    // The same committed receipt is harmless when the restore cut is later.
+    let surviving = std::str::from_utf8(notice)
+        .unwrap()
+        .replace(
+            r#""restored_generation":"3""#,
+            r#""restored_generation":"8""#,
+        )
+        .replace(
+            r#""new_recovery_generation":"4""#,
+            r#""new_recovery_generation":"9""#,
+        )
+        .replace(
+            "018f2a10-0000-7000-8000-000000000001",
+            &Uuid::now_v7().to_string(),
+        );
+    let (status, body) = call(
+        &app,
+        "restore.oteryn.internal",
+        restore::PATH,
+        surviving.as_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let observed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(observed["status"], "ACKNOWLEDGED");
+    assert_eq!(observed["reopened"], 0);
+    assert_eq!(
+        call(
+            &app,
+            STORE,
+            delivery::http::RECEIPT_PATH,
+            &canonical::encode(&receipt).unwrap()
+        )
+        .await
+        .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
     values.insert(
         "PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED".into(),
         "true".into(),
@@ -869,10 +906,61 @@ async fn db_binary_refuses_restore_with_committed_store_generation_seven() {
         )
         .replace(
             r#""new_recovery_generation":"4""#,
-            r#""new_recovery_generation":"8""#,
+            r#""new_recovery_generation":"10""#,
         );
+    // Seed a character receipt through the real history writer. Its replacement
+    // will settle before Store receives a replacement.
+    let command = Uuid::now_v7();
+    let account = Uuid::parse_str(ACCOUNT).unwrap();
+    sqlx::query("INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,binding_json,intent_json) VALUES ($1,uuidv7(),'mixed-restore','CreateCharacter',$2,'{}','{}')")
+        .bind(command).bind(account).execute(&db.pool).await.unwrap();
+    let character_receipt = |generation: u64| {
+        serde_json::json!({"recovery_generation":generation.to_string(),"outcome":"COMMITTED"})
+            .to_string()
+    };
+    sqlx::query("UPDATE character_commands SET receipt_json=$2,state='TERMINAL' WHERE id=$1")
+        .bind(command)
+        .bind(character_receipt(9))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    values.insert(
+        "PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY".into(),
+        "oteryn-game-eu1".into(),
+    );
+    values.insert(
+        CHARACTER_COMMAND_IDENTITIES.into(),
+        r#"{"commands.oteryn.internal":[]}"#.into(),
+    );
+    values.insert(
+        "PORTAL_CHARACTER_SERVICES_EXCHANGE_ENABLED".into(),
+        "true".into(),
+    );
     let app = db.app(&values).await;
-    for _ in 0..2 {
+    assert_eq!(
+        call(&app, STORE, PURCHASE, &request(&db.revision, None))
+            .await
+            .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    for outstanding in [2, 1] {
+        if outstanding == 1 {
+            sqlx::query(
+                "UPDATE character_commands SET receipt_json=$2,state='TERMINAL' WHERE id=$1",
+            )
+            .bind(command)
+            .bind(character_receipt(10))
+            .execute(&db.pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                db.count(
+                    "SELECT count(*) FROM character_restore_notices WHERE acknowledged_at IS NULL"
+                )
+                .await,
+                1
+            );
+        }
         let (status, body) = call(
             &app,
             "restore.oteryn.internal",
@@ -883,7 +971,8 @@ async fn db_binary_refuses_restore_with_committed_store_generation_seven() {
         assert_eq!(status, StatusCode::OK);
         let observed: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(observed["status"], "RECONCILING");
-        assert_eq!(observed["outstanding"], 1);
+        assert_eq!(observed["reopened"], 2);
+        assert_eq!(observed["outstanding"], outstanding);
     }
     let (status, _) = call(
         &app,
@@ -893,7 +982,7 @@ async fn db_binary_refuses_restore_with_committed_store_generation_seven() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
-    set(&mut receipt, "recovery_generation", text("8"));
+    set(&mut receipt, "recovery_generation", text("10"));
     let (status, _) = call(
         &app,
         STORE,
@@ -902,6 +991,11 @@ async fn db_binary_refuses_restore_with_committed_store_generation_seven() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        db.count("SELECT count(*) FROM character_restore_notices WHERE acknowledged_at IS NULL")
+            .await,
+        0
+    );
     let (status, body) = call(
         &app,
         "restore.oteryn.internal",
@@ -918,7 +1012,7 @@ async fn db_binary_refuses_restore_with_committed_store_generation_seven() {
             "SELECT count(*) FROM character_restore_notices WHERE acknowledged_at IS NOT NULL"
         )
         .await,
-        1
+        2
     );
     db.finish().await;
     eprintln!(

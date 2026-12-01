@@ -187,9 +187,9 @@ PostgreSQL 18.6 tests use mocked Stripe responses for matching, missing records 
 
 ### MONEY-23 Store delivery restore activation
 
-**Evidence.** The accepted Store wire calls for delivery routes to be available for restore-only reconciliation and refuses notices if Store work cannot be served. `portal-rs/crates/store/src/delivery.rs:27` requires `delivery_enabled` via purchase settings. `portal-rs/bin/oteryn-portal/src/game_routes.rs:392` only supplies the Store restore adapter when those settings enable delivery, so the restore flag alone does not open the four routes. `delivery.rs:270` also atomically refuses a restore of more than 128 affected operations, despite the wire requiring every affected intent to reopen and allowing a much larger backlog. `purchase.rs:125` limits v1 to testing/preproduction, consistent with v1 and a real-sale activation dependency. [Store wire §§7, 11](../../../docs/contracts/OTERYN_V2_STORE_WIRE_CONTRACT.md#L472)
+**Evidence.** Store delivery can run with purchases off behind its dedicated delivery flag and peer identity. Notices reopen the affected Store generation in bounded batches under the shared restore fence. Affected work with delivery off returns 503. Acknowledgement waits for replacement receipts. [Store wire §§7, 11](../../../docs/contracts/OTERYN_V2_STORE_WIRE_CONTRACT.md#L472)
 
-**Implementation.** Own restore-only transport composition and resumable full-generation reconciliation in `portal-rs/bin/oteryn-portal/src/game_routes.rs`, `portal-rs/crates/store/src/{delivery,delivery_http}.rs` and `portal-rs/crates/characters/src/restore/`. Maintain a single durable restore fence across batches, preserve all prior receipt bytes, and acknowledge only after all reopened receipts resolve. Coordinate the version that authorizes production cash-funded purchases and Game restore behavior. Test restore with purchases disabled and with more than 128 intents, receipt races and stale generations.
+**Implementation.** Qualify the restore-only exchange with Game using a backlog above 128 intents, a receipt race, and stale-generation refusal. Coordinate the contract version for production cash-funded purchases and Game restore behavior.
 
 ### MONEY-24 Store fulfilment drift monitoring
 

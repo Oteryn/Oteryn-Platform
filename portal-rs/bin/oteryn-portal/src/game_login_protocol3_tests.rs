@@ -425,3 +425,63 @@ async fn pg_protocol3_recovery_handles_bind_fence_and_revoke() -> TestResult {
 
 #[path = "game_login_recovery_tests.rs"]
 mod recovery;
+
+#[tokio::test]
+async fn pg_protocol3_uses_channel_key_from_route_publisher() -> TestResult {
+    let Some(db) = Database::open().await? else {
+        return Ok(());
+    };
+    let grants = db.grants().await?;
+    let account = db.account().await?;
+    db.publish(account).await?;
+    let app = db.protocol3_app(&grants, admission::Handles::Off)?;
+    let ticket = db.native_ticket(account).await?;
+    let attempt = Uuid::now_v7();
+    let login = login3(&ticket, attempt, None);
+    let (status, body) = admit(app.clone(), SERVICE, login.clone()).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        String::from_utf8(body)?,
+        refusal3(
+            "NATIVE_LOGIN_ROUTE_UNAVAILABLE",
+            "TEMPORARILY_UNAVAILABLE",
+            attempt,
+            &[],
+        )
+    );
+    assert!(!db.ticket_used(&ticket).await?);
+
+    let operator = db.account().await?;
+    let role = Uuid::now_v7();
+    sqlx::query("INSERT INTO roles(id,key,built_in) VALUES ($1,'route_test_operator',false)")
+        .bind(role)
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("INSERT INTO role_permissions(role_id,permission) VALUES ($1,'game.world.admin')")
+        .bind(role)
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES ($1,$2)")
+        .bind(operator)
+        .bind(role)
+        .execute(&db.pool)
+        .await?;
+    let published = crate::game_route_cli::execute(
+        &db.pool,
+        operator,
+        &serde_json::json!({
+            "worldId": WORLD, "name": "Oteryn", "channelId": CHANNEL,
+            "host": ROUTE_HOST, "port": 7172, "tlsServerName": ROUTE_HOST,
+            "version": 1, "channelKey": "antica",
+        }),
+    )
+    .await?;
+    assert_eq!(published["routeRevision"], grants.revision.as_str());
+    let (status, body) = admit(app, SERVICE, login).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        keys(&success3(&body, &login3(&ticket, attempt, None))?),
+        ["antica"]
+    );
+    db.close().await
+}
