@@ -413,7 +413,10 @@ async fn postgres_promotion_router_binds_session_actor_and_path_listing() -> Tes
         middleware,
         routing::get,
     };
-    use oteryn_web::session::{self, BrowserSession, PrivilegeChange, SessionLayer};
+    use oteryn_web::{
+        chrome,
+        session::{self, BrowserSession, PrivilegeChange, SessionLayer},
+    };
     use tower::ServiceExt;
 
     async fn login(
@@ -481,6 +484,13 @@ async fn postgres_promotion_router_binds_session_actor_and_path_listing() -> Tes
             format!("/{lang}/login")
         );
     }
+    let app = app.layer(middleware::from_fn_with_state(
+        chrome::Shell {
+            registry: Default::default(),
+            sessions: SessionLayer::new(db.pool.clone()),
+        },
+        chrome::middleware,
+    ));
 
     db.staff(Uuid::now_v7(), fees()).await?;
     let (owner, owner_cookie, owner_csrf) = actor(&db.pool).await?;
@@ -512,7 +522,39 @@ async fn postgres_promotion_router_binds_session_actor_and_path_listing() -> Tes
                 )))
         };
         let (promotions, debits) = effect_counts().await?;
+        for (path, cookie, expected) in [
+            (path.as_str(), owner_cookie.as_str(), StatusCode::OK),
+            (
+                path.as_str(),
+                foreign_cookie.as_str(),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                &format!("/{lang}/account/bazaar/invalid-id/promote"),
+                owner_cookie.as_str(),
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(path)
+                        .header(header::ACCEPT, "text/html")
+                        .header(header::COOKIE, cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), expected, "GET {path}");
+            let body = to_bytes(response.into_body(), 100_000).await?;
+            let html = std::str::from_utf8(&body)?;
+            assert_eq!(
+                html.contains("name=\"fee_revision\""),
+                expected == StatusCode::OK
+            );
+            assert_eq!(effect_counts().await?, (promotions, debits));
+        }
         for request in [
+            post(&owner_cookie, "invalid-csrf", &path)?,
             post(&foreign_cookie, &foreign_csrf, &path)?,
             post(
                 &owner_cookie,

@@ -128,6 +128,70 @@ mod configured_tests {
         }
         Ok(())
     }
+
+    #[tokio::test]
+    async fn browser_promotion_flag_through_shared_chrome() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+        let listing = Uuid::now_v7();
+        for promotions in [false, true] {
+            let app = oteryn_web::router_with_portal_entry_points(
+                oteryn_web::AppState { db: pool.clone() },
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../../static"),
+            )
+            .merge(router(
+                pool.clone(),
+                PendingIntegration,
+                PendingIntegration,
+                PendingIntegration,
+                Flags {
+                    enabled: true,
+                    public_profiles: false,
+                    promotions,
+                },
+            ))
+            .layer(middleware::from_fn_with_state(
+                oteryn_web::chrome::Shell {
+                    registry: Default::default(),
+                    sessions: SessionLayer::new(pool.clone()),
+                },
+                oteryn_web::chrome::middleware,
+            ));
+            for lang in ["en", "pl"] {
+                let promotion_path = format!("/{lang}/account/bazaar/{listing}/promote");
+                for (path, redirects) in [
+                    (promotion_path.as_str(), promotions),
+                    (&format!("/{lang}/account/bazaar/{listing}/report"), true),
+                ] {
+                    let response = app
+                        .clone()
+                        .oneshot(
+                            axum::http::Request::get(path)
+                                .header(header::ACCEPT, "text/html")
+                                .body(axum::body::Body::empty())?,
+                        )
+                        .await?;
+                    if redirects {
+                        assert_eq!(response.status(), StatusCode::SEE_OTHER, "{path}");
+                        assert_eq!(
+                            response.headers()[header::LOCATION],
+                            format!("/{lang}/login")
+                        );
+                    } else {
+                        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+                        assert!(!response.headers().contains_key(header::LOCATION));
+                        assert!(!response.headers().contains_key(header::SET_COOKIE));
+                        let body = axum::body::to_bytes(response.into_body(), 100_000).await?;
+                        let html = std::str::from_utf8(&body)?;
+                        assert!(!html.contains(&format!("/account/bazaar/{listing}/promote")));
+                        assert!(!html.contains("name=\"fee_revision\""));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 pub fn router<A: Accounts + 'static, V: PublicViews + 'static, L: PromotionLedger + 'static>(

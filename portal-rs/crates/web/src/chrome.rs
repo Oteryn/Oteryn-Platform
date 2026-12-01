@@ -2,7 +2,7 @@
 use crate::session::SessionLayer;
 use axum::{
     body::Body,
-    extract::{Request, State},
+    extract::{MatchedPath, Request, State},
     http::header,
     middleware::Next,
     response::Response,
@@ -88,8 +88,16 @@ pub async fn with_chrome(
         .strip_prefix("/pl/")
         .or_else(|| path.strip_prefix("/en/"))
         .unwrap_or(path.trim_start_matches('/'));
+    // A disabled promotion route falls through to the site's localized 404.
+    let unmounted_promotion = path_language.is_some()
+        && request.extensions().get::<MatchedPath>().is_none()
+        && matches!(
+            local.strip_prefix("account/bazaar/").and_then(|tail| tail.split_once('/')),
+            Some((listing, "promote")) if !listing.is_empty()
+        );
     if request.method() == axum::http::Method::GET
         && matches!(account, oteryn_ui::Account::Anonymous)
+        && !unmounted_promotion
         // The passkey page doubles as the anonymous passkey sign-in ceremony.
         && local != "account/passkeys"
         && (local == "account"
@@ -103,6 +111,9 @@ pub async fn with_chrome(
         return axum::response::Redirect::to(&format!("/{lang}/login")).into_response();
     }
     let mut chrome = shell.registry.chrome(lang, &path, account);
+    if unmounted_promotion {
+        chrome.alternate_url = format!("/{}/", chrome.alternate_lang);
+    }
     customize(&mut chrome);
     request.extensions_mut().insert(chrome.clone());
     let browser = accepts_html(&request);
