@@ -157,13 +157,17 @@ impl FactsSource for RecoveryFacts {
 }
 
 pub fn router(wizard: Wizard) -> Router {
+    router_with_credentials(wizard, crate::navigation::sudo_enabled())
+}
+
+fn router_with_credentials(wizard: Wizard, credentials_enabled: bool) -> Router {
     Router::new()
         .route("/{lang}/account/security/wizard", get(page))
-        .with_state(wizard)
+        .with_state((wizard, credentials_enabled))
 }
 
 async fn page(
-    State(wizard): State<Wizard>,
+    State((wizard, credentials_enabled)): State<(Wizard, bool)>,
     Path(lang): Path<String>,
     viewer: Option<Extension<Viewer>>,
     flags: Option<Extension<crate::recovery_key::FeatureFlags>>,
@@ -198,6 +202,7 @@ async fn page(
                 &assessment,
                 chrome.map(|value| value.0),
                 crate::recovery_key::Enabled::for_browser(flags.as_ref().map(|flags| &flags.0)).0,
+                credentials_enabled,
             ) {
                 Ok(html) => Html(html).into_response(),
                 Err(status) => status.into_response(),
@@ -233,6 +238,7 @@ fn render(
     assessment: &Assessment,
     chrome: Option<oteryn_ui::Chrome>,
     recovery_key_available: bool,
+    credentials_enabled: bool,
 ) -> Result<String, StatusCode> {
     let source = match lang {
         "pl" => include_str!("security_wizard_pl.ftl"),
@@ -290,7 +296,18 @@ fn render(
         .password_changed_at
         .map(|date| date.date().to_string())
         .unwrap_or(text("unknown")?);
-    html.push_str(&format!("</ul><p>{}: {date}</p><p>{}</p><p><a href=\"/{lang}/account/security\">{}</a></p></section>", text("password")?, text("password-help")?, text("manage")?));
+    html.push_str(&format!(
+        "</ul><p>{}: {date}</p><p>{}</p>",
+        text("password")?,
+        text("password-help")?
+    ));
+    if credentials_enabled {
+        html.push_str(&format!(
+            "<p><a href=\"/{lang}/account/security\">{}</a></p>",
+            text("manage")?
+        ));
+    }
+    html.push_str("</section>");
     use askama::Template;
     WizardPage {
         chrome: chrome.unwrap_or_else(|| {

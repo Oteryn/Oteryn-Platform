@@ -32,3 +32,6 @@ native-devices-disabled = Enrollment is disabled on this deployment.
 native-devices-restricted = Enrollment is unavailable on this deployment.
 native-devices-enabled = Platform enrollment is configured for qualification in testing or preproduction.
 native-devices-game = Game qualification and active session status.
+
+password-changed = Your password has been changed
+sign-in-unavailable = Password sign-in is currently unavailable. Try again later.

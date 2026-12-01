@@ -23,6 +23,34 @@ const FLASH: SessionKey<String> = SessionKey::new("identity.verification_flash")
 /// Pending referral code set by the community referral link (anonymous browsers).
 const REFERRAL: SessionKey<serde_json::Value> = SessionKey::new("referral.code");
 const CORRECTION_FEATURE: &str = "pending-signup-email-correction";
+
+/// Installed by the portal alongside its delivery admission check.
+#[derive(Clone, Copy, Debug)]
+pub struct DeliveryAvailable(pub bool);
+
+#[derive(Clone, Copy)]
+pub(crate) struct RecoveryActions {
+    delivery: bool,
+    correction: bool,
+}
+
+impl<S: Sync> axum::extract::FromRequestParts<S> for RecoveryActions {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let delivery = parts
+            .extensions
+            .get::<DeliveryAvailable>()
+            .is_none_or(|value| value.0);
+        Ok(Self {
+            delivery,
+            correction: delivery && correction_enabled(parts.extensions.get::<FeatureFlags>()),
+        })
+    }
+}
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/verify-email", get(verification).post(verification))
@@ -62,13 +90,45 @@ struct VerifyPage {
     language: Language,
     key: &'static str,
     authenticated: bool,
-    correction_enabled: bool,
+    recovery: RecoveryActions,
+    login_enabled: bool,
     native_query: String,
 }
 impl VerifyPage {
     fn text(&self, key: &str) -> String {
         self.language.text(key)
     }
+    fn status_text(&self) -> String {
+        if self.key == "verify-invalid" && !self.recovery.delivery {
+            return match self.language {
+                Language::En => "This link is invalid or has expired.",
+                Language::Pl => "Ten link jest nieprawidłowy lub wygasł.",
+            }
+            .into();
+        }
+        self.text(self.key)
+    }
+
+    fn delivery_unavailable(&self) -> &'static str {
+        match self.language {
+            Language::En => "Verification emails are currently unavailable. Try again later.",
+            Language::Pl => {
+                "Wysyłanie wiadomości weryfikacyjnych jest obecnie niedostępne. Spróbuj ponownie później."
+            }
+        }
+    }
+
+    fn login_unavailable(&self) -> &'static str {
+        match self.language {
+            Language::En => {
+                "Password sign-in is currently unavailable. Return to the game client and try signing in later."
+            }
+            Language::Pl => {
+                "Logowanie hasłem jest obecnie niedostępne. Wróć do klienta gry i spróbuj zalogować się później."
+            }
+        }
+    }
+
     fn correction_title(&self) -> &'static str {
         correction_title(self.language)
     }
@@ -78,6 +138,7 @@ pub(crate) async fn message(
     session: &BrowserSession,
     key: &'static str,
     status: StatusCode,
+    recovery: RecoveryActions,
 ) -> Response {
     render_message(
         language,
@@ -85,6 +146,7 @@ pub(crate) async fn message(
         status,
         session.account_id().await.is_some(),
         String::new(),
+        recovery,
     )
 }
 
@@ -94,13 +156,15 @@ fn render_message(
     status: StatusCode,
     authenticated: bool,
     native_query: String,
+    recovery: RecoveryActions,
 ) -> Response {
     let page = VerifyPage {
         lang: language.code(),
         language,
         key,
         authenticated,
-        correction_enabled: correction_enabled(),
+        recovery,
+        login_enabled: oteryn_identity::login::enabled(),
         native_query,
     };
     let mut response = crate::render(&page);
@@ -139,7 +203,7 @@ async fn verification(
     Extension(limiter): Extension<crate::ratelimit::RateLimiter>,
     (Extension(language), chrome): (Extension<Language>, Option<Extension<oteryn_ui::Chrome>>),
     Extension(session): Extension<BrowserSession>,
-    Extension(query): Extension<Token>,
+    (Extension(query), recovery): (Extension<Token>, RecoveryActions),
     peer: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     (method, headers): (axum::http::Method, axum::http::HeaderMap),
 ) -> Result<Response, StatusCode> {
@@ -199,6 +263,7 @@ async fn verification(
             &session,
             "verify-invalid",
             StatusCode::UNPROCESSABLE_ENTITY,
+            recovery,
         )
         .await);
     }
@@ -211,6 +276,7 @@ async fn verification(
             &session,
             "verify-invalid",
             StatusCode::UNPROCESSABLE_ENTITY,
+            recovery,
         )
         .await);
     };
@@ -228,6 +294,7 @@ async fn verification(
         StatusCode::OK,
         false,
         native_query,
+        recovery,
     ))
 }
 
@@ -417,20 +484,16 @@ async fn resend(
     Ok(Redirect::to(&format!("/{}/register/check-inbox", language.code())).into_response())
 }
 
-fn correction_enabled() -> bool {
+fn correction_enabled(flags: Option<&FeatureFlags>) -> bool {
     std::env::var("OTERYN_PENDING_SIGNUP_EMAIL_CORRECTION_ENABLED").as_deref() == Ok("true")
+        || flags.is_some_and(|flags| flags.contains(CORRECTION_FEATURE))
 }
 
 async fn gate_correction(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if correction_enabled()
-        || request
-            .extensions()
-            .get::<FeatureFlags>()
-            .is_some_and(|flags| flags.contains(CORRECTION_FEATURE))
-    {
+    if correction_enabled(request.extensions().get::<FeatureFlags>()) {
         next.run(request).await
     } else {
         StatusCode::NOT_FOUND.into_response()
@@ -657,7 +720,11 @@ fn r2_expired_anonymous_verification_offers_resend() -> Result<(), askama::Error
             language,
             key: "verify-invalid",
             authenticated: false,
-            correction_enabled: false,
+            recovery: RecoveryActions {
+                delivery: true,
+                correction: false,
+            },
+            login_enabled: true,
             native_query: String::new(),
         };
         let resend = format!("href=\"/{}/verify-email/resend\"", language.code());

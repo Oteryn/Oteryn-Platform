@@ -12,6 +12,7 @@ use oteryn_identity::{
     accounts::Accounts,
     credentials::{self, Credentials, Outcome, PasswordChange},
     export::{EXPORT_REAUTH_QUERY, ExportConfig},
+    login::{BrowserLogin, recovery_completion},
     native_devices::{self, Device, Revocation},
     navigation::SudoReturn,
 };
@@ -85,13 +86,13 @@ pub fn configured_router(pool: sqlx::PgPool, closure_intake: bool) -> Router {
             unsubscribe,
         }),
     };
-    router(service, closure_intake)
+    router(service, closure_intake, oteryn_identity::login::enabled())
 }
 
 #[derive(Clone, Copy)]
 struct ClosureIntake(bool);
 
-pub(crate) fn router(service: Credentials, closure_intake: bool) -> Router {
+pub(crate) fn router(service: Credentials, closure_intake: bool, login_enabled: bool) -> Router {
     let mut sessions = SessionLayer::new(service.pool.clone());
     sessions.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
         .ok()
@@ -121,6 +122,7 @@ pub(crate) fn router(service: Credentials, closure_intake: bool) -> Router {
     }
     let routes = routes
         .layer(Extension(ClosureIntake(closure_intake)))
+        .layer(Extension(BrowserLogin(login_enabled)))
         .route_layer(axum::middleware::from_fn_with_state(
             sessions,
             session::middleware,
@@ -184,11 +186,12 @@ async fn page(
     lang: Language,
     session: BrowserSession,
     change: bool,
+    login_enabled: bool,
     return_to: SudoReturn,
     before: Option<uuid::Uuid>,
 ) -> Result<Response, StatusCode> {
     if session.account_id().await.is_none() {
-        return Ok(redirect("/login"));
+        return signed_out(lang, login_enabled, false);
     }
     let breached = session
         .get(BREACHED)
@@ -256,10 +259,11 @@ async fn page(
     .into_response())
 }
 async fn show_password(
+    Extension(login): Extension<BrowserLogin>,
     Extension(lang): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
-    page(lang, session, true, SudoReturn::default(), None).await
+    page(lang, session, true, login.0, SudoReturn::default(), None).await
 }
 #[derive(serde::Deserialize)]
 struct SudoQuery {
@@ -279,6 +283,7 @@ impl SudoQuery {
 }
 
 async fn show_sudo(
+    Extension(login): Extension<BrowserLogin>,
     State(service): State<Credentials>,
     Extension(intake): Extension<ClosureIntake>,
     Extension(lang): Extension<Language>,
@@ -290,7 +295,7 @@ async fn show_sudo(
         let account = session.account_id().await.ok_or(StatusCode::NOT_FOUND)?;
         check_closure_sudo(&service.pool, return_to, intake, account).await?;
     }
-    page(lang, session, false, return_to, before).await
+    page(lang, session, false, login.0, return_to, before).await
 }
 
 async fn check_closure_sudo<'a>(
@@ -370,7 +375,7 @@ async fn check(
         .map_err(|e| Box::new(e.response(language, false)))
 }
 async fn change(
-    Extension(lang): Extension<Language>,
+    (Extension(login), Extension(lang)): (Extension<BrowserLogin>, Extension<Language>),
     State(service): State<Credentials>,
     Extension(session): Extension<BrowserSession>,
     Extension(limiter): Extension<RateLimiter>,
@@ -406,7 +411,7 @@ async fn change(
             session::rotate(&session, PrivilegeChange::Logout)
                 .await
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            Ok(redirect("/login"))
+            signed_out(lang, login.0, true)
         }
         Outcome::Refused | Outcome::Invalid => refuse(lang, &session, "password/change").await,
         Outcome::Breached => {
@@ -494,6 +499,21 @@ fn redirect(path: &str) -> Response {
     let mut response = Redirect::to(path).into_response();
     *response.status_mut() = StatusCode::FOUND;
     response
+}
+fn signed_out(lang: Language, login_enabled: bool, changed: bool) -> Result<Response, StatusCode> {
+    if login_enabled {
+        return Ok(redirect("/login"));
+    }
+    let message = text(lang, "sign-in-unavailable");
+    if !changed {
+        let mut response = StatusCode::SERVICE_UNAVAILABLE.into_response();
+        response
+            .extensions_mut()
+            .insert(oteryn_ui::RefusalMessage(message));
+        return Ok(response);
+    }
+    let title = text(lang, "password-changed");
+    recovery_completion(lang.code(), &title, &message)
 }
 async fn refuse(
     lang: Language,

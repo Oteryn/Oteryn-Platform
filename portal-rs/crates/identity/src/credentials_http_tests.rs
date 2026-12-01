@@ -94,6 +94,7 @@ async fn postgres_sudo_rotation_csrf_refusal_and_expiry() -> Result<(), Box<dyn 
             ..service.clone()
         },
         false,
+        true,
     );
     for prefix in ["", "/pl", "/en"] {
         let path = format!("{prefix}/account/security/native-devices");
@@ -118,7 +119,7 @@ async fn postgres_sudo_rotation_csrf_refusal_and_expiry() -> Result<(), Box<dyn 
     )
     .execute(&pool)
     .await?;
-    let app = router(service.clone(), false);
+    let app = router(service.clone(), false, true);
     let malformed = "/en/account/sudo?return_to=https%3A%2F%2Fexample.invalid";
     for method in ["GET", "POST"] {
         let response = app
@@ -254,7 +255,7 @@ async fn postgres_sudo_rotation_csrf_refusal_and_expiry() -> Result<(), Box<dyn 
         StatusCode::TOO_MANY_REQUESTS
     );
     service.revoker = Arc::new(TestRevoker);
-    let success = router(service, false);
+    let success = router(service, false, true);
     // A breached new password is refused with its own message and changes nothing.
     let response = success.clone().oneshot(request("POST","/en/password/change",&rotated,&next_csrf,"current_password=test+password&password=breached+password&password_confirmation=breached+password")?).await?;
     assert_eq!(response.status(), StatusCode::FOUND);
@@ -360,7 +361,7 @@ async fn audit02_sudo_uses_one_connection_and_preserves_retry_after()
                 .map_err(|e| e.to_string())?,
         ),
     };
-    let app = router(service, false);
+    let app = router(service, false, true);
     let cookie = format!("{}={raw}", session::COOKIE_NAME);
     let response = tokio::time::timeout(
         std::time::Duration::from_secs(3),
@@ -454,7 +455,7 @@ async fn audit02_sudo_succeeds_when_sixteen_requests_fill_pool()
                 .map_err(|e| e.to_string())?,
         ),
     };
-    let app = router(service, false);
+    let app = router(service, false, true);
     let password = oteryn_identity::password::hash("test password")?;
     let mut requests = Vec::new();
     for n in 1..=16 {
@@ -530,7 +531,7 @@ async fn audit3_sudo_trusted_proxy_shares_client_security_budget()
         .execute(&db.pool)
         .await?;
     sqlx::query("INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count) SELECT limiter_name,key_hash,window_start+interval '60 seconds',count FROM web_rate_limits ON CONFLICT DO NOTHING").execute(&db.pool).await?;
-    let app = router(service, false).layer(Extension(limiter));
+    let app = router(service, false, true).layer(Extension(limiter));
     for (method, path, body) in [
         ("POST", "/en/account/sudo", "current_password=wrong"),
         ("POST", "/en/password/change", "current_password=wrong"),
@@ -596,7 +597,7 @@ async fn closure_sudo_works_without_credentials_for_intake_and_pending_cancellat
             VALUES($1,$2,$3,'closure sudo',now()+interval '1 hour',now()+interval '1 day')")
             .bind(&hash).bind(id).bind(&csrf).execute(pool).await?;
         let cookie = format!("{}={raw}", session::COOKIE_NAME);
-        let app = router(service.clone(), intake);
+        let app = router(service.clone(), intake, true);
         if !intake {
             let response = app
                 .clone()
@@ -666,6 +667,128 @@ async fn closure_sudo_works_without_credentials_for_intake_and_pending_cancellat
         let confirmed: bool = sqlx::query_scalar("SELECT sudo_until>clock_timestamp() AND id_hash<>$2 FROM web_sessions WHERE account_id=$1")
             .bind(id).bind(&hash).fetch_one(pool).await?;
         assert!(confirmed);
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_credentials_destinations_follow_login_availability()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL required")?;
+    let pool = &db.pool;
+    cache_range(pool, "next password", false).await?;
+    let original = oteryn_identity::password::hash("test password")?;
+    let service = Credentials {
+        pool: pool.clone(),
+        enabled: true,
+        revoker: Arc::new(credentials::TransactionalRevoker),
+        notifications: Arc::new(
+            oteryn_identity::sessions::security_notifications(pool.clone())
+                .map_err(|error| error.to_string())?,
+        ),
+    };
+    for (index, (lang, changed, unavailable)) in [
+        (
+            "en",
+            "Your password has been changed",
+            "Password sign-in is currently unavailable",
+        ),
+        (
+            "pl",
+            "Twoje hasło zostało zmienione",
+            "Logowanie hasłem jest obecnie niedostępne",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let app = router(service.clone(), false, false);
+        let path = format!("/{lang}/password/change");
+        for path in [path.clone(), format!("/{lang}/account/sudo")] {
+            let response = app
+                .clone()
+                .oneshot(request("GET", &path, "", "", "")?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!response.headers().contains_key(header::LOCATION));
+            let html = String::from_utf8(
+                axum::body::to_bytes(response.into_body(), 200_000)
+                    .await?
+                    .to_vec(),
+            )?;
+            assert!(html.contains(unavailable));
+            assert!(!html.contains(&format!("href=\"/{lang}/login\"")));
+
+            let response = router(service.clone(), false, true)
+                .oneshot(request("GET", &path, "", "", "")?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::FOUND);
+            assert_eq!(response.headers()[header::LOCATION], "/login");
+        }
+        let id: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+             VALUES($1,$2,'active',$3,now()) RETURNING id",
+        )
+        .bind(format!("credentials-{lang}@example.test"))
+        .bind(&original)
+        .bind(lang)
+        .fetch_one(pool)
+        .await?;
+        let raw = format!("{:064x}", index + 1);
+        let hash = Sha256::digest(raw.as_bytes()).to_vec();
+        let csrf = "b".repeat(64);
+        sqlx::query(
+            "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+             VALUES($1,$2,$3,'test',now()+interval '1 hour',now()+interval '1 day')",
+        ).bind(&hash).bind(id).bind(&csrf).execute(pool).await?;
+        let cookie = format!("{}={raw}", session::COOKIE_NAME);
+        let valid = "current_password=test+password&password=next+password&password_confirmation=next+password";
+        let response = app
+            .clone()
+            .oneshot(request("POST", &path, &cookie, "wrong", valid)?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let stored: String = sqlx::query_scalar("SELECT password_hash FROM accounts WHERE id=$1")
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
+        assert_eq!(stored, original);
+
+        let response = app
+            .clone()
+            .oneshot(request("POST", &path, &cookie, &csrf, valid)?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key(header::LOCATION));
+        assert!(
+            response.headers()[header::SET_COOKIE]
+                .to_str()?
+                .contains("Max-Age=0")
+        );
+        let html = String::from_utf8(
+            axum::body::to_bytes(response.into_body(), 65536)
+                .await?
+                .to_vec(),
+        )?;
+        assert!(html.contains(changed));
+        assert!(html.contains(unavailable));
+        let stored: String = sqlx::query_scalar("SELECT password_hash FROM accounts WHERE id=$1")
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
+        assert!(oteryn_identity::password::verify("next password", &stored));
+        let sessions: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM web_sessions WHERE account_id=$1")
+                .bind(id)
+                .fetch_one(pool)
+                .await?;
+        assert_eq!(sessions, 0);
+        let replay = app
+            .oneshot(request("POST", &path, &cookie, &csrf, valid)?)
+            .await?;
+        assert_eq!(replay.status(), StatusCode::FORBIDDEN);
     }
     db.close().await
 }

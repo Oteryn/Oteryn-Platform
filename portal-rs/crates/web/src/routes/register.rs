@@ -428,8 +428,9 @@ async fn submit(
 async fn inbox(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
+    recovery: super::verify::RecoveryActions,
 ) -> Result<Response, StatusCode> {
-    Ok(super::verify::message(language, &session, "verify-inbox", StatusCode::OK).await)
+    Ok(super::verify::message(language, &session, "verify-inbox", StatusCode::OK, recovery).await)
 }
 
 fn allows_placeholder_editions() -> bool {

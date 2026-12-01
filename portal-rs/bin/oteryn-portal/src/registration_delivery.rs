@@ -13,6 +13,7 @@ struct Mailer {
     smtp: AsyncSmtpTransport<Tokio1Executor>,
     from: lettre::message::Mailbox,
     origin: String,
+    login_enabled: bool,
     invitation_key: Option<InvitationKey>,
 }
 impl std::fmt::Debug for Mailer {
@@ -52,6 +53,7 @@ pub fn register(registry: &mut Registry, pool: PgPool) -> Result<(), Box<dyn std
         smtp: transport,
         from,
         origin,
+        login_enabled: oteryn_identity::login::enabled(),
         invitation_key: if std::env::var("OTERYN_ADMIN_PANEL").as_deref() == Ok("true") {
             InvitationKey::configured()
         } else {
@@ -112,27 +114,39 @@ impl Mailer {
         {
             return Err("invalid account-exists locale".into());
         }
-        let (subject, body) = if locale == "pl" {
-            (
+        let (subject, notice, next_step) = match (locale.as_str(), self.login_enabled) {
+            ("pl", true) => (
                 "Konto już istnieje",
-                "Ten adres e-mail jest już powiązany z kontem. Jeśli to Ty próbujesz się zarejestrować, zaloguj się lub odzyskaj hasło.",
-            )
-        } else {
-            (
+                "Ten adres e-mail jest już powiązany z kontem.",
+                "Jeśli to Ty próbujesz się zarejestrować, zaloguj się.",
+            ),
+            ("pl", false) => (
+                "Konto już istnieje",
+                "Ten adres e-mail jest już powiązany z kontem.",
+                "Logowanie hasłem jest obecnie niedostępne. Jeśli to Ty próbujesz się zarejestrować, spróbuj zalogować się później.",
+            ),
+            (_, true) => (
                 "Account already exists",
-                "This email address already belongs to an account. If you tried to register, sign in or reset your password.",
-            )
+                "This email address already belongs to an account.",
+                "If you tried to register, sign in.",
+            ),
+            (_, false) => (
+                "Account already exists",
+                "This email address already belongs to an account.",
+                "Password sign-in is currently unavailable. If you tried to register, try signing in later.",
+            ),
         };
+        let mut body = format!("{notice} {next_step}");
+        if self.login_enabled {
+            body.push_str(&format!("\n\n{}/{locale}/login", self.origin));
+        }
         Message::builder()
             .from(self.from.clone())
             .to(email
                 .parse()
                 .map_err(|_| "invalid account-exists recipient")?)
             .subject(subject)
-            .singlepart(SinglePart::plain(format!(
-                "{body}\n\n{}/{locale}/login",
-                self.origin
-            )))
+            .singlepart(SinglePart::plain(body))
             .map(Some)
             .map_err(|_| "account-exists message unavailable".into())
     }
@@ -434,6 +448,7 @@ mod tests {
             smtp: AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("127.0.0.1").build(),
             from: "portal@example.test".parse()?,
             origin: "https://portal.example.test".into(),
+            login_enabled: true,
             invitation_key: None,
         };
         let raw = String::from_utf8(
@@ -526,6 +541,7 @@ mod account_exists_tests {
             smtp: AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("127.0.0.1").build(),
             from: "portal@example.test".parse()?,
             origin: "https://portal.example.test".into(),
+            login_enabled: true,
             invitation_key: None,
         };
         let mut registry = Registry::default();
@@ -562,6 +578,7 @@ mod account_exists_tests {
             smtp: AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("127.0.0.1").build(),
             from: "portal@example.test".parse()?,
             origin: "https://portal.example.test".into(),
+            login_enabled: true,
             invitation_key: None,
         };
         let payload = ExistingPayload {
@@ -610,7 +627,7 @@ pub fn ready() -> bool {
 }
 
 /// Apply the same startup decision used by navigation. Keep delivery-dependent
-/// writes outside browser body/session processing when their consumer is off.
+/// actions outside browser body/session processing when their consumer is off.
 pub fn admission(app: axum::Router, delivery: bool, signup: bool) -> axum::Router {
     app.layer(axum::middleware::from_fn(
         move |request: axum::extract::Request, next: axum::middleware::Next| async move {
@@ -620,18 +637,17 @@ pub fn admission(app: axum::Router, delivery: bool, signup: bool) -> axum::Route
             };
             let path = request.uri().path();
             let registration = matches!(path, "/register" | "/pl/register" | "/en/register");
-            if request.method() == Method::POST
-                && ((!signup && registration)
-                    || (!delivery
-                        && matches!(
-                            path,
-                            "/verify-email/resend"
-                                | "/pl/verify-email/resend"
-                                | "/en/verify-email/resend"
-                                | "/verify-email/correct"
-                                | "/pl/verify-email/correct"
-                                | "/en/verify-email/correct"
-                        )))
+            if (!signup && registration && request.method() == Method::POST)
+                || (!delivery
+                    && matches!(
+                        path,
+                        "/verify-email/resend"
+                            | "/pl/verify-email/resend"
+                            | "/en/verify-email/resend"
+                            | "/verify-email/correct"
+                            | "/pl/verify-email/correct"
+                            | "/en/verify-email/correct"
+                    ))
             {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -642,6 +658,9 @@ pub fn admission(app: axum::Router, delivery: bool, signup: bool) -> axum::Route
             next.run(request).await
         },
     ))
+    .layer(axum::Extension(oteryn_web::verify::DeliveryAvailable(
+        delivery,
+    )))
     .layer(axum::Extension(oteryn_web::register::SignupAvailable(
         signup,
     )))

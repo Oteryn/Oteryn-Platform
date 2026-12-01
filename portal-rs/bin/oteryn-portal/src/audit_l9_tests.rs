@@ -157,6 +157,9 @@ async fn fixture(name: &str, mode: &str) -> Result {
                 "oteryn:character-authority:primary",
             );
     }
+    if name == "production_registration_account_exists" {
+        command.env("OTERYN_ACCOUNT_LOGIN", "true");
+    }
     if name == "missing_mail_refuses_admission" {
         command.env("OTERYN_ACCOUNT_LOGIN", "true");
         command.env_remove("OTERYN_SMTP_HOST");
@@ -191,12 +194,32 @@ async fn fixture(name: &str, mode: &str) -> Result {
     let emails = messages.lock().map_err(|_| "capture lock")?;
     let count = emails.len();
     if name == "production_registration_account_exists" {
+        let link_expected = mode == "implicit";
         assert!(
             emails
                 .iter()
-                .any(|email| email.contains("existing@example.test")
-                    && email.contains("Account already exists"))
+                .any(|email| email.contains("Account already exists"))
         );
+        for (lang, recipient, unavailable) in [
+            (
+                "en",
+                "existing@example.test",
+                "Password sign-in is currently unavailable",
+            ),
+            ("pl", "istniejace@example.test", "Logowanie has"),
+        ] {
+            let email = emails
+                .iter()
+                .find(|email| email.contains(recipient))
+                .ok_or("missing account-exists email")?;
+            let email = email.replace("=\r\n", "");
+            assert_eq!(
+                email.contains(&format!("https://portal.example.test/{lang}/login")),
+                link_expected
+            );
+            assert_eq!(email.contains(unavailable), !link_expected);
+        }
+        assert_eq!(count, 2);
     }
     if name == "production_credentials_notification" {
         assert!(
@@ -223,7 +246,7 @@ async fn fixture(name: &str, mode: &str) -> Result {
         }
     }
 
-    if name.contains("registration") || name.contains("credentials") || name.contains("suspended") {
+    if name.contains("credentials") || name.contains("suspended") {
         assert_eq!(count, 1);
     }
     if name == "production_smtp_senders_both_tls_modes" {
@@ -671,47 +694,96 @@ async fn production_legal_signup_refusals() -> Result {
 
 #[tokio::test]
 async fn production_registration_account_exists() -> Result {
+    const SCHEMA: &str = "HV12_ACCOUNT_EXISTS_SCHEMA";
+    if let Ok(schema) = std::env::var(SCHEMA) {
+        let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .after_connect(move |conn, _| {
+                let schema = schema.clone();
+                Box::pin(async move {
+                    sqlx::query("SELECT set_config('search_path',$1 || ',pg_catalog',false)")
+                        .bind(schema)
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&url)
+            .await?;
+        drain(&pool).await?;
+        let restarted = crate::worker::configured(pool.clone()).await?;
+        assert_eq!(restarted.batch(&pool).await?, 0);
+        return Ok(());
+    }
     if std::env::var("L9_CHILD").is_err() {
-        return fixture("production_registration_account_exists", "starttls").await;
+        fixture("production_registration_account_exists", "starttls").await?;
+        return fixture("production_registration_account_exists", "implicit").await;
     }
     assert_eq!(std::env::var("OTERYN_ENV")?, "production");
     let start = Instant::now();
     let db = database().await?;
-    account(&db.pool, "existing@example.test").await?;
-    let browser = browser(&db.pool, None).await?;
     sqlx::query("UPDATE registration_abuse_policy SET enabled=true")
         .execute(&db.pool)
         .await?;
-    let app = app(db.pool.clone());
-    let body = registration_body(
-        &app,
-        &db.pool,
-        &browser,
-        "existing@example.test",
-        "192.0.2.1",
-    )
-    .await?;
-    let response = app
-        .oneshot(request(
-            "POST",
-            "/en/register",
-            &browser,
-            "10.0.0.1:1234",
-            "192.0.2.1",
-            &body,
-        )?)
-        .await?;
-    assert_eq!(response.status(), StatusCode::SEE_OTHER);
-    assert_eq!(
-        response.headers()[header::LOCATION],
-        "/en/register/check-inbox"
-    );
-    let count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM outbox WHERE kind='email.account_exists'")
-            .fetch_one(&db.pool)
+    let delivery = crate::registration_delivery::ready();
+    let signup = delivery && oteryn_identity::login::enabled();
+    assert!(signup);
+    let app = crate::registration_delivery::admission(app(db.pool.clone()), delivery, signup);
+    for (email, lang, source) in [
+        ("existing@example.test", "en", "192.0.2.1"),
+        ("istniejace@example.test", "pl", "192.0.2.2"),
+    ] {
+        let id = account(&db.pool, email).await?;
+        sqlx::query("UPDATE accounts SET locale=$1 WHERE id=$2")
+            .bind(lang)
+            .bind(id)
+            .execute(&db.pool)
             .await?;
-    assert_eq!(count, 1);
-    drain(&db.pool).await?;
+        let browser = browser(&db.pool, None).await?;
+        let body = registration_body(&app, &db.pool, &browser, email, source).await?;
+        let response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/en/register",
+                &browser,
+                "10.0.0.1:1234",
+                source,
+                &body,
+            )?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            "/en/register/check-inbox"
+        );
+    }
+    // Persist a previous claim and let a separate process reclaim it after its lease expires.
+    let claimed = oteryn_db::outbox::claim(&db.pool, 2, 30).await?;
+    assert_eq!(claimed.len(), 2);
+    assert!(claimed.iter().all(|job| job.kind == "email.account_exists"));
+    sqlx::query("UPDATE outbox SET leased_until=now()-interval '1 second' WHERE kind='email.account_exists'")
+        .execute(&db.pool).await?;
+    let schema: String = sqlx::query_scalar("SELECT current_schema()")
+        .fetch_one(&db.pool)
+        .await?;
+    let mode = std::env::var("OTERYN_SMTP_TLS_MODE")?;
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "audit_l9_tests::production_registration_account_exists",
+            "--nocapture",
+        ])
+        .env(SCHEMA, schema)
+        .env(
+            "OTERYN_ACCOUNT_LOGIN",
+            if mode == "implicit" { "true" } else { "false" },
+        )
+        .status()?;
+    assert!(status.success(), "worker dispatch failed");
+    let done: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox WHERE kind='email.account_exists' AND state='done' AND attempts=2")
+        .fetch_one(&db.pool).await?;
+    assert_eq!(done, 2);
     db.close().await?;
     eprintln!(
         "PG production_registration_account_exists {:.3}s",
@@ -719,6 +791,7 @@ async fn production_registration_account_exists() -> Result {
     );
     Ok(())
 }
+
 #[tokio::test]
 async fn production_credentials_notification() -> Result {
     if std::env::var("L9_CHILD").is_err() {
@@ -731,7 +804,10 @@ async fn production_credentials_notification() -> Result {
     // Complete, empty breach-cache range for "next password" (SHA-1 prefix E6AC2).
     sqlx::query("INSERT INTO registration_password_ranges(prefix,suffixes,expires_at,complete,complete_xact) VALUES('E6AC2',ARRAY[]::text[],now()+interval '1 hour',true,pg_current_xact_id()) ON CONFLICT(prefix) DO NOTHING").execute(&db.pool).await?;
     let response=app(db.pool.clone()).oneshot(request("POST","/en/password/change",&browser,"10.0.0.1:1234","192.0.2.1","current_password=old+password&password=next+password&password_confirmation=next+password")?).await?;
-    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!response.headers().contains_key(header::LOCATION));
+    let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+    assert!(html.contains("Your password has been changed"));
     let count: i64 =
         sqlx::query_scalar("SELECT count(*) FROM email_outbox WHERE category='security'")
             .fetch_one(&db.pool)
@@ -1249,4 +1325,345 @@ async fn browser_account_source_budgets_separate_proxy_clients() -> Result {
         start.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn passkey_mutations_return_to_a_mounted_sign_in() -> Result {
+    use webauthn_authenticator_rs::{WebauthnAuthenticator, softpasskey::SoftPasskey};
+    const CASE: &str = "HV12_PASSKEYS_CASE";
+    let Ok(case) = std::env::var(CASE) else {
+        for (case, passkeys, login) in [
+            ("off", "false", "false"),
+            ("passkeys-only", "true", "false"),
+            ("password-login", "true", "true"),
+        ] {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "audit_l9_tests::passkey_mutations_return_to_a_mounted_sign_in",
+                    "--nocapture",
+                ])
+                .env(CASE, case)
+                .env("OTERYN_ACCOUNT_PASSKEYS", passkeys)
+                .env("OTERYN_ACCOUNT_LOGIN", login)
+                .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test")
+                .env("OTERYN_WEBAUTHN_RP_ID", "portal.example.test")
+                .status()?;
+            assert!(status.success(), "{case}");
+        }
+        return Ok(());
+    };
+    let db = empty_database().await?;
+    let app = crate::passkeys_http::configured_router(db.pool.clone())?
+        .merge(crate::login_http::configured_router(db.pool.clone()));
+    for (lang, source) in [("en", "192.0.2.21:1234"), ("pl", "192.0.2.22:1234")] {
+        let base = format!("/{lang}/account/passkeys");
+        let login = format!("/{lang}/login");
+        let send = |method, path: &str, session: &(String, String), body: &str| {
+            request(method, path, session, source, "192.0.2.22", body)
+        };
+        if case == "off" {
+            let guest = browser(&db.pool, None).await?;
+            assert_eq!(
+                app.clone()
+                    .oneshot(send("GET", &base, &guest, "")?)
+                    .await?
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                app.clone()
+                    .oneshot(send("POST", &format!("{base}/register/start"), &guest, "")?)
+                    .await?
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+            continue;
+        }
+        let id = account(&db.pool, &format!("passkeys-{lang}@example.test")).await?;
+        let session = browser(&db.pool, Some(id)).await?;
+        let start = format!("{base}/register/start");
+        let json_request = |path: &str, body: serde_json::Value| -> Result<Request<Body>> {
+            let mut request = send("POST", path, &session, &body.to_string())?;
+            request
+                .headers_mut()
+                .insert(header::CONTENT_TYPE, "application/json".parse()?);
+            Ok(request)
+        };
+        let response = app
+            .clone()
+            .oneshot(json_request(
+                &start,
+                serde_json::json!({"password":"wrong"}),
+            )?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = app
+            .clone()
+            .oneshot(json_request(
+                &start,
+                serde_json::json!({"password":"old password"}),
+            )?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 65536).await?)?;
+        let mut options = value["options"].clone();
+        // The software authenticator can sign proofs but cannot create a resident key.
+        options["publicKey"]["authenticatorSelection"]["residentKey"] = "discouraged".into();
+        options["publicKey"]["authenticatorSelection"]["requireResidentKey"] = false.into();
+        let registration = SoftPasskey::new(true).do_registration(
+            "https://portal.example.test".parse()?,
+            serde_json::from_value(options)?,
+        )?;
+        let completion = serde_json::json!({"token": value["token"], "credential": registration});
+        let finish = format!("{base}/register/finish");
+        let response = app
+            .clone()
+            .oneshot(json_request(&finish, completion.clone())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 65536).await?)?;
+        let expected = if case == "passkeys-only" {
+            &base
+        } else {
+            &login
+        };
+        assert_eq!(value["location"].as_str(), Some(expected.as_str()));
+        let replay = app
+            .clone()
+            .oneshot(json_request(&finish, completion)?)
+            .await?;
+        assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+
+        let passkey: uuid::Uuid =
+            sqlx::query_scalar("SELECT id FROM account_passkeys WHERE account_id=$1")
+                .bind(id)
+                .fetch_one(&db.pool)
+                .await?;
+        let session = browser(&db.pool, Some(id)).await?;
+        let page = app
+            .clone()
+            .oneshot(send("GET", &base, &session, "")?)
+            .await?;
+        let html = String::from_utf8(to_bytes(page.into_body(), 65536).await?.to_vec())?;
+        let removal = format!("{base}/{passkey}/remove");
+        assert!(html.contains(&removal));
+        let outsider = account(&db.pool, &format!("outsider-{lang}@example.test")).await?;
+        let other = browser(&db.pool, Some(outsider)).await?;
+        let form = |csrf: &str| format!("_csrf={csrf}&password=old+password");
+        let response = app
+            .clone()
+            .oneshot(send("POST", &removal, &other, &form(&other.1))?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = app
+            .clone()
+            .oneshot(send("POST", &removal, &session, &form(&session.1))?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()[header::LOCATION], expected.as_str());
+        let (keys, sessions): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM account_passkeys WHERE account_id=$1),
+                    (SELECT count(*) FROM web_sessions WHERE account_id=$1)",
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!((keys, sessions), (0, 0));
+        let guest = browser(&db.pool, None).await?;
+        let destination = app
+            .clone()
+            .oneshot(send("GET", expected, &guest, "")?)
+            .await?;
+        assert_eq!(destination.status(), StatusCode::OK);
+        if case == "passkeys-only" {
+            let html = String::from_utf8(to_bytes(destination.into_body(), 65536).await?.to_vec())?;
+            assert!(html.contains("data-passkey=\"authenticate\""));
+            assert_eq!(
+                app.clone()
+                    .oneshot(send("GET", &login, &guest, "")?)
+                    .await?
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn verification_results_follow_login_and_delivery_availability() -> Result {
+    const CASE: &str = "HV12_VERIFICATION_CASE";
+    let Ok(case) = std::env::var(CASE) else {
+        for login in ["true", "false"] {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "audit_l9_tests::verification_results_follow_login_and_delivery_availability",
+                    "--nocapture",
+                ])
+                .env(CASE, login)
+                .env("OTERYN_ACCOUNT_LOGIN", login)
+                .env("OTERYN_PENDING_SIGNUP_EMAIL_CORRECTION_ENABLED", "false")
+                .status()?;
+            assert!(status.success(), "login={login}");
+        }
+        return Ok(());
+    };
+    let login = case == "true";
+    let db = empty_database().await?;
+    let configured = |delivery, correction| {
+        use oteryn_identity::consents::FeatureFlags;
+        let mut flags = FeatureFlags::new();
+        if correction {
+            flags.insert("pending-signup-email-correction".into());
+        }
+        let routes = oteryn_web::router(
+            oteryn_web::AppState {
+                db: db.pool.clone(),
+            },
+            "static",
+        )
+        .merge(crate::login_http::configured_router(db.pool.clone()))
+        .layer(axum::Extension(flags));
+        crate::registration_delivery::admission(routes, delivery, delivery && login)
+    };
+    for (lang, peer, offline, sign_in_paused) in [
+        (
+            "en",
+            "192.0.2.41:1234",
+            "Verification emails are currently unavailable",
+            "Password sign-in is currently unavailable",
+        ),
+        (
+            "pl",
+            "192.0.2.42:1234",
+            "Wysyłanie wiadomości weryfikacyjnych jest obecnie niedostępne",
+            "Logowanie hasłem jest obecnie niedostępne",
+        ),
+    ] {
+        let pending = browser(&db.pool, None).await?;
+        let email = format!("native-signup-{lang}@example.test");
+        let id: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,locale,status) VALUES($1,'unused',$2,'pending_verification') RETURNING id",
+        ).bind(&email).bind(lang).fetch_one(&db.pool).await?;
+        let raw = pending.0.split_once('=').ok_or("cookie value")?.1;
+        let token = uuid::Uuid::now_v7().simple().to_string().repeat(2);
+        let target = "/oauth/authorize?response_type=code&state=signup";
+        sqlx::query("UPDATE web_sessions SET data=jsonb_build_object('native_signups',jsonb_build_array(jsonb_build_object('account',$2::uuid,'target',$3::text))) WHERE id_hash=$1")
+            .bind(Sha256::digest(raw.as_bytes()).to_vec()).bind(id).bind(target).execute(&db.pool).await?;
+        sqlx::query("INSERT INTO account_email_tokens(account_id,token_hash,purpose,expires_at) VALUES($1,$2,'verify_email',now()+interval '1 hour')")
+            .bind(id).bind(oteryn_identity::verify::token_hash(&token)).execute(&db.pool).await?;
+        let send = |method, path: &str, session: &(String, String), body: &str| {
+            request(method, path, session, peer, "192.0.2.41", body)
+        };
+        let verification = format!("/{lang}/verify-email");
+        let resend = format!("{verification}/resend");
+        let correct = format!("{verification}/correct");
+        let app = configured(false, true);
+        let verify = format!("{verification}?token={token}");
+        let invalid = app
+            .clone()
+            .oneshot(send(
+                "POST",
+                &verify,
+                &(pending.0.clone(), "wrong".into()),
+                "",
+            )?)
+            .await?;
+        assert_eq!(invalid.status(), StatusCode::FORBIDDEN);
+        let response = app
+            .clone()
+            .oneshot(send("POST", &verify, &pending, "")?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let next = response.headers()[header::SET_COOKIE]
+            .to_str()?
+            .split(';')
+            .next()
+            .ok_or("verification cookie")?
+            .to_owned();
+        let raw = next.split_once('=').ok_or("verification cookie value")?.1;
+        let native: String = sqlx::query_scalar(
+            "SELECT data->>'native_oauth_return' FROM web_sessions WHERE id_hash=$1",
+        )
+        .bind(Sha256::digest(raw.as_bytes()).to_vec())
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(native, target);
+        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        let continuation = format!("/{lang}/login?native_login=");
+        assert_eq!(html.contains(&continuation), login);
+        assert_eq!(html.contains(sign_in_paused), !login);
+        if login {
+            let href = html
+                .split_once(&format!("href=\"{continuation}"))
+                .and_then(|(_, rest)| rest.split_once('"'))
+                .ok_or("native login href")?
+                .0;
+            let response = app
+                .clone()
+                .oneshot(send(
+                    "GET",
+                    &format!("{continuation}{href}"),
+                    &(next.to_owned(), String::new()),
+                    "",
+                )?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let state: (bool, bool) = sqlx::query_as(
+            "SELECT a.status='active' AND a.email_verified_at IS NOT NULL,t.used_at IS NOT NULL
+             FROM accounts a JOIN account_email_tokens t ON t.account_id=a.id WHERE a.id=$1",
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(state, (true, true));
+
+        // Reuse the consumed link after rebuilding the router with each delivery configuration.
+        for (delivery, correction) in [(false, true), (true, false), (true, true)] {
+            let app = configured(delivery, correction);
+            let guest = browser(&db.pool, None).await?;
+            for (path, status) in [
+                (verify.clone(), StatusCode::UNPROCESSABLE_ENTITY),
+                (format!("/{lang}/register/check-inbox"), StatusCode::OK),
+            ] {
+                let response = app.clone().oneshot(send("GET", &path, &guest, "")?).await?;
+                assert_eq!(response.status(), status);
+                let html =
+                    String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+                assert_eq!(html.contains(offline), !delivery);
+                assert_eq!(html.contains(&format!("href=\"{resend}\"")), delivery);
+                assert_eq!(
+                    html.contains(&format!("href=\"{correct}\"")),
+                    delivery && correction
+                );
+            }
+            for (path, enabled) in [(&resend, true), (&correct, correction)] {
+                let response = app.clone().oneshot(send("GET", path, &guest, "")?).await?;
+                assert_eq!(
+                    response.status(),
+                    match (delivery, enabled) {
+                        (false, _) => StatusCode::SERVICE_UNAVAILABLE,
+                        (true, false) => StatusCode::NOT_FOUND,
+                        (true, true) => StatusCode::OK,
+                    }
+                );
+                if !delivery {
+                    let response = app.clone().oneshot(send("POST", path, &guest, "")?).await?;
+                    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                }
+            }
+        }
+        let queued: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM outbox WHERE kind IN ('email.verify','email.account_exists')",
+        )
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(queued, 0);
+    }
+    db.close().await
 }

@@ -1,8 +1,14 @@
 {% extends "account/register_base.html" %}
 {% block title %}{{ self.text("verify-title") }}{% endblock %}
-{% block content %}<h1>{{ self.text("verify-title") }}</h1><p role="status">{{ self.text(key) }}</p>
-{% if !native_query.is_empty() %}<a href="/{{ lang }}/login{{ native_query }}">{{ self.text("verify-login") }}</a>{% endif %}
+{% block content %}<h1>{{ self.text("verify-title") }}</h1>
+<p role="status">{{ self.status_text() }}</p>
+{% if !native_query.is_empty() %}
+{% if login_enabled %}<a href="/{{ lang }}/login{{ native_query }}">{{ self.text("verify-login") }}</a>
+{% else %}<p>{{ self.login_unavailable() }}</p>{% endif %}
+{% endif %}
 {% if key != "verify-success" %}
+{% if recovery.delivery %}
 <a href="/{{ lang }}/verify-email/resend">{{ self.text("verify-resend") }}</a>
-{% if correction_enabled && !authenticated %}<a href="/{{ lang }}/verify-email/correct">{{ self.correction_title() }}</a>{% endif %}
+{% if recovery.correction && !authenticated %}<a href="/{{ lang }}/verify-email/correct">{{ self.correction_title() }}</a>{% endif %}
+{% else %}<p>{{ self.delivery_unavailable() }}</p>{% endif %}
 {% endif %}{% endblock %}

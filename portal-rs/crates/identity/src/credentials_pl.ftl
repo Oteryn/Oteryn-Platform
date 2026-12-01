@@ -32,3 +32,6 @@ native-devices-disabled = Rejestracja w tym wdrożeniu jest wyłączona.
 native-devices-restricted = Rejestracja w tym wdrożeniu jest niedostępna.
 native-devices-enabled = Rejestracja po stronie platformy jest skonfigurowana do weryfikacji w środowisku testowym lub przedprodukcyjnym.
 native-devices-game = Weryfikacja integracji z grą i stan aktywnych sesji.
+
+password-changed = Twoje hasło zostało zmienione
+sign-in-unavailable = Logowanie hasłem jest obecnie niedostępne. Spróbuj ponownie później.
