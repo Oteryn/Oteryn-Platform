@@ -70,3 +70,42 @@ pub fn register(registry: &mut Registry) {
         false,
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn g9_links_follow_feature_flags_in_both_locales() {
+        let mut registry = Registry::default();
+        registry.account = true;
+        register(&mut registry);
+        for lang in ["en", "pl"] {
+            let chrome = registry.chrome(
+                lang,
+                &format!("/{lang}/account"),
+                oteryn_ui::Account::SignedIn {
+                    csrf: String::new(),
+                    passkeys_eligible: false,
+                },
+            );
+            for (flag, section, path) in [
+                ("OTERYN_PLAYERDATA_HUNTS_READ", "hunts", "account/hunts"),
+                (
+                    "OTERYN_JOURNAL_REPORTS_ENABLED",
+                    "reports",
+                    "account/journal/reports",
+                ),
+            ] {
+                let enabled = std::env::var(flag).as_deref() == Ok("true");
+                let url = format!("/{lang}/{path}");
+                assert_eq!(chrome.link(section).is_some(), enabled);
+                assert_eq!(
+                    chrome.player_navigation.iter().any(|link| link.url == url),
+                    enabled
+                );
+            }
+            assert!(chrome.link("weekly-notes").is_some());
+        }
+    }
+}

@@ -3,6 +3,7 @@ use crate::store::{self, http::Clock};
 use oteryn_internal_api::playerdata::Scope;
 use serde_json::json;
 use sqlx::{PgPool, postgres::PgPoolOptions};
+use std::time::Duration;
 use uuid::Uuid;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -165,7 +166,43 @@ async fn exercise(db: &PgPool) -> TestResult {
         "PORTAL_PLAYERDATA_JOURNAL_FAMILIES" => Some("pvp,game_login".into()),
         _ => None,
     });
-    let export = serde_json::to_value(assemble_with(db, owner, &settings).await?)?;
+    let mut disposition = db.begin().await?;
+    let blocker: i32 = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM character_restore_locks WHERE id=1 FOR UPDATE",
+    )
+    .fetch_one(&mut *disposition)
+    .await?;
+    let (export, issuance_free) = tokio::join!(assemble_with(db, owner, &settings), async {
+        // Once the export is waiting for restore, disposition must still be
+        // able to take issuance before letting the export read the prefix.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                     WHERE wait_event_type='Lock' AND $1=ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(blocker)
+                .fetch_one(db)
+                .await?;
+                if waiting {
+                    return Ok::<_, sqlx::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        let issuance_free: bool =
+            sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(22005160000)")
+                .fetch_one(&mut *disposition)
+                .await?;
+        disposition.commit().await?;
+        Ok::<_, Box<dyn std::error::Error>>(issuance_free)
+    });
+    assert!(
+        issuance_free?,
+        "journal export held issuance while waiting for restore"
+    );
+    let export = serde_json::to_value(export?)?;
     assert_eq!(export["g9"]["hunts"]["availability"], "gap");
     let hunts = export["g9"]["hunts"]["records"]
         .as_array()
