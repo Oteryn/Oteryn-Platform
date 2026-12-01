@@ -177,7 +177,10 @@ test('sanction action aliases require the owner and persist acknowledgment and a
     );
     expect((await page.goto(detail)).status()).toBe(200);
     const fields = action => page.locator(`main form:has(input[name=action][value=${action}])`)
-      .evaluate(form => Object.fromEntries(new FormData(form)));
+      .evaluate(form => {
+        const data = new FormData(form);
+        return {_csrf: data.get('_csrf'), version: data.get('version')};
+      });
     const post = (screen, suffix, form) => screen.request.post(`${detail}/${suffix}`, {
       form, headers: {origin: new URL(screen.url()).origin}, maxRedirects: 0,
     });

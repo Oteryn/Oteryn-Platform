@@ -14,8 +14,9 @@ function walk(suites) {
    const result=test.results.at(-1);
    const executed={case:spec.title,spec:spec.file,project:test.projectName,expected:test.expectedStatus,status:result?.status||'not-run',attempts:test.results.length,durationMs:test.results.reduce((n,r)=>n+r.duration,0)};
    cases.push(executed);
-   const attachment=result?.attachments?.find(item=>item.name==='journey-route-responses');
-   if (attachment?.body) routeResponses.set(executed, JSON.parse(Buffer.from(attachment.body,'base64').toString()));
+   const attachments=result?.attachments?.filter(item=>item.name==='journey-route-responses' && item.body);
+   if (attachments?.length) routeResponses.set(executed, attachments.flatMap(item=>
+    JSON.parse(Buffer.from(item.body,'base64').toString())));
   }
   walk(suite.suites ?? []);
  }

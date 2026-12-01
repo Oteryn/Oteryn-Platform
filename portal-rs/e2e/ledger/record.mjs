@@ -166,7 +166,7 @@ async function attribute(hit, headers, fixture) {
   try {
     hit.row.actor = await sessionActor(token, fixture);
   } catch {
-    hit.attempt.errors.add('session actor lookup');
+    hit.lookupFailed = true;
   }
 }
 
@@ -220,11 +220,16 @@ export async function flushRecorder(info) {
   const attempt = attempts.get(info);
   if (!attempt) return;
   await Promise.all(attempt.pages);
-  await Promise.all(attempt.hits.flatMap(hit => [hit.actor, hit.form]));
-  for (const hit of attempt.hits) {
-    if (hit.row.status !== null && hit.missingHeaders) attempt.errors.add('request header capture');
+  // A request with no response contributes no evidence. Chromium can leave its
+  // header promise pending while a beforeAll hook's browser context stays open.
+  const hits = [...attempt.hits];
+  const received = new Set(hits.filter(hit => hit.row.status !== null));
+  await Promise.all([...received].flatMap(hit => [hit.actor, hit.form]));
+  for (const hit of received) {
+    if (hit.missingHeaders) attempt.errors.add('request header capture');
+    if (hit.lookupFailed) attempt.errors.add('session actor lookup');
   }
-  const lines = attempt.hits.map(hit => hit.row);
+  const lines = hits.map(hit => received.has(hit) ? hit.row : {...hit.row, status: null, form_action: null});
   if (attempt.errors.size) lines.push({ recorder_errors: [...attempt.errors].sort() });
   mkdirSync(directory, { recursive: true });
   const capture = info.config.metadata.ledger;
@@ -236,12 +241,12 @@ export async function flushRecorder(info) {
     .map(row => row.route));
   if (expected.size) {
     const responses = new Map();
-    for (const {row, redirect} of attempt.hits) {
-      if (!expected.has(row.route_pattern) || row.status === null) continue;
+    for (const {row, redirect} of received) {
+      if (!expected.has(row.route_pattern)) continue;
       const response = [row.route_pattern, row.method, row.status, redirect ?? null];
       responses.set(JSON.stringify(response), response);
     }
-    await info.attach('journey-route-responses', {
+    if (responses.size) await info.attach('journey-route-responses', {
       body: JSON.stringify([...responses.values()]),
       contentType: 'application/json',
     });
