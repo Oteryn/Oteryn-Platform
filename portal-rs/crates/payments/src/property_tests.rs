@@ -36,7 +36,7 @@ const CATALOG: &[u8] = br#"{"contract_version":1,"offers":[{"offer_key":"item","
 const SECRET: &str = "local-payment-property-signing-key-123456789";
 
 #[derive(Debug, Clone)]
-struct Host(PgPool);
+pub(crate) struct Host(pub(crate) PgPool);
 
 impl Host {
     fn ledger(&self) -> Ledger<purchase::DatabaseAccounts, Self, Self> {
@@ -634,7 +634,7 @@ async fn sequence(
     Ok(())
 }
 
-async fn payment_test_pool() -> TestResult<(PgPool, PgPool, String)> {
+pub(crate) async fn payment_test_pool() -> TestResult<(PgPool, PgPool, String)> {
     let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
     let admin = PgPool::connect(&url).await?;
     let schema = format!("payment_properties_{}", Uuid::now_v7().simple());

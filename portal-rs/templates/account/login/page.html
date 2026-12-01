@@ -12,5 +12,5 @@
 {% include "account/turnstile.html" %}<button class="op-button op-button--primary" type="submit">{{ self.text("login-submit") }}</button>
 </form>
 {% if passkeys_enabled %}<p><a class="op-button" href="/{{ lang }}/account/passkeys{{ native_query }}">{{ self.text("login-passkey") }}</a></p>{% endif %}
-{% if !staff %}<p>{{ self.text("login-no-account") }} <a class="op-button" href="/{{ lang }}/register">{{ self.text("register-title") }}</a></p>{% endif %}
+{% if !staff %}<p>{{ self.text("login-no-account") }} <a class="op-button" href="/{{ lang }}/register{{ native_query }}">{{ self.text("register-title") }}</a></p>{% endif %}
 {% endblock %}

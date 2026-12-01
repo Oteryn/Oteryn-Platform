@@ -74,7 +74,7 @@ pub(super) async fn register(
     input: Registration,
     config: &ConsentConfig,
     locale: &str,
-    ip: IpAddr,
+    (ip, native): (IpAddr, Option<(&super::BrowserSession, &str)>),
     settings: &Settings,
     character: Selection,
 ) -> Result<(), Error> {
@@ -152,6 +152,11 @@ pub(super) async fn register(
             return Err(IdentityError::LegalUnavailable.into());
         }
         verify::issue(&mut tx, account.id, locale).await?;
+        if let Some((session, target)) = native {
+            session
+                .remember_native_signup_in(&mut tx, account.id, target)
+                .await?;
+        }
         enqueue(
             &mut tx,
             account.id,

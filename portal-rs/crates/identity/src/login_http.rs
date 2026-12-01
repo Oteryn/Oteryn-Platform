@@ -131,7 +131,7 @@ async fn page(
     passkeys_enabled: bool,
     staff: bool,
     turnstile: Widget,
-    attempt: LoginAttempt,
+    form_query: String,
 ) -> Result<Response, StatusCode> {
     let page = LoginPage {
         lang: language.code(),
@@ -143,7 +143,7 @@ async fn page(
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
         failed,
         passkeys_enabled,
-        native_query: attempt.query(),
+        native_query: form_query,
         recovery_notice: if turnstile.error.is_empty() {
             take_recovery_notice(session, language).await?
         } else {
@@ -190,14 +190,11 @@ async fn show(
 ) -> Result<Response, StatusCode> {
     let attempt = LoginAttempt::parse(&uri, staff.is_some())?;
     let target = attempt.target(&session).await?;
-    if let Some(staff) = &staff {
-        staff.remember_return(&session).await?;
-    }
     if session.account_id().await.is_some() {
-        if staff.is_some() {
-            return staff_host::return_after_login(&session).await;
+        if let Some(staff) = &staff {
+            return Ok(staff_host::login_destination(staff.destination()));
         }
-        return Ok(login_destination(language, target));
+        return complete_return(language, &session, target).await;
     }
     let failed = session
         .get(LOGIN_FAILED)
@@ -217,7 +214,7 @@ async fn show(
         staff.is_none() && crate::passkeys_http::sign_in_available(&uri, &headers),
         staff.is_some(),
         Widget::new(verifier.as_deref(), Some(&nonce.0), false, language.code()),
-        attempt,
+        form_query(attempt, staff.as_deref()),
     )
     .await
 }
@@ -248,6 +245,7 @@ async fn submit(
     form: Result<Form<Credentials>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
     let attempt = LoginAttempt::parse(&uri, staff.is_some())?;
+    let query = form_query(attempt, staff.as_deref());
     if rejection.is_some() {
         attempt.target(&session).await?;
         return page(
@@ -257,7 +255,7 @@ async fn submit(
             staff.is_none() && crate::passkeys_http::sign_in_available(&uri, &headers),
             staff.is_some(),
             Widget::new(verifier.as_deref(), Some(&nonce.0), true, language.code()),
-            attempt,
+            form_query(attempt, staff.as_deref()),
         )
         .await;
     }
@@ -277,7 +275,7 @@ async fn submit(
     let target = attempt.target(&session).await?;
     let Some(Form(input)) = form.ok().filter(|Form(input)| input.valid()) else {
         record_password_submission(&pool, source, None).await?;
-        return refuse(language, &session, attempt).await;
+        return refuse(language, &session, &query).await;
     };
     keys.email = Some(oteryn_identity::accounts::normalize_email(&input.email));
     if let Err(e) = limiter.check(NamedPolicy::IdentityLogin, &[keys]).await {
@@ -286,10 +284,10 @@ async fn submit(
     }
     if session.account_id().await.is_some() {
         record_password_submission(&pool, source, None).await?;
-        if staff.is_some() {
-            return staff_host::return_after_login(&session).await;
+        if let Some(staff) = &staff {
+            return Ok(staff_host::login_destination(staff.destination()));
         }
-        return Ok(login_destination(language, target));
+        return complete_return(language, &session, target).await;
     }
     let email = input.email.clone();
     let account = login::authenticate_authorized(&pool, input).await;
@@ -301,10 +299,10 @@ async fn submit(
     .await?;
     let account = account.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if let Some(proof) = account {
-        establish(&pool, language, &session, proof, staff.is_some(), target).await
+        establish(&pool, language, &session, proof, staff.as_deref(), target).await
     } else {
         record_failure(&pool).await;
-        refuse(language, &session, attempt).await
+        refuse(language, &session, &query).await
     }
 }
 
@@ -426,7 +424,7 @@ async fn establish(
     language: Language,
     session: &BrowserSession,
     proof: login::Authorization,
-    staff: bool,
+    staff: Option<&StaffHost>,
     target: Option<String>,
 ) -> Result<Response, StatusCode> {
     let id = proof.account;
@@ -448,11 +446,16 @@ async fn establish(
         if valid.is_err() {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
-        return refuse(language, session, LoginAttempt::default()).await;
+        return refuse(
+            language,
+            session,
+            &form_query(LoginAttempt::default(), staff),
+        )
+        .await;
     }
     crate::sessions_http::complete_login(pool, session, id).await?;
-    if staff {
-        return staff_host::return_after_login(session).await;
+    if let Some(staff) = staff {
+        return Ok(staff_host::login_destination(staff.destination()));
     }
     complete_return(language, session, target).await
 }
@@ -467,14 +470,31 @@ async fn logout(
 ) -> Result<Response, StatusCode> {
     let authenticated = session.account_id().await.is_some();
     if authenticated {
-        session::rotate(&session, PrivilegeChange::LogoutUnlessRotated)
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        match session::rotate(&session, PrivilegeChange::LogoutUnlessRotated).await {
+            Ok(()) => (),
+            Err(sqlx::Error::RowNotFound) => {
+                let message = match language {
+                    Language::En => {
+                        "Your session changed. Reload the page with the sign-out form and try again."
+                    }
+                    Language::Pl => {
+                        "Sesja się zmieniła. Odśwież stronę z formularzem wylogowania i spróbuj ponownie."
+                    }
+                };
+                return Ok((StatusCode::CONFLICT, message).into_response());
+            }
+            Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
+        }
     }
     if login.0 && (!authenticated || staff.is_some()) {
         return Ok(redirect(&format!("/{}/login", language.code())));
     }
     Ok(redirect(&format!("/{}/", language.code())))
+}
+
+#[cfg(test)]
+pub(crate) fn test_login_router(pool: PgPool) -> Router {
+    router(pool.clone(), true, SessionLayer::new(pool))
 }
 
 #[cfg(test)]
@@ -485,35 +505,44 @@ const LOGIN_FAILED: SessionKey<bool> = SessionKey::new("login_failed");
 const RETURN: SessionKey<Option<String>> = SessionKey::new(login::RETURN_KEY);
 const NATIVE_RETURN: SessionKey<Option<String>> = SessionKey::new(login::NATIVE_RETURN_KEY);
 
-/// Consume the checkout or legacy target and the native signup fallback after login.
-pub(crate) async fn take_return(session: &BrowserSession) -> Result<Option<String>, sqlx::Error> {
-    let previous = session.get(RETURN).await?.flatten();
-    let native = session.get(NATIVE_RETURN).await?.flatten();
-    if previous.is_some() {
-        session.set(RETURN, &None).await?;
-    }
-    if native.is_some() {
-        session.set(NATIVE_RETURN, &None).await?;
-    }
-    Ok(previous
-        .filter(|t| accepted(t))
-        .or(native.filter(|t| login::authorize_return(t))))
-}
-fn accepted(target: &str) -> bool {
-    login::authorize_return(target) || oteryn_payments::coin::is_checkout_return(target)
-}
-/// Read a fallback before beginning an MFA challenge.
-pub(crate) async fn pending_return(
+/// Consume the selected return, or the first eligible fallback for a plain sign-in.
+pub(crate) async fn take_return(
     session: &BrowserSession,
+    target: Option<String>,
 ) -> Result<Option<String>, sqlx::Error> {
-    if let Some(target) = session.get(RETURN).await?.flatten().filter(|t| accepted(t)) {
+    if target.is_some() {
+        return Ok(target);
+    }
+    if let Some(target) = session
+        .take(RETURN)
+        .await?
+        .flatten()
+        .filter(|t| login::authorize_return(t) || oteryn_payments::coin::is_checkout_return(t))
+    {
         return Ok(Some(target));
     }
     Ok(session
-        .get(NATIVE_RETURN)
+        .take(NATIVE_RETURN)
         .await?
         .flatten()
         .filter(|t| login::authorize_return(t)))
+}
+pub(crate) fn mfa_return(data: &serde_json::Value) -> (Option<String>, Option<&'static str>) {
+    if let Some(target) = data["mfa_native_return"]
+        .as_str()
+        .filter(|t| login::authorize_return(t))
+    {
+        return (Some(target.to_owned()), None);
+    }
+    for key in [login::RETURN_KEY, login::NATIVE_RETURN_KEY] {
+        if let Some(target) = data[key].as_str().filter(|target| {
+            login::authorize_return(target)
+                || (key == login::RETURN_KEY && oteryn_payments::coin::is_checkout_return(target))
+        }) {
+            return (Some(target.to_owned()), Some(key));
+        }
+    }
+    (None, None)
 }
 /// A selector issued by a validated native OAuth request and scoped to its browser.
 #[derive(Clone, Copy, Default, serde::Deserialize)]
@@ -552,16 +581,19 @@ impl LoginAttempt {
     }
 }
 
-/// Clear the legacy return even when the submitted form selected its own attempt.
 pub(crate) async fn complete_return(
     language: Language,
     session: &BrowserSession,
     target: Option<String>,
 ) -> Result<Response, StatusCode> {
-    let fallback = take_return(session)
+    let target = take_return(session, target)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(login_destination(language, target.or(fallback)))
+    Ok(login_destination(language, target))
+}
+
+pub(crate) fn form_query(attempt: LoginAttempt, staff: Option<&StaffHost>) -> String {
+    staff.map_or_else(|| attempt.query(), StaffHost::login_query)
 }
 
 pub(crate) fn login_destination(language: Language, target: Option<String>) -> Response {
@@ -577,15 +609,11 @@ fn redirect(path: &str) -> Response {
 async fn refuse(
     language: Language,
     session: &BrowserSession,
-    attempt: LoginAttempt,
+    query: &str,
 ) -> Result<Response, StatusCode> {
     session
         .set(LOGIN_FAILED, &true)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(redirect(&format!(
-        "/{}/login{}",
-        language.code(),
-        attempt.query()
-    )))
+    Ok(redirect(&format!("/{}/login{query}", language.code())))
 }

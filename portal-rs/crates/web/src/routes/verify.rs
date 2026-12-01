@@ -184,10 +184,9 @@ async fn verification(
         );
         let (return_key, oauth) = if session.account_id().await.is_none() {
             let native = session
-                .get(native_key.clone())
+                .native_signup_target(id)
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-                .flatten()
                 .filter(|target| oteryn_identity::login::authorize_return(target));
             if native.is_some() {
                 (native_key, native)
