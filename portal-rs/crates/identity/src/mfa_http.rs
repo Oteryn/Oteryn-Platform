@@ -14,6 +14,7 @@ use axum::{
     routing::{get, post},
 };
 use fluent_bundle::{FluentBundle, FluentResource};
+use oteryn_admin::rbac::{SessionProof, durable_session_in};
 use oteryn_identity::{
     abuse::turnstile::{Verifier, Widget},
     login::Credentials,
@@ -27,6 +28,7 @@ use oteryn_web::{
     session::{self, BrowserSession, PrivilegeChange, SessionKey, SessionLayer},
 };
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::net::SocketAddr;
 pub(crate) const PENDING: SessionKey<String> = SessionKey::new("mfa_pending");
@@ -55,6 +57,44 @@ pub async fn session_satisfied(mfa: &Mfa, session: &BrowserSession) -> bool {
     };
     mfa.satisfied(id, &grant).await.unwrap_or(false)
 }
+/// A live cookie can skip staff sign-in only while its staff proof is current.
+async fn staff_session_current(
+    pool: &PgPool,
+    session: &BrowserSession,
+    account: uuid::Uuid,
+) -> Result<bool, StatusCode> {
+    let Some(session_hash) = session
+        .identity_hash()
+        .await
+        .and_then(|hash| hash.try_into().ok())
+    else {
+        return Ok(false);
+    };
+    let grant = match session.get(GRANT).await {
+        Ok(Some(grant)) => grant,
+        Ok(None) | Err(sqlx::Error::Decode(_)) => return Ok(false),
+        Err(error) => return Err(unavailable(error)),
+    };
+    let proof = SessionProof {
+        session_hash,
+        grant_hash: Sha256::digest(grant.as_bytes()).into(),
+    };
+    let mut tx = oteryn_db::transaction::begin_mutation(pool)
+        .await
+        .map_err(unavailable)?;
+    // Follow the staff mutation lock order: account, then session and MFA rows.
+    sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR SHARE")
+        .bind(account)
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+    let current = durable_session_in(&mut tx, account, proof)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    tx.rollback().await.map_err(unavailable)?;
+    Ok(current)
+}
+
 pub async fn configured(app: Router, pool: PgPool) -> Result<Router, sqlx::Error> {
     let login = oteryn_identity::login::enabled();
     let enabled = std::env::var("OTERYN_ACCOUNT_MFA").as_deref() == Ok("true");
@@ -346,8 +386,8 @@ async fn render_page(mut page: Page, session: &BrowserSession) -> Result<Respons
     Ok(response)
 }
 async fn show_login(
+    (State(context), Extension(session)): (State<Context>, Extension<BrowserSession>),
     Extension(language): Extension<Language>,
-    Extension(session): Extension<BrowserSession>,
     OriginalUri(uri): OriginalUri,
     flags: Option<Extension<FeatureFlags>>,
     headers: HeaderMap,
@@ -368,7 +408,8 @@ async fn show_login(
     let rejected = rejection.is_some();
     if !rejected
         && let Some(staff) = &staff
-        && session.account_id().await.is_some()
+        && let Some(account) = session.account_id().await
+        && staff_session_current(&context.mfa.pool(), &session, account).await?
     {
         return Ok(staff_host::login_destination(staff.destination()));
     }
@@ -653,8 +694,8 @@ async fn login(
 ) -> Result<Response, StatusCode> {
     if turnstile.2.is_some() {
         return show_login(
+            (State(context), Extension(session)),
             Extension(language),
-            Extension(session),
             uri,
             flags,
             headers,
@@ -689,7 +730,10 @@ async fn login(
     let step_up = native.as_ref().and_then(|attempt| attempt.step_up);
     let native_target = native.map(|attempt| attempt.target);
     let current = session.account_id().await;
-    if current.is_some() && current != step_up {
+    if let Some(account) = current
+        && current != step_up
+        && (staff.is_none() || staff_session_current(&pool, &session, account).await?)
+    {
         record_password_submission(&pool, source, None).await?;
         if let Some(staff) = &staff {
             return Ok(staff_host::login_destination(staff.destination()));
@@ -746,10 +790,12 @@ async fn login(
             data.insert("referral.code".into(), code.into());
         }
         data.insert("mfa_pending".into(), challenge.token.clone().into());
-        session::rotate_for_mfa(&session, data, step_up)
+        // Discard the stale authenticated cookie before asking for a fresh factor.
+        let replace_account = if staff.is_some() { current } else { step_up };
+        session::rotate_for_mfa(&session, data, replace_account)
             .await
             .map_err(unavailable)?;
-        if step_up.is_none()
+        if replace_account.is_none()
             && let Some(device) = device_cookie(&headers)
         {
             let mut tx = pool.begin().await.map_err(unavailable)?;
