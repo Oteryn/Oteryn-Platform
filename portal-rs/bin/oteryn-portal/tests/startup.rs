@@ -139,17 +139,9 @@ async fn live_signup_preflight_requires_staged_bilingual_editions_before_migrati
     let strict = "check-signup-legal";
     assert!(check(upgrade, DEFAULT_LEGAL_VERSION, false)?.success());
     assert!(!check(strict, DEFAULT_LEGAL_VERSION, false)?.success());
-    let preceding = sqlx::migrate::Migrator {
-        migrations: std::borrow::Cow::Owned(
-            oteryn_db::MIGRATOR
-                .iter()
-                .filter(|migration| migration.version < 20261122124500)
-                .cloned()
-                .collect(),
-        ),
-        ..sqlx::migrate::Migrator::DEFAULT
-    };
-    preceding.run(&pool).await?;
+    oteryn_db::MIGRATOR
+        .run_to(20261122124500 - 1, &pool)
+        .await?;
     let legacy = (APPROVED_SIGNUP_EDITION.0, APPROVED_SIGNUP_EDITION.1, false);
     seed_signup_editions(&pool, DEFAULT_LEGAL_VERSION, legacy, legacy).await?;
 

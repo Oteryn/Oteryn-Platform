@@ -1109,8 +1109,7 @@ async fn postgres_credential_hold_migration_preserves_existing_events_and_lifts(
     sqlx::query("SELECT set_config('oteryn.wallet_sensitive_hold_hours','12',false)")
         .execute(&mut *migrator)
         .await?;
-    oteryn_db::MIGRATOR.run(&mut *migrator).await?;
-    drop(migrator);
+    oteryn_db::MIGRATOR.run_on(migrator).await?;
 
     let mut view = db.pool.begin().await?;
     let snapshot = admin_view::read_in(&mut view, account, None)

@@ -615,17 +615,9 @@ async fn migration_copies_aliases_and_denies_conflicting_approvals()
         })
         .connect(&url)
         .await?;
-    let preceding = sqlx::migrate::Migrator {
-        migrations: std::borrow::Cow::Owned(
-            oteryn_db::MIGRATOR
-                .iter()
-                .filter(|m| m.version < 20261115120014)
-                .cloned()
-                .collect(),
-        ),
-        ..sqlx::migrate::Migrator::DEFAULT
-    };
-    preceding.run(&pool).await?;
+    oteryn_db::MIGRATOR
+        .run_to(20261115120014 - 1, &pool)
+        .await?;
     let version = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO world_versions(id,source_commit,status) VALUES($1,repeat('a',40),'ready')",

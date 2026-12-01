@@ -19,11 +19,11 @@ impl Database {
     async fn with_connections(
         maximum: u32,
     ) -> std::result::Result<Option<Self>, Box<dyn std::error::Error + Send + Sync>> {
-        Self::with_migrator(maximum, &oteryn_db::MIGRATOR).await
+        Self::open(maximum, None).await
     }
-    async fn with_migrator(
+    async fn open(
         maximum: u32,
-        migrator: &sqlx::migrate::Migrator,
+        target: Option<i64>,
     ) -> std::result::Result<Option<Self>, Box<dyn std::error::Error + Send + Sync>> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("Skipping PostgreSQL support test: PORTAL_TEST_DATABASE_URL is unset");
@@ -51,7 +51,11 @@ impl Database {
             })
             .connect(&url)
             .await?;
-        migrator.run(&pool).await?;
+        if let Some(target) = target {
+            oteryn_db::MIGRATOR.run_to(target, &pool).await?;
+        } else {
+            oteryn_db::MIGRATOR.run(&pool).await?;
+        }
         Ok(Some(Self {
             pool,
             admin,
@@ -118,14 +122,7 @@ async fn staff(pool: &PgPool, id: Uuid) -> Option<CheckContext> {
 #[tokio::test]
 async fn postgres_staff_metadata_migration_preserves_verified_history() -> TestResult {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
-    let before = sqlx::migrate::Migrator::with_migrations(
-        oteryn_db::MIGRATOR
-            .iter()
-            .filter(|migration| migration.version < 20261202102500)
-            .cloned()
-            .collect(),
-    );
-    let db = Database::with_migrator(1, &before)
+    let db = Database::open(1, Some(20261202102500 - 1))
         .await?
         .ok_or("PORTAL_TEST_DATABASE_URL required")?;
     let owner = db.account("en").await?;

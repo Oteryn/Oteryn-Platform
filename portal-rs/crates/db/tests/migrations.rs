@@ -79,7 +79,9 @@ async fn competing_migrators_install_operations_indexes() -> Result<(), Box<dyn 
     async fn run_migrator(mut connection: PoolConnection<Postgres>) -> Result<(), MigrateError> {
         // An unsuccessful migration can leave the session lock held.
         connection.close_on_drop();
-        let result = MIGRATOR.run(&mut *connection).await;
+        // This isolated database exercises two unmodified SQLx runners.
+        let stock = sqlx::migrate::Migrator::with_migrations(MIGRATOR.iter().cloned().collect());
+        let result = stock.run(&mut *connection).await;
         let closed = connection.close().await;
         result.and(closed.map_err(Into::into))
     }
@@ -288,6 +290,143 @@ const INSERT_OPERATIONS_ACCOUNT: &str = "INSERT INTO accounts(email, password_ha
 const INSERT_OPERATIONS_LOGIN: &str = "INSERT INTO security_events(account_id, kind)
      SELECT id, 'login_succeeded' FROM accounts";
 
+async fn migrate_across_schemas(
+    peer_version: i64,
+    run_peer: impl AsyncFnOnce(&PgPool) -> TestResult,
+) -> TestResult {
+    use tokio::time::{Duration, sleep, timeout};
+
+    let (root, online, database) = create_migration_database().await?;
+    let peer = PgPoolOptions::new().max_connections(1).connect_lazy_with(
+        online
+            .connect_options()
+            .as_ref()
+            .clone()
+            .options([("search_path", "peer")]),
+    );
+    let result = async {
+        sqlx::query("CREATE SCHEMA peer").execute(&online).await?;
+        MIGRATOR.run_to(20261202101200, &online).await?;
+        MIGRATOR.run_to(peer_version, &peer).await?;
+        sqlx::query(INSERT_OPERATIONS_ACCOUNT)
+            .execute(&peer)
+            .await?;
+        let peer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&peer)
+            .await?;
+        let mut writer = online.begin().await?;
+        sqlx::query(INSERT_OPERATIONS_ACCOUNT)
+            .execute(&mut *writer)
+            .await?;
+        let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *writer)
+            .await?;
+        let (online_result, peer_result) = timeout(Duration::from_secs(10), async {
+            tokio::join!(migrate(&online), async {
+                // Start the peer only after the real online index builder holds
+                // the advisory lock and is blocked on this writer.
+                while !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (
+                        SELECT 1 FROM pg_stat_activity
+                        WHERE datname = current_database()
+                          AND query LIKE 'CREATE INDEX CONCURRENTLY accounts_operations_created_at%'
+                          AND $1 = ANY(pg_blocking_pids(pid))
+                    )",
+                )
+                .bind(writer_pid)
+                .fetch_one(&online)
+                .await?
+                {
+                    sleep(Duration::from_millis(5)).await;
+                }
+                let (migration, release) = tokio::join!(run_peer(&peer), async {
+                    // Observe a completed poll or a legacy blocking SELECT
+                    // before allowing PostgreSQL to reach its old-snapshot wait.
+                    while !sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS (
+                            SELECT 1 FROM pg_stat_activity WHERE pid = $1
+                              AND ((query LIKE 'SELECT pg_try_advisory_lock(%'
+                                    AND state = 'idle' AND backend_xmin IS NULL)
+                                OR (query LIKE 'SELECT pg_advisory_lock(%'
+                                    AND wait_event = 'advisory'))
+                        )",
+                    )
+                    .bind(peer_pid)
+                    .fetch_one(&online)
+                    .await?
+                    {
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                    writer.commit().await
+                });
+                release?;
+                migration
+            })
+        })
+        .await?;
+        online_result?;
+        peer_result?;
+        assert_operations_indexes_installed(&online).await?;
+        for pool in [&online, &peer] {
+            let accounts: i64 = sqlx::query_scalar("SELECT count(*) FROM accounts")
+                .fetch_one(pool)
+                .await?;
+            assert_eq!(accounts, 1);
+        }
+        Ok(())
+    }
+    .await;
+    peer.close().await;
+    drop_migration_database(root, online, database).await?;
+    result
+}
+
+#[tokio::test]
+async fn online_migrate_and_migrator_run_serialize_across_schemas() -> TestResult {
+    migrate_across_schemas(20261202101200, async |peer| {
+        MIGRATOR.run(peer).await?;
+        assert_operations_indexes_installed(peer).await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn online_migrate_and_migrator_run_to_serialize_across_schemas() -> TestResult {
+    migrate_across_schemas(20261202101200, async |peer| {
+        MIGRATOR.run_to(20261202101400, peer).await?;
+        let latest: i64 = sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations")
+            .fetch_one(peer)
+            .await?;
+        assert_eq!(latest, 20261202101400);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn online_migrate_and_migrator_undo_serialize_across_schemas() -> TestResult {
+    migrate_across_schemas(20261107180001, async |peer| {
+        MIGRATOR.undo(peer, 20261107170001).await?;
+        let rolled_back: bool = sqlx::query_scalar(
+            "SELECT NOT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = 20261107180001)",
+        )
+        .fetch_one(peer)
+        .await?;
+        assert!(rolled_back);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn online_migrate_and_migrator_run_on_serialize_across_schemas() -> TestResult {
+    migrate_across_schemas(20261202101200, async |peer| {
+        MIGRATOR.run_on(peer.acquire().await?).await?;
+        assert_operations_indexes_installed(peer).await
+    })
+    .await
+}
+
 async fn migrate_while_writing(pool: &PgPool, insert: &'static str) -> TestResult {
     use tokio::time::{Duration, sleep, timeout};
 
@@ -337,8 +476,19 @@ async fn assert_operations_indexes_installed(pool: &PgPool) -> TestResult {
     .fetch_one(pool)
     .await?;
     assert_eq!(indexes, 2);
+    let recorded: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success ORDER BY version")
+            .fetch_all(pool)
+            .await?;
+    let expected: Vec<i64> = MIGRATOR
+        .iter()
+        .filter(|migration| !migration.migration_type.is_down_migration())
+        .map(|migration| migration.version)
+        .collect();
+    assert_eq!(recorded, expected);
     // The stock SQLx migrator must accept the recorded versions and checksums.
-    MIGRATOR.run(pool).await?;
+    let stock = sqlx::migrate::Migrator::with_migrations(MIGRATOR.iter().cloned().collect());
+    stock.run(pool).await?;
     Ok(())
 }
 

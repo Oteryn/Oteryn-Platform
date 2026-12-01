@@ -289,8 +289,8 @@ async fn upgrade_preserves_verified_legacy_wallet_receipts() {
         .execute(&mut *connection)
         .await
         .unwrap();
-    oteryn_db::MIGRATOR.run(&mut *connection).await.unwrap();
-    connection.close().await.unwrap();
+    connection.close_on_drop();
+    oteryn_db::MIGRATOR.run_on(connection).await.unwrap();
 
     let sequence_rows: Vec<(Uuid, i64)> =
         sqlx::query_as("SELECT id, entry_sequence FROM wallet_entries ORDER BY entry_sequence")

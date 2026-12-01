@@ -128,19 +128,7 @@ async fn transferable_offer_stops_the_migration_and_changes_nothing() {
     let before = db.currency_check().await;
     assert!(before.contains("TRANSFERABLE_COINS"), "{before}");
 
-    // sqlx keeps its session advisory lock when a migration fails; release it on
-    // this connection so no other migrator on the test server waits on it.
-    let mut connection = db.pool.acquire().await.unwrap();
-    let error = MIGRATOR
-        .run(&mut *connection)
-        .await
-        .unwrap_err()
-        .to_string();
-    sqlx::query("SELECT pg_advisory_unlock_all()")
-        .execute(&mut *connection)
-        .await
-        .unwrap();
-    drop(connection);
+    let error = MIGRATOR.run(&db.pool).await.unwrap_err().to_string();
     assert!(
         error.contains("store_offers holds offers not quoted in COINS"),
         "{error}"
