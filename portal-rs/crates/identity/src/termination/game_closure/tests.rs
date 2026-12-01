@@ -298,8 +298,8 @@ fn publications(intent: &Intent, now: i64, authority: &str) -> (Vec<u8>, Project
     (raw, projection, wm)
 }
 async fn publish_empty_portfolio(db: &Database, b: &GameBoundary, intent: &Intent, now: i64) {
-    sqlx::query("UPDATE account_character_feed SET highest_epoch='3',watermark_epoch='3',source_authority=$1,complete_through=$2,observed_at=$2 WHERE id=1").bind(&b.authority).bind(now).execute(&db.pool).await.unwrap();
-    sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,$2,'3','12',$3,$4)").bind(wire::id(&intent.account_id).unwrap()).bind(&b.authority).bind(now).bind(digest(b"empty test portfolio")).execute(&db.pool).await.unwrap();
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='3',watermark_epoch='3',source_authority=$1,complete_through=$2,observed_at=$2 WHERE id=1").bind(&b.portfolio_authority).bind(now).execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,$2,'3','12',$3,$4)").bind(wire::id(&intent.account_id).unwrap()).bind(&b.portfolio_authority).bind(now).bind(digest(b"empty test portfolio")).execute(&db.pool).await.unwrap();
 }
 async fn publish(
     db: &Database,
@@ -527,6 +527,179 @@ async fn postgres_close_proof_requery_finalize_and_atomic_audit() -> TestResult 
     );
     db.close().await
 }
+#[tokio::test]
+async fn r2_first_historical_close_receipt_requires_fresh_independent_portfolio() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let recovery = Arc::new(Recovery(AtomicU64::new(3)));
+    let b = Arc::new(
+        GameBoundary::new(
+            settings(),
+            Arc::new(Local),
+            recovery.clone(),
+            seed().verifying_key(),
+            "oteryn:character-authority:primary".into(),
+        )?
+        .with_portfolio_authority("oteryn:portfolio-authority".into()),
+    );
+    let s = service(&db, b.clone());
+    let account = db.account().await?;
+    let (_, intent) = issue(&db, &s, account).await;
+    let now: i64 = sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::bigint")
+        .fetch_one(&db.pool)
+        .await?;
+    let (receipt, mut projection, mut watermark) = publications(&intent, now, &b.authority);
+    publish_empty_portfolio(&db, &b, &intent, now).await;
+
+    recovery.0.store(5, Ordering::SeqCst);
+    assert!(matches!(
+        b.ingest_receipt(&db.pool, &receipt, &[0; 64]).await,
+        Err(Error::Unauthorized)
+    ));
+    for incorrect_generation in ["4", "6"] {
+        let mut invalid = Receipt::parse(&receipt)?;
+        invalid.recovery_generation = incorrect_generation.into();
+        let invalid = serde_json::to_vec(&invalid)?;
+        assert!(matches!(
+            b.ingest_receipt(&db.pool, &invalid, &seed().sign(&invalid).to_bytes())
+                .await,
+            Err(Error::Conflict)
+        ));
+    }
+    b.ingest_receipt(&db.pool, &receipt, &seed().sign(&receipt).to_bytes())
+        .await?;
+    assert_eq!(s.run_worker(100).await?.blocked, 1);
+
+    let now: i64 = sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::bigint")
+        .fetch_one(&db.pool)
+        .await?;
+    watermark.observed_at = now.to_string();
+    watermark.complete_through = now.to_string();
+    projection.projection_epoch = "4".into();
+    projection.source_observed_at = now.to_string();
+    let snapshot = serde_json::to_vec(&projection)?;
+    b.ingest_projection(&db.pool, &snapshot, &seed().sign(&snapshot).to_bytes())
+        .await?;
+    watermark.projection_epoch = projection.projection_epoch;
+    let watermark = serde_json::to_vec(&watermark)?;
+    b.ingest_watermark(&db.pool, &watermark, &seed().sign(&watermark).to_bytes())
+        .await?;
+    assert_eq!(s.run_worker(100).await?.blocked, 1);
+
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='4',watermark_epoch='4',complete_through=$1,observed_at=$1 WHERE id=1")
+        .bind(now).execute(&db.pool).await?;
+    sqlx::query("UPDATE account_character_snapshots SET projection_epoch='4',projection_revision='1',source_observed_at=$2 WHERE account_id=$1")
+        .bind(account).bind(now).execute(&db.pool).await?;
+    sqlx::query("UPDATE account_character_feed SET source_authority=$1 WHERE id=1")
+        .bind(&b.authority)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(s.run_worker(100).await?.blocked, 1, "wrong feed authority");
+    sqlx::query("UPDATE account_character_feed SET source_authority=$1 WHERE id=1")
+        .bind(&b.portfolio_authority)
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("UPDATE account_character_snapshots SET source_authority=$2 WHERE account_id=$1")
+        .bind(account)
+        .bind(&b.authority)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(
+        s.run_worker(100).await?.blocked,
+        1,
+        "wrong snapshot authority"
+    );
+    sqlx::query("UPDATE account_character_snapshots SET source_authority=$2 WHERE account_id=$1")
+        .bind(account)
+        .bind(&b.portfolio_authority)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(s.run_worker(100).await?.finalized, 1);
+
+    let receipts: Vec<Vec<u8>> = sqlx::query_scalar("SELECT receipt FROM plat3_closure_receipts")
+        .fetch_all(&db.pool)
+        .await?;
+    assert_eq!(receipts, vec![receipt]);
+    let resolve: Vec<u8> = sqlx::query_scalar(
+        "SELECT intent FROM plat3_closure_commands WHERE command='ResolveAccountClosure'",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(Intent::parse(&resolve)?.expected_recovery_generation, "5");
+    db.close().await
+}
+
+#[tokio::test]
+async fn r2_operator_releases_historical_close_only_with_fresh_matching_proof() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let recovery = Arc::new(Recovery(AtomicU64::new(3)));
+    let b = boundary(settings(), recovery.clone());
+    let s = service(&db, b.clone());
+    let actor = db.account().await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(actor).execute(&db.pool).await?;
+    let account = db.account().await?;
+    let (termination, intent) = issue(&db, &s, account).await;
+    let (_, mut projection) = publish(&db, &b, &intent, true).await;
+    let archived = serde_json::to_vec(&projection)?;
+    let mut conflict = projection.clone();
+    conflict.closures.clear();
+    let raw = serde_json::to_vec(&conflict)?;
+    assert!(matches!(
+        b.ingest_projection(&db.pool, &raw, &seed().sign(&raw).to_bytes())
+            .await,
+        Err(Error::Conflict)
+    ));
+
+    recovery.0.store(5, Ordering::SeqCst);
+    assert!(
+        b.reconcile_quarantine(&db.pool, actor, termination.id, &digest(&archived))
+            .await
+            .is_err()
+    );
+    let now: i64 = sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::bigint")
+        .fetch_one(&db.pool)
+        .await?;
+    let (_, _, mut watermark) = publications(&intent, now, &b.authority);
+    projection.projection_epoch = "4".into();
+    projection.source_observed_at = now.to_string();
+    let raw = serde_json::to_vec(&projection)?;
+    assert!(matches!(
+        b.ingest_projection(&db.pool, &raw, &seed().sign(&raw).to_bytes())
+            .await,
+        Err(Error::UnknownState)
+    ));
+    watermark.projection_epoch = "4".into();
+    let wm = serde_json::to_vec(&watermark)?;
+    b.ingest_watermark(&db.pool, &wm, &seed().sign(&wm).to_bytes())
+        .await?;
+    let hash = digest(&raw);
+    assert!(
+        b.reconcile_quarantine(&db.pool, actor, termination.id, &hash)
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='4',watermark_epoch='4',complete_through=$1,observed_at=$1 WHERE id=1")
+        .bind(now).execute(&db.pool).await?;
+    sqlx::query("UPDATE account_character_snapshots SET projection_epoch='4',projection_revision='1',source_observed_at=$2 WHERE account_id=$1")
+        .bind(account).bind(now).execute(&db.pool).await?;
+    assert!(matches!(
+        b.reconcile_quarantine(&db.pool, account, termination.id, &hash)
+            .await,
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        b.reconcile_quarantine(&db.pool, actor, termination.id, &digest(&archived))
+            .await,
+        Err(Error::UnknownState | Error::Conflict)
+    ));
+    assert!(
+        b.reconcile_quarantine(&db.pool, actor, termination.id, &hash)
+            .await?
+    );
+    assert_eq!(s.run_worker(100).await?.finalized, 1);
+    db.close().await
+}
+
 #[tokio::test]
 async fn postgres_missing_lcfa_stale_recovery_withdrawal_and_conflicting_receipt_stay_pending()
 -> TestResult {
@@ -934,6 +1107,7 @@ fn runtime_config(enabled: bool) -> runtime::Config {
     runtime::Config::load(|key| match key {
         "PORTAL_ACCOUNT_CLOSURE_ENABLED" => Some(enabled.to_string()),
         "PORTAL_ACCOUNT_CLOSURE_RECOVERY_GENERATION" => Some("3".into()),
+        "OTERYN_LCFA_SOURCE_AUTHORITY" => Some("oteryn:portfolio-authority".into()),
         _ => None,
     })
     .unwrap()
@@ -955,7 +1129,8 @@ fn production_owner_defaults_use_one_feature_switch_and_require_real_trust() {
     assert_eq!(config.limits.max_pending, 40);
     assert_eq!(config.limits.stale_seconds, 30);
     assert!(config.boundary(Arc::new(Local), false).unwrap().is_none());
-    assert!(config.boundary(Arc::new(Local), true).unwrap().is_some());
+    let b = config.boundary(Arc::new(Local), true).unwrap().unwrap();
+    assert_eq!(b.portfolio_authority, "oteryn:portfolio-authority");
     for limits in [
         Limits {
             ttl_seconds: 301,

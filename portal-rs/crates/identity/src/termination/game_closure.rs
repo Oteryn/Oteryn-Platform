@@ -94,6 +94,7 @@ pub struct GameBoundary {
     recovery: Arc<dyn RecoveryFence>,
     publisher: Option<VerifyingKey>,
     authority: String,
+    portfolio_authority: String,
 }
 impl GameBoundary {
     pub fn new(
@@ -118,8 +119,13 @@ impl GameBoundary {
             local,
             recovery,
             publisher: publisher.into(),
+            portfolio_authority: authority.clone(),
             authority,
         })
+    }
+    fn with_portfolio_authority(mut self, authority: String) -> Self {
+        self.portfolio_authority = authority;
+        self
     }
     pub fn with_final_disposition(mut self, policy: FinalDisposition) -> Self {
         self.final_disposition = policy;
@@ -180,21 +186,10 @@ impl GameBoundary {
             return Err(Error::UnknownState);
         }
         let intent = Intent::parse(&intent_raw)?;
-        // A delayed resolution commit acknowledges the original decision. A delayed
-        // refusal records the terminal outcome for reconciliation.
+        // A delayed receipt binds to its original decision. Using a historical
+        // Close as proof still requires independently refreshed projections.
         let decided_generation = wire::number(&receipt.recovery_generation, true)?;
-        let resolution = intent.command == "ResolveAccountClosure";
-        let historical = ((resolution && receipt.outcome == "COMMITTED")
-            || receipt.outcome == "REJECTED")
-            && decided_generation < current;
-        receipt.bind(
-            &intent,
-            if historical {
-                decided_generation
-            } else {
-                current
-            },
-        )?;
+        receipt.bind(&intent, decided_generation.min(current))?;
         if digest(&intent_raw) != intent_hash {
             return Err(Error::UnknownState);
         }
@@ -672,7 +667,9 @@ impl GameBoundary {
         }
         let intent = Intent::parse(&intent_raw)?;
         let receipt = Receipt::parse(&receipt_raw)?;
-        receipt.bind(&intent, current)?;
+        let decided_generation = wire::number(&receipt.recovery_generation, true)?;
+        let historical = decided_generation < current;
+        receipt.bind(&intent, decided_generation.min(current))?;
         if receipt.source_authority != self.authority
             || receipt.outcome != "COMMITTED"
             || digest(&receipt_raw) != hash
@@ -698,9 +695,23 @@ impl GameBoundary {
         if invalid {
             return Err(Error::UnknownState);
         }
-        reconcile::require_matching_projection(&projection, &wm, &receipt, result, &hash)?;
-        self.require_detached_portfolio(tx, termination.account_id, &receipt, result, now)
-            .await
+        reconcile::require_matching_projection(
+            &projection,
+            &wm,
+            &receipt,
+            result,
+            &hash,
+            historical,
+        )?;
+        self.require_detached_portfolio(
+            tx,
+            termination.account_id,
+            &receipt,
+            result,
+            now,
+            historical,
+        )
+        .await
     }
 
     async fn require_detached_portfolio(
@@ -710,7 +721,11 @@ impl GameBoundary {
         receipt: &Receipt,
         result: &wire::ClosureResult,
         now: u64,
+        historical: bool,
     ) -> Result<()> {
+        if self.portfolio_authority.is_empty() {
+            return Err(Error::UnknownState);
+        }
         // LCFA is independently authenticated by its owning adapter. Lock both feed
         // and complete snapshot so a withdrawal cannot race the final commit.
         sqlx::query("SELECT id FROM account_character_feed WHERE id=1 FOR UPDATE")
@@ -722,8 +737,32 @@ impl GameBoundary {
         .bind(account)
         .execute(&mut **tx)
         .await?;
-        let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM account_character_feed f JOIN account_character_snapshots s ON s.account_id=$1 WHERE f.id=1 AND f.highest_epoch=$2 AND f.watermark_epoch=$2 AND s.projection_epoch=$2 AND s.projection_revision=$3 AND f.source_authority=$4 AND s.source_authority=$4 AND NOT s.invalid AND f.complete_through >= s.source_observed_at AND f.complete_through >= $5 AND f.complete_through <= $6+1 AND f.observed_at <= $6+1 AND f.observed_at >= f.complete_through AND $6+1-f.complete_through <= $7) AND NOT EXISTS(SELECT 1 FROM account_characters WHERE account_id=$1)")
-            .bind(account).bind(&result.projection_epoch).bind(&result.projection_revision).bind(&self.authority).bind(wire::time(&receipt.decided_at)?).bind(i64::try_from(now).map_err(|_| Error::UnknownState)?).bind(i64::try_from(self.limits.stale_seconds).map_err(|_|Error::InvalidInput)?).fetch_one(&mut **tx).await?;
+        // For an older receipt, the current LCFA epoch must supersede the cut
+        // in the receipt. A refreshed watermark alone cannot renew that cut.
+        let valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM account_character_feed f
+                JOIN account_character_snapshots s ON s.account_id=$1
+                WHERE f.id=1 AND f.highest_epoch=f.watermark_epoch
+                    AND s.projection_epoch=f.highest_epoch
+                    AND CASE WHEN $8 THEN f.highest_epoch::numeric > $2::text::numeric
+                             ELSE f.highest_epoch=$2 AND s.projection_revision=$3 END
+                    AND f.source_authority=$4 AND s.source_authority=$4 AND NOT s.invalid
+                    AND f.complete_through >= s.source_observed_at AND f.complete_through >= $5
+                    AND f.complete_through <= $6+1 AND f.observed_at <= $6+1
+                    AND f.observed_at >= f.complete_through AND $6+1-f.complete_through <= $7
+             ) AND NOT EXISTS(SELECT 1 FROM account_characters WHERE account_id=$1)",
+        )
+        .bind(account)
+        .bind(&result.projection_epoch)
+        .bind(&result.projection_revision)
+        .bind(&self.portfolio_authority)
+        .bind(wire::time(&receipt.decided_at)?)
+        .bind(i64::try_from(now).map_err(|_| Error::UnknownState)?)
+        .bind(i64::try_from(self.limits.stale_seconds).map_err(|_| Error::InvalidInput)?)
+        .bind(historical)
+        .fetch_one(&mut **tx)
+        .await?;
         if !valid {
             return Err(Error::UnknownState);
         }
