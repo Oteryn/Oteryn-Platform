@@ -1,0 +1,23 @@
+# B46 authentication parity audit (2026-11-29)
+
+## Status
+
+`READ-ONLY AUDIT — PLATFORM SOURCE AT ee4ead7ffe4a3954eac16fd2df8e43f8977b7823`
+
+soc-078. Presence means the Platform base contains the feature's implementation. This review checks the Identity crate and the route bindings needed to identify callers. It records source behavior. Deployment flags and Game runtime behavior were outside the audit.
+
+## Feature inventory
+
+| Feature | Status | Platform evidence |
+|---|---|---|
+| Authenticator (TOTP) | Present | Enrollment and confirmation persist a confirmed factor. The login challenge verifies TOTP and records the accepted time step. Recovery-key proof can disconnect the authenticator. `portal-rs/crates/identity/src/mfa.rs:266`, `:325`, `:395`, `:565`. Browser handlers register enrollment/confirmation and complete the challenge at `portal-rs/crates/identity/src/mfa_http.rs:85`, `:724`. |
+| Recovery key | Present | The account holder can generate, confirm and revoke a key. Recovery consumes a confirmed unused key, replaces the password and invokes transactional credential cleanup. Registration of the HTTP routes and the feature gate are at `portal-rs/crates/identity/src/recovery_key_http.rs:35`, `:55`. The lifecycle and cleanup are at `portal-rs/crates/identity/src/recovery_key.rs:137`, `:158`, `:184`, `:207`, `:357`. |
+| Email confirmation | Present | Registration issues the link. Identity enqueues email, consumes the expiring one-use token under the account lock, marks the account verified and supports resend. `portal-rs/crates/identity/src/register.rs:124`, `portal-rs/crates/identity/src/verify.rs:9`, `:48`, `:70`. The browser confirmation calls consume at `portal-rs/crates/web/src/routes/verify.rs:175`. Address change has its own confirmation path at `portal-rs/crates/identity/src/email_change.rs:338`. |
+| Session revocation | Present | Identity revokes one, other or all web sessions. A separate action revokes an individual remembered native device and its outstanding tickets. The account revocation producer exposes Game's private ordered stream and has a staff kick seam. `portal-rs/crates/identity/src/sessions.rs:184`, `portal-rs/crates/identity/src/sessions_http.rs:276`, `portal-rs/crates/identity/src/native_devices.rs:119`, `portal-rs/crates/identity/src/security_revocations.rs:212`, `:269`. |
+
+## Parity gaps and evidence limits
+
+- **Authenticator setup differs.** Tibia requests a recovery key when linking an authenticator and offers a recovery TAN to disconnect it. Platform standalone enrollment and confirmation use the current password and a valid TOTP for confirmation. Platform supplies its own backup codes and can disconnect TOTP using a confirmed recovery key. Tibia's enrollment prerequisite and recovery TAN workflow are absent from these paths. Platform also supports an email response to an existing MFA login challenge, while Tibia describes the authenticator app and email code as alternative enrollment methods. `portal-rs/crates/identity/src/mfa.rs:266`, `:325`, `:395`, `:543`, `:565`. [Tibia support — Linking an authenticator](https://www.tibia.com/support/?subtopic=gethelp&entryid=51)
+- **Recovery key replacement differs.** Platform has a replacement flow bound to a verified backup email and a password reset. Tibia describes replacement via additional recovery channels such as mobile or post. Those channels are absent from the Identity replacement flow reviewed here. `portal-rs/crates/identity/src/reset.rs:253`, `:281`, `:335`. [Tibia support — Linking an authenticator](https://www.tibia.com/support/?subtopic=gethelp&entryid=51) · [TibiaWiki — Recovery Key](https://www.tibiawiki.com.br/wiki/Recovery_Key)
+- **Email confirmation is implemented.** The registration and address-change confirmation flows cover mailbox ownership. No gap was found in that scoped behavior. `portal-rs/crates/identity/src/verify.rs:48`, `portal-rs/crates/identity/src/email_change.rs:338`.
+- **Session revocation has distinct scopes.** The self-service web “revoke all” action only deletes web sessions. Remembered devices have their own revocation action, and Identity's Game feed uses separate account-level events. The audited code does not demonstrate one self-service action ending web and active Game sessions together. Source review establishes the Platform producer, with Game consumption and Global's session-management UI unverified. `portal-rs/crates/identity/src/sessions.rs:184`, `portal-rs/crates/identity/src/native_devices.rs:119`, `portal-rs/crates/identity/src/security_revocations.rs:212`, `:269`. [Account revocation stream — Consumer obligations](../OTERYN_V2_ACCOUNT_SECURITY_REVOCATION_STREAM_CONTRACT_PROPOSAL.md#consumer-obligations-game)

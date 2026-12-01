@@ -175,6 +175,10 @@ impl Database {
             &current,
             format!("{:x}\n", Sha256::digest(SERVICE.as_bytes())),
         )?;
+        std::fs::set_permissions(
+            &current,
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )?;
         let tokens = admission::ServiceTokens::from_files(&current, None)?;
         Ok(admission::router(
             self.pool.clone(),
@@ -688,7 +692,7 @@ impl Database {
                 ROUTE_HOST,
             )?,
         };
-        let mut issuance = issuance(self.pool.clone(), grants.lookup(&[]));
+        let mut issuance = issuance(self.pool.clone(), grants.lookup(&[]))?;
         assert!(issuance.permitted());
         assert!(issuance.signer.is_some(), "custody must open");
         issuance.runtime = runtime_settings()?;
@@ -934,7 +938,7 @@ async fn pg_issuance_refusals_fail_closed_without_consuming_the_ticket() -> Test
         &[("OTERYN_ENV", "")],
         &[(admission::GRANT_TTL_SECONDS, "31")],
     ] {
-        let mut issuance = issuance(db.pool.clone(), grants.lookup(overrides));
+        let mut issuance = issuance(db.pool.clone(), grants.lookup(overrides))?;
         assert!(issuance.signer.is_none(), "{overrides:?}");
         issuance.runtime = runtime_settings()?;
         unavailable(db.admission_with(issuance)?, login).await?;
@@ -954,7 +958,7 @@ async fn pg_issuance_refusals_fail_closed_without_consuming_the_ticket() -> Test
     let missing = issuance(
         db.pool.clone(),
         grants.lookup(&[(admission::KEY_CUSTODY_FILE, "/nonexistent/custody")]),
-    );
+    )?;
     assert!(missing.signer.is_none());
 
     // §7.4 / mode 34a: no enabled, intact route record means no route.
@@ -1084,7 +1088,7 @@ async fn pg_signer_self_check_failures_refuse_issuance_without_consuming_the_tic
     // Each case composes a new signer, so no earlier self-check is cached.
     let fresh =
         |overrides: &[(&str, &str)]| -> Result<admission::Issuance, Box<dyn std::error::Error>> {
-            let mut issuance = issuance(db.pool.clone(), grants.lookup(overrides));
+            let mut issuance = issuance(db.pool.clone(), grants.lookup(overrides))?;
             issuance.runtime = runtime_settings()?;
             Ok(issuance)
         };
@@ -1232,7 +1236,7 @@ async fn pg_grant_ttl_bounds_hold_end_to_end() -> TestResult {
         let mut issuance = issuance(
             db.pool.clone(),
             grants.lookup(&[(admission::GRANT_TTL_SECONDS, &text)]),
-        );
+        )?;
         assert!(issuance.permitted() && issuance.signer.is_some(), "{ttl}");
         issuance.runtime = runtime_settings()?;
         let native = db.native_ticket(account).await?;
@@ -1258,7 +1262,7 @@ async fn pg_grant_ttl_bounds_hold_end_to_end() -> TestResult {
         let mut issuance = issuance(
             db.pool.clone(),
             grants.lookup(&[(admission::GRANT_TTL_SECONDS, ttl)]),
-        );
+        )?;
         assert!(!issuance.permitted() && issuance.signer.is_none(), "{ttl}");
         issuance.runtime = runtime_settings()?;
         unavailable(db.admission_with(issuance)?, |attempt| {
@@ -1483,5 +1487,89 @@ async fn clock_watchdog_bounds_database_pool_wait() -> TestResult {
         "PG clock_watchdog_bounds_database_pool_wait duration={:.3}s",
         started.elapsed().as_secs_f64()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pg_release_issuer_readiness_checks_configured_signer_and_database() -> TestResult {
+    let db = Database::open()
+        .await?
+        .ok_or("PostgreSQL required for issuer readiness test")?;
+    let result = check_release_issuer(&db).await;
+    db.close().await?;
+    result
+}
+
+async fn check_release_issuer(db: &Database) -> TestResult {
+    let grants = db.grants().await?;
+    let projection = Database::projection_settings();
+    let pool = db.pool.clone();
+    let route = |pool, flags: fn(&str) -> Option<String>| {
+        crate::readiness::issuer_routes(pool, &grants.issuance, &projection, None, None, flags)
+    };
+    fn good_flags(key: &str) -> Option<String> {
+        match key {
+            "PORTAL_NATIVE_ADMISSIONS_ENABLED" => Some("true".into()),
+            "PORTAL_GATEWAY_TOKEN_SHA256_FILE" => Some("already-validated-by-issuer".into()),
+            _ => None,
+        }
+    }
+    let status = |app: Router| async move {
+        let response = app
+            .oneshot(Request::get("/release/health").body(Body::empty())?)
+            .await?;
+        Ok::<_, Box<dyn std::error::Error>>(response.status())
+    };
+    assert_eq!(
+        status(route(pool.clone(), good_flags)).await?,
+        StatusCode::OK
+    );
+    assert_eq!(
+        status(route(pool.clone(), |_| None)).await?,
+        StatusCode::NOT_FOUND
+    );
+    let invalid_budget = crate::readiness::issuer_routes(
+        pool.clone(),
+        &grants.issuance,
+        &projection,
+        None,
+        None,
+        |key| match key {
+            "PORTAL_NATIVE_ADMISSION_REQUESTS_PER_MINUTE" => Some("0".into()),
+            _ => good_flags(key),
+        },
+    );
+    assert_eq!(
+        status(invalid_budget).await?,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    let mut lock = pool.begin().await?;
+    sqlx::query("LOCK TABLE native_admissions IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await?;
+    let before = std::time::Instant::now();
+    assert_eq!(
+        status(route(pool.clone(), good_flags)).await?,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(before.elapsed() < std::time::Duration::from_secs(4));
+    lock.rollback().await?;
+
+    // The running signer caches its last successful self-check briefly.
+    db.execute("UPDATE native_game_signing_trust_profiles SET issuer_revision=issuer_revision+1")
+        .await?;
+    let start = std::time::Instant::now();
+    loop {
+        let observed = status(route(pool.clone(), good_flags)).await?;
+        if observed == StatusCode::SERVICE_UNAVAILABLE {
+            break;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    db.execute("UPDATE native_game_signing_trust_profiles SET issuer_revision=issuer_revision-1")
+        .await?;
+    assert_eq!(status(route(pool, good_flags)).await?, StatusCode::OK);
     Ok(())
 }

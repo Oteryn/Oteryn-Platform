@@ -11,7 +11,8 @@ use axum::{
 };
 use oteryn_internal_api::{
     canonical::{self, Value},
-    guard::{self, Binding, Identity, IdentityMap, JsonRule, RoutePolicy},
+    coins_v2::{Call, Mutation, Route},
+    guard::{self, Binding, Identity, IdentityMap, JsonRule, PublisherKey, RoutePolicy},
 };
 use std::sync::Arc;
 
@@ -161,16 +162,28 @@ fn failure(code: &str) -> Response {
 }
 fn error(err: Error) -> Response {
     let code = match err {
-        Error::Refused(Refusal::InsufficientFunds | Refusal::ReservationSettled) => {
-            "insufficient_transferable"
-        }
+        Error::Refused(
+            Refusal::InsufficientFunds
+            | Refusal::ReservationSettled
+            | Refusal::CoinsPendingMaturity { .. },
+        ) => "insufficient_transferable",
         Error::Refused(Refusal::AccountDenied) => "account_inactive",
         Error::Refused(Refusal::UnknownAccount) => "unknown_account",
         // coin-wire-v1 has no debt code: outstanding debt blocks the transfer.
-        Error::Refused(Refusal::TransferBlocked | Refusal::DebtOutstanding) => "transfer_blocked",
+        Error::Refused(
+            Refusal::TransferBlocked
+            | Refusal::DebtOutstanding
+            | Refusal::OutgoingFrozen
+            | Refusal::SensitiveHold { .. },
+        ) => "transfer_blocked",
         Error::Refused(Refusal::IdempotencyConflict) => "idempotency_conflict",
         Error::Refused(
-            Refusal::Disabled | Refusal::TransferStateUnknown | Refusal::AuditDenied,
+            Refusal::Disabled
+            | Refusal::TransferStateUnknown
+            | Refusal::AuditDenied
+            | Refusal::MarketRestoreFenced
+            | Refusal::MarketNoSettlement
+            | Refusal::MarketEvidenceIncomplete,
         )
         | Error::Storage(_) => "unavailable",
         _ => "invalid",
@@ -204,32 +217,27 @@ fn amount(v: &Value, k: &str) -> Result<i64, Error> {
     }
     Ok(n)
 }
-fn receipt(r: Receipt) -> Response {
-    response(
-        StatusCode::OK,
-        obj(vec![
-            ("result", text(if r.replayed { "replay" } else { "ok" })),
-            (
-                "receipt",
-                obj(vec![
-                    ("operation_id", text(r.operation_id)),
-                    ("kind", text(r.kind)),
-                    ("account_id", text(r.account_id)),
-                    (
-                        "counterparty_account_id",
-                        r.counterparty_account_id.map_or(Value::Null, text),
-                    ),
-                    ("amount", text(r.amount)),
-                    // One coin class (owner decision 2026-11-12): the coin-wire-v1
-                    // members stay; transferable is the whole balance.
-                    ("transferable_after", text(r.available_after)),
-                    ("non_transferable_after", text(0)),
-                    ("reserved_after", text(r.reserved_after)),
-                    ("occurred_at", text(timestamp(r.occurred_at))),
-                ]),
-            ),
-        ]),
-    )
+fn receipt_value(r: Receipt) -> Value {
+    obj(vec![
+        ("result", text(if r.replayed { "replay" } else { "ok" })),
+        (
+            "receipt",
+            obj(vec![
+                ("operation_id", text(r.operation_id)),
+                ("kind", text(r.kind)),
+                ("account_id", text(r.account_id)),
+                (
+                    "counterparty_account_id",
+                    r.counterparty_account_id.map_or(Value::Null, text),
+                ),
+                ("amount", text(r.amount)),
+                ("transferable_after", text(r.available_after)),
+                ("non_transferable_after", text(0)),
+                ("reserved_after", text(r.reserved_after)),
+                ("occurred_at", text(timestamp(r.occurred_at))),
+            ]),
+        ),
+    ])
 }
 async fn handle<A, B, H>(State(s): State<HttpState<A, B, H>>, req: Request) -> Response
 where
@@ -271,17 +279,18 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
             if req.uri().query().is_some() {
                 return Err(Refusal::InvalidPage.into());
             }
-            return ledger
-                .operation(uuid(parts[1], true)?)
+            let key = uuid(parts[1], true)?;
+            if reconciliation_kind(&ledger.pool, key).await?.is_none() {
+                return Err(Refusal::UnknownAccount.into());
+            }
+            if !ledger.legacy_wire_receipt_visible(key).await? {
+                return Err(Refusal::UnknownAccount.into());
+            }
+            let r = ledger
+                .operation(key)
                 .await?
-                .filter(|r| {
-                    matches!(
-                        r.kind.as_str(),
-                        "transfer" | "reserve" | "settlement" | "release"
-                    )
-                })
-                .map(receipt)
-                .ok_or(Refusal::UnknownAccount.into());
+                .ok_or(Refusal::UnknownAccount)?;
+            return legacy_receipt(ledger, r).await;
         }
         if parts.len() != 3 || parts[0] != "accounts" {
             return Err(Refusal::InvalidIdentifier.into());
@@ -292,14 +301,16 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
             if req.uri().query().is_some() {
                 return Err(Refusal::InvalidPage.into());
             }
-            let b = ledger.balance(account).await?;
+            let b = ledger.maturity_balance(account).await?;
+            if b.pending != 0 {
+                return Ok(failure("unavailable"));
+            }
             return Ok(response(
                 StatusCode::OK,
                 obj(vec![
                     ("result", text("ok")),
                     ("account_id", text(account)),
-                    // One coin class: the whole balance is transferable.
-                    ("transferable", text(b.available)),
+                    ("transferable", text(b.transferable)),
                     ("non_transferable", text(0)),
                     ("reserved", text(b.reserved)),
                 ]),
@@ -364,23 +375,40 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
     if req.uri().query().is_some() {
         return Err(Refusal::InvalidIdentifier.into());
     }
-    let fields: &[&str] = match path.as_str() {
-        "transfers" => &[
-            "operation_id",
-            "sender_account_id",
-            "recipient_account_id",
-            "amount",
-        ],
-        "market/offers" => &["operation_id", "seller_account_id", "amount", "gold_price"],
-        "market/settlements" => &[
-            "operation_id",
-            "reservation_id",
-            "buyer_account_id",
-            "amount",
-        ],
-        "market/cancellations" => &["operation_id", "seller_account_id", "reservation_id"],
+    let (mutation, fields): (_, &[&str]) = match path.as_str() {
+        "transfers" => (
+            Mutation::Transfer,
+            &[
+                "operation_id",
+                "sender_account_id",
+                "recipient_account_id",
+                "amount",
+            ],
+        ),
+        "market/offers" => (
+            Mutation::Offer,
+            &["operation_id", "seller_account_id", "amount", "gold_price"],
+        ),
+        "market/settlements" => (
+            Mutation::Settlement,
+            &[
+                "operation_id",
+                "reservation_id",
+                "buyer_account_id",
+                "amount",
+            ],
+        ),
+        "market/cancellations" => (
+            Mutation::Cancel,
+            &["operation_id", "seller_account_id", "reservation_id"],
+        ),
         _ => return Err(Refusal::InvalidIdentifier.into()),
     };
+    let publisher = req
+        .extensions()
+        .get::<PublisherKey>()
+        .cloned()
+        .ok_or(Refusal::AuditDenied)?;
     let value = req
         .extensions()
         .get::<Value>()
@@ -406,40 +434,53 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
         return Err(Refusal::InvalidIdentifier.into());
     }
     let key = id(&value, "operation_id", true)?;
-    let used = binding(ledger, &path, key, &value).await?;
+    let replay = binding(ledger, &path, key, &value).await?;
     if matches!(path.as_str(), "market/settlements" | "market/cancellations") {
         let reservation = id(&value, "reservation_id", true)?;
-        // Operation bindings are immutable. A used key must reach the ledger's
-        // replay/conflict check; a new key can consume only a SELL-offer hold.
-        let admissible: bool = if used {
-            true
-        } else {
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM wallet_operations WHERE id=$1 AND kind='reserve' AND reason LIKE 'gold-price:%')")
-                .bind(reservation).fetch_one(&ledger.pool).await?
-        };
-        if !admissible {
+        if reconciliation_kind(&ledger.pool, reservation)
+            .await?
+            .as_deref()
+            != Some("reserve")
+        {
             return Err(Refusal::ReservationMissing.into());
         }
     }
+    let call = Call {
+        route: Route::Mutation(mutation),
+        suffix: path.clone(),
+        query: None,
+        publisher,
+        bytes: raw.to_vec(),
+        value: value.clone(),
+    };
     let r = match path.as_str() {
         "transfers" => {
             let a = id(&value, "sender_account_id", false)?;
             let b = id(&value, "recipient_account_id", false)?;
+            if op_auth::enabled() && !op_auth::legacy_transfer_replay(&ledger.pool, key).await? {
+                return Err(Refusal::TransferStateUnknown.into());
+            }
             ledger.coin_account(a).await?;
             ledger.coin_account(b).await?;
             ledger
-                .transfer(key, a, b, amount(&value, "amount")?)
+                .transfer_legacy(key, a, b, amount(&value, "amount")?, &call)
                 .await?
         }
         "market/offers" => {
+            // Both a SELL and the seller side of taking a BUY open a reserve.
+            // V1 carries no operation proof. Existing reserves can still reconcile.
+            if !replay && (ledger.market_maturity_enabled() || op_auth::enabled()) {
+                return Err(Refusal::TransferStateUnknown.into());
+            }
             let a = id(&value, "seller_account_id", false)?;
             ledger.coin_account(a).await?;
             ledger
-                .reserve_offer(
+                .reserve_offer_wire(
                     key,
                     a,
                     amount(&value, "amount")?,
                     amount(&value, "gold_price")?,
+                    Some(&call),
                 )
                 .await?
         }
@@ -447,11 +488,12 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
             let b = id(&value, "buyer_account_id", false)?;
             ledger.coin_account(b).await?;
             ledger
-                .settle(
+                .settle_wire(
                     key,
                     id(&value, "reservation_id", true)?,
                     b,
                     amount(&value, "amount")?,
+                    Some(&call),
                 )
                 .await?
         }
@@ -459,11 +501,82 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
             let a = id(&value, "seller_account_id", false)?;
             ledger.coin_return_account(a).await?;
             ledger
-                .release(key, a, id(&value, "reservation_id", true)?)
+                .release_wire(key, a, id(&value, "reservation_id", true)?, Some(&call))
                 .await?
         }
     };
-    Ok(receipt(r))
+    legacy_receipt(ledger, r).await
+}
+
+async fn legacy_receipt<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
+    ledger: &Ledger<A, B, H>,
+    r: Receipt,
+) -> Result<Response, Error> {
+    let mut db = ledger.pool.acquire().await?;
+    if crate::ledger::legacy_wire_record_schema_exists(&mut db).await?
+        && let Some(bytes) = sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT receipt FROM wallet_coin_wire_v1_operations WHERE operation_id=$1",
+        )
+        .bind(r.operation_id)
+        .fetch_optional(&mut *db)
+        .await?
+    {
+        let mut value =
+            canonical::decode(&bytes, 2018, 4).map_err(|_| Refusal::TransferStateUnknown)?;
+        if value.get("result") == Some(&text("unavailable")) {
+            return Ok(failure("unavailable"));
+        }
+        if r.replayed
+            && let Value::Object(fields) = &mut value
+        {
+            fields[0].1 = text("replay");
+        }
+        return Ok(response(StatusCode::OK, value));
+    }
+    let (status, value) = legacy_receipt_value(&mut db, r).await?;
+    Ok(response(status, value))
+}
+
+pub(crate) async fn legacy_receipt_value(
+    db: &mut sqlx::PgConnection,
+    mut r: Receipt,
+) -> Result<(StatusCode, Value), Error> {
+    if let Some(snapshot) =
+        crate::purchase_maturity_receipt_in(db, r.operation_id, r.account_id).await?
+    {
+        if snapshot.pending > 0 && !matches!(r.kind.as_str(), "settlement" | "release") {
+            return Ok((
+                StatusCode::SERVICE_UNAVAILABLE,
+                obj(vec![("result", text("unavailable"))]),
+            ));
+        }
+        // Outstanding v1 obligations must reconcile. Keep the deprecated
+        // class at zero and report the operation-time transferable amount.
+        r.available_after = snapshot.transferable;
+        r.reserved_after = snapshot.reserved;
+    }
+    Ok((StatusCode::OK, receipt_value(r)))
+}
+
+// The original reserve records SELL provenance even after the hold closes.
+async fn reconciliation_kind(
+    pool: &sqlx::PgPool,
+    key: uuid::Uuid,
+) -> Result<Option<String>, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT operation.kind
+         FROM wallet_operations AS operation
+         LEFT JOIN wallet_operations AS offer
+           ON offer.id = CASE WHEN operation.kind = 'reserve' THEN operation.id
+                              ELSE operation.reference_id END
+         WHERE operation.id = $1
+           AND (operation.kind = 'transfer'
+                OR (operation.kind IN ('reserve', 'settlement', 'release')
+                    AND offer.kind = 'reserve' AND offer.reason LIKE 'gold-price:%'))",
+    )
+    .bind(key)
+    .fetch_optional(pool)
+    .await?)
 }
 
 // Validate used keys before account/reservation lookup so changing a valid
@@ -510,11 +623,10 @@ async fn binding<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
     };
     let same:Option<bool> = sqlx::query_scalar("SELECT kind=$2 AND ($3::uuid IS NULL OR account_id=$3) AND counterparty_id IS NOT DISTINCT FROM $4 AND ($5::bigint IS NULL OR amount=$5) AND reference_id IS NOT DISTINCT FROM $6 AND reason IS NOT DISTINCT FROM $7 FROM wallet_operations WHERE id=$1")
         .bind(key).bind(kind).bind(account).bind(counterparty).bind(quantity).bind(reference).bind(reason).fetch_optional(&ledger.pool).await?;
-    match same {
-        Some(false) => Err(Refusal::IdempotencyConflict.into()),
-        Some(true) => Ok(true),
-        None => Ok(false),
+    if same == Some(false) {
+        return Err(Refusal::IdempotencyConflict.into());
     }
+    Ok(same == Some(true))
 }
 
 /// Production adapters deny on missing or failed authoritative state. Grants are
@@ -567,6 +679,7 @@ pub fn configured_router(pool: sqlx::PgPool) -> Router {
     };
     let config = identities(std::env::vars().collect());
     let valid = config.is_ok();
+    let v2 = Ledger::configured_coin_v2_router(pool.clone());
     let ledger = Ledger::new(
         pool,
         WalletFlags {
@@ -581,6 +694,7 @@ pub fn configured_router(pool: sqlx::PgPool) -> Router {
         if valid { flags } else { Flags::default() },
         config.unwrap_or_default(),
     )
+    .merge(v2)
 }
 pub fn identities(vars: Vec<(String, String)>) -> Result<IdentityMap, guard::ConfigError> {
     let mut bindings = Vec::new();

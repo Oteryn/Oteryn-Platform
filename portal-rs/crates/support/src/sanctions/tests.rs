@@ -8,6 +8,10 @@ const ENABLED: Features = Features {
     game_access: true,
 };
 
+pub(super) const AUDIT_ACTOR_SOURCE_COLUMN: &str =
+    "ALTER TABLE audit_log ADD COLUMN actor_source text
+     CHECK (actor_source IS NULL OR (actor_source='operator-cli' AND actor IS NULL))";
+
 struct Database {
     pool: PgPool,
     admin: PgPool,
@@ -49,6 +53,9 @@ impl Database {
             include_str!("../../../../migrations/20261105155256_t03_accounts.sql"),
             include_str!("../../../../migrations/20261105170000_t10_rbac_audit.sql"),
             include_str!("../../../../migrations/20261105190100_t19_native_admissions.sql"),
+            include_str!(
+                "../../../../migrations/20261128120400_gap_id_5_admission_replay_generation.sql"
+            ),
             include_str!("../../../../migrations/20261105220235_t34_sanctions.sql"),
             include_str!("../../../../migrations/20261105231600_support_sanction_revisions.sql"),
             include_str!("../../../../migrations/20261105144852_t02_web_sessions.sql"),
@@ -61,6 +68,9 @@ impl Database {
         ] {
             sqlx::raw_sql(migration).execute(&pool).await?;
         }
+        sqlx::query(AUDIT_ACTOR_SOURCE_COLUMN)
+            .execute(&pool)
+            .await?;
         let session_generation =
             include_str!("../../../../migrations/20261115110002_fix_02_identity.sql")
                 .lines()
@@ -585,6 +595,7 @@ async fn db_http_admission_success_then_suspension_denies_fresh_and_replay() -> 
     };
     let path = std::env::temp_dir().join(format!("sanctions-service-{}", Uuid::now_v7()));
     std::fs::write(&path, format!("{:x}", Sha256::digest(b"synthetic-service")))?;
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     let tokens = admission::ServiceTokens::from_files(&path, None)?;
     std::fs::remove_file(path)?;
     let app = admission_router(

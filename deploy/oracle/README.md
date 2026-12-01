@@ -122,8 +122,10 @@ and `edge.compose.yml` with `Caddyfile`. Only Caddy publishes 80/443; database,
 PHP and internal proxy listeners remain private. The trusted edge and internal
 proxy have exact addresses 172.18.0.10 and 172.18.0.5. Canonical APP_URL is
 https://oteryn.com with Secure cookies. Certificates persist in named volumes.
-Apex DNS is a proxied CNAME to the Cloudflare Tunnel (below); www, gateway, login
-and game use DNS-only records for 158.180.58.90. Existing mail records are preserved.
+`oteryn.com`, `www.oteryn.com`, `api.oteryn.com` and `ssh.oteryn.com` are proxied
+CNAMEs to the Cloudflare Tunnel. `game.oteryn.com` is a DNS-only A record for
+158.180.58.90. Gateway and login retain their DNS-only records for that address.
+Existing mail records are preserved.
 
 Native Game shares :443. The edge image (`edge.Dockerfile`: stock Caddy 2.11.7
 plus caddy-l4 v0.1.3, both pinned) runs a layer4 listener wrapper ahead of TLS:
@@ -144,25 +146,32 @@ stock image rejects that block, so change both together.
 
 ### Cloudflare Tunnel
 
-`oteryn.com` reaches the edge only through the Cloudflare Tunnel `oteryn-portal`.
+`oteryn.com`, `www.oteryn.com` and `api.oteryn.com` route through the
+Cloudflare Tunnel `oteryn-portal`.
 `tunnel.compose.yml` runs the pinned `cloudflared` at the fixed private address
-172.18.0.20; it opens outbound connections to Cloudflare and forwards to
-`https://172.18.0.10:443` with origin server name `oteryn.com`. The `Caddyfile`
-trusts forwarding only from 172.18.0.20 and the apex site imports `tunnel_only`,
-which aborts any other peer, so a direct request to 158.180.58.90 for oteryn.com is
-dropped. www, gateway, login and game stay DNS-only and are unaffected.
+172.18.0.20 and opens outbound connections to Cloudflare. The `Caddyfile`
+trusts forwarding only from that peer. The apex and API guards abort requests
+from any other peer before site `handle` blocks run. Cloudflare Access restricts
+`ssh.oteryn.com` to the owner. Host SSH on TCP port 22 is reachable only from
+`172.16.0.0/12`, `10.0.0.0/24`, and through the tunnel.
 
-Host files, never committed: `/opt/oteryn-oracle/tunnel/` (mode 700, owner 65532)
-holds `config.yml` (tunnel id, `credentials-file`; ingress first sends path
-`^/\.well-known/acme-challenge/` to `http://172.18.0.10:80`, then `oteryn.com` ->
-`https://172.18.0.10:443` with `originRequest.originServerName: oteryn.com`, then
-`http_status:404`) and the tunnel credentials JSON. The account `cert.pem` from
-`cloudflared tunnel login` stays in a separate root-only directory and is mounted
-only into one-off `cloudflared tunnel ... route dns` runs. Start with
+The private host directory `/opt/oteryn-oracle/tunnel/` (mode 700, owner 65532)
+holds `config.yml` and the tunnel credentials JSON. Ingress first sends
+`^/\.well-known/acme-challenge/` to `http://172.18.0.10:80`, then routes
+`oteryn.com`, `www.oteryn.com` and `api.oteryn.com` in that order to
+`https://172.18.0.10:443` with `originRequest.originServerName` set to each
+rule's hostname. Next, `ssh.oteryn.com` routes to `ssh://<host>:22`. The final
+rule returns `http_status:404`. See [EDGE_TUNNEL.md](EDGE_TUNNEL.md) for the
+ingress configuration.
+
+The account `cert.pem` from `cloudflared tunnel login` stays in a separate
+root-only directory and is mounted only into one-off
+`cloudflared tunnel ... route dns` runs. Start with
 `docker compose -f tunnel.compose.yml up -d` and wait for four registered
-connections in its log before changing DNS. The apex record must be a proxied
-CNAME to `<tunnel id>.cfargotunnel.com`; `route dns --overwrite-dns` replaces only
-a CNAME, so an existing apex A record is changed to that CNAME in place.
+connections in its log before changing DNS. The four tunnel hostnames use
+proxied CNAMEs to `<tunnel id>.cfargotunnel.com`. The
+`route dns --overwrite-dns` command replaces only a CNAME. Change an existing
+A record to the corresponding CNAME in place.
 
 The ACME path rule makes certificate issuance and renewal independent of the
 current origin certificate: Let's Encrypt validates HTTP-01 through Cloudflare and
@@ -171,20 +180,16 @@ the tunnel to Caddy's port 80 (TLS-ALPN-01 cannot pass the proxy). Verified on
 TLS hop to `:443` alone answered 502 to the validation while that host had no
 certificate.
 
-Rollback: change the apex back to a proxied A record for 158.180.58.90, then in the
-`Caddyfile` put the Cloudflare ranges back in `trusted_proxies` and in the
-`tunnel_only` matcher (or drop the import), and reload the edge.
-
 ### Machine API host
 
-`api.oteryn.com` is a DNS-only A record for 158.180.58.90 with its own ACME
-certificate. It serves native clients without Cloudflare in the path, so zone bot
-protection (Bot Fight Mode, challenges) never answers a non-browser client. The
-site passes only `/v1/game-auth/tickets` (rewritten as on the apex),
-`/oauth/token`, `/api/v1/*` and `/updates/*` to the portal and answers 404 for
-everything else; browser steps such as `/oauth/authorize` stay on `oteryn.com`.
-Protection there is the portal's own authentication and rate limits. The same paths
-keep working on `oteryn.com` until every native client uses the api host.
+`api.oteryn.com` has its own ACME certificate and is served only through
+the Cloudflare Tunnel. Cloudflare serves the machine paths without challenges.
+The site passes `/v1/game-auth/tickets` (rewritten as on the apex),
+`/oauth/token`, `/api/v1/*`, `/v1/client/directory` and `/updates/*` to the portal.
+`/v1/client/channel-probes` is reserved pending a Portal handler. The machine
+host returns 404 for unmatched paths. Browser steps such as `/oauth/authorize` stay on `oteryn.com`.
+The portal applies its own authentication and rate limits. The same paths keep
+working on `oteryn.com` until every native client uses the API host.
 
 Recreating `portal` also requires recreating `portal-gateway`, which shares its
 network namespace; otherwise the gateway keeps a stale namespace and answers 502.
@@ -277,8 +282,8 @@ rechecks after build, builds native ARM64, backs up, preserves root-owned privat
 configuration and migrates through the existing owner connection. Platform keeps
 all three Oracle overrides, including the canonical migrated storage volume.
 Game keeps deployed World/content and routes every restart through the durable
-controller. Failures remain closed for operator reconciliation; no automatic
-schema rollback, destructive volume operation or trust reset is performed.
+controller. Platform uses the verified pre-migration restore point described below. Game
+failures remain closed for operator reconciliation.
 The runner never installs or upgrades the root wrapper/controller itself.
 
 Before enabling these runners, disable the retired Synology runtime workflows,
@@ -303,6 +308,141 @@ verified with `pg_verifybackup`, including WAL; logical archives must pass
 `pg_restore --list`. Keep failed partials for diagnosis and retain completed
 migration-era backups until an explicit retention decision. The timer is enabled
 and persistent; the first verified backup completed 20261015T220119Z.
+
+## Platform PostgreSQL backup
+
+Install `platform-backup.py` root-owned with mode 0700 in `/opt/oteryn-oracle/`
+and `oteryn-platform-backup.service` and `oteryn-platform-backup.timer` in
+`/etc/systemd/system/`. The job uses the Portal container's local socket as
+`oteryn_portal`. For peer authentication on the replication connection, configure
+`local replication oteryn_portal peer map=portal_backup` in `pg_hba.conf`
+and `portal_backup postgres oteryn_portal` in `pg_ident.conf`, then reload
+PostgreSQL. After `systemctl daemon-reload`, start
+`oteryn-platform-backup.service` for the initial backup and enable the daily
+02:30 UTC schedule with `systemctl enable --now oteryn-platform-backup.timer`.
+
+Verified physical backups and custom-format dumps appear under `base/` and
+`dump/` in `oteryn-oracle_postgres_backup`. Leave room to extract the physical
+backup on the same volume. Failed runs keep hidden partial directories for
+diagnosis. Check `/opt/oteryn-oracle/state/platform-backup/platform-backup.json`
+for the last run's result.
+
+## Off-site backup and restore test
+
+1. Enable **R2 Object Storage** in the Cloudflare dashboard. Create the private
+   bucket `oteryn-backups`. Create an R2 API token with **Object Read & Write**
+   access limited to that bucket. Save the S3 endpoint shown in the dashboard,
+   access key ID, and secret access key.
+2. On a separate operator machine, run `age-keygen -o oteryn-restore.agekey` and
+   export the public key with `age-keygen -y oteryn-restore.agekey`. Keep the
+   private key offline with a separate recovery copy. Transfer only the public
+   key to the Oracle server.
+3. On Oracle, install Python 3, `age`, and a version of `rclone` with the
+   Cloudflare S3 provider. As root, create `/etc/oteryn/offsite/` with mode 0700.
+   Create these root-owned mode 0600 files. Each holds one value.
+
+   | File | Value |
+   | --- | --- |
+   | `endpoint` | Account S3 API HTTPS endpoint from the dashboard |
+   | `bucket` | `oteryn-backups` |
+   | `access-key-id` | Scoped token's S3 access key ID |
+   | `secret-access-key` | Scoped token's S3 secret access key |
+   | `age-recipient` | Public `age1…` recipient |
+
+   The jobs read the Docker backup volumes `oteryn-oracle_postgres_backup` and
+   `oteryn-oracle-game_game_backup` on the host. Confirm the Platform sidecar's
+   volume at `/var/lib/oteryn-postgres-backup`. If it has a different name, put
+   the name in `/etc/oteryn/offsite/platform-volume` with mode 0600. The Platform
+   spool uses `wal/`, `base/<stamp>/`, and `dump/<stamp>/`. The Game spool uses
+   `wal/` and `daily/<stamp>/`.
+
+   The Platform drill counts `public.accounts` and `public.account_characters`.
+   The default Game probe counts `admin_read.characters`. Both default to the
+   latest successful version in `public._sqlx_migrations`. If the deployed Game
+   schema uses other relations, supply one line of JSON in a root-owned
+   mode 0600 `/etc/oteryn/offsite/game-probes.json`. Set `tables` to a list of
+   schema-qualified relations to count and `migrations` to the schema-qualified
+   migration relation. For a custom migration relation, expose applied
+   migration versions in an integer `version` column.
+4. Install both scripts in `/opt/oteryn-oracle/` and both service/timer pairs
+   in `/etc/systemd/system/`. Pull the same pinned PostgreSQL 18.6 image used by
+   `game-db.compose.yml`. Allow scratch space for staged files, their tar and
+   ciphertext, and one unpacked cluster with its replay WAL. Start the initial
+   upload and restore drill, then enable both timers.
+
+   ```bash
+   systemctl daemon-reload
+   systemctl start oteryn-offsite-backup.service
+   systemctl start oteryn-restore-test.service
+   systemctl enable --now oteryn-offsite-backup.timer oteryn-restore-test.timer
+   ```
+
+### Copy, retention, and verification
+
+The hourly job writes one age-encrypted tar per completed base backup, logical
+dump, or WAL and SHA-256 pair. Platform uses the sidecar's published checksums.
+For Game, which publishes physical backups and dumps by rename, the job checks
+the SHA-256 of the staged bytes against the source and runs `pg_verifybackup`
+or reads the full dump with `pg_restore --file=/dev/null` before encryption.
+Object keys encode the cluster, artifact name, timestamps, and hashes.
+Bucket access remains private.
+
+Retention keeps every base backup and WAL in the last 35 days, one earlier base
+and the WAL needed to bridge into that window, and the newest base per UTC
+calendar month across the current and preceding eleven months. It keeps
+timeline history and retains logical dumps for 35 days. Older monthly bases
+include their streamed WAL and can be restored to the end of the base backup.
+The first run can seed only the history still available locally. Remote
+retention is independent of local spool pruning.
+
+Enable Cloudflare **Bucket Locks** for the backup prefix where available. Set
+minimum lock periods that support the retention policy. R2 measures
+age-based locks from upload, so seeding older local artifacts can delay
+scheduled deletions. A refused delete fails the job and is retried on a later
+run. Use the provider's lock controls and keep lifecycle expiration rules off
+this prefix so retention preserves the bridge and monthly bases.
+
+The weekly job runs Sunday at 04:10 UTC. It restores both databases to ten
+minutes before the run started in isolated PostgreSQL 18.6 containers using
+scratch volumes. It downloads and hashes the encrypted base and every archived
+WAL object used, comparing them with root-owned upload receipts and with
+checksums of the local artifacts used for recovery. It runs `pg_verifybackup`,
+requires promotion at the configured target, and records the table counts and
+latest migration versions before removing the scratch resources. Recovery
+needs an archived transaction past the target. If the databases are idle or
+archiving or upload is delayed, the job can fail until sufficient WAL arrives
+and is copied.
+
+Monitor both systemd units for failure and check the timestamps and `ok` in
+`/opt/oteryn-oracle/state/offsite/offsite-backup.json` and `restore-test.json`.
+Preserve a protected copy of `receipts.sqlite3` from that same state directory
+while both jobs are stopped. The receipts bind local plaintext hashes to
+uploaded ciphertext hashes and contain no R2 credentials or restore key.
+
+### Recovery from R2
+
+Use an isolated operator machine with the offline age identity and separately
+configured bucket access. List `oteryn-pg-v1/` with rclone. For each database,
+choose the latest base completed before the incident target, then download its
+object and the required WAL objects and timeline history. Compare each
+download's SHA-256 with the second hash in its object filename, preferably
+against the preserved receipts. For each download, decrypt and extract into a
+private scratch directory.
+
+```bash
+age --decrypt -i /secure/operator/oteryn-restore.agekey -o payload.tar download.tar.age
+tar -xf payload.tar -C /private/recovery/spool
+```
+
+Extract base objects into separate directories and WAL objects into a common
+WAL directory for that database. Verify the archived WAL SHA-256 pairs and
+Platform `SHA256SUMS`. Unpack `base.tar.gz`, unpack `pg_wal.tar.gz` into
+`pg_wal/`, copy in `backup_manifest`, and run PostgreSQL 18.6
+`pg_verifybackup`. Configure a network-isolated scratch instance with
+`recovery.signal`, a checksum-validating `restore_command`, and the intended
+recovery target. For a monthly base outside the WAL window, use
+`recovery_target = 'immediate'` to reach the end of that base. Confirm promotion,
+counts, and migration version before using the recovered data.
 
 
 Oracle releases use root-private component candidate/current JSON journals in
@@ -331,9 +471,15 @@ image preflight is not evidence that a schema migration committed.
 
 ### Runner deploy of the live portal (/opt/oteryn-portal)
 
+For an incident, use the [Platform incident and recovery runbook](../../docs/operations/INCIDENT_RECOVERY_RUNBOOK.md)
+for status, isolation, release-journal reconciliation, and the off-host
+handover. Before relying on the [R2 restore procedure](#recovery-from-r2),
+verify the Platform spool and WAL receipts against the live `portal-pg`
+cluster. The runner takes a separate verified physical restore point before each release.
+
 The `platform` branch of `actions-deploy.py` deploys the live portal layout on
-oteryn-vps. It does not create or migrate that layout; it only replaces the app
-image of an installed one.
+oteryn-vps. It operates on the installed layout and migrates its database during the
+maintenance window.
 
 The Platform workflow sends
 `deploy-signup-legal-v1 <40-character SHA> <run ID> <run attempt>`. Install
@@ -361,6 +507,8 @@ every outcome. Then the existing Game steps run unchanged: re-qualification of t
 exact main head (a Game merge during the window aborts the deploy), backup,
 journal, stop, migrate, image swap and supervisor start.
 
+### Live Portal host layout and preflight
+
 - Layout it expects: `/opt/oteryn-portal/compose.yml` (project `oteryn-portal`,
   services `portal-pg`, `portal`, `portal-worker`, `portal-gateway`, external
   network `oteryn-oracle_private`) with exactly two `image: oteryn-portal:<tag>`
@@ -368,7 +516,7 @@ journal, stop, migrate, image swap and supervisor start.
   most one `GATEWAY_VERSION=` line. Anything else is refused before any effect.
   The manual checkout under `src/` is never used.
 - Build: the qualified source archive under `/opt/oteryn-build`,
-  `docker build -f deploy/oracle/portal.Dockerfile portal-rs` (timeout 2 h),
+  `docker build --build-arg OTERYN_BUILD_COMMIT=<full-sha> -f deploy/oracle/portal.Dockerfile portal-rs` (timeout 2 h),
   tagged `oteryn-portal:<sha8>-arm64` and labelled with the full revision. The
   recipe keeps the live runtime: Ubuntu 26.04, uid 10001, `/app/oteryn-portal`,
   `/app/static`, `/app/migrations`. It must be arm64 and pass
@@ -437,30 +585,211 @@ journal, stop, migrate, image swap and supervisor start.
   The host helper runs `portal check-signup-legal` against that configuration
   before backup, migration or service replacement, and again after migration
   before service replacement.
-- Release: recheck authority, `pg_dump -Fc` inside `oteryn-portal-portal-pg-1`
-  to a staged file checked with `pg_restore --list` and published as
-  `state/actions/<sha>-platform.dump` (0600), recheck, journal `prepared` with the
-  previous image, save `<sha>-portal.compose.before` and
-  `<sha>-portal.gateway.before`, rewrite both files in place (owner and mode
-  kept), `docker compose -p oteryn-portal -f /opt/oteryn-portal/compose.yml run
-  --rm -T portal migrate`, then `up -d portal portal-worker portal-gateway`.
-- Readiness: all four containers running, not restarting and not unhealthy;
-  `portal`, `portal-worker` and `portal-gateway` on one image whose revision label
-  is the recorded release; `GET /readyz` on port 8080 at the portal's
-  `oteryn-oracle_private` address, sent from the host (the image has no HTTP
-  client and the port is not published; `/readyz` includes the database check).
-  Both localized signup routes, `/en/register` and `/pl/register`, must also
-  respond directly with HTTP 200.
-  This assumes the portal listens on `0.0.0.0:8080` inside its container, as
-  the edge already requires (`OTERYN_BIND` defaults to loopback).
-  A release is ready after two consecutive passing samples with unchanged
-  restart counts, within 180 s.
-- Failure after the rewrite (migration, start or readiness): both files are
-  restored, the previous image is started again with `up -d`, and the pending
-  journal stays, so `status` and the next `deploy` report reconciliation. The
-  database is never dropped or restored automatically.
-- `status` fails until the first runner deploy records a release, since there
-  is no recorded revision to compare with before that.
+
+### Production Portal maintenance window
+
+Until final production the owner allows Portal deploys at any time (decision
+2026-12-01). While `/opt/oteryn-oracle/maintenance-anytime` exists (root-owned,
+empty) the helper does not wait for the window below; the backup, maintenance
+page and rollback still run. Remove the file to restore the scheduled window.
+
+The owner selected **04:00 Europe/Warsaw** for production Portal deploys on
+2026-11-29. Install the reviewed helpers and matching systemd units as root on
+Oracle. Install the updated Caddyfile in the edge Compose directory before
+enabling the timer. If installation replaces the bind-mounted file's inode,
+recreate the edge container so it mounts the new file. Confirm the running
+edge uses these routes and that its loopback Caddy admin API is available.
+
+```sh
+install -o root -g root -m 0755 deploy/oracle/actions-deploy.py /opt/oteryn-oracle/
+install -o root -g root -m 0644 deploy/oracle/maintenance.py /opt/oteryn-oracle/
+install -o root -g root -m 0644 deploy/oracle/maintenance.service /etc/systemd/system/oteryn-portal-maintenance.service
+install -o root -g root -m 0644 deploy/oracle/maintenance.timer /etc/systemd/system/oteryn-portal-maintenance.timer
+systemctl daemon-reload
+systemctl enable --now oteryn-portal-maintenance.timer
+systemctl list-timers oteryn-portal-maintenance.timer
+```
+
+The timer opens the host window at 04:00 local time, including DST changes.
+A missed tick is skipped. The timer signals the window and leaves release
+selection and approval to the operator. Schedule the existing manual
+`Oracle Operations` dispatch and obtain its environment approval ahead of the
+window. Use known build times or a warm Docker build cache so the candidate
+finishes build and preflight between 03:15 and 04:05 Warsaw time. A candidate
+that arrives early within that interval waits for the timer. The host
+reauthorizes the exact protected-main commit and active job before taking
+traffic offline and again before migration. If the build or approval misses
+the window, dispatch a fresh run for a subsequent window.
+
+Before the first production rollout, rehearse the whole sequence on an
+isolated replica of the retained layout and time the backup, migration and
+restore on representative data. Verify these host prerequisites.
+
+- The standard edge container is `oteryn-oracle-edge-edge-1` with a writable,
+  persistent `/config` volume. The marker inside that volume provides a
+  bilingual 503 with `Retry-After: 300` and `Cache-Control: no-store` on the
+  public Portal, www, gateway, login and API hosts. Tunnel origin restrictions
+  and the native gameplay TCP relay continue to apply.
+- `portal-pg` is a dedicated Portal primary, with `PGDATA` a real
+  subdirectory of a single retained volume (for example
+  `/var/lib/postgresql/18/docker` on PostgreSQL 18). Its parent directory must
+  be writable by the container's `postgres` OS user. The cluster uses no
+  symlinks, custom tablespaces or separate WAL mount. Configure the WAL
+  archive and verify its spool before the deployment. During rollback
+  the edge stays in maintenance until PostgreSQL promotes at the backup
+  cut and confirms archival of the new timeline history and first WAL
+  segment. The image provides
+  `pg_basebackup`, `pg_verifybackup`, `psql`, `tar` and GNU coreutils.
+  The configured `POSTGRES_USER` must be able to connect and take physical
+  replication backups over the local socket as OS user `postgres`. The same
+  role must be able to switch WAL and inspect archive status files.
+  Use a local HBA rule for this purpose with peer authentication and an
+  ident map if the names differ. Allow space for a second database directory
+  under the volume and the private archive under `state/actions`.
+- The Portal and database containers need a restart policy that honors an
+  explicit stop across Docker daemon restarts, such as `unless-stopped`.
+  Suspend maintenance-time access through direct internal ingress and any
+  independent database writer. Keep externally visible effects fenced until
+  the edge reopens, including outbound integrations a starting worker could
+  consume. The restore point rewinds PostgreSQL. Any effects already accepted
+  by SMTP, payment providers or Game require their own reconciliation.
+
+The runner writes a private pending journal and saves the live Compose and
+gateway files before setting the edge marker. It stops and verifies serve,
+worker and gateway before taking a physical base backup with streamed WAL.
+It verifies the PostgreSQL manifest and WAL with `pg_verifybackup`, then
+fsyncs and publishes `state/actions/<sha>-platform.base.tar` (0600).
+Backup and migration each have a five-minute execution budget. The migration
+runs without Compose dependencies under the reserved container name
+`oteryn-portal-maintenance-migrate`. The host uses `curl` for private HTTP
+probes. Candidate serve must pass container checks, the Portal schema and core
+relation probe, private `/readyz`, and both signup locales. Gateway must pass
+private HTTP `/health` and the configured issuer dependency check when native
+Gateway login is enabled.
+These checks run before the worker starts. The final gate repeats them and
+requires all four containers running, the three application roles on the exact
+image, and a completed worker cycle newer than its Docker start time and less
+than 60 seconds old. The progress check assumes one worker and synchronized
+Oracle/PostgreSQL clocks. Each readiness phase requires two passing samples with
+stable container IDs, start times and restart counts under one 60-second
+deadline. Public `/healthz` and Gateway `/health` report liveness. The runner
+then records activation intent, removes the marker and records the ready release
+and receipt.
+
+On a migration, start or readiness failure, the runner removes any remaining
+migration container and stops application roles again. It stops PostgreSQL,
+extracts and verifies the archive, swaps in the verified data directory and
+waits for the restored primary. Only then does it restore the saved Compose
+files and start the predecessor. Rollback verifies its retained image and
+private `/readyz` under the same deadline, compatible with releases that predate
+the readiness CLI. An earlier failure before
+migration can restart the predecessor using its existing database. A restore
+or predecessor readiness failure leaves the edge in maintenance. Keep the
+archive and the displaced directory (`.portal-displaced.*` beside `PGDATA`)
+under operator custody until reconciliation and retention are approved.
+
+A failed or interrupted run retains `state/actions/platform-pending.json` and
+blocks another deployment. Read it alongside the private failure log, the
+edge marker, live container state and saved configuration **while holding
+`state/actions/deployment.lock` exclusively**. Before `activating`, keep the
+edge closed and stop all Portal roles and any leftover migration container. A
+journal with `restore_required=true` requires restoring the recorded archive
+to the recorded PostgreSQL container and verifying the resulting primary
+before starting the predecessor. If interrupted during the data-directory
+swap, inspect `.portal-restore.*` and `.portal-displaced.*` while PostgreSQL is
+stopped. Use the recorded verified backup to resolve any ambiguous state.
+For `activating` or `ready`, reconcile forward after checking what Caddy
+served. Live traffic may already have written to the candidate database.
+Finish the current record and receipt as appropriate, verify the running
+release and probes, then archive the pending journal and clear the edge marker.
+Before the first runner-managed release, `status` has no current record to
+compare with.
+
+To rehearse backup and restore with PostgreSQL 18.6 on an isolated Docker
+daemon, run `python3 deploy/oracle/test_maintenance.py`. This starts disposable
+containers and runs the same backup and restore routines the host uses.
+
+### Independent monitoring and Discord paging
+
+Run `monitoring.compose.yml` on a separate Linux Docker host with a separate
+failure domain and outbound HTTPS and SMTP probe access. The observer runs
+Prometheus, Blackbox Exporter, Alertmanager, the Discord receiver and a
+provisioned Grafana dashboard. Their listeners are loopback-only. Use local
+access or a separate authorized SSH forward to reach Grafana on port 13000.
+The public portal and SMTP TLS probes run from the observer. The worker probe
+and authenticated metrics scrape use the private Oracle SSH forward. SMTP
+probes negotiate TLS without sending mail. Prometheus pages on failed or absent
+signals and can report a full Oracle outage while the observer remains up.
+
+1. Install the updated edge config and Compose file on Oracle. The edge
+   publishes the monitoring listener only as `127.0.0.1:19080`. It proxies
+   `/metrics` and `/release/worker`. Public ingress answers 404 for both.
+   Supply a random scrape token as `OTERYN_METRICS_TOKEN` in the existing
+   owner-protected Portal serve environment and restart that role. On the
+   observer, place the same token in
+   `/etc/oteryn/monitoring/metrics-token`, mode 0400, owned by UID 65534.
+   Keep the token out of shell history, command arguments and logs.
+2. On Oracle, grant a dedicated SSH identity local forwarding only, to
+   `127.0.0.1:19080`. Use `MaxSessions 0`, `AllowTcpForwarding local` and
+   `PermitOpen 127.0.0.1:19080` in the account's `Match User` block and
+   disable agent, X11 and remote forwarding for that identity. Pin Oracle's
+   verified host key in an owner-managed known-hosts file. On the observer
+   install `monitoring/oracle-monitor-tunnel.service`, create its dedicated
+   `oteryn-monitor` account, and configure
+   `/etc/oteryn/monitoring/oracle-ssh.conf` for that account.
+
+   ```sshconfig
+   Host oracle-monitor
+       HostName <Oracle SSH host>
+       User <dedicated Oracle monitor user>
+       IdentityFile /etc/oteryn/monitoring/oracle-ssh-key
+       UserKnownHostsFile /etc/oteryn/monitoring/oracle-known-hosts
+       BatchMode yes
+       IdentitiesOnly yes
+       StrictHostKeyChecking yes
+       ExitOnForwardFailure yes
+       ServerAliveInterval 15
+       ServerAliveCountMax 2
+       LocalForward 127.0.0.1:19080 127.0.0.1:19080
+   ```
+
+3. Put the configured submission service in
+   `/etc/oteryn/monitoring/targets/smtp.json`. For implicit TLS, use the
+   `smtp_implicit` module and the matching port. Use a DNS name that matches
+   the provider certificate.
+
+   ```json
+   [{"targets":["smtp.example.invalid:587"],"labels":{"module":"smtp_starttls"}}]
+   ```
+
+4. The owner creates a webhook in the intended Discord channel under
+   **Edit Channel → Integrations → Webhooks → New Webhook**. Copy the webhook
+   URL directly into `/etc/oteryn/alerts/discord-webhook-url` on the observer
+   using a secure editor. The file must be regular, mode 0400 or 0600, owned
+   by UID 65534. Set `OTERYN_DISCORD_WEBHOOK_FILE` to use a different host
+   path. Create the Grafana admin password file at
+   `/etc/oteryn/monitoring/grafana-admin-password`, mode 0400, owned by UID
+   472. These files are mounted read-only. After replacing a file, recreate
+   the affected service so the bind mount follows the replacement.
+5. Start the tunnel and run
+   `docker compose -f deploy/oracle/monitoring.compose.yml up -d` on the
+   observer. Check that Prometheus sees the three probes and the private
+   scrape, and open **Oteryn Portal operations** in Grafana. Alertmanager
+   groups by severity, waits 30 seconds to group new alerts, and batches
+   updates per severity at five-minute intervals. Unchanged firing groups
+   repeat after four hours. Recovery messages use the same route. Discord
+   receives the alert status, severity, service and fixed rule summary.
+   The local receiver logs delivery failures without the URL or response
+   body. Inspect it with
+   `docker compose -f deploy/oracle/monitoring.compose.yml logs discord`.
+
+Before activation, run `python3 deploy/oracle/monitoring/test_monitoring.py`
+with `prometheus`, `promtool`, `alertmanager`, `amtool`,
+`blackbox_exporter`, `caddy` and `openssl` on PATH. In the disposable observer drill,
+confirm firing and recovery, suppression of duplicate notifications,
+missing database and SMTP signals, and paging after the test origin is
+stopped. On the installed observer, confirm the owner receives a controlled
+test notification in the intended Discord channel.
 
 ### Rust application deployment
 
@@ -539,6 +868,27 @@ The gateway also trusts only Caddy at `172.18.0.10`, and receives the same singl
 resolved client address header. Native login/recovery and browser account/source
 budgets therefore keep independent client identities behind the edge.
 
+## Legacy account mail erasure
+
+Account disposal defers while any matching mail job has a live lease. The
+retention worker retries the closure after delivery finishes or the lease
+expires. Account-exists mail participates in the same disposal transaction.
+For a closure already disposed by the old routine, an authorized database
+operator can call `platform_dispose_account(closure_id)` to purge residual
+mail without changing its original disposal receipt. If a lease is active,
+the operator can retry the call after the lease ends.
+
+For closures finalized before address digests were captured, an authorized
+database operator can use `platform_erase_legacy_invitations(closure_id,
+referral_ids, staff_ids)` after the ordinary 30-day eligibility period, including
+after disposal. Verify each invitation's attribution using trusted closure
+evidence. Bind the closure UUID and the two UUID arrays as parameters and pass
+an empty array for an unused invitation type. The transaction removes only the
+selected pre-finalization invitations and their referral attempts. It returns
+the count of removed invitations, and replay returns zero. When surviving
+records cannot establish a reliable match, return the case to Identity and
+Privacy for disposition.
+
 ## Staging
 
 Oracle staging runs from a root shell on the host. It accepts the current
@@ -554,26 +904,35 @@ install -m 0644 deploy/oracle/staging.Dockerfile deploy/oracle/staging.compose.y
 
 The host needs Python 3.11+, Git, OpenSSL, Docker Engine 28+ with BuildKit and
 Compose v2, at least four CPUs and 10 GiB RAM. The largest running staging
-workload, including the stack and browser qualification, is capped at 2.4 CPUs
-and under 6 GiB RAM. Cargo builds use two jobs and staging-specific cache IDs.
+workload, including the stack and browser qualification, is capped at 2.45 CPUs
+(2.55 with the optional tunnel) and under 6 GiB RAM. Cargo builds use two jobs
+and staging-specific cache IDs.
 The CLI refuses a held production deployment lock or a pending production
 deployment when it starts, before building, and before replacing staging.
 Each check releases its shared read lock immediately.
 
 ```sh
-python3 /opt/oteryn-staging/staging-deploy.py deploy <full-sha>
-python3 /opt/oteryn-staging/staging-deploy.py deploy <full-sha> ''
+python3 /opt/oteryn-staging/staging-deploy.py deploy <full-sha> --deploy-only
+python3 /opt/oteryn-staging/staging-deploy.py deploy <full-sha> --full-suite
 python3 /opt/oteryn-staging/staging-deploy.py deploy <full-sha> specs/legal-pages.spec.mjs
 python3 /opt/oteryn-staging/staging-deploy.py deploy <full-sha> specs/legal-pages.spec.mjs --pg-tests oteryn-db,oteryn-web
 python3 /opt/oteryn-staging/staging-deploy.py status
 python3 /opt/oteryn-staging/staging-deploy.py logs
+python3 /opt/oteryn-staging/staging-deploy.py status <full-sha>
+python3 /opt/oteryn-staging/staging-deploy.py logs <full-sha>
 ```
+
+A bare `deploy <full-sha>` or `--full-suite` runs the full `pl-1440` Playwright
+project. Use `--deploy-only` to deploy without tests. `--pg-tests` requires
+full-suite or single-spec qualification and runs the requested crates after
+Playwright.
 
 A successful launch returns as soon as the deploy is queued. `status` shows the
 serving SHA and live readiness, plus the latest deploy phase and summary.
 `logs` prints that deploy's phase history and summary. Both commands return 0
 for a passed run, 1 for a failed run and 2 while work is pending or before the
-first deploy. The detailed state is under `/opt/oteryn-staging/run/<sha>/`.
+first deploy. Pass a SHA to read that run even if another deploy becomes
+the latest. The detailed state is under `/opt/oteryn-staging/run/<sha>/`.
 Keep the generated environment files and captured mail private.
 
 Each replacement recreates PostgreSQL, migrates it, installs the testing legal
@@ -585,20 +944,47 @@ the sample SQL and the atlas files. The staging portal is reachable on
 `portal-public`, a second `serve` on the
 same database whose origin comes from `/opt/oteryn-staging/public-origin`
 (one `https://<hostname>` line; without the file it is the loopback origin).
-Put the tunnel hostname there when staging is published behind Cloudflare
-Access, so CSRF, passkeys and mail links match the address people use. The
-staff panel runs only on its own
+Put the public HTTPS hostname there so CSRF, passkeys and mail links match
+the address people use. The staff panel runs only on its own
 host, named in `/opt/oteryn-staging/admin-origin` (one `https://<hostname>`
-line, different from `public-origin`, routed by the same tunnel to port 18080).
+line, different from `public-origin`).
 Cookies are host-only, so staff sign in there separately from the player
 portal; without the file the staff panel stays off. Passkeys are bound to the
 public host, so staff use TOTP on the staff host. Mail goes to the stack's authenticated
 STARTTLS catcher. No Game server or payment provider is connected.
 
+### Optional staging Cloudflare Tunnel
+
+1. Create a remotely managed tunnel for staging in Cloudflare Zero Trust. Set
+   `public-origin` to the HTTPS hostname you will publish. If using a staff
+   hostname, set `admin-origin` as well.
+2. Store the connector token in `/opt/oteryn-staging/tunnel-token` as a nonempty
+   regular file owned by `root:root` with mode `0600`. Use your secret manager
+   or a private root-only editor to populate the file. The deploy helper checks
+   the metadata, then mounts the file read-only into the connector.
+3. Publish each staging hostname in the tunnel dashboard with service
+   `http://portal-public:8080`, preserving the public Host header. Set up the
+   proxied DNS route to that tunnel and keep the staging Cloudflare Access
+   policies on the published hostnames. If browser tests need the staging mail
+   view, add a higher-priority path rule `/__mailpit/.*` to
+   `http://ingress:8080` under Access. Keep Cloudflare's original visitor IP
+   header enabled and leave Pseudo IPv4's overwrite mode off.
+4. Run the normal staging deploy. It waits for the connector to register
+   a connection with Cloudflare. Check `/readyz` locally and through the
+   Access-protected hostname. The helper starts the optional service and selects
+   `OTERYN_TRUSTED_PROXY_MODE=cloudflare-tunnel` for `portal-public` together.
+   Its `OTERYN_TRUSTED_TUNNEL_PEER=172.31.254.2` matches the connector's
+   address on the isolated Docker network.
+
+Without the token file, the deploy uses the loopback ingress on port 18080
+and the existing `X-Forwarded-For` mode. Caddy continues using the forwarded
+mode for its Oracle routes. To roll back staging, switch the DNS route back
+to your fallback and remove the staging token file before redeploying.
+
 ### Staging test accounts
 
 Use `<name>@staging.invalid` on the player portal or, for staff, on the
-configured staff host (`staging-admin.oteryn.com`). The deploy creates
+configured staff host. The deploy creates
 `/opt/oteryn-staging/test-accounts.json` once as `root:root` with mode `0600`.
 It contains the passwords and, where applicable, the Base32 TOTP secrets
 (SHA-1, six digits, 30 seconds). The next deploy reuses the file and restores
@@ -637,10 +1023,10 @@ compare form, paste the character IDs
 The sample feed refreshes short-lived read-model watermarks while staging is up.
 World registry status remains unknown without a Game server.
 
-Default deploys build the serving image and finish once staging is ready. An
-explicit qualification releases the deployment lock after readiness and uses
-its own lock and Compose project so another branch can reach staging while
-tests run. The qualification summary stays in the run directory for its SHA.
+Deploy-only runs build the serving image and finish once staging is ready.
+Qualification releases the deployment lock after readiness and uses its own
+lock and Compose project so another branch can reach staging while tests run.
+The qualification summary stays in the run directory for its SHA.
 
 Browser qualification runs the deployed revision's portal binary in a disposable
 CI fixture stack via `portal-rs/e2e/local.mjs` and `run.mjs`. The browser and its
@@ -652,25 +1038,24 @@ the staging password-range fixture for password changes and recovery on the
 offline network. A read of the sandbox admin page once a minute keeps the
 shared staff fixture active during the full project. The character creation
 harness runs generated scripts from the browser's private executable tmpfs.
-A default deploy builds
-and starts the runtime without a test job. On the host CLI an explicit empty spec
-argument requests the full `pl-1440` project, and a spec path requests that file.
-The separate Portal RS E2E workflow covers all four projects. The staging
-report retains counts, test names and failure types.
+A spec path runs just that file in `pl-1440`. The separate Portal RS E2E workflow
+covers all four projects. The staging report retains counts, test names and
+failure types.
 
 ### Staging from GitHub Actions
 
-`oracle-staging.yml` deploys every push to a `staging/**` branch (and, by
-dispatch, any eligible `codex/*` or `staging/*` head) and waits for the
-deployment result. A dispatch that supplies a spec also waits for that spec. It runs only on the third runner service in
+`oracle-staging.yml` deploys pushes to `staging/**` with `--deploy-only` and
+waits for readiness. A manual dispatch accepts any eligible `codex/*` or
+`staging/*` head and waits for `pl-1440`, limited to one spec if supplied.
+The workflow runs only on the third runner service in
 `runners.compose.yml`, `oteryn-oracle-staging`, registered in its own org
 runner group `staging-runners` with labels `oteryn-staging` and
 `oteryn-oracle-staging`. That runner volume holds one key,
 `/home/runner/.ssh/oracle-staging`, and no production key; branch code never
 runs on the production runners. Root's `authorized_keys` binds the key with
 `restrict,command="/usr/bin/python3 /opt/oteryn-staging/staging-ssh.py"`.
-The adapter accepts only `status`, `logs` and
-`deploy <sha> [specs/<file>.spec.mjs] [--pg-tests a,b]`, passes an argument
+The adapter accepts `status [sha]`, `logs [sha]` and
+`deploy <sha> [--deploy-only | --full-suite | specs/<file>.spec.mjs] [--pg-tests a,b]`. It passes an argument
 list to the installed staging CLI, and refuses a deploy while another SHA is
 still pending. Install it next to the CLI:
 
@@ -678,8 +1063,9 @@ still pending. Install it next to the CLI:
 install -m 0755 deploy/oracle/staging-ssh.py /opt/oteryn-staging/
 ```
 
-The workflow waits for any pending deploy, queues its own SHA, polls `status`
-until that SHA leaves the pending state, prints `logs` and fails with the run.
+The workflow polls unqualified `status` while waiting for an earlier deployment.
+It then queues its own SHA, polls `status <sha>` until the run leaves the pending
+state, prints `logs <sha>` and exits with the run's result.
 
 Optional PostgreSQL tests run one crate at a time in the staging builder image,
 each with a fresh database and a role that cannot connect to the portal database.

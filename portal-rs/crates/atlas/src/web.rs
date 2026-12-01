@@ -1,5 +1,9 @@
 //! Public atlas viewer. Only active, successfully built world versions are served.
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::{Path as FsPath, PathBuf},
+    sync::Arc,
+};
 
 use crate::tiles::{Manifest, NpcMarker};
 use askama::Template;
@@ -12,9 +16,10 @@ use axum::{
     routing::get,
 };
 use fluent_bundle::{FluentBundle, FluentResource};
-use oteryn_world::{WorldOptions, WorldStore};
+use oteryn_world::{Entity, WorldOptions, WorldStore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 #[derive(Debug, Clone)]
 pub struct Viewer {
@@ -28,9 +33,7 @@ pub fn configured_router(pool: sqlx::PgPool) -> Router {
     let flags = crate::config::Flags::configured();
     router(Viewer {
         enabled: flags.viewer,
-        directory: std::env::var_os("OTERYN_ATLAS_DIRECTORY")
-            .map(PathBuf::from)
-            .unwrap_or_default(),
+        directory: configured_directory(),
         world: WorldStore::new(
             pool,
             WorldOptions {
@@ -40,12 +43,19 @@ pub fn configured_router(pool: sqlx::PgPool) -> Router {
     })
 }
 
+pub(crate) fn configured_directory() -> PathBuf {
+    std::env::var_os("OTERYN_ATLAS_DIRECTORY")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+}
+
 pub fn router(viewer: Viewer) -> Router {
     if !viewer.enabled || viewer.directory.as_os_str().is_empty() {
         return Router::new();
     }
     Router::new()
         .route("/{lang}/atlas", get(page))
+        .route("/{lang}/atlas/{floor}/{x}/{y}", get(coordinate_page))
         .route("/atlas/tiles/{version}/{floor}/{zoom}/{x}/{y}", get(tile))
         .route_layer(map_response(|mut response: Response| async {
             if response.status() == StatusCode::SERVICE_UNAVAILABLE {
@@ -65,6 +75,8 @@ struct Coordinates {
     y: Option<u32>,
     z: Option<u8>,
     zoom: Option<u32>,
+    version: Option<Uuid>,
+    q: Option<String>,
 }
 
 impl Coordinates {
@@ -81,27 +93,24 @@ impl Coordinates {
         let zoom = self
             .zoom
             .unwrap_or_else(|| m.levels.last().map_or(0, |l| l.z));
-        if x < m.bounds.min_x
-            || x >= m.bounds.max_x
-            || y < m.bounds.min_y
-            || y >= m.bounds.max_y
-            || !m.levels.iter().any(|l| l.z == zoom)
-        {
+        if !contains(m, x, y) || !m.levels.iter().any(|l| l.z == zoom) {
             return Err(StatusCode::BAD_REQUEST);
         }
         Ok((x, y, zoom))
     }
 }
 
-async fn version(v: &Viewer) -> Result<String, StatusCode> {
-    let id = v
-        .world
+pub(crate) fn contains(m: &Manifest, x: u32, y: u32) -> bool {
+    (m.bounds.min_x..m.bounds.max_x).contains(&x) && (m.bounds.min_y..m.bounds.max_y).contains(&y)
+}
+
+pub(crate) async fn active_world(world: &WorldStore) -> Result<(Uuid, String), StatusCode> {
+    let id = world
         .active_version_id()
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let report = v
-        .world
+    let report = world
         .import_report(id)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
@@ -109,11 +118,11 @@ async fn version(v: &Viewer) -> Result<String, StatusCode> {
     if report.status != oteryn_world::VersionStatus::Ready {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    Ok(report.source_commit)
+    Ok((id, report.source_commit))
 }
-async fn manifest(v: &Viewer, version: &str, floor: u8) -> Option<Manifest> {
+pub(crate) async fn manifest(directory: &FsPath, version: &str, floor: u8) -> Option<Manifest> {
     let bytes = tokio::fs::read(
-        v.directory
+        directory
             .join(version)
             .join(floor.to_string())
             .join("manifest.json"),
@@ -136,6 +145,7 @@ async fn manifest(v: &Viewer, version: &str, floor: u8) -> Option<Manifest> {
 
 #[derive(Serialize)]
 struct MapData {
+    publication: Uuid,
     manifests: Vec<Manifest>,
     markers: Vec<NpcMarker>,
     x: u32,
@@ -144,12 +154,21 @@ struct MapData {
     zoom: u32,
 }
 
+struct SearchHit {
+    name: String,
+    x: u32,
+    y: u32,
+    floor: u8,
+}
+
 #[derive(Template)]
 #[template(path = "atlas/page.html", config = "src/web-askama.toml")]
 struct Page {
     lang: String,
     title: String,
     help: String,
+    controls: String,
+    position: String,
     floor: String,
     zoom_in: String,
     zoom_out: String,
@@ -160,8 +179,34 @@ struct Page {
     map: String,
     markers: String,
     missing: String,
+    publication: Uuid,
+    query: String,
+    search_label: String,
+    search_button: String,
+    search_empty: String,
+    hits: Vec<SearchHit>,
     data: String,
     nonce: String,
+}
+
+#[derive(Template)]
+#[template(path = "atlas/unavailable.html", config = "src/web-askama.toml")]
+struct Unavailable<'a> {
+    lang: &'a str,
+    title: String,
+    message: String,
+}
+
+fn unavailable(lang: &str) -> Result<Response, StatusCode> {
+    let template = Unavailable {
+        lang,
+        title: translate(lang, "title"),
+        message: translate(lang, "unavailable"),
+    };
+    let html = template
+        .render()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok((StatusCode::SERVICE_UNAVAILABLE, Html(html)).into_response())
 }
 
 async fn page(
@@ -169,17 +214,48 @@ async fn page(
     Path(lang): Path<String>,
     Query(coords): Query<Coordinates>,
 ) -> Result<Response, StatusCode> {
+    render_page(&v, &lang, coords).await
+}
+
+async fn coordinate_page(
+    State(v): State<Arc<Viewer>>,
+    Path((lang, floor, x, y)): Path<(String, u8, u32, u32)>,
+    Query(mut coords): Query<Coordinates>,
+) -> Result<Response, StatusCode> {
+    if coords.x.is_some() || coords.y.is_some() || coords.z.is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    coords.x = Some(x);
+    coords.y = Some(y);
+    coords.z = Some(floor);
+    render_page(&v, &lang, coords).await
+}
+
+async fn render_page(v: &Viewer, lang: &str, coords: Coordinates) -> Result<Response, StatusCode> {
     if lang != "pl" && lang != "en" {
         return Err(StatusCode::NOT_FOUND);
     }
-    let version = version(&v).await?;
+    let query = coords.q.as_deref().unwrap_or_default();
+    if query.chars().count() > 256 || query.chars().any(char::is_control) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let query = query.trim();
+    let Ok((id, version)) = active_world(&v.world).await else {
+        return unavailable(lang);
+    };
+    if coords.version.is_some_and(|requested| requested != id) {
+        return unavailable(lang);
+    }
     let mut manifests = Vec::new();
     for floor in 0..=u8::MAX {
-        if let Some(m) = manifest(&v, &version, floor).await {
+        if let Some(m) = manifest(&v.directory, &version, floor).await {
             manifests.push(m);
         }
     }
-    let m = manifests
+    if manifests.is_empty() {
+        return unavailable(lang);
+    }
+    let Some(m) = manifests
         .iter()
         .find(|m| m.floor == coords.z.unwrap_or(7))
         .or_else(|| {
@@ -189,49 +265,51 @@ async fn page(
                 None
             }
         })
-        .ok_or(StatusCode::NOT_FOUND)?;
+    else {
+        return if coords.version.is_some() {
+            unavailable(lang)
+        } else {
+            Err(StatusCode::NOT_FOUND)
+        };
+    };
     let (x, y, zoom) = coords.resolve(m)?;
     let floor = m.floor;
-    let mut markers = Vec::new();
-    // Both placement and target NPC must pass T14 visibility filtering.
-    let mut after = None;
-    loop {
-        let placements = v
-            .world
-            .list_by_kind("npc-placements", after.as_deref(), 1000)
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let count = placements.len();
-        for placement in placements {
-            after = Some(placement.key.clone());
-            let Some(marker) = placement_marker(&placement.data) else {
-                continue;
-            };
-            if v.world
-                .get_entity("NPC", &marker.entity_key)
-                .await
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-                .is_some_and(|e| e.version_id == placement.version_id)
-                && manifests.iter().any(|m| {
-                    m.floor == marker.floor
-                        && marker.x >= m.bounds.min_x
-                        && marker.x < m.bounds.max_x
-                        && marker.y >= m.bounds.min_y
-                        && marker.y < m.bounds.max_y
-                })
-            {
-                markers.push(marker);
-            }
-        }
-        if count < 1000 {
-            break;
-        }
+    // Read the placements and their approved targets in the same publication snapshot.
+    let Some((marker_version, entities)) = v
+        .world
+        .public_snapshot(&["npc-placements", "NPC"])
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    else {
+        return unavailable(lang);
+    };
+    if marker_version != id || active_world(&v.world).await.ok() != Some((id, version)) {
+        return unavailable(lang);
     }
-    // Reject a version switch during reads; never combine world snapshots.
-    if crate::web::version(&v).await? != version {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
+    let npcs: HashMap<_, _> = entities
+        .iter()
+        .filter(|entity| entity.kind == "NPC")
+        .map(|entity| (entity.key.as_str(), entity))
+        .collect();
+    let mut markers: Vec<_> = entities
+        .iter()
+        .filter(|entity| entity.kind == "npc-placements")
+        .filter_map(|entity| placement_marker(&entity.data))
+        .filter(|marker| {
+            npcs.contains_key(marker.entity_key.as_str())
+                && manifests
+                    .iter()
+                    .any(|m| m.floor == marker.floor && contains(m, marker.x, marker.y))
+        })
+        .collect();
+    let cell_order = |a: &NpcMarker, b: &NpcMarker| {
+        (&a.entity_key, a.floor, a.x, a.y).cmp(&(&b.entity_key, b.floor, b.x, b.y))
+    };
+    markers.sort_unstable_by(cell_order);
+    markers.dedup_by(|a, b| cell_order(a, b).is_eq());
+    let hits = rank_markers(query, lang, &markers, &npcs);
     let data = serde_json::to_string(&MapData {
+        publication: id,
         manifests,
         markers,
         x,
@@ -243,11 +321,13 @@ async fn page(
     let mut bytes = [0; 32];
     getrandom::fill(&mut bytes).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let nonce: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    let text = |key| translate(&lang, key);
+    let text = |key| translate(lang, key);
     let template = Page {
-        lang: lang.clone(),
+        lang: lang.to_owned(),
         title: text("title"),
         help: text("help"),
+        controls: text("controls"),
+        position: text("position"),
         floor: text("floor"),
         zoom_in: text("zoom-in"),
         zoom_out: text("zoom-out"),
@@ -258,6 +338,12 @@ async fn page(
         map: text("map"),
         markers: text("markers"),
         missing: text("missing"),
+        publication: id,
+        query: query.to_owned(),
+        search_label: text("search-label"),
+        search_button: text("search-button"),
+        search_empty: text("search-empty"),
+        hits,
         data,
         nonce: nonce.clone(),
     };
@@ -289,11 +375,20 @@ async fn page(
     Ok(response)
 }
 
+#[derive(Deserialize)]
+struct TileQuery {
+    publication: Option<Uuid>,
+}
+
 async fn tile(
     State(v): State<Arc<Viewer>>,
     Path((requested, floor, zoom, x, y)): Path<(String, u8, u32, u32, String)>,
+    Query(query): Query<TileQuery>,
 ) -> Result<Response, StatusCode> {
-    let version = version(&v).await?;
+    let (id, version) = active_world(&v.world).await?;
+    if query.publication.is_some_and(|requested| requested != id) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     if requested != version {
         return Err(StatusCode::NOT_FOUND);
     }
@@ -301,7 +396,7 @@ async fn tile(
         .strip_suffix(".webp")
         .and_then(|y| y.parse::<u32>().ok())
         .ok_or(StatusCode::NOT_FOUND)?;
-    let m = manifest(&v, &version, floor)
+    let m = manifest(&v.directory, &version, floor)
         .await
         .ok_or(StatusCode::NOT_FOUND)?;
     let path = format!("{zoom}/{x}/{y}.webp");
@@ -321,8 +416,8 @@ async fn tile(
     if format!("{:x}", Sha256::digest(&bytes)) != t.sha256 {
         return Err(StatusCode::NOT_FOUND);
     }
-    if crate::web::version(&v).await? != version {
-        return Err(StatusCode::NOT_FOUND);
+    if active_world(&v.world).await? != (id, version) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     Ok((
         [
@@ -333,6 +428,78 @@ async fn tile(
         bytes,
     )
         .into_response())
+}
+
+fn rank_markers(
+    query: &str,
+    lang: &str,
+    markers: &[NpcMarker],
+    npcs: &HashMap<&str, &Entity>,
+) -> Vec<SearchHit> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let query = query.to_lowercase();
+    let score = |value: &str| {
+        let value = value.to_lowercase();
+        if value == query {
+            3
+        } else if value.starts_with(&query) {
+            2
+        } else if value.contains(&query) {
+            1
+        } else {
+            0
+        }
+    };
+    let mut ranked: Vec<_> = markers
+        .iter()
+        .filter_map(|marker| {
+            let npc = npcs.get(marker.entity_key.as_str())?;
+            let name = npc_name(npc, lang);
+            let rank = score(name).max(score(&marker.entity_key));
+            (rank > 0).then_some((rank, name, marker))
+        })
+        .collect();
+    ranked.sort_by_key(|(rank, _, _)| std::cmp::Reverse(*rank));
+    ranked
+        .into_iter()
+        .take(20)
+        .map(|(_, name, marker)| SearchHit {
+            name: name.to_owned(),
+            x: marker.x,
+            y: marker.y,
+            floor: marker.floor,
+        })
+        .collect()
+}
+
+fn npc_name<'a>(npc: &'a Entity, lang: &str) -> &'a str {
+    let definition = npc
+        .data
+        .get("definition")
+        .or_else(|| npc.data.get("declaration"))
+        .unwrap_or(&npc.data);
+    let presentation = definition.pointer("/semantics/presentation");
+    let native_name = presentation
+        .filter(|value| value.get("state").and_then(serde_json::Value::as_str) == Some("KNOWN"))
+        .and_then(|value| value.pointer("/value/name"))
+        .filter(|value| value.get("state").and_then(serde_json::Value::as_str) == Some("KNOWN"))
+        .and_then(|value| value.get("value"));
+    [
+        npc.data.pointer("/authoring/profile/details/display_name"),
+        definition.get("names").and_then(|names| names.get(lang)),
+        definition.get("display_name"),
+        definition.get("name"),
+        native_name,
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(serde_json::Value::as_str)
+    .find(|name| {
+        !name.trim().is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
+    })
+    .unwrap_or(&npc.key)
 }
 
 // SOURCE: Oteryn/Oteryn-Game @857f15f376907c592bb28d854fccff18a15cdf87,

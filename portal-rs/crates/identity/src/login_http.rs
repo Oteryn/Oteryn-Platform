@@ -1,21 +1,27 @@
 //! Binary composition adapter: keeps identity independent of the web crate.
+use crate::staff_host::{self, StaffHost};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
-    extract::{ConnectInfo, State},
-    http::{HeaderMap, StatusCode},
+    extract::{ConnectInfo, Request, State},
+    http::{HeaderMap, Method, StatusCode, Uri},
+    middleware::Next,
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use fluent_bundle::{FluentBundle, FluentResource};
-use oteryn_identity::login::{self, Credentials};
+use oteryn_identity::{
+    abuse::turnstile::{Rejection, Verifier, Widget},
+    login::{self, Credentials},
+};
 use oteryn_web::{
-    Language,
+    CspNonce, Language,
+    chrome::TurnstileCsp,
     ratelimit::{Denial, Keys, NamedPolicy, RateLimiter},
     session::{self, BrowserSession, PrivilegeChange, SessionKey, SessionLayer},
 };
 use sqlx::PgPool;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 pub fn configured_router(pool: PgPool) -> Router {
     let enabled = std::env::var("OTERYN_ACCOUNT_LOGIN").is_ok_and(|v| v == "true");
@@ -47,6 +53,10 @@ fn router(pool: PgPool, enabled: bool, sessions: SessionLayer) -> Router {
         .route("/pl/logout", post(logout))
         .route("/en/logout", post(logout))
         .route_layer(axum::middleware::from_fn_with_state(
+            pool.clone(),
+            turnstile_submission,
+        ))
+        .route_layer(axum::middleware::from_fn_with_state(
             sessions,
             session::middleware,
         ))
@@ -60,16 +70,28 @@ fn router(pool: PgPool, enabled: bool, sessions: SessionLayer) -> Router {
 }
 #[derive(Template)]
 #[template(
-    path = "account/login/page.html",
+    path = "identity/login.html",
     config = "../../templates/account/login/askama.toml"
 )]
 struct LoginPage {
     lang: &'static str,
     language: Language,
+    staff: bool,
     csrf: String,
     failed: bool,
+    passkeys_enabled: bool,
+    recovery_notice: String,
+    turnstile: Widget,
 }
 impl LoginPage {
+    fn title(&self) -> String {
+        if self.staff {
+            staff_host::title(self.language)
+        } else {
+            self.text("shell-login")
+        }
+    }
+
     fn text(&self, key: &str) -> String {
         if !key.starts_with("login-") && key != "logout-submit" {
             return self.language.text(key);
@@ -102,23 +124,71 @@ async fn page(
     language: Language,
     session: &BrowserSession,
     failed: bool,
+    passkeys_enabled: bool,
+    staff: bool,
+    turnstile: Widget,
 ) -> Result<Response, StatusCode> {
     let page = LoginPage {
         lang: language.code(),
         language,
+        staff,
         csrf: session
             .csrf_token()
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
         failed,
+        passkeys_enabled,
+        recovery_notice: if turnstile.error.is_empty() {
+            take_recovery_notice(session, language).await?
+        } else {
+            String::new()
+        },
+        turnstile,
     };
-    Ok(oteryn_web::render(&page))
+    let mut response = oteryn_web::render(&page);
+    TurnstileCsp::mark(&mut response, &page.turnstile);
+    if !page.turnstile.error.is_empty() && response.status() == StatusCode::OK {
+        *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
+    }
+    Ok(response)
+}
+pub(crate) async fn take_recovery_notice(
+    session: &BrowserSession,
+    language: Language,
+) -> Result<String, StatusCode> {
+    // Written by the recovery route's browser-session adapter.
+    const KEY: SessionKey<String> = SessionKey::new("identity.recovery_key_flash");
+    let notice = session
+        .get(KEY)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if notice.as_deref() != Some("recovered") {
+        return Ok(String::new());
+    }
+    session
+        .set(KEY, &String::new())
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(oteryn_identity::recovery_key_http::confirmation_notice(
+        language.code(),
+    ))
 }
 async fn show(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
+    uri: Uri,
+    headers: HeaderMap,
+    Extension(nonce): Extension<CspNonce>,
+    verifier: Option<Extension<Verifier>>,
+    staff: Option<Extension<StaffHost>>,
 ) -> Result<Response, StatusCode> {
+    if let Some(staff) = &staff {
+        staff.remember_return(&session).await?;
+    }
     if session.account_id().await.is_some() {
+        if staff.is_some() {
+            return staff_host::return_after_login(&session).await;
+        }
         return Ok(redirect(&format!("/{}/", language.code())));
     }
     let failed = session
@@ -132,59 +202,218 @@ async fn show(
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     }
-    page(language, &session, failed).await
+    page(
+        language,
+        &session,
+        failed,
+        staff.is_none() && crate::passkeys_http::sign_in_available(&uri, &headers),
+        staff.is_some(),
+        Widget::new(verifier.as_deref(), Some(&nonce.0), false, language.code()),
+    )
+    .await
 }
+pub(crate) type TurnstileForm = (
+    Extension<CspNonce>,
+    Option<Extension<Verifier>>,
+    Option<Extension<Rejection>>,
+);
+
+#[derive(Clone, Copy)]
+pub(crate) struct TurnstileAdmission;
+
 async fn submit(
     State(pool): State<PgPool>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
-    Extension(limiter): Extension<RateLimiter>,
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
+    (Extension(limiter), peer, headers, uri): (
+        Extension<RateLimiter>,
+        Option<Extension<ConnectInfo<SocketAddr>>>,
+        HeaderMap,
+        Uri,
+    ),
+    ((Extension(nonce), verifier, rejection), admitted): (
+        TurnstileForm,
+        Option<Extension<TurnstileAdmission>>,
+    ),
+    staff: Option<Extension<StaffHost>>,
     form: Result<Form<Credentials>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
-    let Some(Extension(ConnectInfo(peer))) = peer else {
-        return Ok(Denial::Unavailable.response(language, false));
-    };
-    let source = match limiter.trusted_proxies.client_ip(peer, &headers) {
+    if rejection.is_some() {
+        return page(
+            language,
+            &session,
+            false,
+            staff.is_none() && crate::passkeys_http::sign_in_available(&uri, &headers),
+            staff.is_some(),
+            Widget::new(verifier.as_deref(), Some(&nonce.0), true, language.code()),
+        )
+        .await;
+    }
+    let source = match submission_source(&limiter, peer, &headers) {
         Ok(ip) => ip,
         Err(e) => return Ok(e.response(language, false)),
     };
     let mut keys = Keys::source(source);
-    if let Err(e) = limiter
-        .check(NamedPolicy::IdentityLoginSource, &[keys.clone()])
-        .await
+    if admitted.is_none()
+        && let Err(e) = limiter
+            .check(NamedPolicy::IdentityLoginSource, &[keys.clone()])
+            .await
     {
+        record_password_submission(&pool, source, None).await?;
         return Ok(e.response(language, false));
     }
-    let Ok(Form(input)) = form else {
+    let Some(Form(input)) = form.ok().filter(|Form(input)| input.valid()) else {
+        record_password_submission(&pool, source, None).await?;
         return refuse(language, &session).await;
     };
-    if !input.valid() {
-        return refuse(language, &session).await;
-    }
     keys.email = Some(oteryn_identity::accounts::normalize_email(&input.email));
     if let Err(e) = limiter.check(NamedPolicy::IdentityLogin, &[keys]).await {
+        record_password_submission(&pool, source, None).await?;
         return Ok(e.response(language, false));
     }
     if session.account_id().await.is_some() {
+        record_password_submission(&pool, source, None).await?;
+        if staff.is_some() {
+            return staff_host::return_after_login(&session).await;
+        }
         return Ok(redirect(&format!("/{}/", language.code())));
     }
-    let account = login::authenticate_authorized(&pool, input)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let email = input.email.clone();
+    let account = login::authenticate_authorized(&pool, input).await;
+    record_password_submission(
+        &pool,
+        source,
+        matches!(account, Ok(None)).then_some(email.as_str()),
+    )
+    .await?;
+    let account = account.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if let Some(proof) = account {
-        establish(&pool, language, &session, proof).await
+        establish(&pool, language, &session, proof, staff.is_some()).await
     } else {
+        record_failure(&pool).await;
         refuse(language, &session).await
     }
 }
+
+/// Runs inside the browser CSRF layers, before the password or recovery handler.
+pub(crate) async fn turnstile_submission(
+    State(pool): State<PgPool>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let login = matches!(
+        request.uri().path(),
+        "/login" | "/pl/login" | "/en/login" | "/mfa/login" | "/pl/mfa/login" | "/en/mfa/login"
+    );
+    let forgot = matches!(
+        request.uri().path(),
+        "/forgot-password" | "/pl/forgot-password" | "/en/forgot-password"
+    );
+    if request.method() == Method::POST
+        && (login || forgot)
+        && let Some(verifier) = request.extensions().get::<Verifier>().cloned()
+    {
+        let Some(limiter) = request.extensions().get::<RateLimiter>() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let peer = request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .copied()
+            .map(Extension);
+        let source = match submission_source(limiter, peer, request.headers()) {
+            Ok(ip) => ip,
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        };
+        let policy = if login {
+            NamedPolicy::IdentityLoginSource
+        } else {
+            NamedPolicy::IdentityPasswordRecoverySource
+        };
+        if let Err(error) = limiter.check(policy, &[Keys::source(source)]).await {
+            if login && let Err(status) = record_password_submission(&pool, source, None).await {
+                return status.into_response();
+            }
+            let language = request
+                .extensions()
+                .get::<Language>()
+                .copied()
+                .unwrap_or_else(|| {
+                    if request.uri().path().starts_with("/en/") {
+                        Language::En
+                    } else {
+                        Language::Pl
+                    }
+                });
+            return error.response(language, false);
+        }
+        request.extensions_mut().insert(TurnstileAdmission);
+        match verifier.verify_submission(&mut request, source).await {
+            Ok(()) => {}
+            Err(Rejection::Invalid) => {
+                request.extensions_mut().insert(Rejection::Invalid);
+            }
+            Err(Rejection::Unavailable) if login => {
+                tracing::warn!(
+                    "Turnstile verification unavailable; using existing login rate limits"
+                );
+            }
+            Err(Rejection::Unavailable) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    }
+    next.run(request).await
+}
+
+pub(crate) fn submission_source(
+    limiter: &RateLimiter,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: &HeaderMap,
+) -> Result<IpAddr, Denial> {
+    let Some(Extension(ConnectInfo(peer))) = peer else {
+        return Err(Denial::Unavailable);
+    };
+    limiter.trusted_proxies.client_ip(peer, headers)
+}
+
+/// Every password submission counts for its source. A credential refusal also
+/// counts for the identity. The shared recorder is a no-op with the flag off.
+pub(crate) async fn record_password_submission(
+    pool: &PgPool,
+    source: IpAddr,
+    refused_email: Option<&str>,
+) -> Result<(), StatusCode> {
+    oteryn_gameauth::oauth::challenge::record_sign_in(
+        pool,
+        refused_email.unwrap_or_default(),
+        source,
+        refused_email.is_some(),
+    )
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
+/// Count credential refusals without storing any account or network identifiers.
+pub(crate) async fn record_failure(pool: &PgPool) {
+    let increment = sqlx::query(
+        "INSERT INTO dashboard_login_failures (day, failures)
+         VALUES ((statement_timestamp() AT TIME ZONE 'UTC')::date, 1)
+         ON CONFLICT (day) DO UPDATE SET failures=dashboard_login_failures.failures+1",
+    )
+    .execute(pool);
+    match tokio::time::timeout(std::time::Duration::from_millis(250), increment).await {
+        Ok(Ok(_)) => (),
+        Ok(Err(error)) => tracing::warn!(%error, "sign-in statistics unavailable"),
+        Err(_) => tracing::warn!("sign-in statistics write timed out"),
+    }
+}
+
 /// The proof remains immutable while credential mutations may commit before rotation.
 async fn establish(
     pool: &PgPool,
     language: Language,
     session: &BrowserSession,
     proof: login::Authorization,
+    staff: bool,
 ) -> Result<Response, StatusCode> {
     let id = proof.account;
     session
@@ -208,6 +437,9 @@ async fn establish(
         return refuse(language, session).await;
     }
     crate::sessions_http::complete_login(pool, session, id).await?;
+    if staff {
+        return staff_host::return_after_login(session).await;
+    }
     let target = take_return(session)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -218,13 +450,17 @@ async fn establish(
 async fn logout(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
+    staff: Option<Extension<StaffHost>>,
 ) -> Result<Response, StatusCode> {
     if session.account_id().await.is_none() {
         return Ok(redirect(&format!("/{}/login", language.code())));
     }
-    session::rotate(&session, PrivilegeChange::Logout)
+    session::rotate(&session, PrivilegeChange::LogoutUnlessRotated)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if staff.is_some() {
+        return Ok(redirect(&format!("/{}/login", language.code())));
+    }
     Ok(redirect(&format!("/{}/", language.code())))
 }
 

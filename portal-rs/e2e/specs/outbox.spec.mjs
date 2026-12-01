@@ -197,7 +197,9 @@ test('character services retain pending commands, reconcile receipts and settle 
 
   async function status(id, expected) {
     expect((await page.goto(url)).status()).toBe(200);
-    await expect(page.locator('[aria-labelledby=history] li').filter({ hasText: id })).toHaveText(`${id}: ${expected}`);
+    const operation = page.locator('[aria-labelledby=history] li').filter({ has: page.getByText(id, { exact: true }) });
+    await expect(operation).toHaveCount(1);
+    await expect(operation.getByText(expected, { exact: true })).toBeVisible();
   }
 
   async function request(action, commandName, fields = {}) {
@@ -211,9 +213,9 @@ test('character services retain pending commands, reconcile receipts and settle 
     const [{ operation_id: id }] = await query(
       'SELECT operation_id FROM character_service_orders WHERE request_id=$1', [requestId],
     );
-    await expect(page.locator('body')).toHaveText(lang === 'pl'
-      ? 'Zgłoszenie oczekuje na potwierdzenie przez grę. Ponowienie tego samego zgłoszenia nie spowoduje kolejnej opłaty.'
-      : 'Your request is pending confirmation by the game. No further charge will be taken for a retry of this request.');
+    await expect(page.locator('main h1')).toHaveText(lang === 'pl' ? 'Zgłoszenie zapisane' : 'Request recorded');
+    await expect(page.locator('main p')).toHaveText(id);
+    await expect(page.locator('main a[href$="#history"]')).toHaveAttribute('href', url + '?view=history#history');
 
     const pending = await gameJson(command, `${commandPath}/pending`, {
       ...commandHead('ListPendingCharacterCommandsV2'),

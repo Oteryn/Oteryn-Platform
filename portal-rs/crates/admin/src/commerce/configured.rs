@@ -58,30 +58,126 @@ impl premium::Accounts for DomainAuthority {
         })
     }
 }
-impl PaymentActions for Option<TestPaymentAdapter> {
+#[derive(Debug)]
+pub struct ConfiguredPayments {
+    legacy: Option<TestPaymentAdapter>,
+    pub(super) coin_refunds: Option<oteryn_payments::refund_policy::Dispatch>,
+}
+
+enum RefundRoute {
+    Legacy,
+    SandboxPreCredit,
+    ExactLot(Option<i64>),
+}
+
+async fn refund_route_in(db: &mut PgConnection, request: &Request) -> Result<RefundRoute, Error> {
+    match request.command {
+        Command::RefundCoins { coins } => return Ok(RefundRoute::ExactLot(Some(coins))),
+        Command::Refund => {}
+        _ => return Ok(RefundRoute::Legacy),
+    }
+
+    // Commerce has already fenced the account. Serialize with verified
+    // settlement before reading the order and Wallet credit in a new snapshot.
+    sqlx::query_scalar::<_, Uuid>("SELECT id FROM payment_intents WHERE id=$1 FOR UPDATE")
+        .bind(request.target)
+        .fetch_optional(&mut *db)
+        .await?
+        .ok_or(Error::Invalid)?;
+    let pre_credit: Option<bool> = sqlx::query_scalar(
+        "SELECT i.provider='test' AND i.state='succeeded'
+           AND o.environment IN ('testing','preprod') AND o.state='processing'
+           AND o.payer_account_id=i.account_id AND o.minor_units=i.amount AND o.currency=i.currency
+           AND o.review_required AND o.receipt_id IS NULL
+           AND NOT EXISTS (SELECT 1 FROM coin_purchase_reversals r WHERE r.order_id=o.id)
+           AND EXISTS (SELECT 1 FROM payment_events e WHERE e.intent_id=i.id
+                        AND e.provider=i.provider AND e.state='succeeded')
+           AND NOT EXISTS (SELECT 1 FROM wallet_operations w WHERE w.id=i.id AND w.kind='top_up')
+         FROM coin_purchase_orders o JOIN payment_intents i ON i.id=o.payment_intent_id
+         WHERE i.id=$1",
+    )
+    .bind(request.target)
+    .fetch_optional(db)
+    .await?;
+    Ok(match pre_credit {
+        Some(true) => RefundRoute::SandboxPreCredit,
+        Some(false) => RefundRoute::ExactLot(None),
+        None => RefundRoute::Legacy,
+    })
+}
+
+impl PaymentActions for ConfiguredPayments {
     async fn inspect(
         &self,
         connection: &mut PgConnection,
         request: &Request,
     ) -> Result<Value, Error> {
-        self.as_ref()
+        let route = refund_route_in(connection, request).await?;
+        if let RefundRoute::ExactLot(coins) = route {
+            let policy = self.coin_refunds.as_ref().ok_or(Error::Disabled)?;
+            let quote = policy.preview_in(connection, request.target, coins).await?;
+            return Ok(
+                json!({"coins":quote.coins,"amount":quote.amount.minor_units,"currency":quote.amount.currency}),
+            );
+        }
+        let mut review = self
+            .legacy
+            .as_ref()
             .ok_or(Error::Unavailable)?
             .inspect(connection, request)
-            .await
+            .await?;
+        if matches!(route, RefundRoute::SandboxPreCredit) {
+            review["sandbox_pre_credit"] = json!(true);
+        }
+        Ok(review)
     }
+
     async fn apply(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         request: &Request,
     ) -> Result<Value, Error> {
-        self.as_ref()
+        let route = refund_route_in(tx, request).await?;
+        if matches!(request.command, Command::Refund) {
+            let review: Value = sqlx::query_scalar(
+                "SELECT COALESCE(review,'{}'::jsonb) FROM commerce_operations WHERE id=$1",
+            )
+            .bind(request.request_id)
+            .fetch_one(&mut **tx)
+            .await?;
+            // Require a new review if credit arrived after a pre-credit quote.
+            if (review["sandbox_pre_credit"] == true
+                && !matches!(route, RefundRoute::SandboxPreCredit))
+                || (review.get("coins").is_some() && matches!(route, RefundRoute::SandboxPreCredit))
+            {
+                return Err(Error::Conflict);
+            }
+        }
+        if let RefundRoute::ExactLot(coins) = route {
+            let policy = self.coin_refunds.as_ref().ok_or(Error::Disabled)?;
+            let actor: Uuid =
+                sqlx::query_scalar("SELECT actor_id FROM commerce_operations WHERE id=$1")
+                    .bind(request.request_id)
+                    .fetch_one(&mut **tx)
+                    .await?;
+            let refund = policy
+                .queue_in(tx, request.target, request.request_id, coins, actor, None)
+                .await?;
+            return Ok(
+                json!({"intent":refund.intent,"queued":true,"coins":refund.coins,
+                "amount":refund.amount.minor_units,"currency":refund.amount.currency}),
+            );
+        }
+        self.legacy
+            .as_ref()
             .ok_or(Error::Unavailable)?
             .apply(tx, request)
             .await
     }
 }
+
 pub type ConfiguredEffects =
-    LedgerEffects<DomainAuthority, DomainAuthority, DomainAuthority, Option<TestPaymentAdapter>>;
+    LedgerEffects<DomainAuthority, DomainAuthority, DomainAuthority, ConfiguredPayments>;
 
 /// Shared by configured HTTP composition and the binary worker. The existing test
 /// provider is available only outside production and only with explicit custody.
@@ -93,10 +189,16 @@ pub fn configured_payment_adapter(
     {
         return Ok(None);
     }
-    let Some(path) = std::env::var_os("OTERYN_COMMERCE_TEST_PROVIDER_KEY_FILE") else {
+    const KEY_FILE: &str = "OTERYN_COMMERCE_TEST_PROVIDER_KEY_FILE";
+    let Some(path) = std::env::var_os(KEY_FILE) else {
         return Ok(None);
     };
-    let key = zeroize::Zeroizing::new(std::fs::read(path)?);
+    let mut key = zeroize::Zeroizing::new(Vec::new());
+    std::io::Read::read_to_end(
+        &mut oteryn_core::secret_file::open(KEY_FILE, path)?,
+        &mut key,
+    )
+    .map_err(|_| "could not read OTERYN_COMMERCE_TEST_PROVIDER_KEY_FILE")?;
     let provider = oteryn_payments::TestProvider::new(&key)?;
     Ok(Some(TestPaymentAdapter::new(
         pool,
@@ -119,7 +221,16 @@ pub fn domain_effects(
             DomainAuthority,
             DomainAuthority,
         ),
-        premium: premium::repository::Ledger::new(pool, Arc::new(DomainAuthority), flags.premium),
-        payments,
+        premium: premium::repository::Ledger::new(
+            pool.clone(),
+            Arc::new(DomainAuthority),
+            flags.premium,
+        ),
+        payments: ConfiguredPayments {
+            legacy: payments,
+            coin_refunds: oteryn_payments::refund_policy::Dispatch::configured(pool, |key| {
+                std::env::var(key).ok()
+            }),
+        },
     }
 }

@@ -149,25 +149,59 @@ async fn listener() -> Result<Fixture, Box<dyn std::error::Error>> {
     listener_with(app()?, None).await
 }
 
+fn write_tls_config(
+    dir: &std::path::Path,
+    ca: &Authority,
+) -> Result<Config, Box<dyn std::error::Error>> {
+    let (cert, key) = ca.issue(&["localhost"], ExtendedKeyUsagePurpose::ServerAuth)?;
+    let write = |name: &str, body: &str| -> std::io::Result<PathBuf> {
+        let path = dir.join(name);
+        std::fs::write(&path, body)?;
+        Ok(path)
+    };
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let key_file = dir.join("key.pem");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&key_file)?
+        .write_all(key.as_bytes())?;
+    let ca_pem = ca.cert.pem();
+    Ok(Config {
+        bind: "127.0.0.1:0".parse()?,
+        cert_file: write("cert.pem", &cert)?,
+        key_file,
+        client_ca_file: write("ca.pem", &ca_pem)?,
+    })
+}
+
+#[test]
+fn tls_credential_configuration() -> TestResult {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = tempfile::tempdir()?;
+    let mut config = write_tls_config(dir.path(), &Authority::new()?)?;
+    assert!(config.server_config().is_ok());
+    fs::set_permissions(&config.key_file, fs::Permissions::from_mode(0o640))?;
+    config.cert_file = config.key_file.clone();
+    let error = config
+        .server_config()
+        .err()
+        .ok_or("mode was admitted")?
+        .to_string();
+    assert!(error.contains("OTERYN_INTERNAL_TLS_KEY_FILE"));
+    assert!(!error.contains(&config.key_file.display().to_string()));
+    Ok(())
+}
+
 async fn listener_with(
     app: Router,
     agents: Option<Arc<AgentIdentities>>,
 ) -> Result<Fixture, Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let ca = Authority::new()?;
-    let (cert, key) = ca.issue(&["localhost"], ExtendedKeyUsagePurpose::ServerAuth)?;
-    let write = |name: &str, body: &str| -> std::io::Result<PathBuf> {
-        let path = dir.path().join(name);
-        std::fs::write(&path, body)?;
-        Ok(path)
-    };
+    let config = write_tls_config(dir.path(), &ca)?;
     let ca_pem = ca.cert.pem();
-    let config = Config {
-        bind: "127.0.0.1:0".parse()?,
-        cert_file: write("cert.pem", &cert)?,
-        key_file: write("key.pem", &key)?,
-        client_ca_file: write("ca.pem", &ca_pem)?,
-    };
     let tls = config.server_config()?;
     let socket = tokio::net::TcpListener::bind(config.bind).await?;
     let addr = socket.local_addr()?;
@@ -356,7 +390,7 @@ fn admin_app() -> Result<Router, Box<dyn std::error::Error>> {
         .connect_lazy("postgres://localhost/unused")?;
     let control = oteryn_admin::control_http::router(pool, true, agent_bindings()?)?;
     Ok(control.route(
-        "/internal/v1/agent-probe",
+        "/internal/v1/admin-control/agent-probe",
         get(|agent: Option<Extension<VerifiedAgent>>| async move {
             agent.map_or_else(
                 || "agent none".to_owned(),
@@ -370,8 +404,7 @@ fn enabled_agents() -> Result<Option<Arc<AgentIdentities>>, guard::ConfigError> 
     Ok(AgentIdentities::new(true, &agent_bindings()?).map(Arc::new))
 }
 
-const PROBE: &str =
-    "GET /internal/v1/agent-probe HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+const PROBE: &str = "GET /internal/v1/admin-control/agent-probe HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
 
 /// A hello with an unknown member: past dispatch and the identity guard it is
 /// refused as invalid input before any database access.
@@ -472,7 +505,7 @@ async fn public_listener_never_verifies_an_admin_agent() -> TestResult {
         ))?;
     let response = admin_app()?.oneshot(request).await?;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    let probe = axum::http::Request::get("/internal/v1/agent-probe")
+    let probe = axum::http::Request::get("/internal/v1/admin-control/agent-probe")
         .header("x-client-cert-cn", AGENT_CN)
         .body(axum::body::Body::empty())?;
     let body = axum::body::to_bytes(admin_app()?.oneshot(probe).await?.into_body(), 1024).await?;
@@ -481,49 +514,84 @@ async fn public_listener_never_verifies_an_admin_agent() -> TestResult {
 }
 
 #[tokio::test]
-async fn spki_bound_admin_agent_is_refused_on_the_san_only_listener() -> TestResult {
-    // An agent configured by SPKI is never matched here: the listener proves
-    // peers by SAN only, so its CN must not select it (fail closed).
-    let bindings = vec![oteryn_admin::control_http::AgentBinding {
-        allowed_worlds: vec!["world-a".into()],
-        allowed_nodes: vec![],
-        agent_id: "agent-spki".into(),
-        identity: Identity::spki_sha256([7; 32]),
-        result_key: None,
-    }];
+async fn spki_bound_admin_agent_requires_the_pinned_leaf_and_cn() -> TestResult {
+    use sha2::{Digest, Sha256};
+
+    let key = KeyPair::generate()?;
+    let other_key = KeyPair::generate()?;
+    let pin = Identity::spki_sha256(Sha256::digest(key.public_key_der()).into());
+    let bindings = [
+        ("agent-a", pin.clone()),
+        (
+            "agent-b",
+            Identity::spki_sha256(Sha256::digest(other_key.public_key_der()).into()),
+        ),
+    ]
+    .into_iter()
+    .map(
+        |(agent_id, identity)| oteryn_admin::control_http::AgentBinding {
+            allowed_worlds: vec!["world-a".into()],
+            allowed_nodes: vec![],
+            agent_id: agent_id.into(),
+            identity,
+            result_key: None,
+        },
+    )
+    .collect::<Vec<_>>();
     let pool = oteryn_db::outbox::PgPoolOptions::new()
         .max_connections(2)
         .connect_lazy("postgres://localhost/unused")?;
     let control = oteryn_admin::control_http::router(pool, true, bindings.clone())?;
-    let app = control.route(
-        "/internal/v1/agent-probe",
-        get(|agent: Option<Extension<VerifiedAgent>>| async move {
-            agent.map_or_else(
-                || "agent none".to_owned(),
-                |a| format!("agent {}", a.agent_id()),
-            )
-        }),
+    let other = guard::protect(
+        Router::new().route("/internal/v1/test", post(|| async { "accepted" })),
+        Arc::new(IdentityMap::new(vec![Binding {
+            identity: pin,
+            group: "test".into(),
+        }])?),
+        RoutePolicy {
+            enabled: true,
+            group: "test".into(),
+            max_body_bytes: 1024,
+            max_json_depth: 4,
+            json: JsonRule::Object,
+        },
     );
     let agents = AgentIdentities::new(true, &bindings).map(Arc::new);
-    let fixture = listener_with(app, agents).await?;
-    let cert = fixture.ca.issue_agent(
-        "agent-spki.oteryn.internal",
-        Some("oteryn-admin-agent/agent-spki"),
-    )?;
-    let client = Some((cert.0.as_str(), cert.1.as_str()));
-    let probe = call(&fixture, client, PROBE).await?;
-    assert!(probe.as_deref().is_some_and(|r| r.ends_with("agent none")));
-    let body = r#"{"agent_id":"agent-spki","unexpected":true}"#;
-    let hello = format!(
-        "POST /internal/v1/admin-control/hello HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let hello = call(&fixture, client, &hello).await?;
-    assert_eq!(status(&hello), Some("403"));
-    assert!(
-        hello
-            .as_deref()
-            .is_some_and(|r| r.contains("ADM_FORBIDDEN"))
-    );
+    let fixture = listener_with(control.merge(other), agents).await?;
+    let issue = |names: Vec<String>, cn: &str, key: &KeyPair| {
+        let mut params = CertificateParams::new(names)?;
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, cn);
+        Ok::<_, rcgen::Error>(
+            params
+                .signed_by(key, &fixture.ca.cert, &fixture.ca.key)?
+                .pem(),
+        )
+    };
+
+    let key_pem = key.serialize_pem();
+    for names in [vec![], vec![AGENT_SAN.into()]] {
+        let has_san = !names.is_empty();
+        let cert = issue(names, AGENT_CN, &key)?;
+        let client = Some((cert.as_str(), key_pem.as_str()));
+        let response = call(&fixture, client, &hello()).await?;
+        assert_eq!(status(&response), Some("400"));
+        assert!(response.is_some_and(|r| r.contains("ADM_INVALID_PARAMS")));
+
+        let response = call(&fixture, client, POST).await?;
+        assert_eq!(status(&response), Some(if has_san { "401" } else { "404" }));
+    }
+
+    for (cn, signing_key) in [(AGENT_CN, &other_key), ("oteryn-admin-agent/agent-b", &key)] {
+        let cert = issue(vec![AGENT_SAN.into()], cn, signing_key)?;
+        let signing_key_pem = signing_key.serialize_pem();
+        let client = Some((cert.as_str(), signing_key_pem.as_str()));
+        let response = call(&fixture, client, &hello()).await?;
+        assert_eq!(status(&response), Some("403"));
+        assert!(response.is_some_and(|r| r.contains("ADM_FORBIDDEN")));
+    }
     Ok(())
 }

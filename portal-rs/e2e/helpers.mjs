@@ -65,10 +65,12 @@ export async function mailLink(page,email,pattern,timeout=30_000) {
   await expect.poll(async()=>{
     const response=await page.request.get('/__mail');
     const messages=await response.json();
-    const message=messages.filter(m=>m.to.includes(email)).reverse().find(m=>pattern.test(m.raw.replace(/=\r?\n/g,'')));
-    if(!message)return false;
-    const raw=message.raw.replace(/=\r?\n/g,'').replace(/=3D/g,'=');
-    found=raw.match(pattern)?.[0];return Boolean(found);
+    for (const message of messages.filter(m => m.to.includes(email)).reverse()) {
+      const raw = message.raw.replace(/=\r?\n/g, '').replace(/=3D/g, '=');
+      found = raw.match(pattern)?.[0];
+      if (found) return true;
+    }
+    return false;
   },{timeout}).toBe(true);
   return found;
 }
@@ -83,24 +85,55 @@ export async function seedPasswordRange(value) {
     await db.query("INSERT INTO registration_password_ranges(prefix,suffixes,expires_at,complete,complete_xact) VALUES($1,ARRAY[]::text[],now()+interval '1 hour',true,pg_current_xact_id()) ON CONFLICT(prefix) DO UPDATE SET suffixes=EXCLUDED.suffixes,expires_at=EXCLUDED.expires_at,complete=true,complete_xact=pg_current_xact_id()",[prefix]);
   } finally { await db.end(); }
 }
+export async function selectSignupCharacter(page) {
+  const form = page.locator('main form[action$="/register"]');
+  const world = form.locator('select[name=world]');
+  if (!(await world.count())) return false;
+  // Keep the portal's suggested name and choose an available world.
+  const worldId = await world.locator('option:not([value=""])').first().getAttribute('value');
+  await world.selectOption(worldId);
+  await form.locator('select[name=sex]').selectOption('Female');
+  await form.locator('select[name=vocation]').selectOption('Monk');
+  return true;
+}
 export async function register(page,lang) {
   const email=`browser-${crypto.randomUUID()}@local.test`, pass=password();
   await seedPasswordRange(pass);
   const registration=await page.goto(`/${lang}/register`);
   expect(registration.status()).toBe(200);
   await page.locator('[name=work_token]').waitFor({state:'attached'});
-  await submit(page,'main form',{email,password:pass,password_confirmation:pass,terms:true,privacy:true});
+  const createsCharacter = await selectSignupCharacter(page);
+  const [submitted] = await Promise.all([
+    page.waitForResponse(response => response.url() === registration.url()
+      && response.request().method() === 'POST' && response.request().isNavigationRequest(),
+    {timeout: 90_000}),
+    submit(page, 'main form[action$="/register"]', {
+      email, password: pass, password_confirmation: pass, terms: true, privacy: true,
+    }),
+  ]);
+  expect(submitted.status(), 'registration form submission').toBe(303);
   await expect(page).toHaveURL(new RegExp(`/${lang}/register/check-inbox`),{timeout:90_000});
   const link=await mailLink(page,email,/https:\/\/localhost:18443\/(?:pl|en)\/verify-email\?token=[a-f0-9]+/);
   // Reserve room for the verification GET and form submissions in the current minute.
   const db=pool();
   try {
     await expect.poll(async()=>Number((await db.query("SELECT COALESCE(max(count),0) AS count FROM web_rate_limits WHERE limiter_name='identity-verification-source' AND window_start=date_trunc('minute',clock_timestamp())")).rows[0].count),{timeout:65000,intervals:[1000]}).toBeLessThanOrEqual(7);
+    const verification=await page.goto(link);
+    expect(verification.status(),'email verification page opens').toBe(200);
+    const form=page.locator('main form');
+    if(await form.count()) await submit(page);
+    if (createsCharacter) {
+      // These accounts are fixtures for other flows. Release each signup's
+      // pending queue slot after verification since local Game leaves it pending.
+      const {rowCount} = await db.query(
+        `DELETE FROM character_commands c USING accounts a
+         WHERE a.email=$1 AND a.status='active' AND c.account_id=a.id
+           AND c.request_key='signup-create:' || a.id::text
+           AND c.command='CreateCharacter' AND c.state='PENDING'`, [email],
+      );
+      expect(rowCount, 'verified fixture account has one pending signup command').toBe(1);
+    }
   } finally {await db.end();}
-  const verification=await page.goto(link);
-  expect(verification.status(),'email verification page opens').toBe(200);
-  const form=page.locator('main form');
-  if(await form.count()) await submit(page);
   return {email,password:pass};
 }
 export async function logout(page,lang) {
@@ -110,8 +143,20 @@ export async function logout(page,lang) {
  if (!await form.count()) return;
  const menu = page.locator('#portal-menu-toggle');
  if (await menu.isVisible()) await menu.click();
- if (!await form.isVisible()) await page.locator('[data-account-link]').click();
+ if (!await form.isVisible()) {
+  // The account link opens a dialog, or navigates to the account page where no dialog exists;
+  // let either finish so a cancelled navigation cannot replace the session cookie later.
+  await page.locator('[data-account-link]').click();
+  await page.waitForLoadState('load');
+  if (!await form.isVisible() && await menu.isVisible()) await menu.click();
+  await expect(form).toBeVisible();
+ }
+ // Wait until the server has ended the session; a later page load would otherwise race the rotation.
+ const ended = page.waitForResponse(response => response.request().method() === 'POST'
+  && new URL(response.url()).pathname.endsWith('/logout') && response.status() < 400);
  await submit(page, formSelector);
+ await ended;
+ await page.waitForLoadState();
 }
 // Wiki entities and the portal search share the 30/minute WikiSearch policy.
 export async function waitForWikiBudget(target, needed=1) {

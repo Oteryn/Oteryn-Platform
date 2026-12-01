@@ -71,7 +71,7 @@ impl Settings {
             && !self.peers.is_empty()
             && self.peers.len() <= 256
             && self.peers.iter().enumerate().all(|(i, p)| {
-                runtime::bounded_text(&p.name, 128, |b| (0x20..=0x7e).contains(&b))
+                crate::scopes::valid_node_reference(&p.name)
                     && !p.scopes.is_empty()
                     && p.scopes.len() <= 256
                     && self.peers[..i].iter().all(|q| q.name != p.name)

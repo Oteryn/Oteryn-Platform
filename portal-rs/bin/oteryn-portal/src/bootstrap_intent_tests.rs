@@ -528,16 +528,33 @@ async fn cw3_02_postgres_bootstrap_serializes_permission_revocation() -> TestRes
             )
             .await
     });
-    // A real role writer must wait for issuance, rather than commit before it.
+    // The role writer locks the role holder's account before it can reach the RBAC fence.
     let serialized = tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
-            if revocation.is_finished() { return Ok::<_, sqlx::Error>(false); }
-            let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) AND query='SELECT pg_advisory_xact_lock(71010)')")
-                .bind(issuance_pid).fetch_one(&db.admin).await?;
-            if blocked { return Ok(true); }
+            if revocation.is_finished() {
+                return Ok::<_, sqlx::Error>(false);
+            }
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                    SELECT 1 FROM pg_stat_activity
+                    WHERE $1=ANY(pg_blocking_pids(pid))
+                      AND query='SELECT id FROM accounts WHERE id=ANY($1) ORDER BY id FOR UPDATE'
+                 ) AND EXISTS(
+                    SELECT 1 FROM pg_locks WHERE pid=$1 AND locktype='advisory'
+                      AND classid=0 AND objid=71010 AND objsubid=1
+                      AND mode='ShareLock' AND granted
+                 )",
+            )
+            .bind(issuance_pid)
+            .fetch_one(&db.admin)
+            .await?;
+            if blocked {
+                return Ok(true);
+            }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-    }).await??;
+    })
+    .await??;
     blocker.rollback().await?;
     issuance.await??;
     revocation.await??;

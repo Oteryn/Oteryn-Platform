@@ -144,6 +144,41 @@ async function withEditorialPages(editor, slug, use) {
   }
 }
 
+async function withPublishedPages(editor, slug, exercise) {
+  const baseline = await query(
+    `SELECT e.locale,e.title,e.body,
+            to_jsonb(e.published_at)#>>'{}' AS published_at, e.expires_at
+       FROM editorial_pages e JOIN pages p ON p.id=e.page_id WHERE p.slug=$1
+       ORDER BY e.locale`, [slug],
+  );
+  expect(baseline.map(row => row.locale)).toEqual(['en', 'pl']);
+  const save = async (locale, fields) => {
+    const path = `/admin/pages/${slug}/${locale}`;
+    await visit(editor, path, 200, { noStore: false });
+    const [result] = await Promise.all([
+      editor.waitForResponse(reply => reply.request().isNavigationRequest()
+        && reply.request().method() === 'POST' && new URL(reply.url()).pathname === path),
+      submit(editor, 'main form', fields),
+    ]);
+    expect(result.status(), path).toBe(303);
+  };
+  for (const { published_at, expires_at } of baseline) {
+    expect(published_at, 'the migration supplied a published baseline').toBeTruthy();
+    expect(expires_at).toBeNull();
+  }
+  try {
+    for (const { locale, title, body } of baseline) {
+      await save(locale, { title, body, published_at: '' });
+    }
+    await exercise(save);
+  } finally {
+    // Publish English first so restoring Polish reviews the new source revision.
+    for (const { locale, title, body, published_at } of baseline) {
+      await save(locale, { title, body, published_at });
+    }
+  }
+}
+
 test('server information, help aliases and rules track localized editorial publication', async ({ page, browser }, info) => {
   test.setTimeout(240_000);
   const lang = info.project.metadata.locale;
@@ -162,29 +197,31 @@ test('server information, help aliases and rules track localized editorial publi
     ]) {
       const title = { en: `Public information: ${slug}`, pl: `Informacje publiczne: ${slug}` };
       const helpFallback = slug === 'support' || slug === 'report-a-bug';
-      for (const route of aliases) {
-        await visit(page, `/${lang}/${route}`, 200, { lang });
-        await expect(page.locator('main article')).toBeEmpty();
-        if (!helpFallback) {
-          await expect(page.locator('main h1')).toHaveText(t['not-published']);
-          continue;
+      await withPublishedPages(editor.page, slug, async save => {
+        for (const route of aliases) {
+          await visit(page, `/${lang}/${route}`, 200, { lang });
+          await expect(page.locator('main article')).toBeEmpty();
+          if (!helpFallback) {
+            const key = slug === 'rules' ? 'shell-rules' : 'shell-server';
+            await expect(page.locator('main h1')).toHaveText(messages('crates/ui/i18n', lang)[key]);
+            await expect(page.locator('main')).toContainText(t['not-published']);
+            continue;
+          }
+          // Unpublished support pages show their own heading and localized entry points (#2021).
+          await expect(page.locator('main h1')).toHaveText(t[slug]);
+          const entries = page.locator('main ul a');
+          await expect(entries).toHaveCount(2);
+          await expect(entries.nth(0)).toHaveText(t['help-tickets']);
+          await expect(entries.nth(0)).toHaveAttribute('href', `/${lang}/support/tickets/create`);
+          await expect(entries.nth(1)).toHaveText(t['help-password']);
+          await expect(entries.nth(1)).toHaveAttribute('href', `/${lang}/forgot-password`);
         }
-        // Unpublished support pages show their own heading and localized entry points (#2021).
-        await expect(page.locator('main h1')).toHaveText(t[slug]);
-        const entries = page.locator('main ul a');
-        await expect(entries).toHaveCount(2);
-        await expect(entries.nth(0)).toHaveText(t['help-tickets']);
-        await expect(entries.nth(0)).toHaveAttribute('href', `/${lang}/support/tickets/create`);
-        await expect(entries.nth(1)).toHaveText(t['help-password']);
-        await expect(entries.nth(1)).toHaveAttribute('href', `/${lang}/forgot-password`);
-      }
-      const link = { en: 'View events', pl: 'Zobacz wydarzenia' };
-      await withEditorialPages(editor.page, slug, async save => {
+        const link = { en: 'View events', pl: 'Zobacz wydarzenia' };
         for (const locale of ['en', 'pl']) {
-          expect(await save(locale, {
+          await save(locale, {
             title: title[locale], published_at: published,
             body: `## ${title[locale]}\n\n[${link[locale]}](/${locale}/events)`,
-          })).toBe(303);
+          });
           await expect(editor.page).toHaveURL(/\/admin\/pages$/);
         }
         for (const route of aliases) {
@@ -230,7 +267,7 @@ test('editorial cleanup removes English publication after a rejected Polish save
 test('editorial fixtures refuse to overwrite or delete unpublished revisions', async ({ page, browser }, info) => {
   test.setTimeout(180_000);
   const editor = await seedEditor(browser, info);
-  const slug = 'rules';
+  const slug = `editorial-protected-${crypto.randomUUID()}`;
   const drafts = () => query(
     'SELECT e.locale,e.title,e.body,e.updated_at::text AS revision FROM editorial_pages e JOIN pages p ON p.id=e.page_id WHERE p.slug=$1 ORDER BY e.locale',
     [slug],
@@ -242,8 +279,8 @@ test('editorial fixtures refuse to overwrite or delete unpublished revisions', a
       const before = await drafts();
       expect(before.map(row => row.locale)).toEqual(['en', 'pl']);
       for (const locale of ['en', 'pl']) {
-        await visit(page, `/${locale}/${slug}`, 200, {
-          lang: locale, message: messages('templates/pages', locale)['not-published'],
+        await visit(page, `/${locale}/pages/${slug}`, 404, {
+          lang: locale, message: messages('templates/pages', locale).unavailable,
         });
       }
       let fixtureStarted = false;
@@ -266,7 +303,7 @@ test('Today renders editorial sections and its data and widget refuse missing Ga
   const t = messages('templates/today', lang);
   for (const route of [`/${lang}/today`, `/today?lang=${lang}`]) {
     await visit(page, route, 200, { lang });
-    await expect(page.locator('main h1')).toHaveText(pl ? 'Dziś' : 'Today');
+    await expect(page.locator('main h1')).toHaveText(messages('crates/ui/i18n', lang)['thais-home-today']);
     for (const [id, title] of Object.entries({
       announcements: pl ? 'Ogłoszenia' : 'Announcements',
       events: pl ? 'Wydarzenia' : 'Events',

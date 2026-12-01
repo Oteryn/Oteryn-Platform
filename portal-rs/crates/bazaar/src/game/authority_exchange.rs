@@ -1,9 +1,9 @@
 //! Bounded exact-wire pull API; called only after purpose-bound mTLS authentication.
-use super::authority_wire::{decode, number};
+use super::authority_wire::{decode, number, same};
 use super::game_wire::{decimal, id, ordered, text};
-use super::{Authority, Command, Error, PreparedIntent};
+use super::{Authority, Command, Error, PreparedIntent, Receipt};
 use oteryn_internal_api::canonical::Value;
-use sqlx::Row;
+use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 impl Authority {
     /// Publish only in the same transaction as the local saga authorization and
@@ -159,7 +159,21 @@ impl Authority {
             if unsafe_dispatch {
                 return Err(Error::Conflict);
             }
+            if i.command == Command::Return {
+                let cancelled: bool =
+                    sqlx::query_scalar("SELECT state='cancelled' FROM bazaar_listings WHERE id=$1")
+                        .bind(listing)
+                        .fetch_one(&mut **db)
+                        .await?;
+                if cancelled {
+                    same(&i.value, "seller_character_id", d, "seller_character_id")?;
+                    self.require_item_escrow_status(db, listing, &i, &escrow)
+                        .await?;
+                }
+            }
             if i.command == Command::Deliver {
+                self.require_item_escrow_status(db, listing, &i, &escrow)
+                    .await?;
                 let f = i.value.get("funding").ok_or(Error::Invalid)?;
                 if text(f, "currency")? == "GOLD" {
                     super::runtime::gold::funded(
@@ -208,6 +222,34 @@ impl Authority {
         }
         Ok(())
     }
+    async fn require_item_escrow_status(
+        &self,
+        db: &mut PgConnection,
+        listing: Uuid,
+        intent: &PreparedIntent,
+        escrow: &Receipt,
+    ) -> Result<(), Error> {
+        let status = self
+            .projection(db, "STATUS", listing)
+            .await?
+            .ok_or(Error::Unavailable)?;
+        if text(&status, "state")? != "ESCROWED"
+            || text(&status, "asset_kind")? != "ITEM"
+            || (status.get("last_operation_id") != Some(&Value::Null)
+                && status.get("last_operation_id") != escrow.value.get("operation_id"))
+        {
+            return Err(Error::Denied);
+        }
+        for key in ["world_id", "seller_account_id"] {
+            same(&status, key, &intent.value, key)?;
+        }
+        let facts = escrow.value.get("result_data").ok_or(Error::Invalid)?;
+        let item = facts.get("item").ok_or(Error::Invalid)?;
+        same(&status, "asset_id", item, "item_instance_id")?;
+        same(&status, "custody_id", facts, "escrow_id")?;
+        same(&status, "custody_revision", facts, "escrow_revision")
+    }
+
     /// Every published delivery must have current, audited terminal no-effect
     /// evidence before compensation can consume the settlement fence.
     pub(crate) async fn delivery_refused(
@@ -358,7 +400,14 @@ impl Authority {
         };
         // Before any sale handoff is issued, proven return custody suffices.
         // A published sale still requires its current terminal no-effect proof.
-        let safe = refused || self.handoff_unissued(db, listing.id).await?;
+        let reversed = listing.kind == crate::Kind::Character
+            && super::runtime::funding_reversal_resolved(
+                db,
+                listing.id,
+                self.fence.recovery_generation,
+            )
+            .await?;
+        let safe = refused || reversed || self.handoff_unissued(db, listing.id).await?;
         Ok(safe && self.custody(db, listing, "RETURNED").await?.is_some())
     }
     /// Close only after the return and financial release are both durable in

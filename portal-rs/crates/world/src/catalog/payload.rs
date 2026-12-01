@@ -1,0 +1,306 @@
+//! CATALOG_EXPORT_V1 public WorldProject profile, payload revision 1.
+//! Other profiles retain the envelope's bounded-carrier rules.
+use super::{CAPABILITIES, Entity, Error, Relation, Result, Snapshot};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+const PROFILE: &str = "oteryn:profile.public-content-view-v1";
+const ENTITY_FIELDS: &[&str] = &["payload_revision", "definition_revision"];
+const U32_MAX: i64 = u32::MAX as i64;
+
+pub(super) fn validate(snapshot: &Snapshot, entities: &BTreeMap<&str, &str>) -> Result<()> {
+    if snapshot.content_profile_id != PROFILE {
+        return Ok(());
+    }
+    if snapshot.authority_epoch != "preproduction-unallocated"
+        || snapshot.capability_manifest.len() != CAPABILITIES.len()
+        || !snapshot.tombstones.is_empty()
+    {
+        return Err(Error::InvalidInput);
+    }
+
+    let mut emitted = BTreeSet::new();
+    for entity in &snapshot.entities {
+        validate_entity(entity)?;
+        emitted.insert(entity.capability_id.as_str());
+    }
+    for relation in &snapshot.relations {
+        validate_relation(relation, entities)?;
+        emitted.insert(relation.capability_id.as_str());
+    }
+
+    // The envelope already requires aligned, sorted manifests.
+    for (support, completeness) in snapshot
+        .capability_manifest
+        .iter()
+        .zip(&snapshot.completeness_manifest)
+    {
+        let present = emitted.contains(support.capability_id.as_str());
+        if present != (support.support == "supported")
+            || present != (completeness.state != "unknown")
+        {
+            return Err(Error::InvalidInput);
+        }
+    }
+    Ok(())
+}
+
+fn validate_entity(entity: &Entity) -> Result<()> {
+    let data = &entity.data;
+    if entity.r#type != entity.capability_id || data["payload_revision"].as_i64() != Some(1) {
+        return Err(Error::InvalidInput);
+    }
+    let revision = text(&data["definition_revision"])?;
+    let lower = revision.to_ascii_lowercase();
+    if revision.len() > 512
+        || !revision.bytes().all(|byte| byte.is_ascii_graphic())
+        || ["fixture", "synthetic", "evidence", "test-only"]
+            .iter()
+            .any(|marker| lower.contains(marker))
+        || lower
+            .split([':', '.', '/', '_', '-'])
+            .any(|part| part == "test")
+    {
+        return Err(Error::InvalidInput);
+    }
+
+    match entity.r#type.as_str() {
+        "item" => {
+            exact_fields(
+                data,
+                &[
+                    "payload_revision",
+                    "definition_revision",
+                    "materializable",
+                    "stack_class",
+                ],
+                &["name"],
+            )?;
+            let materializable = data["materializable"]
+                .as_bool()
+                .ok_or(Error::InvalidInput)?;
+            match data["stack_class"].as_str() {
+                Some("NonStackable" | "StackCapable") => {}
+                Some("Unknown") if !materializable => {}
+                _ => return Err(Error::InvalidInput),
+            }
+            if let Some(name) = data.get("name")
+                && text(name)?.len() > 46
+            {
+                return Err(Error::InvalidInput);
+            }
+            Ok(())
+        }
+        "creature" => validate_creature(data),
+        "npc" => exact_fields(data, ENTITY_FIELDS, &[]),
+        _ => Err(Error::InvalidInput),
+    }
+}
+
+fn validate_creature(data: &Value) -> Result<()> {
+    exact_fields(
+        data,
+        ENTITY_FIELDS,
+        &[
+            "name",
+            "health",
+            "experience",
+            "speed",
+            "armor",
+            "resistances",
+            "immunities",
+        ],
+    )?;
+    if let Some(name) = data.get("name") {
+        source_text(name)?;
+    }
+    for (field, min, max) in [
+        ("health", 1, i64::MAX),
+        ("experience", 0, i64::MAX),
+        ("speed", 0, U32_MAX),
+        ("armor", 0, U32_MAX),
+    ] {
+        if let Some(value) = data.get(field) {
+            integer(value, min, max)?;
+        }
+    }
+
+    let mut previous = None;
+    for resistance in optional_array(data, "resistances")? {
+        exact_fields(resistance, &["damage_type", "percent"], &[])?;
+        check_damage_type(&resistance["damage_type"], &mut previous)?;
+        let percent = &resistance["percent"];
+        exact_fields(percent, &["numerator", "denominator"], &[])?;
+        let numerator = integer(&percent["numerator"], i64::MIN, i64::MAX)?;
+        let denominator = integer(&percent["denominator"], 1, i64::MAX)?;
+        let (mut a, mut b) = (numerator.unsigned_abs(), denominator.unsigned_abs());
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        if a != 1 {
+            return Err(Error::InvalidInput);
+        }
+    }
+    let mut previous = None;
+    for immunity in optional_array(data, "immunities")? {
+        check_damage_type(immunity, &mut previous)?;
+    }
+    Ok(())
+}
+
+fn check_damage_type<'a>(value: &'a Value, previous: &mut Option<&'a str>) -> Result<()> {
+    let damage_type = source_text(value)?;
+    if previous.is_some_and(|prior| prior >= damage_type) {
+        return Err(Error::InvalidInput);
+    }
+    *previous = Some(damage_type);
+    Ok(())
+}
+
+fn validate_relation(relation: &Relation, entities: &BTreeMap<&str, &str>) -> Result<()> {
+    let data = &relation.data;
+    if relation.r#type != relation.capability_id
+        || data["payload_revision"].as_i64() != Some(1)
+        || relation
+            .target
+            .as_deref()
+            .and_then(|key| entities.get(key))
+            .copied()
+            != Some("item")
+    {
+        return Err(Error::InvalidInput);
+    }
+
+    let (source_kind, ordinal_marker) = match relation.r#type.as_str() {
+        "creature_loot" => ("creature", ".loot."),
+        "npc_shop" => ("npc", ".row."),
+        _ => return Err(Error::InvalidInput),
+    };
+    if entities.get(relation.source.as_str()).copied() != Some(source_kind) {
+        return Err(Error::InvalidInput);
+    }
+    let (prefix, ordinal) = relation
+        .relation_key
+        .rsplit_once(ordinal_marker)
+        .ok_or(Error::InvalidInput)?;
+    if ordinal.is_empty()
+        || (ordinal.len() > 1 && ordinal.starts_with('0'))
+        || !ordinal.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(Error::InvalidInput);
+    }
+
+    if source_kind == "creature" {
+        if prefix != relation.source {
+            return Err(Error::InvalidInput);
+        }
+        exact_fields(
+            data,
+            &[
+                "payload_revision",
+                "algorithm",
+                "min_count",
+                "max_count",
+                "probability_ppm",
+            ],
+            &[],
+        )?;
+        if data["algorithm"].as_str() != Some("IndependentBernoulliPpm") {
+            return Err(Error::InvalidInput);
+        }
+        let min = integer(&data["min_count"], 1, U32_MAX)?;
+        integer(&data["max_count"], min, U32_MAX)?;
+        integer(&data["probability_ppm"], 0, 1_000_000)?;
+    } else {
+        let service = prefix
+            .strip_prefix(relation.source.as_str())
+            .and_then(|suffix| suffix.strip_prefix(".shop."))
+            .ok_or(Error::InvalidInput)?;
+        if !service
+            .bytes()
+            .enumerate()
+            .any(|(index, byte)| byte == b'.' && index > 0 && index + 1 < service.len())
+        {
+            return Err(Error::InvalidInput);
+        }
+        exact_fields(
+            data,
+            &[
+                "payload_revision",
+                "direction",
+                "unit_price",
+                "count",
+                "sub_type",
+                "currency",
+            ],
+            &[],
+        )?;
+        if !matches!(
+            data["direction"].as_str(),
+            Some("BuyFromPlayer" | "SellToPlayer")
+        ) {
+            return Err(Error::InvalidInput);
+        }
+        integer(&data["unit_price"], 0, i64::MAX)?;
+        for (field, min, max) in [("count", 1, U32_MAX), ("sub_type", 0, i64::from(u16::MAX))] {
+            if !data[field].is_null() {
+                integer(&data[field], min, max)?;
+            }
+        }
+        if !data["currency"].is_null()
+            && data["currency"]
+                .as_str()
+                .and_then(|key| entities.get(key))
+                .copied()
+                != Some("item")
+        {
+            return Err(Error::InvalidInput);
+        }
+    }
+    Ok(())
+}
+
+fn exact_fields(value: &Value, required: &[&str], optional: &[&str]) -> Result<()> {
+    let object = value.as_object().ok_or(Error::InvalidInput)?;
+    if required.iter().all(|key| object.contains_key(*key))
+        && object
+            .keys()
+            .all(|key| required.contains(&key.as_str()) || optional.contains(&key.as_str()))
+    {
+        Ok(())
+    } else {
+        Err(Error::InvalidInput)
+    }
+}
+
+fn optional_array<'a>(data: &'a Value, key: &str) -> Result<&'a [Value]> {
+    match data.get(key) {
+        None => Ok(&[]),
+        Some(value) => value
+            .as_array()
+            .map(Vec::as_slice)
+            .ok_or(Error::InvalidInput),
+    }
+}
+
+fn integer(value: &Value, min: i64, max: i64) -> Result<i64> {
+    value
+        .as_i64()
+        .filter(|n| (min..=max).contains(n))
+        .ok_or(Error::InvalidInput)
+}
+
+fn text(value: &Value) -> Result<&str> {
+    value
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .ok_or(Error::InvalidInput)
+}
+
+fn source_text(value: &Value) -> Result<&str> {
+    let text = text(value)?;
+    if text.trim() != text || text.chars().any(char::is_control) {
+        return Err(Error::InvalidInput);
+    }
+    Ok(text)
+}

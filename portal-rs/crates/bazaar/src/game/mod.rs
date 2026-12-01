@@ -39,6 +39,12 @@ pub enum Error {
     Invalid,
     #[error("bazaar authorization denied")]
     Denied,
+    #[error(transparent)]
+    OutgoingGuard(oteryn_wallet::Refusal),
+    #[error("this purchase requires mature coins")]
+    CoinsPendingMaturity,
+    #[error("the character listing deposit quote changed")]
+    DepositQuoteChanged,
     #[error("immutable bazaar binding conflict")]
     Conflict,
     #[error("item delivery custody drift")]
@@ -65,6 +71,7 @@ pub use authority::{
     PINNED_CONTRACT_SHA256, ReceiptResult, RecoveryFence,
 };
 mod coin_ports;
+pub(crate) mod listing_deposit;
 pub use coin_ports::{CoinReservations, PlatformAccounts};
 mod authority_evidence;
 mod authority_exchange;

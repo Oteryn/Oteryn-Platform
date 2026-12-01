@@ -2,7 +2,11 @@
 
 ## Status
 
-`CANDIDATE — ACCEPTANCE BY GAME ARCHITECT AND OWNER REQUIRED (Oteryn-Game #162, Q15a); IMPLEMENTATION, MIGRATION, DEPLOYMENT AND ACTIVATION NOT AUTHORIZED BY THIS DOCUMENT`
+`ACCEPTED FOR TESTING, PRE-PRODUCTION AND STAGING (Oteryn-Game #162, Q15a)`
+
+Status: accepted for testing, pre-production and staging (owner 2026-11-28, "1 tak"); production acceptance requires a separate owner decision.
+
+Prior status (superseded 2026-11-28): `ACCEPTANCE BY GAME ARCHITECT AND OWNER REQUIRED (Oteryn-Game #162, Q15a); IMPLEMENTATION, MIGRATION, DEPLOYMENT AND ACTIVATION NOT AUTHORIZED BY THIS DOCUMENT`
 
 - Contract ID: `oteryn-native-gateway-login-v1`
 - Governing Issue: Oteryn/Oteryn-Platform#1419 (delivery item 1). Coordination: Oteryn/Oteryn-Game#162.

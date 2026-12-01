@@ -677,6 +677,146 @@ fn recovery_locator_metadata_does_not_disable_export() -> TestResult {
     Ok(())
 }
 
+async fn wait_for_suspension_onset(db: &Database, id: Uuid) -> TestResult {
+    // Wait on the database clock without invoking the stream reconciler.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let started: bool = sqlx::query_scalar(
+                "SELECT effective_at <= clock_timestamp() FROM sanctions WHERE id=$1",
+            )
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await?;
+            if started {
+                break Ok::<(), sqlx::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn security_revocation_scheduled_lift_after_onset_before_poll() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let actor = db.account().await?;
+    let account = db.account().await?;
+    let id = suspension(
+        &db,
+        account,
+        actor,
+        "active",
+        "clock_timestamp()+interval '1 second'",
+    )
+    .await?;
+    let older_family = Uuid::now_v7();
+    let newer_family = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO device_sessions
+            (id,account_id,client_id,enrollment_token_id,game_generation,native_generation,
+             absolute_expires_at,idle_expires_at)
+         VALUES ($1,$2,uuidv7(),$1::uuid::text,0,1,4102444800,4102444800)",
+    )
+    .bind(older_family)
+    .bind(account)
+    .execute(&db.pool)
+    .await?;
+    assert!(db.records().await?.is_empty());
+
+    wait_for_suspension_onset(&db, id).await?;
+    sqlx::query("UPDATE sanctions SET status='revoked' WHERE id=$1")
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO device_sessions
+            (id,account_id,client_id,enrollment_token_id,game_generation,native_generation,
+             absolute_expires_at,idle_expires_at)
+         SELECT $2::uuid,account_id,client_id,$2::uuid::text,game_generation,native_generation,
+                absolute_expires_at,idle_expires_at
+         FROM device_sessions WHERE id=$1",
+    )
+    .bind(older_family)
+    .bind(newer_family)
+    .execute(&db.pool)
+    .await?;
+
+    // The device lane can compare the cutoff to family creation times before
+    // any Game reader visits the journal.
+    let fence = sqlx::query_as::<_, (bool, bool, bool)>(
+        "SELECT cutoff = s.effective_at, older.created_at < cutoff, newer.created_at >= cutoff
+         FROM sanctions s
+         JOIN device_sessions older ON older.account_id=s.account_id AND older.id=$2
+         JOIN device_sessions newer ON newer.account_id=s.account_id AND newer.id=$3
+         CROSS JOIN LATERAL identity_effective_suspension_cutoff(s.account_id) AS fence(cutoff)
+         WHERE s.id=$1",
+    )
+    .bind(id)
+    .bind(older_family)
+    .bind(newer_family)
+    .fetch_one(&db.pool)
+    .await;
+    assert!(db.records().await?.is_empty());
+    let first = page(&db, None, 500).await?;
+    assert_eq!(db.records().await?, vec![(1, account, 1, 3)]);
+    assert_eq!(first["items"][0]["cause"], 3);
+    assert_eq!(page(&db, None, 500).await?, first);
+    assert_eq!(
+        page(&db, Some(1), 500).await?["next_cursor"],
+        serde_json::Value::Null
+    );
+    assert_eq!(fence?, (true, true, true));
+    db.cleanup().await
+}
+
+#[tokio::test]
+async fn security_revocation_scheduled_lift_before_onset() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let actor = db.account().await?;
+    let account = db.account().await?;
+    let id = suspension(
+        &db,
+        account,
+        actor,
+        "active",
+        "clock_timestamp()+interval '1 second'",
+    )
+    .await?;
+    let mut lift = db.pool.begin().await?;
+    let lifted_before_onset: bool = sqlx::query_scalar(
+        "UPDATE sanctions SET status='revoked' WHERE id=$1 RETURNING clock_timestamp() < effective_at",
+    )
+    .bind(id)
+    .fetch_one(&mut *lift)
+    .await?;
+    assert!(lifted_before_onset);
+    wait_for_suspension_onset(&db, id).await?;
+
+    // A poll while the lift is in flight must not publish from the old row.
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), page(&db, None, 500)).await??["next_cursor"],
+        serde_json::Value::Null
+    );
+    lift.commit().await?;
+    assert_eq!(
+        page(&db, None, 500).await?["next_cursor"],
+        serde_json::Value::Null
+    );
+    assert!(db.records().await?.is_empty());
+    let no_cutoff: bool =
+        sqlx::query_scalar("SELECT identity_effective_suspension_cutoff($1) IS NULL")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await?;
+    assert!(no_cutoff);
+    db.cleanup().await
+}
+
 #[tokio::test]
 async fn retention_future_suspension_read_after_expiry() -> TestResult {
     let Some(db) = Database::new().await? else {

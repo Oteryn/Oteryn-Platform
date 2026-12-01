@@ -1,0 +1,176 @@
+use super::{Character, Error, Evidence, Facts, valid_id};
+use crate::{lcfa::Settings, overview::configured_projection};
+use oteryn_core::Environment;
+use sqlx::PgConnection;
+use std::{future::Future, pin::Pin};
+use uuid::Uuid;
+
+#[derive(Debug, Default)]
+pub struct LocalEvidence {
+    projection: Option<Settings>,
+}
+
+impl LocalEvidence {
+    pub(super) fn configured() -> Self {
+        let projection = configured_projection();
+        let enabled = std::env::var("OTERYN_CHARACTER_PROFILES_ENABLED").as_deref() == Ok("true")
+            && projection.enabled
+            && matches!(
+                projection.environment,
+                Environment::Testing | Environment::Preprod
+            )
+            && (1..=128).contains(&projection.source_authority.len())
+            && projection
+                .source_authority
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b));
+        Self {
+            projection: enabled.then_some(projection),
+        }
+    }
+
+    async fn characters(
+        &self,
+        account: Uuid,
+        connection: &mut PgConnection,
+    ) -> Result<Vec<Character>, Error> {
+        let Some(settings) = &self.projection else {
+            return Ok(Vec::new());
+        };
+        // The service already holds the account lock used by profile/privacy writers.
+        // Restore can precede that account lock on command paths, so never wait for
+        // the restore row here. Then use the T45 order: command fence, then LCFA feed.
+        if sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR SHARE SKIP LOCKED")
+            .fetch_optional(&mut *connection)
+            .await?
+            .is_none()
+        {
+            return Ok(Vec::new());
+        }
+        sqlx::query("SELECT pg_advisory_xact_lock_shared(22005160000)")
+            .execute(&mut *connection)
+            .await?;
+        sqlx::query("SELECT id FROM account_character_feed WHERE id=1 FOR SHARE")
+            .fetch_one(&mut *connection)
+            .await?;
+
+        // Read the clock after taking the feed lock. A roster revision is a
+        // conservative selection fence for characters without an ownership receipt.
+        let rows = sqlx::query_as::<_, (Uuid, String, String)>(
+            "WITH clock AS MATERIALIZED (
+                 SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS seconds
+             ), restore AS (
+                 SELECT max(new_recovery_generation) AS generation FROM character_restore_notices
+                 HAVING NOT coalesce(bool_or(acknowledged_at IS NULL), false)
+             )
+             SELECT c.character_id, c.name,
+                    concat_ws('/', f.source_authority, f.highest_epoch, coalesce(r.generation, '0'),
+                        coalesce(t.id::text, initial.id::text, 'snapshot:' || s.projection_revision))
+             FROM accounts a
+             JOIN account_characters c ON c.account_id=a.id
+             JOIN account_character_snapshots s ON s.account_id=a.id
+             JOIN character_profiles p ON p.account_id=a.id AND p.character_id=c.character_id
+             CROSS JOIN account_character_feed f
+             CROSS JOIN clock
+             CROSS JOIN restore r
+             LEFT JOIN LATERAL (
+                 SELECT id, target_account_id, receipt_json::jsonb AS receipt,
+                        count(*) OVER (PARTITION BY receipt_json::jsonb->>'recovery_generation',
+                                                    receipt_json::jsonb->>'character_revision') AS copies
+                 FROM character_commands
+                 WHERE command='TransferCharacterOwnership' AND state='TERMINAL'
+                   AND binding_json::jsonb->>'character_id'=c.character_id::text
+                   AND receipt_json::jsonb->>'outcome'='COMMITTED'
+                 ORDER BY (receipt_json::jsonb->>'recovery_generation')::numeric DESC,
+                          (receipt_json::jsonb->>'character_revision')::numeric DESC
+                 LIMIT 1
+             ) t ON true
+             LEFT JOIN LATERAL (
+                 SELECT id, account_id, receipt_json::jsonb AS receipt, count(*) OVER () AS copies
+                 FROM character_commands
+                 WHERE t.id IS NULL AND command='CreateCharacter' AND state='TERMINAL'
+                   AND receipt_json::jsonb->>'character_id'=c.character_id::text
+                   AND receipt_json::jsonb->>'outcome'='COMMITTED'
+                 LIMIT 1
+             ) initial ON true
+             WHERE a.id=$1 AND a.email_verified_at IS NOT NULL AND NOT a.character_profiles_hidden
+               AND NOT p.hidden AND c.availability='AVAILABLE'
+               AND f.id=1 AND f.highest_epoch=f.watermark_epoch AND f.source_authority=$2
+               AND f.complete_through BETWEEN clock.seconds - $3 + $4 AND clock.seconds + $4
+               AND NOT s.invalid AND s.projection_epoch=f.highest_epoch AND s.source_authority=$2
+               AND NOT EXISTS (
+                   SELECT 1 FROM account_characters other
+                   WHERE other.character_id=c.character_id AND other.account_id<>a.id
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM character_commands pending
+                   WHERE pending.command='TransferCharacterOwnership' AND pending.state='PENDING'
+                     AND pending.binding_json::jsonb->>'character_id'=c.character_id::text
+               )
+               AND (t.id IS NULL OR (
+                   t.copies=1 AND t.target_account_id=a.id
+                   AND (s.projection_epoch::numeric,s.projection_revision::numeric) >=
+                       ((t.receipt->>'projection_epoch')::numeric,(t.receipt->>'to_projection_revision')::numeric)
+               ))
+               AND (initial.id IS NULL OR (
+                   initial.copies=1 AND initial.account_id=a.id AND initial.receipt->>'world_id'=c.world_id::text
+                   AND (s.projection_epoch::numeric,s.projection_revision::numeric) >=
+                       ((initial.receipt->>'projection_epoch')::numeric,(initial.receipt->>'projection_revision')::numeric)
+               ))
+             ORDER BY c.character_id LIMIT 64",
+        )
+        .bind(account)
+        .bind(&settings.source_authority)
+        .bind(i64::from(settings.freshness_seconds))
+        .bind(i64::from(settings.clock_uncertainty_seconds))
+        .fetch_all(connection)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .filter(|(id, _, _)| valid_id(*id))
+            .map(|(id, name, ownership)| Character {
+                id,
+                owner: account,
+                name,
+                ownership,
+                public: true,
+                earned: None,
+            })
+            .collect())
+    }
+}
+
+impl Evidence for LocalEvidence {
+    fn load<'a>(
+        &'a self,
+        account: Uuid,
+        connection: &'a mut PgConnection,
+    ) -> Pin<Box<dyn Future<Output = Result<Facts, Error>> + Send + 'a>> {
+        Box::pin(async move {
+            let years: i64 = sqlx::query_scalar("SELECT EXTRACT(YEAR FROM age(CURRENT_TIMESTAMP,created_at))::bigint FROM accounts WHERE id=$1 AND created_at<=CURRENT_TIMESTAMP")
+                .bind(account).fetch_optional(&mut *connection).await?.ok_or(Error::Unavailable)?;
+            // Match the consumed component of store::loyalty's calculation.
+            // Reduce each lifecycle interval before flooring the total elapsed days.
+            let days: i64 = sqlx::query_scalar(
+                "WITH cutoff AS (SELECT date_trunc('second', statement_timestamp()) AS at),
+                 intervals AS (
+                     SELECT DISTINCT ON (entitlement_id,effective_from) effective_from,effective_until
+                     FROM premium_ledger, cutoff WHERE account_id=$1 AND effective_from < cutoff.at
+                     ORDER BY entitlement_id,effective_from,lifecycle_revision DESC
+                 )
+                 SELECT LEAST(2147483647, FLOOR(COALESCE(SUM(GREATEST(0,
+                     EXTRACT(EPOCH FROM LEAST(effective_until, cutoff.at)-effective_from))),0)/86400))::bigint
+                 FROM intervals CROSS JOIN cutoff",
+            )
+            .bind(account)
+            .fetch_one(&mut *connection)
+            .await?;
+            Ok(Facts {
+                badges: vec![("account-age".into(), years), ("loyalty".into(), days)],
+                characters: self.characters(account, connection).await?,
+                ..Facts::default()
+            })
+        })
+    }
+}

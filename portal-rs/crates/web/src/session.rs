@@ -48,12 +48,29 @@ pub struct SessionConfig {
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
-            idle_seconds: 1800,
+            idle_seconds: 2700,
             absolute_seconds: 86400,
         }
     }
 }
 impl SessionConfig {
+    fn from_env() -> Self {
+        let mut config = Self::default();
+        let Some(value) = std::env::var_os("OTERYN_SESSION_IDLE_SECONDS") else {
+            return config;
+        };
+        match value.to_str().and_then(|value| value.parse::<i32>().ok()) {
+            Some(seconds) if (1..=config.absolute_seconds).contains(&seconds) => {
+                config.idle_seconds = seconds;
+            }
+            _ => tracing::warn!(
+                max_seconds = config.absolute_seconds,
+                "OTERYN_SESSION_IDLE_SECONDS must be a positive integer within the absolute session lifetime"
+            ),
+        }
+        config
+    }
+
     pub fn validate(self) -> Result<Self, sqlx::Error> {
         if self.idle_seconds <= 0 || self.absolute_seconds <= 0 {
             return Err(sqlx::Error::Protocol(
@@ -179,6 +196,45 @@ impl BrowserSession {
             .as_ref()
             .and_then(|r| r.account_id)
     }
+    /// Revalidate an authenticated browser on the mutation's transaction.
+    /// Retain the account and session locks until that transaction ends.
+    pub async fn live_in(&self, connection: &mut sqlx::PgConnection) -> Result<bool, sqlx::Error> {
+        let (hash, account) = {
+            let inner = self.inner.lock().await;
+            let Some(record) = &inner.record else {
+                return Ok(false);
+            };
+            let Some(account) = record.account_id else {
+                return Ok(false);
+            };
+            (hash(&record.id), account)
+        };
+        let generation: Option<i64> = sqlx::query_scalar(
+            "SELECT native_security_generation FROM accounts WHERE id=$1 FOR SHARE",
+        )
+        .bind(account)
+        .fetch_optional(&mut *connection)
+        .await?;
+        let Some(generation) = generation else {
+            return Ok(false);
+        };
+        // Evaluate the expiry against the locked row, including any time spent waiting.
+        sqlx::query_scalar(
+            "WITH locked AS MATERIALIZED (
+                 SELECT account_id, authorization_generation, idle_expires_at, absolute_expires_at
+                 FROM web_sessions WHERE id_hash=$1 FOR SHARE
+             )
+             SELECT EXISTS(SELECT 1 FROM locked WHERE account_id=$2
+                 AND authorization_generation=$3
+                 AND idle_expires_at>clock_timestamp()
+                 AND absolute_expires_at>clock_timestamp())",
+        )
+        .bind(hash)
+        .bind(account)
+        .bind(generation)
+        .fetch_one(connection)
+        .await
+    }
     pub async fn get<T: DeserializeOwned>(
         &self,
         key: SessionKey<T>,
@@ -242,6 +298,8 @@ pub enum PrivilegeChange {
     Login(Uuid),
     AuthorizedLogin(Uuid, i64),
     Logout,
+    /// Clears the browser cookie unless the resolved row now has a replacement token.
+    LogoutUnlessRotated,
     Sudo(OffsetDateTime),
     /// Replaces the identifier and CSRF token without changing the account.
     Reissue,
@@ -298,18 +356,35 @@ impl BrowserSession {
 }
 pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result<(), sqlx::Error> {
     let mut inner = session.inner.lock().await;
-    if matches!(change, PrivilegeChange::Logout) {
-        let previous = inner.record.as_ref().map(|record| record.session_id);
-        // Withhold any newly rotated identity even when durable deletion is unavailable.
-        inner.record = None;
+    if matches!(
+        change,
+        PrivilegeChange::Logout | PrivilegeChange::LogoutUnlessRotated
+    ) {
+        // Sign-in preserves the stable row ID. Revoke the token this request resolved.
+        let previous = inner.record.take();
         inner.cookie = Some(format!(
             "{COOKIE_NAME}=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
         ));
-        if let Some(previous) = previous {
-            sqlx::query("DELETE FROM web_sessions WHERE session_id=$1")
-                .bind(previous)
-                .execute(&session.pool)
-                .await?;
+        let Some(previous) = previous else {
+            return Ok(());
+        };
+        let previous_hash = hash(&previous.id);
+        let deleted = sqlx::query("DELETE FROM web_sessions WHERE id_hash=$1")
+            .bind(&previous_hash)
+            .execute(&session.pool)
+            .await?;
+        // A fresh snapshot sees a rotation that committed while DELETE waited.
+        if matches!(change, PrivilegeChange::LogoutUnlessRotated)
+            && deleted.rows_affected() == 0
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM web_sessions WHERE session_id=$1 AND id_hash<>$2)",
+            )
+            .bind(previous.session_id)
+            .bind(previous_hash)
+            .fetch_one(&session.pool)
+            .await?
+        {
+            inner.cookie = None;
         }
         return Ok(());
     }
@@ -383,7 +458,7 @@ impl SessionLayer {
     pub fn new(pool: PgPool) -> Self {
         Self {
             pool,
-            config: SessionConfig::default(),
+            config: SessionConfig::from_env(),
             csrf: crate::csrf::CsrfConfig::default(),
         }
     }
@@ -392,8 +467,26 @@ impl SessionLayer {
 /// `Extension<SessionConfig>` and `Extension<CsrfConfig>` layers on the public router.
 pub async fn middleware(
     State(layer): State<SessionLayer>,
+    request: Request,
+    next: Next,
+) -> Response {
+    with_session(layer, request, next, true).await
+}
+
+/// Resolve a background GET without extending the lifetime of an existing session.
+pub async fn passive_middleware(
+    State(layer): State<SessionLayer>,
+    request: Request,
+    next: Next,
+) -> Response {
+    with_session(layer, request, next, false).await
+}
+
+async fn with_session(
+    layer: SessionLayer,
     mut request: Request,
     next: Next,
+    refresh: bool,
 ) -> Response {
     let mut csrf = request
         .extensions()
@@ -430,8 +523,17 @@ pub async fn middleware(
         csrf,
         pool: layer.pool,
     };
-    match run(&layer, &mut request).await {
+    let stale_cookie_must_not_rotate =
+        !refresh && matches!(cookie_id(request.headers()), Ok(Some(_)));
+    match run(&layer, &mut request, refresh).await {
         Ok(session) => {
+            if stale_cookie_must_not_rotate && session.existing_csrf_token().await.is_none() {
+                return (
+                    StatusCode::NO_CONTENT,
+                    [(header::CACHE_CONTROL, "private, no-store")],
+                )
+                    .into_response();
+            }
             request.extensions_mut().insert(session.clone());
             if let Err(status) = crate::csrf::verify(&layer.csrf, &session, &mut request).await {
                 return status.into_response();
@@ -450,7 +552,11 @@ pub async fn middleware(
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
-async fn run(layer: &SessionLayer, request: &mut Request) -> Result<BrowserSession, sqlx::Error> {
+async fn run(
+    layer: &SessionLayer,
+    request: &mut Request,
+    refresh: bool,
+) -> Result<BrowserSession, sqlx::Error> {
     layer.config.validate()?;
     let ip = request
         .extensions()
@@ -465,17 +571,28 @@ async fn run(layer: &SessionLayer, request: &mut Request) -> Result<BrowserSessi
         .unwrap_or_default();
     let session = BrowserSession::new(layer.pool.clone(), layer.config, ip, agent);
     if let Some(id) = cookie_id(request.headers())? {
-        let row: Option<(Uuid, String, Option<Uuid>)> = sqlx::query_as(
-            "UPDATE web_sessions SET last_seen_at=now(), updated_at=now(),
+        let row: Option<(Uuid, String, Option<Uuid>)> = if refresh {
+            sqlx::query_as(
+                "UPDATE web_sessions SET last_seen_at=now(), updated_at=now(),
                 idle_expires_at=LEAST(absolute_expires_at,now()+make_interval(secs=>$2))
              WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
                 AND absolute_expires_at>clock_timestamp()
              RETURNING session_id,csrf_token,account_id",
-        )
-        .bind(hash(id))
-        .bind(f64::from(layer.config.idle_seconds))
-        .fetch_optional(&layer.pool)
-        .await?;
+            )
+            .bind(hash(id))
+            .bind(f64::from(layer.config.idle_seconds))
+            .fetch_optional(&layer.pool)
+            .await?
+        } else {
+            sqlx::query_as(
+                "SELECT session_id,csrf_token,account_id FROM web_sessions
+                 WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
+                 AND absolute_expires_at>clock_timestamp()",
+            )
+            .bind(hash(id))
+            .fetch_optional(&layer.pool)
+            .await?
+        };
         if let Some((session_id, csrf, account_id)) = row {
             session.inner.lock().await.record = Some(Record {
                 session_id,
@@ -586,21 +703,37 @@ pub(crate) async fn chrome_account(
     }
 }
 
-/// Bounded cleanup batches can be called repeatedly by the worker.
+/// Drain expired sessions in batches under the enclosing worker deadline.
 #[derive(Debug, Clone)]
 pub struct SessionCleanup {
     pub pool: PgPool,
 }
 impl SessionCleanup {
     pub async fn clean(&self) -> Result<(), sqlx::Error> {
-        sqlx::query("DELETE FROM web_sessions WHERE id_hash IN (SELECT id_hash FROM web_sessions WHERE idle_expires_at<=now() OR absolute_expires_at<=now() LIMIT 1000 FOR UPDATE SKIP LOCKED)").execute(&self.pool).await?;
-        Ok(())
+        let cutoff: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&self.pool)
+            .await?;
+        loop {
+            let deleted = sqlx::query(
+                "DELETE FROM web_sessions WHERE id_hash IN (
+                     SELECT id_hash FROM web_sessions
+                     WHERE idle_expires_at<=$1 OR absolute_expires_at<=$1
+                     LIMIT 1000 FOR UPDATE SKIP LOCKED
+                 )",
+            )
+            .bind(cutoff)
+            .execute(&self.pool)
+            .await?;
+            if deleted.rows_affected() < 1000 {
+                return Ok(());
+            }
+        }
     }
 }
 
 #[cfg(test)]
 #[path = "session_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 impl oteryn_db::outbox::Cleanup for SessionCleanup {
     fn clean(&self) -> oteryn_db::outbox::CleanupFuture<'_> {

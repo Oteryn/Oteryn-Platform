@@ -25,8 +25,8 @@ fail as unavailable rather than silently truncate a type beyond 100,000 scanned
 rows. This is a bounded fallback until the public world API offers indexed
 search. No query reads the world's tables directly.
 
-T13 descriptions bind using `wiki_guides.entity_key = "{kind}:{key}"`. On the
-staff article edit form, enter the exact kind and key from the entity route in
+T13 descriptions bind using `{kind}:{key}`, with entity keys up to 512 UTF-8 bytes.
+On the staff article edit form, enter the exact kind and key from the entity route in
 the Entity binding field (for example, `creatures:dragon`). Save the draft and
 use the normal review and publish workflow. To remove the binding, clear the
 field, save, and publish again. Only the current published revision in the

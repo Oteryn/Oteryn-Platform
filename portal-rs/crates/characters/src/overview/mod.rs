@@ -1,11 +1,14 @@
 //! Private account overview. Missing producer facts remain explicitly unavailable.
 use crate::lcfa::{AccountId, AccountState, AccountStateLookup, Projection, ReadState, Settings};
+mod display;
+mod game;
 mod wallet;
 use askama::Template;
 use axum::{
     http::{StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
 };
+pub use display::{DisplaySession, display_routes};
 use fluent_bundle::{FluentBundle, FluentResource};
 use sqlx::PgPool;
 use std::{
@@ -15,6 +18,22 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
+
+type FactReader<T> =
+    Arc<dyn Fn(Uuid) -> Pin<Box<dyn Future<Output = Option<T>> + Send>> + Send + Sync>;
+
+/// Host-owned, read-only evidence for the authenticated overview account.
+#[derive(Clone, Default)]
+pub struct Readers {
+    pub game_login: Option<FactReader<String>>,
+    pub premium_days: Option<FactReader<i32>>,
+}
+
+impl std::fmt::Debug for Readers {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Readers").finish_non_exhaustive()
+    }
+}
 
 /// Identity account state for LCFA reads: only `active` reads. Callers that
 /// also need sanctions apply them before and after the read (player API).
@@ -43,20 +62,50 @@ struct Page {
     title: String,
     facts: Vec<(String, String)>,
     characters_label: String,
+    create_character: Option<String>,
+    recent_requests_label: String,
+    recent_requests: Vec<(Uuid, String)>,
     main_label: String,
-    preferences_label: String,
     state: String,
-    characters: Vec<(String, String, String, String, bool)>,
+    characters: Vec<Character>,
+    operator_status: bool,
+    operator_label: String,
+    verified_through: Option<String>,
+    verified_label: String,
+    observed_label: String,
+    empty: Option<String>,
+    game_history: Option<String>,
+    unavailable: String,
     world: String,
     availability: String,
     level: String,
     profession: String,
-    unavailable: String,
     shortcuts: String,
+    native_login: String,
+    native_login_help: String,
     security: String,
-    premium: String,
-    balance: String,
+    security_shortcut: Option<String>,
+    security_shortcut_label: String,
+    security_actions: Vec<oteryn_ui::NavLink>,
+    links: Vec<Link>,
 }
+struct Character {
+    name: String,
+    world: String,
+    availability: String,
+    main: bool,
+    profile: Option<String>,
+    level: String,
+    vocation: String,
+    observed: Option<String>,
+    links: Vec<Link>,
+}
+
+struct Link {
+    url: String,
+    label: String,
+}
+
 fn text(lang: &str, key: &str) -> String {
     let source = if lang == "en" {
         include_str!("../../../../templates/account/overview.en.ftl")
@@ -97,7 +146,33 @@ pub async fn show(
     enabled: bool,
     settings: Settings,
 ) -> Response {
-    let mut response = load(pool, account, lang, enabled, settings).await;
+    show_with_readers(pool, account, lang, enabled, settings, None).await
+}
+
+pub async fn show_with_readers(
+    pool: &PgPool,
+    account: Option<Uuid>,
+    lang: &str,
+    enabled: bool,
+    settings: Settings,
+    readers: Option<&Readers>,
+) -> Response {
+    let profile_authority = game::configured_profiles();
+    private(
+        load(
+            pool,
+            account,
+            lang,
+            enabled,
+            settings,
+            profile_authority.as_deref(),
+            readers,
+        )
+        .await,
+    )
+}
+
+fn private(mut response: Response) -> Response {
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("private, no-store"),
@@ -114,6 +189,8 @@ async fn load(
     lang: &str,
     enabled: bool,
     settings: Settings,
+    profile_authority: Option<&str>,
+    readers: Option<&Readers>,
 ) -> Response {
     if !enabled {
         return StatusCode::NOT_FOUND.into_response();
@@ -129,29 +206,33 @@ async fn load(
     let Ok(id) = AccountId::parse(&account.to_string()) else {
         return StatusCode::FORBIDDEN.into_response();
     };
-    let record = sqlx::query_as::<_, (String, String)>(
-        "SELECT status, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') || ' UTC' FROM accounts WHERE id=$1",
+    let record = sqlx::query_as::<_, (String, String, bool, bool, String, String)>(
+        "SELECT status, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') || ' UTC',
+         email_verified_at IS NOT NULL, COALESCE(login_mfa_required, true), display_name, locale
+         FROM accounts WHERE id=$1",
     )
     .bind(account)
     .fetch_optional(pool)
     .await;
-    let (status, created) = match record {
+    let (status, created, verified, mfa_required, display_name, display_locale) = match record {
         Ok(Some(row)) if row.0 == "active" => row,
         Ok(_) => return StatusCode::FORBIDDEN.into_response(),
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    let profiles = crate::profile::Service::new(
+    let enabled = |key| std::env::var(key).as_deref() == Ok("true");
+    let profiles_enabled = enabled("OTERYN_CHARACTER_PROFILES_ENABLED");
+    let profiles = crate::profile::Service::new(pool.clone(), settings.clone(), profiles_enabled);
+    let projection = Projection::new(
         pool.clone(),
         settings.clone(),
-        std::env::var("OTERYN_CHARACTER_PROFILES_ENABLED").as_deref() == Ok("true"),
+        Arc::new(Accounts(pool.clone())),
     );
-    let projection = Projection::new(pool.clone(), settings, Arc::new(Accounts(pool.clone())));
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
         .and_then(|v| i64::try_from(v.as_secs()).ok());
     let view = match now {
-        Some(now) => projection.list_characters(id, now).await.ok(),
+        Some(now) => projection.overview(id, now).await.ok(),
         None => None,
     };
     if view.as_ref().is_some_and(|v| v.state == ReadState::Denied) {
@@ -160,9 +241,53 @@ async fn load(
     let read_state = view.as_ref().map(|view| view.state);
     let t = |key| text(lang, key);
     let mut facts = vec![(t("created"), created), (t("status"), t(&status))];
-    for key in ["web-login", "game-login", "loyalty", "title", "termination"] {
-        facts.push((t(key), t("unavailable")));
-    }
+    facts.push((
+        t("display-name"),
+        if display_name.is_empty() {
+            t("display-unset")
+        } else {
+            display_name
+        },
+    ));
+    facts.push((
+        t("display-locale"),
+        t(if display_locale == "pl" {
+            "display-pl"
+        } else {
+            "display-en"
+        }),
+    ));
+    facts.push((
+        t("web-login"),
+        last_website_login(pool, account)
+            .await
+            .unwrap_or_else(|| t("unavailable")),
+    ));
+    let game_login_reader = readers.and_then(|readers| readers.game_login.as_ref());
+    let game_login = match game_login_reader {
+        Some(read) => read(account).await,
+        None => None,
+    };
+    facts.push((
+        t("game-login"),
+        game_login.unwrap_or_else(|| t("unavailable")),
+    ));
+    let premium_days = match readers.and_then(|readers| readers.premium_days.as_ref()) {
+        Some(read) => read(account).await,
+        None => None,
+    };
+    facts.push((
+        t("loyalty"),
+        premium_days.map_or_else(|| t("unavailable"), |days| days.to_string()),
+    ));
+    facts.push((t("title"), t("unavailable")));
+    let pending = oteryn_identity::termination::pending_closure(pool, account).await;
+    let closure_state = match pending {
+        Ok(true) => "termination-pending",
+        Ok(false) => "termination-none",
+        Err(_) => "unavailable",
+    };
+    facts.push((t("termination"), t(closure_state)));
     let limits = configured_limits();
     facts.push((
         t("limit"),
@@ -181,36 +306,144 @@ async fn load(
         Some(now) => profiles.main_character(account, now).await,
         None => None,
     };
-    let characters = view
-        .filter(|v| v.state == ReadState::Ready)
-        .map(|v| {
-            v.characters
-                .into_iter()
-                .map(|c| {
-                    let availability =
-                        t(if c.availability == crate::lcfa::Availability::Available {
-                            "available"
-                        } else {
-                            "unavailable"
-                        });
-                    (
-                        segment(&c.name),
-                        c.name,
-                        c.world_id.to_string(),
-                        availability,
-                        main == Some(c.character_id.as_uuid()),
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let operator_status = match pool.acquire().await {
+        Ok(mut db) => crate::services::operator::allowed(&mut db, account)
+            .await
+            .unwrap_or(false),
+        Err(_) => false,
+    };
+    let verified_through = view
+        .as_ref()
+        .and_then(|view| view.verified_through_utc.clone());
+    let ready = view.filter(|v| v.state == ReadState::Ready);
+    let mut game_profiles = match (&ready, profile_authority) {
+        (Some(view), Some(authority)) if !view.characters.is_empty() => {
+            game::profiles(pool, account, &settings, authority)
+                .await
+                .unwrap_or_default()
+        }
+        _ => Default::default(),
+    };
+    let mut characters = Vec::new();
+    let services_mounted = crate::services::browser_enabled();
+    let services = crate::services::Services::new(pool.clone(), crate::services::configured());
+    let public_profiles = enabled("PORTAL_PUBLIC_PROFILES_ENABLED");
+    let items_source = std::env::var("PORTAL_PLAYERDATA_G10_SOURCE_AUTHORITY")
+        .is_ok_and(|source| !source.is_empty());
+    let items = items_source && enabled("PLAYERDATA_G10_ITEMS_ENABLED");
+    let history = items_source && enabled("PLAYERDATA_G10_HISTORY_ENABLED");
+    if let Some(view) = ready {
+        let world_ids: Vec<_> = view
+            .characters
+            .iter()
+            .map(|c| c.world_id.as_uuid())
+            .collect();
+        let world_names = game::world_names(pool, &world_ids)
+            .await
+            .unwrap_or_default();
+        for c in view.characters {
+            let name = segment(&c.name);
+            let character = c.character_id.as_uuid();
+            let world = c.world_id.as_uuid();
+            let available = c.availability == crate::lcfa::Availability::Available;
+            let mut links = Vec::new();
+            if profiles_enabled && available {
+                links.push(Link {
+                    url: format!("/{lang}/account/characters/{name}/profile"),
+                    label: t("profile-preferences"),
+                });
+            }
+            if services_mounted && services.has_owner_view(account, character).await {
+                links.push(Link {
+                    url: format!("/{lang}/account/characters/{character}/services"),
+                    label: t("character-services"),
+                });
+            }
+            if items && available {
+                links.push(Link {
+                    url: format!("/{lang}/panel/items/{world}/{character}"),
+                    label: t("character-items"),
+                });
+            }
+            if history && available {
+                for (family, label) in [("market", "market-history"), ("trades", "trade-history")] {
+                    links.push(Link {
+                        url: format!("/{lang}/panel/history/{world}/{family}/{character}"),
+                        label: t(label),
+                    });
+                }
+            }
+            let profile = game_profiles
+                .remove(&character)
+                .filter(|p| p.world_id == c.world_id.as_uuid() && p.name == c.name);
+            let level = profile
+                .as_ref()
+                .and_then(|p| p.level.as_deref())
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|&value| value > 0);
+            let vocation = profile
+                .as_ref()
+                .and_then(|p| p.vocation.as_deref())
+                .and_then(game::vocation_key);
+            characters.push(Character {
+                name: c.name,
+                world: world_names
+                    .get(&world)
+                    .cloned()
+                    .unwrap_or_else(|| t("unavailable")),
+                availability: t(if available {
+                    "available"
+                } else {
+                    "unavailable"
+                }),
+                main: main == Some(character),
+                profile: (public_profiles && available)
+                    .then(|| format!("/{lang}/characters/{name}")),
+                level: level.map_or_else(|| t("unavailable"), |n| n.to_string()),
+                vocation: t(vocation.unwrap_or("unavailable")),
+                observed: profile
+                    .filter(|_| level.is_some() || vocation.is_some())
+                    .map(|p| p.observed),
+                links,
+            });
+        }
+    }
+    let links = [
+        (
+            enabled("PANEL_PREMIUM_PAYMENTS"),
+            "panel/premium",
+            "premium",
+        ),
+        (enabled("OTERYN_SHOP_ENABLED"), "shop/history", "balance"),
+        (true, "account/display", "display-settings"),
+    ]
+    .into_iter()
+    .filter(|(mounted, _, _)| *mounted)
+    .map(|(_, path, label)| Link {
+        url: format!("/{lang}/{path}"),
+        label: t(label),
+    })
+    .collect();
+    let creation_mounted = crate::create_web::Settings::configured().exchange_ready();
+    let recent_requests = if creation_mounted {
+        crate::create_web::recent_requests(pool, account)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let empty =
+        (read_state == Some(ReadState::Ready) && characters.is_empty()).then(|| t("roster-empty"));
+    let game_history = game_login_reader.map(|_| t("game-history"));
     let page = Page {
         lang,
         title: t("overview"),
         facts,
         characters_label: t("characters"),
+        create_character: creation_mounted.then(|| t("create-character")),
+        recent_requests_label: t("recent-character-requests"),
+        recent_requests,
         main_label: t("main-character"),
-        preferences_label: t("profile-preferences"),
         state: t(match read_state {
             Some(ReadState::Ready) => "linked",
             Some(ReadState::Missing) => "missing",
@@ -219,20 +452,50 @@ async fn load(
             _ => "unavailable",
         }),
         characters,
+        operator_status,
+        operator_label: t("character-service-operations"),
+        verified_through,
+        verified_label: t("verified-through"),
+        observed_label: t("profile-observed"),
+        empty,
+        game_history,
+        unavailable: t("unavailable"),
         world: t("world"),
         availability: t("availability"),
         level: t("level"),
         profession: t("profession"),
-        unavailable: t("unavailable"),
         shortcuts: t("shortcuts"),
+        native_login: t("native-login"),
+        native_login_help: t("native-login-help"),
         security: t("security"),
-        premium: t("premium"),
-        balance: t("balance"),
+        security_shortcut: oteryn_identity::navigation::sudo_enabled()
+            .then(|| oteryn_identity::navigation::SudoReturn::Security.path(lang)),
+        security_shortcut_label: t("security-shortcut"),
+        security_actions: oteryn_identity::navigation::overview_actions(
+            lang,
+            oteryn_identity::passkeys::account_eligible(&status, verified, mfa_required),
+            matches!(pending, Ok(true)),
+        ),
+        links,
     };
     match page.render() {
         Ok(html) => Html(html).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
+}
+
+async fn last_website_login(pool: &PgPool, account: Uuid) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS') || ' UTC'
+         FROM security_events WHERE account_id=$1 AND kind='login_succeeded'
+           AND created_at<=statement_timestamp()
+         ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(account)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
 }
 
 #[cfg(test)]

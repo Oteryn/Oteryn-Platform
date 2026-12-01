@@ -18,14 +18,66 @@ pub struct Shell {
 /// CSP for portal HTML that only loads same-origin scripts and styles.
 pub const PORTAL_CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
+/// Marks a rendered form that includes the Turnstile widget.
+#[derive(Clone, Debug)]
+pub struct TurnstileCsp(String);
+
+impl TurnstileCsp {
+    pub fn mark(response: &mut Response, widget: &oteryn_identity::abuse::turnstile::Widget) {
+        if !widget.site_key.is_empty() {
+            response.extensions_mut().insert(Self(widget.nonce.clone()));
+        }
+    }
+
+    pub fn extend(&self, policy: &str) -> String {
+        const ORIGIN: &str = "https://challenges.cloudflare.com";
+        let mut directives = Vec::new();
+        let mut script = false;
+        for directive in policy.split("; ") {
+            if directive.starts_with("script-src ") {
+                script = true;
+                directives.push(format!("{directive} {ORIGIN}"));
+            } else if directive.starts_with("connect-src ") {
+                directives.push(format!("{directive} {ORIGIN}"));
+            } else {
+                directives.push(directive.to_owned());
+            }
+        }
+        if !script {
+            let mut directive = format!("script-src 'self' {ORIGIN}");
+            if !self.0.is_empty() {
+                directive.push_str(&format!(" 'nonce-{}'", self.0));
+            }
+            directives.push(directive);
+            directives.push(format!("connect-src 'self' {ORIGIN}"));
+            directives.push(format!("frame-src {ORIGIN} 'self'"));
+        } else {
+            directives.push(format!("frame-src {ORIGIN}"));
+        }
+        directives.join("; ")
+    }
+}
+
 /// Install as the outermost application middleware so every module can extract Chrome.
 /// Session validation and mutation authorization remain in their existing route layers.
-pub async fn middleware(State(shell): State<Shell>, mut request: Request, next: Next) -> Response {
-    let lang = crate::surface::path_language(request.uri().path())
+pub async fn middleware(State(shell): State<Shell>, request: Request, next: Next) -> Response {
+    with_chrome(shell, request, next, None, |_| {}).await
+}
+
+/// Customize the rendered navigation before any handler extracts the shared shell.
+pub async fn with_chrome(
+    shell: Shell,
+    mut request: Request,
+    next: Next,
+    language: Option<crate::surface::Language>,
+    customize: impl Fn(&mut oteryn_ui::Chrome),
+) -> Response {
+    let lang = language
+        .or_else(|| crate::surface::path_language(request.uri().path()))
         .unwrap_or_else(|| crate::surface::negotiate(request.headers()))
         .code();
     let account = crate::session::chrome_account(&shell.sessions, &mut request).await;
-    let path = request.uri().path();
+    let path = request.uri().path().to_owned();
     let local = path
         .strip_prefix("/pl/")
         .or_else(|| path.strip_prefix("/en/"))
@@ -44,17 +96,17 @@ pub async fn middleware(State(shell): State<Shell>, mut request: Request, next: 
         use axum::response::IntoResponse;
         return axum::response::Redirect::to(&format!("/{lang}/login")).into_response();
     }
-    let chrome = shell.registry.chrome(lang, request.uri().path(), account);
+    let mut chrome = shell.registry.chrome(lang, &path, account);
+    customize(&mut chrome);
     request.extensions_mut().insert(chrome.clone());
-    let browser = request.method() == axum::http::Method::GET
-        && !request.uri().path().starts_with("/api/")
-        && !request.uri().path().starts_with("/internal/")
-        && request
-            .headers()
-            .get(header::ACCEPT)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.contains("text/html"));
+    let browser = accepts_html(&request);
     let mut response = next.run(request).await;
+    // Range offsets describe the original representation.
+    if response.status() == axum::http::StatusCode::PARTIAL_CONTENT
+        || response.headers().contains_key(header::CONTENT_RANGE)
+    {
+        return response;
+    }
     if browser && (response.status().is_client_error() || response.status().is_server_error()) {
         let html = response
             .headers()
@@ -108,7 +160,7 @@ pub async fn middleware(State(shell): State<Shell>, mut request: Request, next: 
             response = replacement;
         }
     }
-    let mut response = wrap_document(response, &chrome).await;
+    let mut response = wrap_document(response, &shell.registry, &path, &chrome, customize).await;
     if response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -125,6 +177,18 @@ pub async fn middleware(State(shell): State<Shell>, mut request: Request, next: 
             .insert(header::CONTENT_SECURITY_POLICY, value);
     }
     response
+}
+
+/// Whether this request expects the shared browser document.
+pub fn accepts_html(request: &Request) -> bool {
+    request.method() == axum::http::Method::GET
+        && !request.uri().path().starts_with("/api/")
+        && !request.uri().path().starts_with("/internal/")
+        && request
+            .headers()
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("text/html"))
 }
 
 // The shell requires only local fonts and images. Preserve every existing explicit
@@ -147,7 +211,13 @@ const WRAP_LIMIT: usize = 4 * 1024 * 1024;
 
 /// Give a module page that renders its own HTML document the shared header, footer and theme.
 /// Pages already built on the shared layout, non-HTML, encoded and oversized bodies pass through.
-async fn wrap_document(response: Response, chrome: &oteryn_ui::Chrome) -> Response {
+async fn wrap_document(
+    response: Response,
+    registry: &Registry,
+    path: &str,
+    chrome: &oteryn_ui::Chrome,
+    customize: impl Fn(&mut oteryn_ui::Chrome),
+) -> Response {
     let html = response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -162,16 +232,43 @@ async fn wrap_document(response: Response, chrome: &oteryn_ui::Chrome) -> Respon
         Err(body) => return Response::from_parts(parts, body),
     };
     let wrapped = std::str::from_utf8(&bytes).ok().and_then(|page| {
-        let (top, bottom) = oteryn_ui::shell_parts(chrome)?;
-        inject(page, &top, &bottom)
+        let lang = document_locale(page);
+        let localized = lang.filter(|lang| *lang != chrome.lang).map(|lang| {
+            let mut localized = registry.chrome(lang, path, chrome.account.clone());
+            customize(&mut localized);
+            localized
+        });
+        let (top, bottom) = oteryn_ui::shell_parts(localized.as_ref().unwrap_or(chrome))?;
+        Some((inject(page, &top, &bottom)?, lang))
     });
     match wrapped {
-        Some(page) => {
+        Some((page, lang)) => {
             parts.headers.remove(header::CONTENT_LENGTH);
+            if let Some(lang) = lang {
+                parts.headers.insert(
+                    header::CONTENT_LANGUAGE,
+                    axum::http::HeaderValue::from_static(lang),
+                );
+            }
             Response::from_parts(parts, Body::from(page))
         }
         None => Response::from_parts(parts, Body::from(bytes)),
     }
+}
+
+// Standalone portal templates declare their effective locale on the opening HTML tag.
+fn document_locale(page: &str) -> Option<&'static str> {
+    let (before, rest) = page.split_once("<html")?;
+    if before.contains("<body") {
+        return None;
+    }
+    let (tag, _) = rest.split_once('>')?;
+    tag.split_ascii_whitespace()
+        .find_map(|attribute| match attribute {
+            "lang=\"pl\"" | "lang='pl'" => Some("pl"),
+            "lang=\"en\"" | "lang='en'" => Some("en"),
+            _ => None,
+        })
 }
 
 /// Insert the shell into a complete HTML document. Returns None when the page already has
@@ -214,7 +311,7 @@ pub(crate) fn inject(page: &str, header: &str, footer: &str) -> Option<String> {
         ),
         None => format!("{body_tag} class=\"{}\"", oteryn_ui::SHELL_MARKER),
     };
-    let head = &page[html_end + 1..body_open];
+    let head = brand_title(&page[html_end + 1..body_open]);
     let mut styles = String::new();
     if !lower.contains("/static/css/components.css") {
         styles.push_str("<link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\">");
@@ -238,6 +335,23 @@ pub(crate) fn inject(page: &str, header: &str, footer: &str) -> Option<String> {
         content,
         &page[body_close..]
     ))
+}
+
+fn brand_title(head: &str) -> std::borrow::Cow<'_, str> {
+    const SUFFIX: &str = " · Oteryn";
+    let lower = head.to_ascii_lowercase();
+    if let Some(start) = lower.find("<title>").map(|at| at + "<title>".len())
+        && let Some(end) = lower[start..].find("</title>").map(|at| start + at)
+    {
+        let title = head[start..end].trim_end();
+        if !title.trim_start().is_empty()
+            && !title.ends_with(SUFFIX)
+            && !title.ends_with(" · Oteryn Wiki")
+        {
+            return format!("{}{title}{SUFFIX}{}", &head[..start], &head[end..]).into();
+        }
+    }
+    head.into()
 }
 
 // Inspect only actual attributes of the opening body element.
@@ -397,8 +511,27 @@ mod tests {
             "components.css\"><link rel=\"stylesheet\" href=\"/static/css/home.css\"></head>"
         ));
         assert!(out.contains("<body class=\"op-theme op-shell page\"><header>H</header><div class=\"op-shell__page\"><main id=\"main\" tabindex=\"-1\">tresc</main></div><footer>F</footer></body></html>"));
+        assert!(out.contains("<title>x · Oteryn</title>"));
         assert!(inject(&out, "<header>H</header>", "<footer>F</footer>").is_none());
         Ok(())
+    }
+
+    #[test]
+    fn title_branding_keeps_existing_suffix_and_escaped_text() {
+        use super::brand_title;
+
+        assert_eq!(
+            brand_title("<head><title>News &amp; updates </title></head>"),
+            "<head><title>News &amp; updates · Oteryn</title></head>"
+        );
+        for head in [
+            "<title>Sign in · Oteryn</title>",
+            "<title>Swamp guardian · Oteryn Wiki</title>",
+            "<title> </title>",
+            "<meta charset=\"utf-8\">",
+        ] {
+            assert_eq!(brand_title(head), head);
+        }
     }
 
     #[test]
@@ -438,6 +571,109 @@ mod response_tests {
         routing::get,
     };
     use tower::ServiceExt;
+    #[tokio::test]
+    async fn partial_html_preserves_payload_and_range() -> Result<(), Box<dyn std::error::Error>> {
+        const PAGE: &str = "<html><body><main>Feature</main></body></html>";
+        let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+        let app = Router::new()
+            .route(
+                "/feature",
+                get(|request: Request<Body>| async move {
+                    let mut response =
+                        axum::response::IntoResponse::into_response(axum::response::Html(PAGE));
+                    if request.headers().contains_key(header::RANGE) {
+                        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+                        response.headers_mut().insert(
+                            header::CONTENT_RANGE,
+                            format!("bytes 0-{}/{}", PAGE.len() - 1, PAGE.len() + 100)
+                                .parse()
+                                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+                        );
+                        response
+                            .headers_mut()
+                            .insert(header::CONTENT_LENGTH, PAGE.len().into());
+                    }
+                    Ok::<_, StatusCode>(response)
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                Shell {
+                    registry: Registry::default(),
+                    sessions: SessionLayer::new(pool),
+                },
+                middleware,
+            ));
+        let full = app
+            .clone()
+            .oneshot(Request::get("/feature").body(Body::empty())?)
+            .await?;
+        assert_eq!(full.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(full.into_body(), 100_000).await?;
+        assert!(std::str::from_utf8(&body)?.contains("op-shell"));
+
+        let response = app
+            .oneshot(
+                Request::get("/feature")
+                    .header(header::RANGE, format!("bytes=0-{}", PAGE.len() - 1))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            response.headers()[header::CONTENT_RANGE],
+            format!("bytes 0-{}/{}", PAGE.len() - 1, PAGE.len() + 100)
+        );
+        assert_eq!(
+            response.headers()[header::CONTENT_LENGTH].to_str()?,
+            PAGE.len().to_string()
+        );
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 100_000).await?,
+            PAGE
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn composed_shell_uses_the_document_locale() -> Result<(), Box<dyn std::error::Error>> {
+        let pool =
+            sqlx::postgres::PgPoolOptions::new().connect_lazy("postgresql://localhost/unused")?;
+        let app = Router::new()
+            .route(
+                "/feature",
+                get(|| async {
+                    axum::response::Html(
+                        "<html lang=\"en\"><body><main>Feature</main></body></html>",
+                    )
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                Shell {
+                    registry: Registry::default(),
+                    sessions: SessionLayer::new(pool),
+                },
+                |State(shell): State<Shell>, request: Request<Body>, next: Next| async move {
+                    with_chrome(shell, request, next, None, |chrome| {
+                        chrome.alternate_url = format!("/feature?lang={}", chrome.alternate_lang);
+                    })
+                    .await
+                },
+            ));
+        let response = app
+            .oneshot(
+                Request::get("/feature")
+                    .header(header::ACCEPT_LANGUAGE, "pl")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.headers()[header::CONTENT_LANGUAGE], "en");
+        let bytes = axum::body::to_bytes(response.into_body(), 100_000).await?;
+        let html = std::str::from_utf8(&bytes)?;
+        assert!(html.contains(r#"href="/en/""#));
+        assert!(html.contains(r#"href="/feature?lang=pl""#));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn article_phrase_keeps_shared_navigation_and_footer()
     -> Result<(), Box<dyn std::error::Error>> {

@@ -40,6 +40,27 @@ fn refuses_bad_input_and_disguised_payloads() {
     assert!(process("x.png", &vec![0; MAX_BYTES + 1]).is_err());
     assert!(process("wide.png", &fixture(ImageFormat::Png, 6001, 1)).is_err());
 }
+#[test]
+fn validates_upload_metadata_and_alternative_text() {
+    assert!(validate_upload_metadata("Diagram.PNG", Some("image/png")).is_ok());
+    assert!(validate_upload_metadata("diagram.webp", Some("application/octet-stream")).is_ok());
+    for (name, mime) in [
+        ("diagram.png", "image/svg+xml"),
+        ("diagram.svg", "image/png"),
+        ("../diagram.png", "image/png"),
+        (".png", "image/png"),
+    ] {
+        assert_eq!(
+            validate_upload_metadata(name, Some(mime)),
+            Err(StatusCode::UNPROCESSABLE_ENTITY)
+        );
+    }
+    assert_eq!(validated_alt("  A diagram  "), Ok("A diagram"));
+    for alt in ["  ", "A\0B", &"é".repeat(501)] {
+        assert_eq!(validated_alt(alt), Err(StatusCode::UNPROCESSABLE_ENTITY));
+    }
+}
+
 #[tokio::test]
 async fn postgres_media_atomic_storage_references_and_integrity() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
@@ -72,7 +93,7 @@ async fn postgres_media_atomic_storage_references_and_integrity() {
     sqlx::query("INSERT INTO media(id,alt_text,mime_type,width,height,content,sha256) VALUES($1,'Image','image/png',10,10,$2,$3)")
         .bind(id).bind(&processed.content).bind(Sha256::digest(&processed.content).to_vec()).execute(&pool).await.unwrap();
     assert_eq!(
-        read(&pool, id, false).await.unwrap().status(),
+        read(&pool, id, false, false).await.unwrap().status(),
         StatusCode::OK
     );
     sqlx::query("INSERT INTO media_references(media_id,consumer) VALUES($1,'test')")
@@ -104,7 +125,9 @@ async fn postgres_media_atomic_storage_references_and_integrity() {
             State(pool.clone()),
             Extension(context),
             Extension(auth.clone()),
-            Path(id)
+            Path(id),
+            Method::POST,
+            Ok(Form(DeleteForm::default()))
         )
         .await
         .err(),
@@ -122,7 +145,7 @@ async fn postgres_media_atomic_storage_references_and_integrity() {
         .await
         .unwrap();
     assert_eq!(
-        read(&pool, id, false).await.err(),
+        read(&pool, id, false, false).await.err(),
         Some(StatusCode::SERVICE_UNAVAILABLE)
     );
     assert_eq!(
@@ -130,7 +153,9 @@ async fn postgres_media_atomic_storage_references_and_integrity() {
             State(pool.clone()),
             Extension(context),
             Extension(auth.clone()),
-            Path(id)
+            Path(id),
+            Method::POST,
+            Ok(Form(DeleteForm::default()))
         )
         .await
         .err(),
@@ -155,16 +180,18 @@ async fn postgres_media_atomic_storage_references_and_integrity() {
             Extension(context),
             Extension(auth.clone()),
             Path(id),
+            Method::POST,
+            Ok(Form(DeleteForm::default())),
         ),
     )
     .await
     .unwrap()
     .unwrap();
-    sqlx::query("DELETE FROM media WHERE id=$1")
-        .bind(id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    assert_eq!(
+        read(&pool, id, false, false).await.err(),
+        Some(StatusCode::NOT_FOUND)
+    );
+    news_replacement(&pool, &auth, context, &processed).await;
     pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&root)
@@ -172,6 +199,178 @@ async fn postgres_media_atomic_storage_references_and_integrity() {
         .unwrap();
     root.close().await;
 }
+async fn news_replacement(
+    pool: &PgPool,
+    auth: &MutationAuthorization,
+    context: CheckContext,
+    image: &ProcessedImage,
+) {
+    let original = Uuid::now_v7();
+    let replacement = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO media(id,alt_text,mime_type,width,height,content,sha256)
+         VALUES ($1,'Original diagram','image/png',10,10,$3,$4),
+                ($2,'Replacement diagram','image/png',10,10,$3,$4)",
+    )
+    .bind(original)
+    .bind(replacement)
+    .bind(&image.content)
+    .bind(Sha256::digest(&image.content).to_vec())
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO news(slug,title,body,media_id,published_at)
+         VALUES ('media-draft','Draft','Draft article',$1,NULL),
+                ('media-published','Published','Published article',$1,now())",
+    )
+    .bind(original)
+    .execute(pool)
+    .await
+    .unwrap();
+    let remove = |replacement_id| {
+        delete(
+            State(pool.clone()),
+            Extension(context),
+            Extension(auth.clone()),
+            Path(original),
+            Method::POST,
+            Ok(Form(DeleteForm {
+                replacement_id,
+                lang: None,
+            })),
+        )
+    };
+    assert_eq!(
+        remove(None).await.err(),
+        Some(StatusCode::UNPROCESSABLE_ENTITY)
+    );
+    assert_eq!(
+        remove(Some(original)).await.err(),
+        Some(StatusCode::UNPROCESSABLE_ENTITY)
+    );
+    assert_eq!(
+        remove(Some(Uuid::now_v7())).await.err(),
+        Some(StatusCode::UNPROCESSABLE_ENTITY)
+    );
+    sqlx::query("INSERT INTO media_references(media_id,consumer) VALUES($1,'other')")
+        .bind(original)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        remove(Some(replacement)).await.err(),
+        Some(StatusCode::UNPROCESSABLE_ENTITY)
+    );
+    let attached = || {
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT media_id FROM news WHERE slug IN ('media-draft','media-published')",
+        )
+        .fetch_all(pool)
+    };
+    assert_eq!(attached().await.unwrap(), vec![original; 2]);
+    assert_eq!(
+        read(pool, replacement, false, true).await.err(),
+        Some(StatusCode::NOT_FOUND)
+    );
+
+    sqlx::query("DELETE FROM media_references WHERE media_id=$1")
+        .bind(original)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE media SET sha256=$2 WHERE id=$1")
+        .bind(replacement)
+        .bind(vec![0u8; 32])
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        remove(Some(replacement)).await.err(),
+        Some(StatusCode::SERVICE_UNAVAILABLE)
+    );
+    assert_eq!(attached().await.unwrap(), vec![original; 2]);
+    assert!(read(pool, original, false, false).await.is_ok());
+    sqlx::query("UPDATE media SET sha256=$2 WHERE id=$1")
+        .bind(replacement)
+        .bind(Sha256::digest(&image.content).to_vec())
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        remove(Some(replacement)).await.unwrap().status(),
+        StatusCode::FOUND
+    );
+    assert_eq!(attached().await.unwrap(), vec![replacement; 2]);
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE actor=$1 AND action='cms.news_media_replaced'
+         AND before=jsonb_build_object('media_id', $2::uuid)
+         AND after=jsonb_build_object('media_id', $3::uuid)",
+    )
+    .bind(context.account)
+    .bind(original)
+    .bind(replacement)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(audited, 2);
+    assert_eq!(
+        read(pool, original, false, false).await.err(),
+        Some(StatusCode::NOT_FOUND)
+    );
+    assert_eq!(
+        read(pool, replacement, false, true).await.unwrap().status(),
+        StatusCode::OK
+    );
+    staff_library_view(pool, replacement).await;
+
+    sqlx::query("UPDATE news SET published_at=NULL WHERE slug='media-published'")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        read(pool, replacement, false, true).await.err(),
+        Some(StatusCode::NOT_FOUND)
+    );
+}
+
+async fn staff_library_view(pool: &PgPool, asset: Uuid) {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let actor = Uuid::now_v7();
+    let role: Uuid =
+        sqlx::query_scalar("INSERT INTO roles(key) VALUES('media_editor') RETURNING id")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    sqlx::query("INSERT INTO role_permissions(role_id,permission) VALUES ($1,'admin.access'), ($1,'media.manage')")
+        .bind(role).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES ($1,$2)")
+        .bind(actor)
+        .bind(role)
+        .execute(pool)
+        .await
+        .unwrap();
+    let response = test_app(pool.clone(), actor)
+        .oneshot(
+            Request::get(format!("/admin/media?lang=en&q={asset}"))
+                .header("host", "staff.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = axum::body::to_bytes(response.into_body(), 100_000)
+        .await
+        .unwrap();
+    let html = std::str::from_utf8(&html).unwrap();
+    assert!(html.contains("Replacement diagram"));
+    assert!(html.contains("News posts (2)"));
+    assert!(!html.contains("/admin/news/"));
+}
+
 #[tokio::test]
 async fn missing_staff_context_is_refused() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
@@ -278,21 +477,33 @@ async fn browser_lifecycle(pool: &PgPool) {
         .split('"')
         .next()
         .unwrap();
-    let make = |token: &str, alt: &str| {
-        let mut body = format!("--boundary\r\nContent-Disposition: form-data; name=\"_csrf\"\r\n\r\n{token}\r\n--boundary\r\nContent-Disposition: form-data; name=\"alt_text\"\r\n\r\n{alt}\r\n--boundary\r\nContent-Disposition: form-data; name=\"image\"; filename=\"x.png\"\r\nContent-Type: image/png\r\n\r\n").into_bytes();
+    let upload_body = |form_token: Option<&str>, alt: &str| {
+        let mut body = Vec::new();
+        if let Some(token) = form_token {
+            body.extend_from_slice(format!("--boundary\r\nContent-Disposition: form-data; name=\"_csrf\"\r\n\r\n{token}\r\n").as_bytes());
+        }
+        body.extend_from_slice(format!("--boundary\r\nContent-Disposition: form-data; name=\"alt_text\"\r\n\r\n{alt}\r\n--boundary\r\nContent-Disposition: form-data; name=\"image\"; filename=\"x.png\"\r\nContent-Type: image/png\r\n\r\n").as_bytes());
         body.extend(fixture(ImageFormat::Png, 640, 160));
         body.extend_from_slice(b"\r\n--boundary--\r\n");
-        Request::post("/admin/media")
+        body
+    };
+    let make_upload = |token: &str, alt: &str, use_header: bool| {
+        let mut request = Request::post("/admin/media")
             .header("host", "staff.test")
             .header("origin", "https://staff.test")
             .header("cookie", &cookie)
             .header(
                 header::CONTENT_TYPE,
                 "multipart/form-data; boundary=boundary",
-            )
-            .body(Body::from(body))
+            );
+        if use_header {
+            request = request.header("x-csrf-token", token);
+        }
+        request
+            .body(Body::from(upload_body((!use_header).then_some(token), alt)))
             .unwrap()
     };
+    let make = |token, alt| make_upload(token, alt, false);
     assert_eq!(
         app.clone()
             .oneshot(make("wrong", "Image"))
@@ -305,6 +516,16 @@ async fn browser_lifecycle(pool: &PgPool) {
         app.clone().oneshot(make(csrf, " ")).await.unwrap().status(),
         StatusCode::UNPROCESSABLE_ENTITY
     );
+    let header_upload = upload_body(None, "Incomplete header upload");
+    let form_upload = upload_body(Some(csrf), "Incomplete form upload");
+    assert_incomplete_upload_times_out(app.clone(), &cookie, Some(csrf), &header_upload).await;
+    assert_incomplete_upload_times_out(app.clone(), &cookie, None, &form_upload).await;
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM media")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, 0);
+
     assert_eq!(
         app.clone()
             .oneshot(make(csrf, "Image"))
@@ -319,7 +540,10 @@ async fn browser_lifecycle(pool: &PgPool) {
     .fetch_one(pool)
     .await
     .unwrap();
-    assert_eq!(read(pool, id, true).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        read(pool, id, true, false).await.unwrap().status(),
+        StatusCode::OK
+    );
     let audit_count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_log WHERE actor=$1 AND action='editorial_media.uploaded'",
     )
@@ -328,7 +552,23 @@ async fn browser_lifecycle(pool: &PgPool) {
     .await
     .unwrap();
     assert_eq!(audit_count, 1);
-    sqlx::query("INSERT INTO audit_log(actor,action,target,before,after,request_id) SELECT $1,'editorial_media.uploaded','test','null'::jsonb,'null'::jsonb,uuidv7() FROM generate_series(1,9)").bind(actor).execute(pool).await.unwrap();
+    assert_eq!(
+        app.clone()
+            .oneshot(make_upload(csrf, "Header image", true))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FOUND
+    );
+    let header_id: Uuid = sqlx::query_scalar("SELECT id FROM media WHERE alt_text='Header image'")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        read(pool, header_id, true, false).await.unwrap().status(),
+        StatusCode::OK
+    );
+    sqlx::query("INSERT INTO audit_log(actor,action,target,before,after,request_id) SELECT $1,'editorial_media.uploaded','test','null'::jsonb,'null'::jsonb,uuidv7() FROM generate_series(1,8)").bind(actor).execute(pool).await.unwrap();
     assert_eq!(
         app.clone()
             .oneshot(make(csrf, "Image"))
@@ -337,6 +577,23 @@ async fn browser_lifecycle(pool: &PgPool) {
             .status(),
         StatusCode::TOO_MANY_REQUESTS
     );
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/admin/media/{id}/delete"))
+                .header("host", "staff.test")
+                .header("origin", "https://staff.test")
+                .header("cookie", &cookie)
+                .header("x-csrf-token", csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert!(read(pool, id, false, false).await.is_ok());
 
     let response = app
         .oneshot(
@@ -351,9 +608,42 @@ async fn browser_lifecycle(pool: &PgPool) {
         .unwrap();
     assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(
-        read(pool, id, false).await.err(),
+        read(pool, id, false, false).await.err(),
         Some(StatusCode::NOT_FOUND)
     );
+}
+
+async fn assert_incomplete_upload_times_out(
+    app: Router,
+    cookie: &str,
+    csrf_header: Option<&str>,
+    body: &[u8],
+) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+    let csrf = csrf_header.map_or_else(String::new, |token| format!("X-CSRF-Token: {token}\r\n"));
+    // The final multipart boundary is present, but the advertised HTTP body is incomplete.
+    let request = format!(
+        "POST /admin/media HTTP/1.1\r\nHost: staff.test\r\nOrigin: https://staff.test\r\nCookie: {cookie}\r\n{csrf}Content-Type: multipart/form-data; boundary=boundary\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len() + 1
+    );
+    socket.write_all(request.as_bytes()).await.unwrap();
+    socket.write_all(body).await.unwrap();
+    let mut status = String::new();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        BufReader::new(socket).read_line(&mut status),
+    )
+    .await;
+    server.abort();
+    let _ = server.await;
+    result
+        .expect("upload exceeded its three-second body deadline")
+        .unwrap();
+    assert_eq!(status.trim_end(), "HTTP/1.1 408 Request Timeout");
 }
 
 #[tokio::test]

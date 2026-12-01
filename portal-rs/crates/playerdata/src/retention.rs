@@ -2,6 +2,7 @@
 use crate::store::{Flags, Store, TrustedTime, UnavailableAuthority};
 use sqlx::{PgPool, Row};
 use std::sync::Arc;
+use uuid::Uuid;
 
 pub(crate) async fn expire_records(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -43,11 +44,17 @@ impl Retention {
             sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
                 .fetch_one(&mut *tx)
                 .await?;
+        // A pending character job may need the segment's revision to identify a session note.
         sqlx::query("UPDATE pd_g9_records SET canonical_bytes=NULL,record=NULL,expires_at=0,purged_at=COALESCE(purged_at,$1) WHERE ctid IN (SELECT d.ctid FROM pd_g9_records d WHERE d.expires_at<=$1 AND (d.canonical_bytes IS NOT NULL OR (d.purged_at IS NOT NULL AND d.expires_at<>0))
             AND (d.record_kind<>'RARE_DROP' OR NOT EXISTS (SELECT 1 FROM pd_g9_records s
                 WHERE s.source_authority=d.source_authority AND s.segment_id=d.segment_id
                 AND s.account_id=d.account_id AND s.stream_generation=d.stream_generation
                 AND s.record_kind='HUNT_SEGMENT' AND s.expires_at>$1))
+            AND NOT (d.record_kind='HUNT_SEGMENT' AND EXISTS (
+                SELECT 1 FROM pd_erasure_jobs j JOIN pd_report_notes n
+                    ON n.account_id=d.account_id AND n.target_kind='session' AND n.target_id=d.session_id
+                WHERE j.account_id=d.account_id::text AND j.character_id=d.character_id::text
+                    AND (d.record->>'character_revision')::numeric<=j.closed_revision))
             LIMIT 512 FOR UPDATE OF d SKIP LOCKED)").bind(now/1000).execute(&mut *tx).await?;
         expire_records(&mut tx, now, Some(512)).await?;
         sqlx::query("UPDATE pd_t76_streams SET snapshot=NULL,snapshot_at=NULL WHERE ctid IN (SELECT ctid FROM pd_t76_streams WHERE snapshot IS NOT NULL AND snapshot_at<=$1 LIMIT 512 FOR UPDATE SKIP LOCKED)")
@@ -62,7 +69,13 @@ impl Retention {
         // a missing prefix, close the generation instead of claiming completeness.
         sqlx::query("WITH candidates AS (SELECT source_authority,account_id,stream_generation FROM pd_g9_streams s WHERE EXISTS(SELECT 1 FROM pd_g9_records r WHERE r.source_authority=s.source_authority AND r.account_id=s.account_id AND r.stream_generation=s.stream_generation AND r.purged_at<=$1) ORDER BY source_authority,account_id,stream_generation LIMIT 128 FOR UPDATE SKIP LOCKED), expiry AS (SELECT c.source_authority,c.account_id,c.stream_generation,max(r.source_revision) AS through FROM candidates c JOIN pd_g9_records r USING(source_authority,account_id,stream_generation) WHERE r.purged_at<=$1 GROUP BY c.source_authority,c.account_id,c.stream_generation), cuts AS (SELECT e.*,e.through>s.applied_through OR EXISTS(SELECT 1 FROM pd_g9_records r WHERE r.source_authority=e.source_authority AND r.account_id=e.account_id AND r.stream_generation=e.stream_generation AND r.source_revision<=e.through AND (r.purged_at IS NULL OR r.purged_at>$1)) AS close_generation FROM expiry e JOIN pd_g9_streams s USING(source_authority,account_id,stream_generation)) UPDATE pd_g9_streams s SET retention_floor=GREATEST(s.retention_floor,c.through),blocked=s.blocked OR c.close_generation,admitted=s.admitted AND NOT c.close_generation FROM cuts c WHERE s.source_authority=c.source_authority AND s.account_id=c.account_id AND s.stream_generation=c.stream_generation")
             .bind(now/1000-120*86400).execute(&mut *tx).await?;
-        sqlx::query("DELETE FROM pd_g9_records WHERE ctid IN (SELECT r.ctid FROM pd_g9_records r JOIN pd_g9_streams s USING(source_authority,account_id,stream_generation) WHERE r.purged_at<=$1 AND r.source_revision<=s.retention_floor LIMIT 512 FOR UPDATE OF r SKIP LOCKED)")
+        sqlx::query("DELETE FROM pd_g9_records WHERE ctid IN (SELECT r.ctid FROM pd_g9_records r JOIN pd_g9_streams s USING(source_authority,account_id,stream_generation) WHERE r.purged_at<=$1 AND r.source_revision<=s.retention_floor
+            AND NOT (r.record_kind='HUNT_SEGMENT' AND EXISTS (
+                SELECT 1 FROM pd_erasure_jobs j JOIN pd_report_notes n
+                    ON n.account_id=r.account_id AND n.target_kind='session' AND n.target_id=r.session_id
+                WHERE j.account_id=r.account_id::text AND j.character_id=r.character_id::text
+                    AND j.closed_revision IS NULL))
+            LIMIT 512 FOR UPDATE OF r SKIP LOCKED)")
             .bind(now/1000-120*86400).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM pd_t78_records WHERE ctid IN (SELECT ctid FROM pd_t78_records WHERE erased_at_ms<=$1 LIMIT 512 FOR UPDATE SKIP LOCKED)")
             .bind(now-120*86400000_i64).execute(&mut *tx).await?;
@@ -136,9 +149,30 @@ impl Retention {
                 unix_ms: job.try_get::<i64, _>("now_ms")? as u64,
                 uncertainty_ms: 0,
             };
-            let limit = Some(512_i64);
+            let batch_size = 512_i64;
+            let limit = Some(batch_size);
             let requested_ms = job.try_get("job_ms")?;
             let closed_revision: Option<String> = job.try_get("closed_revision")?;
+            let account_id = Uuid::parse_str(&account)
+                .map_err(|_| sqlx::Error::Protocol("invalid erasure account".into()))?;
+            let character_id = character
+                .as_deref()
+                .map(Uuid::parse_str)
+                .transpose()
+                .map_err(|_| sqlx::Error::Protocol("invalid erasure character".into()))?;
+            let report_notes_done = erase_report_notes(
+                &mut tx,
+                account_id,
+                character_id,
+                closed_revision.as_deref(),
+                batch_size,
+            )
+            .await?;
+            if character_id.is_some() && !report_notes_done {
+                // Keep the session lineage until the remaining notes can be matched.
+                tx.commit().await?;
+                continue;
+            }
             let journal_done = if let Some(character) = character.as_deref() {
                 store
                     .erase_character_cut(
@@ -156,13 +190,14 @@ impl Retention {
                     .await
             }
             .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
-            let account_id = uuid::Uuid::parse_str(&account)
-                .map_err(|_| sqlx::Error::Protocol("invalid erasure account".into()))?;
-            let character_id = character
-                .as_deref()
-                .map(uuid::Uuid::parse_str)
-                .transpose()
-                .map_err(|_| sqlx::Error::Protocol("invalid erasure character".into()))?;
+            let derived_done = erase_derived_views(
+                &mut tx,
+                account_id,
+                character_id,
+                closed_revision.as_deref(),
+                batch_size,
+            )
+            .await?;
             let items_done = crate::items::store::erase_scope(
                 &mut tx,
                 account_id,
@@ -182,7 +217,28 @@ impl Retention {
             .await?;
             let removed = sqlx::query("DELETE FROM pd_game_logins WHERE ctid IN (SELECT ctid FROM pd_game_logins WHERE account_id=$1 AND ($2::uuid IS NULL OR character_id=$2) AND ($4::text IS NULL OR character_revision IS NULL OR character_revision <= $4::text::numeric) LIMIT $3 FOR UPDATE)")
                 .bind(account_id).bind(character_id).bind(limit).bind(closed_revision.as_deref()).execute(&mut *tx).await?.rows_affected();
-            if journal_done && items_done && deaths_done && limit.is_none_or(|n| removed < n as u64)
+            let notes_done = if character_id.is_none() {
+                sqlx::query(
+                    "DELETE FROM pd_weekly_notes WHERE id IN (
+                       SELECT id FROM pd_weekly_notes WHERE account_id=$1
+                       ORDER BY week_start LIMIT $2 FOR UPDATE)",
+                )
+                .bind(account_id)
+                .bind(batch_size)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+                    < batch_size as u64
+            } else {
+                true
+            };
+            if journal_done
+                && items_done
+                && deaths_done
+                && notes_done
+                && report_notes_done
+                && derived_done
+                && removed < batch_size as u64
             {
                 sqlx::query("DELETE FROM pd_erasure_jobs WHERE id=$1")
                     .bind(id)
@@ -194,3 +250,146 @@ impl Retention {
         Ok(())
     }
 }
+
+// Session notes carry only a target ID. Match their source before purging it.
+// A character note has no stored revision, so use the timestamp of the exact
+// committed transfer receipt. A job's enqueue time is not ownership evidence.
+async fn erase_report_notes(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account: Uuid,
+    character: Option<Uuid>,
+    closed_revision: Option<&str>,
+    limit: i64,
+) -> Result<bool, sqlx::Error> {
+    let removed = sqlx::query(
+        "WITH cut AS (
+            SELECT min(CASE WHEN decided_at ~ '^[1-9][0-9]{0,19}$'
+                            THEN decided_at::numeric END) AS decided_at
+            FROM (
+                SELECT receipt_json::jsonb->>'decided_at' AS decided_at
+                FROM character_commands
+                WHERE command='TransferCharacterOwnership' AND state='TERMINAL'
+                  AND binding_json::jsonb->>'character_id'=$2::uuid::text
+                  AND receipt_json::jsonb->>'character_id'=$2::uuid::text
+                  AND receipt_json::jsonb->>'from_account_id'=$1::uuid::text
+                  AND receipt_json::jsonb->>'outcome'='COMMITTED'
+                  AND receipt_json::jsonb->>'result_code'='CHAR_CMD_OK'
+                  AND receipt_json::jsonb->>'character_revision'=$3::text
+                LIMIT 2
+            ) receipts
+            HAVING count(*)=1
+         )
+         DELETE FROM pd_report_notes WHERE ctid IN (
+            SELECT n.ctid FROM pd_report_notes n
+            WHERE n.account_id=$1 AND (
+              $2::uuid IS NULL
+              OR (n.target_kind='character' AND n.target_id=$2 AND (
+                  $3::text IS NULL OR extract(epoch FROM n.updated_at)<(SELECT decided_at FROM cut)))
+              OR (n.target_kind='session' AND (
+                  EXISTS (SELECT 1 FROM pd_hunt_sessions h
+                          WHERE h.account_id=n.account_id AND h.session_id=n.target_id
+                            AND h.character_id=$2
+                            AND ($3::text IS NULL OR h.character_revision<=$3::text::numeric))
+                  OR EXISTS (SELECT 1 FROM pd_drop_sessions d
+                             WHERE d.account_id=n.account_id AND d.session_id=n.target_id
+                               AND d.character_id=$2
+                               AND ($3::text IS NULL OR d.character_revision<=$3::text::numeric))
+                  OR EXISTS (SELECT 1 FROM pd_g9_records r
+                             WHERE r.account_id=n.account_id AND r.session_id=n.target_id
+                               AND r.character_id=$2 AND r.record_kind='HUNT_SEGMENT'
+                               AND ($3::text IS NULL OR
+                                 (r.record->>'character_revision')::numeric<=$3::text::numeric))
+              ))
+            )
+            ORDER BY n.target_kind,n.target_id LIMIT $4 FOR UPDATE
+         )",
+    )
+    .bind(account)
+    .bind(character)
+    .bind(closed_revision)
+    .bind(limit)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    Ok(removed < limit as u64)
+}
+
+async fn erase_derived_views(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account: Uuid,
+    character: Option<Uuid>,
+    closed_revision: Option<&str>,
+    limit: i64,
+) -> Result<bool, sqlx::Error> {
+    // Hunt access rows cascade with their session.
+    let hunts = sqlx::query(
+        "DELETE FROM pd_hunt_sessions WHERE ctid IN (
+            SELECT ctid FROM pd_hunt_sessions WHERE account_id=$1
+              AND ($2::uuid IS NULL OR character_id=$2)
+              AND ($3::text IS NULL OR character_revision<=$3::text::numeric)
+            ORDER BY character_id,character_revision,session_id LIMIT $4 FOR UPDATE
+         )",
+    )
+    .bind(account)
+    .bind(character)
+    .bind(closed_revision)
+    .bind(limit)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    let drops = sqlx::query(
+        "DELETE FROM pd_drop_sessions WHERE ctid IN (
+            SELECT ctid FROM pd_drop_sessions WHERE account_id=$1
+              AND ($2::uuid IS NULL OR character_id=$2)
+              AND ($3::text IS NULL OR character_revision<=$3::text::numeric)
+            ORDER BY character_id,session_id LIMIT $4 FOR UPDATE
+         )",
+    )
+    .bind(account)
+    .bind(character)
+    .bind(closed_revision)
+    .bind(limit)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    // Goal::cut stores epoch:recovery:projection:character_revision.
+    let goals = sqlx::query(
+        "DELETE FROM pd_progress_goals WHERE ctid IN (
+            SELECT ctid FROM pd_progress_goals WHERE account_id=$1
+              AND ($2::uuid IS NULL OR character_id=$2)
+              AND ($3::text IS NULL OR CASE
+                    WHEN ownership_cut ~ '^([1-9][0-9]{0,19}:){3}[1-9][0-9]{0,19}$'
+                    THEN split_part(ownership_cut,':',4)::numeric<=$3::text::numeric END)
+            ORDER BY character_id,id LIMIT $4 FOR UPDATE
+         )",
+    )
+    .bind(account)
+    .bind(character)
+    .bind(closed_revision)
+    .bind(limit)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    let planner_goals = if character.is_none() {
+        sqlx::query(
+            "DELETE FROM pd_journal_goals WHERE ctid IN (
+                SELECT ctid FROM pd_journal_goals WHERE account_id=$1
+                ORDER BY created_at,id LIMIT $2 FOR UPDATE
+             )",
+        )
+        .bind(account)
+        .bind(limit)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected()
+    } else {
+        0
+    };
+    Ok([hunts, drops, goals, planner_goals]
+        .into_iter()
+        .all(|removed| removed < limit as u64))
+}
+
+#[cfg(test)]
+#[path = "retention_tests.rs"]
+mod tests;

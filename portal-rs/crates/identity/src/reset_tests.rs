@@ -225,7 +225,7 @@ async fn replacement_and_concurrent_use() -> Result<(), Box<dyn std::error::Erro
     account(p).await?;
     request(p, "reset@example.test", &key()).await?;
     let old = token(p).await?;
-    sqlx::query("UPDATE account_password_resets SET created_at=now()-interval '61 seconds'")
+    sqlx::query("UPDATE account_password_resets SET created_at=now()-interval '61 minutes',expires_at=now()-interval '1 minute'")
         .execute(p)
         .await?;
     request(p, "reset@example.test", &key()).await?;
@@ -636,5 +636,25 @@ async fn removed_backup_ineligible_after_lock_wait() -> Result<(), Box<dyn std::
             .fetch_one(pool)
             .await?;
     assert!(!queued, "queued reset for removed backup");
+    db.close().await
+}
+
+#[tokio::test]
+async fn reset_requests_preserve_live_link_past_cooldown() -> Result<(), Box<dyn std::error::Error>>
+{
+    let db = open().await?.ok_or("PostgreSQL required")?;
+    let id = account(&db.pool).await?;
+    request(&db.pool, "reset@example.test", &key()).await?;
+    let original = token(&db.pool).await?;
+    sqlx::query("UPDATE account_password_resets SET created_at=clock_timestamp()-interval '2 minutes' WHERE account_id=$1")
+        .bind(id).execute(&db.pool).await?;
+    request(&db.pool, "reset@example.test", &key()).await?;
+    assert_eq!(token(&db.pool).await?, original);
+    assert_eq!(
+        complete(&db.pool, input("reset@example.test", &original)).await?,
+        Completion::Completed
+    );
+    request(&db.pool, "reset@example.test", &key()).await?;
+    assert_ne!(token(&db.pool).await?, original);
     db.close().await
 }

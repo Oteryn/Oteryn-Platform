@@ -71,6 +71,15 @@ replace a service snapshot or bump LCFA's v1 revision. A higher shared epoch
 invalidates older facts on both read sides; equal-key contradictory snapshots are
 quarantined. Post-restore submissions require independently refreshed feeds.
 
+With `OTERYN_COIN_MATURITY_ENABLED=true`, Wallet reserves a same-account fee
+from pending lots first and applies the existing debt check. An outgoing freeze
+or outbound step-up has no effect on the fee. The reservation pins the Wallet
+classification so receipt reconciliation preserves both pre-cutover holds and
+maturity-tracked holds across a flag change. An authorized compensation flow can
+use `Ledger::refund_own_use_in` with its original capture ID and payer to restore
+the captured allocations on their original maturity dates, subject to Wallet's
+debt and reversal rules.
+
 A reopened paid operation keeps its original ledger history. A surviving commit
 cannot charge again. If authoritative reconciliation replaces its lost commit with
 a refusal, the original order grants one free replacement rename. The replacement

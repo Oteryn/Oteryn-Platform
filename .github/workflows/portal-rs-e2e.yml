@@ -92,7 +92,7 @@ jobs:
         working-directory: portal-rs/e2e
         env:
           PROJECTS: ${{ github.event_name == 'workflow_dispatch' && inputs.projects || 'all' }}
-          SHARDS: ${{ github.event_name == 'workflow_dispatch' && inputs.shards || '1' }}
+          SHARDS: ${{ github.event_name == 'workflow_dispatch' && inputs.shards || '4' }}
         run: |
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci --ignore-scripts --no-audit --no-fund
           node --input-type=module -e '

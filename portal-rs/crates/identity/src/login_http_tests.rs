@@ -74,7 +74,9 @@ async fn postgres_browser_login_logout_csrf_and_limits() -> TestResult {
     assert_eq!(response.status(), StatusCode::OK);
     let guest = cookie(&response)?;
     let html = body(response).await?;
+    assert!(html.contains("<h1>Sign in</h1>"));
     assert!(html.contains("Log in"));
+    assert!(!html.contains("autofocus"));
     let token = csrf(&html)?;
     let response = app
         .clone()
@@ -106,14 +108,17 @@ async fn postgres_browser_login_logout_csrf_and_limits() -> TestResult {
         )?)
         .await?;
     assert_eq!(response.status(), StatusCode::FOUND);
-    assert!(
-        body(
-            app.clone()
-                .oneshot(request("GET", "/en/login", &guest, "")?)
-                .await?
-        )
-        .await?
-        .contains("The provided credentials are invalid.")
+    let refused = body(
+        app.clone()
+            .oneshot(request("GET", "/en/login", &guest, "")?)
+            .await?,
+    )
+    .await?;
+    assert!(refused.contains("The provided credentials are invalid."));
+    assert!(refused.contains("id=\"login-error\" tabindex=\"-1\" autofocus"));
+    assert_eq!(
+        refused.matches("aria-describedby=\"login-error\"").count(),
+        2
     );
     let response = app
         .clone()
@@ -209,6 +214,7 @@ async fn postgres_browser_login_logout_csrf_and_limits() -> TestResult {
         limiter.check(policy, std::slice::from_ref(&keys)).await?;
     }
     let response = app
+        .clone()
         .oneshot(request(
             "POST",
             "/en/login",
@@ -242,6 +248,25 @@ async fn postgres_browser_login_logout_csrf_and_limits() -> TestResult {
         .await?
             > 0
     );
+    let failures: i64 =
+        sqlx::query_scalar("SELECT sum(failures)::bigint FROM dashboard_login_failures")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(failures, 4);
+
+    sqlx::query("DROP TABLE dashboard_login_failures")
+        .execute(&pool)
+        .await?;
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/en/login",
+            &guest,
+            &format!("_csrf={token}&email={email}&password=wrong"),
+        )?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()[header::LOCATION], "/en/login");
     database.close().await?;
     Ok(())
 }
@@ -259,7 +284,7 @@ async fn postgres_source_limit_bad_input_and_missing_transport() -> TestResult {
         .await?;
     let guest = cookie(&response)?;
     let html = body(response).await?;
-    assert!(html.contains("Logowanie"));
+    assert!(html.contains("<h1>Zaloguj się</h1>"));
     assert!(html.contains("autocomplete=\"current-password\""));
     let token = csrf(&html)?;
     let form = format!("_csrf={token}&email=bad&password=");
@@ -389,6 +414,53 @@ async fn postgres_login_returns_to_stored_authorize_target_once() -> TestResult 
     Ok(())
 }
 
+/// The native login challenge page (OTERYN_NATIVE_LOGIN_CHALLENGE_V1) is a
+/// return target too: a real login, with its session rotation, returns to
+/// the exact path and query the signed-out page stored
+/// (`oauth_mfa_web_tests` stores it through the full router).
+#[tokio::test]
+async fn postgres_login_returns_to_the_stored_challenge_page() -> TestResult {
+    let Some(database) = database::Database::open().await? else {
+        return Ok(());
+    };
+    let pool = database.pool.clone();
+    let email = format!("challenge-{}@example.test", uuid::Uuid::now_v7());
+    let hash = oteryn_identity::password::hash("test password")?;
+    let id: uuid::Uuid = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'active','en',now()) RETURNING id").bind(&email).bind(hash).fetch_one(&pool).await?;
+    let app = router(pool.clone(), true, SessionLayer::new(pool.clone()));
+    let target = "/oauth/challenge?client_id=native-test&challenge_id=019ad000-0000-7000-8000-000000000001&redirect_uri=http%3A%2F%2F127.0.0.1%3A50123%2Fcallback&state=Zm9yLXRoZS1uYXRpdmUtbG9naW4tY2hhbGxlbmdlLXRlc3Q";
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/en/login", "", "")?)
+        .await?;
+    let guest = cookie(&response)?;
+    let token = csrf(&body(response).await?)?.to_owned();
+    sqlx::query("UPDATE web_sessions SET data=data||jsonb_build_object('oauth_return',$1::text) WHERE account_id IS NULL")
+        .bind(target)
+        .execute(&pool)
+        .await?;
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/en/login",
+            &guest,
+            &format!("_csrf={token}&email={email}&password=test+password"),
+        )?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()[header::LOCATION], target);
+    assert_ne!(cookie(&response)?, guest, "the session rotates");
+    let left: Option<String> =
+        sqlx::query_scalar("SELECT data->>'oauth_return' FROM web_sessions WHERE account_id=$1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(left, None);
+    database.close().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn audit02_paused_password_completion_refuses_reset_even_after_anonymous_get() -> TestResult {
     let Some(db) = database::Database::open().await? else {
@@ -458,7 +530,7 @@ async fn audit02_paused_password_completion_refuses_reset_even_after_anonymous_g
                 let pool = pool.clone();
                 async move {
                     let proof = proof.lock().await.take().ok_or(StatusCode::UNAUTHORIZED)?;
-                    establish(&pool, Language::En, &session, proof).await
+                    establish(&pool, Language::En, &session, proof, false).await
                 }
             }),
         )
@@ -483,6 +555,130 @@ async fn audit02_paused_password_completion_refuses_reset_even_after_anonymous_g
         0
     );
     db.close().await
+}
+
+#[tokio::test]
+async fn stale_logout_response_after_sudo_preserves_browser_session() -> TestResult {
+    stale_logout_response_order(false).await
+}
+
+#[tokio::test]
+async fn stale_logout_response_before_sudo_preserves_browser_session() -> TestResult {
+    stale_logout_response_order(true).await
+}
+
+async fn stale_logout_response_order(logout_first: bool) -> TestResult {
+    use sha2::{Digest, Sha256};
+    use std::{sync::Arc, time::Duration};
+    use tokio::sync::oneshot;
+
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let password = oteryn_identity::password::hash("test password")?;
+    let account: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+         VALUES('logout-race@example.test',$1,'active',now(),'en') RETURNING id",
+    )
+    .bind(password)
+    .fetch_one(pool)
+    .await?;
+    let raw = "a".repeat(64);
+    let csrf = "b".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+         VALUES($1,$2,$3,'logout race',now()+interval '1 hour',now()+interval '1 day')",
+    )
+    .bind(Sha256::digest(raw.as_bytes()).to_vec())
+    .bind(account)
+    .bind(&csrf)
+    .execute(pool)
+    .await?;
+    let app = router(pool.clone(), true, SessionLayer::new(pool.clone())).merge(
+        crate::credentials_http::router(oteryn_identity::credentials::Credentials {
+            pool: pool.clone(),
+            enabled: true,
+            revoker: Arc::new(oteryn_identity::credentials::TransactionalRevoker),
+            notifications: Arc::new(
+                oteryn_identity::sessions::security_notifications(pool.clone())
+                    .map_err(|error| error.to_string())?,
+            ),
+        }),
+    );
+    let old_cookie = format!("{}={raw}", session::COOKIE_NAME);
+    let mut logout_request = request("POST", "/en/logout", &old_cookie, "")?;
+    let (resolved, resolution) = oneshot::channel();
+    let (resume, resumed) = oneshot::channel();
+    let form = format!("_csrf={csrf}");
+    // CSRF verification reads the form only after the old session is loaded.
+    *logout_request.body_mut() = Body::from_stream(futures_util::stream::once(async move {
+        resolved
+            .send(())
+            .map_err(|()| std::io::Error::other("logout test stopped"))?;
+        resumed.await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(form)
+    }));
+    let logout = tokio::spawn(app.clone().oneshot(logout_request));
+    tokio::time::timeout(Duration::from_secs(5), resolution).await??;
+    let sudo = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/en/account/sudo",
+            &old_cookie,
+            &format!("_csrf={csrf}&current_password=test+password"),
+        )?)
+        .await?;
+    assert_eq!(sudo.status(), StatusCode::FOUND);
+    assert!(cookie(&sudo)? != old_cookie, "sudo must replace the token");
+    resume
+        .send(())
+        .map_err(|()| "logout stopped before sudo committed")?;
+    let logout = tokio::time::timeout(Duration::from_secs(5), logout).await???;
+    assert_eq!(logout.status(), StatusCode::FOUND);
+    assert_eq!(logout.headers()[header::LOCATION], "/en/");
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM web_sessions WHERE account_id=$1 AND sudo_until>now())",
+        )
+        .bind(account)
+        .fetch_one(pool)
+        .await?,
+        "the rotated session must survive in storage"
+    );
+
+    // A committed sudo response may be delivered before or after logout.
+    let responses = if logout_first {
+        [&logout, &sudo]
+    } else {
+        [&sudo, &logout]
+    };
+    let mut browser_cookie = old_cookie;
+    for response in responses {
+        if let Some(value) = response.headers().get(header::SET_COOKIE) {
+            browser_cookie = if value.to_str()?.contains("Max-Age=0") {
+                String::new()
+            } else {
+                cookie(response)?
+            };
+        }
+    }
+    let login = app
+        .oneshot(request("GET", "/en/login", &browser_cookie, "")?)
+        .await?;
+    db.close().await?;
+    assert_eq!(
+        login.status(),
+        StatusCode::FOUND,
+        "browser lost its session"
+    );
+    assert_eq!(login.headers()[header::LOCATION], "/en/");
+    assert!(
+        !logout.headers().contains_key(header::SET_COOKIE),
+        "a stale logout must leave the browser cookie alone"
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -648,6 +844,7 @@ async fn separate_admin_origin_can_submit_login() -> TestResult {
             ])
             .env(CHILD, "1")
             .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("OTERYN_ACCOUNT_PASSKEYS", "true")
             .env("OTERYN_PUBLIC_ORIGIN", "https://pub.test")
             .env("OTERYN_ADMIN_HOST", "staff.test")
             .status()?;
@@ -658,12 +855,26 @@ async fn separate_admin_origin_can_submit_login() -> TestResult {
         .await?
         .ok_or("PostgreSQL required")?;
     let app = configured_router(db.pool.clone());
-    let response = app
-        .clone()
-        .oneshot(request("GET", "/login", "", "")?)
-        .await?;
+    let mut public = request("GET", "/en/login", "", "")?;
+    public
+        .headers_mut()
+        .insert(header::HOST, "pub.test".parse()?);
+    let public = app.clone().oneshot(public).await?;
+    assert_eq!(public.status(), StatusCode::OK);
+    assert!(
+        body(public)
+            .await?
+            .contains("href=\"/en/account/passkeys\"")
+    );
+
+    let mut staff = request("GET", "/login", "", "")?;
+    staff
+        .headers_mut()
+        .insert(header::HOST, "staff.test".parse()?);
+    let response = app.clone().oneshot(staff).await?;
     let guest = cookie(&response)?;
     let html = body(response).await?;
+    assert!(!html.contains("/account/passkeys"));
     let mut post = request(
         "POST",
         "/login",
@@ -678,4 +889,32 @@ async fn separate_admin_origin_can_submit_login() -> TestResult {
     db.close().await?;
     assert_eq!(status, StatusCode::FOUND, "admin-origin login form");
     Ok(())
+}
+
+#[tokio::test]
+async fn login_displays_recovery_confirmation_once() -> TestResult {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let app = router(pool.clone(), true, SessionLayer::new(pool.clone()));
+    let guest = cookie(
+        &app.clone()
+            .oneshot(request("GET", "/en/login", "", "")?)
+            .await?,
+    )?;
+    sqlx::query(r#"UPDATE web_sessions SET data='{"identity.recovery_key_flash":"recovered"}'"#)
+        .execute(pool)
+        .await?;
+    for expected in [true, false] {
+        let page = app
+            .clone()
+            .oneshot(request("GET", "/en/login", &guest, "")?)
+            .await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = body(page).await?;
+        assert_eq!(html.contains("Your account has been recovered."), expected);
+        assert!(html.contains("name=\"password\""));
+    }
+    db.close().await
 }

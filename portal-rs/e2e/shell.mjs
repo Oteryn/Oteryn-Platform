@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import {expect} from '@playwright/test';
+import {expect, request, test} from '@playwright/test';
 import {waitForWikiBudget} from './helpers.mjs';
 import AxeBuilder from '@axe-core/playwright';
 
@@ -8,6 +8,10 @@ export function isHome(page) {
 }
 
 const registry = JSON.parse(fs.readFileSync(new URL('./inventory.json', import.meta.url), 'utf8')).sections;
+const additionalDestinations = [
+  '/account/security/email', '/account/privacy/delete', '/account/privacy/export',
+  '/account/dashboard', '/account/journal', '/account/badges', '/atlas/bestiary', '/wiki/places',
+];
 const shellLinks = 'header#portal-header a, #podglad-konta a, footer.foot a';
 const pathKey = path => path.replace(/^\/(pl|en)(?=\/|$)/, '').replace(/\/$/, '');
 
@@ -20,7 +24,7 @@ async function assertModuleNavigation(page) {
   const destinations = await page.locator(shellLinks).evaluateAll(nodes => nodes.map(n => n.pathname));
   const available = new Set(destinations.map(pathKey));
   const current = pathKey(new URL(page.url()).pathname);
-  const matches = registry.map(s => pathKey('/' + s.path.replace(/^\//, '')))
+  const matches = [...registry.map(s => '/' + s.path.replace(/^\//, '')), ...additionalDestinations].map(pathKey)
     .filter(path => available.has(path) && (current === path || current.startsWith(path + '/')))
     .sort((a, b) => b.length - a.length);
   if (matches.length) {
@@ -54,9 +58,24 @@ export async function assertShell(page, {accessibility=true,status=200}={}) {
   const links=await page.locator('main a[href], footer a[hreflang]').evaluateAll(nodes=>nodes.map(n=>({href:n.getAttribute('href'),language:n.hasAttribute('hreflang')})).filter(n=>n.href.startsWith('/')&&!n.href.startsWith('//')));
   for(const link of links) {
     await waitForWikiBudget(link.href);
-    const response=await page.request.get(link.href,{headers:{accept:'text/html'}});
-    expect(link.language?[200,503,status]:[200,503],`linked destination ${link.href}`).toContain(response.status());
-    if(response.status()===503)expect(response.headers()['cache-control']).toContain('no-store');
+    const destination = new URL(link.href, page.url());
+    // Language switches set a preference cookie. Probe them without changing
+    // the browser session used by the test and any other open pages.
+    const isolated = /^\/language\/(?:pl|en)$/.test(destination.pathname)
+      ? await request.newContext({
+        ignoreHTTPSErrors: test.info().project.use.ignoreHTTPSErrors,
+        storageState: await page.context().storageState(),
+      })
+      : null;
+    try {
+      const response = await (isolated ?? page.request).get(destination.href, {
+        headers: {accept: 'text/html'},
+      });
+      expect(link.language?[200,503,status]:[200,503],`linked destination ${link.href}`).toContain(response.status());
+      if(response.status()===503)expect(response.headers()['cache-control']).toContain('no-store');
+    } finally {
+      await isolated?.dispose();
+    }
   }
   if(accessibility) {
     const axe=await new AxeBuilder({page}).analyze();

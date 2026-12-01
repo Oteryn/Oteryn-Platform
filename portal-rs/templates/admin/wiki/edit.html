@@ -4,7 +4,7 @@
 {% if existing %}
 <div class="op-field">
     <label for="entity_key">{{ self.t("entity-key") }}</label>
-    <input class="op-input" id="entity_key" name="entity_key" maxlength="256" value="{{ entity_key }}" aria-describedby="entity-key-hint">
+    <input class="op-input" id="entity_key" name="entity_key" maxlength="{{ self.entity_binding_bytes() }}" value="{{ entity_key }}" aria-describedby="entity-key-hint">
     <p id="entity-key-hint">{{ self.t("entity-key-hint") }}</p>
 </div>
 {% endif %}

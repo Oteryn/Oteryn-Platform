@@ -47,3 +47,47 @@ coin-count = { $count } { $count ->
     [one] coin
    *[other] coins
     }
+
+offer-filter = Offer identifier
+offer-filter-hint = Enter all or part of an offer identifier, or leave it blank to see all offers.
+apply-filter = Filter offers
+offer-results = { $count ->
+    [one] { $count } matching offer.
+   *[other] { $count } matching offers.
+}
+history-store-purchase = Store purchase
+history-transfer = Coin transfer
+history-reserve = Coins reserved
+history-settlement = Coin market settlement
+history-release = Coin reservation released
+delivery-reference = Game delivery reference
+delivery-pending = Awaiting Game delivery
+delivery-claim-pending = Awaiting Game claim
+delivery-reopened = Awaiting Game reconciliation after restore
+delivery-delivered = Game delivery confirmed
+delivery-claimed = Game claim confirmed
+delivery-revoked = Delivery revoked
+delivery-reclaimed = Delivery reclaimed
+delivery-review = Delivery requires support review
+delivery-partial = Delivery partially reversed
+game-gold = Game gold settlement
+
+outgoing-frozen = Outgoing coins are frozen on this account. Contact support for help.
+outgoing-held = Outgoing coins are on hold until { $until }.
+
+wallet-transferable = Transferable
+wallet-pending = Pending
+wallet-next-maturity = Next maturity
+transferable-immediately = Transferable immediately
+transferable-on = Transferable on { $date }
+insufficient-funds = Insufficient funds.
+maturity-refusal = You have { $transferable } transferable now. The requested amount will be transferable on { $date } if your balance and holds stay the same.
+wallet-store-spendable = Spendable in the Store
+checkout-credited-transferable = Transferable since { $date }
+
+op-confirm-title = Confirm coin operation
+op-confirm-detail = { $amount } coins · Recipient { $recipient }
+op-email-code = Enter the code sent to your verified email address
+op-totp-code = Enter the code from your authenticator
+op-invalid-code = The code was refused. Check the current code and try again.
+op-confirm-submit = Confirm

@@ -94,6 +94,10 @@ struct Database {
 }
 impl Database {
     async fn new() -> Result<Option<Self>> {
+        Self::with_schema(false).await
+    }
+
+    async fn with_schema(full: bool) -> Result<Option<Self>> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("Skipping Today PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return Ok(None);
@@ -111,7 +115,7 @@ impl Database {
                 .options([("search_path", schema.as_str())]),
         )
         .await?;
-        for migration in [
+        let migrations = [
             include_str!("../../../migrations/20261105151225_t14_world_store.sql"),
             concat!(
                 include_str!("../../../migrations/20261105180000_t24_public_snapshots.sql"),
@@ -123,8 +127,13 @@ impl Database {
             include_str!("../../../migrations/20261105220207_t14c_world_names.sql"),
             include_str!("../../../migrations/20261105231303_t88_world_daily.sql"),
             include_str!("../../../migrations/20261115110016_fix_w2a_ingest_budget.sql"),
-        ] {
-            sqlx::raw_sql(migration).execute(&db).await?;
+        ];
+        if full {
+            oteryn_db::migrate(&db).await?;
+        } else {
+            for migration in migrations {
+                sqlx::raw_sql(migration).execute(&db).await?;
+            }
         }
         sqlx::query("INSERT INTO world_status(id,name) VALUES ($1,'Test World')")
             .bind(Uuid::parse_str(WORLD)?)
@@ -260,7 +269,7 @@ async fn today_transport_refusals_and_bad_input() -> Result {
     Ok(())
 }
 #[tokio::test]
-async fn today_disabled_preserves_existing_page_without_database() -> Result {
+async fn today_disabled_keeps_editorial_and_daily_status_without_database() -> Result {
     let db = PgPool::connect_lazy("postgres://portal@127.0.0.1:1/unreachable")?;
     let a = today::mount(
         Router::new().route(
@@ -274,10 +283,11 @@ async fn today_disabled_preserves_existing_page_without_database() -> Result {
         .oneshot(Request::get("/pl/today").body(Body::empty())?)
         .await?;
     assert_eq!(r.status(), StatusCode::OK);
-    assert_eq!(
-        to_bytes(r.into_body(), 4096).await?,
-        "<body><main>Editorial</main></body>"
-    );
+    let html = String::from_utf8(to_bytes(r.into_body(), 8192).await?.to_vec())?;
+    assert!(html.contains("<main>Editorial"));
+    assert!(html.contains("Dzienne dane świata są teraz niedostępne."));
+    assert!(html.contains("name=\"date\""));
+    assert!(!html.contains("<header>"));
     Ok(())
 }
 #[tokio::test]
@@ -312,6 +322,9 @@ async fn today_postgres_success_replay_history_and_public_render() -> Result {
     assert!(html.contains("Aktualności"));
     assert!(html.contains("Szczur"));
     assert!(html.contains("Historia wzmocnień"));
+    assert!(html.contains("Nadchodzące rajdy"));
+    assert!(html.contains("Rozpoczęcie (UTC)"));
+    assert!(html.contains("name=\"world\""));
     assert!(html.contains("Część źródeł jest niedostępna."));
     assert!(!html.contains("Wszystkie źródła są teraz niedostępne."));
     assert!(html.contains("<header>"));
@@ -347,6 +360,276 @@ async fn today_postgres_conflict_quarantines_after_commit_and_retry() -> Result 
     assert_eq!(d.view(now).await.unwrap_err(), Error::Unavailable);
     d.close().await
 }
+async fn operator_session(db: &PgPool, role: &str) -> Result<(Uuid, String, String)> {
+    let account = Uuid::now_v7();
+    let session = Uuid::now_v7().simple().to_string().repeat(2);
+    let grant = Uuid::now_v7().simple().to_string().repeat(2);
+    let csrf = Uuid::now_v7().simple().to_string().repeat(2);
+    sqlx::query(
+        "INSERT INTO accounts(id,email,password_hash,status,email_verified_at,locale)
+                 VALUES ($1,$2,'fixture','active',now(),'en')",
+    )
+    .bind(account)
+    .bind(format!("{account}@example.test"))
+    .execute(db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key=$2",
+    )
+    .bind(account)
+    .bind(role)
+    .execute(db)
+    .await?;
+    sqlx::query("INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES ($1,'x',true)")
+        .bind(account)
+        .execute(db)
+        .await?;
+    sqlx::query("INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,expires_at)
+                 SELECT sha256(convert_to($2,'UTF8')),$1,generation,sha256('fixture'::bytea),'grant',now()+interval '10 minutes'
+                 FROM account_mfa_totp WHERE account_id=$1")
+        .bind(account).bind(&grant).execute(db).await?;
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,data,csrf_token,authorization_generation)
+                 SELECT sha256(convert_to($2,'UTF8')),$1,now()+interval '10 minutes',now()+interval '10 minutes',
+                        'test',jsonb_build_object('mfa_grant',$3::text),$4,native_security_generation FROM accounts WHERE id=$1")
+        .bind(account).bind(&session).bind(grant).bind(&csrf).execute(db).await?;
+    let cookie = format!("{}={session}", oteryn_web::session::COOKIE_NAME);
+    Ok((account, cookie, csrf))
+}
+
+async fn reconcile_request(
+    app: &Router,
+    body: &serde_json::Value,
+    cookie: &str,
+    csrf: &str,
+) -> Result<StatusCode> {
+    Ok(app
+        .clone()
+        .oneshot(
+            Request::post("/admin/today/reconcile")
+                .header("host", "staff.test")
+                .header("origin", "https://staff.test")
+                .header("cookie", cookie)
+                .header("x-csrf-token", csrf)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))?,
+        )
+        .await?
+        .status())
+}
+
+#[tokio::test]
+async fn today_postgres_owner_reconciles_only_qualified_resync() -> Result {
+    const OTHER: &str = "01934f10-7c02-7001-805b-3b1122334402";
+    // The configured entry point reads process settings. Isolate them from parallel tests.
+    if std::env::var_os("TODAY_RECONCILIATION_TEST_CHILD").is_none() {
+        for enabled in ["true", "false"] {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "today_postgres_owner_reconciles_only_qualified_resync",
+                    "--nocapture",
+                ])
+                .env("TODAY_RECONCILIATION_TEST_CHILD", "1")
+                .env("OTERYN_ADMIN_PANEL", "true")
+                .env("OTERYN_ADMIN_HOST", "staff.test")
+                .env("OTERYN_MFA_KEY", "19".repeat(32))
+                .env("APP_ENV", "testing")
+                .env("OTERYN_ENV", "testing")
+                .env("PORTAL_PUBLIC_PROJECTIONS_ENABLED", "true")
+                .env("PORTAL_PUBLIC_PROJECTIONS_AUTHORITY", "oteryn:game:primary")
+                .env("PORTAL_WORLD_DAILY_INGEST_ENABLED", enabled)
+                .env("PORTAL_WORLD_DAILY_PUBLIC_ENABLED", "true")
+                .env("PORTAL_WORLD_DAILY_WORLDS", format!("{WORLD},{OTHER}"))
+                .status()?;
+            assert!(status.success());
+        }
+        return Ok(());
+    }
+    if !Config::configured().ingest_enabled {
+        let db = PgPool::connect_lazy("postgres://portal@127.0.0.1:1/unreachable")?;
+        let staff = today::configured_mount(Router::new(), db)?;
+        assert_eq!(
+            reconcile_request(&staff, &serde_json::json!({}), "", "").await?,
+            StatusCode::NOT_FOUND
+        );
+        return Ok(());
+    }
+    let Some(d) = Database::with_schema(true).await? else {
+        return Ok(());
+    };
+    let now = at();
+    let c = Config::configured();
+    sqlx::query("INSERT INTO world_status(id,name) VALUES ($1,'Second World')")
+        .bind(Uuid::parse_str(OTHER)?)
+        .execute(&d.db)
+        .await?;
+    let a = app(d.db.clone(), c.clone());
+    let read = || today::read(&d.db, &c, Uuid::parse_str(WORLD).unwrap(), "en", now);
+    let staff = today::configured_mount(Router::new(), d.db.clone())?;
+    let (actor, owner_cookie, owner_csrf) = operator_session(&d.db, "platform_admin").await?;
+    let (_, staff_cookie, staff_csrf) = operator_session(&d.db, "security_admin").await?;
+
+    ack(
+        a.clone(),
+        "world-daily",
+        snapshot(now - 2, 2, 17),
+        "accepted",
+    )
+    .await;
+    empty(
+        send(
+            a.clone(),
+            "world-daily",
+            snapshot(now - 2, 2, 17).replace("running", "done"),
+            Some("daily-test"),
+        )
+        .await,
+        StatusCode::CONFLICT,
+    )
+    .await;
+    ack(
+        a.clone(),
+        "world-daily",
+        snapshot(now - 2, 2, 18),
+        "accepted",
+    )
+    .await;
+    ack(a.clone(), "world-daily", snapshot(now, 3, 1), "accepted").await;
+    assert_eq!(read().await.unwrap_err(), Error::Unavailable);
+    let fingerprint: String =
+        sqlx::query_scalar("SELECT encode(fingerprint,'hex') FROM today_snapshots")
+            .fetch_one(&d.db)
+            .await?;
+    let mut proof = serde_json::json!({
+        "source_authority": "oteryn:game:primary",
+        "world_id": WORLD,
+        "projection_epoch": "3",
+        "projection_revision": "1",
+        "fingerprint": fingerprint,
+        "resync_started_at": (now - 1).to_string(),
+        "complete_through": now.to_string()
+    });
+
+    assert_eq!(
+        reconcile_request(&staff, &proof, &staff_cookie, &staff_csrf).await?,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        reconcile_request(&staff, &proof, &owner_cookie, "").await?,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        reconcile_request(&staff, &proof, &owner_cookie, &owner_csrf).await?,
+        StatusCode::CONFLICT,
+        "a snapshot without a covering watermark cannot reconcile"
+    );
+    ack(a.clone(), "watermark", watermark(now, 3), "accepted").await;
+    assert_eq!(
+        reconcile_request(&staff, &proof, &owner_cookie, &owner_csrf).await?,
+        StatusCode::CONFLICT,
+        "the family watermark must cover a complete configured World baseline"
+    );
+    ack(
+        a.clone(),
+        "world-daily",
+        snapshot(now, 3, 1).replace(WORLD, OTHER),
+        "accepted",
+    )
+    .await;
+    for (field, value) in [
+        ("world_id", Uuid::now_v7().to_string()),
+        ("source_authority", "oteryn:game:other".into()),
+        ("projection_epoch", "2".into()),
+        ("projection_revision", "2".into()),
+        ("fingerprint", "00".repeat(32)),
+        ("resync_started_at", (now + 1).to_string()),
+        ("complete_through", (now - 60).to_string()),
+    ] {
+        let mut wrong = proof.clone();
+        wrong[field] = value.into();
+        assert_eq!(
+            reconcile_request(&staff, &wrong, &owner_cookie, &owner_csrf).await?,
+            StatusCode::CONFLICT,
+            "{field}"
+        );
+        assert_eq!(read().await.unwrap_err(), Error::Unavailable);
+    }
+
+    // A contradiction at the candidate pair invalidates even its exact digest.
+    empty(
+        send(
+            a.clone(),
+            "world-daily",
+            snapshot(now, 3, 1).replace("running", "done"),
+            Some("daily-test"),
+        )
+        .await,
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(
+        reconcile_request(&staff, &proof, &owner_cookie, &owner_csrf).await?,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(read().await.unwrap_err(), Error::Unavailable);
+    ack(a.clone(), "world-daily", snapshot(now, 3, 2), "accepted").await;
+    proof["projection_revision"] = "2".into();
+    assert_eq!(read().await.unwrap_err(), Error::Unavailable);
+
+    sqlx::query("ALTER TABLE audit_log ADD CONSTRAINT reject_today_reconciliation CHECK (action <> 'today.quarantine.reconciled')")
+        .execute(&d.db).await?;
+    assert_eq!(
+        reconcile_request(&staff, &proof, &owner_cookie, &owner_csrf).await?,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(read().await.unwrap_err(), Error::Unavailable);
+    sqlx::query("ALTER TABLE audit_log DROP CONSTRAINT reject_today_reconciliation")
+        .execute(&d.db)
+        .await?;
+    let (first, second) = tokio::join!(
+        reconcile_request(&staff, &proof, &owner_cookie, &owner_csrf),
+        reconcile_request(&staff, &proof, &owner_cookie, &owner_csrf),
+    );
+    let statuses = [first?, second?];
+    assert!(statuses.contains(&StatusCode::NO_CONTENT));
+    assert!(statuses.contains(&StatusCode::CONFLICT));
+    assert_eq!(read().await.unwrap().current.creature, "Rat");
+    ack(
+        a.clone(),
+        "world-daily",
+        snapshot(now - 2, 2, 18),
+        "superseded",
+    )
+    .await;
+    ack(a, "world-daily", snapshot(now, 3, 2), "accepted").await;
+    assert_eq!(
+        reconcile_request(&staff, &proof, &owner_cookie, &owner_csrf).await?,
+        StatusCode::CONFLICT
+    );
+    let (audited_actor, target, before, cut): (Uuid, String, serde_json::Value, serde_json::Value) = sqlx::query_as(
+        "SELECT actor,target,before,after FROM audit_log WHERE action='today.quarantine.reconciled'",
+    )
+    .fetch_one(&d.db)
+    .await?;
+    assert_eq!(audited_actor, actor);
+    assert_eq!(target, format!("today:oteryn:game:primary/{WORLD}"));
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action='today.quarantine.reconciled'",
+    )
+    .fetch_one(&d.db)
+    .await?;
+    assert_eq!(audits, 1);
+    assert_eq!(before["conflicted"], true);
+    assert_eq!(before["projection_epoch"], "3");
+    assert_eq!(before["projection_revision"], "1");
+    assert_eq!(cut["conflicted"], false);
+    assert_eq!(cut["projection_epoch"], proof["projection_epoch"]);
+    assert_eq!(cut["projection_revision"], proof["projection_revision"]);
+    assert_eq!(cut["fingerprint"], proof["fingerprint"]);
+    assert_eq!(cut["complete_through"], proof["complete_through"]);
+    d.close().await
+}
+
 #[tokio::test]
 async fn today_postgres_freshness_interval_and_privacy_fences() -> Result {
     let Some(d) = Database::new().await? else {
@@ -489,12 +772,24 @@ async fn today_postgres_data_unavailable_and_bad_query() -> Result {
         assert_eq!(r.status(), status);
         assert!(r.headers()["cache-control"].to_str()?.contains("no-store"));
     }
+    let date = OffsetDateTime::from_unix_timestamp(now)?.date();
+    let path = format!("/en/today/data?world={WORLD}&date={date}");
+    let dated = a
+        .clone()
+        .oneshot(Request::get(path.as_str()).body(Body::empty())?)
+        .await?;
+    assert_eq!(dated.status(), StatusCode::OK);
+    let data: serde_json::Value =
+        serde_json::from_slice(&to_bytes(dated.into_body(), 8192).await?)?;
+    assert_eq!(data["selected_date"], date.to_string());
+    assert_eq!(data["current"]["creature"], "Rat");
+    assert_eq!(data["upcoming_raids"], "unavailable");
     sqlx::query("UPDATE today_watermarks SET complete_through=complete_through-31")
         .execute(&d.db)
         .await?;
     let r = a
         .clone()
-        .oneshot(Request::get("/en/today/data").body(Body::empty())?)
+        .oneshot(Request::get(path.as_str()).body(Body::empty())?)
         .await?;
     assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
     let body = String::from_utf8(to_bytes(r.into_body(), 1024).await?.to_vec())?;

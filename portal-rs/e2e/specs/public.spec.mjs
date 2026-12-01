@@ -4,7 +4,7 @@ import AxeBuilder from '@axe-core/playwright';
 
 // These cold public projections have no accepted source in a fresh local database.
 // Each remains a 503 HTML refusal; they are never counted as successful data reads.
-const coldPath = value => /^\/(pl|en)\/(online|rankings\/experience|deaths|guilds|stats\/guilds|stats\/rankings\/(yesterday|week|month|record|oldest|anniversaries|name-changes|transfers|sold)|wiki(?:\/(?:search|creatures))?|houses|atlas|atlas\/delivery)$/.test(new URL(value,'https://localhost').pathname) || (/^\/(pl|en)\/stats\/world$/.test(new URL(value,'https://localhost').pathname) && new URL(value,'https://localhost').search.length>0);
+const coldPath = value => /^\/(pl|en)\/(online|rankings\/experience|deaths|guilds|stats\/guilds|stats\/rankings\/(yesterday|week|month|record|oldest|anniversaries|name-changes|transfers|sold)|wiki(?:\/(?:search|creatures|places))?|houses|atlas|atlas\/delivery)$/.test(new URL(value,'https://localhost').pathname) || (/^\/(pl|en)\/stats\/world$/.test(new URL(value,'https://localhost').pathname) && new URL(value,'https://localhost').search.length>0);
 function consoleError(message, errors, diagnostics) {
   if(message.type()!=='error')return;
   if(coldPath(message.location().url) && /^Failed to load resource: the server responded with a status of 503 \(Service Unavailable\)$/.test(message.text())) {diagnostics.push(new URL(message.location().url).pathname);return;}
@@ -53,7 +53,15 @@ test('all public header and footer links: shell, links, keyboard, accessibility 
       failures.push(...axe.violations.filter(v => ['serious','critical'].includes(v.impact)).map(v => `${href}: axe ${v.id}: ${v.nodes.map(n=>n.target).join(';')}`));
       const localLinks = await page.locator('main a[href]').evaluateAll(nodes => [...new Set(nodes.map(n=>n.getAttribute('href')))].filter(h=>h.startsWith('/')&&!h.startsWith('//')));
       for (const target of localLinks) {
-        const linked = await page.request.get(target,{headers:{accept:'text/html'}});
+        const releaseArtifact = /^\/(pl|en)\/download\/(stable|beta)\/[^/]+\/[^/]+\/[^/]+$/.test(target);
+        const linked = await page.request.get(target,{headers:{accept:'text/html'},...(releaseArtifact ? {maxRedirects:0} : {})});
+        if (releaseArtifact) {
+          expect(linked.status(), target).toBe(307);
+          const artifact = new URL(linked.headers().location);
+          expect(artifact.origin).toBe('https://downloads.oteryn.com');
+          expect(artifact.pathname).toMatch(/^\/updates\/(stable|beta)\/targets\/channels\/.+\.client\.zip$/);
+          continue;
+        }
         const expected=coldPath(target)?503:200;
         if (linked.status() !== expected) failures.push(`${href} -> ${target}: HTTP ${linked.status()}, expected ${expected}`);
         if(expected===503 && !linked.headers()['content-type']?.startsWith('text/html')) failures.push(`${href} -> ${target}: non-HTML refusal`);
@@ -77,14 +85,15 @@ test('Thais homepage opens the world menu and selects a profession', async ({pag
   });
   const archive = await page.goto(`/${lang}/news`);
   expect(archive.status()).toBe(200);
-  const leadStory = await page.locator(`main a[href^="/${lang}/news/"]`).evaluateAll(links =>
+  // The archive also links to the RSS feed under the same URL prefix.
+  const leadStory = await page.locator(`main article h2 a[href^="/${lang}/news/"]`).evaluateAll(links =>
     links.length ? {href: links[0].getAttribute('href'), title: links[0].textContent.trim()} : null
   );
   await page.goto(`/${lang}/`);
   await expect(page.locator('.hero-art')).toHaveJSProperty('complete', true);
   expect(await page.locator('.hero-art').evaluate(image => image.naturalWidth)).toBeGreaterThan(0);
   const news = page.locator('.hero-news');
-  await expect(news.getByRole('heading', {level: 1})).toHaveText(lang === 'pl' ? 'Aktualności' : 'News');
+  await expect(news.getByRole('heading', {level: 2})).toHaveText(lang === 'pl' ? 'Aktualności' : 'News');
   await expect(news.locator('.hero-news-all')).toHaveAttribute('href', `/${lang}/news`);
   const stories = news.locator('.hero-story');
   if (leadStory) {

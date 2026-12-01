@@ -213,6 +213,43 @@ impl Runtime {
         {
             return Err(Error::CustodyDrift);
         }
+        if l.state == State::Annulled {
+            if self
+                .latest(&mut tx, id, Command::Unlock)
+                .await?
+                .is_some_and(|(_, receipt)| receipt.committed)
+            {
+                return Ok(());
+            }
+            if self
+                .authority()
+                .cancellation_ready(&mut tx, &l)
+                .await
+                .map_err(core_error)?
+            {
+                self.unlock(&mut tx, &l).await?;
+            } else {
+                self.stage_return(&mut tx, &l).await?;
+            }
+            tx.commit().await?;
+            return Ok(());
+        }
+        if l.kind == Kind::Character
+            && l.currency == Currency::Coins
+            && self.reconcile_funding_reversal(&mut tx, &l).await?
+        {
+            tx.commit().await?;
+            return Ok(());
+        }
+        if l.state == State::Active
+            && crate::repository::tibia_funding(&mut tx, &l)
+                .await
+                .map_err(core_error)?
+            && self.advance_payment_window(&mut tx, &l).await?
+        {
+            tx.commit().await?;
+            return Ok(());
+        }
         let row = sqlx::query(
             "SELECT session_hash,cancel_requested,refusal_code FROM bazaar_authority_assets WHERE listing_id=$1",
         )
@@ -352,6 +389,11 @@ impl Runtime {
                 }
             }
         }
+        if l.kind == Kind::Item && l.state == State::Cancelled {
+            self.stage_return(&mut tx, &l).await?;
+            tx.commit().await?;
+            return Ok(());
+        }
         if l.currency == Currency::Gold && l.state != State::Draft {
             self.advance_gold(&mut tx, &l).await?;
             tx.commit().await?;
@@ -426,12 +468,28 @@ impl Runtime {
                     tx.commit().await?;
                     return Ok(());
                 }
-                let mut settlement = tx.begin().await?;
-                match self
-                    .core(None)
-                    .settle_locked(&mut settlement, &l, &format!("close:{id}"))
+                let tibia = crate::repository::tibia_funding(&mut tx, &l)
                     .await
+                    .map_err(core_error)?;
+                if !tibia
+                    && !self
+                        .authority()
+                        .escrow_ready(&mut tx, &l)
+                        .await
+                        .map_err(core_error)?
                 {
+                    return Ok(());
+                }
+                let mut settlement = tx.begin().await?;
+                let result = if tibia {
+                    self.close_tibia_auction(&mut settlement, &l).await
+                } else {
+                    self.core(None)
+                        .settle_locked(&mut settlement, &l, &format!("close:{id}"))
+                        .await
+                        .map(|_| ())
+                };
+                match result {
                     Ok(_) => settlement.commit().await?,
                     Err(crate::Error::Overflow) => {
                         settlement.rollback().await?;
@@ -470,6 +528,11 @@ impl Runtime {
                     .map_err(core_error)?;
                 }
                 if l.kind == Kind::Character {
+                    if sale.currency == Currency::Coins
+                        && self.authority().handoff_unissued(&mut tx, id).await?
+                    {
+                        check_handoff_payer(&mut tx, sale.buyer).await?;
+                    }
                     self.transfer(&mut tx, &l, "BAZAAR_SETTLEMENT", Some(&sale))
                         .await?;
                 } else {
@@ -530,7 +593,7 @@ impl Runtime {
         }
         self.return_settled(tx, l).await
     }
-    async fn return_settled(
+    pub(super) async fn return_settled(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         l: &Listing,
@@ -667,6 +730,24 @@ impl Runtime {
         }
         let existing =
             super::characters::reconcile_transfer(self.authority(), tx, l.id, purpose).await?;
+        if l.currency == Currency::Coins && purpose != "BAZAAR_ESCROW_RETURN" {
+            let needs_new_wire: bool = sqlx::query_scalar(
+                "SELECT mature_coin_funding AND NOT EXISTS (
+                     SELECT FROM bazaar_game_outbox
+                     WHERE listing_id=$1 AND command='BindBazaarCharacterTransfer'
+                       AND intent::jsonb->>'transfer_operation_id'=$2
+                 ) FROM bazaar_listings WHERE id=$1",
+            )
+            .bind(l.id)
+            .bind(existing.map(|operation| operation.to_string()))
+            .fetch_one(&mut **tx)
+            .await?;
+            if needs_new_wire {
+                // The stored legacy binding remains replayable. A new maturity
+                // handoff needs the peer-selected funding and receipt codec.
+                return Err(Error::Unavailable);
+            }
+        }
         let operation = if let Some(operation) = existing {
             operation
         } else {
@@ -699,7 +780,17 @@ impl Runtime {
                 return Err(Error::Unavailable);
             }
             let issued = now(tx).await?;
-            let operation = oteryn_core::new_id();
+            let initial_return: Option<Uuid> = if purpose == "BAZAAR_ESCROW_RETURN" {
+                sqlx::query_scalar(
+                    "SELECT a.return_operation FROM bazaar_auction_annulments a
+                     WHERE a.listing_id=$1 AND NOT EXISTS (
+                         SELECT 1 FROM bazaar_all_transfers t WHERE t.operation_id=a.return_operation
+                     )",
+                ).bind(l.id).fetch_optional(&mut **tx).await?
+            } else {
+                None
+            };
+            let operation = initial_return.unwrap_or_else(oteryn_core::new_id);
             let decision = oteryn_core::new_id();
             let binding = Value::Object(vec![
                 (
@@ -759,17 +850,19 @@ impl Runtime {
             operation
         };
         let transfer = staged(self.authority(), tx, operation).await?;
-        let lock = lock_record(self.authority(), tx, l.id)
+        let raw = canonical::encode(&transfer).map_err(|_| Error::Invalid)?;
+        if transfer_published(tx, operation, &raw).await? {
+            return Ok(());
+        }
+        let (_, lock, signed) = lock_record(self.authority(), tx, l.id)
             .await?
-            .ok_or(Error::Unavailable)?
-            .1;
+            .ok_or(Error::Unavailable)?;
         let facts = lock.value.get("result_data").ok_or(Error::Invalid)?;
         let status = self
             .authority()
             .projection(tx, "STATUS", l.id)
             .await?
             .ok_or(Error::Unavailable)?;
-        let raw = canonical::encode(&transfer).map_err(|_| Error::Invalid)?;
         let funding_value = if let Some(s) = sale {
             if s.currency == Currency::Gold {
                 let revision: String = sqlx::query_scalar(
@@ -825,11 +918,18 @@ impl Runtime {
         let Some(bind) = bind else {
             return Err(Error::Unavailable);
         };
-        let Some((_, receipt)) = self.authority().retained(tx, bind).await? else {
+        let Some((intent, receipt)) = self.authority().retained(tx, bind).await? else {
             return Ok(());
         };
         if !receipt.committed {
             return Err(Error::Denied);
+        }
+        if !self.authority().fresh(tx).await? {
+            return Err(Error::Unavailable);
+        }
+        super::characters::verify_bound_custody(&status, &intent, &receipt, &signed)?;
+        if let Some(sale) = sale.filter(|sale| sale.currency == Currency::Coins) {
+            check_handoff_payer(tx, sale.buyer).await?;
         }
         publish_transfer(tx, l.id, purpose, operation, &transfer, &raw).await
     }
@@ -1083,6 +1183,13 @@ impl Runtime {
         .map_err(core_error)
     }
 }
+async fn check_handoff_payer(db: &mut PgConnection, buyer: Uuid) -> Result<(), Error> {
+    oteryn_wallet::check_payer_in(db, buyer)
+        .await
+        .map_err(super::super::coin_ports::wallet_error)
+        .map_err(core_error)
+}
+
 fn funding(s: &Settlement) -> Value {
     Value::Object(vec![
         ("currency".into(), string("COINS")),
@@ -1097,6 +1204,14 @@ pub(crate) async fn listing_batch(pool: &PgPool, generation: u64) -> Result<Vec<
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT l.id FROM bazaar_listings l JOIN bazaar_authority_assets a ON a.listing_id=l.id
          WHERE l.state='awaiting_delivery'
+            OR (l.state='annulled' AND NOT EXISTS (
+                  SELECT 1 FROM bazaar_game_outbox o JOIN bazaar_authority_receipts r USING(operation_id)
+                  WHERE o.listing_id=l.id AND o.command='UnlockBazaarCharacter'
+                    AND r.outcome='COMMITTED' AND r.recovery_generation=$1::text::numeric
+                    AND NOT EXISTS(SELECT 1 FROM bazaar_authority_conflicts c WHERE c.operation_id=o.operation_id)
+                    AND EXISTS(SELECT 1 FROM bazaar_authority_decisions d
+                        WHERE d.operation_id=o.operation_id AND d.recovery_generation=r.recovery_generation)
+                ))
             OR (l.state='draft' AND (a.refusal_code IS NULL OR (l.kind='character' AND EXISTS(
                 SELECT 1 FROM bazaar_game_outbox o WHERE o.listing_id=l.id
                  AND o.command IN ('LockBazaarCharacter','BindBazaarCharacterTransfer')
@@ -1105,10 +1220,28 @@ pub(crate) async fn listing_batch(pool: &PgPool, generation: u64) -> Result<Vec<
                  AND o.command IN ('ReturnBazaarItem','UnlockBazaarCharacter','PayoutBazaarGold')
             )))
             OR (l.state='active' AND (l.ends_at<=now() OR a.cancel_requested)
+                AND (a.cancel_requested OR NOT EXISTS (SELECT 1 FROM bazaar_auction_payment_windows p
+                                WHERE p.listing_id=l.id AND p.deadline>now()
+                                  AND p.original_reserve<p.price AND p.price<=$3))
                 AND (a.refusal_code IS NULL OR a.cancel_requested OR EXISTS(
                     SELECT 1 FROM bazaar_game_outbox o WHERE o.listing_id=l.id
                      AND o.command IN ('ReturnBazaarItem','UnlockBazaarCharacter','PayoutBazaarGold')
                 )))
+            OR (l.kind='item' AND l.state='cancelled' AND EXISTS(
+                SELECT 1 FROM bazaar_game_outbox o
+                JOIN bazaar_authority_receipts r USING(operation_id)
+                JOIN bazaar_authority_decisions d
+                  ON d.operation_id=o.operation_id AND d.recovery_generation=r.recovery_generation
+                JOIN bazaar_game_projections p
+                  ON p.source_authority=d.source_authority AND p.kind='STATUS' AND p.subject=l.id
+                 WHERE o.listing_id=l.id AND o.command='EscrowBazaarItem'
+                   AND r.recovery_generation=$1::text::numeric AND r.outcome='COMMITTED'
+                   AND NOT EXISTS(SELECT 1 FROM bazaar_authority_conflicts c WHERE c.operation_id=o.operation_id)
+                   AND p.projection_epoch=(SELECT projection_epoch FROM bazaar_game_issuer WHERE singleton)
+                   AND p.canonical_body::jsonb->>'state'='ESCROWED'
+                   AND NOT EXISTS(SELECT 1 FROM bazaar_game_quarantine q
+                       WHERE q.source_authority=p.source_authority AND q.kind=p.kind AND q.subject=p.subject)
+            ))
             OR (l.kind='character' AND l.state IN ('completed','cancelled') AND (
                 ((l.state='completed' OR a.refusal_code IS NULL)
                  AND (a.refusal_code IS NULL OR EXISTS(
@@ -1149,12 +1282,30 @@ pub(crate) async fn listing_batch(pool: &PgPool, generation: u64) -> Result<Vec<
     )
     .bind(generation.to_string())
     .bind(cursor)
+    .bind(oteryn_wallet::MAX_BALANCE)
     .fetch_all(pool)
     .await?;
     if let Some(last) = ids.last() {
         crate::scheduling::advance(pool, "listings", *last).await?;
     }
     Ok(ids)
+}
+
+async fn transfer_published(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    operation: Uuid,
+    raw: &[u8],
+) -> Result<bool, Error> {
+    let existing: Option<String> =
+        sqlx::query_scalar("SELECT intent_json FROM character_commands WHERE id=$1")
+            .bind(operation)
+            .fetch_optional(&mut **tx)
+            .await?;
+    match existing {
+        Some(existing) if existing.as_bytes() != raw => Err(Error::Conflict),
+        Some(_) => Ok(true),
+        None => Ok(false),
+    }
 }
 
 pub(crate) async fn publish_transfer(
@@ -1165,15 +1316,7 @@ pub(crate) async fn publish_transfer(
     transfer: &Value,
     raw: &[u8],
 ) -> Result<(), Error> {
-    let already: Option<String> =
-        sqlx::query_scalar("SELECT intent_json FROM character_commands WHERE id=$1")
-            .bind(operation)
-            .fetch_optional(&mut **tx)
-            .await?;
-    if let Some(existing) = already {
-        if existing.as_bytes() != raw {
-            return Err(Error::Conflict);
-        }
+    if transfer_published(tx, operation, raw).await? {
         return Ok(());
     }
     sqlx::query("SELECT pg_advisory_xact_lock(22005160000)")

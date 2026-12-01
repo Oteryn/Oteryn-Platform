@@ -9,6 +9,11 @@ use std::{future::Future, pin::Pin};
 /// Off unless explicitly enabled by the composition root.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Enabled(pub bool);
+impl Enabled {
+    pub(crate) fn check(self) -> Result<(), Error> {
+        if self.0 { Ok(()) } else { Err(Error::Disabled) }
+    }
+}
 /// Composition-root feature registry; absent or unknown entries never enable recovery.
 pub type FeatureFlags = std::collections::BTreeSet<String>;
 pub const FEATURE: &str = "account_recovery_keys";
@@ -90,11 +95,7 @@ impl RecoveryKeys {
         }
     }
     fn gate(&self) -> Result<(), Error> {
-        if self.enabled.0 {
-            Ok(())
-        } else {
-            Err(Error::Disabled)
-        }
+        self.enabled.check()
     }
     async fn locked(conn: &mut PgConnection, id: AccountId) -> Result<Account, Error> {
         let account: Option<Account> =
@@ -148,22 +149,9 @@ impl RecoveryKeys {
         }
         Self::verified(&mut tx, id).await?;
 
-        let mut bytes = [0u8; 20];
-        getrandom::fill(&mut bytes).map_err(|_| Error::Unavailable)?;
-        let mut raw = String::from("OTERYN");
-        for group in bytes.chunks(4) {
-            raw.push('-');
-            for byte in group {
-                raw.push_str(&format!("{byte:02X}"));
-            }
-        }
-        let normalized = normalize(&raw);
-        let digest = expensive(move || password::hash(&normalized))
-            .await?
-            .map_err(|_| Error::Unavailable)?;
-        sqlx::query("INSERT INTO account_recovery_keys (account_id,key_hash) VALUES ($1,$2) ON CONFLICT (account_id) DO UPDATE SET key_hash=EXCLUDED.key_hash,confirmed_at=NULL,used_at=NULL,revoked_at=NULL,created_at=now(),updated_at=now()")
-            .bind(id).bind(digest).execute(&mut *tx).await?;
-        event(&mut tx, id, "generated").await?;
+        let (raw, digest) = generate_candidate().await?;
+        crate::reset::clear_key_reissue(&mut tx, id).await?;
+        store_candidate(&mut tx, id, &digest).await?;
         tx.commit().await?;
         Ok(raw)
     }
@@ -188,8 +176,8 @@ impl RecoveryKeys {
         if !matches_digest(digest, raw).await? {
             return Err(Error::Rejected);
         }
-        sqlx::query("UPDATE account_recovery_keys SET confirmed_at=now(),updated_at=now() WHERE account_id=$1").bind(id).execute(&mut *tx).await?;
-        event(&mut tx, id, "confirmed").await?;
+        crate::reset::clear_key_reissue(&mut tx, id).await?;
+        mark_confirmed(&mut tx, id).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -211,6 +199,7 @@ impl RecoveryKeys {
         if result.rows_affected() != 1 {
             return Err(Error::Rejected);
         }
+        crate::reset::clear_key_reissue(&mut tx, id).await?;
         event(&mut tx, id, "revoked").await?;
         tx.commit().await?;
         Ok(())
@@ -282,6 +271,42 @@ impl RecoveryKeys {
         Ok(id)
     }
 }
+
+pub(crate) async fn generate_candidate() -> Result<(String, String), Error> {
+    let mut bytes = [0u8; 20];
+    getrandom::fill(&mut bytes).map_err(|_| Error::Unavailable)?;
+    let mut raw = String::from("OTERYN");
+    for group in bytes.chunks(4) {
+        raw.push('-');
+        for byte in group {
+            raw.push_str(&format!("{byte:02X}"));
+        }
+    }
+    let normalized = normalize(&raw);
+    let digest = expensive(move || password::hash(&normalized))
+        .await?
+        .map_err(|_| Error::Unavailable)?;
+    Ok((raw, digest))
+}
+pub(crate) async fn store_candidate(
+    conn: &mut PgConnection,
+    id: AccountId,
+    digest: &str,
+) -> Result<(), Error> {
+    sqlx::query("INSERT INTO account_recovery_keys (account_id,key_hash) VALUES ($1,$2) ON CONFLICT (account_id) DO UPDATE SET key_hash=EXCLUDED.key_hash,confirmed_at=NULL,used_at=NULL,revoked_at=NULL,created_at=now(),updated_at=now()")
+        .bind(id).bind(digest).execute(&mut *conn).await?;
+    event(conn, id, "generated").await
+}
+
+pub(crate) async fn mark_confirmed(conn: &mut PgConnection, id: AccountId) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE account_recovery_keys SET confirmed_at=now(),updated_at=now() WHERE account_id=$1",
+    )
+    .bind(id)
+    .execute(&mut *conn)
+    .await?;
+    event(conn, id, "confirmed").await
+}
 async fn event(conn: &mut PgConnection, id: AccountId, kind: &str) -> Result<(), Error> {
     sqlx::query("INSERT INTO account_recovery_key_events (account_id,kind) VALUES ($1,$2)")
         .bind(id)
@@ -296,7 +321,7 @@ pub fn normalize(raw: &str) -> String {
         .map(|b| char::from(b.to_ascii_uppercase()))
         .collect()
 }
-fn validate_key(raw: &str) -> Result<(), Error> {
+pub(crate) fn validate_key(raw: &str) -> Result<(), Error> {
     if raw.is_empty() || raw.len() > 160 {
         Err(Error::InvalidInput)
     } else if normalize(raw).is_empty() {
@@ -306,7 +331,7 @@ fn validate_key(raw: &str) -> Result<(), Error> {
     }
 }
 // Argon2 verifies the derived hash with a constant-time comparison.
-async fn matches_digest(digest: Option<String>, raw: &str) -> Result<bool, Error> {
+pub(crate) async fn matches_digest(digest: Option<String>, raw: &str) -> Result<bool, Error> {
     let normalized = normalize(raw);
     expensive(move || digest.is_some_and(|stored| password::verify(&normalized, &stored))).await
 }
@@ -352,7 +377,9 @@ pub async fn revoke_authorizations(
     id: AccountId,
 ) -> Result<(), sqlx::Error> {
     for statement in [
-        "UPDATE account_password_resets SET used_at=clock_timestamp(),updated_at=clock_timestamp() WHERE account_id=$1 AND used_at IS NULL",
+        "UPDATE account_password_resets SET used_at=coalesce(used_at,clock_timestamp()),updated_at=clock_timestamp(),
+            key_reissue_grant_hash=NULL,key_reissue_key_hash=NULL,key_reissue_expires_at=NULL
+         WHERE account_id=$1 AND (used_at IS NULL OR key_reissue_grant_hash IS NOT NULL)",
         "UPDATE oauth_authorization_codes SET revoked_at=now(),updated_at=now() WHERE account_id=$1 AND revoked_at IS NULL",
         "UPDATE oauth_token_families SET revoked_at=now(),updated_at=now() WHERE account_id=$1 AND revoked_at IS NULL",
         "UPDATE device_sessions SET revoked_at=coalesce(revoked_at,floor(extract(epoch FROM clock_timestamp()))::bigint),updated_at=now() WHERE account_id=$1",

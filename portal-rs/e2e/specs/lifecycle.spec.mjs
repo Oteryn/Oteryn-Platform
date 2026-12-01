@@ -18,25 +18,31 @@ test('e-mail change: recovery proof, mail confirmation, revert and replay refusa
  try{
   const state=async()=>(await db.query('SELECT id,email,native_security_generation FROM accounts WHERE email=$1 OR email=$2',[account.email,email])).rows[0];
   const before=await state();
+  const generation=Number(before.native_security_generation);
   await submit(page,'main form',{...values,current_password:'Incorrect local password'});
-  expect((await state()).email).toBe(account.email);
+  expect(await state()).toEqual(before);
   expect(Number((await db.query('SELECT count(*) AS n FROM account_email_changes WHERE account_id=$1',[before.id])).rows[0].n)).toBe(0);
   await submit(page,'main form',values);
   const confirm=await mailLink(page,email,/https:\/\/localhost:18443\/email-change\/confirm\/[a-f0-9]{64}/,75_000);
   const revert=await mailLink(page,account.email,/https:\/\/localhost:18443\/email-change\/revert\/[a-f0-9]{64}/,75_000);
-  expect((await state()).email).toBe(account.email);
+  const requested=await state();
+  expect(requested.email).toBe(account.email);
+  expect(Number(requested.native_security_generation)).toBe(generation+1);
   await page.goto(confirm);await submit(page);
   await expect(page).toHaveURL(/login/);
-  expect((await state()).email).toBe(email);
-  expect(Number((await state()).native_security_generation)).toBe(Number(before.native_security_generation)+1);
+  const confirmed=await state();
+  expect(confirmed.email).toBe(email);
+  expect(Number(confirmed.native_security_generation)).toBe(generation+2);
   await login(page,lang,{...account,email});await expect(page).not.toHaveURL(/login/);
   await page.goto(revert);await submit(page);
   await expect(page).toHaveURL(/login/);
-  expect((await state()).email).toBe(account.email);
+  const reverted=await state();
+  expect(reverted.email).toBe(account.email);
+  expect(Number(reverted.native_security_generation)).toBe(generation+3);
   await page.goto(confirm);await submit(page);
-  expect((await state()).email).toBe(account.email);
+  expect(await state()).toEqual(reverted);
   await page.goto(revert);await submit(page);
-  expect((await state()).email).toBe(account.email);
+  expect(await state()).toEqual(reverted);
   await login(page,lang,account);await expect(page).not.toHaveURL(/login/);
  }finally{await db.end();}
 });

@@ -38,9 +38,8 @@ pub fn register(registry: &mut Registry) {
         Group::Community,
         false,
     );
-    let staging = oteryn_core::restricted_environment(|key| std::env::var(key).ok());
     registry.section(
-        on("PORTAL_GUILDS_ENABLED") && staging,
+        crate::world_directories::guilds_enabled(|key| std::env::var(key).ok()),
         "guilds",
         "shell-guilds",
         "guilds",
@@ -48,7 +47,7 @@ pub fn register(registry: &mut Registry) {
         false,
     );
     registry.section(
-        on("PORTAL_HOUSES_SERVING_ENABLED") && on("PORTAL_PUBLIC_PROJECTIONS_ENABLED") && staging,
+        crate::world_directories::houses_enabled(|key| std::env::var(key).ok()),
         "houses",
         "shell-houses",
         "houses",
@@ -56,11 +55,27 @@ pub fn register(registry: &mut Registry) {
         false,
     );
     registry.section(
-        on("PORTAL_DEATHS_ENABLED") && on("PORTAL_PUBLIC_PROJECTIONS_ENABLED") && staging,
+        crate::deaths::serving_requested(),
         "deaths",
         "shell-deaths",
         "deaths",
         Group::Community,
+        false,
+    );
+    registry.section(
+        crate::profiles::enabled(),
+        "characters",
+        "shell-public-characters",
+        "characters",
+        Group::Community,
+        false,
+    );
+    registry.section(
+        on("PORTAL_REFERRALS_ENABLED"),
+        "account-referrals",
+        "shell-referrals",
+        "account/referrals",
+        Group::Account,
         false,
     );
 }

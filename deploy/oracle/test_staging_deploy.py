@@ -3,10 +3,12 @@ import hashlib
 import fcntl
 import importlib.util
 import io
+import ipaddress
 import json
 import os
 from pathlib import Path
 from contextlib import nullcontext
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -38,12 +40,12 @@ class StagingDeploy(unittest.TestCase):
         self.assertEqual(staging.parse(['deploy', SHA, 'specs/foo.spec.mjs',
                                         '--pg-tests', 'oteryn-db,oteryn-web']),
                          ('deploy', SHA, 'specs/foo.spec.mjs', ['oteryn-db', 'oteryn-web']))
-        self.assertEqual(staging.parse(['deploy', SHA])[2], staging.DEPLOY_ONLY)
+        self.assertEqual(staging.parse(['deploy', SHA, '--deploy-only'])[2], staging.DEPLOY_ONLY)
         self.assertEqual(staging.parse(['deploy', SHA, ''])[2], '')
         self.assertEqual(staging.parse(['status'])[0], 'status')
         self.assertEqual(staging.parse(['logs'])[0], 'logs')
         with patch.object(staging, 'production_idle') as idle, patch('sys.stderr', new=io.StringIO()):
-            for args in ([], ['status', SHA], ['logs', 'extra'], ['deploy', 'f' * 39],
+            for args in ([], ['status', SHA[:39]], ['logs', 'extra'], ['deploy', 'f' * 39],
                          ['deploy', SHA, 'a;id'], ['deploy', SHA, 'a\n'],
                          ['deploy', SHA, '--pg-tests', 'db,,web'],
                          ['deploy', SHA, '--pg-tests', 'db;id']):
@@ -51,6 +53,52 @@ class StagingDeploy(unittest.TestCase):
                     staging.main(args)
             idle.assert_not_called()
             self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_default_and_explicit_qualification_modes_through_ssh_adapter(self):
+        spec = importlib.util.spec_from_file_location('staging_ssh', HERE / 'staging-ssh.py')
+        adapter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adapter)
+        for options, expected in (
+            ('', ('', [])),
+            ('--full-suite --pg-tests oteryn-db', ('', ['oteryn-db'])),
+            ('--pg-tests oteryn-db', ('', ['oteryn-db'])),
+            ('--deploy-only', (self.staging.DEPLOY_ONLY, [])),
+            ('specs/legal-pages.spec.mjs --pg-tests oteryn-db',
+             ('specs/legal-pages.spec.mjs', ['oteryn-db'])),
+        ):
+            with self.subTest(options=options):
+                argv = adapter.parse(f'deploy {SHA} {options}')
+                self.assertEqual(self.staging.parse(argv)[2:], expected)
+        with self.assertRaises(adapter.Refusal):
+            adapter.parse(f'deploy {SHA} --deploy-only --pg-tests oteryn-db')
+        with patch.object(self.staging.os, 'geteuid', return_value=0), \
+                patch.object(self.staging, 'launch', return_value=0) as launch:
+            argv = adapter.parse(f'deploy {SHA} --pg-tests oteryn-db')
+            self.assertEqual(self.staging.main(argv), 0)
+        launch.assert_called_once_with(SHA, '', ['oteryn-db'])
+        with patch('sys.stderr', new=io.StringIO()), self.assertRaises(SystemExit):
+            self.staging.parse(['deploy', SHA, '--deploy-only', '--pg-tests', 'oteryn-db'])
+
+    def test_exact_sha_status_and_logs_survive_a_new_latest_deploy(self):
+        staging = self.staging
+        other = 'b' * 40
+        for sha, phase in ((SHA, 'failed'), (other, 'building')):
+            directory = self.root / 'run' / sha
+            directory.mkdir(parents=True)
+            staging.progress(directory, sha, phase)
+            (directory / 'summary.txt').write_text(sha + '\n')
+        staging.write(self.root / 'run' / 'latest', other + '\n')
+        for command in ('status', 'logs'):
+            with self.subTest(command=command), patch.object(staging.os, 'geteuid', return_value=0), \
+                    patch('sys.stdout', new=io.StringIO()) as output:
+                self.assertEqual(staging.main([command]), 2)
+                self.assertIn(other, output.getvalue())
+                output.truncate(0)
+                output.seek(0)
+                self.assertEqual(staging.main([command, SHA]), 1)
+                self.assertIn(SHA, output.getvalue())
+                self.assertIn('failed', output.getvalue())
+                self.assertNotIn(other, output.getvalue())
 
     def test_source_must_be_current_allowed_codex_or_staging_head(self):
         staging = self.staging
@@ -119,6 +167,7 @@ class StagingDeploy(unittest.TestCase):
         for cache in ('oteryn-staging-cargo-registry', 'oteryn-staging-target'):
             self.assertIn('id=' + cache + ',', dockerfile)
         self.assertIn('ARG CARGO_BUILD_JOBS=2', dockerfile)
+        self.assertIn('FROM sources AS builder\n', dockerfile)
         with patch.object(staging, 'run', side_effect=[
             '', json.dumps([{'Architecture': 'arm64', 'Config': {'Labels': {staging.REVISION: SHA}}}]), '',
         ]) as run:
@@ -126,6 +175,8 @@ class StagingDeploy(unittest.TestCase):
         command = run.call_args_list[0].args[0]
         self.assertIn(str(self.root / 'staging.Dockerfile'), command)
         self.assertIn('CARGO_BUILD_JOBS=2', command)
+        self.assertIn(f'OTERYN_BUILD_COMMIT={SHA}', command)
+        self.assertIn('grep -aFq -- "$OTERYN_BUILD_COMMIT" /out/oteryn-portal', dockerfile)
         self.assertIn('oteryn-staging:aaaaaaaa-arm64', command)
         self.assertEqual(run.call_args.args[0][-2:], ['oteryn-staging:aaaaaaaa-arm64', 'check-image'])
         self.assert_isolated([item.args[0] for item in run.call_args_list])
@@ -194,10 +245,11 @@ class StagingDeploy(unittest.TestCase):
         self.assertEqual(config['networks']['net']['driver'], 'bridge')
         self.assertTrue(config['networks']['net']['internal'])
         services = config['services']
+        self.assertNotIn('cloudflared', services)
         self.assertEqual([(name, port['host_ip'], str(port['published']))
                           for name, service in services.items() for port in service.get('ports', [])],
                          [('ingress', '127.0.0.1', '18080')])
-        core = ('portal', 'portal-public', 'worker', 'postgres', 'mail', 'ingress')
+        core = ('portal', 'portal-public', 'worker', 'postgres', 'mail', 'ingress', 'sample-feed')
         for name, service in services.items():
             with self.subTest(service=name):
                 self.assertTrue(service['read_only'])
@@ -209,7 +261,7 @@ class StagingDeploy(unittest.TestCase):
                 self.assertGreater(int(service['mem_limit']), 0)
                 for volume in service.get('volumes', []):
                     self.assertEqual(volume['type'], 'volume')
-                if name not in ('ingress', 'browser', 'browser-postgres', 'pg-tests'):
+                if name not in ('portal-public', 'ingress', 'browser', 'browser-postgres', 'pg-tests'):
                     self.assertEqual(set(service['networks']), {'net'})
         self.assertTrue(config['networks']['browser']['internal'])
         self.assertEqual(config['networks']['browser']['driver_opts'],
@@ -230,7 +282,7 @@ class StagingDeploy(unittest.TestCase):
                       services['browser']['tmpfs'])
         for job in ('browser', 'pg-tests'):
             names = (*core, job, 'browser-postgres')
-            self.assertAlmostEqual(sum(float(services[name]['cpus']) for name in names), 2.4)
+            self.assertAlmostEqual(sum(float(services[name]['cpus']) for name in names), 2.45)
             self.assertLess(sum(int(services[name]['mem_limit']) for name in names), 6 * 1024**3)
         self.assertIn('postgres:18.6@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42',
                       services['postgres']['image'])
@@ -240,16 +292,93 @@ class StagingDeploy(unittest.TestCase):
         self.assertIn("const MAIL = '/__mailpit/api/v1/';", ingress)
         self.assertIn("request.method !== 'GET'", ingress)
         self.assertIn("hostname: 'mail', port: 8025, method: 'GET'", ingress)
-        # portal-public trusts only ingress, which replaces any client-sent
-        # X-Forwarded-For with Cloudflare's client address.
+        # The loopback ingress forwards its socket peer in the default mode.
         self.assertEqual(services['portal-public']['environment']['TRUSTED_PROXIES'],
                          services['ingress']['networks']['net']['ipv4_address'])
+        self.assertEqual(services['portal-public']['environment']['OTERYN_TRUSTED_PROXY_MODE'],
+                         'forwarded')
         self.assertNotIn('TRUSTED_PROXIES', services['portal'].get('environment', {}))
-        self.assertIn("delete headers['x-forwarded-for'];", ingress)
-        self.assertIn("headers['cf-connecting-ip']", ingress)
+        self.assertIn("headers['x-forwarded-for'] = request.socket.remoteAddress;", ingress)
+        self.assertIn("delete headers['cf-connecting-ip'];", ingress)
         with patch.object(staging, 'run') as command:
             staging.compose(directory, 'ps')
         self.assertEqual(command.call_args.args[0][:4], ['docker', 'compose', '-p', 'oteryn-staging'])
+
+    def test_tunnel_requires_a_root_only_regular_file_and_public_origin(self):
+        staging = self.staging
+        path = self.root / 'tunnel-token'
+        self.assertEqual(staging.tunnel_environment(), {})
+        path.symlink_to(self.root / 'missing')
+        with self.assertRaisesRegex(staging.Refusal, 'root-owned regular file'):
+            staging.tunnel_environment()
+        path.unlink()
+        for mode, uid, gid, size in [(0o644, 0, 0, 1), (0o600, 1000, 0, 1),
+                                     (0o600, 0, 1000, 1), (0o600, 0, 0, 0)]:
+            with self.subTest(mode=mode, uid=uid, gid=gid, size=size):
+                info = Mock(st_mode=stat.S_IFREG | mode, st_uid=uid, st_gid=gid, st_size=size)
+                with patch.object(Path, 'lstat', return_value=info), \
+                        self.assertRaisesRegex(staging.Refusal, 'root-owned regular file'):
+                    staging.tunnel_environment()
+        info = Mock(st_mode=stat.S_IFREG | 0o600, st_uid=0, st_gid=0, st_size=1)
+        with patch.object(Path, 'lstat', return_value=info):
+            with self.assertRaisesRegex(staging.Refusal, 'public-origin is required'):
+                staging.tunnel_environment()
+            (self.root / 'public-origin').write_text('https://staging.example.com\n')
+            self.assertEqual(staging.tunnel_environment(), {
+                'COMPOSE_PROFILES': 'edge-tunnel',
+                'STAGING_PROXY_MODE': 'cloudflare-tunnel',
+                'STAGING_TUNNEL_TOKEN_FILE': str(path),
+            })
+
+    def test_tunnel_compose_mounts_only_the_connector_and_isolates_its_trusted_ip(self):
+        staging = self.staging
+        staging.configure(self.root, SHA)
+        (self.root / 'staging.compose.yml').write_bytes((HERE / 'staging.compose.yml').read_bytes())
+        path = self.root / 'tunnel-token'
+        raw = staging.compose(self.root, 'config', '--format', 'json', output=True, env={
+            'COMPOSE_PROFILES': 'edge-tunnel',
+            'STAGING_PROXY_MODE': 'cloudflare-tunnel',
+            'STAGING_TUNNEL_TOKEN_FILE': str(path),
+        })
+        config = json.loads(raw)
+        services = config['services']
+        cloudflared = services['cloudflared']
+        public = services['portal-public']['environment']
+        self.assertTrue(config['networks']['tunnel']['internal'])
+        self.assertEqual(config['networks']['tunnel']['driver_opts'],
+                         {'com.docker.network.bridge.gateway_mode_ipv4': 'isolated'})
+        self.assertEqual({name for name, service in services.items()
+                          if 'tunnel' in service.get('networks', {})},
+                         {'portal-public', 'cloudflared'})
+        self.assertEqual(set(cloudflared['networks']), {'tunnel', 'ingress'})
+        self.assertEqual(public['OTERYN_TRUSTED_PROXY_MODE'], 'cloudflare-tunnel')
+        self.assertEqual(public['OTERYN_TRUSTED_TUNNEL_PEER'],
+                         cloudflared['networks']['tunnel']['ipv4_address'])
+        peer = ipaddress.ip_address(public['OTERYN_TRUSTED_TUNNEL_PEER'])
+        allocation, = config['networks']['tunnel']['ipam']['config']
+        self.assertIn(peer, ipaddress.ip_network(allocation['subnet']))
+        self.assertNotIn(peer, ipaddress.ip_network(allocation['ip_range']))
+        self.assertNotIn('OTERYN_TRUSTED_PROXY_MODE', services['portal']['environment'])
+        self.assertNotIn('ports', cloudflared)
+        self.assertEqual(cloudflared['user'], '0:0')
+        self.assertTrue(cloudflared['read_only'])
+        self.assertEqual(cloudflared['cap_drop'], ['ALL'])
+        self.assertIn('no-new-privileges:true', cloudflared['security_opt'])
+        self.assertRegex(cloudflared['image'], r'^cloudflare/cloudflared@sha256:[a-f0-9]{64}$')
+        mount, = cloudflared['volumes']
+        self.assertEqual(mount['type'], 'bind')
+        self.assertEqual(mount['source'], str(path))
+        self.assertTrue(mount['read_only'])
+        self.assertFalse(mount.get('bind', {}).get('create_host_path', False))
+        self.assertEqual(cloudflared['command'],
+                         ['tunnel', '--metrics', '127.0.0.1:20241', 'run', '--token-file', mount['target']])
+        self.assertEqual(cloudflared['healthcheck']['test'],
+                         ['CMD', 'cloudflared', 'tunnel', '--metrics', '127.0.0.1:20241', 'ready'])
+        self.assertFalse(cloudflared.get('environment'))
+        for name, service in services.items():
+            if name != 'cloudflared':
+                self.assertFalse(any(volume.get('source') == str(path)
+                                     for volume in service.get('volumes', [])))
 
     def test_env_is_fresh_private_and_partitioned(self):
         staging = self.staging
@@ -404,6 +533,8 @@ class StagingDeploy(unittest.TestCase):
                         [i for i, entry in enumerate(command.call_args_list)
                          if entry.args[0][10:12] == ['up', '-d'] and 'portal-public' in entry.args[0]][0])
         self.assertEqual(compose[-1], ['up', '-d', 'portal', 'portal-public', 'worker', 'ingress', 'sample-feed'])
+        self.assertEqual(command.call_args_list[0].kwargs['env'], {'COMPOSE_PROFILES': 'edge-tunnel'})
+        self.assertNotIn('env', command.call_args_list[-1].kwargs)
         removals = [item for item in commands if item[:3] == ['docker', 'volume', 'rm']]
         self.assertEqual([item[-1] for item in removals], [
             'oteryn-staging_data', 'oteryn-staging_trust', 'oteryn-staging_mail_tls',
@@ -412,6 +543,21 @@ class StagingDeploy(unittest.TestCase):
         self.assertEqual(staging.pointer('current'), SHA)
         ready.assert_called_once()
         self.assert_isolated(commands)
+
+    def test_stack_pulls_connector_before_replacement_and_enables_it_with_trust_mode(self):
+        staging = self.staging
+        (self.root / 'run').mkdir()
+        tunnel = {'COMPOSE_PROFILES': 'edge-tunnel', 'STAGING_PROXY_MODE': 'cloudflare-tunnel',
+                  'STAGING_TUNNEL_TOKEN_FILE': str(self.root / 'tunnel-token')}
+        with patch.object(staging, 'tunnel_environment', return_value=tunnel), \
+                patch.object(staging, 'compose') as compose, patch.object(staging, 'run'), \
+                patch.object(staging, 'install_tls'), patch.object(staging, 'wait_ready'):
+            staging.replace_stack(self.root, SHA, 'smtp', {}, b'sample SQL')
+        self.assertEqual(compose.call_args_list[0], call(self.root, 'pull', 'cloudflared', env=tunnel))
+        self.assertEqual(compose.call_args_list[-1], call(
+            self.root, 'up', '-d', '--wait', '--wait-timeout', '90',
+            'portal', 'portal-public', 'worker', 'ingress', 'sample-feed',
+            'cloudflared', env=tunnel))
 
     def assert_isolated(self, commands, project='oteryn-staging'):
         denied = ('/opt/oteryn-portal', '/opt/oteryn-oracle', 'oteryn-oracle_private',
@@ -589,7 +735,7 @@ class StagingDeploy(unittest.TestCase):
                 sequence.attach_mock(method, name)
             methods['source'].return_value = checkout
             with staging.deploy_lock() as lock:
-                self.assertTrue(staging.deploy(directory, SHA, staging.DEPLOY_ONLY, ['oteryn-db'], lock))
+                self.assertTrue(staging.deploy(directory, SHA, staging.DEPLOY_ONLY, [], lock))
             methods['build_context'].assert_called_once_with(checkout, browser=False)
             methods['build'].assert_called_once_with(checkout, SHA, 'runtime')
             git.assert_called_once_with(checkout, 'show', f'{SHA}:{staging.SAMPLE_SQL}')

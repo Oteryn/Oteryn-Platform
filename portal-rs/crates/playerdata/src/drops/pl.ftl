@@ -15,3 +15,7 @@ started = Początek sesji (UTC, sekundy Unix)
 ended = Koniec sesji (UTC, sekundy Unix)
 seconds = Aktywny czas w sekundach
 basis = Podstawa wyceny
+back = Wróć do polowań
+scope = Rekordy i dropy obejmują kompletne sesje pokazane poniżej. Rekordy wartości uwzględniają tylko sesje z porównywalną wyceną.
+details = Zobacz polowanie
+drops-empty = Brak potwierdzonych dropów w pokazanych sesjach.

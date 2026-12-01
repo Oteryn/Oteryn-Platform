@@ -98,25 +98,34 @@ struct Page<'a> {
 }
 impl Page<'_> {
     fn text(&self, key: &str) -> String {
-        let (locale, source) = if self.context.language == "en" {
-            (langid!("en"), include_str!("recovery_key_en.ftl"))
-        } else {
-            (langid!("pl"), include_str!("recovery_key_pl.ftl"))
-        };
-        let Ok(resource) = FluentResource::try_new(source.to_owned()) else {
-            return String::new();
-        };
-        let mut bundle = FluentBundle::new(vec![locale]);
-        if bundle.add_resource(resource).is_err() {
-            return String::new();
-        }
-        let Some(pattern) = bundle.get_message(key).and_then(|m| m.value()) else {
-            return String::new();
-        };
-        bundle
-            .format_pattern(pattern, None, &mut vec![])
-            .into_owned()
+        text(self.context.language, key)
     }
+}
+
+/// The same localized confirmation is shown after redirecting to sign in.
+pub fn confirmation_notice(language: &str) -> String {
+    text(language, "recovered")
+}
+
+fn text(language: &str, key: &str) -> String {
+    let (locale, source) = if language == "en" {
+        (langid!("en"), include_str!("recovery_key_en.ftl"))
+    } else {
+        (langid!("pl"), include_str!("recovery_key_pl.ftl"))
+    };
+    let Ok(resource) = FluentResource::try_new(source.to_owned()) else {
+        return String::new();
+    };
+    let mut bundle = FluentBundle::new(vec![locale]);
+    if bundle.add_resource(resource).is_err() {
+        return String::new();
+    }
+    let Some(pattern) = bundle.get_message(key).and_then(|m| m.value()) else {
+        return String::new();
+    };
+    bundle
+        .format_pattern(pattern, None, &mut vec![])
+        .into_owned()
 }
 fn page(
     context: &BrowserContext,

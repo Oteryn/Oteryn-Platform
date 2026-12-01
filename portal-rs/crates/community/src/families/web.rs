@@ -409,6 +409,15 @@ async fn owner_rows(
     en: bool,
 ) -> Result<Vec<(String, String)>, Refusal> {
     let authority = &s.config.source_authority;
+    // Ownership proof and snapshot read share one transaction and its row locks.
+    let mut tx = s.db.begin().await?;
+    sqlx::query("SET LOCAL statement_timeout = '2500ms'")
+        .execute(&mut *tx)
+        .await?;
+    // Take the Character Authority issuance fence before scanning transfer receipts.
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(22005160000)")
+        .execute(&mut *tx)
+        .await?;
     // Only the actor's own projected characters are candidates: another account's
     // character is indistinguishable from a missing one.
     let characters: Vec<Uuid> = sqlx::query_scalar(
@@ -416,16 +425,11 @@ async fn owner_rows(
     )
     .bind(actor)
     .bind(name)
-    .fetch_all(&s.db)
+    .fetch_all(&mut *tx)
     .await?;
     let [character] = characters.as_slice() else {
         return Err(Refusal::NotFound);
     };
-    // Ownership proof and snapshot read share one transaction and its row locks.
-    let mut tx = s.db.begin().await?;
-    sqlx::query("SET LOCAL statement_timeout = '2500ms'")
-        .execute(&mut *tx)
-        .await?;
     let cut = match ownership(&mut tx, actor, *character).await {
         Ok(Ownership::Owner(cut)) => cut,
         Ok(Ownership::Former | Ownership::Stranger) => return Err(Refusal::Forbidden),

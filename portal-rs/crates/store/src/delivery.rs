@@ -12,6 +12,28 @@ pub mod http;
 mod wire;
 use wire::*;
 
+#[derive(Clone, Copy)]
+enum Profile<'a> {
+    V1,
+    // The request names the original scope, matched against each order below.
+    V2 { world: Uuid, catalog: &'a str },
+}
+impl<'a> Profile<'a> {
+    fn version(self) -> u64 {
+        match self {
+            Self::V1 => 1,
+            Self::V2 { .. } => 2,
+        }
+    }
+
+    fn scope(self) -> (Option<Uuid>, Option<&'a str>) {
+        match self {
+            Self::V1 => (None, None),
+            Self::V2 { world, catalog } => (Some(world), Some(catalog)),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Delivery {
     pool: PgPool,
@@ -36,10 +58,20 @@ impl Delivery {
             Err(Error::Unavailable)
         }
     }
-    fn request(&self, raw: &[u8], max: usize, operation: &str) -> Result<Value, Error> {
+    fn request(
+        &self,
+        raw: &[u8],
+        max: usize,
+        operation: &str,
+        profile: Profile<'_>,
+    ) -> Result<Value, Error> {
         self.check()?;
         let v = decode(raw, max)?;
-        head(&v, operation)?;
+        head(
+            &v,
+            &format!("{operation}V{}", profile.version()),
+            profile.version(),
+        )?;
         use subtle::ConstantTimeEq;
         if !bool::from(
             get(&v, "source_authority")?
@@ -70,21 +102,28 @@ impl Delivery {
         Ok(tx)
     }
     pub async fn pending(&self, raw: &[u8]) -> Result<Vec<u8>, Error> {
-        self.page(raw, false).await
+        self.page(raw, false, Profile::V1).await
     }
     pub async fn reconcile(&self, raw: &[u8]) -> Result<Vec<u8>, Error> {
-        self.page(raw, true).await
+        self.page(raw, true, Profile::V1).await
     }
-    async fn page(&self, raw: &[u8], reconcile: bool) -> Result<Vec<u8>, Error> {
+    async fn page(
+        &self,
+        raw: &[u8],
+        reconcile: bool,
+        profile: Profile<'_>,
+    ) -> Result<Vec<u8>, Error> {
         let v = self.request(
             raw,
             512,
             if reconcile {
-                "ListStoreOperationStatesV1"
+                "ListStoreOperationStates"
             } else {
-                "ListPendingStoreOperationsV1"
+                "ListPendingStoreOperations"
             },
+            profile,
         )?;
+        let (world, catalog) = profile.scope();
         let (revision, id, limit) = page(&v)?;
         let mut entries = Vec::new();
         let mut tx = self.begin().await?;
@@ -94,8 +133,15 @@ impl Delivery {
             .execute(&mut *tx)
             .await?;
         if let Ok(revision) = i64::try_from(revision) {
-            let rows = sqlx::query("SELECT o.operation_kind,o.operation_id,o.source_revision,o.state,r.receipt_digest,r.recovery_generation::text AS recovery_generation FROM store_operations o LEFT JOIN store_receipts r ON r.operation_id=o.operation_id AND r.issuer_authority=o.issuer_authority AND r.superseded_by_restore_event_id IS NULL WHERE o.issuer_authority='OTERYN_PLATFORM_STORE_AUTHORITY' AND (o.source_revision,o.operation_id)>($1,$2) AND ($4 OR r.receipt_id IS NULL) ORDER BY o.source_revision,o.operation_id LIMIT $3")
-                .bind(revision).bind(id).bind(limit).bind(reconcile).fetch_all(&mut *tx).await?;
+            let rows = sqlx::query("SELECT o.operation_kind,o.operation_id,o.source_revision,o.state,r.receipt_digest,r.recovery_generation::text AS recovery_generation FROM store_operations o LEFT JOIN store_receipts r ON r.operation_id=o.operation_id AND r.issuer_authority=o.issuer_authority AND r.superseded_by_restore_event_id IS NULL WHERE o.issuer_authority='OTERYN_PLATFORM_STORE_AUTHORITY'
+                AND o.wire_version=$5 AND ($6::uuid IS NULL OR EXISTS (
+                    SELECT FROM store_fulfilment_units u
+                    JOIN store_order_lines l USING(line_id) JOIN store_orders s USING(order_id)
+                    WHERE u.entitlement_id=o.entitlement_id AND s.world_id=$6 AND l.catalog_revision=$7
+                ))
+                AND (o.source_revision,o.operation_id)>($1,$2) AND ($4 OR r.receipt_id IS NULL)
+                ORDER BY o.source_revision,o.operation_id LIMIT $3")
+                .bind(revision).bind(id).bind(limit).bind(reconcile).bind(profile.version() as i16).bind(world).bind(catalog).fetch_all(&mut *tx).await?;
             for row in rows {
                 let state: String = row.try_get("state")?;
                 let digest: Option<String> = row.try_get("receipt_digest")?;
@@ -137,7 +183,7 @@ impl Delivery {
         }
         let bytes = encode(
             &object([
-                ("contract_version", number(1)),
+                ("contract_version", number(profile.version())),
                 (
                     if reconcile { "operations" } else { "pending" },
                     Value::Array(entries),
@@ -149,17 +195,30 @@ impl Delivery {
         Ok(bytes)
     }
     pub async fn read(&self, raw: &[u8]) -> Result<Vec<u8>, Error> {
-        let v = self.request(raw, 512, "ReadStoreOperationIntentV1")?;
+        self.read_profile(raw, Profile::V1).await
+    }
+    async fn read_profile(&self, raw: &[u8], profile: Profile<'_>) -> Result<Vec<u8>, Error> {
+        let v = self.request(raw, 512, "ReadStoreOperationIntent", profile)?;
         exact(
             &v,
             &[HEAD, "issuer_authority operation_kind operation_id"].join(" "),
         )?;
         let (kind, id) = key(&v)?;
-        sqlx::query_scalar("SELECT intent_bytes FROM store_operations WHERE issuer_authority=$1 AND operation_kind=$2 AND operation_id=$3")
-            .bind(ISSUER).bind(kind).bind(id).fetch_optional(&self.pool).await?.ok_or(Error::UnknownAccount)
+        let (world, catalog) = profile.scope();
+        sqlx::query_scalar("SELECT intent_bytes FROM store_operations o
+            WHERE issuer_authority=$1 AND operation_kind=$2 AND operation_id=$3
+              AND wire_version=$4 AND ($5::uuid IS NULL OR EXISTS (
+                  SELECT FROM store_fulfilment_units u
+                  JOIN store_order_lines l USING(line_id) JOIN store_orders s USING(order_id)
+                  WHERE u.entitlement_id=o.entitlement_id AND s.world_id=$5 AND l.catalog_revision=$6
+              ))")
+            .bind(ISSUER).bind(kind).bind(id).bind(profile.version() as i16).bind(world).bind(catalog).fetch_optional(&self.pool).await?.ok_or(Error::UnknownAccount)
     }
     pub async fn receipt(&self, raw: &[u8]) -> Result<Vec<u8>, Error> {
-        let v = self.request(raw, 1024, "PublishStoreDeliveryReceiptV1")?;
+        self.receipt_profile(raw, Profile::V1).await
+    }
+    async fn receipt_profile(&self, raw: &[u8], profile: Profile<'_>) -> Result<Vec<u8>, Error> {
+        let v = self.request(raw, 1024, "PublishStoreDeliveryReceipt", profile)?;
         receipt(&v)?;
         let (kind, id) = key(&v)?;
         let mut tx = self.begin().await?;
@@ -167,12 +226,20 @@ impl Delivery {
         sqlx::query("SELECT pg_advisory_xact_lock(29,1)")
             .execute(&mut *tx)
             .await?;
-        let op = sqlx::query("SELECT intent_bytes,entitlement_id,state FROM store_operations WHERE issuer_authority=$1 AND operation_kind=$2 AND operation_id=$3 FOR UPDATE")
-            .bind(ISSUER).bind(kind).bind(id).fetch_optional(&mut *tx).await?.ok_or_else(|| { tracing::warn!("products_entitlements.store_receipt_without_intent"); Error::UnknownAccount })?;
+        let (world, catalog) = profile.scope();
+        let op = sqlx::query("SELECT intent_bytes,entitlement_id,state FROM store_operations o
+            WHERE issuer_authority=$1 AND operation_kind=$2 AND operation_id=$3
+              AND wire_version=$4 AND ($5::uuid IS NULL OR EXISTS (
+                  SELECT FROM store_fulfilment_units u
+                  JOIN store_order_lines l USING(line_id) JOIN store_orders s USING(order_id)
+                  WHERE u.entitlement_id=o.entitlement_id AND s.world_id=$5 AND l.catalog_revision=$6
+              ))
+            FOR UPDATE")
+            .bind(ISSUER).bind(kind).bind(id).bind(profile.version() as i16).bind(world).bind(catalog).fetch_optional(&mut *tx).await?.ok_or_else(|| { tracing::warn!("products_entitlements.store_receipt_without_intent"); Error::UnknownAccount })?;
         if let Some(current) = sqlx::query_scalar::<_,Vec<u8>>("SELECT receipt_bytes FROM store_receipts WHERE issuer_authority=$1 AND operation_id=$2 AND superseded_by_restore_event_id IS NULL").bind(ISSUER).bind(id).fetch_optional(&mut *tx).await? {
             if current != raw { tracing::warn!("products_entitlements.store_receipt_conflict"); return Err(Error::Conflict); }
             tx.commit().await?;
-            return Ok(ACCEPTED.to_vec());
+            return accepted(profile);
         }
         let state: String = op.try_get("state")?;
         if !matches!(state.as_str(), "PENDING" | "REOPENED") {
@@ -215,12 +282,12 @@ impl Delivery {
             && get(&v, "outcome")? == "COMMITTED"
             && get(&intent, "unit_kind")? == "ITEM"
         {
-            claim(&mut tx, &intent, id, unit).await?;
+            claim(&mut tx, &intent, id, unit, profile.version()).await?;
         }
         refresh_unit(&mut tx, unit).await?;
         sqlx::query("UPDATE store_reconcile_state SET resolved_receipt_id=$2,updated_at=clock_timestamp() WHERE operation_id=$1 AND resolved_receipt_id IS NULL").bind(id).bind(receipt_id).execute(&mut *tx).await?;
         tx.commit().await?;
-        Ok(ACCEPTED.to_vec())
+        accepted(profile)
     }
     /// Called by the restore-notice owner inside its notice transaction, before
     /// locking any intent. The caller must validate and persist the notice and
@@ -365,6 +432,7 @@ async fn claim(
     intent: &Value,
     delivery: Uuid,
     unit: Uuid,
+    version: u64,
 ) -> Result<(), Error> {
     // Re-deciding a restored DELIVER retains its original CLAIM identity.
     let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM store_operations WHERE entitlement_id=$1 AND operation_kind='CLAIM')").bind(unit).fetch_one(&mut **tx).await?;
@@ -378,7 +446,7 @@ async fn claim(
     .fetch_one(&mut **tx)
     .await?;
     let mut fields = vec![
-        ("contract_version", number(1)),
+        ("contract_version", number(version)),
         ("operation_kind", text("CLAIM")),
         ("issuer_authority", text(ISSUER)),
         ("source_revision", text(revision)),
@@ -406,9 +474,22 @@ async fn claim(
         ("audience", text("OTERYN_GAME_STORE")),
     ]);
     let bytes = encode(&object(fields), 4096)?;
-    sqlx::query("INSERT INTO store_operations(source_revision,operation_id,issuer_authority,operation_kind,entitlement_id,intent_bytes,binding_digest) VALUES($1,$2,$3,'CLAIM',$4,$5,$6)").bind(revision).bind(id).bind(ISSUER).bind(unit).bind(&bytes).bind(format!("{:x}",Sha256::digest(&bytes))).execute(&mut **tx).await?;
+    sqlx::query("INSERT INTO store_operations(source_revision,operation_id,issuer_authority,operation_kind,entitlement_id,intent_bytes,binding_digest,wire_version) VALUES($1,$2,$3,'CLAIM',$4,$5,$6,$7)").bind(revision).bind(id).bind(ISSUER).bind(unit).bind(&bytes).bind(format!("{:x}",Sha256::digest(&bytes))).bind(version as i16).execute(&mut **tx).await?;
     Ok(())
 }
+fn accepted(profile: Profile<'_>) -> Result<Vec<u8>, Error> {
+    match profile {
+        Profile::V1 => Ok(ACCEPTED.to_vec()),
+        Profile::V2 { .. } => encode(
+            &object([
+                ("contract_version", number(profile.version())),
+                ("result", text("accepted")),
+            ]),
+            64,
+        ),
+    }
+}
+
 #[cfg(test)]
 #[path = "delivery_tests.rs"]
 mod tests;

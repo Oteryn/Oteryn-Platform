@@ -2,9 +2,24 @@
 // Test launcher: presentation=true with synthetic authority/privacy; no fence or baseline.
 import {test,expect} from '../fixtures.mjs';
 import {register,login,submit,pool} from '../helpers.mjs';
-import * as OTPAuth from 'otpauth';
+import {enrollMfa} from '../staff-rbac-helpers.mjs';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
+
+test('anonymous analytics denial writes one correlated audit row',async({page})=>{
+ const response=await page.request.get('/admin/analytics/economy/data?filter=discard-me');
+ expect(response.status()).toBe(403);
+ const requestId=response.headers()['x-request-id'];
+ expect(requestId).toBeTruthy();
+ const db=pool();
+ try {
+  const {rows}=await db.query('SELECT actor,action,target,before,after FROM audit_log WHERE request_id=$1',[requestId]);
+  expect(rows).toEqual([{
+   actor:null,action:'admin.analytics.denied',target:'/admin/analytics/economy/data',
+   before:null,after:{result:'denied'},
+  }]);
+ } finally {await db.end();}
+});
 
 test('admin analytics pages fail closed without an accepted resync baseline',async({page},info)=>{
  const lang=info.project.metadata.locale;
@@ -15,12 +30,7 @@ test('admin analytics pages fail closed without an accepted resync baseline',asy
  } finally {await db.end();}
  await login(page,lang,staff);
  expect((await page.goto('/admin/analytics')).status()).toBe(403);
- await page.goto(`/${lang}/mfa`);
- await submit(page,'main form[action$="/mfa/enroll"]',{password:staff.password});
- const secret=await page.locator('main .op-prose').innerText();
- const totp=new OTPAuth.TOTP({secret,algorithm:'SHA1',digits:6,period:30});
- await submit(page,'main form[action$="/mfa/confirm"]',{password:staff.password,code:totp.generate()});
- const codes=await page.locator('textarea[readonly]').allTextContents();
+ const codes=await enrollMfa(page,lang,staff);
  await login(page,lang,staff);
  await submit(page,'main form[action$="/mfa/challenge"]',{code:codes[0]});
  for(const suffix of ['', '/creatures','/activity','/levels','/health','/economy']) {
@@ -75,4 +85,14 @@ test('admin analytics pages fail closed without an accepted resync baseline',asy
  for(const text of ['48210377','4500','low-n (below five)','depot source coverage not yet delivered by Game','spent_in_game/coin','Platform wallet ledger'])await expect(page.locator('main')).toContainText(text);
  await expect(page.locator('main a[href*="/characters/"]')).toHaveCount(0);
  expect((await page.request.get('/admin/analytics/export')).status()).toBe(404);
+ const roles=pool();
+ try {
+  const {rowCount}=await roles.query("UPDATE account_roles SET role_id=(SELECT id FROM roles WHERE key='game_viewer') WHERE account_id=(SELECT id FROM accounts WHERE email=$1) AND role_id=(SELECT id FROM roles WHERE key='platform_admin')",[staff.email]);
+  expect(rowCount).toBe(1);
+ } finally {await roles.end();}
+ for(const suffix of ['', '/data']) {
+  const denied=await page.request.get(`/admin/analytics/economy${suffix}?world=${fixture.world_id}&start=${fixture.bucket_start}&end=${fixture.bucket_end}`);
+  expect(denied.status()).toBe(403);
+  expect(await denied.text()).toBe('');
+ }
 });

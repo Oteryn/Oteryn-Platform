@@ -16,7 +16,7 @@ on:
         type: string
         required: true
       spec:
-        description: Optional Playwright spec path (specs/<file>.spec.mjs); empty runs the suite
+        description: Optional Playwright spec path (specs/<file>.spec.mjs); empty runs pl-1440
         type: string
         required: false
         default: ''
@@ -57,24 +57,36 @@ jobs:
               -o ConnectTimeout=10 root@oteryn-deploy-host "$@"
           }
           # Exit codes of status/logs: 0 passed, 1 failed, 2 pending.
-          state() { set +e; host status > "$RUNNER_TEMP/status"; code=$?; set -e; }
+          state() {
+            code=0
+            host status "$@" > "$RUNNER_TEMP/status" || code=$?
+            if ((code > 2)); then
+              exit "$code"
+            fi
+          }
           deadline=$((SECONDS + 4 * 3600))
           while :; do
             state
             [ "$code" != 2 ] && break
+            grep -Fxq 'No staging deployment' "$RUNNER_TEMP/status" && break
             [ "$SECONDS" -lt "$deadline" ] || { echo 'Another staging deploy is still pending.' >&2; exit 1; }
             sleep 60
           done
-          host deploy "$SOURCE_SHA" ${SPEC:+"$SPEC"}
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            host deploy "$SOURCE_SHA" --deploy-only
+          else
+            host deploy "$SOURCE_SHA" "${SPEC:---full-suite}"
+          fi
           while :; do
-            sleep 60
-            state
-            if grep -q "\"sha\": \"$SOURCE_SHA\"" "$RUNNER_TEMP/status" && [ "$code" != 2 ]; then
+            state "$SOURCE_SHA"
+            if [ "$code" != 2 ]; then
               break
             fi
             [ "$SECONDS" -lt "$deadline" ] || { echo 'Staging deploy did not finish in time.' >&2; exit 1; }
+            sleep 60
           done
           cat "$RUNNER_TEMP/status"
-          set +e; host logs; logs_code=$?; set -e
-          grep -q "\"sha\": \"$SOURCE_SHA\"" "$RUNNER_TEMP/status"
+          logs_code=0
+          host logs "$SOURCE_SHA" || logs_code=$?
+          test "$logs_code" = "$code"
           exit "$code"

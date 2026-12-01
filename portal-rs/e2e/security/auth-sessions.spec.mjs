@@ -1,5 +1,5 @@
 import { test, expect } from '../fixtures.mjs';
-import { csrfRejected, login, logout, password, seedPasswordRange, submit } from '../helpers.mjs';
+import { csrfRejected, login, logout, password, seedPasswordRange, submit, waitForLoginBudget } from '../helpers.mjs';
 import { query } from '../staff-rbac-helpers.mjs';
 import { cookie, expectSession, hash, otherBrowser, postForm, seedAccount } from './auth-fixtures.mjs';
 
@@ -14,6 +14,8 @@ test('login and sudo rotate sessions, and logout removes the active session', as
     await page.goto(`/${lang}/login`);
     const anonymous = await cookie(context);
     await expectSession(anonymous, null);
+    // Earlier tests share the per-source login limit.
+    await waitForLoginBudget();
     await submit(page, 'main form', { email: account.email, password: account.password });
     await expect(page).toHaveURL(new RegExp(`/${lang}/$`));
     const signedIn = await cookie(context);

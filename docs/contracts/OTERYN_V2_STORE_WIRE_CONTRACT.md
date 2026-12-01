@@ -2,7 +2,11 @@
 
 ## Status
 
-`PROPOSED — oteryn-v2-store-wire-v1 — NOT ACCEPTED — DEFAULT-OFF — STACKED ON THE PROPOSED STORE PURCHASE DELIVERY CONTRACT`
+`ACCEPTED FOR TESTING, PRE-PRODUCTION AND STAGING — oteryn-v2-store-wire-v1 — DEFAULT-OFF`
+
+Status: accepted for testing, pre-production and staging (owner 2026-11-28, "zgoda"); production acceptance requires a separate owner decision.
+
+Prior status (superseded 2026-11-28): `oteryn-v2-store-wire-v1 — NOT ACCEPTED — DEFAULT-OFF — STACKED ON THE PROPOSED STORE PURCHASE DELIVERY CONTRACT`
 
 - Task: **STORE-WIRE-1**. Governing issue: #1658.
 - Wire of `docs/contracts/OTERYN_V2_STORE_PURCHASE_DELIVERY_CONTRACT.md` (the *semantic contract*, STORE-DELIVERY-CONTRACT-1, PR #1625). This document fixes routes, members, types, bounds, result codes, encoding, digests, idempotency keys, paging and limits. It changes no rule of the semantic contract and decides nothing the owner has not decided (S-1..S-9, semantic contract §12).

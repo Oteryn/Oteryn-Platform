@@ -1,9 +1,9 @@
 //! Browser composition adapter; identity does not depend on the web crate.
 use axum::{
-    Extension, Json, Router,
-    extract::{ConnectInfo, Path, State},
-    http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
+    Extension, Form, Json, Router,
+    extract::{ConnectInfo, FromRequest, Path, Request, State},
+    http::{HeaderMap, StatusCode, Uri, header, uri::Authority},
+    response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use oteryn_identity::passkeys::{Completion, Error, Passkeys};
@@ -17,8 +17,37 @@ use sqlx::PgPool;
 use std::net::SocketAddr;
 use uuid::Uuid;
 
+fn enabled() -> bool {
+    std::env::var("OTERYN_ACCOUNT_PASSKEYS").as_deref() == Ok("true")
+}
+
+pub(crate) fn sign_in_available(uri: &Uri, headers: &HeaderMap) -> bool {
+    if !enabled() {
+        return false;
+    }
+    let Some(origin) = std::env::var("OTERYN_PUBLIC_ORIGIN")
+        .ok()
+        .and_then(|value| value.parse::<Uri>().ok())
+    else {
+        return false;
+    };
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let host = match (hosts.next(), hosts.next()) {
+        (None, _) => uri.authority().cloned(),
+        (Some(value), None) => value
+            .to_str()
+            .ok()
+            .and_then(|value| value.parse::<Authority>().ok()),
+        _ => None,
+    };
+    host.zip(origin.authority()).is_some_and(|(host, public)| {
+        host.host().eq_ignore_ascii_case(public.host())
+            && host.port_u16().unwrap_or(443) == public.port_u16().unwrap_or(443)
+    })
+}
+
 pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
-    if !std::env::var("OTERYN_ACCOUNT_PASSKEYS").is_ok_and(|v| v == "true") {
+    if !enabled() {
         return Ok(Router::new());
     }
     let origin = std::env::var("OTERYN_PUBLIC_ORIGIN")?;
@@ -81,6 +110,10 @@ struct Page {
     ids: Vec<Uuid>,
 }
 impl Page {
+    fn overview_enabled(&self) -> bool {
+        oteryn_identity::navigation::overview_enabled()
+    }
+
     fn text(&self, key: &str) -> String {
         if !key.starts_with("passkeys-") {
             return if self.lang == "en" {
@@ -119,15 +152,18 @@ async fn page(
     Path(lang): Path<String>,
     Extension(session): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
-    let lang = language(&lang)?.code();
+    let lang = language(&lang)?;
     let account = session.account_id().await;
     let ids = if let Some(id) = account {
-        service.list(id).await.map_err(|_| StatusCode::FORBIDDEN)?
+        service.list(id).await.map_err(|error| match error {
+            Error::Refused => StatusCode::FORBIDDEN,
+            Error::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+        })?
     } else {
         Vec::new()
     };
     let page = Page {
-        lang,
+        lang: lang.code(),
         csrf: session
             .csrf_token()
             .await
@@ -152,30 +188,30 @@ async fn charge(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: &HeaderMap,
     lang: Language,
-) -> Result<(), Response> {
+) -> Result<(), Box<Response>> {
     let Some(Extension(ConnectInfo(peer))) = peer else {
-        return Err(Denial::Unavailable.response(lang, true));
+        return Err(Box::new(Denial::Unavailable.response(lang, true)));
     };
     let ip = limiter
         .trusted_proxies
         .client_ip(peer, headers)
-        .map_err(|e| e.response(lang, true))?;
+        .map_err(|e| Box::new(e.response(lang, true)))?;
     let mut keys = Keys::source(ip);
     limiter
         .check(NamedPolicy::IdentityLoginSource, &[keys.clone()])
         .await
-        .map_err(|e| e.response(lang, true))?;
+        .map_err(|e| Box::new(e.response(lang, true)))?;
     if let Some(account) = session.account_id().await {
         keys.account = Some(account.to_string());
         limiter
             .check(NamedPolicy::IdentitySecurityMutation, &[keys])
             .await
-            .map_err(|e| e.response(lang, true))?;
+            .map_err(|e| Box::new(e.response(lang, true)))?;
     }
     service
         .audit(session.account_id().await, "passkey.attempt")
         .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
+        .map_err(|_| Box::new(StatusCode::SERVICE_UNAVAILABLE.into_response()))?;
     Ok(())
 }
 async fn refused(
@@ -241,7 +277,7 @@ macro_rules! endpoint {
             };
             if let Err(response) = charge(&service, &limiter, &session, peer, &headers, lang).await
             {
-                return response;
+                return *response;
             }
             let result = async {
                 let Json(input) = payload.map_err(|_| Error::Refused)?;
@@ -273,12 +309,13 @@ async fn end_register(
     session: &BrowserSession,
     binding: &str,
     input: Completion,
-    _: &std::collections::HashMap<String, String>,
+    path: &std::collections::HashMap<String, String>,
 ) -> Result<serde_json::Value, Error> {
     let account = session.account_id().await.ok_or(Error::Refused)?;
     service.finish_registration(binding, account, input).await?;
     session::rotate(session, PrivilegeChange::Logout).await?;
-    Ok(serde_json::json!({"ok":true}))
+    let lang = path.get("lang").ok_or(Error::Refused)?;
+    Ok(serde_json::json!({"ok":true, "location":format!("/{lang}/login")}))
 }
 async fn begin_authenticate(
     service: &Passkeys,
@@ -302,7 +339,13 @@ async fn end_authenticate(
     if session.account_id().await.is_some() {
         return Err(Error::Refused);
     }
-    let proof = service.finish_authorized(binding, input).await?;
+    let proof = match service.finish_authorized(binding, input).await {
+        Err(Error::Refused) => {
+            crate::login_http::record_failure(&service.pool).await;
+            return Err(Error::Refused);
+        }
+        result => result?,
+    };
     let account = proof.account;
     session
         .set(crate::mfa_http::PENDING, &String::new())
@@ -328,27 +371,64 @@ async fn end_authenticate(
     }
     Ok(result)
 }
-async fn delete_key(
-    service: &Passkeys,
-    session: &BrowserSession,
-    binding: &str,
-    input: Password,
-    path: &std::collections::HashMap<String, String>,
-) -> Result<serde_json::Value, Error> {
-    let id = path
-        .get("id")
-        .and_then(|id| Uuid::parse_str(id).ok())
-        .ok_or(Error::Refused)?;
-    let account = confirm(service, session, input).await?;
-    service.remove_authorized(binding, account, id).await?;
-    session::rotate(session, PrivilegeChange::Logout).await?;
-    Ok(serde_json::json!({"ok":true}))
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemovalForm {
+    _csrf: String,
+    password: String,
+}
+
+async fn remove(
+    State(service): State<Passkeys>,
+    Path((lang, id)): Path<(String, String)>,
+    Extension(session): Extension<BrowserSession>,
+    Extension(limiter): Extension<RateLimiter>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    request: Request,
+) -> Response {
+    let Ok(lang) = language(&lang) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if let Err(response) = charge(&service, &limiter, &session, peer, request.headers(), lang).await
+    {
+        return *response;
+    }
+    let browser_form = request
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(';').next() == Some("application/x-www-form-urlencoded"));
+    let result = async {
+        let id = Uuid::parse_str(&id).map_err(|_| Error::Refused)?;
+        let input = if browser_form {
+            let Form(input) = Form::<RemovalForm>::from_request(request, &())
+                .await
+                .map_err(|_| Error::Refused)?;
+            Password {
+                password: input.password,
+            }
+        } else {
+            let Json(input) = Json::<Password>::from_request(request, &())
+                .await
+                .map_err(|_| Error::Refused)?;
+            input
+        };
+        let binding = session.csrf_token().await?;
+        let account = confirm(&service, &session, input).await?;
+        service.remove_authorized(&binding, account, id).await?;
+        session::rotate(&session, PrivilegeChange::Logout).await?;
+        Ok(serde_json::json!({"ok":true}))
+    }
+    .await;
+    if result.is_ok() && browser_form {
+        return Redirect::to(&format!("/{}/login", lang.code())).into_response();
+    }
+    refused(&service, &session, result).await
 }
 endpoint!(register_start, begin_register, Password);
 endpoint!(register_finish, end_register, Completion);
 endpoint!(authenticate_start, begin_authenticate, Empty);
 endpoint!(authenticate_finish, end_authenticate, Completion);
-endpoint!(remove, delete_key, Password);
 
 async fn headers(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let mut response = next.run(request).await;

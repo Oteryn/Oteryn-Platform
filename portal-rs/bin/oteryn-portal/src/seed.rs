@@ -3,8 +3,8 @@
 //!
 //! Each command is an idempotent ensure: running it again with the same input
 //! changes nothing and prints the same single JSON object on stdout. Different
-//! input for an existing key is a conflict, never a silent rewrite. The role
-//! refuses unless `OTERYN_ENV=testing`, and it never seeds through the browser.
+//! input for an existing key is a conflict. Commands run in testing, and the
+//! admission custody commands also run in preprod.
 //!
 //! | entity | table | output |
 //! |---|---|---|
@@ -17,6 +17,8 @@
 //! | `channel` | `game_channels` (no route, login disabled) | the channel's current record |
 //! | `route` | `game_channels` route record (gateway contract §7.3, mode 34a) | `worldId`, `channelId`, `host`, `port`, `tlsServerName`, `version`, `routeRevision`, `nativeLoginEnabled` |
 //! | `signing-custody` | encrypted key custody files + `native_game_signing_trust_*` + retained witness | `issuer`, `profile`, `purpose`, `keyId`, `publicKey`, the file paths and the issuer's `env` |
+//! | `signing-key` | existing admission custody and its witnessed trust registry | `issuer`, `profile`, `purpose`, `keyId`, `publicKey`, `state` |
+//! | `store-catalog`, `coin-credit`, `loyalty` | store catalogue, wallet ledger, Premium ledger (see `seed_commerce.rs`) | the stored record |
 //!
 //! `account-mfa` needs the portal's `OTERYN_MFA_KEY`. The secret exists only at
 //! enrolment, so a second run for an enrolled account is a conflict.
@@ -30,6 +32,18 @@
 //! Ed25519 key and its §9.2 trust publication. It also runs with
 //! `OTERYN_ENV=preprod`, where issuance is permitted; a rerun reuses the key and
 //! never rotates it. Private and wrapping key bytes are never printed.
+//!
+//! `seed signing-key '{"action":"stage","directory":"/issuer/custody","keyId":"new-kid"}'`
+//! uses the same directory, purpose and witness as `signing-custody`. Set
+//! `PORTAL_NATIVE_ADMISSION_GRANTS_ENABLED=true` for the command in testing or preprod.
+//! Run each operation as the custody owner while the issuer is stopped so it
+//! can acquire the custody lock. Restart the issuer between steps to continue
+//! serving. Stage publishes Next. Activate refuses until the publication overlap
+//! elapses. Retire takes the old key id once the last grant expiry plus ten
+//! seconds has passed. Revoke immediately removes the target key from public
+//! trust. Retry an interrupted command with the same action and id. A retained
+//! witness ahead of the registry requires owner reconciliation.
+//!
 //! `native-evidence` answers `not_applicable`: portal-rs observes evidence live
 //! and its first observation bootstraps the retained witness, so no reconcile
 //! step exists.
@@ -105,6 +119,8 @@ pub struct Settings {
     pub key_purpose: Option<String>,
     /// The portal's MFA cipher (`OTERYN_MFA_KEY`); its Debug output is redacted.
     pub mfa: Option<Mfa>,
+    /// `OTERYN_ENV=testing`, read by the store; the commerce seeds refuse without it.
+    pub testing_seed: Option<oteryn_store::premium::repository::TestingSeed>,
 }
 
 /// Entry point for `oteryn-portal seed`; prints exactly one JSON object.
@@ -126,24 +142,52 @@ async fn run(args: &[String]) -> Result<Value, SeedError> {
     run_in(std::env::var("OTERYN_ENV").ok().as_deref(), args).await
 }
 
-/// Every seed action, `account-mfa` included, refuses unless `OTERYN_ENV=testing`;
-/// `signing-custody` also runs in `preprod`, the other environment that issues grants.
-async fn run_in(environment: Option<&str>, args: &[String]) -> Result<Value, SeedError> {
-    if args.first().map(String::as_str) == Some("signing-custody") {
-        if !matches!(environment, Some("testing" | "preprod")) {
-            return Err(SeedError::Unavailable(
-                "signing-custody runs only with OTERYN_ENV=testing or preprod",
-            ));
-        }
-    } else if environment != Some("testing") {
-        return Err(SeedError::Unavailable(
+fn check_seed_environment(
+    environment: Option<&str>,
+    entity: Option<&str>,
+    lifecycle_flag: Option<&str>,
+) -> Result<(), SeedError> {
+    let issues_grants = matches!(environment, Some("testing" | "preprod"));
+    match entity {
+        Some("signing-custody") if !issues_grants => Err(SeedError::Unavailable(
+            "signing-custody runs only with OTERYN_ENV=testing or preprod",
+        )),
+        Some("signing-key") if !issues_grants => Err(SeedError::Unavailable(
+            "signing-key runs only with OTERYN_ENV=testing or preprod",
+        )),
+        Some("signing-key") if lifecycle_flag != Some("true") => Err(SeedError::Unavailable(
+            "signing-key requires PORTAL_NATIVE_ADMISSION_GRANTS_ENABLED=true",
+        )),
+        Some("signing-custody" | "signing-key") => Ok(()),
+        _ if environment != Some("testing") => Err(SeedError::Unavailable(
             "seed runs only with OTERYN_ENV=testing",
-        ));
+        )),
+        _ => Ok(()),
     }
+}
+
+async fn run_in(environment: Option<&str>, args: &[String]) -> Result<Value, SeedError> {
+    check_seed_environment(
+        environment,
+        args.first().map(String::as_str),
+        std::env::var(admission::GRANTS_ENABLED).ok().as_deref(),
+    )?;
     let entity = args
         .first()
         .ok_or_else(|| bad("usage: oteryn-portal seed <entity> '<json object>'"))?;
-    let input: Value = match args.get(1) {
+    let input: Value = match args.get(1).map(String::as_str) {
+        Some("-") => {
+            use std::io::Read;
+            let mut input = Vec::new();
+            std::io::stdin()
+                .take(65_537)
+                .read_to_end(&mut input)
+                .map_err(|_| bad("could not read seed input"))?;
+            if input.len() > 65_536 {
+                return Err(bad("seed input is too large"));
+            }
+            serde_json::from_slice(&input).map_err(|_| bad("arguments are not JSON"))?
+        }
         Some(raw) => serde_json::from_str(raw).map_err(|_| bad("arguments are not JSON"))?,
         None => json!({}),
     };
@@ -158,6 +202,7 @@ async fn run_in(environment: Option<&str>, args: &[String]) -> Result<Value, See
         witness_directory: std::env::var_os(WITNESS_DIRECTORY).map(PathBuf::from),
         key_purpose: std::env::var(admission::KEY_PURPOSE).ok(),
         mfa: Mfa::configured(pool.clone()).ok(),
+        testing_seed: oteryn_store::premium::repository::TestingSeed::from_env(),
     };
     let result = execute(&pool, &settings, entity, &input).await;
     pool.close().await;
@@ -178,10 +223,14 @@ pub async fn execute(
         "oauth-native-client" => oauth_native_client(pool, &args).await,
         "signing-trust" => signing_trust(pool, settings, &args).await,
         "signing-custody" => signing_custody(pool, settings, &args).await,
+        "signing-key" => signing_key(pool, settings, &args).await,
         "bootstrap-intent" => bootstrap_intent(pool, &args).await,
         "account-mfa" => account_mfa(settings, &args).await,
         "channel" => channel(pool, &args).await,
         "route" => route(pool, &args).await,
+        "store-catalog" => commerce::store_catalog(pool, settings, &args).await,
+        "coin-credit" => commerce::coin_credit(pool, settings, &args).await,
+        "loyalty" => commerce::loyalty(pool, settings, &args).await,
         "native-evidence" => Err(SeedError::NotApplicable(
             "evidence is observed live; the first observation bootstraps the retained witness",
         )),
@@ -243,11 +292,19 @@ pub(crate) fn bounded(key: &str, value: &str, max: usize) -> Result<(), SeedErro
 }
 
 async fn account(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
-    args.only(&["email", "password", "accountId", "locale"])?;
+    args.only(&[
+        "email",
+        "password",
+        "accountId",
+        "locale",
+        "verified",
+        "role",
+    ])?;
     let email = args.required("email")?.to_ascii_lowercase();
     let local = email
         .strip_suffix("@example.invalid")
-        .ok_or_else(|| bad("email must end with @example.invalid"))?;
+        .or_else(|| email.strip_suffix("@staging.invalid"))
+        .ok_or_else(|| bad("email must end with @example.invalid or @staging.invalid"))?;
     if local.is_empty()
         || email.len() > 254
         || !local
@@ -264,19 +321,40 @@ async fn account(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
     if !matches!(locale, "en" | "pl") {
         return Err(bad("locale must be en or pl"));
     }
+    let verified = match args.0.get("verified") {
+        None => true,
+        Some(Value::Bool(value)) => *value,
+        _ => return Err(bad("verified must be a boolean")),
+    };
+    let role = args.text("role")?;
+    if role.is_some() && (!email.ends_with("@staging.invalid") || !verified) {
+        return Err(bad("roles require a verified @staging.invalid account"));
+    }
     let requested = args.uuid("accountId", true)?;
+    if requested == Some(commerce::SEED_ACTOR) {
+        return Err(bad("accountId is reserved for the commerce seed actor"));
+    }
     let mut tx = pool.begin().await?;
     let existing =
-        sqlx::query("SELECT id, password_hash FROM accounts WHERE lower(email)=$1 FOR UPDATE")
+        sqlx::query("SELECT id, password_hash, email_verified_at IS NOT NULL AS verified FROM accounts WHERE lower(email)=$1 FOR UPDATE")
             .bind(&email)
             .fetch_optional(&mut *tx)
             .await?;
+    let already_exists = existing.is_some();
     let id: Uuid = if let Some(row) = existing {
         let id: Uuid = row.try_get("id")?;
+        if id == commerce::SEED_ACTOR {
+            return Err(SeedError::Conflict(
+                "email belongs to the commerce seed actor id".into(),
+            ));
+        }
         if requested.is_some_and(|wanted| wanted != id) {
             return Err(SeedError::Conflict(
                 "email belongs to another accountId".into(),
             ));
+        }
+        if args.0.contains_key("verified") && row.try_get::<bool, _>("verified")? != verified {
+            return Err(SeedError::Conflict("account verification differs".into()));
         }
         let hash: String = row.try_get("password_hash")?;
         if !oteryn_identity::password::verify(password, &hash) {
@@ -289,11 +367,12 @@ async fn account(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
         let id = requested.unwrap_or_else(Uuid::now_v7);
         let hash = oteryn_identity::password::hash(password)
             .map_err(|_| SeedError::Unavailable("password hashing"))?;
-        let inserted = sqlx::query("INSERT INTO accounts (id, email, email_verified_at, password_hash, status, locale, native_security_generation) VALUES ($1, $2, now(), $3, 'active', $4, 1) ON CONFLICT (id) DO NOTHING")
+        let inserted = sqlx::query("INSERT INTO accounts (id, email, email_verified_at, password_hash, status, locale, native_security_generation) VALUES ($1, $2, CASE WHEN $5 THEN now() END, $3, 'active', $4, 1) ON CONFLICT (id) DO NOTHING")
             .bind(id)
             .bind(&email)
             .bind(hash)
             .bind(locale)
+            .bind(verified)
             .execute(&mut *tx)
             .await?;
         if inserted.rows_affected() != 1 {
@@ -303,6 +382,31 @@ async fn account(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
         }
         id
     };
+    if let Some(role) = role {
+        let role_id: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key=$1 AND built_in")
+            .bind(role)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| bad("role must be built in"))?;
+        if already_exists {
+            let assigned: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM account_roles WHERE account_id=$1 AND role_id=$2)",
+            )
+            .bind(id)
+            .bind(role_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !assigned {
+                return Err(SeedError::Conflict("account role differs".into()));
+            }
+        } else {
+            sqlx::query("INSERT INTO account_roles(account_id, role_id) VALUES ($1, $2)")
+                .bind(id)
+                .bind(role_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
     let row = sqlx::query("SELECT status, native_security_generation FROM accounts WHERE id=$1")
         .bind(id)
         .fetch_one(&mut *tx)
@@ -365,11 +469,17 @@ pub(crate) async fn ensure_world(
     Ok(done.rows_affected() > 0)
 }
 
+pub(crate) fn route_world_id(args: &Args<'_>) -> Result<Uuid, SeedError> {
+    args.uuid("worldId", true)?
+        .ok_or_else(|| bad("worldId is required"))
+}
+
 /// A world seeded with `world` and a distinct UUIDv7 channel in it.
-async fn scope(tx: &mut sqlx::PgConnection, args: &Args<'_>) -> Result<(Uuid, Uuid), SeedError> {
-    let world = args
-        .uuid("worldId", true)?
-        .ok_or_else(|| bad("worldId is required"))?;
+async fn scope(
+    tx: &mut sqlx::PgConnection,
+    args: &Args<'_>,
+    world: Uuid,
+) -> Result<Uuid, SeedError> {
     let channel = args
         .uuid("channelId", true)?
         .ok_or_else(|| bad("channelId is required"))?;
@@ -390,7 +500,7 @@ async fn scope(tx: &mut sqlx::PgConnection, args: &Args<'_>) -> Result<(Uuid, Uu
     .bind(channel)
     .execute(&mut *tx)
     .await?;
-    Ok((world, channel))
+    Ok(channel)
 }
 
 /// The stored record of one channel, locked for the rest of the transaction.
@@ -426,7 +536,8 @@ fn tagged(entity: &str, mut record: Value) -> Value {
 async fn channel(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
     args.only(&["worldId", "channelId"])?;
     let mut tx = pool.begin().await?;
-    let (world, channel) = scope(&mut tx, args).await?;
+    let world = route_world_id(args)?;
+    let channel = scope(&mut tx, args, world).await?;
     let record = channel_record(&mut tx, world, channel).await?;
     tx.commit().await?;
     Ok(tagged("channel", record))
@@ -442,18 +553,24 @@ async fn route(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
         "version",
         "nativeLoginEnabled",
     ])?;
-    let mut tx = pool.begin().await?;
-    let (_, wanted) = ensure_route(&mut tx, args).await?;
+    let world = route_world_id(args)?;
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+    admission::lock_route_publication(&mut tx, world).await?;
+    let (_, wanted) = ensure_route(&mut tx, args, world).await?;
     tx.commit().await?;
     Ok(tagged("route", wanted))
 }
 
 /// Validate and store one route record inside the caller's transaction.
 /// Returns the previous record and the stored one; they are equal when the
-/// call changed nothing. The caller restricts the accepted keys.
+/// call changed nothing. The caller restricts the accepted keys and holds the
+/// World publication lock.
 pub(crate) async fn ensure_route(
     tx: &mut sqlx::PgConnection,
     args: &Args<'_>,
+    world: Uuid,
 ) -> Result<(Value, Value), SeedError> {
     let host = args.required("host")?;
     let tls = args.required("tlsServerName")?;
@@ -480,7 +597,7 @@ pub(crate) async fn ensure_route(
         Some(Value::Bool(value)) => *value,
         Some(_) => return Err(bad("nativeLoginEnabled must be a boolean")),
     };
-    let (world, channel) = scope(&mut *tx, args).await?;
+    let channel = scope(&mut *tx, args, world).await?;
     let revision = route_revision(version, world, channel, host, port, tls)
         .map_err(|_| SeedError::Unavailable("route revision"))?;
     let wanted = json!({
@@ -552,8 +669,9 @@ fn hex32(raw: &str) -> Result<[u8; 32], SeedError> {
         _ => Err(bad("publicKeyHex must be 64 hex digits")),
     };
     let mut out = [0u8; 32];
-    for (index, pair) in digits.chunks_exact(2).enumerate() {
-        out[index] = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+    let (pairs, _) = digits.as_chunks::<2>();
+    for (byte, &[high, low]) in out.iter_mut().zip(pairs) {
+        *byte = (nibble(high)? << 4) | nibble(low)?;
     }
     Ok(out)
 }
@@ -648,6 +766,118 @@ fn check_key_id(key_id: &str) -> Result<(), SeedError> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn custody_location(
+    settings: &Settings,
+    args: &Args<'_>,
+) -> Result<(PathBuf, PathBuf, keys::Settings), SeedError> {
+    let directory = PathBuf::from(args.required("directory")?);
+    if !directory.is_absolute() {
+        return Err(bad("directory must be an absolute path"));
+    }
+    let purpose = match (args.text("purpose")?, settings.key_purpose.as_deref()) {
+        (Some(given), Some(configured)) if given != configured => {
+            return Err(bad(
+                "purpose differs from GAME_AUTH_NATIVE_EVIDENCE_FRESH_KEY_PURPOSE",
+            ));
+        }
+        (Some(purpose), _) | (None, Some(purpose)) => purpose.to_owned(),
+        (None, None) => return Err(bad("purpose is required")),
+    };
+    let witness = match &settings.witness_directory {
+        Some(dir) if dir.is_absolute() => dir.clone(),
+        Some(_) => {
+            return Err(SeedError::Unavailable(
+                "GAME_AUTH_NATIVE_EVIDENCE_HIGH_WATER_DIRECTORY must be an absolute directory",
+            ));
+        }
+        None => directory.join("witness"),
+    };
+    let settings = keys::Settings {
+        enabled: true,
+        key_purpose: purpose,
+        clock_uncertainty_seconds: CUSTODY_CLOCK_UNCERTAINTY,
+    };
+    Ok((directory, witness, settings))
+}
+
+#[cfg(unix)]
+async fn signing_key(
+    pool: &PgPool,
+    settings: &Settings,
+    args: &Args<'_>,
+) -> Result<Value, SeedError> {
+    use keys::{AdmissionKeyAction, EncryptedFileStorage, Keyring};
+    args.only(&["action", "directory", "purpose", "keyId"])?;
+    let action = match args.required("action")? {
+        "stage" => AdmissionKeyAction::Stage,
+        "activate" => AdmissionKeyAction::Activate,
+        "retire" => AdmissionKeyAction::Retire,
+        "revoke" => AdmissionKeyAction::Revoke,
+        _ => return Err(bad("action must be stage, activate, retire or revoke")),
+    };
+    let kid = args.required("keyId")?;
+    check_key_id(kid)?;
+    let kid = kid.to_owned();
+    let (directory, witness, key_settings) = custody_location(settings, args)?;
+    let deadline = tokio::time::Instant::now() + ACTIVATION_DEADLINE;
+    let registry = PublicTrustRegistry::new(pool.clone(), key_settings.clone(), witness)
+        .map_err(trust_error)?
+        .with_deadline(deadline);
+    // Own the custody lock on a blocking worker for the whole operation,
+    // including durable file writes. SQL/witness waits share one deadline.
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let storage = EncryptedFileStorage::from_key_file(
+            directory.join(CUSTODY_FILE),
+            &directory.join(WRAPPING_KEY_FILE),
+        )
+        .map_err(custody_error)?;
+        let purpose = key_settings.key_purpose.clone();
+        let mut ring = Keyring::open(key_settings, storage).map_err(custody_error)?;
+        let (state, key) = runtime.block_on(activation_stage(
+            deadline,
+            "signing-key operation timeout",
+            async {
+                registry
+                    .update_admission_key(&mut ring, action, &kid)
+                    .await
+                    .map_err(|error| match error {
+                        keys::KeyError::TooEarly => SeedError::Conflict(
+                            "safe key overlap has not elapsed; retry this action later".into(),
+                        ),
+                        keys::KeyError::Untrusted => SeedError::Conflict(
+                            "custody trust is missing, mismatched, or too recent".into(),
+                        ),
+                        keys::KeyError::InvalidState => SeedError::Conflict(
+                            "signing-key custody or trust registry refused this state".into(),
+                        ),
+                        keys::KeyError::Unavailable(_) => {
+                            SeedError::Unavailable("signing-key custody or trust registry")
+                        }
+                        _ => custody_error(error),
+                    })
+            },
+        ))?;
+        Ok(json!({
+            "entity": "signing-key",
+            "issuer": keys::ISSUER,
+            "profile": keys::PROFILE,
+            "purpose": purpose,
+            "keyId": key.key_id,
+            "publicKey": key.public_key,
+            "state": state,
+        }))
+    })
+    .await
+    .map_err(|_| SeedError::Unavailable("signing-key worker"))?
+}
+
+#[cfg(not(unix))]
+async fn signing_key(_: &PgPool, _: &Settings, _: &Args<'_>) -> Result<Value, SeedError> {
+    Err(SeedError::Unavailable("signing custody needs a Unix host"))
+}
+
 /// Ensures T19c issuer custody in `directory` through the `keys` APIs: the
 /// wrapping key, the encrypted snapshot with one Active key, and that key's
 /// publication in the fresh-admission trust scope. An Active key is reused,
@@ -670,37 +900,16 @@ async fn signing_custody_with_budget(
     use keys::{EncryptedFileStorage, KeyState, Keyring, SigningTrust};
     use std::path::Path;
     args.only(&["directory", "purpose", "keyId"])?;
-    let directory = PathBuf::from(args.required("directory")?);
-    if !directory.is_absolute() {
-        return Err(bad("directory must be an absolute path"));
-    }
-    let purpose = match (args.text("purpose")?, settings.key_purpose.as_deref()) {
-        (Some(given), Some(configured)) if given != configured => {
-            return Err(bad(
-                "purpose differs from GAME_AUTH_NATIVE_EVIDENCE_FRESH_KEY_PURPOSE",
-            ));
-        }
-        (Some(purpose), _) | (None, Some(purpose)) => purpose.to_owned(),
-        (None, None) => return Err(bad("purpose is required")),
-    };
+    let (directory, witness, key_settings) = custody_location(settings, args)?;
+    let purpose = key_settings.key_purpose.clone();
     let requested = args.text("keyId")?;
     if let Some(key_id) = requested {
         check_key_id(key_id)?;
     }
     private_directory(&directory)?;
-    let witness = match &settings.witness_directory {
-        Some(dir) if dir.is_absolute() => dir.clone(),
-        Some(_) => {
-            return Err(SeedError::Unavailable(
-                "GAME_AUTH_NATIVE_EVIDENCE_HIGH_WATER_DIRECTORY must be an absolute directory",
-            ));
-        }
-        None => {
-            let dir = directory.join("witness");
-            private_directory(&dir)?;
-            dir
-        }
-    };
+    if settings.witness_directory.is_none() {
+        private_directory(&witness)?;
+    }
     let custody = directory.join(CUSTODY_FILE);
     let wrapping = directory.join(WRAPPING_KEY_FILE);
     let exists = |path: &Path| std::fs::symlink_metadata(path).is_ok();
@@ -712,11 +921,6 @@ async fn signing_custody_with_budget(
         }
         EncryptedFileStorage::create_key_file(&wrapping).map_err(custody_error)?;
     }
-    let key_settings = keys::Settings {
-        enabled: true,
-        key_purpose: purpose.clone(),
-        clock_uncertainty_seconds: CUSTODY_CLOCK_UNCERTAINTY,
-    };
     let deadline = tokio::time::Instant::now() + budget;
     let registry = PublicTrustRegistry::new(pool.clone(), key_settings.clone(), witness.clone())
         .map_err(trust_error)?
@@ -940,7 +1144,7 @@ async fn publish_recovery(
 /// service, so tests can log in with a second factor. Testing only (see `run_in`).
 async fn account_mfa(settings: &Settings, args: &Args<'_>) -> Result<Value, SeedError> {
     use totp_rs::{Algorithm, Secret, TOTP};
-    args.only(&["accountId", "password"])?;
+    args.only(&["accountId", "password", "totpSecret"])?;
     let id = args
         .uuid("accountId", true)?
         .ok_or_else(|| bad("accountId is required"))?;
@@ -954,26 +1158,52 @@ async fn account_mfa(settings: &Settings, args: &Args<'_>) -> Result<Value, Seed
             "MFA is already enrolled; its secret is shown only at enrolment".into(),
         ));
     }
-    let enrollment = mfa
-        .enroll(id, password)
-        .await?
-        .ok_or_else(|| bad("accountId is not an active verified account with this password"))?;
+    let supplied = args.text("totpSecret")?;
+    let enrollment = if let Some(encoded) = supplied {
+        let raw = Secret::Encoded(encoded.to_owned())
+            .to_bytes()
+            .ok()
+            .filter(|raw| {
+                raw.len() == 20 && Secret::Raw(raw.clone()).to_encoded().to_string() == encoded
+            })
+            .ok_or_else(|| bad("totpSecret must be canonical Base32 encoding of 20 bytes"))?;
+        let secret = raw
+            .try_into()
+            .map_err(|_| bad("invalid totpSecret length"))?;
+        mfa.enroll_with_secret(id, password, secret).await?
+    } else {
+        mfa.enroll(id, password).await?
+    }
+    .ok_or_else(|| bad("accountId is not an active verified account with this password"))?;
     let secret = Secret::Encoded(enrollment.secret.clone())
         .to_bytes()
         .map_err(|_| SeedError::Unavailable("TOTP secret"))?;
     let totp = TOTP::new(Algorithm::SHA1, 6, 1, 30, secret)
         .map_err(|_| SeedError::Unavailable("TOTP secret"))?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| SeedError::Unavailable("clock"))?
-        .as_secs();
-    // Confirm with the previous step so the current step's code still logs in.
-    let recovery_codes = mfa
+    let clock = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .map_err(|_| SeedError::Unavailable("clock"))
+    };
+    // Confirm the previous step so the current code can still log in. A step
+    // boundary while acquiring the database lock can make that code too old.
+    let now = clock()?;
+    let mut recovery_codes = mfa
         .confirm(id, password, &totp.generate(now.saturating_sub(30)))
-        .await?
-        .ok_or(SeedError::Unavailable(
-            "MFA confirmation was refused; retry",
-        ))?;
+        .await?;
+    let after = clock()?;
+    if recovery_codes.is_none() && after / 30 > now / 30 {
+        recovery_codes = mfa
+            .confirm(id, password, &totp.generate(after.saturating_sub(30)))
+            .await?;
+    }
+    let recovery_codes = recovery_codes.ok_or(SeedError::Unavailable(
+        "MFA confirmation was refused; retry",
+    ))?;
+    if supplied.is_some() {
+        return Ok(json!({"entity": "account-mfa", "accountId": id.to_string()}));
+    }
     Ok(json!({
         "entity": "account-mfa",
         "accountId": id.to_string(),
@@ -1056,6 +1286,9 @@ async fn bootstrap_intent(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedE
         "intentSha256": issued.intent_sha256,
     }))
 }
+
+#[path = "seed_commerce.rs"]
+mod commerce;
 
 #[cfg(test)]
 #[path = "seed_tests.rs"]

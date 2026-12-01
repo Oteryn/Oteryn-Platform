@@ -1,5 +1,5 @@
 use super::{page, service::*};
-use crate::commands::{Sex, Vocation};
+use crate::commands::{self, Sex, Vocation};
 use axum::{
     Extension, Form, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
@@ -9,7 +9,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
-use std::{future::Future, marker::PhantomData};
+use std::{future::Future, marker::PhantomData, sync::OnceLock};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
@@ -53,6 +53,22 @@ struct Web<S, F> {
     marker: PhantomData<S>,
 }
 
+static EXCHANGE_AUTHORITY: OnceLock<Option<String>> = OnceLock::new();
+
+impl Settings {
+    /// Publish the validated private command configuration once, at host startup.
+    pub fn configure_exchange(exchange: commands::Settings) {
+        EXCHANGE_AUTHORITY
+            .get_or_init(|| exchange.available().then_some(exchange.source_authority));
+    }
+
+    pub(crate) fn exchange_ready(&self) -> bool {
+        self.available()
+            && EXCHANGE_AUTHORITY.get().and_then(Option::as_deref)
+                == Some(self.commands.source_authority.as_str())
+    }
+}
+
 /// Uses exact true flags; missing configuration keeps both account and game features off.
 pub fn configured_router<S, F, Fut, A>(pool: PgPool, session: F) -> Router<A>
 where
@@ -61,18 +77,8 @@ where
     Fut: Future<Output = Result<BrowserContext, sqlx::Error>> + Send + 'static,
     A: Clone + Send + Sync + 'static,
 {
-    let flag = |key| std::env::var(key).is_ok_and(|v| v == "true");
-    let settings = Settings {
-        enabled: flag("OTERYN_CHARACTER_CREATE_WEB_ENABLED"),
-        commands: crate::commands::Settings {
-            enabled: flag("OTERYN_CHARACTER_COMMANDS_ENABLED"),
-            create_enabled: flag("OTERYN_CHARACTER_COMMAND_CREATE_ENABLED"),
-            source_authority: std::env::var("OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY")
-                .unwrap_or_default(),
-            ..Default::default()
-        },
-    };
-    if !settings.enabled || !settings.commands.enabled || !settings.commands.create_enabled {
+    let settings = Settings::configured();
+    if !settings.exchange_ready() {
         return Router::new();
     }
     router(pool, settings, session)
@@ -255,7 +261,11 @@ where
             let flash = Flash {
                 name: input.name.chars().take(255).collect(),
                 world: input.world.chars().take(36).collect(),
-                submission: input.submission.chars().take(36).collect(),
+                submission: if matches!(error, Error::SubmissionConflict) {
+                    String::new()
+                } else {
+                    input.submission.chars().take(36).collect()
+                },
                 error: error_key(&error).into(),
                 sex: input.sex.chars().take(16).collect(),
                 vocation: input.vocation.chars().take(16).collect(),
@@ -329,15 +339,18 @@ where
     let account = account(&ctx)?;
     let operation = canonical_uuid(&operation).map_err(|_| StatusCode::NOT_FOUND)?;
     Ok(match state.creation.status(account, operation).await {
-        Ok(outcome) => page::notice(
-            &lang,
-            StatusCode::OK,
-            match outcome {
-                Outcome::Pending => "pending",
-                Outcome::Created => "created",
-                Outcome::Rejected(key) => key,
-            },
-        ),
+        Ok(Outcome::Pending) => page::notice(&lang, StatusCode::OK, "pending"),
+        Ok(Outcome::Reconciling) => page::reconciling(&lang),
+        Ok(Outcome::Created(character)) => {
+            let roster = state.creation.current_roster(account).await;
+            page::created(
+                &lang,
+                character,
+                roster.as_deref(),
+                oteryn_identity::navigation::overview_enabled(),
+            )
+        }
+        Ok(Outcome::Rejected(key)) => page::notice(&lang, StatusCode::OK, key),
         Err(error) => failure(&lang, error),
     })
 }
@@ -351,7 +364,9 @@ fn canonical_uuid(raw: &str) -> Result<Uuid, Error> {
 fn error_key(error: &Error) -> &'static str {
     match error {
         Error::Invalid => "name-invalid",
+        Error::SubmissionConflict => "submission-conflict",
         Error::Reserved => "reserved",
+        Error::Duplicate => "name-unavailable",
         Error::Unavailable => "unavailable",
         Error::Denied => "denied",
         Error::NotFound => "missing",
@@ -360,7 +375,8 @@ fn error_key(error: &Error) -> &'static str {
 }
 fn failure(lang: &str, error: Error) -> Response {
     let status = match error {
-        Error::Invalid | Error::Reserved => StatusCode::UNPROCESSABLE_ENTITY,
+        Error::Invalid | Error::Reserved | Error::Duplicate => StatusCode::UNPROCESSABLE_ENTITY,
+        Error::SubmissionConflict => StatusCode::CONFLICT,
         Error::Denied => StatusCode::FORBIDDEN,
         Error::NotFound => StatusCode::NOT_FOUND,
         Error::Limited => StatusCode::TOO_MANY_REQUESTS,

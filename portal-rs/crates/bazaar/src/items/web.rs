@@ -39,6 +39,7 @@ fn text(lang: &str, key: &str) -> String {
 #[template(path = "bazaar/message.html", config = "../web/askama.toml")]
 struct Message<'a> {
     lang: &'a str,
+    title: String,
     message: String,
 }
 fn failure(error: Error, lang: &str) -> Response {
@@ -46,11 +47,13 @@ fn failure(error: Error, lang: &str) -> Response {
         Error::InvalidInput | Error::Overflow => (StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
         Error::NotFound => (StatusCode::NOT_FOUND, "missing"),
         Error::Denied | Error::InsufficientFunds => (StatusCode::FORBIDDEN, "denied"),
+        Error::CoinsPendingMaturity => (StatusCode::CONFLICT, "coins-pending-maturity"),
         Error::IdempotencyConflict | Error::IllegalTransition => (StatusCode::CONFLICT, "conflict"),
         _ => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
     };
     match (Message {
         lang,
+        title: text(lang, "title"),
         message: text(lang, key),
     })
     .render()

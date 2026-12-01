@@ -9,7 +9,7 @@ use crate::{
 };
 use serde::Deserialize;
 use sqlx::{PgPool, Postgres, Transaction};
-use std::future::Future;
+use std::{future::Future, num::NonZeroU16, pin::Pin};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +27,57 @@ impl Area {
         }
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum GameSanctionProfile {
+    Mute,
+    Jail,
+}
+
+impl GameSanctionProfile {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mute => "MUTE",
+            Self::Jail => "JAIL",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GameSanction {
+    pub profile: GameSanctionProfile,
+    pub target: Uuid,
+    pub character: Uuid,
+    #[serde(deserialize_with = "form_reason_code")]
+    pub reason_code: NonZeroU16,
+    pub public_reason: String,
+    pub moderator_notes: String,
+    #[serde(deserialize_with = "form_integer")]
+    pub effective_at: i64,
+    #[serde(deserialize_with = "form_integer")]
+    pub expires_at: i64,
+}
+
+impl GameSanction {
+    fn valid(&self) -> bool {
+        const MAX_EPOCH_SECONDS: i64 = 253_402_300_799;
+        let reason = self.public_reason.trim();
+        game_id(self.target)
+            && game_id(self.character)
+            && (1..=120).contains(&reason.len())
+            && !self.public_reason.chars().any(char::is_control)
+            && text(&self.moderator_notes, 8000, false)
+            && self.effective_at > 0
+            && self.expires_at > self.effective_at
+            && self.expires_at <= MAX_EPOCH_SECONDS
+    }
+}
+
+fn game_id(id: Uuid) -> bool {
+    id.get_version() == Some(uuid::Version::SortRand) && id.get_variant() == uuid::Variant::RFC4122
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
@@ -53,9 +104,25 @@ pub enum Command {
         moderator_notes: String,
         #[serde(deserialize_with = "form_integer")]
         effective_at: i64,
+        #[serde(deserialize_with = "form_optional_expiry")]
+        expires_at: Option<i64>,
+    },
+    CharacterSanction {
+        #[serde(default, deserialize_with = "form_bool")]
+        create: bool,
+        status: String,
+        target: Uuid,
+        character_id: Uuid,
+        profile: EnforcementProfile,
+        public_reason: String,
+        moderator_notes: String,
+        #[serde(deserialize_with = "form_integer")]
+        effective_at: i64,
         #[serde(deserialize_with = "form_integer")]
         expires_at: i64,
     },
+    ApproveSanction,
+    IssueGameSanction(GameSanction),
     Appeal {
         appeal_status: String,
         appeal_outcome: String,
@@ -79,7 +146,11 @@ impl Command {
         match self {
             Self::Reply { .. } | Self::TicketStatus { .. } => Area::Tickets,
             Self::Moderate { .. } => Area::Reports,
-            Self::Sanction { .. } | Self::Appeal { .. } => Area::Enforcement,
+            Self::Sanction { .. }
+            | Self::ApproveSanction
+            | Self::IssueGameSanction(_)
+            | Self::CharacterSanction { .. }
+            | Self::Appeal { .. } => Area::Enforcement,
         }
     }
     pub fn validate(&self) -> Result<(), Error> {
@@ -116,8 +187,31 @@ impl Command {
                     && text(public_reason, 4000, true)
                     && text(moderator_notes, 8000, false)
                     && *effective_at > 0
-                    && expires_at > effective_at
+                    && expires_at.is_none_or(|expiry| expiry > *effective_at)
             }
+            Self::CharacterSanction {
+                create,
+                status,
+                target,
+                character_id,
+                public_reason,
+                moderator_notes,
+                effective_at,
+                expires_at,
+                ..
+            } => {
+                matches!(status.as_str(), "active" | "expired" | "revoked")
+                    && (!*create || status == "active")
+                    && uuid_v7(*target)
+                    && uuid_v7(*character_id)
+                    && text(public_reason, 4000, true)
+                    && text(moderator_notes, 8000, false)
+                    && *effective_at > 0
+                    && expires_at > effective_at
+                    && time::OffsetDateTime::from_unix_timestamp(*expires_at).is_ok()
+            }
+            Self::ApproveSanction => true,
+            Self::IssueGameSanction(sanction) => sanction.valid(),
             Self::Appeal {
                 appeal_status,
                 appeal_outcome,
@@ -136,33 +230,49 @@ impl Command {
         let valid = match self {
             Self::Reply { .. } => matches!(current, "open" | "waiting_staff" | "waiting_user"),
             Self::TicketStatus { .. } => ticket_status(current),
-            Self::Moderate { status, .. } => match current {
-                "submitted" => matches!(
-                    status.as_str(),
-                    "submitted" | "reviewing" | "actioned" | "rejected"
-                ),
-                "reviewing" => matches!(status.as_str(), "reviewing" | "actioned" | "rejected"),
-                "actioned" | "rejected" => status == "closed",
-                _ => false,
-            },
-            Self::Sanction { create: true, .. } => current == "absent",
-            Self::Sanction { .. } => matches!(current, "active" | "expired" | "revoked"),
+            Self::Moderate { status, .. } => {
+                report_status_choices(current).contains(&status.as_str())
+            }
+            Self::Sanction { create: true, .. } | Self::CharacterSanction { create: true, .. } => {
+                current == "absent"
+            }
+            Self::Sanction { .. } | Self::CharacterSanction { .. } => {
+                matches!(current, "active" | "expired" | "revoked")
+            }
+            Self::ApproveSanction => current == "pending",
+            Self::IssueGameSanction(_) => current == "absent",
             Self::Appeal { .. } => matches!(current, "requested" | "reviewing"),
         };
         if valid { Ok(()) } else { Err(Error::Conflict) }
     }
-    fn audit_action(&self) -> &'static str {
-        match self {
+    fn audit_action(&self) -> Option<&'static str> {
+        Some(match self {
             Self::Reply { internal: true, .. } => "support.ticket_internal_note_added",
             Self::Reply { .. } => "support.ticket_replied",
             Self::TicketStatus { .. } => "support.ticket_status_changed",
             Self::Moderate { .. } => "support.report_status_changed",
-            Self::Sanction { create: true, .. } => "support.enforcement_created",
-            Self::Sanction { .. } => "support.enforcement_updated",
+            Self::Sanction { create: true, .. } | Self::CharacterSanction { create: true, .. } => {
+                "support.enforcement_created"
+            }
+            Self::Sanction { .. } | Self::CharacterSanction { .. } => "support.enforcement_updated",
+            Self::ApproveSanction => "support.enforcement_approved",
+            Self::IssueGameSanction(_) => return None,
             Self::Appeal { .. } => "support.enforcement_appeal_updated",
-        }
+        })
     }
 }
+fn report_status_choices(current: &str) -> &'static [&'static str] {
+    match current {
+        "submitted" => &["submitted", "reviewing", "actioned", "rejected"],
+        "reviewing" => &["reviewing", "actioned", "rejected"],
+        "actioned" | "rejected" => &["closed"],
+        _ => &[],
+    }
+}
+fn uuid_v7(id: Uuid) -> bool {
+    id.get_version_num() == 7 && id.get_variant() == uuid::Variant::RFC4122
+}
+
 fn text(value: &str, max: usize, required: bool) -> bool {
     (!required || !value.trim().is_empty()) && value.chars().count() <= max && !value.contains('\0')
 }
@@ -181,9 +291,66 @@ pub struct Record {
     pub version: i64,
     pub title: String,
     pub status: String,
+    pub appeal_status: Option<String>,
     pub messages: Vec<Message>,
     pub next_message: Option<Uuid>,
+    pub forum_post: Option<Uuid>,
+    pub enforcement: Option<EnforcementDetails>,
 }
+#[derive(Debug, Clone)]
+pub struct EnforcementDetails {
+    pub target: Uuid,
+    pub category: String,
+    pub effective_at: i64,
+    pub expires_at: Option<i64>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum EnforcementProfile {
+    Mute,
+    Jail,
+}
+impl EnforcementProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mute => "MUTE",
+            Self::Jail => "JAIL",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CharacterEnforcement {
+    pub character_id: Uuid,
+    pub profile: EnforcementProfile,
+    pub outcome: EnforcementOutcome,
+}
+
+#[derive(Debug, Clone)]
+pub enum EnforcementOutcome {
+    PlatformLocal,
+    Pending,
+    StoredResult(StoredEnforcementResult),
+}
+
+/// Evidence from the latest persisted, validated receipt for the current operation.
+#[derive(Debug, Clone)]
+pub struct StoredEnforcementResult {
+    pub receipt_revision: std::num::NonZeroU16,
+    pub result_digest: [u8; 32],
+    pub state: EnforcementResultState,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum EnforcementResultState {
+    AcceptedPending,
+    Applied,
+    Replaced,
+    Revoked,
+    Expired,
+    Rejected,
+}
+
 #[derive(Debug, Clone)]
 pub struct Message {
     pub id: Option<Uuid>,
@@ -191,8 +358,30 @@ pub struct Message {
     pub internal: bool,
 }
 
+/// Opt-in support producer for the accepted MUTE/JAIL profiles. Implementations
+/// derive capabilities from the enforcement settings. Issuance verifies current
+/// character ownership and stores the sanction, N009 revision, audit event and
+/// command in the caller's transaction. The request key deduplicates submissions.
+/// The producer assigns the sanction stream, revision, audit and operation IDs.
+pub trait GameSanctionIssuer: Send + Sync {
+    fn profiles(&self) -> &[GameSanctionProfile];
+
+    fn issue<'a>(
+        &'a self,
+        tx: &'a mut Transaction<'_, Postgres>,
+        context: CheckContext,
+        request_key: Uuid,
+        sanction: &'a GameSanction,
+    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
+}
+
 pub trait Backend: Clone + Send + Sync + 'static {
+    fn game_sanction_issuer(&self) -> Option<&dyn GameSanctionIssuer> {
+        None
+    }
+
     /// Acquire domain account locks before the RBAC fence and its actor SHARE lock.
+    /// For game issuance the ID is a submission key, and the command names the target.
     fn prepare(
         &self,
         _tx: &mut Transaction<'_, Postgres>,
@@ -214,8 +403,20 @@ pub trait Backend: Clone + Send + Sync + 'static {
         id: Uuid,
         after: Option<Uuid>,
     ) -> impl Future<Output = Result<Record, Error>> + Send;
+    /// Read character details and Game outcome for the same decision snapshot as
+    /// the record. Return character details for every typed decision, even when
+    /// it stayed Platform-local. Only use results stored for the current, digest-matched command.
+    fn load_enforcement(
+        &self,
+        id: Uuid,
+        after: Option<Uuid>,
+    ) -> impl Future<Output = Result<(Record, Option<CharacterEnforcement>), Error>> + Send {
+        async move { Ok((self.load(Area::Enforcement, id, after).await?, None)) }
+    }
+
     /// Creation requires an absent ID and an active authoritative target account.
-    /// Updates must never change the target account of an existing sanction.
+    /// Character sanctions also require authoritative character ownership. Updates
+    /// cannot change the account, character or profile. Mint Game identities server-side.
     /// Must reject stale versions; accepted appeals revoke the sanction atomically.
     /// Return redacted before/after metadata; never return message bodies in audit data.
     fn apply(
@@ -260,7 +461,13 @@ pub async fn execute<A: AccountStateReader, B: Backend>(
 ) -> Result<(), Error> {
     if id.is_nil()
         || version < 1
-        || (matches!(command, Command::Sanction { create: true, .. }) && version != 1)
+        || (matches!(
+            command,
+            Command::Sanction { create: true, .. }
+                | Command::CharacterSanction { create: true, .. }
+        ) && version != 1)
+        || (matches!(command, Command::CharacterSanction { .. }) && !uuid_v7(id))
+        || (matches!(command, Command::IssueGameSanction(_)) && (version != 1 || !game_id(id)))
     {
         return Err(Error::Invalid);
     }
@@ -274,6 +481,15 @@ pub async fn execute<A: AccountStateReader, B: Backend>(
             _ => Error::Denied,
         })?;
     }
+    let issuance = if let Command::IssueGameSanction(sanction) = command {
+        let issuer = backend
+            .game_sanction_issuer()
+            .filter(|issuer| issuer.profiles().contains(&sanction.profile))
+            .ok_or(Error::NotFound)?;
+        Some((issuer, sanction))
+    } else {
+        None
+    };
     let mut tx = pool.begin().await.map_err(|_| Error::Unavailable)?;
     // Preparation precedes the RBAC fence, but retains its bounded lock waits.
     crate::rbac::mutation_budget(&mut tx)
@@ -300,24 +516,29 @@ pub async fn execute<A: AccountStateReader, B: Backend>(
                 _ => Error::Denied,
             })?;
     }
-    let (before, after) = backend
-        .apply(&mut tx, context, id, version, command)
-        .await?;
-    audit::append(
-        &mut tx,
-        Entry {
-            context: AuditContext {
-                actor: Some(context.account),
-                request_id: Uuid::now_v7(),
+    if let Some((issuer, sanction)) = issuance {
+        issuer.issue(&mut tx, context, id, sanction).await?;
+    } else {
+        let action = command.audit_action().ok_or(Error::Invalid)?;
+        let (before, after) = backend
+            .apply(&mut tx, context, id, version, command)
+            .await?;
+        audit::append(
+            &mut tx,
+            Entry {
+                context: AuditContext {
+                    actor: Some(context.account),
+                    request_id: Uuid::now_v7(),
+                },
+                action,
+                target: &id.to_string(),
+                before,
+                after,
             },
-            action: command.audit_action(),
-            target: &id.to_string(),
-            before,
-            after,
-        },
-    )
-    .await
-    .map_err(|_| Error::Unavailable)?;
+        )
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    }
     crate::rbac::authorize_mutation(
         &mut tx,
         &[context.account],
@@ -355,15 +576,36 @@ fn form_bool<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, 
         },
     }
 }
-fn form_integer<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Value {
-        Integer(i64),
-        Text(String),
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FormInteger {
+    Integer(i64),
+    Text(String),
+}
+
+impl FormInteger {
+    fn parse<E: serde::de::Error>(self) -> Result<i64, E> {
+        match self {
+            Self::Integer(value) => Ok(value),
+            Self::Text(value) => value.parse().map_err(E::custom),
+        }
     }
-    match Value::deserialize(deserializer)? {
-        Value::Integer(value) => Ok(value),
-        Value::Text(value) => value.parse().map_err(serde::de::Error::custom),
+}
+
+fn form_integer<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+    FormInteger::deserialize(d)?.parse()
+}
+
+fn form_reason_code<'de, D: serde::Deserializer<'de>>(d: D) -> Result<NonZeroU16, D::Error> {
+    u16::try_from(form_integer(d)?)
+        .ok()
+        .and_then(NonZeroU16::new)
+        .ok_or_else(|| serde::de::Error::custom("invalid reason code"))
+}
+
+fn form_optional_expiry<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+    match FormInteger::deserialize(d)? {
+        FormInteger::Text(value) if value.trim().is_empty() => Ok(None),
+        value => value.parse().map(Some),
     }
 }

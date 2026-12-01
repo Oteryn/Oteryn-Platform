@@ -13,20 +13,22 @@ source fixtures contain no signatures; synthetic signing material is test-only.
 Production composition
 ----------------------
 
-Serve and worker use bin/oteryn-portal/src/account_closure.rs. With both
-PORTAL_ACCOUNT_TERMINATION_ENABLED=true and PORTAL_ACCOUNT_CLOSURE_ENABLED=true,
-the factory installs the real GameBoundary around the existing sudo/password,
-wallet/Bazaar/email/any-account_characters checks and credential revocation.
-With the feature off it installs UnavailableBoundary. Missing configuration when
-on is an error, never a silent fallback. These are the only activation flags;
-owner acceptance is no longer represented by additional off-by-default switches.
+Serve and worker use `bin/oteryn-portal/src/account_closure.rs`.
+`PORTAL_ACCOUNT_CLOSURE_ENABLED=true` installs the Game boundary around the
+password and sudo checks, financial and email blockers, and credential
+revocation. The new-request form and POST also require
+`PORTAL_ACCOUNT_TERMINATION_ENABLED=true`. Pausing intake retains the Game
+worker and private routes for existing requests. Turning off the Game boundary
+keeps browser status available and allows cancellation before a Close command
+has been issued. Both flags default to off.
 
 Game pulls the existing CC direction: POST character-commands/pending and /read,
 with v1 request wrappers, then publishes to /receipt. Closure v2 uses the same exact route names and command
-identity. The new private account-closure and account-closure/watermark routes
-accept the contract's canonical snapshots. The production listener also composes
-the existing complete LCFA publisher routes under a DIFFERENT certificate identity.
-No closure routes are merged into the public browser router.
+identity. The private `account-closure` and `account-closure/watermark` routes
+accept the contract's canonical snapshots and watermarks, and
+`account-closure/lifecycle/read` serves lifecycle state. The same Platform
+listener mounts the LCFA snapshot and watermark routes under a separate
+certificate identity. These Game-facing routes require the private mTLS listener.
 
 The required BASE_URL is the advertised HTTPS Platform origin the Game consumer
 calls. There is no Game-host push endpoint in the pinned contract, so no outbound
@@ -64,8 +66,11 @@ Owner defaults (decision 2026-11-06)
 
 - Accept the candidate v2 command/private projection variants, reversible quarantine,
   Game domain restoration/final disposition and exclusive CANCEL/FINALIZE decisions.
-- Keep request-time any-account_characters blocking. Accepting the candidate does
-  not silently relax the request gate its text explicitly preserves.
+- The configured flow accepts requests from accounts with characters. The
+  `postgres_delete_with_character_creates_pending_game_closure` regression
+  checks that intake creates pending Game work and leaves the character
+  projection intact. Game detaches the characters, and Platform finalization
+  requires a committed receipt and proof of an empty character projection.
 - Grace: 14 days, overridable by existing PORTAL_ACCOUNT_TERMINATION_GRACE_DAYS (1..90).
 - Command attempt TTL: 300 seconds; MAX_PENDING: 40; freshness: 30 seconds;
   uncertainty: 1 second. Config overrides may tighten TTL/backlog/freshness bounds.

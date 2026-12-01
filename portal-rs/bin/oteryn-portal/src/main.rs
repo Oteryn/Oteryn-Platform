@@ -46,6 +46,16 @@ fn legal_install_requires_an_explicit_disposable_profile() {
 #[tokio::main]
 async fn main() -> ExitCode {
     let arg = std::env::args().nth(1);
+    if arg.as_deref() == Some("check-readiness") {
+        let args: Vec<_> = std::env::args().skip(2).collect();
+        return match readiness::command(&args).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("readiness failed: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if arg.as_deref() == Some("check-image") {
         let directory = std::env::var("OTERYN_STATIC_DIR").unwrap_or_else(|_| "/app/static".into());
         return if std::fs::metadata(directory).is_ok_and(|metadata| metadata.is_dir()) {
@@ -58,7 +68,7 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         };
     }
-    // Test-only seeding prints one JSON object on stdout, so it runs before logging starts.
+    // Seed commands print one JSON object on stdout, so they run before logging starts.
     if std::env::args().nth(1).as_deref() == Some("seed") {
         return seed::main().await;
     }
@@ -70,8 +80,17 @@ async fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("game-route") {
         return game_route_cli::main().await;
     }
+    if arg.as_deref() == Some("first-admin") {
+        return first_admin_cli::main().await;
+    }
+    if arg.as_deref() == Some("admin-cli") {
+        return admin_cli::main().await;
+    }
     if std::env::args().nth(1).as_deref() == Some("catalog") {
         return catalog_cli::main().await;
+    }
+    if arg.as_deref() == Some("closure-reconcile") {
+        return closure_reconcile_cli::main().await;
     }
     if std::env::args().nth(1).as_deref() == Some("commerce-refunds-reconcile") {
         return refund_reconcile_cli::main().await;
@@ -222,6 +241,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             tokio::signal::ctrl_c().await?;
         }
         Role::Serve => {
+            let turnstile = oteryn_identity::abuse::turnstile::Verifier::from_env()?;
             let proxies = oteryn_web::ratelimit::TrustedProxies::configured()?;
             let internal_configuration = game_routes::Configuration::from_env()?;
             let catalog_db = db.clone();
@@ -249,19 +269,23 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let admission_listener = game_login::start_admission_listener(db.clone()).await?;
             let static_dir =
                 std::env::var("OTERYN_STATIC_DIR").unwrap_or_else(|_| "static".to_owned());
-            let app = oteryn_web::router(AppState { db: db.clone() }, &static_dir);
+            let app = oteryn_web::router_with_portal_entry_points(
+                AppState { db: db.clone() },
+                &static_dir,
+            );
             let app = oteryn_community::home::feed(db.clone()).layer(app);
             let app = app.merge(oteryn_community::ingest::configured_router(db.clone()));
             let app = app.merge(oteryn_web::favicon::router());
             let app = app.merge(oteryn_community::deaths::configured_router(db.clone()));
             let app = app.merge(oteryn_community::guilds::configured_router(db.clone()));
             let app = app.merge(oteryn_community::houses::configured_router(db.clone()));
+            let app = app.merge(oteryn_community::directory_status(db.clone())?);
             // G-4 skills (public) and owner-only character pages; ingest is internal only.
             let app = app.merge(oteryn_community::families::configured_router(db.clone()));
             let app = app.merge(oteryn_community::v2_watermark::configured_router(
                 db.clone(),
             ));
-            let app = app.merge(oteryn_community::worlds::configured_router(db.clone()));
+            let app = app.merge(world_status::configured_router(db.clone())?);
             let app = app.merge(oteryn_community::online::configured_router(db.clone()));
             let app = app
                 .merge(oteryn_community::referrals::campaign::web::configured_router(db.clone())?);
@@ -290,6 +314,8 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_web::seo::router(seo));
             let app = app.merge(oteryn_admin::console::configured_router(db.clone())?);
             let app = app.merge(oteryn_admin::web::configured_router(db.clone())?);
+            let app = app.merge(oteryn_admin::status::configured_router(db.clone())?);
+            let app = app.merge(oteryn_downloads::admin::configured_router(db.clone())?);
             let app = app.merge(oteryn_admin::analytics::configured_router(db.clone())?);
             let app = app.merge(oteryn_admin::console::access::configured_router(
                 db.clone(),
@@ -318,6 +344,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 std::env::var("OTERYN_NATIVE_DEVICE_PROJECTION_AUTHORITY").unwrap_or_default(),
             )));
             let app = app.merge(oteryn_support::reports::configured_router(db.clone()));
+            let app = app.merge(oteryn_support::appeals::router(db.clone(), &origin));
             let app = app.merge(oteryn_admin::players::http::configured_router(db.clone())?);
             let wizard_pool = db.clone();
             let wizard = oteryn_identity::security_wizard::configured(wizard_pool.clone())
@@ -345,6 +372,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 Some(runtime) => runtime.browser_router(),
                 None => oteryn_bazaar::characters::http::configured_router(),
             });
+            let app = app.merge(oteryn_bazaar::history::router(db.clone(), &origin));
             let app = app.merge(reset_http::configured_router(db.clone()));
             let app = app.merge(passkeys_http::configured_router(db.clone())?);
             let app = oteryn_wiki::entities::mount(
@@ -371,8 +399,21 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 db.clone(),
                 closure.terminations.clone(),
             ));
+            let app = app.merge(account_lifecycle_http::configured_operator_router(
+                db.clone(),
+            )?);
             let app = app.merge(shop_web::router(db.clone()));
-            let app = app.merge(oteryn_player_api::account_feed::configured_router());
+            let account_oauth = oteryn_gameauth::oauth::Config::from_env();
+            let account_reads = oteryn_admin::web::AccountReadStatus {
+                configured: account_oauth.has_registered_client(),
+            };
+            let app = app
+                .merge(oteryn_player_api::account_feed::configured_router(
+                    db.clone(),
+                    account_oauth,
+                ))
+                .merge(oteryn_playerdata::dashboard::configured_router(db.clone()))
+                .layer(axum::Extension(account_reads));
             let app = app.merge(oteryn_support::tickets::configured_staff_router(
                 db.clone(),
             )?);
@@ -386,17 +427,22 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 app
             };
-            let app = app.merge(oteryn_playerdata::hunts::web::configured_router(db.clone()));
+            let app = app
+                .merge(oteryn_playerdata::hunts::web::configured_router(db.clone()))
+                .merge(oteryn_admin::web::configured_guard(
+                    oteryn_playerdata::hunts::web::status_router(),
+                    db.clone(),
+                    oteryn_admin::rbac::Permission::Access,
+                )?);
             let app = app.merge(oteryn_playerdata::items::configured_router(db.clone()));
-            let app = app.merge(oteryn_playerdata::dashboard::configured_router());
-            let app = app.merge(oteryn_playerdata::logins::web::configured_router(
-                db.clone(),
-            ));
+            let app = app.merge(oteryn_playerdata::reminders::push::router(db.clone()));
+            let app = app.merge(oteryn_playerdata::progress::web::router(db.clone()));
+            let app = owner_surfaces::mount(app, db.clone());
             let app = mfa_http::configured(app, db.clone())?;
             let app = app.merge(oteryn_web::search::routes(
                 oteryn_web::search::SearchState {
                     pool: db.clone(),
-                    characters: None,
+                    characters: oteryn_community::profiles::configured_search(db.clone()),
                     world: Some(std::sync::Arc::new({
                         let pool = db.clone();
                         let catalog = oteryn_world::catalog::publication_enabled().then(||
@@ -470,19 +516,23 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_playerdata::reports::http::configured_router(
                 db.clone(),
             ));
-            let app = app.merge(oteryn_wiki::places::configured_router());
+            let app = app.merge(oteryn_wiki::places::configured_with_catalog(db.clone()));
             let app = app.merge(oteryn_minigames::pass::web::configured_router(db.clone()));
             let app = app.merge(oteryn_minigames::league::web::configured_router(db.clone()));
             let app = app.merge(oteryn_minigames::collection_pvp::http::configured_router(
                 db.clone(),
             ));
+            // Puzzle and fixed-set publication lanes supply separate staff routers.
+            let app = operator_routes::mount(app, db.clone(), None, None, &|key| {
+                std::env::var(key).ok()
+            })?;
             let app = app.merge(oteryn_minigames::collection::configured_router(db.clone()));
             let app = app.merge(oteryn_admin::control_http::configured_router(db.clone())?);
             let app = app.merge(oteryn_atlas::bestiary::web::configured_router(db.clone()));
             let listener = tokio::net::TcpListener::bind(config.bind).await?;
             tracing::info!(bind = %config.bind, environment = ?config.environment, "serving");
             let app = app.merge(oteryn_atlas::delivery::configured_router(db.clone()));
-            let app = oteryn_community::today::configured_mount(app, db.clone());
+            let app = oteryn_community::today::configured_mount(app, db.clone())?;
             let mut navigation = oteryn_ui::Registry::default();
             navigation.registration = true; // register::routes is always mounted.
             navigation.login = std::env::var("OTERYN_ACCOUNT_LOGIN").as_deref() == Ok("true");
@@ -500,13 +550,15 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             oteryn_playerdata::navigation::register(&mut navigation);
             oteryn_payments::navigation::register(&mut navigation);
             oteryn_support::navigation::register(&mut navigation);
-            oteryn_bazaar::navigation::register(&mut navigation);
+            oteryn_bazaar::navigation::register(&mut navigation, bazaar.is_some());
+            oteryn_web::entry_points::register(&mut navigation);
+            let app = app.merge(oteryn_forum::router(db.clone(), &mut navigation)?);
             let app = app.layer(axum::middleware::from_fn_with_state(
                 oteryn_web::chrome::Shell {
                     registry: navigation,
                     sessions: oteryn_web::session::SessionLayer::new(db.clone()),
                 },
-                oteryn_web::chrome::middleware,
+                staff_host::shell,
             ));
             // Internal-only exports stay off the public and native listeners.
             // Apply browser configuration after all public modules are merged.
@@ -514,8 +566,13 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = registration_delivery::admission(app, db.clone());
             let app = app.merge(code_routes::configured(db.clone())?);
             let app = with_proxy_policy(app, db.clone(), proxies);
+            let app = match turnstile {
+                Some(verifier) => app.layer(axum::Extension(verifier)),
+                None => app,
+            };
             let (public_app, app) =
                 coin_listener_apps(app, oteryn_wallet::wire::configured_router(db.clone()));
+            let app = app.merge(coin_purchases::configured_intent_router(db.clone()));
             let public_app = oteryn_minigames::with_browser_deadlines(public_app);
             let app = app.merge(oteryn_support::sanctions::export::configured_router(
                 db.clone(),
@@ -541,8 +598,11 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                     .await;
             #[cfg(test)]
             record_route_registrations("internal", &app)?;
+            let public_app = public_app.merge(readiness::worker_route(db.clone()));
+            let public_app = staff_host::configured(public_app)?;
             #[cfg(test)]
             record_route_registrations("public", &public_app)?;
+            let (public_app, app) = oteryn_web::observability::instrument(public_app, app, db);
             let internal_listener = internal_tls::start(app, game_ingress).await?;
             let app = public_app;
             let native_listener = oteryn_gameauth::devices::tls::start(app.clone()).await?;
@@ -558,17 +618,35 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 ],
                 admission_listener,
             );
+            let shutdown = shutdown_signal()?;
             supervise_private_listeners(private_listeners, async move {
                 axum::serve(listener, app)
-                    .with_graceful_shutdown(async {
-                        let _ = tokio::signal::ctrl_c().await;
-                    })
+                    .with_graceful_shutdown(shutdown)
                     .await
             })
             .await?;
         }
     }
     Ok(())
+}
+
+fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        Ok(async move {
+            tokio::select! {
+                _ = terminate.recv() => {},
+                _ = interrupt.recv() => {},
+            }
+        })
+    }
+    #[cfg(not(unix))]
+    Ok(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
 }
 
 #[cfg(test)]
@@ -622,6 +700,67 @@ fn listener_stopped(result: Option<Result<ListenerCompletion, tokio::task::JoinE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn light_theme_tiles_use_contrast_tested_surfaces() -> Result<(), Box<dyn std::error::Error>> {
+        let css = include_str!("../../../static/css/tokens.css");
+        for scope in [
+            ":root:not([data-theme=\"dark\"]) {",
+            "[data-theme=\"light\"] {",
+        ] {
+            let (_, declarations) = css.split_once(scope).ok_or(scope)?;
+            let (declarations, _) = declarations.split_once('}').ok_or(scope)?;
+            for pair in [
+                "--op-tile-hi: var(--op-raised);",
+                "--op-tile-lo: var(--op-surface);",
+            ] {
+                assert!(declarations.contains(pair), "{scope} is missing {pair}");
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serve_graceful_shutdown_handles_container_signals() -> Result<(), Box<dyn std::error::Error>>
+    {
+        const SIGNAL: &str = "PORTAL_TEST_SERVE_SHUTDOWN_SIGNAL";
+        if let Ok(signal) = std::env::var(SIGNAL) {
+            return tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(async move {
+                    let shutdown = shutdown_signal()?;
+                    tokio::pin!(shutdown);
+                    // Poll the listener before sending a process-wide signal.
+                    tokio::select! {
+                        biased;
+                        () = &mut shutdown => return Err("shutdown resolved before a signal".into()),
+                        () = std::future::ready(()) => {}
+                    }
+                    let status = std::process::Command::new("kill")
+                        .args(["-s", &signal, &std::process::id().to_string()])
+                        .status()?;
+                    assert!(status.success());
+                    tokio::time::timeout(std::time::Duration::from_secs(5), shutdown).await?;
+                    Ok(())
+                });
+        }
+        for signal in ["TERM", "INT"] {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "tests::serve_graceful_shutdown_handles_container_signals",
+                ])
+                .env(SIGNAL, signal)
+                .status()?;
+            assert!(
+                status.success(),
+                "serve did not handle SIG{signal}: {status}"
+            );
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn all_private_listener_completions_are_supervised()
@@ -741,16 +880,22 @@ mod tests {
     }
 }
 
+mod admin_cli;
 mod bootstrap_intent;
 mod coin_purchases;
+mod first_admin_cli;
 mod game_ingress;
 mod game_login;
 mod game_routes;
 mod gateway;
 mod internal_tls;
+mod operator_routes;
+mod owner_surfaces;
+mod readiness;
 mod seed;
 mod wallet_topup;
 mod worker;
+mod world_status;
 
 #[path = "../../../crates/identity/src/login_http.rs"]
 mod login_http;
@@ -776,6 +921,7 @@ mod shop_web;
 
 #[path = "../../../crates/identity/src/mfa_http.rs"]
 mod mfa_http;
+mod staff_host;
 
 mod registration_delivery;
 
@@ -785,6 +931,7 @@ mod account_lifecycle_http;
 mod account_closure;
 
 mod catalog_cli;
+mod closure_reconcile_cli;
 mod code_routes;
 mod game_route_cli;
 mod refund_reconcile_cli;

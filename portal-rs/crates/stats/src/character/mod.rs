@@ -5,6 +5,7 @@ use std::{future::Future, pin::Pin, sync::Arc};
 use time::{Date, Duration};
 use uuid::Uuid;
 
+mod evidence;
 pub mod http;
 #[cfg(test)]
 mod tests;
@@ -23,14 +24,54 @@ pub struct PublicCharacter {
     /// Approved public rank observations, ordered by (day, rank, stable id).
     pub ranks: Option<Vec<(Date, u32)>>,
 }
+impl PublicCharacter {
+    fn validate(&self) -> Result<(), Error> {
+        if !self.permissions.visible {
+            return Err(Error::NotFound);
+        }
+        if self.name.is_empty() || self.name.len() > 256 {
+            return Err(Error::Unavailable);
+        }
+        Ok(())
+    }
+}
+const SKILL_METRICS: [&str; 8] = [
+    "magic_level",
+    "fist_level",
+    "club_level",
+    "sword_level",
+    "axe_level",
+    "distance_level",
+    "shielding_level",
+    "fishing_level",
+];
+
 pub type CurrentFuture<'a> =
     Pin<Box<dyn Future<Output = Result<PublicCharacter, Error>> + Send + 'a>>;
+pub type HistoryFuture<'a> = Pin<
+    Box<dyn Future<Output = Result<Option<Vec<(PublicCharacter, History)>>, Error>> + Send + 'a>,
+>;
+pub type NamedFuture<'a> = Pin<Box<dyn Future<Output = Result<(Uuid, String), Error>> + Send + 'a>>;
+
 /// Resolve current eligible profile and T45 privacy on every read. Missing subjects
 /// are NotFound; stale epochs, watermarks or unknown privacy are Unavailable.
 /// Rank history requires retained authoritative rank evidence, never current ranks
 /// retroactively applied to older days. No owner-only progress enters this port.
 pub trait Current: Send + Sync {
     fn character(&self, id: Uuid) -> CurrentFuture<'_>;
+    fn by_name<'a>(&'a self, _name: &'a str) -> NamedFuture<'a> {
+        Box::pin(async { Err(Error::Unavailable) })
+    }
+    /// Observations authorized together for these subjects, in request order.
+    /// An injected adapter can use the retained store via the default.
+    fn qualified_history<'a>(
+        &'a self,
+        _ids: &'a [Uuid],
+        _start: Date,
+        _end: Date,
+    ) -> HistoryFuture<'a> {
+        Box::pin(async { Ok(None) })
+    }
     /// Accepted world-specific XP threshold. None means no approved formula.
     fn experience_at_level(&self, _id: Uuid, _level: u32) -> Option<u64> {
         None
@@ -110,8 +151,15 @@ impl Characters {
         if !self.enabled {
             return Err(Error::Disabled);
         }
-        if id.is_nil()
-            || id.get_version_num() != 7
+        Self::validate(&[id], start, end, target)?;
+        if let Some(mut reports) = self.qualified(&[id], start, end, target).await? {
+            return reports.pop().ok_or(Error::Unavailable);
+        }
+        self.load_retained(id, start, end, target).await
+    }
+
+    fn validate(ids: &[Uuid], start: Date, end: Date, target: Option<u32>) -> Result<(), Error> {
+        if ids.iter().any(|id| id.get_version_num() != 7)
             || start > end
             || (end - start).whole_days() > 365
             || end > time::OffsetDateTime::now_utc().date()
@@ -119,13 +167,38 @@ impl Characters {
         {
             return Err(Error::Invalid);
         }
-        let public = self.current.character(id).await?;
-        if !public.permissions.visible {
-            return Err(Error::NotFound);
-        }
-        if public.name.is_empty() || public.name.len() > 256 {
+        Ok(())
+    }
+
+    async fn qualified(
+        &self,
+        ids: &[Uuid],
+        start: Date,
+        end: Date,
+        target: Option<u32>,
+    ) -> Result<Option<Vec<Report>>, Error> {
+        let Some(histories) = self.current.qualified_history(ids, start, end).await? else {
+            return Ok(None);
+        };
+        if histories.len() != ids.len() {
             return Err(Error::Unavailable);
         }
+        ids.iter()
+            .zip(histories)
+            .map(|(&id, (public, history))| self.report(id, start, end, target, public, history))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    }
+
+    async fn load_retained(
+        &self,
+        id: Uuid,
+        start: Date,
+        end: Date,
+        target: Option<u32>,
+    ) -> Result<Report, Error> {
+        let public = self.current.character(id).await?;
+        public.validate()?;
         let policy = Policy(
             id,
             Permissions {
@@ -133,27 +206,60 @@ impl Characters {
                 ..public.permissions
             },
         );
-        let mut history = store::history(&self.db, id, start, end, &policy)
+        let history = store::history(&self.db, id, start, end, &policy)
             .await
             .map_err(|_| Error::Unavailable)?;
+        let report = self.report(id, start, end, target, public, history)?;
+        // Recheck after storage I/O so a concurrent privacy suppression fails closed.
+        let latest = self.current.character(id).await?;
+        if !latest.permissions.visible {
+            return Err(Error::NotFound);
+        }
+        if latest.permissions.skills != report.disclosure.skills
+            || latest.permissions.guild != report.disclosure.guild
+            || latest.permissions.deaths != report.disclosure.deaths
+            || latest.name != report.name
+        {
+            return Err(Error::Unavailable);
+        }
+        Ok(report)
+    }
+
+    fn report(
+        &self,
+        id: Uuid,
+        start: Date,
+        end: Date,
+        target: Option<u32>,
+        public: PublicCharacter,
+        mut history: History,
+    ) -> Result<Report, Error> {
+        public.validate()?;
         if history.daily.len() > 366 || history.events.len() > 10_000 {
             return Err(Error::Unavailable);
         }
         // Achievement points can be account-scoped. Never expose them publicly.
         for day in &mut history.daily {
+            if !public.permissions.skills {
+                day.experience = None;
+                day.skills = None;
+            }
             day.achievement_points = None;
             day.minutes_online = None;
         }
         // Public event presentation uses a closed field allowlist in the HTTP layer.
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         history.events.retain(|e| {
+            if e.kind.starts_with("guild_") && !public.permissions.guild {
+                return false;
+            }
             if e.kind == "death" {
-                return e
-                    .details
-                    .get("occurred_at")
-                    .and_then(|v| v.as_str())
-                    .and_then(|v| v.parse::<i64>().ok())
-                    .is_some_and(|t| t > 0 && t <= now && now - t <= 30 * 86400);
+                return public.permissions.deaths
+                    && e.details
+                        .get("occurred_at")
+                        .and_then(|v| v.as_str())
+                        .and_then(|v| v.parse::<i64>().ok())
+                        .is_some_and(|t| t > 0 && t <= now && now - t <= 30 * 86400);
             }
             matches!(
                 e.kind.as_str(),
@@ -228,18 +334,6 @@ impl Characters {
             rows.sort();
             rows
         });
-        // Recheck after storage I/O so a concurrent privacy suppression fails closed.
-        let latest = self.current.character(id).await?;
-        if !latest.permissions.visible {
-            return Err(Error::NotFound);
-        }
-        if latest.permissions.skills != public.permissions.skills
-            || latest.permissions.guild != public.permissions.guild
-            || latest.permissions.deaths != public.permissions.deaths
-            || latest.name != public.name
-        {
-            return Err(Error::Unavailable);
-        }
         Ok(Report {
             id,
             disclosure: public.permissions,
@@ -266,9 +360,14 @@ impl Characters {
         {
             return Err(Error::Invalid);
         }
+        Self::validate(ids, start, end, None)?;
+        if let Some(mut reports) = self.qualified(ids, start, end, None).await? {
+            reports.sort_by_key(|r| r.id);
+            return Ok(reports);
+        }
         let mut reports = Vec::new();
         for id in ids {
-            reports.push(self.load(*id, start, end, None).await?);
+            reports.push(self.load_retained(*id, start, end, None).await?);
         }
         for report in &reports {
             let current = self.current.character(report.id).await?;

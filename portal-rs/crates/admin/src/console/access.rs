@@ -22,6 +22,15 @@ pub enum Error {
     Denied,
     BadInput,
     Unavailable,
+    Read(super::GameReadError, &'static str),
+}
+impl Error {
+    fn from_query(error: super::Error, lang: &'static str) -> Self {
+        match error {
+            super::Error::Read(error) => Self::Read(error, lang),
+            _ => Self::Unavailable,
+        }
+    }
 }
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
@@ -29,6 +38,9 @@ impl IntoResponse for Error {
             Self::Denied => StatusCode::FORBIDDEN,
             Self::BadInput => StatusCode::BAD_REQUEST,
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Read(error, lang) => {
+                return super::locale::error_page(lang, error.status(), tr(lang, error.key()));
+            }
         }
         .into_response()
     }
@@ -51,6 +63,7 @@ pub struct AgentStatus {
     pub agent_id: String,
     pub operations: Vec<String>,
     pub observed_at: String,
+    pub result_authority: bool,
 }
 #[derive(Debug, Clone, Default)]
 pub struct AccessSnapshot {
@@ -204,6 +217,11 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
         self.auth.check(actor, permission).await.is_ok()
     }
     async fn advertised(&self, operation: &str) -> bool {
+        if crate::control::catalog::advertised_kind(operation, 1)
+            != Some(crate::control::signer::Kind::Query)
+        {
+            return false;
+        }
         let Ok(agents) = self.store.agents().await else {
             return false;
         };
@@ -213,10 +231,15 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
             return false;
         };
         live.next().is_none()
-            && agent
-                .advertised_operations
-                .iter()
-                .any(|op| op.operation == operation && op.operation_version == 1)
+            && self
+                .channel
+                .as_ref()
+                .is_some_and(|channel| channel.has_result_authority(&agent))
+            && agent.advertised_operations.iter().any(|op| {
+                op.operation == operation
+                    && op.operation_version == 1
+                    && op.kind == crate::control::Kind::Query
+            })
     }
     async fn players(
         &self,
@@ -242,11 +265,12 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
         let Some(channel) = &self.channel else {
             return Err(Error::Unavailable);
         };
-        let params = if let Some(q) = &input.q {
-            serde_json::json!({"query":q})
-        } else {
-            serde_json::json!({})
+        let params = match operation {
+            "player.search" => serde_json::json!({"limit":100,"name_prefix":input.q}),
+            "player.inventory.get" | "sanction.list" => serde_json::json!({"limit":100}),
+            _ => serde_json::json!({}),
         };
+        let lang = language(input.lang.as_deref())?;
         let Some((request_id, observed_at, value)) = channel
             .snapshot(
                 actor,
@@ -256,7 +280,8 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
                 input.character.as_deref(),
                 params,
             )
-            .await?
+            .await
+            .map_err(|error| Error::from_query(error, lang))?
         else {
             return Ok(None);
         };
@@ -278,7 +303,17 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
         let Some(channel) = &self.channel else {
             return Err(Error::Unavailable);
         };
-        let params = serde_json::json!({"request_id":filter.request_id,"admin_id":filter.admin,"operation":filter.operation,"target":filter.target});
+        let lang = language(filter.lang.as_deref())?;
+        let day = time::OffsetDateTime::now_utc().replace_time(time::Time::MIDNIGHT);
+        let timestamp = |date: time::OffsetDateTime| {
+            date.format(&time::format_description::well_known::Rfc3339)
+                .map_err(|_| Error::Unavailable)
+        };
+        let params = serde_json::json!({
+            "limit":100,"admin_id":filter.admin,"operation":filter.operation,
+            "from":timestamp(day - time::Duration::days(30))?,
+            "to":timestamp(day + time::Duration::days(1))?
+        });
         let Some((query_id, _, value)) = channel
             .snapshot(
                 actor,
@@ -288,7 +323,8 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
                 None,
                 params,
             )
-            .await?
+            .await
+            .map_err(|error| Error::from_query(error, lang))?
         else {
             return Ok(None);
         };
@@ -311,6 +347,10 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
                     .into_iter()
                     .filter(|agent| agent.connected)
                     .map(|agent| AgentStatus {
+                        result_authority: self
+                            .channel
+                            .as_ref()
+                            .is_some_and(|channel| channel.has_result_authority(&agent)),
                         agent_id: agent.agent_id,
                         observed_at: agent.last_seen_at.to_string(),
                         operations: agent
@@ -346,7 +386,8 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
                 None,
                 serde_json::json!({}),
             )
-            .await?
+            .await
+            .map_err(|error| Error::from_query(error, "en"))?
         else {
             return Ok(None);
         };
@@ -456,7 +497,17 @@ where
             permission,
         ));
     }
-    routes
+    if flags.console {
+        routes = routes.merge(crate::web::guarded(
+            super::sanctions::routes(pool.clone(), accounts.clone()),
+            pool,
+            panel,
+            identity,
+            accounts,
+            Permission::Access,
+        ));
+    }
+    routes.route_layer(axum::middleware::from_fn(super::locale::response_language))
 }
 pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
     // Channel operations remain unavailable until a verified agent is connected.
@@ -504,43 +555,29 @@ pub(crate) fn language(value: Option<&str>) -> Result<&'static str, Error> {
     }
 }
 pub(crate) fn tr(lang: &str, key: &str) -> String {
-    let locale = if lang == "en" { "en" } else { "pl" };
-    let Ok(id) = locale.parse::<unic_langid::LanguageIdentifier>() else {
-        return String::new();
-    };
-    let mut bundle = fluent_bundle::FluentBundle::new(vec![id]);
-    let source = if lang == "en" {
-        include_str!("access.en.ftl")
-    } else {
-        include_str!("access.pl.ftl")
-    };
-    let Ok(resource) = fluent_bundle::FluentResource::try_new(source.to_owned()) else {
-        return String::new();
-    };
-    if bundle.add_resource(resource).is_err() {
-        return String::new();
-    }
-    let Some(pattern) = bundle.get_message(key).and_then(|m| m.value()) else {
-        return String::new();
-    };
-    bundle
-        .format_pattern(pattern, None, &mut vec![])
-        .into_owned()
+    super::locale::message(lang, key, None, true).unwrap_or_default()
 }
 #[derive(Template)]
 #[template(path = "read.html", config = "src/console/templates/askama.toml")]
 pub(crate) struct Page {
     pub lang: &'static str,
     pub title: String,
+    pub path: String,
+    pub language_label: String,
+    pub skip: String,
+    pub audit_rows: Option<super::audit::Rows>,
     pub source: String,
     pub sections: Vec<Section>,
     pub players: String,
     pub audit: String,
     pub access: String,
+    pub invitations: Option<String>,
+    pub is_access: bool,
     pub approvals: String,
+    pub sanction_reviews: Option<String>,
     pub search: bool,
     pub csrf: String,
-    pub filters: bool,
+    pub audit_filter: Option<super::audit::Filter>,
     pub submit: String,
     pub query_label: String,
     pub character_label: String,
@@ -548,6 +585,8 @@ pub(crate) struct Page {
     pub admin_label: String,
     pub operation_label: String,
     pub target_label: String,
+    pub(super) remediation: Option<super::remediation::View>,
+    remediation_label: String,
 }
 #[derive(Debug)]
 pub(crate) struct Section {
@@ -559,15 +598,22 @@ impl Page {
         Self {
             lang,
             title: tr(lang, title),
+            path: format!("/admin/console/{title}"),
+            language_label: tr(lang, "language"),
+            skip: tr(lang, "skip"),
+            audit_rows: None,
             source: tr(lang, "source"),
             sections: vec![],
             players: tr(lang, "players"),
             audit: tr(lang, "audit"),
             access: tr(lang, "access"),
+            invitations: None,
+            is_access: title == "access",
             approvals: tr(lang, "approvals"),
+            sanction_reviews: None,
             search: false,
             csrf: String::new(),
-            filters: false,
+            audit_filter: None,
             submit: tr(lang, "submit"),
             query_label: tr(lang, "query"),
             character_label: tr(lang, "character"),
@@ -575,6 +621,12 @@ impl Page {
             admin_label: tr(lang, "admin"),
             operation_label: tr(lang, "operation"),
             target_label: tr(lang, "target"),
+            remediation: None,
+            remediation_label: if matches!(title, "players" | "remediation") {
+                tr(lang, "remediation")
+            } else {
+                String::new()
+            },
         }
     }
     pub fn section(&mut self, title: &str, lines: Option<Vec<String>>) {
@@ -608,10 +660,21 @@ pub(crate) async fn page<B: Backend>(
     Query(input): Query<Locale>,
 ) -> Result<Response, Error> {
     state.check(actor, "admin.roles.manage").await?;
-    let lang = language(input.lang.as_deref())?;
+    let lang = super::locale::select(input.lang.as_deref(), &headers).ok_or(Error::BadInput)?;
     let roles: Vec<(String,String)> = sqlx::query_as("SELECT r.key, COALESCE(rp.permission,'') FROM roles r LEFT JOIN role_permissions rp ON rp.role_id = r.id ORDER BY r.key, rp.permission LIMIT 1000").fetch_all(&state.pool).await?;
     let metadata = state.backend.access().await?;
     let mut page = Page::new(lang, "access");
+    if state
+        .backend
+        .permitted(actor, Permission::ListStaffInvites.as_str())
+        .await
+        || state
+            .backend
+            .permitted(actor, Permission::CreateStaffInvite.as_str())
+            .await
+    {
+        page.invitations = Some(crate::web::text(lang, "invite-title"));
+    }
     page.section(
         "roles",
         Some(
@@ -629,6 +692,27 @@ pub(crate) async fn page<B: Backend>(
                 .collect()
         }),
     );
+    page.section(
+        "result-authority",
+        metadata
+            .agents
+            .as_ref()
+            .filter(|agents| !agents.is_empty())
+            .map(|agents| {
+                agents
+                    .iter()
+                    .map(|agent| {
+                        let status = if agent.result_authority {
+                            "result-key-current"
+                        } else {
+                            "unavailable"
+                        };
+                        format!("{} · {}", agent.agent_id, tr(lang, status))
+                    })
+                    .collect()
+            }),
+    );
+    page.section("game-effects", None);
     page.section(
         "agents",
         metadata.agents.map(|agents| {

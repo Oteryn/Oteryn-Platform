@@ -412,15 +412,33 @@ async fn delta_catalog_activation_serializes_permission_revocation() -> TestResu
         )
         .await
     });
+    // The role writer locks the role holder's account before it can reach the RBAC fence.
     let serialized = tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
-            if revocation.is_finished() { return Ok::<_, sqlx::Error>(false); }
-            let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) AND query='SELECT pg_advisory_xact_lock(71010)')")
-                .bind(activation_pid).fetch_one(&db.admin).await?;
-            if waiting { return Ok(true); }
+            if revocation.is_finished() {
+                return Ok::<_, sqlx::Error>(false);
+            }
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                    SELECT 1 FROM pg_stat_activity
+                    WHERE $1=ANY(pg_blocking_pids(pid))
+                      AND query='SELECT id FROM accounts WHERE id=ANY($1) ORDER BY id FOR UPDATE'
+                 ) AND EXISTS(
+                    SELECT 1 FROM pg_locks WHERE pid=$1 AND locktype='advisory'
+                      AND classid=0 AND objid=71010 AND objsubid=1
+                      AND mode='ExclusiveLock' AND granted
+                 )",
+            )
+            .bind(activation_pid)
+            .fetch_one(&db.admin)
+            .await?;
+            if waiting {
+                return Ok(true);
+            }
             tokio::task::yield_now().await;
         }
-    }).await??;
+    })
+    .await??;
     blocker.rollback().await?;
     activation.await??;
     revocation.await??;

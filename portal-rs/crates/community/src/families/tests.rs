@@ -1189,3 +1189,71 @@ async fn w3_c06_013_final_family_wait_rechecks_wall_time() {
         started.elapsed()
     );
 }
+
+#[tokio::test]
+async fn postgres_owner_equipment_waits_for_transfer_issuance() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open().await.expect("PostgreSQL required");
+    let owner = Uuid::now_v7().to_string();
+    db.account(&owner).await;
+    db.exec("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1::uuid,$2::uuid,$3::uuid,'Aldric','AVAILABLE')", &[&owner, CHARACTER, WORLD]).await;
+    db.exec("INSERT INTO pd_ownership_baselines(character_id,account_id,world_id,character_revision,from_projection_revision,to_projection_revision,projection_epoch,recovery_generation) VALUES($2::uuid,$1::uuid,$3::uuid,19,1,1,1,1)", &[&owner, CHARACTER, WORLD]).await;
+    let ingest = ingest(db.pool.clone(), true);
+    assert_eq!(
+        post(&ingest, "character-equipment", EQUIPMENT.to_vec(), true)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post(
+            &ingest,
+            "watermark",
+            watermark(Family::Equipment, now()),
+            true
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let app = site(&db.pool, Some(true), true);
+    let cookie = login(&app, &owner).await;
+    let path = "/en/account/characters/Aldric/equipment";
+    assert_eq!(get_page(&app, path, None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(get_page(&app, path, Some(&cookie)).await.0, StatusCode::OK);
+    let mut issuer = db.pool.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *issuer)
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(22005160000)")
+        .execute(&mut *issuer)
+        .await
+        .unwrap();
+    let request = tokio::spawn(async move { get_page(&app, path, Some(&cookie)).await });
+    let blocked = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !request.is_finished() {
+            if sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap()
+            {
+                return true;
+            }
+            tokio::task::yield_now().await;
+        }
+        false
+    })
+    .await
+    .unwrap();
+    issuer.commit().await.unwrap();
+    assert!(
+        blocked,
+        "owner-only read bypassed the transfer issuance fence"
+    );
+    assert_eq!(request.await.unwrap().0, StatusCode::OK);
+    db.close().await;
+}

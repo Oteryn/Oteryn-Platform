@@ -1,228 +1,265 @@
-#![allow(clippy::unwrap_used, clippy::panic)]
-
 use super::*;
-use std::{
-    cell::RefCell,
-    future::Future,
-    task::{Context, Poll, Waker},
+use axum::{
+    body::{Body, to_bytes},
+    extract::ConnectInfo,
 };
+use sha2::{Digest, Sha256};
+use std::error::Error as StdError;
+use std::sync::Arc;
+use tower::ServiceExt;
 
-fn run<T>(future: impl Future<Output = T>) -> T {
-    let waker = Waker::noop();
-    let mut context = Context::from_waker(waker);
-    let mut future = std::pin::pin!(future);
-    match future.as_mut().poll(&mut context) {
-        Poll::Ready(value) => value,
-        Poll::Pending => panic!("test adapter unexpectedly suspended"),
-    }
+type TestResult = Result<(), Box<dyn StdError + Send + Sync>>;
+
+// A single RGB pixel in a PNG container.
+const PNG: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0,
+    0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 0, 0, 3, 1,
+    1, 0, 201, 254, 146, 239, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+
+#[tokio::test]
+async fn postgres_screenshot_message_binding() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let root = PgPool::connect(&url).await?;
+    let schema = format!("screenshots_{}", Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&root)
+        .await?;
+    let path = format!("SET search_path TO {schema}");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .after_connect(move |connection, _| {
+            let path = path.clone();
+            Box::pin(async move {
+                sqlx::query(sqlx::AssertSqlSafe(path))
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await?;
+
+    let result = assert_message_binding(&pool).await;
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
+    result
 }
-fn target() -> AttachmentTarget {
-    AttachmentTarget {
-        actor: Uuid::now_v7(),
-        ticket: Uuid::now_v7(),
-        message: Uuid::now_v7(),
-    }
-}
-fn policy() -> AttachmentPolicy {
-    AttachmentPolicy {
-        enabled: true,
-        max_bytes: 32,
-        max_pixels: 100,
-        max_per_message: 1,
-    }
-}
-fn image() -> ProcessedScreenshot {
-    ProcessedScreenshot {
-        bytes: vec![1, 2],
-        width: 2,
-        height: 2,
-        format: ScreenshotFormat::Png,
-    }
-}
-struct Pipeline {
-    calls: RefCell<usize>,
-    invalid: bool,
-}
-impl ScreenshotPipeline for Pipeline {
-    async fn process(
-        &self,
-        source: &[u8],
-        _: usize,
-        _: u64,
-    ) -> Result<ProcessedScreenshot, AttachmentError> {
-        *self.calls.borrow_mut() += 1;
-        if source != b"valid image" {
-            return Err(AttachmentError::InvalidInput);
-        }
-        let mut image = image();
-        if self.invalid {
-            image.width = u32::MAX;
-        }
-        Ok(image)
-    }
-}
-struct Store {
-    owner: AttachmentTarget,
-    saved: RefCell<Option<(Uuid, ProcessedScreenshot)>>,
-    deny_commit: bool,
-}
-impl TicketAttachmentStore for Store {
-    async fn authorize_append(
-        &self,
-        target: AttachmentTarget,
-        _: usize,
-    ) -> Result<(), AttachmentError> {
-        if target != self.owner {
-            return Err(AttachmentError::NotFound);
-        }
-        if self.saved.borrow().is_some() {
-            return Err(AttachmentError::Conflict);
-        }
-        Ok(())
-    }
-    async fn append_private(
-        &self,
-        target: AttachmentTarget,
-        image: ProcessedScreenshot,
-        limit: usize,
-    ) -> Result<Uuid, AttachmentError> {
-        self.authorize_append(target, limit).await?;
-        if self.deny_commit {
-            return Err(AttachmentError::Conflict);
-        }
-        let id = Uuid::now_v7();
-        *self.saved.borrow_mut() = Some((id, image));
-        Ok(id)
-    }
-    async fn read_private(
-        &self,
-        target: AttachmentTarget,
-        id: Uuid,
-    ) -> Result<ProcessedScreenshot, AttachmentError> {
-        if target != self.owner {
-            return Err(AttachmentError::NotFound);
-        }
-        self.saved
-            .borrow()
-            .as_ref()
-            .filter(|(saved, _)| *saved == id)
-            .map(|(_, image)| image.clone())
-            .ok_or(AttachmentError::NotFound)
-    }
-}
-fn service(target: AttachmentTarget) -> Attachments<Pipeline, Store> {
-    Attachments::new(
-        policy(),
-        Pipeline {
-            calls: RefCell::new(0),
-            invalid: false,
-        },
-        Store {
-            owner: target,
-            saved: RefCell::new(None),
-            deny_commit: false,
-        },
+
+async fn assert_message_binding(pool: &PgPool) -> TestResult {
+    use oteryn_notify::{Notifications, Unsubscribe};
+
+    oteryn_db::migrate(pool).await?;
+    let owner: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale)
+         VALUES('owner@example.test','test-only','active','en') RETURNING id",
     )
-}
-#[test]
-fn upload_then_private_download_and_limit() {
-    let target = target();
-    let service = service(target);
-    let id = run(service.append(target, b"valid image")).unwrap();
-    assert_eq!(run(service.read(target, id)).unwrap().bytes, vec![1, 2]);
+    .fetch_one(pool)
+    .await?;
+    let tickets = Tickets {
+        pool: pool.clone(),
+        notifications: Arc::new(Notifications {
+            pool: pool.clone(),
+            accounts: Arc::new(oteryn_notify::DenyAccounts),
+            unsubscribe: Unsubscribe::new(
+                vec![7; 32],
+                "https://portal.example.test/unsubscribe".into(),
+            )?,
+        }),
+        enabled: true,
+        open_limit: 10,
+    };
+    let first = tickets
+        .create(owner, Uuid::now_v7(), "technical", "One", "First message")
+        .await?;
+    let second = tickets
+        .create(owner, Uuid::now_v7(), "technical", "Two", "Second message")
+        .await?;
+    let message = |ticket| {
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM ticket_messages WHERE ticket_id=$1")
+            .bind(ticket)
+            .fetch_one(pool)
+    };
+    let first_message = message(first.id).await?;
+    let second_message = message(second.id).await?;
+    let internal: Uuid = sqlx::query_scalar(
+        "INSERT INTO ticket_messages(ticket_id,author_account_id,author_kind,internal,body)
+         VALUES($1,$2,'staff',true,'Internal message') RETURNING id",
+    )
+    .bind(first.id)
+    .bind(owner)
+    .fetch_one(pool)
+    .await?;
+    let token = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
+    let csrf = "a".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+         VALUES($1,$2,$3,'test',now()+interval '1 hour',now()+interval '1 day')",
+    )
+    .bind(Sha256::digest(token.as_bytes()).to_vec())
+    .bind(owner)
+    .bind(&csrf)
+    .execute(pool)
+    .await?;
+    let cookie = format!("{}={token}", session::COOKIE_NAME);
+    let app = super::super::tickets::router(tickets, "https://portal.example.test");
+    let request_key = Uuid::now_v7();
+    let submit = |message: Uuid, bytes: &[u8]| {
+        let mut body = format!(
+            concat!(
+                "--form\r\nContent-Disposition: form-data; name=\"_csrf\"\r\n\r\n{}\r\n",
+                "--form\r\nContent-Disposition: form-data; name=\"request_key\"\r\n\r\n{}\r\n",
+                "--form\r\nContent-Disposition: form-data; name=\"message_id\"\r\n\r\n{}\r\n",
+                "--form\r\nContent-Disposition: form-data; name=\"image\"; filename=\"screen.png\"\r\n\r\n",
+            ),
+            csrf, request_key, message
+        )
+        .into_bytes();
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(b"\r\n--form--\r\n");
+        Request::post(format!("/en/support/tickets/{}/attachments", first.id))
+            .extension(ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                40000,
+            ))))
+            .header("cookie", &cookie)
+            .header("origin", "https://portal.example.test")
+            .header("content-type", "multipart/form-data; boundary=form")
+            .body(Body::from(body))
+    };
+    let attachment_count =
+        || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM ticket_screenshots").fetch_one(pool);
+
+    for (target, bytes, expected) in [
+        (second_message, PNG, StatusCode::NOT_FOUND),
+        (
+            first_message,
+            b"malformed".as_slice(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            first_message,
+            &vec![0; 8 * 1024 * 1024 + 1],
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+        (internal, PNG, StatusCode::NOT_FOUND),
+    ] {
+        let actual = app.clone().oneshot(submit(target, bytes)?).await?.status();
+        if actual != expected {
+            return Err(
+                format!("message-scoped upload returned {actual}, expected {expected}").into(),
+            );
+        }
+        assert_eq!(attachment_count().await?, 0);
+    }
+
+    let changed = || {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT updated_at > created_at FROM ticket_messages WHERE id=$1",
+        )
+        .bind(first_message)
+        .fetch_one(pool)
+    };
+    sqlx::query(
+        "ALTER TABLE ticket_screenshots ADD CONSTRAINT fixture_reject_upload CHECK (false)",
+    )
+    .execute(pool)
+    .await?;
     assert_eq!(
-        run(service.append(target, b"valid image")),
-        Err(AttachmentError::Conflict)
+        app.clone()
+            .oneshot(submit(first_message, PNG)?)
+            .await?
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
     );
-    assert_eq!(*service.pipeline.calls.borrow(), 1);
-    assert!(matches!(
-        run(service.read(target, Uuid::now_v7())),
-        Err(AttachmentError::NotFound)
-    ));
-}
-#[test]
-fn default_and_unknown_configuration_deny_without_processing() {
-    let target = target();
-    let mut service = service(target);
-    service.policy = AttachmentPolicy::default();
+    assert!(!changed().await?);
+    assert_eq!(attachment_count().await?, 0);
+    sqlx::query("ALTER TABLE ticket_screenshots DROP CONSTRAINT fixture_reject_upload")
+        .execute(pool)
+        .await?;
+
     assert_eq!(
-        run(service.append(target, b"valid image")),
-        Err(AttachmentError::Disabled)
+        app.clone()
+            .oneshot(submit(first_message, PNG)?)
+            .await?
+            .status(),
+        StatusCode::FOUND
     );
-    service.policy.enabled = true;
+    assert!(changed().await?);
+    let id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM ticket_screenshots WHERE ticket_id=$1 AND message_id=$2",
+    )
+    .bind(first.id)
+    .bind(first_message)
+    .fetch_one(pool)
+    .await?;
+    let fetch = |ticket: Uuid, attachment: Uuid, message: Option<Uuid>| {
+        let query = message.map_or_else(String::new, |message| format!("?message_id={message}"));
+        Request::get(format!(
+            "/en/support/tickets/{ticket}/attachments/{attachment}{query}"
+        ))
+        .header("cookie", &cookie)
+        .body(Body::empty())
+    };
+    let response = app
+        .clone()
+        .oneshot(fetch(first.id, id, Some(first_message))?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let normalized = media::process("screen.png", PNG).map_err(|error| error.to_string())?;
     assert_eq!(
-        run(service.append(target, b"valid image")),
-        Err(AttachmentError::Unavailable)
+        to_bytes(response.into_body(), 1024).await?.as_ref(),
+        normalized.content
     );
-    assert_eq!(*service.pipeline.calls.borrow(), 0);
-}
-#[test]
-fn other_owner_message_and_ticket_are_hidden() {
-    let target = target();
-    let service = service(target);
-    let id = run(service.append(target, b"valid image")).unwrap();
-    for other in [
-        AttachmentTarget {
-            actor: Uuid::now_v7(),
-            ..target
-        },
-        AttachmentTarget {
-            message: Uuid::now_v7(),
-            ..target
-        },
-        AttachmentTarget {
-            ticket: Uuid::now_v7(),
-            ..target
-        },
+    for (ticket, message) in [
+        (second.id, second_message),
+        (first.id, second_message),
+        (first.id, internal),
     ] {
         assert_eq!(
-            run(service.append(other, b"valid image")),
-            Err(AttachmentError::NotFound)
+            app.clone()
+                .oneshot(fetch(ticket, id, Some(message))?)
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
         );
-        assert!(matches!(
-            run(service.read(other, id)),
-            Err(AttachmentError::NotFound)
-        ));
     }
-    assert_eq!(*service.pipeline.calls.borrow(), 1);
-}
-#[test]
-fn bad_input_and_invalid_processed_output_never_persist() {
-    let target = target();
-    let mut service = service(target);
-    for bytes in [&b""[..], &b"not an image"[..], &[0; 33][..]] {
+
+    let internal_attachment: Uuid = sqlx::query_scalar(
+        "INSERT INTO ticket_screenshots(ticket_id,message_id,uploader_id,request_key,mime_type,content)
+         VALUES($1,$2,$3,$4,'image/png',$5) RETURNING id",
+    )
+    .bind(first.id)
+    .bind(internal)
+    .bind(owner)
+    .bind(Uuid::now_v7())
+    .bind(&normalized.content)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(ids(pool, owner, false, first.id).await?, vec![id]);
+    for message in [None, Some(internal)] {
         assert_eq!(
-            run(service.append(target, bytes)),
-            Err(AttachmentError::InvalidInput)
+            app.clone()
+                .oneshot(fetch(first.id, internal_attachment, message)?)
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
         );
     }
-    let invalid = AttachmentTarget {
-        message: Uuid::nil(),
-        ..target
-    };
-    assert_eq!(
-        run(service.append(invalid, b"valid image")),
-        Err(AttachmentError::InvalidInput)
-    );
-    assert!(matches!(
-        run(service.read(target, Uuid::nil())),
-        Err(AttachmentError::InvalidInput)
-    ));
-    service.pipeline.invalid = true;
-    assert_eq!(
-        run(service.append(target, b"valid image")),
-        Err(AttachmentError::InvalidInput)
-    );
-    assert!(service.store.saved.borrow().is_none());
-}
-#[test]
-fn revoked_authorization_at_commit_does_not_save() {
-    let target = target();
-    let mut service = service(target);
-    service.store.deny_commit = true;
-    assert_eq!(
-        run(service.append(target, b"valid image")),
-        Err(AttachmentError::Conflict)
-    );
-    assert!(service.store.saved.borrow().is_none());
+
+    sqlx::query(
+        "UPDATE tickets SET status='closed',closed_at=now()-interval '181 days' WHERE id=$1",
+    )
+    .bind(first.id)
+    .execute(pool)
+    .await?;
+    use oteryn_db::outbox::Cleanup;
+    super::super::tickets::Retention { pool: pool.clone() }
+        .clean()
+        .await?;
+    assert_eq!(attachment_count().await?, 0);
+    Ok(())
 }

@@ -14,13 +14,13 @@ pub(crate) async fn check(
     publisher: &PublisherKey,
     route: &str,
     limit: u16,
-) -> Result<(), Response> {
+) -> Result<(), Box<Response>> {
     if !(1..=6000).contains(&limit) {
-        return Err(guard::failure(StatusCode::SERVICE_UNAVAILABLE));
+        return Err(Box::new(guard::failure(StatusCode::SERVICE_UNAVAILABLE)));
     }
     if route.starts_with("v2/") && route.ends_with("/watermark") && route != "v2/watermark" {
         if !(1..=6000).contains(&configured_limit()) {
-            return Err(guard::failure(StatusCode::SERVICE_UNAVAILABLE));
+            return Err(Box::new(guard::failure(StatusCode::SERVICE_UNAVAILABLE)));
         }
         match oteryn_db::ingest_budget::admit(
             db,
@@ -31,14 +31,14 @@ pub(crate) async fn check(
         .await
         {
             Ok(true) => (),
-            Ok(false) => return Err(limited()),
-            Err(_) => return Err(guard::failure(StatusCode::SERVICE_UNAVAILABLE)),
+            Ok(false) => return Err(Box::new(limited())),
+            Err(_) => return Err(Box::new(guard::failure(StatusCode::SERVICE_UNAVAILABLE))),
         }
     }
     match oteryn_db::ingest_budget::admit(db, publisher.as_bytes(), route, limit).await {
         Ok(true) => Ok(()),
-        Ok(false) => Err(limited()),
-        Err(_) => Err(guard::failure(StatusCode::SERVICE_UNAVAILABLE)),
+        Ok(false) => Err(Box::new(limited())),
+        Err(_) => Err(Box::new(guard::failure(StatusCode::SERVICE_UNAVAILABLE))),
     }
 }
 

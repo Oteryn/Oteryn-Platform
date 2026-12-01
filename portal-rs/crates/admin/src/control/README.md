@@ -1,22 +1,27 @@
 # Agent HTTP transport
 
 ADM-01 `oteryn.admin-control.v1`, pinned Game contract commit
-`5ff65ff759b5d5278d8531728ae604e865b1870e`. Platform only accepts incoming
+`3d4ea6ed913359c2e5aafb7ab6b890a894ff32fa`. Platform only accepts incoming
 agent requests; it never connects to Game. No operation is emulated.
+The pin includes the Game ADM-G3 read contract. Portal agent transport and
+console query submission require their existing opt-in flags, which default
+to false. Phase-2 entries and the named `analytics.query` forms are contract metadata. See
+[fixture provenance](fixtures/admin-control-v1/SOURCE.md).
 
 `PORTAL_ADMIN_CONTROL_ENABLED` defaults to false (all six routes return 404).
 When enabled, `PORTAL_ADMIN_CONTROL_AGENTS_JSON` must be a nonempty array of
 closed objects: `cn`, `identity`, `allowed_worlds`, `allowed_nodes`, optional `result_key`.
-Both scope arrays are required, with at least one identifier between them.
-Each contains exact identifiers the peer can
-claim in hello, for example `"allowed_worlds":["world-a"],"allowed_nodes":[]`. CN has the form
+Both scope arrays are required.
+Each contains exact identifiers the peer can claim in hello or continue using
+from a stored registration. An empty array grants no scope of that type.
+For example, `"allowed_worlds":["world-a"],"allowed_nodes":[]` grants only
+`world-a`. CN has the form
 `oteryn-admin-agent/<agent_id>`. Identity is exactly one of
 `{"san":"exact verified SAN"}` or `{"spki":"base64url SHA-256"}`. A result
 key has `public_key` (base64url Ed25519), `not_before`, `not_after` (Unix seconds).
 Only public key material belongs in this configuration. Duplicate CNs or
-transport identities fail startup. The database pool needs at least two
-connections: duplicate-result serialization holds one connection while the
-existing store commits its audited state transition on another.
+transport identities fail startup. Configure a current result key before
+delivering requests. The transport requires a pool with at least two connections.
 
 The trusted TLS adapter must insert both the existing guard's `VerifiedClient`
 and a `VerifiedAgent` from the verified certificate. Neither is derived from
@@ -50,23 +55,25 @@ framing ratified by the owner on 2026-11-19
 
 - `hello`: `agent_id`, `build_revision`, `catalog_digest` (32 bytes, unpadded
   base64url), `operations` (`operation`, `version`), `worlds`, `nodes`, positive
-  `owner_epoch`, RFC3339 `clock`. Each operation's kind comes from the trusted
-  catalogue (`catalog::advertised_kind`); an unknown operation or version is
-  refused with 400 `ADM_UNKNOWN_OPERATION`.
+  `owner_epoch`, RFC3339 `clock`. Phase-2 catalog entries are omitted from the
+  registered capabilities. Game advertises the 13 registered read executors at
+  this pin. Each accepted operation's kind comes from the
+  trusted catalog (`catalog::advertised_kind`). Other unknown operations or
+  versions are refused with 400 `ADM_UNKNOWN_OPERATION`.
 - `channel`: `agent_id`, `owner_epoch`, optional `wait_seconds` (0–25, default 0),
   optional `limit` (1–32, default 32). Returns a JSON array of at most `limit`
-  signed request envelopes. Delivery is claimed once and records the owner epoch;
-  expired requests are never returned. Disconnected or ambiguous owners deny.
-- `results`: the bare closed ADM-01 result envelope. Agent ID must match TLS
-  evidence. A configured result key verifies the signature before storage. The
-  result is bound to the epoch its request was delivered under; if that agent no
-  longer owns the request at that epoch (a newer epoch, its own included, or no
-  recorded delivery) it is refused with 409 `ADM_AGENT_SUPERSEDED`. After
-  ownership checks, exact stored retries are acknowledged without another
-  result or audit row. New successful read results must match the pinned schema
-  for the stored operation and version. Missing read schemas and invalid read
-  payloads return 400 `ADM_INVALID_PARAMS`. Commands use the existing receipt
-  path. Conflicting transitions are refused.
+  signed request envelopes for qualified v1 reads. Delivery requires a current
+  result key and configured scope. It is claimed once and records the owner epoch.
+  Expired requests are never returned. Disconnected or ambiguous owners deny.
+  `db.status`, `db.migrations.list`, and `admin.policy.get` are global reads
+  with an empty signed target. Other Game reads require their catalogued scope.
+- `results`: the bare closed ADM-01 result envelope. The current configured
+  result key and TLS agent identity authenticate every receipt. The stored
+  assignment, target scope and delivery epoch must match. A superseded owner
+  or a request without a matching delivery receives 409 `ADM_AGENT_SUPERSEDED`.
+  The stored operation and version select the payload schema. Exact retries are
+  acknowledged after those checks without another result or audit row. New
+  receipts and legal state transitions commit together before acknowledgment.
 - `stream`: `agent_id`, `owner_epoch`, `request_id`, nonempty `chunks` array of
   `index` (0–63) and `data` (unpadded base64url). Decoded chunks are at most 1 MiB;
   the primary key and index bound limit the complete request to 64 chunks across
@@ -128,6 +135,12 @@ window come from `PORTAL_ADMIN_CONTROL_SIGNER_KEY_ID`,
 `PORTAL_ADMIN_CONTROL_SIGNER_NOT_AFTER` (Unix seconds). Each agent needs its
 configured result verification key. Missing custody or verification authority
 refuses queries. No private material is included in browser responses.
+
+Game migration 3076 creates the curated `admin_read` views and the
+`oteryn_game_admin_read` NOLOGIN role. The deployed Game read login must have
+`CONNECT` on the Game database and membership in `oteryn_game_admin_read`.
+Enable individual reads in the pinned Game policy and keep the portal staff
+console flag off unless this access is intended.
 
 Admission rechecks staff permissions and the browser's durable MFA grant, live
 agent scope and query capability, and the four-query per-actor limit. The signed

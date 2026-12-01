@@ -1,6 +1,6 @@
 //! Bounded transient-source recovery. Every attempt retains the exact configured
 //! source fences; malformed/integrity failures never turn into a retry bypass.
-use super::{CatalogStore, Error, Result, Source};
+use super::{Error, Result, Source, review, verify_artifact};
 use sqlx::PgPool;
 use std::{
     sync::{
@@ -57,28 +57,90 @@ impl RetryPolicy {
     }
 }
 pub(super) async fn read_source(db: &PgPool, source: &Source, publish: bool) -> Result<String> {
-    read_observed(db, source, publish, None).await
+    read_observed(db, source, publish, &mut None).await
 }
 async fn read_observed(
     db: &PgPool,
     source: &Source,
     publish: bool,
-    observed: Option<&Option<String>>,
+    observed: &mut Option<review::Cut>,
 ) -> Result<String> {
-    // A persisted publication is already verified source evidence. All six fences
-    // and the independently configured byte SHA must match; no producer I/O here.
-    if publish
-        && CatalogStore::new(db.clone(), Some(source.clone()))
-            .active_version_id()
-            .await?
-            .is_some()
-    {
-        return Ok(source.fence.snapshot_id.clone());
-    }
-    let candidate = source.fetch().await?;
-    candidate.persist_inactive(db).await?;
     if publish {
-        candidate.publish_if_current(db, observed).await?;
+        // Match CatalogStore's publication and source fences in the same read
+        // that selects the retained bytes.
+        let fence = &source.fence;
+        // An operator rollback keeps the configured pin while another retained
+        // snapshot is active; the pinned bytes are re-verified either way.
+        let artifact: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT pinned.artifact
+             FROM world_catalog_publication p
+             JOIN world_catalog_versions v USING(snapshot_id)
+             JOIN world_catalog_candidates c USING(snapshot_id)
+             JOIN world_catalog_candidates pinned
+               ON pinned.snapshot_id=COALESCE(p.configured_snapshot_id,p.snapshot_id)
+             WHERE p.singleton
+               AND (p.authority_epoch IS NULL OR p.authority_epoch=c.authority_epoch)
+               AND (p.rollback_selected OR p.snapshot_id=pinned.snapshot_id)
+               AND (c.authority_epoch,c.ruleset_id,c.content_profile_id)
+                   = (pinned.authority_epoch,pinned.ruleset_id,pinned.content_profile_id)
+               AND pinned.snapshot_id=$1 AND pinned.artifact_sha256=$2
+               AND pinned.source_revision=$3 AND pinned.authority_epoch=$4
+               AND pinned.ruleset_id=$5 AND pinned.content_profile_id=$6",
+        )
+        .bind(&fence.snapshot_id)
+        .bind(&source.expected_sha256)
+        .bind(&fence.source_revision)
+        .bind(&fence.authority_epoch)
+        .bind(&fence.ruleset_id)
+        .bind(&fence.content_profile_id)
+        .fetch_optional(db)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+        if let Some(artifact) = artifact {
+            let fence = fence.clone();
+            let expected_sha256 = source.expected_sha256.clone();
+            return tokio::task::spawn_blocking(move || {
+                verify_artifact(&artifact, expected_sha256.as_bytes(), &fence)
+                    .map(|(snapshot, _)| snapshot.snapshot_id)
+            })
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        }
+    }
+    if publish && observed.is_none() {
+        *observed = Some(
+            review::cut(db, false)
+                .await
+                .map_err(|_| Error::Unavailable)?,
+        );
+    }
+    let pin = review::Pin::from(source);
+    let authorized = match observed.as_ref() {
+        Some(cut) => review::is_authorized(db, &pin, cut)
+            .await
+            .map_err(|_| Error::Unavailable)?,
+        None => false,
+    };
+    let candidate = if authorized {
+        source.read_persisted(db).await?
+    } else {
+        source.fetch().await?
+    };
+    candidate.persist_inactive(db).await?;
+    if let Some(cut) = observed.as_ref() {
+        if authorized
+            || review::is_authorized(db, &pin, cut)
+                .await
+                .map_err(|_| Error::Unavailable)?
+        {
+            candidate.publish_if_current(db, Some(cut)).await?;
+        } else if review::candidate(db, candidate.snapshot_id())
+            .await
+            .map_err(|_| Error::Unavailable)?
+            .is_some_and(|candidate| candidate.retired)
+        {
+            return Err(Error::ProvenanceConflict);
+        }
     }
     Ok(candidate.snapshot_id().into())
 }
@@ -93,13 +155,10 @@ pub(super) async fn run(
     // replacement wins over this in-flight fetch.
     let mut observed = None;
     for attempt in 0..policy.max_attempts {
-        let result = tokio::time::timeout(Duration::from_secs(60), async {
-            if publish && observed.is_none() {
-                observed = Some(sqlx::query_scalar("SELECT COALESCE(configured_snapshot_id,snapshot_id) FROM world_catalog_publication WHERE singleton")
-                    .fetch_one(db).await.map_err(|_| Error::Unavailable)?);
-            }
-            read_observed(db, source, publish, observed.as_ref()).await
-        })
+        let result = tokio::time::timeout(
+            Duration::from_secs(60),
+            read_observed(db, source, publish, &mut observed),
+        )
         .await
         .unwrap_or(Err(Error::Unavailable));
         match result {

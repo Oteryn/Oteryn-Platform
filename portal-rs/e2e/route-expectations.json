@@ -149,7 +149,7 @@
     "actor": "staff",
     "method": "GET",
     "status": 200,
-    "reason": "page, redirect alias or resource read"
+    "reason": "step-up form for a valid request ID"
   },
   {
     "crate": "admin",
@@ -277,7 +277,7 @@
     "actor": "player",
     "method": "GET",
     "status": 503,
-    "reason": "authority or projection unavailable"
+    "reason": "tile source unavailable without an active map publication"
   },
   {
     "crate": "bazaar",
@@ -1284,8 +1284,8 @@
     "route": "/{lang}/collection/{character}",
     "actor": "player",
     "method": "GET",
-    "status": 503,
-    "reason": "authority or projection unavailable"
+    "status": 403,
+    "reason": "character is outside the browser account portfolio"
   },
   {
     "crate": "minigames",
@@ -1300,8 +1300,8 @@
     "route": "/{lang}/collection/{character}/cards/{id}/image",
     "actor": "player",
     "method": "GET",
-    "status": 503,
-    "reason": "authority or projection unavailable"
+    "status": 403,
+    "reason": "character is outside the browser account portfolio"
   },
   {
     "crate": "minigames",
@@ -1428,16 +1428,16 @@
     "route": "/api/v1/account/summary",
     "actor": "player",
     "method": "GET",
-    "status": 503,
-    "reason": "authority or projection unavailable"
+    "status": 401,
+    "reason": "browser session alone cannot authorize the bearer-only account API"
   },
   {
     "crate": "player-api",
     "route": "/api/v1/feed",
     "actor": "player",
     "method": "GET",
-    "status": 503,
-    "reason": "authority or projection unavailable"
+    "status": 401,
+    "reason": "browser session alone cannot authorize the bearer-only feed API"
   },
   {
     "crate": "player-api",
@@ -1492,8 +1492,8 @@
     "route": "/{lang}/account/hunts/{id}",
     "actor": "player",
     "method": "GET",
-    "status": 404,
-    "reason": "missing fixture reference is refused"
+    "status": 503,
+    "reason": "qualified hunt authority is unavailable before lookup"
   },
   {
     "crate": "playerdata",
@@ -1548,8 +1548,8 @@
     "route": "/{lang}/atlas/places",
     "actor": "player",
     "method": "GET",
-    "status": 503,
-    "reason": "authority or projection unavailable"
+    "status": 200,
+    "reason": "participation settings stay available without the cohort source"
   },
   {
     "crate": "playerdata",

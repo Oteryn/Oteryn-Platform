@@ -1,7 +1,7 @@
 use super::*;
 use oteryn_identity::accounts::Accounts;
-use oteryn_world::WorldStore;
-use sqlx::{PgPool, Row};
+use oteryn_world::{VersionStatus, WorldStore};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 
 #[derive(Debug, Clone)]
 pub struct Puzzles {
@@ -79,21 +79,45 @@ impl Puzzles {
     ) -> Result<Uuid, Error> {
         self.enabled()?;
         self.visible(&definition).await?;
+        let mut tx = crate::browser::begin(&self.pool).await?;
+        let id = self
+            .insert_publication(&mut tx, day, &definition, media)
+            .await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    pub(super) async fn source_commit(&self, version: Uuid) -> Result<String, Error> {
+        let report = self
+            .world
+            .import_report(version)
+            .await
+            .map_err(|_| Error::Unavailable)?
+            .filter(|report| report.status == VersionStatus::Ready)
+            .ok_or(Error::Unavailable)?;
+        Ok(report.source_commit)
+    }
+
+    pub(super) async fn insert_publication(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        day: Date,
+        definition: &Definition,
+        media: Option<Media>,
+    ) -> Result<Uuid, Error> {
+        self.visible_locked(tx, definition).await?;
         match (&media, definition.kind) {
             (None, Kind::Quiz) => {}
             (Some(media), Kind::Monster | Kind::Atlas) if media.kind == definition.kind => {
-                let report = self
-                    .world
-                    .import_report(definition.world_version)
-                    .await
-                    .map_err(|_| Error::Unavailable)?
-                    .ok_or(Error::Unavailable)?;
-                let expected = if definition.kind == Kind::Monster {
-                    report.source_commit
-                } else {
-                    definition.world_version.to_string()
-                };
-                if media.version != expected
+                // Entity visibility fences the publication UUID independently of
+                // the source commit that names both media pipelines' artifacts.
+                let expected: Option<String> = sqlx::query_scalar(
+                    "SELECT source_commit FROM world_versions WHERE id=$1 AND status='ready' FOR SHARE",
+                )
+                .bind(definition.world_version)
+                .fetch_optional(&mut **tx)
+                .await?;
+                if expected.as_deref() != Some(media.source_commit.as_str())
                     || media.bytes.is_empty()
                     || media.bytes.len() > 1_048_576
                 {
@@ -102,17 +126,14 @@ impl Puzzles {
             }
             _ => return Err(Error::Invalid),
         }
-        let mut tx = crate::browser::begin(&self.pool).await?;
-        self.visible_locked(&mut tx, &definition).await?;
         let id = Uuid::now_v7();
         let result = sqlx::query("INSERT INTO puzzles_daily (id,day,kind,world_version,definition,image) SELECT $1,$2,$3,$4,$5,$6 WHERE $2 >= (clock_timestamp() AT TIME ZONE 'UTC')::date ON CONFLICT (day,kind) DO NOTHING")
             .bind(id).bind(day).bind(definition.kind.key()).bind(definition.world_version)
-            .bind(sqlx::types::Json(&definition)).bind(media.map(|media| media.bytes))
-            .execute(&mut *tx).await?;
+            .bind(sqlx::types::Json(definition)).bind(media.map(|media| media.bytes))
+            .execute(&mut **tx).await?;
         if result.rows_affected() == 0 {
             return Err(Error::Conflict);
         }
-        tx.commit().await?;
         Ok(id)
     }
     pub async fn today(&self, account: Uuid) -> Result<Vec<Daily>, Error> {

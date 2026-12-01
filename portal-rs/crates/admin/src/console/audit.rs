@@ -1,14 +1,45 @@
 //! Combined Platform audit and verified Game ledger, joined visually by request id.
 use super::access::{Backend, Console, Error, Page, language, tr};
-use crate::rbac::CheckContext;
+use crate::rbac::{BuiltInRole, CheckContext, Permission};
+use askama::Template;
 use axum::{
     Extension,
     extract::{Query, State},
-    response::Response,
+    http::header,
+    response::{Html, IntoResponse, Response},
 };
 use serde::Deserialize;
-use std::sync::Arc;
+use serde_json::Value;
+use sqlx::{PgPool, Postgres, QueryBuilder};
+use std::{str::FromStr, sync::Arc};
+use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use uuid::Uuid;
+
+const PAGE_SIZE: usize = 100;
+const TARGET: &str =
+    "COALESCE(admin_control_target->>'character_id', admin_control_target->>'view', target)";
+
+#[derive(Debug, Clone, Copy)]
+pub struct Cursor {
+    created_at: OffsetDateTime,
+    id: Uuid,
+}
+
+impl FromStr for Cursor {
+    type Err = &'static str;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        const INVALID: &str = "Invalid audit cursor";
+        if input.len() > 80 {
+            return Err(INVALID);
+        }
+        let (timestamp, id) = input.split_once('~').ok_or(INVALID)?;
+        Ok(Self {
+            created_at: OffsetDateTime::parse(timestamp, &Rfc3339).map_err(|_| INVALID)?,
+            id: id.parse().map_err(|_| INVALID)?,
+        })
+    }
+}
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Filter {
@@ -21,6 +52,8 @@ pub struct Filter {
     pub operation: Option<String>,
     #[serde(default, deserialize_with = "optional")]
     pub target: Option<String>,
+    #[serde(default, deserialize_with = "optional")]
+    pub before: Option<Cursor>,
 }
 fn optional<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
@@ -64,6 +97,234 @@ pub struct LedgerRow {
     pub status: String,
     pub observed_at: String,
 }
+pub(crate) struct Rows {
+    pub heading: String,
+    pub count: String,
+    pub entries: Vec<Entry>,
+    pub next_query: Option<String>,
+}
+
+pub(crate) struct Entry {
+    pub details: String,
+    pub changes: Vec<String>,
+    pub timestamp: String,
+    pub datetime: String,
+}
+
+#[derive(Template)]
+#[template(path = "audit.html", config = "src/console/templates/askama.toml")]
+struct AuditPage {
+    page: Page,
+}
+
+#[derive(sqlx::FromRow)]
+struct Event {
+    id: Uuid,
+    request_id: Uuid,
+    admin: String,
+    action: String,
+    operation: String,
+    target: String,
+    created_at: OffsetDateTime,
+    before: Value,
+    after: Value,
+}
+
+async fn platform_rows(pool: &PgPool, filter: &Filter, lang: &str) -> Result<Rows, Error> {
+    let mut query = QueryBuilder::<Postgres>::new(
+        "SELECT id, request_id, COALESCE(actor::text, actor_source, '') AS admin,
+                action, COALESCE(operation, action) AS operation, ",
+    );
+    query
+        .push(TARGET)
+        .push(" AS target, created_at, before, after FROM audit_log WHERE TRUE");
+    if let Some(request) = filter.request_id {
+        query.push(" AND request_id = ").push_bind(request);
+    }
+    if let Some(admin) = filter.admin {
+        query.push(" AND actor = ").push_bind(admin);
+    }
+    if let Some(operation) = &filter.operation {
+        query
+            .push(" AND COALESCE(operation, action) = ")
+            .push_bind(operation);
+    }
+    if let Some(target) = &filter.target {
+        query
+            .push(" AND ")
+            .push(TARGET)
+            .push(" = ")
+            .push_bind(target);
+    }
+    if let Some(cursor) = filter.before {
+        query
+            .push(" AND (created_at, id) < (")
+            .push_bind(cursor.created_at)
+            .push(", ")
+            .push_bind(cursor.id)
+            .push(")");
+    }
+    let mut events = query
+        .push(" ORDER BY created_at DESC, id DESC LIMIT ")
+        .push_bind(PAGE_SIZE as i64 + 1)
+        .build_query_as::<Event>()
+        .fetch_all(pool)
+        .await?;
+    let has_more = events.len() > PAGE_SIZE;
+    events.truncate(PAGE_SIZE);
+    let next_query = if has_more {
+        Some(next_query(
+            filter,
+            lang,
+            events.last().ok_or(Error::Unavailable)?,
+        )?)
+    } else {
+        None
+    };
+    let mut args = fluent_bundle::FluentArgs::new();
+    args.set("count", events.len());
+    let count =
+        super::locale::message(lang, "audit-count", Some(&args), true).ok_or(Error::Unavailable)?;
+    Ok(Rows {
+        heading: if lang == "pl" {
+            "Platforma · dziennik audytu".into()
+        } else {
+            "Platform · audit log".into()
+        },
+        count,
+        entries: events
+            .into_iter()
+            .map(|event| Entry {
+                details: format!(
+                    "{} · {} · {} · {}",
+                    event.request_id, event.admin, event.operation, event.target
+                ),
+                changes: diff(&event.action, &event.before, &event.after),
+                timestamp: super::locale::date(lang, event.created_at),
+                datetime: event
+                    .created_at
+                    .to_offset(UtcOffset::UTC)
+                    .format(&Rfc3339)
+                    .unwrap_or_default(),
+            })
+            .collect(),
+        next_query,
+    })
+}
+
+fn next_query(filter: &Filter, lang: &str, last: &Event) -> Result<String, Error> {
+    let timestamp = last
+        .created_at
+        .to_offset(UtcOffset::UTC)
+        .format(&Rfc3339)
+        .map_err(|_| Error::Unavailable)?;
+    let cursor = format!("{timestamp}~{}", last.id);
+    let request_id = filter.request_id.map(|id| id.to_string());
+    let admin = filter.admin.map(|id| id.to_string());
+    let pairs = [
+        ("lang", Some(lang)),
+        ("request_id", request_id.as_deref()),
+        ("admin", admin.as_deref()),
+        ("operation", filter.operation.as_deref()),
+        ("target", filter.target.as_deref()),
+        ("before", Some(cursor.as_str())),
+    ];
+    serde_urlencoded::to_string(
+        pairs
+            .into_iter()
+            .filter_map(|(key, value)| value.map(|value| (key, value)))
+            .collect::<Vec<_>>(),
+    )
+    .map_err(|_| Error::Unavailable)
+}
+
+enum Field {
+    Bool,
+    Id,
+    Role,
+    Permissions,
+    ControlStatus,
+    Choice(&'static [&'static str]),
+}
+
+impl Field {
+    fn value(&self, value: &Value) -> Option<String> {
+        match self {
+            Self::Bool => value.as_bool().map(|value| value.to_string()),
+            Self::Id => value
+                .as_str()?
+                .parse::<Uuid>()
+                .ok()
+                .map(|id| id.to_string()),
+            Self::Role => Self::Id.value(value).or_else(|| {
+                BuiltInRole::ALL
+                    .iter()
+                    .map(|role| role.key())
+                    .find(|key| Some(*key) == value.as_str())
+                    .map(str::to_owned)
+            }),
+            Self::Permissions => {
+                let permissions = value.as_array()?;
+                if permissions.len() > Permission::ALL.len() {
+                    return None;
+                }
+                let keys: Option<Vec<_>> = permissions
+                    .iter()
+                    .map(|item| Some(item.as_str()?.parse::<Permission>().ok()?.as_str()))
+                    .collect();
+                Some(format!("[{}]", keys?.join(", ")))
+            }
+            Self::ControlStatus => crate::control::Status::deserialize(value)
+                .ok()
+                .map(|status| status.as_str().to_owned()),
+            Self::Choice(choices) => {
+                let text = value.as_str()?;
+                choices.contains(&text).then(|| text.to_owned())
+            }
+        }
+    }
+}
+
+/// Both the writer's action and the value type constrain what can be displayed.
+fn diff(action: &str, before: &Value, after: &Value) -> Vec<String> {
+    let fields: &[(&str, Field)] = match action {
+        "rbac.role.created" | "rbac.role.permissions_changed" => {
+            &[("permissions", Field::Permissions)]
+        }
+        "rbac.role.granted" | "rbac.role.revoked" => {
+            &[("role", Field::Role), ("assigned", Field::Bool)]
+        }
+        "rbac.invitation.created" | "rbac.invitation.revoked" | "rbac.invitation.accepted" => &[
+            ("role", Field::Role),
+            ("assigned", Field::Bool),
+            ("status", Field::Choice(&["pending", "revoked", "accepted"])),
+        ],
+        "admin.access.denied" => &[("allowed", Field::Bool)],
+        "admin.control.transition" => &[("status", Field::ControlStatus)],
+        "registration.policy.confirmed" => &[("confirmed", Field::Bool)],
+        "cms.news_media_replaced" => &[("media_id", Field::Id)],
+        "news.discussion.moderated" => &[(
+            "status",
+            Field::Choice(&["pending", "published", "rejected", "hidden"]),
+        )],
+        _ => &[],
+    };
+    fields
+        .iter()
+        .filter_map(|(key, field)| {
+            let old = before.get(*key).and_then(|v| field.value(v));
+            let new = after.get(*key).and_then(|v| field.value(v));
+            (old != new).then(|| {
+                format!(
+                    "{key}: {} → {}",
+                    old.as_deref().unwrap_or("—"),
+                    new.as_deref().unwrap_or("—")
+                )
+            })
+        })
+        .collect()
+}
+
 pub(crate) async fn page<B: Backend>(
     State(state): State<Arc<Console<B>>>,
     Extension(actor): Extension<CheckContext>,
@@ -77,25 +338,10 @@ pub(crate) async fn page<B: Backend>(
         return Err(Error::Denied);
     }
     filter.validate()?;
-    let lang = language(filter.lang.as_deref())?;
+    let lang = super::locale::select(filter.lang.as_deref(), &headers).ok_or(Error::BadInput)?;
     let mut page = Page::new(lang, "audit");
-    page.filters = true;
     if platform {
-        let rows: Vec<(Uuid,Option<Uuid>,String,String,String)> = sqlx::query_as("SELECT request_id, actor, COALESCE(operation,action), COALESCE(admin_control_target->>'character_id',admin_control_target->>'view',target), created_at::text FROM audit_log WHERE ($1::uuid IS NULL OR request_id=$1) AND ($2::uuid IS NULL OR actor=$2) AND ($3::text IS NULL OR COALESCE(operation,action)=$3) AND ($4::text IS NULL OR COALESCE(admin_control_target->>'character_id',admin_control_target->>'view',target)=$4) ORDER BY created_at DESC, id DESC LIMIT 100")
-            .bind(filter.request_id).bind(filter.admin).bind(&filter.operation).bind(&filter.target).fetch_all(&state.pool).await?;
-        page.section(
-            "platform-source",
-            Some(
-                rows.into_iter()
-                    .map(|(request, admin, operation, target, time)| {
-                        format!(
-                            "{request} · {} · {operation} · {target} · {time}",
-                            admin.map(|id| id.to_string()).unwrap_or_default()
-                        )
-                    })
-                    .collect(),
-            ),
-        );
+        page.audit_rows = Some(platform_rows(&state.pool, &filter, lang).await?);
     }
     let ledger = if game && state.backend.advertised("admin.ledger.query").await {
         state
@@ -158,5 +404,20 @@ pub(crate) async fn page<B: Backend>(
             "game-source"
         },
     );
-    page.response()
+    page.audit_filter = Some(filter);
+    let html = AuditPage { page }
+        .render()
+        .map_err(|_| Error::Unavailable)?;
+    Ok((
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        Html(html),
+    )
+        .into_response())
 }
+
+#[cfg(test)]
+#[path = "audit_tests.rs"]
+mod tests;

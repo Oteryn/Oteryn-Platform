@@ -50,8 +50,23 @@ provenance fences, support/completeness, keys/endpoints and resource bounds befo
 transactionally storing the immutable artifact and derived carrier cache.
 
 `OTERYN_WORLD_CATALOG_PUBLICATION_ENABLED=true` additionally enables production
-wiki publication; it defaults **off**. Only `supported + complete` categories
-are projected from verified cache carriers. Unsupported, partial or unknown
+wiki publication. It defaults **off**. A refresh stages each verified snapshot
+for review. With `OTERYN_WORLD_ADMIN=true`, staff can inspect a recent snapshot
+in `/admin/world` and compare capability coverage, counts and up to 50 changed
+record keys with the active native snapshot. Older imports show record counts
+and gain saved coverage when verified again.
+
+A staff member with confirmed MFA and `game_catalog.snapshots.activate` can
+authorize the exact configured snapshot after review. The audit receipt records
+its SHA-256, source revision, epoch, ruleset, profile and both publication
+pointers at review time. Refresh uses the persisted verified artifact after
+authorization. Restart serve to run the next refresh. A different candidate or
+changed publication pointers require a new review. A retired epoch remains
+blocked by the authority fence.
+Refresh records the activation against the original authorization in the
+publication transaction. Existing exact-match active snapshots remain usable.
+
+Only `supported + complete` categories are projected from verified cache carriers. Unsupported, partial or unknown
 categories return 503. A category missing required wiki names (or quest
 classification) also refuses; no name is inferred from a native key. Wiki
 home/search aggregate the complete, presentable categories; none
@@ -62,8 +77,8 @@ Publication atomically replaces a dedicated wiki pointer and rebuilds derived
 or insert/change `world_visibility` approvals. Refresh is idempotent per snapshot.
 The existing `/admin/world` staff action independently approves or denies each
 native key under the same RBAC, MFA, CSRF and transactional audit controls. Native
-versions cannot be published through the legacy/map action or given Platform-authored
-replacement names. Source changes/removals never inherit public facts from an old
+versions use the native review action and retain their Game-authored names.
+Source changes/removals never inherit public facts from an old
 snapshot; approvals alone cannot publish missing entries.
 
 G-2 is resolved at Game `main` `669d5af5261a60d347167b7c880a4498aebe72ed` (merged #3025):

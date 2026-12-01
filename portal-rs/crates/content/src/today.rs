@@ -106,7 +106,7 @@ async fn latest_news(
     lang: &str,
     at: OffsetDateTime,
 ) -> Result<Vec<Item>, sqlx::Error> {
-    let rows:Vec<(String,String,String)>=sqlx::query_as("SELECT slug,CASE WHEN $1='pl' THEN title_pl ELSE title END,CASE WHEN $1='pl' THEN body_pl ELSE body END FROM news WHERE published_at <= $2 AND ($1='en' OR (translation_published_at <= $2 AND translation_source_updated_at >= updated_at AND length(trim(title_pl))>0 AND length(trim(body_pl))>0)) ORDER BY published_at DESC,id DESC LIMIT 3").bind(lang).bind(at).fetch_all(pool).await?;
+    let rows:Vec<(String,String,String)>=sqlx::query_as("SELECT slug,CASE WHEN $1='pl' THEN title_pl ELSE title END,CASE WHEN $1='pl' THEN body_pl ELSE body END FROM news WHERE published_at <= $2 AND (expires_at IS NULL OR $2 < expires_at) AND ($1='en' OR (translation_published_at <= $2 AND translation_source_updated_at >= updated_at AND length(trim(title_pl))>0 AND length(trim(body_pl))>0)) ORDER BY published_at DESC,id DESC LIMIT 3").bind(lang).bind(at).fetch_all(pool).await?;
     Ok(rows
         .into_iter()
         .map(|(slug, title, body)| Item {
@@ -138,9 +138,9 @@ pub(crate) fn escape(s: &str) -> String {
 }
 fn text(lang: &str, key: &str) -> String {
     let source = if lang == "pl" {
-        "today = Dziś\nannouncements = Ogłoszenia\nevents = Wydarzenia\nnews = Aktualności\nliveops = Status świata\nempty = Brak aktualnych treści.\nunavailable = Dane są teraz niedostępne.\npartial = Część źródeł jest niedostępna.\nall-unavailable = Wszystkie źródła są teraz niedostępne.\nview = Zobacz\ninfo = Informacja\nmaintenance = Przerwa techniczna\nwarning = Ostrzeżenie"
+        "announcements = Ogłoszenia\nevents = Wydarzenia\nnews = Aktualności\nliveops = Status świata\nempty = Brak aktualnych treści.\nunavailable = Dane są teraz niedostępne.\npartial = Część źródeł jest niedostępna.\nall-unavailable = Wszystkie źródła są teraz niedostępne.\nview = Zobacz\ninfo = Informacja\nmaintenance = Przerwa techniczna\nwarning = Ostrzeżenie"
     } else {
-        "today = Today\nannouncements = Announcements\nevents = Events\nnews = News\nliveops = World status\nempty = No current content.\nunavailable = Data is currently unavailable.\npartial = Some sources are unavailable.\nall-unavailable = All sources are currently unavailable.\nview = View\ninfo = Information\nmaintenance = Maintenance\nwarning = Warning"
+        "announcements = Announcements\nevents = Events\nnews = News\nliveops = World status\nempty = No current content.\nunavailable = Data is currently unavailable.\npartial = Some sources are unavailable.\nall-unavailable = All sources are currently unavailable.\nview = View\ninfo = Information\nmaintenance = Maintenance\nwarning = Warning"
     };
     let Ok(locale) = lang.parse::<unic_langid::LanguageIdentifier>() else {
         return String::new();
@@ -192,25 +192,45 @@ pub async fn render_ticker(pool: &PgPool, lang: &str, at: OffsetDateTime) -> Str
     if card.state == SourceState::Empty {
         return String::new();
     }
-    format!(
-        "<aside aria-label=\"{}\" class=\"op-stack\">{}</aside>",
-        text(lang, "announcements"),
+    ticker_markup(
+        lang,
         if card.state == SourceState::Unavailable {
             format!("<p>{}</p>", text(lang, "unavailable"))
         } else {
             render_items(&card.items)
-        }
+        },
     )
+}
+
+fn ticker_markup(lang: &str, body: String) -> String {
+    format!(
+        "<aside aria-label=\"{}\" class=\"op-stack\">{body}</aside>",
+        text(lang, "announcements"),
+    )
+}
+
+pub(crate) fn preview_announcement(
+    lang: &str,
+    announcement: Announcement,
+) -> axum::response::Response {
+    oteryn_web::render(&Page {
+        lang,
+        title: text(lang, "announcements"),
+        body: ticker_markup(lang, render_items(&[item(announcement, lang)])),
+        preview_notice: crate::preview::notice(lang),
+    })
 }
 #[derive(askama::Template)]
 #[template(
-    source = "<!doctype html><html lang=\"{{ lang }}\" class=\"op-theme\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"><link rel=\"stylesheet\" href=\"/static/css/app.css\"></head><body><main class=\"op-stack\"><h1>{{ title }}</h1>{{ body|safe }}</main></body></html>",
-    ext = "html"
+    source = "<!doctype html><html lang=\"{{ lang }}\" class=\"op-theme\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"><link rel=\"stylesheet\" href=\"/static/css/app.css\"></head><body><main class=\"op-stack\">{% include \"content/preview_notice.html\" %}<h1>{{ title }}</h1>{{ body|safe }}</main></body></html>",
+    ext = "html",
+    config = "src/pages/askama.toml"
 )]
 struct Page<'a> {
     lang: &'a str,
     title: String,
     body: String,
+    preview_notice: String,
 }
 #[derive(Default, serde::Deserialize)]
 struct Options {
@@ -297,8 +317,9 @@ async fn digest(pool: &PgPool, lang: &str) -> Result<Response, StatusCode> {
     }
     let html = Page {
         lang,
-        title: text(lang, "today"),
+        title: oteryn_ui::text(lang, "thais-home-today"),
         body,
+        preview_notice: String::new(),
     }
     .render()
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -340,8 +361,6 @@ mod tests {
         assert_eq!(page_state(&cards), PageState::Partial);
         cards[0].state = SourceState::Unavailable;
         assert_eq!(page_state(&cards), PageState::Unavailable);
-        assert_eq!(text("pl", "today"), "Dziś");
-        assert_eq!(text("en", "today"), "Today");
         assert!(language("unknown").is_err());
     }
 }

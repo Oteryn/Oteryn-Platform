@@ -178,7 +178,7 @@ async fn handle(
     if let Err(response) =
         budget::check(&state.db, &publisher, &route, budget::configured_limit()).await
     {
-        return response;
+        return *response;
     }
     match apply(&state.db, &publication).await {
         Ok(result) => {
@@ -265,7 +265,15 @@ async fn apply(db: &PgPool, p: &Publication) -> Result<&'static str, ApplyError>
             }
         }
     }
-    sqlx::query("INSERT INTO public_snapshots (family,subject,is_watermark,epoch,version,watermark,payload) VALUES ($1,$2,$3,$4::numeric,$5::numeric,$6,$7) ON CONFLICT (family,subject,is_watermark) DO UPDATE SET previous_snapshot=jsonb_build_object('epoch',public_snapshots.epoch::text,'version',public_snapshots.version::text,'watermark',public_snapshots.watermark,'payload',public_snapshots.payload),epoch=EXCLUDED.epoch,version=EXCLUDED.version,watermark=EXCLUDED.watermark,payload=EXCLUDED.payload")
+    sqlx::query("INSERT INTO public_snapshots (family,subject,is_watermark,epoch,version,watermark,payload,profile_name_observed_at) VALUES ($1,$2,$3,$4::numeric,$5::numeric,$6,$7,CASE WHEN $1='character_profile' AND NOT $3 AND jsonb_array_length($7->'profile')=1 THEN $6 END) ON CONFLICT (family,subject,is_watermark) DO UPDATE SET previous_snapshot=jsonb_build_object('epoch',public_snapshots.epoch::text,'version',public_snapshots.version::text,'watermark',public_snapshots.watermark,'payload',public_snapshots.payload),epoch=EXCLUDED.epoch,version=EXCLUDED.version,watermark=EXCLUDED.watermark,payload=EXCLUDED.payload,
+     profile_name_observed_at=CASE
+         WHEN EXCLUDED.profile_name_observed_at IS NOT NULL
+           AND public_snapshots.epoch=EXCLUDED.epoch
+           AND public_snapshots.payload->'profile'->0->>'name'=EXCLUDED.payload->'profile'->0->>'name'
+           AND public_snapshots.payload->'profile'->0->>'world_id'=EXCLUDED.payload->'profile'->0->>'world_id'
+         THEN COALESCE(public_snapshots.profile_name_observed_at,public_snapshots.watermark)
+         ELSE EXCLUDED.profile_name_observed_at
+     END")
  .bind(family).bind(&p.subject).bind(p.watermark).bind(&p.epoch).bind(&p.revision).bind(p.observed).bind(&p.payload).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok("accepted")

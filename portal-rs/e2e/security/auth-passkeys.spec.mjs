@@ -30,11 +30,13 @@ test('Chromium WebAuthn registers, signs in with, and removes a discoverable pas
     });
     expect(response.status(), `passkey POST ${endpoint} requires CSRF`).toBe(403);
   }
-  async function ceremony(button, endpoint) {
+  async function removePasskey(button, endpoint) {
     const request = page.waitForResponse(response => response.request().method() === 'POST' &&
       new URL(response.url()).pathname === route + endpoint);
     await button.click();
-    expect((await request).status()).toBe(200);
+    const response = await request;
+    expect(response.status()).toBe(303);
+    expect(response.headers().location).toBe(`/${lang}/login`);
   }
 
   async function finish(button, endpoint) {
@@ -64,6 +66,10 @@ test('Chromium WebAuthn registers, signs in with, and removes a discoverable pas
     await checkCsrf('/register/start', { password: account.password });
     await page.locator('#passkey-password').fill(account.password);
     await finish(page.locator('[data-passkey=register]'), '/register/finish');
+    await expect(page).toHaveURL(`/${lang}/login`);
+    const signIn = page.locator(`main a[href="${route}"]`);
+    await expect(signIn).toBeVisible();
+    await signIn.click();
     await expect(page.locator('[data-passkey=authenticate]')).toBeVisible();
 
     const [{ id }] = await query('SELECT id FROM account_passkeys WHERE account_id=$1', [account.id]);
@@ -101,7 +107,10 @@ test('Chromium WebAuthn registers, signs in with, and removes a discoverable pas
 
     await checkCsrf(`/${id}/remove`, { password: account.password });
     await page.locator('#passkey-password').fill(account.password);
-    await ceremony(remove, `/${id}/remove`);
+    await removePasskey(remove, `/${id}/remove`);
+    await expect(page).toHaveURL(`/${lang}/login`);
+    await expect(signIn).toBeVisible();
+    await signIn.click();
     await expect(page.locator('[data-passkey=authenticate]')).toBeVisible();
     expect((await query('SELECT id FROM account_passkeys WHERE account_id=$1', [account.id])).length).toBe(0);
     await expectSession(authenticated);

@@ -20,10 +20,11 @@
 //! | `playerdata/journal/{records,cursor}` (G-10) | `PORTAL_PLAYERDATA_G10_INGEST_ENABLED` | `PORTAL_PLAYERDATA_JOURNAL_ITEMS_SAN` |
 //! | `playerdata/progress/{record,watermark}` (G-11) | `PORTAL_PLAYERDATA_PROGRESS_INGEST_ENABLED` | `PORTAL_PLAYERDATA_JOURNAL_PROGRESS_SAN` |
 //! | `support/enforcement-commands/{stream/read,commands/read,reconcile/read}` | `PORTAL_GAME_ENFORCEMENT_ENABLED` | `PORTAL_GAME_ENFORCEMENT_READER_IDENTITY` |
-//! | `support/enforcement-commands/results` | `PORTAL_GAME_ENFORCEMENT_ENABLED`, and `PORTAL_GAME_RESTORE_NOTICE_ENABLED` not `true` | `PORTAL_GAME_ENFORCEMENT_RESULTS_IDENTITY` |
+//! | `support/enforcement-commands/results` | `PORTAL_GAME_ENFORCEMENT_ENABLED` | `PORTAL_GAME_ENFORCEMENT_RESULTS_IDENTITY` |
 //!
-//! The enforcement results group stays off while the restore notice is on:
-//! the notice does not yet reopen enforcement results (wire contract §6.4, E6).
+//! With restore enabled, enforcement results also require the reconciliation
+//! participant, a qualified environment, a mounted restore route and dedicated
+//! notice, reader and results identities (§6.4, E6).
 //! Character commands and both character-service exchanges also require
 //! `OTERYN_ENV` `testing` or `preprod`, as the enablement runbook states.
 //! So do both journal ingest purposes (T72, G-11 §9 rollout), which also need
@@ -48,8 +49,9 @@ use axum::{
     routing::post_service,
 };
 use base64::Engine;
-use oteryn_characters::{bootstrap, commands, overview, restore, services};
+use oteryn_characters::{bootstrap, commands, create_web, overview, restore, services};
 use oteryn_community::families;
+use oteryn_core::Environment;
 use oteryn_internal_api::{
     canonical::{self, Value},
     guard::{Binding, ConfigError, Identity, IdentityMap},
@@ -78,6 +80,46 @@ const WORLD_DAILY_KILLS_PATH: &str = "/internal/v2/game-public/world-daily-kills
 const WATERMARK_BUFFER: usize = 4096;
 
 type Values = BTreeMap<String, String>;
+
+/// The guard challenges a peerless request only when the route is configured.
+async fn guarded_route_configured(router: &Router, path: &str) -> bool {
+    let Ok(probe) = Request::post(path).body(Body::empty()) else {
+        return false;
+    };
+    router
+        .clone()
+        .oneshot(probe)
+        .await
+        .is_ok_and(|response| response.status() == StatusCode::UNAUTHORIZED)
+}
+
+fn qualified_environment(environment: Environment) -> bool {
+    matches!(environment, Environment::Testing | Environment::Preprod)
+}
+
+fn character_command_settings(
+    values: &Values,
+    qualified: bool,
+    registry: &Result<Vec<Binding>, ConfigError>,
+) -> commands::Settings {
+    commands::Settings {
+        enabled: qualified
+            && values
+                .get("PORTAL_CHARACTER_COMMANDS_ENABLED")
+                .map(String::as_str)
+                == Some("true")
+            && registry.as_ref().is_ok_and(|bindings| {
+                bindings
+                    .iter()
+                    .any(|binding| binding.group == commands::GROUP)
+            }),
+        source_authority: values
+            .get("PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY")
+            .cloned()
+            .unwrap_or_default(),
+        ..commands::Settings::default()
+    }
+}
 
 fn receipt_settings(
     values: &Values,
@@ -119,13 +161,22 @@ pub struct Configuration {
 }
 impl Configuration {
     pub fn from_env() -> Result<Self, ConfigError> {
-        Self::new(
+        let config = Self::new(
             std::env::vars_os()
                 .filter_map(|(key, value)| {
                     Some((key.into_string().ok()?, value.into_string().ok()?))
                 })
                 .collect(),
-        )
+        )?;
+        let qualified = config
+            .values
+            .get("OTERYN_ENV")
+            .and_then(|value| Environment::parse(value).ok())
+            .is_some_and(qualified_environment);
+        let mut exchange = character_command_settings(&config.values, qualified, &config.registry);
+        exchange.enabled &= crate::internal_tls::Config::from_env().is_ok_and(|tls| tls.is_some());
+        create_web::Settings::configure_exchange(exchange);
+        Ok(config)
     }
     fn new(values: Values) -> Result<Self, ConfigError> {
         validate_store_restore(&values)?;
@@ -141,7 +192,14 @@ pub async fn mount(
     configuration: Configuration,
 ) -> Router {
     let Configuration { values, registry } = configuration;
-    let routes = Routes::with_registry(pool, &values, environment, registry).await;
+    let routes = Routes::with_registry(
+        pool,
+        &values,
+        environment,
+        registry,
+        Some(Arc::new(EnforcementRestore)),
+    )
+    .await;
     if !routes.identities_valid {
         tracing::error!(
             "internal identity configuration is invalid or reuses an identity; game routes unavailable"
@@ -192,6 +250,46 @@ impl restore::StoreReconciliation for StoreRestore {
     }
 }
 
+#[derive(Debug)]
+struct EnforcementRestore;
+
+impl restore::EnforcementReconciliation for EnforcementRestore {
+    fn reopen<'a>(
+        &'a self,
+        tx: &'a mut sqlx::Transaction<'_, sqlx::Postgres>,
+        event: uuid::Uuid,
+        restored: u64,
+        generation: u64,
+    ) -> restore::ReconciliationCountFuture<'a> {
+        Box::pin(async move {
+            let count = enforcement::reopen_in_tx(tx, event, restored, generation)
+                .await
+                .map_err(restore_error)?;
+            u64::try_from(count).map_err(|_| restore::Error::Unavailable)
+        })
+    }
+
+    fn outstanding<'a>(
+        &'a self,
+        tx: &'a mut sqlx::Transaction<'_, sqlx::Postgres>,
+        event: uuid::Uuid,
+    ) -> restore::ReconciliationCountFuture<'a> {
+        Box::pin(async move {
+            let count = enforcement::outstanding_count_in_tx(tx, event)
+                .await
+                .map_err(restore_error)?;
+            u64::try_from(count).map_err(|_| restore::Error::Unavailable)
+        })
+    }
+}
+
+fn restore_error(error: enforcement::Error) -> restore::Error {
+    match error {
+        enforcement::Error::Conflict => restore::Error::Conflict,
+        _ => restore::Error::Unavailable,
+    }
+}
+
 /// Built routers; `stats` and `families` also answer their own families on the
 /// shared v2 watermark path.
 pub struct Routes {
@@ -216,7 +314,14 @@ impl Routes {
         values: &Values,
         environment: oteryn_core::Environment,
     ) -> Self {
-        Self::with_registry(pool, values, environment, bindings(values)).await
+        Self::with_registry(
+            pool,
+            values,
+            environment,
+            bindings(values),
+            Some(Arc::new(EnforcementRestore)),
+        )
+        .await
     }
 
     async fn with_registry(
@@ -224,34 +329,66 @@ impl Routes {
         values: &Values,
         environment: oteryn_core::Environment,
         registry: Result<Vec<Binding>, ConfigError>,
+        enforcement_participant: Option<Arc<dyn restore::EnforcementReconciliation>>,
     ) -> Self {
         let get = |key: &str| values.get(key).cloned();
         let on = |key: &str| values.get(key).map(String::as_str) == Some("true");
-        let qualified = matches!(
-            environment,
-            oteryn_core::Environment::Testing | oteryn_core::Environment::Preprod
-        );
+        let qualified = qualified_environment(environment);
+        let command_settings = character_command_settings(values, qualified, &registry);
         let bindings = registry;
         let valid = bindings.is_ok();
         let bindings = bindings.unwrap_or_default();
         // Validated in `bindings`; the empty map refuses every peer.
         let identities = Arc::new(IdentityMap::new(bindings.clone()).unwrap_or_default());
 
-        let authority = get("PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY").unwrap_or_default();
-        let command_settings = commands::Settings {
-            enabled: valid && qualified && on("PORTAL_CHARACTER_COMMANDS_ENABLED"),
-            source_authority: authority.clone(),
-            ..commands::Settings::default()
-        };
-        let service_settings = receipt_settings(values, valid, qualified, authority);
+        let service_settings = receipt_settings(
+            values,
+            valid,
+            qualified,
+            command_settings.source_authority.clone(),
+        );
+        let restore_enabled = on("PORTAL_GAME_RESTORE_NOTICE_ENABLED");
         let restore_settings = restore::Settings {
-            enabled: valid && on("PORTAL_GAME_RESTORE_NOTICE_ENABLED"),
+            enabled: valid && restore_enabled,
             source_authority: get("PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY")
                 .unwrap_or_default(),
             // Reopened intents are answerable only where the command routes may run.
             exchange_available: qualified,
             ..restore::Settings::default()
         };
+        let mut enforcement_settings = enforcement::Settings::from_lookup(get);
+        enforcement_settings.reader_enabled &= valid;
+        enforcement_settings.results_enabled &= valid;
+        // As before the exchange existed, attach the participant only where
+        // enforcement results can be ingested on this listener.
+        let enforcement_participant = enforcement_participant.filter(|_| {
+            enforcement_settings.results_enabled
+                && bindings
+                    .iter()
+                    .any(|binding| binding.group == enforcement::RESULTS_GROUP)
+        });
+        let enforcement_exchange = enforcement_participant.map(|participant| {
+            let available = restore_settings.available()
+                && qualified
+                && enforcement_settings.reader_enabled
+                && enforcement_settings.results_enabled
+                && [
+                    restore::GROUP,
+                    enforcement::READER_GROUP,
+                    enforcement::RESULTS_GROUP,
+                ]
+                .iter()
+                .all(|group| bindings.iter().any(|binding| binding.group == *group));
+            restore::EnforcementExchange {
+                participant,
+                available,
+            }
+        });
+        if restore_enabled {
+            enforcement_settings.results_enabled &= enforcement_exchange
+                .as_ref()
+                .is_some_and(|exchange| exchange.available);
+        }
         let mut store_settings = purchase::Settings::from_lookup(get);
         // Store's domain settings use the contract's legacy environment labels.
         // Adapt the parsed process environment here, never the raw OTERYN_ENV.
@@ -271,10 +408,15 @@ impl Routes {
             services::Services::new(pool.clone(), service_settings),
             restore_settings,
             store_reconciliation,
+            enforcement_exchange,
             command_settings,
             identities.clone(),
         )
         .await;
+        // Results on a restore stack need the notice route that reconciles them.
+        if restore_enabled && !guarded_route_configured(&characters, restore::PATH).await {
+            enforcement_settings.results_enabled = false;
+        }
 
         let bootstrap = bootstrap::router(
             bootstrap::Reader::new(
@@ -335,13 +477,20 @@ impl Routes {
             .filter(|binding| binding.group != purchase::http::GROUP)
             .cloned()
             .collect();
-        let purchase = purchase::http::router(
+        let purchase = purchase::http::router_with_native(
             purchase::database(
                 pool.clone(),
                 purchase_settings,
                 on("OTERYN_PREMIUM_ENABLED"),
             ),
             purchase_others,
+            on("OTERYN_COINS_V2_WIRE"),
+            crate::coin_purchases::NativeIntentAuth::new(
+                pool.clone(),
+                get("PORTAL_OAUTH_CONFIG")
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+                    .unwrap_or_default(),
+            ),
         );
         // The factory adds the Store identity itself and refuses any other in its group.
         let others = bindings
@@ -364,9 +513,6 @@ impl Routes {
         let journal =
             journal::configured_router(pool.clone(), &journal_settings, identities.clone());
 
-        let mut enforcement_settings = enforcement::Settings::from_lookup(get);
-        enforcement_settings.reader_enabled &= valid;
-        enforcement_settings.results_enabled &= valid && !on("PORTAL_GAME_RESTORE_NOTICE_ENABLED");
         let enforcement =
             enforcement::router(pool.clone(), enforcement_settings, identities.clone());
         // G-4 character families: ingest only on this listener; the T24
@@ -637,6 +783,260 @@ async fn watermark(State(diverted): State<Diverted>, request: Request, next: Nex
         Ok(response) => response,
         Err(never) => match never {},
     }
+}
+
+#[tokio::test]
+async fn enforcement_results_require_a_qualified_restore_adapter()
+-> Result<(), Box<dyn std::error::Error>> {
+    let notice_peer = "restore.oteryn.internal";
+    let results_peer = "enforcement-results.oteryn.internal";
+    let values: Values = [
+        ("PORTAL_GAME_RESTORE_NOTICE_ENABLED", "true"),
+        ("PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY", "oteryn-game"),
+        (RESTORE_IDENTITY, notice_peer),
+        ("PORTAL_GAME_ENFORCEMENT_ENABLED", "true"),
+        (
+            enforcement::READER_IDENTITY,
+            "enforcement-reader.oteryn.internal",
+        ),
+        (enforcement::RESULTS_IDENTITY, results_peer),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.into(), value.into()))
+    .collect();
+    let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
+    let status = |app: Router, path, san| async move {
+        let client = oteryn_internal_api::guard::VerifiedClient::from_verified_tls13_http11(
+            Identity::san(san)?,
+        );
+        let mut request = Request::post(path)
+            .header("content-type", "application/json")
+            .body(Body::from("["))?;
+        request.extensions_mut().insert(client);
+        Ok::<_, Box<dyn std::error::Error>>(app.oneshot(request).await?.status())
+    };
+    use oteryn_core::Environment::{Production, Testing};
+    let adapter: Arc<dyn restore::EnforcementReconciliation> = Arc::new(EnforcementRestore);
+    for (environment, adapter, expected) in [
+        (Testing, Some(adapter.clone()), StatusCode::BAD_REQUEST),
+        (
+            Production,
+            Some(adapter.clone()),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (Testing, None, StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        // The test hook exercises composition through both real guards.
+        // Malformed bodies stop before either service reaches storage.
+        let app = Routes::with_registry(
+            pool.clone(),
+            &values,
+            environment,
+            bindings(&values),
+            adapter,
+        )
+        .await
+        .mount(Router::new());
+        assert_eq!(
+            status(app.clone(), restore::PATH, notice_peer).await?,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            status(app, enforcement::RESULTS_PATH, results_peer).await?,
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) const CHARACTER_CREATION_TEST_EXCHANGE: [(&str, &str); 3] = [
+    (
+        "OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY",
+        "oteryn:character-authority:primary",
+    ),
+    (
+        "PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY",
+        "oteryn:character-authority:primary",
+    ),
+    (
+        CHARACTER_COMMAND_IDENTITIES,
+        r#"{"character-authority.example.invalid":[]}"#,
+    ),
+];
+
+#[tokio::test]
+async fn browser_character_creation_follows_exchange_readiness()
+-> Result<(), Box<dyn std::error::Error>> {
+    use oteryn_characters::create_web::{BrowserContext, configured_router};
+    use std::{env, process::Command};
+
+    const TEST: &str = "game_routes::browser_character_creation_follows_exchange_readiness";
+    const EXPECT_READY: &str = "OTERYN_TEST_CREATE_EXCHANGE_READY";
+    if let Ok(expected) = env::var(EXPECT_READY) {
+        let _config = Configuration::from_env()?;
+        let ready = expected == "true";
+        let mut registry = oteryn_ui::Registry::default();
+        oteryn_characters::navigation::register(&mut registry);
+        let chrome = registry.chrome("en", "/en/", oteryn_ui::Account::Anonymous);
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+        let app: Router = configured_router(pool, |(), _| async { Ok(BrowserContext::default()) });
+        let status = app
+            .layer(axum::Extension(()))
+            .oneshot(Request::get("/en/account/characters/new").body(Body::empty())?)
+            .await?
+            .status();
+        let database = browser_creation_submissions().await?;
+        assert_eq!(
+            (chrome.link("create-character").is_some(), status),
+            (
+                ready,
+                if ready {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::NOT_FOUND
+                }
+            ),
+        );
+        if let Some((first, retry, count)) = database {
+            let status = if ready {
+                StatusCode::FOUND
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            assert_eq!((first, retry, count), (status, status, i64::from(ready)));
+        }
+        return Ok(());
+    }
+
+    let defaults = [
+        ("OTERYN_ENV", "testing"),
+        ("OTERYN_INTERNAL_TLS_BIND", "127.0.0.1:0"),
+        ("OTERYN_INTERNAL_TLS_CERT_FILE", "test-cert.pem"),
+        ("OTERYN_INTERNAL_TLS_KEY_FILE", "test-key.pem"),
+        ("OTERYN_INTERNAL_TLS_CLIENT_CA_FILE", "test-ca.pem"),
+        ("OTERYN_CHARACTER_CREATE_WEB_ENABLED", "true"),
+        ("OTERYN_CHARACTER_COMMANDS_ENABLED", "true"),
+        ("OTERYN_CHARACTER_COMMAND_CREATE_ENABLED", "true"),
+        ("PORTAL_CHARACTER_COMMANDS_ENABLED", "true"),
+    ];
+    for (key, value, ready) in [
+        ("OTERYN_ENV", Some("production"), false),
+        ("PORTAL_CHARACTER_COMMANDS_ENABLED", None, false),
+        (
+            "PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY",
+            Some("wrong-source"),
+            false,
+        ),
+        ("OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY", None, false),
+        (CHARACTER_COMMAND_IDENTITIES, None, false),
+        (CHARACTER_COMMAND_IDENTITIES, Some("{}"), false),
+        (
+            CHARACTER_COMMAND_IDENTITIES,
+            Some(r#"{"character-authority.example.invalid":["scope"]}"#),
+            false,
+        ),
+        (
+            RESTORE_IDENTITY,
+            Some("character-authority.example.invalid"),
+            false,
+        ),
+        ("OTERYN_INTERNAL_TLS_BIND", None, false),
+        ("OTERYN_ENV", Some("testing"), true),
+        ("OTERYN_ENV", Some("preprod"), true),
+    ] {
+        let mut child = Command::new(env::current_exe()?);
+        child
+            .args(["--exact", TEST])
+            .env_clear()
+            .envs(defaults)
+            .envs(CHARACTER_CREATION_TEST_EXCHANGE)
+            .env(EXPECT_READY, ready.to_string());
+        match value {
+            Some(value) => child.env(key, value),
+            None => child.env_remove(key),
+        };
+        if let Some(database) = env::var_os("PORTAL_TEST_DATABASE_URL") {
+            child.env("PORTAL_TEST_DATABASE_URL", database);
+        }
+        let output = child.output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "{key}={value:?}\n{stdout}",
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+async fn browser_creation_submissions()
+-> Result<Option<(StatusCode, StatusCode, i64)>, Box<dyn std::error::Error>> {
+    use oteryn_characters::create_web::{BrowserContext, configured_router};
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+
+    let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+        eprintln!(
+            "SKIPPED PostgreSQL character creation assertions: PORTAL_TEST_DATABASE_URL is unset"
+        );
+        return Ok(None);
+    };
+    let admin = PgPool::connect(&url).await?;
+    let schema = format!("create_gate_{}", oteryn_core::new_id().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await?;
+    let pool = PgPoolOptions::new()
+        .connect_with(
+            url.parse::<PgConnectOptions>()?
+                .options([("search_path", schema.as_str())]),
+        )
+        .await?;
+    for migration in [
+        include_str!("../../../migrations/20261105155256_t03_accounts.sql"),
+        include_str!("../../../migrations/20261105220209_accounts_native_security_generation.sql"),
+        include_str!("../../../migrations/20261105160001_t22_character_commands.sql"),
+        include_str!("../../../migrations/20261105190000_t25_world_registry.sql"),
+        include_str!("../../../migrations/20261105220231_t22c_creation_policy.sql"),
+        include_str!("../../../migrations/20261125100001_gap01_create_requests_by_account.sql"),
+    ] {
+        sqlx::raw_sql(migration).execute(&pool).await?;
+    }
+    let account = oteryn_core::new_id();
+    let world = oteryn_core::new_id();
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES ($1,'create@example.invalid','test-only','active','en')")
+        .bind(account).execute(&pool).await?;
+    sqlx::query("INSERT INTO world_status(id,name) VALUES ($1,'Creation Test World')")
+        .bind(world)
+        .execute(&pool)
+        .await?;
+    let csrf = "a".repeat(64);
+    let context = BrowserContext {
+        account_id: Some(account),
+        csrf_token: csrf.clone(),
+        ..BrowserContext::default()
+    };
+    let app: Router = configured_router(pool.clone(), |context: BrowserContext, _| async {
+        Ok(context)
+    });
+    let app = app.layer(axum::Extension(context));
+    let submission = oteryn_core::new_id();
+    let post = || {
+        Request::post("/en/account/characters/new")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!("name=Aldric&world={world}&submission={submission}&_csrf={csrf}&sex=Male&vocation=Knight")))
+    };
+    let first = app.clone().oneshot(post()?).await?.status();
+    let retry = app.oneshot(post()?).await?.status();
+    let count = sqlx::query_scalar("SELECT count(*) FROM character_commands")
+        .fetch_one(&pool)
+        .await?;
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
+    Ok(Some((first, retry, count)))
 }
 
 #[cfg(test)]

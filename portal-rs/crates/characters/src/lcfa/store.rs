@@ -2,7 +2,7 @@ use super::{
     AccountId, Availability, CharacterId, CharacterSummary, Error, Outcome, Settings, Snapshot,
     Watermark, WorldId,
 };
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{PgPool, Postgres, Row, Transaction, postgres::PgRow};
 use std::{future::Future, pin::Pin, sync::Arc};
 use subtle::ConstantTimeEq;
 
@@ -40,12 +40,14 @@ pub enum ReadState {
 pub struct AccountView {
     pub state: ReadState,
     pub characters: Vec<CharacterSummary>,
+    pub verified_through_utc: Option<String>,
 }
 impl AccountView {
     fn empty(state: ReadState) -> Self {
         Self {
             state,
             characters: Vec::new(),
+            verified_through_utc: None,
         }
     }
 }
@@ -153,41 +155,77 @@ impl Projection {
         account: AccountId,
         now: i64,
     ) -> Result<AccountView, Error> {
+        self.read(account, now, false).await
+    }
+
+    /// The private overview requires unambiguous character claims for display.
+    pub(crate) async fn overview(
+        &self,
+        account: AccountId,
+        now: i64,
+    ) -> Result<AccountView, Error> {
+        self.read(account, now, true).await
+    }
+
+    async fn read(
+        &self,
+        account: AccountId,
+        now: i64,
+        require_unique: bool,
+    ) -> Result<AccountView, Error> {
         if !self.settings.available() || now < 0 {
             return Ok(AccountView::empty(ReadState::Unavailable));
         }
+        let started_at = super::unix_seconds()?;
         if self.accounts.state(account).await != AccountState::Active {
             return Ok(AccountView::empty(ReadState::Denied));
         }
         let mut tx = self.pool.begin().await?;
         // A shared feed lock spans metadata and rows, excluding epoch changes,
         // snapshot replacement and watermark updates until the read completes.
-        let Some(feed) = sqlx::query("SELECT highest_epoch, watermark_epoch, source_authority, complete_through FROM account_character_feed WHERE id = 1 FOR SHARE")
-            .fetch_optional(&mut *tx).await? else { return Ok(AccountView::empty(ReadState::Unavailable)); };
-        let highest: Option<String> = feed.try_get("highest_epoch")?;
-        let watermark: Option<String> = feed.try_get("watermark_epoch")?;
-        let authority: Option<String> = feed.try_get("source_authority")?;
-        let complete: Option<i64> = feed.try_get("complete_through")?;
-        let live = highest.is_some()
-            && highest == watermark
-            && authority.as_deref() == Some(&self.settings.source_authority)
-            && complete.is_some_and(|complete| {
-                complete <= now.saturating_add(i64::from(self.settings.clock_uncertainty_seconds))
-                    && now
-                        .saturating_sub(complete)
-                        .saturating_add(i64::from(self.settings.clock_uncertainty_seconds))
-                        <= i64::from(self.settings.freshness_seconds)
-            });
-        if !live {
-            return Ok(AccountView::empty(ReadState::Stale));
-        }
+        let Some(feed) = locked_feed(&mut tx).await? else {
+            return Ok(AccountView::empty(ReadState::Unavailable));
+        };
+        // Advance the caller's time by the seconds crossed during account and feed lookup.
+        let now = now.saturating_add(super::unix_seconds()?.saturating_sub(started_at).max(0));
+        let cut = self.verified_cut(&feed, now)?;
+        let Some((highest, _)) = cut
+            .as_ref()
+            .filter(|(_, complete)| self.is_fresh(*complete, now))
+        else {
+            let mut view = AccountView::empty(ReadState::Stale);
+            if require_unique && cut.is_some() {
+                view.verified_through_utc = feed.try_get("verified_through_utc")?;
+                tx.commit().await?;
+                if self.accounts.state(account).await != AccountState::Active {
+                    return Ok(AccountView::empty(ReadState::Denied));
+                }
+            }
+            return Ok(view);
+        };
         let Some(snapshot) = sqlx::query("SELECT projection_epoch, invalid, source_authority FROM account_character_snapshots WHERE account_id = $1")
             .bind(account.0).fetch_optional(&mut *tx).await? else { return Ok(AccountView::empty(ReadState::Missing)); };
         if snapshot.try_get::<bool, _>("invalid")?
-            || Some(snapshot.try_get::<String, _>("projection_epoch")?) != highest
+            || snapshot.try_get::<String, _>("projection_epoch")? != *highest
             || snapshot.try_get::<String, _>("source_authority")? != self.settings.source_authority
         {
             return Ok(AccountView::empty(ReadState::Invalid));
+        }
+        if require_unique {
+            let ambiguous: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                   SELECT FROM account_characters c
+                   JOIN account_characters other ON other.character_id=c.character_id AND other.account_id<>c.account_id
+                   JOIN accounts owner ON owner.id=other.account_id AND owner.status='active'
+                   WHERE c.account_id=$1
+                 )",
+            )
+            .bind(account.0)
+            .fetch_one(&mut *tx)
+            .await?;
+            if ambiguous {
+                return Ok(AccountView::empty(ReadState::Invalid));
+            }
         }
         let rows = sqlx::query("SELECT character_id, world_id, name, availability FROM account_characters WHERE account_id = $1 ORDER BY character_id")
             .bind(account.0).fetch_all(&mut *tx).await?;
@@ -201,6 +239,7 @@ impl Projection {
                     .map_err(|_| Error::Unavailable)?,
             });
         }
+        let verified_through_utc = feed.try_get("verified_through_utc")?;
         tx.commit().await?;
         // Recheck current state after potentially waiting on projection locks.
         if self.accounts.state(account).await != AccountState::Active {
@@ -209,9 +248,109 @@ impl Projection {
         Ok(AccountView {
             state: ReadState::Ready,
             characters,
+            verified_through_utc,
         })
     }
+
+    /// Find accounts in the same fresh cut used by account-character reads.
+    /// The caller must authorize the cross-account search before invoking it.
+    pub async fn search_accounts(
+        &self,
+        name: &str,
+        prefix: bool,
+        now: i64,
+    ) -> Result<Vec<AccountId>, Error> {
+        if !self.settings.available() || now < 0 {
+            return Err(Error::Unavailable);
+        }
+        let started_at = super::unix_seconds()?;
+        if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
+            return Err(Error::BadInput);
+        }
+        let mut pattern = name
+            .replace('!', "!!")
+            .replace('%', "!%")
+            .replace('_', "!_");
+        if prefix {
+            pattern.push('%');
+        }
+        let mut tx = self.pool.begin().await?;
+        sqlx::raw_sql("SET LOCAL lock_timeout='2s'; SET LOCAL statement_timeout='3s'")
+            .execute(&mut *tx)
+            .await?;
+        let feed = locked_feed(&mut tx).await?.ok_or(Error::Unavailable)?;
+        let now = now.saturating_add(super::unix_seconds()?.saturating_sub(started_at).max(0));
+        let epoch = self.live_epoch(&feed, now)?.ok_or(Error::Unavailable)?;
+        let candidates: Vec<uuid::Uuid> = sqlx::query_scalar(
+            "SELECT DISTINCT c.account_id FROM account_characters c
+             JOIN account_character_snapshots s USING (account_id)
+             JOIN accounts a ON a.id=c.account_id
+             WHERE s.projection_epoch=$1 AND s.source_authority=$2 AND NOT s.invalid
+               AND a.status='active' AND a.email_verified_at IS NOT NULL
+               AND lower(c.name) LIKE lower($3) ESCAPE '!'
+             ORDER BY c.account_id LIMIT 51",
+        )
+        .bind(epoch)
+        .bind(&self.settings.source_authority)
+        .bind(pattern)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if candidates.len() > 50 {
+            return Err(Error::Conflict);
+        }
+        let mut accounts = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            let account = AccountId(candidate);
+            match self.accounts.state(account).await {
+                AccountState::Active => accounts.push(account),
+                AccountState::Denied | AccountState::Unknown => continue,
+                AccountState::Ambiguous | AccountState::Unavailable => {
+                    return Err(Error::Unavailable);
+                }
+            }
+        }
+        Ok(accounts)
+    }
+
+    fn live_epoch(&self, feed: &PgRow, now: i64) -> Result<Option<String>, Error> {
+        Ok(self
+            .verified_cut(feed, now)?
+            .filter(|(_, complete)| self.is_fresh(*complete, now))
+            .map(|(epoch, _)| epoch))
+    }
+
+    fn verified_cut(&self, feed: &PgRow, now: i64) -> Result<Option<(String, i64)>, Error> {
+        let highest: Option<String> = feed.try_get("highest_epoch")?;
+        let watermark: Option<String> = feed.try_get("watermark_epoch")?;
+        let authority: Option<String> = feed.try_get("source_authority")?;
+        let complete: Option<i64> = feed.try_get("complete_through")?;
+        let clock_uncertainty = i64::from(self.settings.clock_uncertainty_seconds);
+        Ok(highest.zip(complete).filter(|(epoch, complete)| {
+            watermark.as_ref() == Some(epoch)
+                && authority.as_deref() == Some(&self.settings.source_authority)
+                && *complete <= now.saturating_add(clock_uncertainty)
+        }))
+    }
+
+    fn is_fresh(&self, complete: i64, now: i64) -> bool {
+        now.saturating_sub(complete)
+            .saturating_add(i64::from(self.settings.clock_uncertainty_seconds))
+            <= i64::from(self.settings.freshness_seconds)
+    }
 }
+async fn locked_feed(tx: &mut Transaction<'_, Postgres>) -> Result<Option<PgRow>, sqlx::Error> {
+    sqlx::query(
+        "SELECT highest_epoch, watermark_epoch, source_authority, complete_through,
+                CASE WHEN complete_through BETWEEN 1 AND 253402300799 THEN
+                    to_char(to_timestamp(complete_through) AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS') || ' UTC'
+                END AS verified_through_utc
+         FROM account_character_feed WHERE id=1 FOR SHARE",
+    )
+    .fetch_optional(&mut **tx)
+    .await
+}
+
 fn number(raw: &str) -> Result<u64, Error> {
     raw.parse().map_err(|_| Error::Unavailable)
 }

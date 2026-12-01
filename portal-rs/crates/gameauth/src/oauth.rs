@@ -1,10 +1,16 @@
 //! Root OAuth endpoints and opaque, account-bound PKCE grants.
+pub mod challenge;
+#[cfg(test)]
+mod challenge_tests;
 #[cfg(test)]
 mod oauth_fixture_tests;
 mod oauth_http;
 #[cfg(test)]
 mod oauth_tests;
-pub use oauth_http::{Browser, BrowserProof, MfaSession, browser_routes, token_routes};
+pub use oauth_http::{
+    Browser, BrowserProof, MfaSession, browser_routes, browser_routes_with, token_routes,
+    token_routes_with,
+};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
@@ -35,6 +41,14 @@ impl Config {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default()
     }
+    /// Whether the configuration can issue an OAuth grant to a registered client.
+    pub fn has_registered_client(&self) -> bool {
+        self.clients.iter().any(|client| {
+            self.client(&client.client_id)
+                && client.redirect_uris.iter().any(|uri| safe_redirect(uri))
+        })
+    }
+
     fn client(&self, id: &str) -> bool {
         self.enabled
             && !id.is_empty()
@@ -100,11 +114,14 @@ pub struct Authorization {
 pub const TICKET_SCOPE: &str = "game:ticket";
 /// Native account services (coin purchases). Its tokens never mint game tickets.
 pub const ACCOUNT_SERVICES_SCOPE: &str = "game:account-services";
+/// Read the owner's Platform account summary and portal notifications.
+pub const ACCOUNT_READ_SCOPE: &str = "account:read";
 /// Each grant carries exactly one scope; codes, families and tokens keep it.
 fn known_scope(scope: &str) -> Option<&'static str> {
     match scope {
         TICKET_SCOPE => Some(TICKET_SCOPE),
         ACCOUNT_SERVICES_SCOPE => Some(ACCOUNT_SERVICES_SCOPE),
+        ACCOUNT_READ_SCOPE => Some(ACCOUNT_READ_SCOPE),
         _ => None,
     }
 }
@@ -132,6 +149,16 @@ pub struct TokenRequest {
     pub code_verifier: String,
     pub refresh_token: String,
     pub scope: String,
+    /// OTERYN_NATIVE_LOGIN_CHALLENGE_V1 retry fields. Accepted only on the
+    /// HTTP token route while the challenge flag is on; elsewhere their
+    /// presence is refused exactly as an unknown field was before.
+    pub challenge_id: Option<String>,
+    pub challenge_token: Option<String>,
+}
+impl TokenRequest {
+    fn has_challenge_fields(&self) -> bool {
+        self.challenge_id.is_some() || self.challenge_token.is_some()
+    }
 }
 #[derive(Serialize)]
 pub struct Tokens {
@@ -366,24 +393,53 @@ async fn exchange_code(
     config: &Config,
     input: &TokenRequest,
 ) -> Result<Tokens, Error> {
-    if !opaque(&input.code)
-        || !verifier(&input.code_verifier)
-        || !input.refresh_token.is_empty()
-        || !input.scope.is_empty()
-        || !config.redirect(&input.client_id, &input.redirect_uri, registered_redirect)
-    {
+    if input.has_challenge_fields() || !code_shape(config, input) {
         return Err(Error::InvalidRequest);
     }
     let mut tx = pool.begin().await?;
+    let code = pending_code(&mut tx, config, input).await?;
+    // A code bound to a native login challenge is redeemable only with its proof.
+    let challenged: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM native_login_challenges WHERE code_hash=$1)",
+    )
+    .bind(hash(&input.code))
+    .fetch_one(&mut *tx)
+    .await?;
+    if challenged {
+        return Err(Error::InvalidGrant);
+    }
+    redeem_code(tx, input, code).await
+}
+/// A fully validated, locked and still unused authorization code.
+pub(crate) struct PendingCode {
+    pub(crate) account: Uuid,
+    pub(crate) stamp: Vec<u8>,
+    pub(crate) scope: &'static str,
+}
+/// The request-only checks of the authorization-code grant, before any I/O.
+fn code_shape(config: &Config, input: &TokenRequest) -> bool {
+    opaque(&input.code)
+        && verifier(&input.code_verifier)
+        && input.refresh_token.is_empty()
+        && input.scope.is_empty()
+        && config.redirect(&input.client_id, &input.redirect_uri, registered_redirect)
+}
+/// Every database check of the authorization-code grant, with the account and
+/// then the code row locked; nothing is written. Call after [`code_shape`].
+async fn pending_code(
+    tx: &mut Transaction<'_, Postgres>,
+    config: &Config,
+    input: &TokenRequest,
+) -> Result<PendingCode, Error> {
     let account: Uuid =
         sqlx::query_scalar("SELECT account_id FROM oauth_authorization_codes WHERE code_hash=$1")
             .bind(hash(&input.code))
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?
             .ok_or(Error::InvalidGrant)?;
-    let current = stamp(&mut tx, account).await?;
+    let current = stamp(tx, account).await?;
     let row = sqlx::query("SELECT *, expires_at>clock_timestamp() AND used_at IS NULL AND revoked_at IS NULL AS valid FROM oauth_authorization_codes WHERE code_hash=$1 FOR UPDATE")
-        .bind(hash(&input.code)).fetch_one(&mut *tx).await?;
+        .bind(hash(&input.code)).fetch_one(&mut **tx).await?;
     let bound_redirect: String = row.get("redirect_uri");
     if bound_redirect != input.redirect_uri
         && !config.redirect(&input.client_id, &input.redirect_uri, str::eq)
@@ -404,6 +460,23 @@ async fn exchange_code(
         return Err(Error::InvalidGrant);
     }
     let scope = known_scope(&row.get::<String, _>("scope")).ok_or(Error::InvalidGrant)?;
+    Ok(PendingCode {
+        account,
+        stamp: current,
+        scope,
+    })
+}
+/// Consumes the validated code, issues the token family and commits.
+async fn redeem_code(
+    mut tx: Transaction<'_, Postgres>,
+    input: &TokenRequest,
+    code: PendingCode,
+) -> Result<Tokens, Error> {
+    let PendingCode {
+        account,
+        stamp: current,
+        scope,
+    } = code;
     sqlx::query(
         "UPDATE oauth_authorization_codes SET used_at=now(),updated_at=now() WHERE code_hash=$1",
     )
@@ -424,7 +497,8 @@ async fn exchange_code(
     Ok(tokens)
 }
 async fn refresh(pool: &PgPool, input: &TokenRequest) -> Result<Tokens, Error> {
-    if !opaque(&input.refresh_token)
+    if input.has_challenge_fields()
+        || !opaque(&input.refresh_token)
         || !input.code.is_empty()
         || !input.code_verifier.is_empty()
         || !input.redirect_uri.is_empty()
@@ -504,7 +578,9 @@ pub async fn revoke_account(
 /// Public ticket consumers must verify the current account and family on every use.
 /// Only `game:ticket` tokens verify here.
 pub async fn verify_access(pool: &PgPool, config: &Config, token: &str) -> Result<Uuid, Error> {
-    verify_scoped(pool, config, token, TICKET_SCOPE).await
+    verify_scoped(pool, config, token, TICKET_SCOPE)
+        .await
+        .map(|(account, _)| account)
 }
 /// Account-services consumers (native coin purchases) verify the current account
 /// and family on every use. Only `game:account-services` tokens verify here.
@@ -513,14 +589,36 @@ pub async fn verify_account_services(
     config: &Config,
     token: &str,
 ) -> Result<Uuid, Error> {
+    verify_account_services_session(pool, config, token)
+        .await
+        .map(|(account, _)| account)
+}
+/// Verify an access token issued for the Platform account-read endpoints.
+pub async fn verify_account_read(
+    pool: &PgPool,
+    config: &Config,
+    token: &str,
+) -> Result<Uuid, Error> {
+    verify_scoped(pool, config, token, ACCOUNT_READ_SCOPE)
+        .await
+        .map(|(account, _)| account)
+}
+
+/// Authenticate the native actor and return its server-side OAuth family as well.
+pub async fn verify_account_services_session(
+    pool: &PgPool,
+    config: &Config,
+    token: &str,
+) -> Result<(Uuid, Uuid), Error> {
     verify_scoped(pool, config, token, ACCOUNT_SERVICES_SCOPE).await
 }
+
 async fn verify_scoped(
     pool: &PgPool,
     config: &Config,
     token: &str,
     scope: &'static str,
-) -> Result<Uuid, Error> {
+) -> Result<(Uuid, Uuid), Error> {
     if !config.enabled {
         return Err(Error::Disabled);
     }
@@ -543,7 +641,7 @@ async fn verify_scoped(
         return revoke_family(tx, account, row.get("id"), "family_generation_stale").await;
     }
     tx.commit().await?;
-    Ok(account)
+    Ok((account, row.get("id")))
 }
 pub use oauth_http::secure_response;
 

@@ -14,7 +14,7 @@ test('bank-funded store reports unavailable Game catalogue without claiming deli
   // producers cannot establish a Store offer. Never seed Game catalogue or ownership.
   // store/src/web.rs offers() renders this exact documented state for catalog=None.
   await expect(page.locator('main [role=status]'),'missing Game catalogue stays explicitly unavailable').toHaveText(lang==='en'?'This operation is unavailable. No success has been confirmed.':'Operacja jest niedostępna. Powodzenie nie zostało potwierdzone.');
-  await expect(page.locator('main form[action$="/shop"]'),'no fabricated purchasable offer').toHaveCount(0);
+  await expect(page.locator('main form[method=post i][action$="/shop"]'),'no fabricated purchasable offer').toHaveCount(0);
   const fields={operation:uuid7(),character:uuid7(),world:uuid7(),revision:'missing',offer:'missing',price:'1',quantity:'1'};
   await csrfRejected(page,`/${lang}/shop`,fields);
   await page.goto(`/${lang}/shop/history`);

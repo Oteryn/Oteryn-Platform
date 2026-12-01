@@ -303,7 +303,7 @@ async fn proxy_trust_controls_the_actual_database_key() -> TestResult {
         .status(),
         StatusCode::TOO_MANY_REQUESTS
     );
-    limiter.trusted_proxies = TrustedProxies(vec!["192.0.2.5".parse()?]);
+    limiter.trusted_proxies = TrustedProxies::parse("192.0.2.5")?;
     let trusted = app(limiter);
     assert_eq!(
         response(
@@ -455,7 +455,7 @@ async fn bad_key_sets_are_refused_without_charging() -> TestResult {
 
 #[test]
 fn proxy_chain_stops_at_first_untrusted_hop_and_rejects_invalid_input() -> TestResult {
-    let trust = TrustedProxies(vec!["192.0.2.1".parse()?, "192.0.2.2".parse()?]);
+    let trust = TrustedProxies::parse("192.0.2.1, 192.0.2.2")?;
     let peer = "192.0.2.1:80".parse()?;
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -566,6 +566,11 @@ fn named_policies_match_the_existing_portal_limits() -> TestResult {
     assert_eq!(codes.name(), "store-code-redeem");
     assert_eq!(codes.limit(), 5);
     assert_eq!(codes.window_seconds(), 60);
+    // OTERYN_NATIVE_LOGIN_CHALLENGE_V1: a hard cap above the challenge threshold.
+    let challenge = NamedPolicy::OAuthChallengeSource;
+    assert_eq!(challenge.name(), "oauth-challenge-source");
+    assert_eq!(challenge.limit(), 40);
+    assert_eq!(challenge.window_seconds(), 60);
     for (policy, name, limit, period) in [
         (
             NamedPolicy::IdentityDataExport,
@@ -597,7 +602,7 @@ fn named_policies_match_the_existing_portal_limits() -> TestResult {
         assert_eq!(policy.window_seconds(), period);
         found += 1;
     }
-    assert_eq!(found + 1, NamedPolicy::ALL.len());
+    assert_eq!(found + 2, NamedPolicy::ALL.len());
     Ok(())
 }
 
@@ -772,9 +777,15 @@ async fn error_renderer_preserves_all_cookie_deletions() -> TestResult {
 
 #[test]
 fn explicit_proxy_configuration_rejects_invalid_addresses() -> TestResult {
-    assert!(TrustedProxies::parse("")?.0.is_empty());
     let parsed = TrustedProxies::parse("172.18.0.10, 172.18.0.5, ::1")?;
-    assert_eq!(parsed.0.len(), 3);
+    let mut headers = HeaderMap::new();
+    headers.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.7"));
+    for peer in ["172.18.0.10:80", "172.18.0.5:80", "[::1]:80"] {
+        assert_eq!(
+            parsed.client_ip(peer.parse()?, &headers)?,
+            "203.0.113.7".parse::<std::net::IpAddr>()?
+        );
+    }
     for invalid in ["*", "0.0.0.0/0", "127.0.0.1,", "not-an-ip"] {
         assert!(TrustedProxies::parse(invalid).is_err());
     }

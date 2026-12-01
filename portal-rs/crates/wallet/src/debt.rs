@@ -34,10 +34,10 @@ pub(crate) async fn repayable_debts(
     tx: &mut PgConnection,
     account: Uuid,
     coins: i64,
-) -> Result<Vec<(Uuid, Uuid, i64)>, Error> {
+) -> Result<Vec<(Uuid, Option<Uuid>, i64)>, Error> {
     // Staff may repeatedly release holds. Bound work even in that case;
     // refusal rolls back the credit and preserves every unsettled debt.
-    let mut debts: Vec<(Uuid, Uuid, i64)> = sqlx::query_as(
+    let mut debts: Vec<(Uuid, Option<Uuid>, i64)> = sqlx::query_as(
         "SELECT reversal_id,order_id,owed FROM coin_outstanding_debts WHERE account_id=$1 AND owed>0 ORDER BY created_at,reversal_id LIMIT 129",
     )
     .bind(account)
@@ -71,7 +71,10 @@ pub(crate) async fn settle(
     coins: i64,
 ) -> Result<i64, Error> {
     let debts = repayable_debts(tx, account, coins).await?;
-    let reversals: Vec<_> = debts.iter().map(|(reversal, _, _)| *reversal).collect();
+    let reversals: Vec<_> = debts
+        .iter()
+        .filter_map(|(reversal, order, _)| order.map(|_| *reversal))
+        .collect();
     // Fully repaid historical reversals do not consume the credit work budget.
     sqlx::query("SELECT id FROM coin_purchase_reversals WHERE id=ANY($1) ORDER BY created_at,id LIMIT 128 FOR UPDATE")
         .bind(&reversals).fetch_all(&mut *tx).await?;
@@ -105,9 +108,28 @@ pub(crate) async fn settle(
     Ok(total)
 }
 
-/// Refuse a new spend under the caller's wallet account lock. Replays and
-/// existing reservation settlements do not call this check.
+/// Refuse a new spend under the caller's wallet account lock. Committed replays
+/// and safe returns stay available.
 pub async fn check_payer_in(connection: &mut PgConnection, account: Uuid) -> Result<(), Error> {
+    check_reserved_payer_in(connection, account).await?;
+    check_spendable_balance_in(connection, account).await
+}
+
+/// Apply the outgoing guard when consuming an existing reservation. These
+/// captures retain the reservation's original authorization against debt.
+pub(crate) async fn check_reserved_payer_in(
+    connection: &mut PgConnection,
+    account: Uuid,
+) -> Result<(), Error> {
+    crate::market_inventory::check_account(connection, account).await?;
+    crate::outgoing::check(connection, account).await
+}
+
+/// Own purchases still need an unencumbered balance.
+pub(crate) async fn check_spendable_balance_in(
+    connection: &mut PgConnection,
+    account: Uuid,
+) -> Result<(), Error> {
     let held: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM coin_purchase_holds WHERE account_id=$1)")
             .bind(account)
@@ -127,6 +149,32 @@ pub async fn unlocked_in(connection: &mut PgConnection, account: Uuid) -> Result
     unlocked(connection, account).await
 }
 
+/// Debit available coins inside the caller's transaction. The caller locks the
+/// wallet row and claims the operation ID before calling this function.
+pub async fn debit_in(
+    connection: &mut PgConnection,
+    operation: Uuid,
+    account: Uuid,
+    coins: i64,
+) -> Result<(), Error> {
+    if coins <= 0 {
+        return Err(Refusal::InvalidAmount.into());
+    }
+    check_payer_in(connection, account).await?;
+    let as_of = crate::maturity::clock_if(connection, crate::coin_maturity_enabled()).await?;
+    crate::maturity::allocate(
+        connection,
+        operation,
+        account,
+        coins,
+        crate::maturity::Spend::Eligible,
+        as_of,
+    )
+    .await?;
+    crate::ledger::entry(connection, operation, account, -coins, 0).await?;
+    crate::maturity::snapshot(connection, operation, account, as_of).await
+}
+
 /// For a module that moves coins inside its own transaction (bazaar): enter a
 /// credit of `coins` to `account` under the caller's wallet operation
 /// `operation`, then pay the account's debt from it as every wallet credit
@@ -141,5 +189,24 @@ pub async fn credit_in(
     if coins <= 0 {
         return Err(Refusal::InvalidAmount.into());
     }
-    crate::ledger::credit(connection, operation, account, coins).await
+    let as_of = crate::maturity::clock_if(connection, crate::coin_maturity_enabled()).await?;
+    let deposit = if as_of.is_some() {
+        sqlx::query_scalar(
+            "SELECT reference_id FROM wallet_operations
+             WHERE id=$1 AND account_id=$2 AND amount=$3 AND reason='bazaar-listing-deposit-refund'",
+        )
+        .bind(operation)
+        .bind(account)
+        .bind(coins)
+        .fetch_optional(&mut *connection)
+        .await?
+    } else {
+        None
+    };
+    if let (Some(as_of), Some(deposit)) = (as_of, deposit) {
+        crate::maturity::restore(connection, account, operation, deposit, coins, 0, as_of).await?;
+    } else {
+        crate::ledger::credit(connection, operation, account, coins).await?;
+    }
+    crate::maturity::snapshot(connection, operation, account, as_of).await
 }

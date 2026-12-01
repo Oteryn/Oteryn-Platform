@@ -48,7 +48,7 @@ where
     C: purchase::Accounts + 'static,
 {
     fn buy(&self, bytes: Vec<u8>) -> FutureResult<'_, Vec<u8>> {
-        Box::pin(async move { self.purchase(&bytes).await.map_err(Error::from) })
+        Box::pin(async move { self.purchase_browser(&bytes).await.map_err(Error::from) })
     }
     fn authority(&self) -> &str {
         &self.settings().source_authority
@@ -60,6 +60,10 @@ pub trait Backend: Send + Sync {
     fn active(&self, account: Uuid) -> FutureResult<'_, bool>;
     fn catalog(&self) -> FutureResult<'_, Option<Catalog>>;
     fn balance(&self, account: Uuid) -> FutureResult<'_, oteryn_wallet::Balance>;
+    fn maturity_balance(
+        &self,
+        account: Uuid,
+    ) -> FutureResult<'_, oteryn_wallet::store_sinks::StoreBalance>;
     fn history(
         &self,
         account: Uuid,
@@ -72,6 +76,20 @@ pub trait Backend: Send + Sync {
         recipient: Uuid,
         amount: i64,
     ) -> FutureResult<'_, Uuid>;
+    fn transfer_with_proof<'a>(
+        &'a self,
+        _binding: &'a oteryn_wallet::op_auth::Binding<'a>,
+        _session: &'a [u8],
+    ) -> FutureResult<'a, Uuid> {
+        Box::pin(async { Err(Error::Unavailable) })
+    }
+    fn grant_authorization<'a>(
+        &'a self,
+        _account: Uuid,
+        _form: &'a PurchaseForm,
+    ) -> FutureResult<'a, Option<(i64, String)>> {
+        Box::pin(async { Err(Error::Unavailable) })
+    }
     fn purchase(&self, account: Uuid, form: PurchaseForm) -> FutureResult<'_, ()>;
     fn test_checkout(&self) -> bool {
         false
@@ -115,6 +133,17 @@ where
     fn balance(&self, account: Uuid) -> FutureResult<'_, oteryn_wallet::Balance> {
         Box::pin(async move { self.wallet.balance(account).await.map_err(Error::from) })
     }
+    fn maturity_balance(
+        &self,
+        account: Uuid,
+    ) -> FutureResult<'_, oteryn_wallet::store_sinks::StoreBalance> {
+        Box::pin(async move {
+            self.wallet
+                .store_balance(account)
+                .await
+                .map_err(Error::from)
+        })
+    }
     fn history(
         &self,
         account: Uuid,
@@ -142,6 +171,62 @@ where
                 .map_err(Error::from)
         })
     }
+    fn transfer_with_proof<'a>(
+        &'a self,
+        binding: &'a oteryn_wallet::op_auth::Binding<'a>,
+        session: &'a [u8],
+    ) -> FutureResult<'a, Uuid> {
+        Box::pin(async move {
+            self.wallet
+                .authorized_browser_transfer(binding, session)
+                .await
+                .map(|receipt| receipt.operation_id)
+                .map_err(Error::from)
+        })
+    }
+    fn grant_authorization<'a>(
+        &'a self,
+        account: Uuid,
+        form: &'a PurchaseForm,
+    ) -> FutureResult<'a, Option<(i64, String)>> {
+        Box::pin(async move {
+            let catalog = self.catalog().await?.ok_or(Error::Unavailable)?;
+            let Some(offer) = catalog
+                .offers()
+                .iter()
+                .find(|offer| offer.offer_key == form.offer)
+                .filter(|offer| {
+                    offer.available()
+                        && offer.unit_price == form.price
+                        && offer.max_quantity >= form.quantity
+                        && catalog.revision() == form.revision
+                })
+            else {
+                return Ok(None);
+            };
+            if offer.allows_pending_coins() {
+                return Ok(None);
+            }
+            if !self
+                .access
+                .target(account, form.character, form.world)
+                .await?
+            {
+                return Err(Error::Denied);
+            }
+            let authority = self
+                .purchases
+                .as_ref()
+                .ok_or(Error::Unavailable)?
+                .authority();
+            let total = super::amount(&form.price)?
+                .checked_mul(i64::from(form.quantity))
+                .ok_or(Error::Invalid)?;
+            let bytes = purchase_body(authority, account, form)?;
+            use sha2::{Digest, Sha256};
+            Ok(Some((total, format!("{:x}", Sha256::digest(bytes)))))
+        })
+    }
     fn purchase(&self, account: Uuid, form: PurchaseForm) -> FutureResult<'_, ()> {
         Box::pin(async move {
             if !self
@@ -152,23 +237,7 @@ where
                 return Err(Error::Denied);
             }
             let purchases = self.purchases.as_ref().ok_or(Error::Unavailable)?;
-            let request = purchase::PurchaseRequest {
-                contract_version: 1,
-                operation: "PurchaseStoreOfferV1".into(),
-                source_authority: purchases.authority().into(),
-                purchase_request_id: form.operation.to_string(),
-                account_id: account.to_string(),
-                character_id: form.character.to_string(),
-                world_id: form.world.to_string(),
-                catalog_revision: form.revision,
-                offer_key: form.offer,
-                currency: "COINS".into(),
-                unit_price: form.price,
-                quantity: form.quantity,
-            };
-            // Struct member order matches the canonical T29 request contract.
-            let bytes = serde_json::to_vec(&request).map_err(|_| Error::Invalid)?;
-            purchase::PurchaseRequest::decode(&bytes).map_err(Error::from)?;
+            let bytes = purchase_body(purchases.authority(), account, &form)?;
             let bytes = purchases.buy(bytes).await?;
             let result: serde_json::Value =
                 serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
@@ -213,9 +282,33 @@ where
     }
 }
 
+fn purchase_body(authority: &str, account: Uuid, form: &PurchaseForm) -> Result<Vec<u8>, Error> {
+    let request = purchase::PurchaseRequest {
+        contract_version: 1,
+        operation: "PurchaseStoreOfferV1".into(),
+        source_authority: authority.into(),
+        purchase_request_id: form.operation.to_string(),
+        account_id: account.to_string(),
+        character_id: form.character.to_string(),
+        world_id: form.world.to_string(),
+        catalog_revision: form.revision.clone(),
+        offer_key: form.offer.clone(),
+        currency: "COINS".into(),
+        unit_price: form.price.clone(),
+        quantity: form.quantity,
+    };
+    // Struct member order matches the canonical T29 request contract.
+    let bytes = serde_json::to_vec(&request).map_err(|_| Error::Invalid)?;
+    purchase::PurchaseRequest::decode(&bytes).map_err(Error::from)?;
+    Ok(bytes)
+}
+
 /// Current identity state and D14 restrictions are read under the ledger transaction.
 #[derive(Clone)]
-struct ReadAccounts(PgPool);
+struct ReadAccounts {
+    pool: PgPool,
+    roster_authority: Option<String>,
+}
 impl AccountStateReader for ReadAccounts {
     async fn safe_return(
         &self,
@@ -264,10 +357,42 @@ impl AuditHook for ReadAccounts {
 }
 impl Access for ReadAccounts {
     fn active(&self, account: Uuid) -> FutureResult<'_, bool> {
-        Box::pin(active(&self.0, account))
+        Box::pin(active(&self.pool, account))
     }
-    fn target(&self, _: Uuid, _: Uuid, _: Uuid) -> FutureResult<'_, bool> {
-        Box::pin(async { Ok(false) })
+    fn target(&self, account: Uuid, character: Uuid, world: Uuid) -> FutureResult<'_, bool> {
+        Box::pin(async move {
+            let Some(authority) = self.roster_authority.as_deref() else {
+                return Ok(false);
+            };
+            sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT FROM account_characters c
+                    JOIN account_character_snapshots s USING (account_id)
+                    JOIN account_character_feed f ON f.id=1
+                        AND s.projection_epoch=f.highest_epoch AND f.highest_epoch=f.watermark_epoch
+                        AND s.source_authority=f.source_authority
+                    WHERE c.account_id=$1 AND c.character_id=$2 AND c.world_id=$3
+                        AND c.availability='AVAILABLE' AND NOT s.invalid AND f.source_authority=$4
+                        AND f.complete_through BETWEEN extract(epoch FROM statement_timestamp())-29
+                                                   AND extract(epoch FROM statement_timestamp())+1
+                        AND f.complete_through>=s.source_observed_at
+                        AND NOT EXISTS (
+                            SELECT FROM account_characters other
+                            JOIN account_character_snapshots os USING (account_id)
+                            WHERE other.character_id=c.character_id AND other.account_id<>c.account_id
+                                AND NOT os.invalid AND os.projection_epoch=f.highest_epoch
+                                AND os.source_authority=f.source_authority
+                        )
+                )",
+            )
+            .bind(account)
+            .bind(character)
+            .bind(world)
+            .bind(authority)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|_| Error::Unavailable)
+        })
     }
 }
 async fn active(pool: &PgPool, account: Uuid) -> Result<bool, Error> {
@@ -285,7 +410,19 @@ async fn active(pool: &PgPool, account: Uuid) -> Result<bool, Error> {
     Ok(allowed)
 }
 pub fn configured(pool: PgPool, top_ups: Option<Arc<dyn TopUps>>) -> Arc<dyn Backend> {
-    let accounts = ReadAccounts(pool.clone());
+    configured_with_purchases(pool, top_ups, None, None)
+}
+
+pub(super) fn configured_with_purchases(
+    pool: PgPool,
+    top_ups: Option<Arc<dyn TopUps>>,
+    roster_authority: Option<String>,
+    purchases: Option<Arc<dyn Buy>>,
+) -> Arc<dyn Backend> {
+    let accounts = ReadAccounts {
+        pool: pool.clone(),
+        roster_authority,
+    };
     Arc::new(Domain {
         wallet: Ledger::new(
             pool.clone(),
@@ -296,7 +433,7 @@ pub fn configured(pool: PgPool, top_ups: Option<Arc<dyn TopUps>>) -> Arc<dyn Bac
         ),
         catalog: CatalogStore::new(pool, CatalogFlags { enabled: true }),
         access: Arc::new(accounts),
-        purchases: None,
+        purchases,
         top_ups,
     })
 }

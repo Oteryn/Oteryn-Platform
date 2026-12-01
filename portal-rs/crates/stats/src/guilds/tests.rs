@@ -108,6 +108,11 @@ async fn http_success_refusal_bad_input_and_localization() -> Result {
         (true, "/stats/guilds?compare=Rose", StatusCode::BAD_REQUEST),
         (
             true,
+            "/stats/guilds?guild=Rose&compare=Rose",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            true,
             "/stats/guilds?guild=missing",
             StatusCode::SERVICE_UNAVAILABLE,
         ),
@@ -234,9 +239,49 @@ async fn postgres_guild_history_growth_privacy_and_missing_endpoints() -> Result
     assert!(body.contains("Rose") && body.contains("Second"));
     assert!(body.contains("50"));
     assert!(!body.contains("Private"));
+    let former = Uuid::now_v7();
+    let mut tx = db.begin().await?;
+    for (id, world, name) in [
+        (former, guild.world, "Former member"),
+        (Uuid::now_v7(), Uuid::now_v7(), "Different world"),
+    ] {
+        snapshot(
+            &mut tx,
+            &Snapshot {
+                character_ref: id,
+                day: start,
+                level: 12,
+                experience: None,
+                skills: None,
+                achievement_points: None,
+                minutes_online: None,
+                name: name.into(),
+                world,
+                guild: Some(guild.id),
+                observed_at: 1,
+            },
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    let retained = history(&db, config, &source, guild.id, start, end).await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&db)
         .await?;
+    let retained = retained.map_err(|e| format!("{e:?}"))?;
+    assert!(
+        retained
+            .observations
+            .iter()
+            .any(|o| o.member == "Former member")
+    );
+    assert!(
+        retained
+            .observations
+            .iter()
+            .all(|o| o.member != "Different world")
+    );
+    assert_eq!(retained.experience_gain, Some(50));
     Ok(())
 }
 

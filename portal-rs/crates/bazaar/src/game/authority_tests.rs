@@ -868,6 +868,7 @@ async fn item_wallet_scenario(compensate: bool, suspended: bool, scenario: ItemS
     sqlx::query("INSERT INTO wallet_entries(id,operation_id,account_id,available_delta,reserved_delta) VALUES($1,$2,$3,20000,0)").bind(Uuid::now_v7()).bind(seed).bind(uid("13")).execute(&mut *tx).await.unwrap();
     let hold = Reservation {
         id: uid("25"),
+        listing_id: uid("20"),
         account: uid("13"),
         currency: Currency::Coins,
         amount: 12000,
@@ -1213,11 +1214,13 @@ async fn item_wallet_scenario(compensate: bool, suspended: bool, scenario: ItemS
             .await
             .unwrap();
     }
-    // The seller's proceeds repay the seller's debt first. A buyer debt that
-    // arose after the reservation does not stop the fill from completing.
+    // Debts arising after the reservation cannot stop completion. The
+    // seller's proceeds and any tracked excess returned to the buyer repay
+    // their respective debts first.
     savepoint(&mut tx, "SAVEPOINT seller_debt").await;
     let seller_debt = owe(&mut tx, sale.seller, 4000).await;
-    owe(&mut tx, sale.buyer, 500).await;
+    let buyer_debt = owe(&mut tx, sale.buyer, 500).await;
+    assert_eq!(owed(&mut tx, sale.buyer).await, 500);
     funds.complete(&mut tx, &sale).await.unwrap();
     funds.complete(&mut tx, &sale).await.unwrap();
     assert_eq!(
@@ -1235,9 +1238,22 @@ async fn item_wallet_scenario(compensate: bool, suspended: bool, scenario: ItemS
     .unwrap();
     assert_eq!(seller, 5000);
     assert_eq!(owed(&mut tx, sale.seller).await, 0);
-    assert_eq!(owed(&mut tx, sale.buyer).await, 500);
+    let (buyer_owed, buyer_available, buyer_repaid) = if oteryn_wallet::coin_maturity_enabled() {
+        (0, 9500, 500)
+    } else {
+        (500, 10000, 0)
+    };
+    assert_eq!(owed(&mut tx, sale.buyer).await, buyer_owed);
     let buyer:(i64,i64)=sqlx::query_as("SELECT sum(available_delta)::bigint,sum(reserved_delta)::bigint FROM wallet_entries WHERE account_id=$1").bind(sale.buyer).fetch_one(&mut *tx).await.unwrap();
-    assert_eq!(buyer, (10000, 0));
+    assert_eq!(buyer, (buyer_available, 0));
+    let repaid: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(sum(coins),0)::bigint FROM coin_debt_settlements WHERE reversal_id=$1",
+    )
+    .bind(buyer_debt)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(repaid, buyer_repaid);
     let (paid, credit): (i64, Uuid) = sqlx::query_as(
         "SELECT coins,credit_operation_id FROM coin_debt_settlements WHERE reversal_id=$1",
     )
@@ -2274,11 +2290,45 @@ pub(super) struct BrowserFixture {
     directory: std::path::PathBuf,
     pub(super) runtime: runtime::Runtime,
 }
+fn fixture_escrow_status(now: u64) -> String {
+    vector("delivered_status")
+        .replace(
+            "\"projection_revision\":\"2\"",
+            "\"projection_revision\":\"1\"",
+        )
+        .replace("\"1790000002\"", &format!("\"{now}\""))
+        .replace("DELIVERED", "ESCROWED")
+        .replace("\"custody_revision\":\"2\"", "\"custody_revision\":\"1\"")
+        .replace("000000000004", "000000000002")
+}
+
 impl BrowserFixture {
     pub(super) async fn new() -> Self {
         Self::deposited_item(true).await
     }
+    pub(super) async fn seed_unwatched_listings(&self, listing: Uuid) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "WITH listings AS (
+                 INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,ends_at,state)
+                 SELECT uuidv7(),owner,kind,form,currency,price,accept_offers,ends_at,state
+                 FROM bazaar_listings CROSS JOIN generate_series(1,10000) WHERE id=$1
+                 RETURNING id
+             ) INSERT INTO bazaar_authority_assets
+                 (listing_id,request_id,world_id,seller_character_id,asset_id,
+                  expected_revision,session_hash,quantity,publication_consent,input_binding)
+             SELECT l.id,l.id,a.world_id,a.seller_character_id,l.id,a.expected_revision,
+                    a.session_hash,a.quantity,true,a.input_binding
+             FROM listings l CROSS JOIN bazaar_authority_assets a WHERE a.listing_id=$1",
+        )
+        .bind(listing)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
     pub(super) async fn deposited_item(active: bool) -> Self {
+        Self::item_fixture(active, true).await
+    }
+    async fn item_fixture(active: bool, admit_escrow: bool) -> Self {
         let url = std::env::var("PORTAL_TEST_DATABASE_URL").unwrap();
         let admin = PgPoolOptions::new()
             .max_connections(2)
@@ -2343,43 +2393,39 @@ impl BrowserFixture {
         assert!(!a.escrow_ready(&mut tx, &listing).await.unwrap());
         let escrow = PreparedIntent::parse(&vector("escrow_intent")).unwrap();
         store_intent(&mut tx, &escrow).await;
-        let receipt = vector("escrow_receipt");
-        a.receive(
-            &mut tx,
-            &a.config.receipt_authority,
-            receipt.as_bytes(),
-            now,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            audit(&a, &mut tx, &escrow, &receipt, now).await,
-            ReceiptResult::Stored
-        );
+        if admit_escrow {
+            let receipt = vector("escrow_receipt");
+            a.receive(
+                &mut tx,
+                &a.config.receipt_authority,
+                receipt.as_bytes(),
+                now,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                audit(&a, &mut tx, &escrow, &receipt, now).await,
+                ReceiptResult::Stored
+            );
+        }
         let outbox = Outbox {
             settings: Settings {
                 preparation_enabled: true,
                 game_enabled: false,
             },
         };
-        let status = vector("delivered_status")
-            .replace(
-                "\"projection_revision\":\"2\"",
-                "\"projection_revision\":\"1\"",
-            )
-            .replace("\"1790000002\"", &format!("\"{now}\""))
-            .replace("DELIVERED", "ESCROWED")
-            .replace("\"custody_revision\":\"2\"", "\"custody_revision\":\"1\"")
-            .replace("000000000004", "000000000002");
-        outbox
-            .ingest(
-                &mut tx,
-                &a.config.projection_authority,
-                status.as_bytes(),
-                now,
-            )
-            .await
-            .unwrap();
+        let status = fixture_escrow_status(now);
+        if admit_escrow {
+            outbox
+                .ingest(
+                    &mut tx,
+                    &a.config.projection_authority,
+                    status.as_bytes(),
+                    now,
+                )
+                .await
+                .unwrap();
+        }
         let policy = format!(
             "{{\"contract_version\":2,\"operation\":\"PublishBazaarTransferabilityV1\",\"source_authority\":\"oteryn:game:primary\",\"world_id\":\"{}\",\"projection_epoch\":\"3\",\"projection_revision\":\"4\",\"source_observed_at\":\"{now}\",\"eligibility_revision\":\"4\",\"definitions\":[{{\"definition\":{{\"family\":\"item\",\"production_key\":\"fixture-sword\",\"revision_ref\":\"v1\"}},\"tradeable\":true,\"max_quantity\":1,\"allowed_attribute_keys\":[\"tier\"]}}]}}",
             uid("12")
@@ -2406,7 +2452,10 @@ impl BrowserFixture {
             .await
             .unwrap();
         a.finish_resync(&mut tx, &[uid("12")]).await.unwrap();
-        assert!(a.escrow_ready(&mut tx, &listing).await.unwrap());
+        assert_eq!(
+            a.escrow_ready(&mut tx, &listing).await.unwrap(),
+            admit_escrow
+        );
 
         sqlx::query("INSERT INTO bazaar_authority_assets(listing_id,request_id,world_id,seller_character_id,asset_id,expected_revision,session_hash,quantity,publication_consent,input_binding) VALUES($1,$1,$2,$3,$4,7,$5,1,true,'browser-fixture')")
             .bind(listing.id).bind(uid("12")).bind(uid("21")).bind(uid("22")).bind([1_u8;32].as_slice()).execute(&mut *tx).await.unwrap();
@@ -2431,6 +2480,76 @@ impl BrowserFixture {
             runtime,
         }
     }
+    pub(super) async fn publish_items(&self, count: usize) -> Result<Vec<Uuid>, Error> {
+        let authority = authority();
+        let projection = Outbox {
+            settings: Settings {
+                preparation_enabled: true,
+                game_enabled: false,
+            },
+        };
+        let mut tx = self.pool.begin().await?;
+        let now = runtime::now(&mut tx).await?;
+        let mut listings = Vec::new();
+        for position in 0..count {
+            let listing = Uuid::now_v7();
+            let item = Uuid::now_v7();
+            let operation = Uuid::now_v7();
+            let custody = Uuid::now_v7();
+            let remap = |wire: String| {
+                wire.replace(&uid("20").to_string(), &listing.to_string())
+                    .replace(&uid("22").to_string(), &item.to_string())
+                    .replace(&uid("02").to_string(), &operation.to_string())
+                    .replace(&uid("23").to_string(), &custody.to_string())
+            };
+            let intent = PreparedIntent::parse(&remap(vector("escrow_intent")).replace(
+                r#""source_revision":"18""#,
+                &format!(r#""source_revision":"{}""#, 100 + position),
+            ))?;
+            let receipt = remap(vector("escrow_receipt"));
+            sqlx::query(
+                "INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,ends_at,state)
+                 VALUES ($1,$2,'item','auction','coins',10001,false,now()+interval '1 day','active')",
+            ).bind(listing).bind(uid("11")).execute(&mut *tx).await?;
+            sqlx::query(
+                "INSERT INTO bazaar_item_details(id,definition_key,definition_revision,world_id,seller_character_id,item_instance_id,quantity)
+                 VALUES ($1,'fixture-sword','v1',$2,$3,$4,1)",
+            ).bind(listing).bind(uid("12")).bind(uid("21")).bind(item).execute(&mut *tx).await?;
+            sqlx::query(
+                "INSERT INTO bazaar_authority_assets(listing_id,request_id,world_id,seller_character_id,asset_id,
+                    expected_revision,session_hash,quantity,publication_consent,input_binding)
+                 VALUES ($1,$1,$2,$3,$4,7,$5,1,true,'browser-fixture')",
+            ).bind(listing).bind(uid("12")).bind(uid("21")).bind(item)
+                .bind([1_u8;32].as_slice()).execute(&mut *tx).await?;
+            store_intent(&mut tx, &intent).await;
+            authority
+                .receive(
+                    &mut tx,
+                    &authority.config.receipt_authority,
+                    receipt.as_bytes(),
+                    now,
+                )
+                .await?;
+            assert_eq!(
+                audit_result(&authority, &mut tx, &intent, &receipt, now).await?,
+                ReceiptResult::Stored
+            );
+            let status = remap(fixture_escrow_status(now));
+            projection
+                .ingest(
+                    &mut tx,
+                    &authority.config.projection_authority,
+                    status.as_bytes(),
+                    now,
+                )
+                .await?;
+            listings.push(listing);
+        }
+        tx.commit().await?;
+        listings.sort_unstable();
+        Ok(listings)
+    }
+
     pub(super) async fn end(self) {
         self.pool.close().await;
         sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -2466,6 +2585,14 @@ impl BrowserFixture {
         (status, String::from_utf8(body.to_vec()).unwrap())
     }
     async fn bid(&self, maximum: i64) -> axum::http::StatusCode {
+        self.bid_on(uid("20"), maximum, Uuid::now_v7()).await
+    }
+    async fn bid_on(
+        &self,
+        listing: Uuid,
+        maximum: i64,
+        request_id: Uuid,
+    ) -> axum::http::StatusCode {
         use tower::ServiceExt;
         let token = "b".repeat(64);
         let csrf = "c".repeat(64);
@@ -2473,7 +2600,7 @@ impl BrowserFixture {
             .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(uid("13")).bind(&csrf).execute(&self.pool).await.unwrap();
         let mut request = axum::http::Request::builder()
             .method("POST")
-            .uri(format!("/en/account/bazaar/{}/bids", uid("20")))
+            .uri(format!("/en/account/bazaar/{listing}/bids"))
             .header(
                 "cookie",
                 format!("{}={token}", oteryn_web::session::COOKIE_NAME),
@@ -2482,7 +2609,7 @@ impl BrowserFixture {
             .header("content-type", "application/x-www-form-urlencoded")
             .body(axum::body::Body::from(format!(
                 "_csrf={csrf}&request_id={}&maximum={maximum}&buyer_character_id={}",
-                Uuid::now_v7(),
+                request_id,
                 uid("14")
             )))
             .unwrap();
@@ -3592,20 +3719,44 @@ async fn character_status(
     revisions: (&str, &str),
     now: u64,
 ) {
-    let a = db.runtime.authority();
     let snapshot = decode(vector("locked_character_snapshot").as_bytes(), 262144).unwrap();
-    let hash = text(&snapshot, "snapshot_hash").unwrap();
+    publish_character_status(
+        db,
+        tx,
+        (
+            uid("30"),
+            uid("31"),
+            text(&snapshot, "snapshot_hash").unwrap(),
+        ),
+        state,
+        last_operation,
+        revisions,
+        now,
+    )
+    .await;
+}
+
+async fn publish_character_status(
+    db: &BrowserFixture,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    (listing, character, hash): (Uuid, Uuid, &str),
+    state: &str,
+    last_operation: Uuid,
+    revisions: (&str, &str),
+    now: u64,
+) {
+    let a = db.runtime.authority();
     let Value::Object(mut status) = decode(vector("delivered_status").as_bytes(), 4096).unwrap()
     else {
         panic!("status")
     };
     for (name, value) in &mut status {
         *value = match name.as_str() {
-            "listing_id" => Value::String(uid("30").to_string()),
+            "listing_id" => Value::String(listing.to_string()),
             "projection_epoch" => Value::String(a.fence.projection_epoch.to_string()),
             "projection_revision" => Value::String(revisions.0.into()),
             "asset_kind" => Value::String("CHARACTER".into()),
-            "asset_id" => Value::String(uid("31").to_string()),
+            "asset_id" => Value::String(character.to_string()),
             "state" => Value::String(state.into()),
             "custody_id" => Value::String(uid("32").to_string()),
             "custody_revision" => Value::String(revisions.1.into()),
@@ -3639,9 +3790,16 @@ async fn character_transfer_receipt(
     .fetch_one(&mut **tx)
     .await
     .unwrap();
+    let character: Uuid = sqlx::query_scalar(
+        "SELECT (intent_json::jsonb->>'character_id')::uuid FROM character_commands WHERE id=$1",
+    )
+    .bind(operation)
+    .fetch_one(&mut **tx)
+    .await
+    .unwrap();
     let receipt = format!(
         "{{\"contract_version\":1,\"operation\":\"PublishCharacterCommandReceiptV1\",\"source_authority\":\"oteryn:character-authority:primary\",\"command\":\"TransferCharacterOwnership\",\"operation_id\":\"{operation}\",\"outcome\":\"COMMITTED\",\"result_code\":\"CHAR_CMD_OK\",\"character_id\":\"{}\",\"from_account_id\":\"{from}\",\"to_account_id\":\"{to}\",\"character_revision\":\"8\",\"projection_epoch\":\"{epoch}\",\"from_projection_revision\":\"5\",\"to_projection_revision\":\"6\",\"recovery_generation\":\"{generation}\",\"decided_at\":\"{now}\"}}",
-        uid("31")
+        character
     );
     sqlx::query("UPDATE character_commands SET state='TERMINAL',receipt_json=$2 WHERE id=$1")
         .bind(operation)
@@ -3776,6 +3934,7 @@ async fn settling_character_fixture(currency: &str) -> BrowserFixture {
                 &mut tx,
                 Reservation {
                     id: listing,
+                    listing_id: listing,
                     account: uid("13"),
                     currency: Currency::Coins,
                     amount: 100,
@@ -4777,6 +4936,7 @@ async fn a3_l6_01_coin_payout_capacity_precedes_item_and_character_handoff() {
                 &mut tx,
                 Reservation {
                     id: listing,
+                    listing_id: listing,
                     account: buyer,
                     currency: Currency::Coins,
                     amount: 100,
@@ -5682,14 +5842,35 @@ async fn delivered_character_sale(currency: &str) -> BrowserFixture {
     db
 }
 async fn finish_character_handoff(db: &BrowserFixture, recipient: Uuid, status: &str) {
+    let snapshot = decode(vector("locked_character_snapshot").as_bytes(), 262144).unwrap();
+    character_handoff(
+        db,
+        uid("30"),
+        text(&snapshot, "snapshot_hash").unwrap(),
+        (uid("40"), recipient),
+        status,
+        "3",
+    )
+    .await;
+}
+
+async fn character_handoff(
+    db: &BrowserFixture,
+    listing: Uuid,
+    hash: &str,
+    parties: (Uuid, Uuid),
+    status: &str,
+    revision: &str,
+) {
     db.runtime.tick().await.unwrap();
-    let bind = newest_intent(db, uid("30"), Command::Bind).await;
+    let bind = newest_intent(db, listing, Command::Bind).await;
+    let character = id(text(&bind.value, "character_id").unwrap()).unwrap();
     let transfer = id(text(&bind.value, "transfer_operation_id").unwrap()).unwrap();
     let mut tx = db.pool.begin().await.unwrap();
     let now = runtime::now(&mut tx).await.unwrap();
     let data = format!(
-        r#"{{"character_id":"{}","lock_id":"{}","lock_revision":"3","transfer_operation_id":"{transfer}","transfer_binding_digest":"{}"}}"#,
-        uid("31"),
+        r#"{{"character_id":"{}","lock_id":"{}","lock_revision":"{revision}","transfer_operation_id":"{transfer}","transfer_binding_digest":"{}"}}"#,
+        character,
         uid("32"),
         text(&bind.value, "transfer_binding_digest").unwrap()
     );
@@ -5698,8 +5879,17 @@ async fn finish_character_handoff(db: &BrowserFixture, recipient: Uuid, status: 
     db.runtime.tick().await.unwrap();
     let mut tx = db.pool.begin().await.unwrap();
     let now = runtime::now(&mut tx).await.unwrap();
-    character_transfer_receipt(&mut tx, transfer, (uid("40"), recipient), now).await;
-    character_status(db, &mut tx, status, transfer, ("3", "3"), now).await;
+    character_transfer_receipt(&mut tx, transfer, parties, now).await;
+    publish_character_status(
+        db,
+        &mut tx,
+        (listing, character, hash),
+        status,
+        transfer,
+        (revision, revision),
+        now,
+    )
+    .await;
     tx.commit().await.unwrap();
     db.runtime.tick().await.unwrap();
 }
@@ -6033,3 +6223,341 @@ async fn postgres_coin_bid_replays_share_listing_lock_and_recheck_policy() {
     assert_eq!(holds, vec![(buyer, 15000, false)]);
     db.end().await;
 }
+
+async fn publish_fixture_projection(
+    db: &BrowserFixture,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    raw: &str,
+    now: u64,
+) {
+    Outbox {
+        settings: Settings {
+            preparation_enabled: true,
+            game_enabled: false,
+        },
+    }
+    .ingest(
+        tx,
+        &db.runtime.authority().config.projection_authority,
+        raw.as_bytes(),
+        now,
+    )
+    .await
+    .unwrap();
+}
+
+async fn item_status(db: &BrowserFixture, revision: u64, escrow_revision: u64) {
+    let mut tx = db.pool.begin().await.unwrap();
+    let now = runtime::now(&mut tx).await.unwrap();
+    let status = vector("delivered_status")
+        .replace(
+            r#""projection_revision":"2""#,
+            &format!(r#""projection_revision":"{revision}""#),
+        )
+        .replace("1790000002", &now.to_string())
+        .replace("DELIVERED", "ESCROWED")
+        .replace(
+            r#""custody_revision":"2""#,
+            &format!(r#""custody_revision":"{escrow_revision}""#),
+        )
+        .replace(&uid("4").to_string(), &uid("2").to_string());
+    publish_fixture_projection(db, &mut tx, &status, now).await;
+    tx.commit().await.unwrap();
+}
+
+async fn item_command_count(db: &BrowserFixture, command: Command) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM bazaar_authority_dispatch JOIN bazaar_game_outbox USING(operation_id) WHERE listing_id=$1 AND command=$2")
+        .bind(uid("20"))
+        .bind(command.wire())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn store12_late_escrow_returns_once_after_audit_and_matching_status() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = BrowserFixture::item_fixture(false, false).await;
+    let mut tx = db.pool.begin().await.unwrap();
+    let a = db.runtime.authority();
+    let escrow = PreparedIntent::parse(&vector("escrow_intent")).unwrap();
+    let raw = vector("escrow_receipt");
+    let now = runtime::now(&mut tx).await.unwrap();
+    // Recreate the order in which a cancelled listing learns of a late commit.
+    sqlx::query("UPDATE bazaar_listings SET state='cancelled' WHERE id=$1")
+        .bind(uid("20"))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE bazaar_game_issuer SET source_revision=100")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(
+        a.receive(&mut tx, &a.config.receipt_authority, raw.as_bytes(), now)
+            .await
+            .unwrap(),
+        ReceiptResult::Stored
+    );
+    tx.commit().await.unwrap();
+
+    item_status(&db, 1, 1).await;
+    db.runtime.tick().await.unwrap();
+    assert_eq!(item_command_count(&db, Command::Return).await, 0);
+
+    item_status(&db, 2, 2).await;
+    let mut tx = db.pool.begin().await.unwrap();
+    assert_eq!(
+        audit(a, &mut tx, &escrow, &raw, now).await,
+        ReceiptResult::Stored
+    );
+    tx.commit().await.unwrap();
+    db.runtime.tick().await.unwrap();
+    assert_eq!(item_command_count(&db, Command::Return).await, 0);
+
+    item_status(&db, 3, 1).await;
+    db.runtime.tick().await.unwrap();
+    db.runtime.tick().await.unwrap();
+    assert_eq!(item_command_count(&db, Command::Return).await, 1);
+    let returning = newest_intent(&db, uid("20"), Command::Return).await;
+    assert_eq!(
+        text(&returning.value, "escrow_receipt_digest").unwrap(),
+        digest(raw.as_bytes())
+    );
+    assert_eq!(
+        text(&returning.value, "escrow_id").unwrap(),
+        uid("23").to_string()
+    );
+    assert_eq!(
+        text(&returning.value, "expected_escrow_revision").unwrap(),
+        "1"
+    );
+    let state: crate::State = sqlx::query_scalar("SELECT state FROM bazaar_listings WHERE id=$1")
+        .bind(uid("20"))
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(state, crate::State::Cancelled);
+    db.end().await;
+}
+
+#[tokio::test]
+async fn store12_stale_coin_settlement_leaves_funds_unsettled() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = expired_item_with_bid(1).await;
+    let mut tx = db.pool.begin().await.unwrap();
+    stale_watermark(db.runtime.authority(), &mut tx).await;
+    tx.commit().await.unwrap();
+    db.runtime.tick().await.unwrap();
+    let effects = || async {
+        sqlx::query_as::<_, (crate::State, i64)>(
+            "SELECT l.state,(SELECT count(*) FROM bazaar_settlements s WHERE s.listing_id=l.id) FROM bazaar_listings l WHERE l.id=$1",
+        )
+        .bind(uid("20")).fetch_one(&db.pool).await.unwrap()
+    };
+    assert_eq!(effects().await, (crate::State::Active, 0));
+
+    let mut tx = db.pool.begin().await.unwrap();
+    let now = runtime::now(&mut tx).await.unwrap();
+    let watermark = format!(
+        r#"{{"contract_version":2,"operation":"PublishBazaarWatermarkV1","source_authority":"oteryn:game:primary","projection_epoch":"3","complete_through":"{now}","observed_at":"{now}"}}"#
+    );
+    publish_fixture_projection(&db, &mut tx, &watermark, now).await;
+    tx.commit().await.unwrap();
+    db.runtime.tick().await.unwrap();
+    db.runtime.tick().await.unwrap();
+    assert_eq!(effects().await, (crate::State::AwaitingDelivery, 1));
+    assert_eq!(item_command_count(&db, Command::Deliver).await, 1);
+    db.end().await;
+}
+
+async fn store12_item_delivery_requires_matching_status(gold: bool) {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = if gold {
+        let db = BrowserFixture::new().await;
+        let mut tx = db.pool.begin().await.unwrap();
+        gold_fact(
+            &mut tx,
+            Command::Hold,
+            12,
+            uid("82"),
+            uid("83"),
+            (0, 1, 10000),
+        )
+        .await;
+        sqlx::query("UPDATE bazaar_game_issuer SET source_revision=100")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE bazaar_listings SET currency='gold',leader=$1,leader_max=10000,reservation=id,ends_at=now()-interval '1 second' WHERE id=$2")
+            .bind(uid("13")).bind(uid("20")).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO bazaar_authority_destinations(listing_id,buyer,character_id) VALUES($1,$2,$3)")
+            .bind(uid("20")).bind(uid("13")).bind(uid("14")).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        db
+    } else {
+        expired_item_with_bid(1).await
+    };
+    db.runtime.tick().await.unwrap();
+    item_status(&db, 2, 2).await;
+    db.runtime.tick().await.unwrap();
+    assert_eq!(item_command_count(&db, Command::Deliver).await, 0);
+
+    item_status(&db, 3, 1).await;
+    db.runtime.tick().await.unwrap();
+    item_status(&db, 4, 2).await;
+    db.runtime.tick().await.unwrap();
+    assert_eq!(item_command_count(&db, Command::Deliver).await, 1);
+    db.end().await;
+}
+
+#[tokio::test]
+async fn store12_coin_item_delivery_requires_matching_status() {
+    store12_item_delivery_requires_matching_status(false).await;
+}
+
+#[tokio::test]
+async fn store12_gold_item_delivery_requires_matching_status() {
+    store12_item_delivery_requires_matching_status(true).await;
+}
+
+#[tokio::test]
+async fn store12_first_character_publication_checks_retained_bind_custody() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = settling_character_fixture("coins").await;
+    db.runtime.tick().await.unwrap();
+    let bind = newest_intent(&db, uid("30"), Command::Bind).await;
+    let operation = id(text(&bind.value, "transfer_operation_id").unwrap()).unwrap();
+    let digest = text(&bind.value, "transfer_binding_digest").unwrap();
+    let data = format!(
+        r#"{{"character_id":"{}","lock_id":"{}","lock_revision":"3","transfer_operation_id":"{operation}","transfer_binding_digest":"{digest}"}}"#,
+        uid("31"),
+        uid("32")
+    );
+    let mut tx = db.pool.begin().await.unwrap();
+    let now = runtime::now(&mut tx).await.unwrap();
+    let status = db
+        .runtime
+        .authority()
+        .projection(&mut tx, "STATUS", uid("30"))
+        .await
+        .unwrap()
+        .unwrap();
+    let previous = id(text(&status, "last_operation_id").unwrap()).unwrap();
+    committed_fact(db.runtime.authority(), &mut tx, &bind, &data, now).await;
+    character_status(&db, &mut tx, "locked", previous, ("3", "4"), now).await;
+    tx.commit().await.unwrap();
+
+    let published = || async {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT (SELECT intent_json FROM character_commands WHERE id=$1)",
+        )
+        .bind(operation)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    };
+    db.runtime.tick().await.unwrap();
+    assert_eq!(published().await, None);
+    let mut tx = db.pool.begin().await.unwrap();
+    character_status(&db, &mut tx, "locked", previous, ("4", "3"), now).await;
+    tx.commit().await.unwrap();
+    db.runtime.tick().await.unwrap();
+    let first = published().await.unwrap();
+    assert_eq!(super::game_wire::digest(first.as_bytes()), digest);
+
+    let mut tx = db.pool.begin().await.unwrap();
+    character_status(&db, &mut tx, "locked", previous, ("5", "4"), now).await;
+    tx.commit().await.unwrap();
+    db.runtime.tick().await.unwrap();
+    assert_eq!(published().await.as_deref(), Some(first.as_str()));
+    db.end().await;
+}
+
+#[tokio::test]
+async fn store12_same_generation_prerequisite_requires_independent_audit_and_no_conflict() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = BrowserFixture::item_fixture(false, false).await;
+    let a = db.runtime.authority();
+    let escrow = PreparedIntent::parse(&vector("escrow_intent")).unwrap();
+    let raw = vector("escrow_receipt");
+    let receipt_digest = digest(raw.as_bytes());
+    let mut tx = db.pool.begin().await.unwrap();
+    let now = runtime::now(&mut tx).await.unwrap();
+    assert_eq!(
+        a.receive(&mut tx, &a.config.receipt_authority, raw.as_bytes(), now)
+            .await
+            .unwrap(),
+        ReceiptResult::Stored
+    );
+    let delivery = PreparedIntent::parse(&vector("delivery_intent")).unwrap();
+    store_intent(&mut tx, &delivery).await;
+    let delivery_receipt = vector("delivery_receipt");
+    assert!(matches!(
+        a.receive(
+            &mut tx,
+            &a.config.receipt_authority,
+            delivery_receipt.as_bytes(),
+            now
+        )
+        .await,
+        Err(Error::Unavailable)
+    ));
+
+    assert_eq!(
+        audit(a, &mut tx, &escrow, &raw, now).await,
+        ReceiptResult::Stored
+    );
+    assert_eq!(
+        a.prerequisite(&mut tx, &receipt_digest)
+            .await
+            .unwrap()
+            .digest(),
+        receipt_digest
+    );
+
+    assert_eq!(
+        a.receive(
+            &mut tx,
+            &a.config.receipt_authority,
+            delivery_receipt.as_bytes(),
+            now
+        )
+        .await
+        .unwrap(),
+        ReceiptResult::Stored
+    );
+
+    let conflicting = raw.replace(r#""escrow_revision":"1""#, r#""escrow_revision":"2""#);
+    assert_eq!(
+        a.receive(
+            &mut tx,
+            &a.config.receipt_authority,
+            conflicting.as_bytes(),
+            now
+        )
+        .await
+        .unwrap(),
+        ReceiptResult::Quarantined
+    );
+    assert!(matches!(
+        a.prerequisite(&mut tx, &receipt_digest).await,
+        Err(Error::Unavailable)
+    ));
+    assert_eq!(
+        a.receive(
+            &mut tx,
+            &a.config.receipt_authority,
+            delivery_receipt.as_bytes(),
+            now
+        )
+        .await
+        .unwrap(),
+        ReceiptResult::Duplicate
+    );
+    tx.rollback().await.unwrap();
+    db.end().await;
+}
+
+#[path = "listing_deposit_tests.rs"]
+mod listing_deposit_tests;

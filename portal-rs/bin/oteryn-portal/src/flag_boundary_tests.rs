@@ -15,6 +15,10 @@ mod flag_boundary {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use uuid::Uuid;
 
+    mod turnstile {
+        include!("../../../crates/identity/src/abuse/turnstile_browser_tests.rs");
+    }
+
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
     const CHILD: &str = "FLAG_BOUNDARY_CHILD";
@@ -194,6 +198,16 @@ mod flag_boundary {
             &[],
         ),
         (
+            "cleanup.native-login-challenge",
+            "expire native login challenge counters and challenges",
+            &[
+                "native_login_challenge_counters",
+                "native_login_challenges",
+            ],
+            &[],
+            &[],
+        ),
+        (
             "cleanup.passkeys",
             "expire authentication challenges",
             &["passkey_ceremonies"],
@@ -216,8 +230,14 @@ mod flag_boundary {
         ),
         (
             "cleanup.tokens",
-            "expire email verification history",
-            &["account_email_tokens"],
+            "expire verification history, password resets and OAuth credentials",
+            &[
+                "account_email_tokens",
+                "account_password_resets",
+                "oauth_authorization_codes",
+                "oauth_tokens",
+                "oauth_token_families",
+            ],
             &[],
             &[],
         ),
@@ -264,6 +284,13 @@ mod flag_boundary {
             &[],
         ),
         (
+            "identity.platform-retention",
+            "leave accounts and billing evidence intact without due records",
+            &[],
+            &[],
+            &[],
+        ),
+        (
             "stats.world-sample-retention",
             "replace raw samples older than 90 days with daily aggregates",
             &["stats_world_samples"],
@@ -285,18 +312,20 @@ mod flag_boundary {
             &[],
         ),
     ];
-    const CORE_JOBS: &[&str] = &["cleanup.support"];
     const DISABLED_JOBS: &[&str] = &[
         "admin.control.expire",
         "bazaar.authority",
         "commerce.refund",
         "email.account_exists",
         "email.password-reset",
+        "email.staff_invitation",
         "email.verify",
         "identity.email-change",
         "league.ingest",
         "referrals.process",
         "stats.poll",
+        "support.enforcement.expire",
+        "support.enforcement.result-overdue",
         "wallet.top_up",
     ];
 
@@ -332,6 +361,7 @@ mod flag_boundary {
         if test == "flags_off_keep_routes_jobs_and_tables_inert" {
             launch_case(test, false, route_profiles.path(), "enabled")?;
             launch_case(test, false, route_profiles.path(), "enabled-with-restore")?;
+            launch_case(test, false, route_profiles.path(), "enabled-with-coin-op-auth")?;
             launch_case(test, referrals_enabled, route_profiles.path(), "")?;
             let prerequisites = ROUTE_PREREQUISITES
                 .iter()
@@ -427,6 +457,17 @@ mod flag_boundary {
             command.env("OTERYN_ACCOUNT_LOGIN", "true");
         }
 
+        if test.starts_with("turnstile::") {
+            turnstile::configure_child(&mut command, route_profile);
+            let verify = LISTENER_SETTINGS
+                .iter()
+                .zip(&listeners)
+                .find(|(setting, _)| **setting == RETIRED_BINDS[0])
+                .ok_or("missing Siteverify listener reservation")?
+                .1
+                .local_addr()?;
+            command.env("OTERYN_TURNSTILE_VERIFY_URL", format!("http://{verify}/siteverify"));
+        }
         if test == "game_staff_browser_permissions" {
             enable_route_profile(&mut command, tls.path())?;
             command.env(ROUTE_PROFILE, route_profile);
@@ -449,7 +490,15 @@ mod flag_boundary {
                         command.env("PORTAL_GAME_RESTORE_NOTICE_ENABLED", "true");
                         command.env("PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED", "false");
                     }
+                    "enabled-with-coin-op-auth" => {
+                        command.env("OTERYN_COIN_OP_AUTH_ENABLED", "true");
+                    }
                     "enabled" => {}
+                    // A JSON policy: only an absent one is off ("false" is
+                    // malformed, so enabled and refusing).
+                    "PORTAL_NATIVE_LOGIN_CHALLENGE" => {
+                        command.env_remove("PORTAL_NATIVE_LOGIN_CHALLENGE");
+                    }
                     disabled => {
                         command.env(disabled, "false");
                     }
@@ -463,16 +512,27 @@ mod flag_boundary {
         if !output.status.success() || !stdout.contains("test result: ok. 1 passed") {
             return Err(format!("{route_profile} profile failed:\n{stdout}\n{stderr}").into());
         }
+        if test.starts_with("turnstile::") {
+            turnstile::check_logs(route_profile, &stdout, &stderr);
+        }
         eprint!("{stderr}");
         Ok(())
     }
 
     fn enable_route_profile(command: &mut Command, tls: &Path) -> TestResult {
         command.envs(FLAGS.iter().map(|flag| (*flag, "true")));
+        // Turnstile alters existing form submissions and has its own browser profile.
+        command.env("OTERYN_TURNSTILE_ENABLED", "false");
+        // Operation authorization also mounts the shop router. Capture its route
+        // independently so the existing shop prerequisites test the shop flag.
+        command.env("OTERYN_COIN_OP_AUTH_ENABLED", "false");
+        command.envs(crate::game_routes::CHARACTER_CREATION_TEST_EXCHANGE);
         command.envs([
             // Restore notice and Store delivery are mutually exclusive at startup.
             ("PORTAL_GAME_RESTORE_NOTICE_ENABLED", "false"),
             ("PORTAL_OAUTH_CONFIG", r#"{"enabled":true,"clients":[{"client_id":"boundary","redirect_uris":["http://127.0.0.1/callback"]}]}"#),
+            ("PORTAL_NATIVE_LOGIN_CHALLENGE", r#"{"enabled":true}"#),
+            ("PORTAL_NATIVE_LOGIN_CHALLENGE_KEYS", "k1=CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk"),
             ("PORTAL_ADMIN_CONTROL_AGENTS_JSON", r#"[{"cn":"oteryn-admin-agent/boundary","identity":{"san":"flag-boundary-agent"},"allowed_nodes":["019ad000-0000-7000-8000-000000000001"],"allowed_worlds":[]}]"#),
             ("OTERYN_ADMIN_ANALYTICS_AUTHORITY", "flag-boundary-analytics"),
             ("OTERYN_ADMIN_ANALYTICS_PRIVACY", "flag-boundary"),
@@ -626,7 +686,13 @@ mod flag_boundary {
             let cert = params.signed_by(&key, &ca, &ca_key)?;
             fs::write(path.join(format!("{name}.pem")), cert.pem())?;
             fs::write(path.join(format!("{name}.der")), cert.der())?;
-            fs::write(path.join(format!("{name}.key")), key.serialize_pem())?;
+            use std::{io::Write, os::unix::fs::OpenOptionsExt};
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path.join(format!("{name}.key")))?
+                .write_all(key.serialize_pem().as_bytes())?;
         }
         Ok(())
     }
@@ -653,6 +719,9 @@ mod flag_boundary {
             .await?;
         let result = async {
             oteryn_db::migrate(&pool).await?;
+            if test.starts_with("turnstile::") {
+                return turnstile::exercise(&pool).await;
+            }
             if let Ok(profile) = std::env::var(ROUTE_PROFILE)
                 && !profile.is_empty()
             {
@@ -731,6 +800,7 @@ mod flag_boundary {
         tx.commit().await?;
         let platform_pages = [
             "/admin/roles",
+            "/admin/account-closure",
             "/admin/console/access",
             "/admin/news",
             "/admin/pages",
@@ -770,6 +840,17 @@ mod flag_boundary {
                     "{role} GET {path}"
                 );
             }
+            if role == "platform_admin" {
+                let response = exchange(
+                    address,
+                    None,
+                    "GET",
+                    "/admin/account-closure?lang=en",
+                )
+                .await?;
+                assert_eq!(response.split_whitespace().nth(1), Some("200"));
+                assert!(response.contains("<h1>Account closure status</h1>"));
+            }
             if role.starts_with("game_") {
                 for (method, path, expected) in [
                     ("GET", "/admin/players", "403"),
@@ -796,33 +877,35 @@ mod flag_boundary {
             }
             if matches!(role, "game_master_senior" | "platform_admin") {
                 let platform = role == "platform_admin";
-                for (path, platform_marker) in [
-                    ("/admin/console/audit", "platform-audit-visibility-marker"),
-                    (
-                        "/admin/analytics/economy/data?start=86400&end=172800",
-                        "Platform wallet ledger",
-                    ),
+                let audit = exchange(address, None, "GET", "/admin/console/audit").await?;
+                assert_eq!(audit.split_whitespace().nth(1), Some("200"), "{role} audit");
+                assert_eq!(
+                    audit.contains("platform-audit-visibility-marker"),
+                    platform,
+                    "{role} audit"
+                );
+                let expected = if platform { "200" } else { "403" };
+                for path in [
+                    "/admin/analytics",
+                    "/admin/analytics/economy/data?start=86400&end=172800",
                 ] {
                     let response = exchange(address, None, "GET", path).await?;
                     assert_eq!(
                         response.split_whitespace().nth(1),
-                        Some("200"),
+                        Some(expected),
                         "{role} GET {path}"
                     );
-                    assert_eq!(
-                        response.contains(platform_marker),
-                        platform,
-                        "{role} GET {path}"
-                    );
+                    if path.starts_with("/admin/analytics/economy/") {
+                        assert_eq!(
+                            response.contains("Platform wallet ledger"),
+                            platform,
+                            "{role} GET {path}"
+                        );
+                    }
                 }
             }
             if role == "game_master_senior" {
-                for path in [
-                    "/console/dashboard",
-                    "/admin/console/players",
-                    "/admin/console/audit",
-                    "/admin/analytics",
-                ] {
+                for path in ["/console/dashboard", "/admin/console/players"] {
                     let response = exchange(address, None, "GET", path).await?;
                     assert_eq!(
                         response.split_whitespace().nth(1),
@@ -933,17 +1016,24 @@ mod flag_boundary {
     .execute(pool)
     .await?;
 
-        let baseline = row_counts(pool).await?;
+        let observability_tables = ["portal_errors", "portal_error_rate"];
+        let mut baseline = row_counts(pool).await?;
         let serve = tokio::task::spawn_local(async { crate::run(crate::Role::Serve).await });
         let routes = exercise_routes(&serve).await;
         serve.abort();
         let _ = serve.await;
-        let writes = take_writes(pool).await?;
+        let mut writes = take_writes(pool).await?;
+        writes.retain(|(table, operation, _)| {
+            !(observability_tables.contains(&table.as_str())
+                && matches!(operation.as_str(), "INSERT" | "UPDATE"))
+        });
         let mut failures = routes?;
         if !writes.is_empty() {
             failures.push(format!("serve wrote {writes:?}"));
         }
-        let after_routes = row_counts(pool).await?;
+        let mut after_routes = row_counts(pool).await?;
+        baseline.retain(|(table, _)| !observability_tables.contains(&table.as_str()));
+        after_routes.retain(|(table, _)| !observability_tables.contains(&table.as_str()));
         if baseline != after_routes {
             failures.push(format!(
                 "serve changed table row counts: {:?}",
@@ -1435,7 +1525,6 @@ mod flag_boundary {
         let expected = RETENTION
             .iter()
             .map(|job| job.0)
-            .chain(CORE_JOBS.iter().copied())
             .collect::<BTreeSet<_>>();
         let registered = registry
             .handlers
@@ -1581,6 +1670,7 @@ mod flag_boundary {
         "OTERYN_ACCOUNT_EMAIL_CHANGE",
         "OTERYN_ACCOUNT_EXPORT_ENABLED",
         "OTERYN_ACCOUNT_LOGIN",
+        "OTERYN_TURNSTILE_ENABLED",
         "OTERYN_ACCOUNT_MFA",
         "OTERYN_ACCOUNT_OVERVIEW_ENABLED",
         "OTERYN_ACCOUNT_PASSKEYS",
@@ -1590,6 +1680,7 @@ mod flag_boundary {
         "OTERYN_ACCOUNT_SESSIONS",
         "OTERYN_ADMIN_ANALYTICS_INGEST",
         "OTERYN_ADMIN_ANALYTICS_PRESENT",
+        "OTERYN_ADMIN_CHARTS_EXTENDED_ENABLED",
         "OTERYN_ADMIN_COMMERCE",
         "OTERYN_ADMIN_CONSOLE",
         "OTERYN_ADMIN_CONTROL",
@@ -1614,6 +1705,9 @@ mod flag_boundary {
         "OTERYN_CHARACTER_SERVICES_PROJECTION_ENABLED",
         "OTERYN_CHARACTER_SERVICES_RENAME_ENABLED",
         "OTERYN_CHARACTER_SERVICES_SCHEDULE_ENABLED",
+        "OTERYN_COIN_MATURITY_ENABLED",
+        "OTERYN_COINS_V2_WIRE",
+        "OTERYN_COIN_OP_AUTH_ENABLED",
         "OTERYN_COLLECTION_ENABLED",
         "OTERYN_COLLECTION_JOURNAL_READ_ENABLED",
         "OTERYN_COLLECTION_PVP_ENABLED",
@@ -1624,9 +1718,12 @@ mod flag_boundary {
         "OTERYN_LCFA_ENABLED",
         "OTERYN_LEAGUE_ENABLED",
         "OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED",
+        "OTERYN_NOTIFY_MONEY_EVENTS",
         "OTERYN_PAYMENTS_ENABLED",
+        "OTERYN_PENDING_SIGNUP_EMAIL_CORRECTION_ENABLED",
         "OTERYN_PLAYERDATA_GAME_LOGIN_HISTORY_ENABLED",
         "OTERYN_PLAYERDATA_HUNTS_READ",
+        "OTERYN_PLAYERDATA_JOURNAL_EXPORT_ENABLED",
         "OTERYN_PLAYERDATA_PLACES_AGGREGATE",
         "OTERYN_PLAYERDATA_PROGRESS_READ_ENABLED",
         "OTERYN_PREMIUM_ENABLED",
@@ -1640,6 +1737,7 @@ mod flag_boundary {
         "OTERYN_SHOP_TOP_UPS_ENABLED",
         "OTERYN_SHOP_TRANSFERS_ENABLED",
         "OTERYN_STORE_CODES_ENABLED",
+        "OTERYN_STRIPE_ENABLED",
         "OTERYN_SUPPORT_TICKETS",
         "OTERYN_WALLET_ENABLED",
         "OTERYN_WORLD_ADMIN",
@@ -1691,15 +1789,18 @@ mod flag_boundary {
         "PORTAL_PLAYERDATA_G9_INGEST_ENABLED",
         "PORTAL_PLAYERDATA_G9_REPLAY_COMMANDS_ENABLED",
         "PORTAL_PLAYERDATA_PROGRESS_INGEST_ENABLED",
+        "PORTAL_PUBLIC_PROFILE_DETAILS_ENABLED",
         "PORTAL_PUBLIC_PROFILES_ENABLED",
         "PORTAL_PUBLIC_PROJECTIONS_ENABLED",
         "PORTAL_PUBLIC_RANKINGS_ENABLED",
         "PORTAL_REFERRALS_ENABLED",
         "PORTAL_SANCTION_EXPORT_ENABLED",
         "PORTAL_SECURITY_REVOCATION_EXPORT_ENABLED",
+        "PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED",
         "PORTAL_STATS_ENABLED",
         "PORTAL_STATS_ONLINE_INTERVALS_ENABLED",
         "PORTAL_STATS_WATCHES_ENABLED",
+        "PORTAL_STATS_WATCHES_G4_QUALIFIED",
         "PORTAL_STATS_WORLD_TOTALS_ENABLED",
         "PORTAL_WIKI_ENTITIES_ENABLED",
         "PORTAL_WIKI_PLACES_ENABLED",
@@ -1728,7 +1829,32 @@ mod flag_boundary {
     }
 
     fn route_probes() -> TestResult<BTreeSet<Probe>> {
-        let mut probes = BTreeSet::new();
+        let mut probes = BTreeSet::from(["/admin/system", "/admin/system/data"].map(|path| Probe {
+            listener: Listener::Public,
+            method: 'G',
+            path: path.to_owned(),
+            status: 404,
+            location: None,
+            fallback: false,
+        }));
+        probes.insert(Probe {
+            listener: Listener::Public,
+            method: 'G',
+            path: "/release/worker".into(),
+            status: 503,
+            location: None,
+            fallback: false,
+        });
+        probes.extend(
+            ["/release/health", "/release-protocol3/health"].map(|path| Probe {
+                listener: Listener::Admission,
+                method: 'G',
+                path: path.into(),
+                status: 404,
+                location: None,
+                fallback: false,
+            }),
+        );
         let inventory = inventory()?;
         for row in inventory_rows(&inventory) {
             let routes = row
@@ -1851,6 +1977,26 @@ mod flag_boundary {
                 }
             }
         }
+        // Staff invitations use the existing admin host guard. Public
+        // confirmation with a missing token also returns 404.
+        for (method, path) in [
+            ('G', "/admin/roles/invitations"),
+            ('P', "/admin/roles/invitations"),
+            ('P', "/admin/roles/invitations/019ad000-0000-7000-8000-000000000001/revoke"),
+            ('G', "/pl/staff-invitation"),
+            ('P', "/pl/staff-invitation"),
+            ('G', "/en/staff-invitation"),
+            ('P', "/en/staff-invitation"),
+        ] {
+            probes.insert(Probe {
+                listener: Listener::Public,
+                method,
+                path: path.into(),
+                status: 404,
+                location: None,
+                fallback: false,
+            });
+        }
         Ok(probes)
     }
 
@@ -1878,6 +2024,7 @@ mod flag_boundary {
                 "/admin/commerce",
                 "/admin/world",
                 "/admin/players",
+                "/admin/system",
                 "/console",
                 "/admin/console",
                 "/admin/control",
@@ -1889,7 +2036,7 @@ mod flag_boundary {
         RoutePrerequisites {
             flags: &["OTERYN_REPORTS_ENABLED"],
             paths: &["/admin/moderation/reports"],
-            registration_removed: true,
+            registration_removed: false,
             disabled_status: None,
         },
         RoutePrerequisites {
@@ -1931,6 +2078,12 @@ mod flag_boundary {
         RoutePrerequisites {
             flags: &["OTERYN_STORE_CODES_ENABLED"],
             paths: &["/{lang}/admin/store/codes"],
+            registration_removed: true,
+            disabled_status: None,
+        },
+        RoutePrerequisites {
+            flags: &["PORTAL_NATIVE_LOGIN_CHALLENGE"],
+            paths: &["/oauth/challenge"],
             registration_removed: true,
             disabled_status: None,
         },
@@ -2068,6 +2221,9 @@ mod flag_boundary {
         routes.extend(route_snapshot(
             &Path::new(&profiles).join("enabled-with-restore"),
         )?);
+        routes.extend(route_snapshot(
+            &Path::new(&profiles).join("enabled-with-coin-op-auth"),
+        )?);
         routes.extend(route_snapshot(&Path::new(&profiles).join("disabled"))?);
         routes.extend(disabled.iter().cloned());
         let (probes, failures) = classify_routes(&route_probes()?, &routes)?;
@@ -2091,10 +2247,12 @@ mod flag_boundary {
                     {
                         continue;
                     }
-                    if group.registration_removed
-                        && disabled.contains(&(*listener, *method, route.clone()))
-                    {
+                    let registered = disabled.contains(&(*listener, *method, route.clone()));
+                    if group.registration_removed && registered {
                         return Err(format!("{flag}=false left {method} {route} registered").into());
+                    }
+                    if flag == "OTERYN_REPORTS_ENABLED" {
+                        assert!(registered, "forum report moderation must remain available");
                     }
                     for probe in probes.iter().filter(|probe| {
                         probe.listener == *listener
@@ -2103,7 +2261,17 @@ mod flag_boundary {
                     }) {
                         let response =
                             exchange(address, None, http_method(*method)?, &probe.path).await?;
-                        let status = group.disabled_status.unwrap_or(probe.status);
+                        let status = if flag == "OTERYN_REPORTS_ENABLED"
+                            && probe.path == "/admin/moderation/reports"
+                        {
+                            assert!(
+                                !response.contains("route fixture"),
+                                "legacy reports must stay hidden when OTERYN_REPORTS_ENABLED=false"
+                            );
+                            200
+                        } else {
+                            group.disabled_status.unwrap_or(probe.status)
+                        };
                         assert!(
                             response.starts_with(&format!("HTTP/1.1 {status} ")),
                             "{flag}=false failed to disable {method} {}: {response}",
@@ -2529,7 +2697,12 @@ mod flag_boundary {
         } else {
             ""
         };
-        let form = format!("_csrf={CSRF}{fields}");
+        let csrf = if path.ends_with("/account/notifications") {
+            ""
+        } else {
+            CSRF
+        };
+        let form = format!("_csrf={csrf}{fields}");
         let target = if path.ends_with("/journal/reports/notes") {
             format!("{path}?kind=session&id=019ad000-0000-7000-8000-000000000001")
         } else {
@@ -2543,7 +2716,7 @@ mod flag_boundary {
             ("application/x-www-form-urlencoded", form.as_str())
         };
         let request = format!(
-            "{method} {target} HTTP/1.1\r\nHost: {host}\r\nOrigin: https://{host}\r\nCookie: __Host-oteryn_session={session}\r\nAuthorization: Bearer {SESSION}\r\nX-CSRF-Token: {CSRF}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "{method} {target} HTTP/1.1\r\nHost: {host}\r\nOrigin: https://{host}\r\nCookie: __Host-oteryn_session={session}\r\nAuthorization: Bearer {SESSION}\r\nX-CSRF-Token: {csrf}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         tokio::time::timeout(Duration::from_secs(5), async {

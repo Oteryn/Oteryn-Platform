@@ -4,6 +4,8 @@ mod http;
 mod store;
 mod wire;
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 pub use http::{Settings, router};
 pub use store::{
     AccountState, AccountStateLookup, AccountView, DenyAccounts, Projection, ReadState,
@@ -35,6 +37,14 @@ impl From<sqlx::Error> for Error {
 pub enum Outcome {
     Accepted,
     Superseded,
+}
+
+fn unix_seconds() -> Result<i64, Error> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| i64::try_from(duration.as_secs()).ok())
+        .ok_or(Error::Unavailable)
 }
 
 #[cfg(test)]

@@ -173,6 +173,153 @@ async fn post(app: Router, path: &str, cookie: &str, token: &str, form: &str) ->
     .unwrap()
 }
 
+async fn editor_session(app: &Router) -> (String, String) {
+    let response = get(app.clone(), "/admin/wiki/articles/create").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let html = body(response).await;
+    let (_, field) = html.split_once("name=\"_csrf\" value=\"").unwrap();
+    let (token, _) = field.split_once('"').unwrap();
+    (cookie, token.to_owned())
+}
+
+fn maximal_article_form(token: &str) -> String {
+    let mut form = url::form_urlencoded::Serializer::new(String::new());
+    form.append_pair("_csrf", token)
+        .append_pair("note", &"📝".repeat(500))
+        .append_pair("lock_version", "1");
+    for (lang, character) in [("pl", "🗺"), ("en", "🐉")] {
+        form.append_pair(&format!("{lang}_title"), &character.repeat(200))
+            .append_pair(&format!("{lang}_slug"), &"a".repeat(160))
+            .append_pair(&format!("{lang}_summary"), &character.repeat(1_000))
+            .append_pair(&format!("{lang}_markdown"), &character.repeat(100_000));
+    }
+    form.finish()
+}
+
+async fn submit_editor_form(app: &Router, path: &str, cookie: &str, form: String) -> Response {
+    app.clone()
+        .oneshot(
+            Request::post(path)
+                .header(header::HOST, "staff.test")
+                .header(header::ORIGIN, "https://staff.test")
+                .header(header::COOKIE, cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(form))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn database_editor_saves_maximal_bilingual_article() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL test database");
+    let app = db.app();
+    let (cookie, token) = editor_session(&app).await;
+    let form = maximal_article_form(&token);
+    let response = submit_editor_form(&app, "/admin/wiki/articles", &cookie, form.clone()).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let location = response.headers()[header::LOCATION].to_str().unwrap();
+    let path = location.strip_suffix("/edit").unwrap();
+    let id = path.rsplit('/').next().unwrap().parse().unwrap();
+    let response = submit_editor_form(&app, path, &cookie, form).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+
+    let (guide, translations) = db.repo().get(db.context(), id).await.unwrap();
+    assert_eq!(guide.version, 2);
+    assert_eq!(translations.len(), 2);
+    for translation in translations {
+        let character = if translation.locale == "pl" {
+            "🗺"
+        } else {
+            "🐉"
+        };
+        assert_eq!(translation.markdown, character.repeat(100_000));
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn database_editor_rejects_one_byte_over_wire_limit() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL test database");
+    let app = db.app();
+    let (cookie, token) = editor_session(&app).await;
+    let mut form = maximal_article_form(&token);
+    form.push_str("&padding=");
+    // Allow the full editor form, including worst-case encoding and field overhead.
+    let limit = 2_436_905;
+    form.push_str(&"x".repeat(limit - form.len()));
+    let mut oversize = form.clone();
+    oversize.push('x');
+    let path = "/admin/wiki/articles";
+    assert_eq!(
+        submit_editor_form(&app, path, &cookie, oversize)
+            .await
+            .status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    assert_eq!(
+        submit_editor_form(&app, path, &cookie, form.clone())
+            .await
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    let transition = format!("/admin/wiki/articles/{}/submit-review", Uuid::nil());
+    assert_eq!(
+        submit_editor_form(&app, &transition, &cookie, form)
+            .await
+            .status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn database_editor_rejects_invalid_csrf_on_maximal_form() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL test database");
+    let app = db.app();
+    let (cookie, token) = editor_session(&app).await;
+    let mut invalid_token = token.clone();
+    invalid_token.replace_range(
+        ..1,
+        if invalid_token.starts_with('0') {
+            "1"
+        } else {
+            "0"
+        },
+    );
+    let response = submit_editor_form(
+        &app,
+        "/admin/wiki/articles",
+        &cookie,
+        maximal_article_form(&invalid_token),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let mut duplicate_token = maximal_article_form(&token);
+    duplicate_token.push_str(&format!("&_csrf={token}"));
+    let response = submit_editor_form(&app, "/admin/wiki/articles", &cookie, duplicate_token).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM wiki_guides")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap(),
+        0
+    );
+    db.close().await;
+}
+
 #[test]
 fn rules_rendering_and_localized_forms() {
     for lang in ["pl", "en"] {
@@ -676,6 +823,8 @@ fn revision_source_scroll_region_is_keyboard_reachable() -> Result<(), askama::E
                 source_version: None,
             }],
             csrf: "test-csrf".into(),
+            editable: true,
+            has_restore_permission: true,
         }
         .render()?;
         assert!(html.contains("<pre class=\"op-table-wrap\" tabindex=\"0\">"));
@@ -1016,6 +1165,103 @@ async fn edit_form_requires_manage_wiki_articles() {
     db.close().await;
 }
 
+#[test]
+fn translation_rejects_postgres_incompatible_text() {
+    assert!(domain::translations(&input(), true).is_ok());
+    let mut values = input();
+    values[0].title.push('\0');
+    assert!(matches!(values[0].validate(false), Err(Error::Invalid)));
+    let mut values = input();
+    values[0].summary.push('\0');
+    assert!(matches!(values[0].validate(true), Err(Error::Invalid)));
+    let mut values = input();
+    values[1].markdown.push('\0');
+    assert!(matches!(
+        domain::translations(&values, true),
+        Err(Error::Invalid)
+    ));
+}
+
+#[tokio::test]
+async fn staff_index_pages_past_guides_with_identical_update_times() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "INSERT INTO wiki_guides(id) SELECT uuidv7() FROM generate_series(1,101) RETURNING id",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    let mut ids = ids;
+    ids.sort_unstable();
+    for path in ["/admin/wiki", "/admin/wiki/articles"] {
+        let first = get(db.app(), path).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let html = body(first).await;
+        assert!(html.contains(&format!("{}/edit", ids[99])));
+        assert!(!html.contains(&format!("{}/edit", ids[100])));
+        let next = html
+            .split("rel=\"next\" href=\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .expect("next link")
+            .replace("&amp;", "&");
+        let second = get(db.app(), &format!("{path}{next}")).await;
+        assert_eq!(second.status(), StatusCode::OK);
+        let html = body(second).await;
+        assert!(html.contains(&format!("{}/edit", ids[100])));
+        assert!(!html.contains(&format!("{}/edit", ids[99])));
+        assert!(!html.contains("rel=\"next\""));
+        assert_eq!(
+            get(db.app(), &format!("{path}?before=invalid"))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        db.app()
+            .oneshot(
+                Request::get("/admin/wiki")
+                    .header("host", "public.test")
+                    .body(Body::empty())
+                    .unwrap()
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn editorial_binding_accepts_the_full_world_key() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let repo = db.repo();
+    let context = db.context();
+    let key = "ż".repeat(256);
+    let binding = format!("achievements:{key}");
+    let overlong = format!("{binding}x");
+    assert!(matches!(
+        repo.create(context, &input(), Some(&overlong), "").await,
+        Err(Error::Invalid)
+    ));
+    let id = repo
+        .create(context, &input(), Some(&binding), "")
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.get(context, id).await.unwrap().0.entity_key.as_deref(),
+        Some(binding.as_str())
+    );
+    let form = body(get(db.app(), &format!("/admin/wiki/articles/{id}/edit")).await).await;
+    assert!(form.contains("maxlength=\"525\""));
+    assert!(form.contains(&format!("value=\"{binding}\"")));
+    db.close().await;
+}
+
 #[tokio::test]
 async fn edit_form_saves_and_validates_entity_binding() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
@@ -1078,4 +1324,98 @@ async fn edit_form_saves_and_validates_entity_binding() {
     );
     assert_eq!(repo.get(context, id).await.unwrap().0.entity_key, None);
     db.close().await;
+}
+
+#[tokio::test]
+async fn game_evidence_status_uses_the_wiki_staff_guard() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(mut db) = Database::open().await else {
+        return;
+    };
+    let path = "/admin/wiki/game-evidence";
+    let listed = get(db.app(), "/admin/wiki").await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    assert!(body(listed).await.contains(path));
+
+    let response = get(db.app(), path).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert!(body(response).await.contains("Game evidence status"));
+
+    db.identity.actor = Uuid::now_v7();
+    assert_eq!(get(db.app(), path).await.status(), StatusCode::FORBIDDEN);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn database_revision_list_only_offers_restore_for_eligible_staff_and_articles() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let repo = db.repo();
+    let context = db.context();
+    let editor = Uuid::now_v7();
+    let role: Uuid =
+        sqlx::query_scalar("INSERT INTO roles(key) VALUES('wiki_history_editor') RETURNING id")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO role_permissions(role_id,permission)
+         VALUES($1,'admin.access'),($1,'wiki.access'),($1,'wiki.articles.manage')",
+    )
+    .bind(role)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES($1,$2)")
+        .bind(editor)
+        .bind(role)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let config = PanelConfig {
+        admin_panel: true,
+        host: "staff.test".into(),
+    };
+    let editor = Identity {
+        actor: editor,
+        ..db.identity.clone()
+    };
+    let editor = staff_router(db.pool.clone(), config, editor.clone(), editor);
+    let publisher = db.app();
+    let id = repo.create(context, &input(), None, "").await.unwrap();
+    let path = format!("/admin/wiki/articles/{id}/revisions");
+    let mut visibility = Vec::new();
+    for (index, action) in [Action::Submit, Action::Publish, Action::Archive]
+        .into_iter()
+        .map(Some)
+        .chain([None])
+        .enumerate()
+    {
+        let mut visible = Vec::new();
+        for app in [&publisher, &editor] {
+            let response = get(app.clone(), &path).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = body(response).await;
+            assert!(html.contains("Guide en"));
+            visible.push(html.contains(&format!("{path}/1/restore")));
+        }
+        visibility.push(visible);
+        if let Some(action) = action {
+            repo.transition(context, id, index as i64 + 1, action)
+                .await
+                .unwrap();
+        }
+    }
+    db.close().await;
+    assert_eq!(
+        visibility,
+        [
+            vec![true, false],
+            vec![true, false],
+            vec![false, false],
+            vec![false, false],
+        ]
+    );
 }

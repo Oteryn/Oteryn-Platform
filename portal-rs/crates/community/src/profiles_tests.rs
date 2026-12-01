@@ -75,6 +75,8 @@ async fn search_success_refusal_bad_input() -> TestResult {
     for path in [
         "/en/characters?name=a&name=b",
         "/en/characters?name=%FF",
+        "/en/characters?name=Hero%",
+        "/en/characters?name=Hero%2G",
         "/en/characters?name=..",
         "/en/characters?name=a%2Fb",
         "/en/characters?name=",
@@ -175,6 +177,50 @@ async fn postgres_profile_success_privacy_fences_and_name_handoff() -> TestResul
     let body = String::from_utf8(to_bytes(r.into_body(), 20000).await?.to_vec())?;
     assert!(body.contains("412"));
     assert!(!body.contains("subject-fixture") && !body.contains("world-fixture"));
+    let public_id = uuid::Uuid::now_v7();
+    sqlx::query(
+        "UPDATE public_snapshots
+         SET subject=$1,payload=jsonb_set(payload,'{profile,0,name}',to_jsonb('Élodie  Hero'::text))
+         WHERE subject='other-world'",
+    )
+    .bind(public_id.to_string())
+    .execute(&db)
+    .await?;
+    let directory = |privacy: Arc<dyn Privacy>| Directory {
+        db: db.clone(),
+        privacy,
+        details: DetailSource::Stored(details::Config::default()),
+    };
+    let provider = search_provider(directory(Arc::new(Visible(true))));
+    let hits = provider("en".into(), "Élodie  Hero".into(), 1)
+        .await
+        .map_err(|status| status.to_string())?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].href, "/en/characters/%C3%89lodie%20%20Hero");
+    assert_eq!(hits[0].title, "Élodie  Hero");
+    let identity = directory(Arc::new(Visible(true)))
+        .identity_by_id(public_id)
+        .await
+        .map_err(|_| "profile unavailable")?
+        .ok_or("profile not found")?;
+    assert_eq!(identity.name, hits[0].title);
+
+    let hidden = search_provider(directory(Arc::new(Visible(false))));
+    assert!(
+        hidden("en".into(), "Élodie  Hero".into(), 1)
+            .await
+            .map_err(|status| status.to_string())?
+            .is_empty()
+    );
+    assert!(matches!(
+        provider("pl".into(), "x".repeat(65), 1).await,
+        Err(StatusCode::UNPROCESSABLE_ENTITY)
+    ));
+    assert!(matches!(
+        provider("pl".into(), "Aldric".into(), 1001).await,
+        Err(StatusCode::UNPROCESSABLE_ENTITY)
+    ));
+
     let detailed = send(
         router_with_details(
             db.clone(),
@@ -194,6 +240,15 @@ async fn postgres_profile_success_privacy_fences_and_name_handoff() -> TestResul
     );
     assert!(!details_body.contains("<script>"));
     assert!(!body.contains("Fixture Guild"));
+    let missing_details = send(
+        router(db.clone(), true, Arc::new(DetailedPrivacy)),
+        "/en/characters/Aldric",
+    )
+    .await?;
+    let missing_body =
+        String::from_utf8(to_bytes(missing_details.into_body(), 20000).await?.to_vec())?;
+    assert!(missing_body.contains("Guild and rank</dt><dd>Unavailable"));
+    assert!(missing_body.contains("Skills</dt><dd>Unavailable"));
     let denied_fields = send(
         router_with_details(
             db.clone(),
@@ -257,6 +312,10 @@ async fn postgres_profile_success_privacy_fences_and_name_handoff() -> TestResul
         send(app.clone(), "/en/characters/Aldric").await?.status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
+    assert!(matches!(
+        provider("en".into(), "Élodie  Hero".into(), 1).await,
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    ));
     sqlx::query("UPDATE public_projection_state SET highest_epoch=2")
         .execute(&db)
         .await?;
@@ -284,4 +343,282 @@ fn w3_c06_009_projection_names_match_route_validation() {
     for name in [".", "..", "A/B", "A\\B", "A\"B", "A\u{200b}B", "A\nB"] {
         assert!(!valid_name(name), "{name}");
     }
+}
+
+#[tokio::test]
+async fn postgres_profile_joins_only_current_public_details() -> TestResult {
+    let database = crate::audit06_test_db::Database::new().await?;
+    let db = &database.db;
+    let character = "01934f10-7c04-7001-805b-3b1122334401";
+    let world = "01934f10-7c02-7001-805b-3b1122334401";
+    let guild = "01934f10-7c06-7001-805b-3b1122334401";
+    let authority = "oteryn:game:primary";
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let profile = serde_json::json!({"profile":[{
+        "world_id":world,"name":"Aldric","level":"412","vocation":4,
+        "guild_visible":true,"guild":[{"guild_id":guild,"rank_level":1}]
+    }]});
+    let guild_payload = serde_json::json!({
+        "contract_version":2,"source_authority":authority,"guild_id":guild,
+        "guild":[{"world_id":world,"name":"Red Rose","state":"ACTIVE",
+        "founded_at":(now-3600).to_string(),"ranks":[{"level":1,"name":"Leader"},
+        {"level":2,"name":"Vice Leader"},{"level":3,"name":"Member"}],
+        "members":[{"character_id":character,"name":"Earlier Name",
+        "rank_level":1,"joined_at":(now-60).to_string()}]}]
+    });
+    let skills = serde_json::json!([{"world_id":world,"character_revision":"19",
+        "level":"412","total_experience":"11400000000","magic_level":12,"fist_level":10,
+        "club_level":10,"sword_level":10,"axe_level":10,"distance_level":90,
+        "shielding_level":50,"fishing_level":10}]);
+    let deaths = serde_json::json!([{
+        "death_occurrence_id":"01934f10-7c08-7001-805b-3b1122334401",
+        "occurred_at":(now-60).to_string(),"level":"413","pvp":false,
+        "killers":[{"kind":"creature","creature_key":"oteryn:monster.dragon","name":"Dragon"}]
+    }]);
+    sqlx::query("UPDATE public_projection_state SET highest_epoch=1 WHERE id=1")
+        .execute(db)
+        .await?;
+    sqlx::query(
+        "INSERT INTO public_snapshots(family,subject,is_watermark,epoch,version,watermark,payload)
+         VALUES ('character_profile',$1,false,1,1,$2,$3),
+                ('character_profile','',true,1,1,$2,'null'),
+                ('guild',$4,false,1,1,$2,$5),
+                ('guild','v2',true,1,1,$2,jsonb_build_object('contract_version',2,'source_authority',$6::text))",
+    )
+    .bind(character).bind(now).bind(&profile).bind(guild).bind(&guild_payload).bind(authority)
+    .execute(db).await?;
+    sqlx::query(
+        "INSERT INTO public_character_families_v2(family,character_id,source_authority,epoch,revision,observed,body)
+         VALUES ('character_skills',$1::text::uuid,$2,1,1,$3,$4)",
+    )
+    .bind(character).bind(authority).bind(now).bind(&skills).execute(db).await?;
+    sqlx::query(
+        "INSERT INTO public_character_families_v2_watermarks(family,source_authority,epoch,complete_through)
+         VALUES ('character_skills',$1,1,$2)",
+    )
+    .bind(authority).bind(now).execute(db).await?;
+    sqlx::query(
+        "INSERT INTO public_deaths_v2(subject,authority,epoch,revision,observed,digest,deaths)
+         VALUES ($1,$2,1,1,$3,decode('00','hex'),$4)",
+    )
+    .bind(character)
+    .bind(authority)
+    .bind(now)
+    .bind(&deaths)
+    .execute(db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO public_deaths_v2_watermark(id,authority,epoch,complete_through)
+         VALUES (1,$1,1,$2)",
+    )
+    .bind(authority)
+    .bind(now)
+    .execute(db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO public_houses_v2(subject,source_authority,epoch,revision,observed,payload)
+         VALUES ($1 || ':rose-house',$2,1,1,$3,$4)",
+    )
+    .bind(world)
+    .bind(authority)
+    .bind(now)
+    .bind(
+        serde_json::json!({"world_id":world,"house_key":"rose-house","house":[{
+            "name":"Rose House","kind":"private_house","town":"example","size_sqm":"24",
+            "beds":"1","rent_gold":"5000","status":"OWNED","owner_kind":"CHARACTER",
+            "owner_name":"Aldric","paid_until":(now+3600).to_string()
+        }]}),
+    )
+    .execute(db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO public_houses_v2_watermark(id,source_authority,epoch,complete_through)
+         VALUES (1,$1,1,$2)",
+    )
+    .bind(authority)
+    .bind(now)
+    .execute(db)
+    .await?;
+
+    let configuration = |key: &str| match key {
+        "OTERYN_ENV" | "APP_ENV" => Some("testing".into()),
+        "PORTAL_PUBLIC_PROJECTIONS_AUTHORITY" => Some(authority.into()),
+        "PORTAL_PUBLIC_PROJECTIONS_ENABLED"
+        | "PORTAL_PUBLIC_PROFILE_DETAILS_ENABLED"
+        | "PORTAL_GUILDS_ENABLED"
+        | "PORTAL_G4_SKILLS_SERVING_ENABLED"
+        | "PORTAL_DEATHS_ENABLED" => Some("true".into()),
+        _ => None,
+    };
+    let directory = |config, privacy: Arc<dyn Privacy>| Directory {
+        db: db.clone(),
+        privacy,
+        details: DetailSource::Stored(config),
+    };
+    let config = details::Config::from_env(configuration);
+    let app = directory(config.clone(), Arc::new(DetailedPrivacy)).router(true);
+    let guild_detail = "Red Rose · Leader";
+    let skill_detail = "Distance fighting</dt><dd>90";
+    let death_detail = " · 413";
+    let body = profile_html(app.clone()).await?;
+    for detail in [guild_detail, skill_detail, death_detail] {
+        assert!(body.contains(detail), "missing eligible detail {detail}");
+    }
+    for hidden in [
+        "Rose House",
+        "House</dt>",
+        "Dragon",
+        world,
+        guild,
+        character,
+    ] {
+        assert!(!body.contains(hidden), "disclosed {hidden}");
+    }
+
+    for (disabled, absent) in [
+        ("PORTAL_PUBLIC_PROFILE_DETAILS_ENABLED", None),
+        ("PORTAL_GUILDS_ENABLED", Some(guild_detail)),
+        ("PORTAL_G4_SKILLS_SERVING_ENABLED", Some(skill_detail)),
+        ("PORTAL_DEATHS_ENABLED", Some(death_detail)),
+    ] {
+        let config = details::Config::from_env(|key| {
+            if key == disabled {
+                None
+            } else {
+                configuration(key)
+            }
+        });
+        let body = profile_html(directory(config, Arc::new(DetailedPrivacy)).router(true)).await?;
+        for detail in [guild_detail, skill_detail, death_detail] {
+            assert_eq!(
+                body.contains(detail),
+                absent.is_some_and(|absent| absent != detail),
+                "{disabled}: {detail}"
+            );
+        }
+    }
+    let private_fields =
+        profile_html(directory(config.clone(), Arc::new(Visible(true))).router(true)).await?;
+    for detail in [guild_detail, skill_detail, death_detail] {
+        assert!(!private_fields.contains(detail));
+    }
+    let hidden = send(
+        directory(config, Arc::new(Visible(false))).router(true),
+        "/en/characters/Aldric",
+    )
+    .await?;
+    assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+
+    let cases = [
+        (
+            "UPDATE public_snapshots SET watermark=watermark-31 WHERE family='guild' AND is_watermark",
+            guild_detail,
+        ),
+        (
+            "UPDATE public_snapshots SET payload=jsonb_set(payload,'{guild,0,members,0,rank_level}','2') WHERE family='guild' AND NOT is_watermark",
+            guild_detail,
+        ),
+        (
+            "UPDATE public_snapshots SET payload=jsonb_set(payload,'{guild}','[]') WHERE family='guild' AND NOT is_watermark",
+            guild_detail,
+        ),
+        (
+            "UPDATE public_snapshots SET payload=jsonb_set(payload,'{guild,0,world_id}','\"01934f10-7c02-7001-805b-3b1122334402\"') WHERE family='guild' AND NOT is_watermark",
+            guild_detail,
+        ),
+        (
+            "UPDATE public_character_families_v2 SET body=jsonb_set(body,'{0,world_id}','\"01934f10-7c02-7001-805b-3b1122334402\"')",
+            skill_detail,
+        ),
+        (
+            "UPDATE public_character_families_v2 SET epoch=2",
+            skill_detail,
+        ),
+        (
+            "UPDATE public_character_families_v2 SET source_authority='unrelated'",
+            skill_detail,
+        ),
+        (
+            "UPDATE public_character_families_v2 SET body='[]'",
+            skill_detail,
+        ),
+        (
+            "UPDATE public_deaths_v2 SET observed=observed+1",
+            death_detail,
+        ),
+        ("UPDATE public_deaths_v2 SET observed=NULL", death_detail),
+        ("UPDATE public_deaths_v2 SET epoch=2", death_detail),
+        (
+            "UPDATE public_deaths_v2 SET subject='01934f10-7c04-7001-805b-3b1122334402'",
+            death_detail,
+        ),
+        (
+            "UPDATE public_deaths_v2_watermark SET complete_through=complete_through-31",
+            death_detail,
+        ),
+        (
+            "UPDATE public_snapshots SET previous_snapshot=CASE WHEN NOT is_watermark THEN jsonb_build_object('epoch','1','payload',jsonb_set(payload,'{profile,0,world_id}','\"01934f10-7c02-7001-805b-3b1122334402\"')) END,watermark=watermark+1 WHERE family='character_profile'",
+            death_detail,
+        ),
+        ("UPDATE public_deaths_v2 SET deaths='[]'", death_detail),
+    ];
+    for (change, absent) in cases {
+        sqlx::query(sqlx::AssertSqlSafe(change)).execute(db).await?;
+        let body = profile_html(app.clone()).await?;
+        for detail in [guild_detail, skill_detail, death_detail] {
+            assert_eq!(
+                body.contains(detail),
+                detail != absent,
+                "{change}: {detail}"
+            );
+        }
+        sqlx::query("UPDATE public_snapshots SET watermark=$1,payload=CASE WHEN is_watermark THEN payload ELSE $2 END WHERE family='guild'")
+            .bind(now).bind(&guild_payload).execute(db).await?;
+        sqlx::query("UPDATE public_character_families_v2 SET epoch=1,source_authority=$1,body=$2")
+            .bind(authority)
+            .bind(&skills)
+            .execute(db)
+            .await?;
+        sqlx::query("UPDATE public_deaths_v2 SET observed=$1,deaths=$2,subject=$3,epoch=1")
+            .bind(now)
+            .bind(&deaths)
+            .bind(character)
+            .execute(db)
+            .await?;
+        sqlx::query("UPDATE public_deaths_v2_watermark SET complete_through=$1")
+            .bind(now)
+            .execute(db)
+            .await?;
+        sqlx::query("UPDATE public_snapshots SET watermark=$1,previous_snapshot=NULL WHERE family='character_profile'")
+            .bind(now).execute(db).await?;
+    }
+    for (family, subject, absent) in [
+        ("guild", guild, guild_detail),
+        ("character_skills", character, skill_detail),
+        ("character_deaths", character, death_detail),
+    ] {
+        sqlx::query("INSERT INTO public_projection_conflicts(family,subject,epoch,revision) VALUES ($1,$2,1,1)")
+            .bind(family).bind(subject).execute(db).await?;
+        let body = profile_html(app.clone()).await?;
+        for detail in [guild_detail, skill_detail, death_detail] {
+            assert_eq!(
+                body.contains(detail),
+                detail != absent,
+                "{family}: {detail}"
+            );
+        }
+        sqlx::query("DELETE FROM public_projection_conflicts WHERE family=$1")
+            .bind(family)
+            .execute(db)
+            .await?;
+    }
+    database.close().await
+}
+
+async fn profile_html(app: Router) -> Result<String, Box<dyn std::error::Error>> {
+    let response = send(app, "/en/characters/Aldric").await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    Ok(String::from_utf8(
+        to_bytes(response.into_body(), 20000).await?.to_vec(),
+    )?)
 }

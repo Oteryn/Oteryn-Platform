@@ -3,6 +3,11 @@ use crate::dashboard::{Actor, Cut, Flags, Result, denied, fresh};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+mod jobs;
+mod preferences;
+pub mod push;
+pub use jobs::{BAZAAR_REMINDER_DELIVERY_JOB, BAZAAR_REMINDER_SCHEDULE_JOB};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Rent,
@@ -215,6 +220,10 @@ impl Delivery for Unavailable {
 }
 
 pub fn message(language: &str, kind: Kind) -> Result<String> {
+    localized(language, kind.key())
+}
+
+fn localized(language: &str, key: &str) -> Result<String> {
     use fluent_bundle::{FluentBundle, FluentResource};
     let source = match language {
         "pl" => include_str!("pl.ftl"),
@@ -226,7 +235,7 @@ pub fn message(language: &str, kind: Kind) -> Result<String> {
         .add_resource(FluentResource::try_new(source.to_owned()).map_err(|_| denied())?)
         .map_err(|_| denied())?;
     let pattern = bundle
-        .get_message(kind.key())
+        .get_message(key)
         .and_then(|m| m.value())
         .ok_or_else(denied)?;
     let mut errors = Vec::new();

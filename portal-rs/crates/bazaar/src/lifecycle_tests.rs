@@ -1,7 +1,9 @@
-use crate::State::{self, Active, AwaitingDelivery, Cancelled, Completed, Draft, Expired, Matched};
+use crate::State::{
+    self, Active, Annulled, AwaitingDelivery, Cancelled, Completed, Draft, Expired, Matched,
+};
 use crate::lifecycle::{Context, Current, Event, Outcome, Projection, Refusal, transition};
 
-const STATES: [State; 7] = [
+const STATES: [State; 8] = [
     Draft,
     Active,
     Matched,
@@ -9,18 +11,20 @@ const STATES: [State; 7] = [
     Completed,
     Cancelled,
     Expired,
+    Annulled,
 ];
 
 #[test]
 fn listing_transition_table() {
-    let allowed: [[bool; 7]; 7] = [
-        [false, true, false, false, false, true, false],
-        [false, false, true, true, false, true, true],
-        [false, false, false, true, false, false, false],
-        [false, false, false, false, true, false, false],
-        [false; 7],
-        [false; 7],
-        [false; 7],
+    let allowed = [
+        [false, true, false, false, false, true, false, false],
+        [false, false, true, true, false, true, true, true],
+        [false, false, false, true, false, false, false, false],
+        [false, false, false, false, true, false, false, false],
+        [false; 8],
+        [false; 8],
+        [false; 8],
+        [false; 8],
     ];
     for (old, row) in STATES.into_iter().zip(allowed) {
         for (new, allowed) in STATES.into_iter().zip(row) {
@@ -48,6 +52,7 @@ fn listing_transition_table() {
         [false, false, false],
         [false, false, false],
         [false, false, false],
+        [false, false, false],
     ]) {
         for (event, allowed) in [Event::Bid, Event::CancelRequest, Event::Suspend]
             .into_iter()
@@ -64,7 +69,9 @@ fn listing_transition_table() {
                 (Matched | Expired, false | true) => Err(Refusal::Illegal),
                 (Draft | Active, true) => Err(Refusal::ModerationHold),
                 (Draft | Active, false)
-                | (AwaitingDelivery | Completed | Cancelled, false | true) => Ok(Outcome::Continue),
+                | (AwaitingDelivery | Completed | Cancelled | Annulled, false | true) => {
+                    Ok(Outcome::Continue)
+                }
             };
             assert_eq!(
                 transition(

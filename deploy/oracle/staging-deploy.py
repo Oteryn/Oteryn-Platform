@@ -30,8 +30,8 @@ REPO = 'https://github.com/Oteryn/Oteryn-Platform.git'
 REVISION = 'org.opencontainers.image.revision'
 PLAYWRIGHT_VERSION = '1.58.2'
 SHA_RE = re.compile(r'[0-9a-f]{40}')
-DEPLOY_ONLY = 'none'
-SPEC_RE = re.compile(r'[A-Za-z0-9_./-]{0,200}')
+DEPLOY_ONLY = '--deploy-only'
+SPEC_RE = re.compile(r'specs/[A-Za-z0-9_-][A-Za-z0-9._/-]{0,199}\.spec\.mjs')
 CRATE_RE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_-]{0,99}')
 CARGO_FAILURE = re.compile(r'^test (\S{1,500}) \.\.\. FAILED$')
 ORIGIN = 'https://localhost:18443'
@@ -134,20 +134,28 @@ def parse(argv):
     commands = parser.add_subparsers(dest='command', required=True)
     deploy = commands.add_parser('deploy', allow_abbrev=False)
     deploy.add_argument('sha')
-    deploy.add_argument('spec', nargs='?', default=DEPLOY_ONLY)
+    deploy.add_argument('spec', nargs='?', default='')
+    mode = deploy.add_mutually_exclusive_group()
+    mode.add_argument('--deploy-only', action='store_true')
+    mode.add_argument('--full-suite', action='store_true')
     deploy.add_argument('--pg-tests', default=None)
-    commands.add_parser('status')
-    commands.add_parser('logs')
+    for command in ('status', 'logs'):
+        commands.add_parser(command).add_argument('sha', nargs='?')
     args = parser.parse_args(argv)
+    sha = args.sha.lower() if args.sha is not None else None
+    if sha is not None and not SHA_RE.fullmatch(sha):
+        parser.error(f'{args.command} requires a full hexadecimal SHA')
     if args.command != 'deploy':
-        return args.command, None, '', []
-    sha = args.sha.lower()
-    if not SHA_RE.fullmatch(sha) or not SPEC_RE.fullmatch(args.spec):
-        parser.error('deploy requires a full hexadecimal SHA and an optional spec path filter')
+        return args.command, sha, '', []
+    if args.spec and (args.deploy_only or args.full_suite or '..' in args.spec.split('/')
+                      or not SPEC_RE.fullmatch(args.spec)):
+        parser.error('choose --deploy-only, --full-suite or one specs/<file>.spec.mjs path')
+    if args.deploy_only and args.pg_tests is not None:
+        parser.error('--pg-tests requires qualification')
     crates = [] if args.pg_tests is None else args.pg_tests.split(',', 20)
     if len(crates) > 20 or any(not CRATE_RE.fullmatch(crate) for crate in crates):
         parser.error('--pg-tests requires comma-separated Cargo package names')
-    return args.command, sha, args.spec, list(dict.fromkeys(crates))
+    return args.command, sha, DEPLOY_ONLY if args.deploy_only else args.spec, list(dict.fromkeys(crates))
 
 
 def environment():
@@ -318,7 +326,8 @@ def build(directory, sha, target):
     portal = directory / 'portal-rs'
     image = image_tag(sha, target)
     args = ['docker', 'build', '--platform', 'linux/arm64', '--target', target,
-            '--build-arg', 'CARGO_BUILD_JOBS=2', '--label', f'{REVISION}={sha}',
+            '--build-arg', 'CARGO_BUILD_JOBS=2', '--build-arg', f'OTERYN_BUILD_COMMIT={sha}',
+            '--label', f'{REVISION}={sha}',
             '-f', str(ROOT / 'staging.Dockerfile'), '-t', image]
     if target == 'browser':
         args += ['--build-context', f'e2e={portal / "e2e"}',
@@ -364,6 +373,24 @@ def admin_origin(public):
     if admin is not None and admin == public:
         raise Refusal('admin-origin must differ from public-origin')
     return admin
+
+
+def tunnel_environment():
+    path = ROOT / 'tunnel-token'
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return {}
+    if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+            or (info.st_uid, info.st_gid) != (0, 0) or info.st_size == 0):
+        raise Refusal('tunnel-token must be a nonempty root-owned regular file (0600)')
+    if public_origin() == ORIGIN:
+        raise Refusal('public-origin is required with tunnel-token')
+    return {
+        'COMPOSE_PROFILES': 'edge-tunnel',
+        'STAGING_PROXY_MODE': 'cloudflare-tunnel',
+        'STAGING_TUNNEL_TOKEN_FILE': str(path),
+    }
 
 
 def random_hex_key():
@@ -565,7 +592,12 @@ def seed(directory, entity, args, *, output=False):
 
 
 def replace_stack(directory, sha, smtp_password, accounts, sample_sql):
-    compose(directory, 'down', '--remove-orphans', '--timeout', '15')
+    tunnel = tunnel_environment()
+    if tunnel:
+        compose(directory, 'pull', 'cloudflared', env=tunnel)
+    # Include cloudflared in teardown even when the operator removed the token.
+    compose(directory, 'down', '--remove-orphans', '--timeout', '15',
+            env={'COMPOSE_PROFILES': 'edge-tunnel'})
     for suffix in ('data', 'trust', 'mail_tls', 'browser_tls'):
         volume = f'{PROJECT}_{suffix}'
         if run(['docker', 'volume', 'inspect', volume], check=False).returncode == 0:
@@ -584,7 +616,12 @@ def replace_stack(directory, sha, smtp_password, accounts, sample_sql):
         compose(directory, *psql, data=sample_sql)
     except subprocess.SubprocessError:
         raise Refusal('staging sample data could not be applied') from None
-    compose(directory, 'up', '-d', 'portal', 'portal-public', 'worker', 'ingress', 'sample-feed')
+    services = ['portal', 'portal-public', 'worker', 'ingress', 'sample-feed']
+    if tunnel:
+        compose(directory, 'up', '-d', '--wait', '--wait-timeout', '90', *services,
+                'cloudflared', env=tunnel)
+    else:
+        compose(directory, 'up', '-d', *services)
     wait_ready()
 
 
@@ -947,22 +984,27 @@ def deploy(directory, sha, spec, crates, lock):
     return outcome == 'passed'
 
 
-def observe(command):
-    sha = pointer('latest')
+def observe(command, sha=None):
+    sha = sha or pointer('latest')
     if sha is None:
         print('No staging deployment')
         return 2
     directory = ROOT / 'run' / sha
-    status = (directory / 'status.json').read_text()
+    try:
+        status = (directory / 'status.json').read_text()
+    except FileNotFoundError:
+        print(f'No retained staging deployment for {sha}')
+        return 2
     if command == 'status':
         active = pointer('current')
         print(json.dumps({'current_sha': active, 'ready': bool(active and ready())}))
         print(status, end='')
     else:
         print((directory / 'progress.log').read_text(), end='')
-    summary = directory / 'summary.txt'
-    if summary.exists():
-        print(summary.read_text(), end='')
+    try:
+        print((directory / 'summary.txt').read_text(), end='')
+    except FileNotFoundError:
+        pass
     return {'passed': 0, 'failed': 1}.get(json.loads(status)['phase'], 2)
 
 
@@ -1006,7 +1048,7 @@ def main(argv=None):
         return 1
     os.umask(0o077)
     try:
-        return launch(sha, spec, crates) if command == 'deploy' else observe(command)
+        return launch(sha, spec, crates) if command == 'deploy' else observe(command, sha)
     except Refusal as error:
         print(str(error), file=sys.stderr)
         return 1

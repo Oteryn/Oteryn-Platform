@@ -173,7 +173,7 @@ async fn snapshot(
     )
     .await
     {
-        return response;
+        return *response;
     }
     result(storage::snapshot(&s.db, &value).await)
 }
@@ -207,7 +207,7 @@ async fn watermark(
     )
     .await
     {
-        return response;
+        return *response;
     }
     result(storage::watermark(&s.db, &value).await)
 }
@@ -220,7 +220,29 @@ fn result(result: Result<&'static str, storage::Error>) -> Response {
         Err(storage::Error::Database) => guard::failure(StatusCode::SERVICE_UNAVAILABLE),
     }
 }
-/// Binary wiring deliberately denies presentation until a privacy authority is provided.
+/// Is the localized deaths page exposed in this process?
+pub(crate) fn serving_requested() -> bool {
+    oteryn_core::restricted_environment(|key| std::env::var(key).ok())
+        && std::env::var("PORTAL_PUBLIC_PROJECTIONS_ENABLED").as_deref() == Ok("true")
+        && std::env::var("PORTAL_DEATHS_ENABLED").as_deref() == Ok("true")
+}
+
+pub(crate) fn web_link(en: bool, name: &str) -> String {
+    format!(
+        "/{}/characters/{}/deaths",
+        if en { "en" } else { "pl" },
+        percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC),
+    )
+}
+
+/// The accepted G-4 rev 4 readers require an explicit qualification decision
+/// for the enabled families. The disposable testing feed keeps its own opt-in.
+pub(crate) fn g4_public_serving_qualified(get: impl Fn(&str) -> Option<String>) -> bool {
+    get("PORTAL_PUBLIC_PROJECTIONS_ENABLED").as_deref() == Some("true")
+        && (get("PORTAL_G4_PUBLIC_SERVING_QUALIFIED").as_deref() == Some("true")
+            || crate::sample_public_feed(get))
+}
+
 /// The shared V2 watermark is mounted once by [`crate::v2_watermark`].
 pub fn configured_router(db: PgPool) -> Router {
     configured(db, Part::Payload)
@@ -260,14 +282,14 @@ fn configured(db: PgPool, part: Part) -> Router {
     if part == Part::Watermark {
         return ingest;
     }
-    ingest.merge(web::router_with_contract(
+    ingest.merge(web::router_with_qualification(
         db.clone(),
         Arc::new(crate::privacy::Authority::configured(db)),
         Config {
-            enabled: base && std::env::var("PORTAL_DEATHS_ENABLED").as_deref() == Ok("true"),
+            enabled: serving_requested(),
             source_authority: authority,
         },
-        false, // G-4 rev 1 is CANDIDATE, without a Game producer.
+        g4_public_serving_qualified(|key| std::env::var(key).ok()),
     ))
 }
 #[cfg(test)]

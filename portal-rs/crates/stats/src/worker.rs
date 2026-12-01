@@ -1,9 +1,13 @@
 //! Complete current-epoch projections and effects commit together.
+mod experience;
+
 use crate::store::{self, Snapshot};
 use serde_json::Value;
 use sqlx::{PgPool, Row};
 use time::{Date, OffsetDateTime};
 use uuid::Uuid;
+
+pub(crate) mod g4_samples;
 
 #[derive(Debug, Clone)]
 pub struct StatisticsJob {
@@ -34,8 +38,36 @@ fn date(timestamp: i64) -> Result<Date, sqlx::Error> {
         .map(|v| v.date())
         .map_err(|_| invalid())
 }
+fn profile_snapshot(
+    character: Uuid,
+    day: Date,
+    observed: i64,
+    profile: &Value,
+    experience: Option<String>,
+) -> Result<Snapshot, sqlx::Error> {
+    let guild = profile
+        .get("guild")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .map(|g| uuid(g, "guild_id"))
+        .transpose()?;
+    Ok(Snapshot {
+        character_ref: character,
+        day,
+        level: text(profile, "level")?.parse().map_err(|_| invalid())?,
+        experience,
+        skills: None,
+        achievement_points: None,
+        minutes_online: None,
+        name: text(profile, "name")?.into(),
+        world: uuid(profile, "world_id")?,
+        guild,
+        observed_at: observed,
+    })
+}
 /// Copied death details expire after 30 days whether or not statistics is
 /// enabled, so turning the feature off never extends their retention.
+/// G-4 records also expire independently of sampling.
 #[derive(Debug, Clone)]
 pub struct DeathRetention {
     pub pool: PgPool,
@@ -50,6 +82,7 @@ impl DeathRetention {
             .execute(&mut *tx)
             .await?;
         let n = purge_death_details(&mut tx, false).await?;
+        g4_samples::purge(&mut tx).await?;
         tx.commit().await?;
         Ok(n)
     }
@@ -60,7 +93,7 @@ impl oteryn_db::outbox::Cleanup for DeathRetention {
             self.purge()
                 .await
                 .map(|_| ())
-                .map_err(|_| "statistics death retention failed".to_owned())
+                .map_err(|_| "statistics retention failed".to_owned())
         })
     }
 }
@@ -94,6 +127,35 @@ async fn purge_death_details(
 impl StatisticsJob {
     /// Disabled jobs do not connect to the database.
     pub async fn run(&self) -> Result<usize, sqlx::Error> {
+        self.run_configured(|key| std::env::var(key).ok(), None)
+            .await
+    }
+
+    pub(crate) async fn run_configured(
+        &self,
+        lookup: impl Fn(&str) -> Option<String>,
+        experience_as_of: Option<i64>,
+    ) -> Result<usize, sqlx::Error> {
+        let experience = experience::Sources::configured(&lookup);
+        let g4 = g4_samples::Settings::configured(lookup);
+        self.run_with_sources(experience.as_ref(), experience_as_of, g4.as_ref())
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn run_with_g4(
+        &self,
+        g4: Option<&g4_samples::Settings>,
+    ) -> Result<usize, sqlx::Error> {
+        self.run_with_sources(None, None, g4).await
+    }
+
+    async fn run_with_sources(
+        &self,
+        experience: Option<&experience::Sources>,
+        experience_as_of: Option<i64>,
+        g4: Option<&g4_samples::Settings>,
+    ) -> Result<usize, sqlx::Error> {
         if !self.enabled {
             return Ok(0);
         }
@@ -113,7 +175,39 @@ impl StatisticsJob {
         // New/revised subjects precede watermark-only refreshes. Refresh the
         // oldest saved cut first so an advancing family watermark cannot keep
         // the same first batch ahead of unfinished or completeness-held deaths.
-        let rows = sqlx::query("WITH qualified AS (SELECT s.family,s.subject,s.epoch,s.version,s.watermark,s.payload FROM public_snapshots s JOIN public_snapshots w ON w.family=s.family AND w.is_watermark AND w.epoch=s.epoch JOIN public_projection_state p ON p.id=1 AND p.highest_epoch=s.epoch WHERE NOT s.is_watermark AND s.family IN ('character_profile','world_online') AND s.watermark <= w.watermark UNION ALL SELECT 'character_deaths_v2',d.subject,d.epoch,d.revision,w.complete_through,jsonb_build_object('deaths',d.deaths) FROM public_deaths_v2 d JOIN public_deaths_v2_watermark w ON w.id=1 AND w.epoch=d.epoch AND w.authority=d.authority JOIN public_projection_state p ON p.id=1 AND p.highest_epoch=d.epoch WHERE NOT public_projection_conflicted('character_deaths') AND w.complete_through <= extract(epoch FROM now())::bigint+1) SELECT s.family,s.subject,s.epoch::text,s.version::text,s.watermark,s.payload FROM qualified s LEFT JOIN stats_projection_cursors c ON c.family=s.family AND c.subject=s.subject WHERE c.subject IS NULL OR (s.epoch,s.version,s.watermark) > (c.epoch,c.version,c.watermark) ORDER BY (c.subject IS NOT NULL AND (s.epoch,s.version) <= (c.epoch,c.version)),c.watermark NULLS FIRST,s.family,s.subject LIMIT 100").fetch_all(&mut *tx).await?;
+        // A fresh complete scan confirms unchanged world snapshots for its
+        // five-minute bucket. Stale cuts can only supply actual observations.
+        let rows = sqlx::query(
+            "WITH qualified AS (
+                SELECT s.family,s.subject,s.epoch,s.version,
+                    CASE WHEN s.family='world_online'
+                         AND w.watermark BETWEEN floor(extract(epoch FROM statement_timestamp()))::bigint-29
+                                             AND floor(extract(epoch FROM statement_timestamp()))::bigint+1
+                         THEN greatest(s.watermark, (w.watermark / 300) * 300)
+                         ELSE s.watermark END AS watermark,
+                    s.payload
+                FROM public_snapshots s
+                JOIN public_snapshots w ON w.family=s.family AND w.is_watermark AND w.epoch=s.epoch
+                JOIN public_projection_state p ON p.id=1 AND p.highest_epoch=s.epoch
+                WHERE NOT s.is_watermark AND s.family IN ('character_profile','world_online')
+                    AND s.watermark <= w.watermark AND NOT public_projection_conflicted(s.family)
+                UNION ALL
+                SELECT 'character_deaths_v2',d.subject,d.epoch,d.revision,w.complete_through,
+                    jsonb_build_object('deaths',d.deaths)
+                FROM public_deaths_v2 d
+                JOIN public_deaths_v2_watermark w ON w.id=1 AND w.epoch=d.epoch AND w.authority=d.authority
+                JOIN public_projection_state p ON p.id=1 AND p.highest_epoch=d.epoch
+                WHERE NOT public_projection_conflicted('character_deaths')
+                    AND w.complete_through <= extract(epoch FROM now())::bigint+1
+            )
+            SELECT s.family,s.subject,s.epoch::text,s.version::text,s.watermark,s.payload
+            FROM qualified s LEFT JOIN stats_projection_cursors c ON c.family=s.family AND c.subject=s.subject
+            WHERE c.subject IS NULL OR (s.epoch,s.version,s.watermark) > (c.epoch,c.version,c.watermark)
+            ORDER BY (c.subject IS NOT NULL AND (s.epoch,s.version) <= (c.epoch,c.version)),
+                c.watermark NULLS FIRST,s.family,s.subject LIMIT 100",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
         let count = rows.len();
         for row in rows {
             let family: String = row.try_get("family")?;
@@ -130,25 +224,7 @@ impl StatisticsJob {
                         .ok_or_else(invalid)?;
                     if let Some(p) = profiles.first() {
                         store::partitions(&mut tx, day).await?;
-                        let guild = p
-                            .get("guild")
-                            .and_then(Value::as_array)
-                            .and_then(|a| a.first())
-                            .map(|g| uuid(g, "guild_id"))
-                            .transpose()?;
-                        let s = Snapshot {
-                            character_ref: character,
-                            day,
-                            level: text(p, "level")?.parse().map_err(|_| invalid())?,
-                            experience: None,
-                            skills: None,
-                            achievement_points: None,
-                            minutes_online: None,
-                            name: text(p, "name")?.into(),
-                            world: uuid(p, "world_id")?,
-                            guild,
-                            observed_at: observed,
-                        };
+                        let s = profile_snapshot(character, day, observed, p, None)?;
                         store::snapshot(&mut tx, &s).await?;
                     }
                 }
@@ -204,15 +280,22 @@ impl StatisticsJob {
                         .len();
                     // Buckets older than 90 days are finalized. Replays and corrections
                     // to finalized buckets are refused; retained samples are first-write wins.
-                    // Observation time prevents manufacturing samples from stale projections.
+                    // The qualified observation or completeness cut determines the bucket.
                     sqlx::query("INSERT INTO stats_world_samples (world,sampled_at,players_online) SELECT $1,to_timestamp(($2::bigint / 300) * 300),$3 WHERE to_timestamp(($2::bigint / 300) * 300) >= now() - interval '90 days' ON CONFLICT DO NOTHING").bind(character).bind(observed).bind(i32::try_from(online).map_err(|_|invalid())?).execute(&mut *tx).await?;
                 }
                 _ => return Err(invalid()),
             }
             sqlx::query("INSERT INTO stats_projection_cursors (family,subject,epoch,version,watermark) VALUES ($1,$2,$3::text::numeric,$4::text::numeric,$5) ON CONFLICT (family,subject) DO UPDATE SET epoch=EXCLUDED.epoch,version=EXCLUDED.version,watermark=EXCLUDED.watermark").bind(family).bind(subject).bind(row.try_get::<String,_>("epoch")?).bind(row.try_get::<String,_>("version")?).bind(observed).execute(&mut *tx).await?;
         }
+        let sampled = match g4 {
+            Some(settings) => g4_samples::poll(&mut tx, settings).await?,
+            None => 0,
+        };
+        if let Some(experience) = experience {
+            experience.capture(&mut tx, experience_as_of).await?;
+        }
         tx.commit().await?;
-        Ok(count)
+        Ok(count + sampled)
     }
     /// Runs retention directly for callers of an enabled statistics job.
     pub async fn retention(&self) -> Result<usize, sqlx::Error> {

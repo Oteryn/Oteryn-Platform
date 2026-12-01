@@ -13,7 +13,13 @@ fn player_spend_paths_check_the_locked_payer() {
         if debit.is_none() && !purchase_adjustment {
             continue;
         }
-        let check = part.find("check_payer_in(").unwrap_or(part.len());
+        let check = part
+            .find(if purchase_adjustment {
+                "check_spendable_balance_in("
+            } else {
+                "check_payer_in("
+            })
+            .unwrap_or(part.len());
         let effect = debit.or_else(|| part.find("credit(tx, key, account, amount)"));
         assert!(effect.is_some_and(|effect| check < effect), "{function}");
         assert!(
@@ -24,7 +30,12 @@ fn player_spend_paths_check_the_locked_payer() {
     }
     assert_eq!(
         guarded,
-        ["transfer_inner", "adjust_in", "reserve_in", "reserve_offer"]
+        [
+            "transfer_inner",
+            "adjust_in",
+            "reserve_in",
+            "reserve_offer_wire"
+        ]
     );
     let reserve = ledger
         .split("async fn reserve(")
@@ -32,6 +43,12 @@ fn player_spend_paths_check_the_locked_payer() {
         .and_then(|body| body.split("async fn ").next())
         .unwrap_or_default();
     assert!(reserve.contains("self.reserve_in(&mut tx, key, account, amount)"));
+    let offer = ledger
+        .split("async fn reserve_offer(")
+        .nth(1)
+        .and_then(|body| body.split("async fn ").next())
+        .unwrap_or_default();
+    assert!(offer.contains("self.reserve_offer_wire(key, account, amount, gold_price, None)"));
     let adjustment = ledger
         .split("async fn adjust_in(")
         .nth(1)

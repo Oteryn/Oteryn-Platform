@@ -1,13 +1,13 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
-import {TOTP,Secret} from 'otpauth';
 import {expect} from './fixtures.mjs';
 import {register,login,submit,pool,csrfRejected} from './helpers.mjs';
+import {enrollMfa,staffState} from './staff-rbac-helpers.mjs';
 import {uuid7} from './support/bazaar-game.mjs';
 export {uuid7};
 export async function actor(browser,info,{staff=false,mfa=false,funded=false}={}) {
  const lang=info.project.metadata.locale;
- const context=await browser.newContext({baseURL:process.env.PORTAL_E2E_ORIGIN||'https://localhost:18443',ignoreHTTPSErrors:true,locale:lang,viewport:info.project.use.viewport,...(staff?{storageState:path.join(process.env.PORTAL_E2E_AUTH_DIRECTORY,`staff-${info.project.name}.json`)}:{})});
+ const context=await browser.newContext({baseURL:process.env.PORTAL_E2E_ORIGIN||'https://localhost:18443',ignoreHTTPSErrors:true,locale:lang,viewport:info.project.use.viewport,...(staff?{storageState:await staffState(browser,info)}:{})});
  const page=await context.newPage();
  try {
   if(staff)return {context,page};
@@ -15,11 +15,7 @@ export async function actor(browser,info,{staff=false,mfa=false,funded=false}={}
   const db=pool();let id;
   try{id=(await db.query('SELECT id FROM accounts WHERE email=$1',[account.email])).rows[0].id;}finally{await db.end();}
   if(mfa){
-   await page.goto(`/${lang}/mfa`);await submit(page,'main form[action$="/mfa/enroll"]',{password:account.password});
-   const secret=(await page.locator('main p.op-prose').innerText()).trim();
-   const totp=new TOTP({secret:Secret.fromBase32(secret),algorithm:'SHA1',digits:6,period:30});
-   await submit(page,'main form[action$="/mfa/confirm"]',{password:account.password,code:totp.generate()});
-   const recovery=(await page.locator('textarea[readonly]').allTextContents())[0];
+   const [recovery]=await enrollMfa(page,lang,account);
    await login(page,lang,account);await expect(page,'seller must complete MFA').toHaveURL(/mfa\/challenge/);
    await submit(page,'main form[action$="/mfa/challenge"]',{code:recovery});
    await page.goto(`/${lang}/account/sudo`);await submit(page,'main form',{current_password:account.password});

@@ -32,18 +32,22 @@ not hidden (`allows_killer`), otherwise its object is dropped. Revision 3 name-o
 labels carry no identity and are never shown or mapped to a current holder. Death
 permission independently checks the victim's current hidden/deaths preferences.
 
-## Remaining Game blockers and 503s
+## G-4 serving and remaining Game blockers
 
-Coordinator update: Game main `d34807f5bd234ee8318e57ba454ba39be0df113d`,
-`OTERYN_GAME_PUBLIC_PROJECTIONS_V1.md` revision 2 (2026-11-07). This update is the
-activation authority; repository proposals and synthetic tests do not prove a
-Game producer. Game repositories were not accessed.
+G-4 revision 4 is accepted for deaths, guilds and houses. In testing and
+preproduction, configured serving requires `PORTAL_PUBLIC_PROJECTIONS_ENABLED=true`,
+the corresponding family switch and `PORTAL_G4_PUBLIC_SERVING_QUALIFIED=true`.
+Set the qualification switch only after every enabled family has passed Q7
+qualification on the exact Game and Platform revisions for that environment.
+The disposable testing sample retains its existing opt-in. Production serving
+remains disabled. An enabled family page returns 503 if qualification is missing
+or a required watermark is missing or stale.
 
-| Surface (also PL/EN) | Exact blocker and local evidence |
+| Surface (also PL/EN) | Serving control or missing evidence |
 | --- | --- |
-| `/deaths`, `/characters/{name}/deaths` | G-4 character_deaths is CANDIDATE rev 1, without a producer. Explicit configured contract gate: `crates/community/src/deaths.rs:271`; real privacy is wired. |
-| `/guilds`, `/guilds/{name}` | G-4 guild is CANDIDATE rev 1, without a producer. Gate: `crates/community/src/guilds.rs:221`. Contract refusal is now HTTP 503, replacing the old HTTP 200 unavailable document. |
-| `/houses`, house details | G-4 house is CANDIDATE rev 1, without a producer. Gate: `crates/community/src/houses.rs:160`; no owner identity is inferred from names. |
+| `/deaths`, `/characters/{name}/deaths` | `PORTAL_DEATHS_ENABLED`. Current victim and killer privacy govern disclosure. |
+| `/guilds`, `/guilds/{name}` | `PORTAL_GUILDS_ENABLED`. Current profile, membership and guild privacy govern roster names and counts. |
+| `/houses`, house details | `PORTAL_HOUSES_SERVING_ENABLED`. The configured reader withholds owner names and private occupancy details. |
 | `/stats/guilds`, `/stats/world` | G-8 statistics has no accepted contract/producer. Independent gate: `crates/stats/src/privacy.rs:53`; guild entry point: `crates/stats/src/guilds.rs:62`; world wiring: `crates/stats/src/world/http.rs:22`. Flags cannot bypass it. |
 | Online-duration services | No accepted G-8 public duration exposure, ownership-history or retained-set coverage source. No new route; existing refusal: `crates/stats/src/rankings_online.rs:161`. The wrapper supplies privacy only, without fabricating the missing Game evidence. |
 | `/wiki/places` | No accepted G-9 journal/share producer/contract or qualified T81 public card feed. `crates/wiki/src/places/README.md:13` and `:20`; unchanged. |

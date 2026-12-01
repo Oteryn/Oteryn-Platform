@@ -4,6 +4,10 @@ use oteryn_wallet::{
     AccountStateReader, AdjustmentKind, AuditHook, Ledger, NumericHistoryPage, Refusal,
     TransferBlockCheck,
 };
+use oteryn_wallet::{
+    native_intent,
+    op_auth::{self, Binding, Effect},
+};
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use time::OffsetDateTime;
@@ -29,9 +33,18 @@ pub struct Purchases<A, B, H, C> {
     pool: PgPool,
     settings: Settings,
     wallet: Ledger<A, B, H>,
+    own_use_wallet: Ledger<A, B, H>,
+    coin_maturity: bool,
+    native_wire: bool,
     accounts: C,
     premium: crate::premium::repository::Ledger,
 }
+enum PurchaseChannel<'a> {
+    Legacy,
+    Browser,
+    Native(native_intent::Proof<'a>),
+}
+
 impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
     Purchases<A, B, H, C>
 {
@@ -43,15 +56,58 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         wallet: Ledger<A, B, H>,
         accounts: C,
         premium: crate::premium::repository::Ledger,
-    ) -> Self {
+    ) -> Self
+    where
+        A: Clone,
+        B: Clone,
+        H: Clone,
+    {
+        Self::new_with_maturity(
+            pool,
+            settings,
+            wallet,
+            accounts,
+            premium,
+            oteryn_wallet::coin_maturity_enabled(),
+        )
+    }
+
+    pub(super) fn new_with_maturity(
+        pool: PgPool,
+        settings: Settings,
+        wallet: Ledger<A, B, H>,
+        accounts: C,
+        premium: crate::premium::repository::Ledger,
+        coin_maturity: bool,
+    ) -> Self
+    where
+        A: Clone,
+        B: Clone,
+        H: Clone,
+    {
+        let wallet = wallet.with_coin_maturity(coin_maturity);
+        let own_use_wallet = wallet
+            .clone()
+            .with_adjustment_kind(AdjustmentKind::StoreOwnUse);
         Self {
             pool,
             settings,
             wallet: wallet.with_adjustment_kind(AdjustmentKind::StorePurchase),
+            own_use_wallet,
+            coin_maturity,
+            native_wire: false,
             accounts,
             premium,
         }
     }
+    pub(super) fn with_native_wire(mut self, enabled: bool) -> Self {
+        self.native_wire = enabled;
+        self.coin_maturity |= enabled;
+        self.wallet = self.wallet.with_coin_maturity(self.coin_maturity);
+        self.own_use_wallet = self.own_use_wallet.with_coin_maturity(self.coin_maturity);
+        self
+    }
+
     pub fn settings(&self) -> &Settings {
         &self.settings
     }
@@ -139,9 +195,125 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         Ok(tx)
     }
     pub async fn purchase(&self, raw: &[u8]) -> Result<Vec<u8>, Error> {
+        self.purchase_legacy(raw, PurchaseChannel::Legacy).await
+    }
+
+    pub(crate) async fn purchase_browser(&self, raw: &[u8]) -> Result<Vec<u8>, Error> {
+        self.purchase_legacy(raw, PurchaseChannel::Browser).await
+    }
+
+    async fn purchase_legacy(
+        &self,
+        raw: &[u8],
+        channel: PurchaseChannel<'_>,
+    ) -> Result<Vec<u8>, Error> {
         self.enabled()?;
         self.source_head(raw, 1024, "PurchaseStoreOfferV1")?;
-        let request = PurchaseRequest::decode(raw)?;
+        self.purchase_for(raw, PurchaseRequest::decode(raw)?, channel)
+            .await
+    }
+
+    pub(super) async fn issue_native(
+        &self,
+        auth: impl native_intent::Authenticator,
+        req: native_intent::IssueRequest,
+    ) -> Result<axum::response::Response, Error> {
+        self.enabled()?;
+        if req.buyer.is_some() {
+            return Err(Error::Invalid);
+        }
+        let raw = encode(&req.value, 1024)?;
+        let quote = PurchaseRequest::decode_version(&raw, 2)?;
+        self.source(&quote.source_authority)?;
+        self.settings
+            .selected_v2()
+            .ok_or(Error::Unavailable)?
+            .verify_quote(&quote)?;
+        let active: Option<String> =
+            sqlx::query_scalar("SELECT catalog_revision FROM store_active_catalog WHERE id=1")
+                .fetch_one(&self.pool)
+                .await?;
+        if active.as_deref() != Some(quote.catalog_revision.as_str()) {
+            return Err(Error::Unavailable);
+        }
+        let amount = quote
+            .unit_price
+            .parse::<i64>()
+            .map_err(|_| Error::Invalid)?
+            .checked_mul(i64::from(quote.quantity))
+            .filter(|amount| *amount > 0)
+            .ok_or(Error::Invalid)?;
+        let account = uuid(&quote.account_id)?;
+        req.issue(
+            &self.pool,
+            auth,
+            native_intent::Scope {
+                route: native_intent::STORE_ROUTE,
+                operation: uuid(&quote.purchase_request_id)?,
+                account,
+                recipient: account,
+                amount,
+            },
+            super::http::PURCHASE_V2_PATH,
+        )
+        .await
+        .map_err(|error| match error {
+            oteryn_wallet::Error::Refused(Refusal::AccountDenied | Refusal::AuditDenied) => {
+                Error::Unauthorized
+            }
+            oteryn_wallet::Error::Refused(Refusal::IdempotencyConflict) => Error::Conflict,
+            error => Error::from(error),
+        })
+    }
+
+    pub(super) async fn purchase_native(
+        &self,
+        raw: &[u8],
+        publisher: &[u8],
+        catalog: &str,
+    ) -> Result<Vec<u8>, Error> {
+        self.enabled()?;
+        let value = canonical::decode(raw, 1536, 4).map_err(|_| Error::Invalid)?;
+        if encode(&value, 1536)? != raw {
+            return Err(Error::Invalid);
+        }
+        let Value::Object(mut members) = value else {
+            return Err(Error::Invalid);
+        };
+        let Some((session_key, Value::String(session))) = members.pop() else {
+            return Err(Error::Unauthorized);
+        };
+        let Some((intent_key, Value::String(intent))) = members.pop() else {
+            return Err(Error::Unauthorized);
+        };
+        if session_key != "session_id" || intent_key != "intent_id" {
+            return Err(Error::Unauthorized);
+        }
+        let quote = PurchaseRequest::decode_version(&encode(&Value::Object(members), 1024)?, 2)?;
+        self.source(&quote.source_authority)?;
+        self.settings
+            .selected_v2()
+            .ok_or(Error::Unavailable)?
+            .verify_purchase_scope(catalog, &quote)?;
+        let proof = native_intent::Proof {
+            operation: uuid(&quote.purchase_request_id)?,
+            account: uuid(&quote.account_id)?,
+            route: native_intent::STORE_ROUTE,
+            publisher,
+            bytes: raw,
+            intent: uuid(&intent)?,
+            session: uuid(&session)?,
+        };
+        self.purchase_for(raw, quote, PurchaseChannel::Native(proof))
+            .await
+    }
+
+    async fn purchase_for(
+        &self,
+        raw: &[u8],
+        request: PurchaseRequest,
+        channel: PurchaseChannel<'_>,
+    ) -> Result<Vec<u8>, Error> {
         let account = uuid(&request.account_id)?;
         let key = uuid(&request.purchase_request_id)?;
         self.limit(
@@ -150,7 +322,10 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             self.settings.purchases_per_account_per_minute,
         )
         .await?;
-        oteryn_db::retry::transaction(|| self.purchase_attempt(raw, &request, account, key)).await
+        oteryn_db::retry::transaction(|| {
+            self.purchase_attempt(raw, &request, account, key, &channel)
+        })
+        .await
     }
     async fn purchase_attempt(
         &self,
@@ -158,20 +333,40 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         request: &PurchaseRequest,
         account: Uuid,
         key: Uuid,
+        channel: &PurchaseChannel<'_>,
     ) -> Result<Vec<u8>, oteryn_db::retry::TransactionError<Error>> {
         let mut tx = self.begin().await?;
+        native_intent::lock_operation_in(&mut tx, key).await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,29))")
             .bind(format!("store-purchase:{key}"))
             .execute(&mut *tx)
             .await?;
-        if let Some(row)=sqlx::query("SELECT request_bytes,answer_bytes FROM store_purchase_requests WHERE purchase_request_id=$1").bind(key).fetch_optional(&mut *tx).await? {
+        let native = match channel {
+            PurchaseChannel::Native(proof) => Some(proof),
+            _ => None,
+        };
+        if let Some(row)=sqlx::query("SELECT request_bytes,answer_bytes,result FROM store_purchase_requests WHERE purchase_request_id=$1").bind(key).fetch_optional(&mut *tx).await? {
             if row.try_get::<Vec<u8>,_>("request_bytes")? != raw {
                 tracing::warn!("products_entitlements.store_purchase_request_conflict");
                 return Err(Error::Conflict.into());
             }
+            if let Some(proof) = native
+                && !can_read_decision(&mut tx, proof, row.try_get::<String,_>("result")? == "ACCEPTED").await?
+            {
+                return Err(Error::Unauthorized.into());
+            }
             let answer=row.try_get("answer_bytes")?;
             tx.commit().await?;
             return Ok(answer);
+        }
+        // A retired catalog can replay an exact decision. Only the selected
+        // capability may authorize a first decision.
+        if native.is_some() {
+            self.settings
+                .selected_v2()
+                .ok_or(Error::Unavailable)?
+                .verify_quote(request)
+                .map_err(|_| Error::Unavailable)?;
         }
         // Settlement uses the intent ID as its global wallet operation key.
         let reserved: bool =
@@ -191,6 +386,21 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                 .bind(account).execute(&mut *tx).await?;
         }
         let restricted = self.accounts.state(&mut tx, account).await? != AccountState::Active;
+        if let Some(proof) = native
+            && !proof.check(&mut tx, false).await.map_err(Error::from)?
+        {
+            return Err(Error::Unauthorized.into());
+        }
+        if native.is_none()
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM wallet_coin_wire_intents WHERE operation_id=$1)",
+            )
+            .bind(key)
+            .fetch_one(&mut *tx)
+            .await?
+        {
+            return Err(Error::Conflict.into());
+        }
         // Serialize the review decision and capacity reservation with delivery receipts.
         sqlx::query("SELECT pg_advisory_xact_lock(29,1)")
             .execute(&mut *tx)
@@ -259,6 +469,23 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             return finish(tx, request, raw, "OFFER_UNAVAILABLE", vec![]).await;
         }
         let total = total.ok_or(Error::Unavailable)?;
+        let allows_pending = offer.allows_pending_coins();
+        let checkout =
+            if native.is_none() && (self.native_wire || op_auth::enabled()) && !allows_pending {
+                if !matches!(channel, PurchaseChannel::Browser) {
+                    return Err(Error::Unavailable.into());
+                }
+                let session = crate::web::CHECKOUT_SESSION
+                    .try_with(|(actor, operation, session)| {
+                        (*actor == account && *operation == key).then(|| session.clone())
+                    })
+                    .ok()
+                    .flatten()
+                    .ok_or(Error::Unavailable)?;
+                Some((session, format!("{:x}", Sha256::digest(raw))))
+            } else {
+                None
+            };
         let mut units = offer.units;
         units.sort_by(|a, b| {
             a.product_id
@@ -282,34 +509,106 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             .execute(&mut *tx)
             .await?;
         let reason = format!("store-purchase:{key}");
-        match self
-            .wallet
-            .adjust_in(&mut tx, key, account, -total, account, &reason)
-            .await
-        {
+        let wallet = if allows_pending {
+            &self.own_use_wallet
+        } else {
+            &self.wallet
+        };
+        let maturity_accounting = if self.coin_maturity || allows_pending {
+            Ok(self.coin_maturity)
+        } else {
+            wallet.retained_maturity_in(&mut tx, account).await
+        };
+        let report_funding = matches!(maturity_accounting, Ok(true));
+        let preflight = match maturity_accounting {
+            Ok(true) if !allows_pending => {
+                wallet
+                    .check_store_purchase_in(&mut tx, account, total)
+                    .await
+            }
+            Ok(_) => Ok(()),
+            Err(error) => Err(error),
+        };
+        let debit = match preflight {
+            Ok(()) => {
+                if let Some(proof) = native
+                    && !proof.consume(&mut tx).await.map_err(Error::from)?
+                {
+                    return Err(Error::Unauthorized.into());
+                }
+                if let Some((session, context)) = &checkout {
+                    op_auth::bind_store_grant_in(&mut tx, context, session).await?;
+                }
+                wallet
+                    .adjust_in(&mut tx, key, account, -total, account, &reason)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        match debit {
             Ok(receipt) if !receipt.replayed => (),
             Ok(_) => {
                 tracing::warn!("products_entitlements.store_wallet_idempotency_conflict");
                 return Err(Error::Unavailable.into());
             }
             Err(oteryn_wallet::Error::Refused(
-                reason @ (Refusal::InsufficientFunds | Refusal::DebtOutstanding),
+                reason @ (Refusal::InsufficientFunds
+                | Refusal::DebtOutstanding
+                | Refusal::CoinsPendingMaturity { .. }
+                | Refusal::SensitiveHold { .. }
+                | Refusal::OutgoingFrozen
+                | Refusal::PurchaseEvidenceRequired),
             )) => {
+                // The browser can retry a funding refusal after maturity or an
+                // account hold or pending provider loss is resolved.
+                if matches!(channel, PurchaseChannel::Browser)
+                    && (reason == Refusal::PurchaseEvidenceRequired
+                        || (report_funding && reason != Refusal::DebtOutstanding))
+                {
+                    return Err(Error::Funding(reason).into());
+                }
+                let (result, details) =
+                    match (native.is_some(), reason) {
+                        (
+                            true,
+                            Refusal::CoinsPendingMaturity {
+                                transferable,
+                                eligible_at,
+                            },
+                        ) => (
+                            "coins_pending_maturity",
+                            funding_details(transferable, eligible_at)?,
+                        ),
+                        (true, Refusal::SensitiveHold { until }) => {
+                            let balance = wallet
+                                .read_balance_in(&mut tx, account)
+                                .await
+                                .map_err(Error::from)?;
+                            // The Wallet preflight holds the account lock. Subtract the
+                            // pending lots in the same transaction before rolling it back.
+                            let pending: i64 = sqlx::query_scalar(
+                            "SELECT COALESCE(sum(remaining),0)::bigint FROM wallet_purchase_lots
+                             WHERE account_id=$1 AND matures_at>clock_timestamp()",
+                        ).bind(account).fetch_one(&mut *tx).await?;
+                            let transferable = balance
+                                .available
+                                .checked_sub(pending)
+                                .filter(|amount| *amount >= 0)
+                                .ok_or(Error::Unavailable)?;
+                            (
+                                "outgoing_recovery_hold",
+                                funding_details(transferable, until)?,
+                            )
+                        }
+                        (_, Refusal::InsufficientFunds | Refusal::CoinsPendingMaturity { .. }) => {
+                            ("INSUFFICIENT_BALANCE", vec![])
+                        }
+                        _ => ("ACCOUNT_RESTRICTED", vec![]),
+                    };
                 sqlx::query("ROLLBACK TO SAVEPOINT purchase_debit")
                     .execute(&mut *tx)
                     .await?;
-                return finish(
-                    tx,
-                    request,
-                    raw,
-                    if reason == Refusal::DebtOutstanding {
-                        "ACCOUNT_RESTRICTED"
-                    } else {
-                        "INSUFFICIENT_BALANCE"
-                    },
-                    vec![],
-                )
-                .await;
+                return finish(tx, request, raw, result, details).await;
             }
             Err(oteryn_wallet::Error::Storage(error)) => return Err(error.into()),
             Err(error) => {
@@ -320,6 +619,28 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                     tracing::warn!("products_entitlements.store_wallet_idempotency_conflict");
                 }
                 return Err(Error::Unavailable.into());
+            }
+        }
+        if let Some((session, context)) = &checkout
+            && oteryn_wallet::purchase_maturity_receipt_in(&mut tx, key, account)
+                .await
+                .map_err(Error::from)?
+                .is_none()
+        {
+            // A debit outside maturity accounting has no receipt and has not
+            // consumed its checkout proof. Consume it under the same locks.
+            let binding = Binding {
+                operation: key,
+                effect: Effect::StoreGrant,
+                sender: account,
+                recipient: account,
+                amount: total,
+                context,
+            };
+            match op_auth::consume_in(&mut tx, &binding, session).await {
+                Ok(()) => {}
+                Err(oteryn_wallet::Error::Storage(error)) => return Err(error.into()),
+                Err(error) => return Err(Error::from(error).into()),
             }
         }
         let after = self
@@ -376,7 +697,10 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             .await?;
             let intent = encode(
                 &object([
-                    ("contract_version", number(1)),
+                    (
+                        "contract_version",
+                        number(u64::from(request.contract_version)),
+                    ),
                     ("operation_kind", text("DELIVER")),
                     ("issuer_authority", text("OTERYN_PLATFORM_STORE_AUTHORITY")),
                     ("source_revision", text(sequence)),
@@ -397,8 +721,8 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                 ]),
                 4096,
             )?;
-            sqlx::query("INSERT INTO store_operations(source_revision,operation_id,issuer_authority,operation_kind,entitlement_id,intent_bytes,binding_digest) VALUES($1,$2,'OTERYN_PLATFORM_STORE_AUTHORITY','DELIVER',$3,$4,$5)")
-                .bind(sequence).bind(operation).bind(entitlement).bind(&intent).bind(format!("{:x}",Sha256::digest(&intent))).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO store_operations(source_revision,operation_id,issuer_authority,operation_kind,entitlement_id,intent_bytes,binding_digest,wire_version) VALUES($1,$2,'OTERYN_PLATFORM_STORE_AUTHORITY','DELIVER',$3,$4,$5,$6)")
+                .bind(sequence).bind(operation).bind(entitlement).bind(&intent).bind(format!("{:x}",Sha256::digest(&intent))).bind(i16::from(request.contract_version)).execute(&mut *tx).await?;
         }
         for (unit, entitlement, _) in &answer_units {
             if unit.unit_kind == "PREMIUM_TIME" {
@@ -550,6 +874,56 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         Ok(bytes)
     }
 }
+// A stored decision is terminal. Authorize its read using the original proof
+// binding and the current OAuth family, independently of the first-effect clock.
+async fn can_read_decision(
+    tx: &mut Transaction<'_, Postgres>,
+    proof: &native_intent::Proof<'_>,
+    accepted: bool,
+) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT true FROM wallet_coin_wire_intents i
+         JOIN accounts a ON a.id=i.account_id
+         JOIN oauth_token_families f ON f.id=i.session_id AND f.account_id=a.id
+         WHERE i.operation_id=$1 AND i.account_id=$2 AND i.route=$3 AND i.publisher=$4
+           AND i.request_digest=sha256($5) AND i.intent_id=$6 AND i.session_id=$7
+           AND (i.native_factor IS NULL OR i.confirmed_at IS NOT NULL)
+           AND (i.consumed_at IS NOT NULL)=$8
+           AND f.scope='game:account-services' AND f.revoked_at IS NULL
+           AND f.expires_at>clock_timestamp()
+           AND f.native_generation=a.native_security_generation
+           AND f.game_generation=a.game_auth_generation
+         FOR SHARE OF a, f",
+    )
+    .bind(proof.operation)
+    .bind(proof.account)
+    .bind(proof.route)
+    .bind(proof.publisher)
+    .bind(proof.bytes)
+    .bind(proof.intent)
+    .bind(proof.session)
+    .bind(accepted)
+    .fetch_optional(&mut **tx)
+    .await?
+    .unwrap_or(false))
+}
+
+fn funding_details(
+    transferable: i64,
+    eligible_at: OffsetDateTime,
+) -> Result<Vec<(&'static str, Value)>, Error> {
+    let eligible_at = eligible_at
+        .to_offset(time::UtcOffset::UTC)
+        .format(time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:9]Z"
+        ))
+        .map_err(|_| Error::Unavailable)?;
+    Ok(vec![
+        ("transferable", text(transferable)),
+        ("eligible_at", text(eligible_at)),
+    ])
+}
+
 fn now() -> Result<i64, Error> {
     let seconds = OffsetDateTime::now_utc().unix_timestamp();
     if seconds <= 0 {
@@ -565,7 +939,10 @@ fn answer(
     extra: Vec<(&'static str, Value)>,
 ) -> Result<Vec<u8>, Error> {
     let mut members = vec![
-        ("contract_version", number(1)),
+        (
+            "contract_version",
+            number(u64::from(request.contract_version)),
+        ),
         ("purchase_request_id", text(&request.purchase_request_id)),
         ("request_digest", text(format!("{:x}", Sha256::digest(raw)))),
         ("result", text(result)),

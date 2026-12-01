@@ -84,14 +84,16 @@ pub(crate) fn transition(
 ) -> Result<Outcome, Refusal> {
     use Current::{Custody, Intent};
     use Event::{Compensated, ResyncCustody, ResyncIntent};
-    use State::{Active, AwaitingDelivery, Cancelled, Completed, Draft, Expired, Matched};
+    use State::{
+        Active, Annulled, AwaitingDelivery, Cancelled, Completed, Draft, Expired, Matched,
+    };
 
     match (current, event) {
         (Current::Listing(Draft | Active), Event::Advance) if context.held => {
             Err(Refusal::ModerationHold)
         }
         (
-            Current::Listing(Draft | Active | AwaitingDelivery | Completed | Cancelled),
+            Current::Listing(Draft | Active | AwaitingDelivery | Completed | Cancelled | Annulled),
             Event::Advance,
         ) => Ok(Outcome::Continue),
         (
@@ -110,7 +112,7 @@ pub(crate) fn transition(
         (Current::Listing(Draft), Event::Listing(next @ (Active | Cancelled)))
         | (
             Current::Listing(Active),
-            Event::Listing(next @ (Matched | AwaitingDelivery | Cancelled | Expired)),
+            Event::Listing(next @ (Matched | AwaitingDelivery | Cancelled | Expired | Annulled)),
         )
         | (Current::Listing(Matched), Event::Listing(next @ AwaitingDelivery))
         | (Current::Listing(AwaitingDelivery), Event::Listing(next @ Completed)) => {
@@ -447,18 +449,21 @@ pub(crate) async fn write_listing_with(
     let updated = match change {
         ListingChange::StateOnly => sqlx::query(
             "UPDATE bazaar_listings SET state=$2,updated_at=clock_timestamp() WHERE id=$1 AND state=$3",
-        ).bind(id).bind(next).bind(old).execute(db).await?,
+        ).bind(id).bind(next).bind(old).execute(&mut *db).await?,
         ListingChange::Match { buyer, amount, reservation } => sqlx::query(
             "UPDATE bazaar_listings SET state=$2,updated_at=clock_timestamp(),
              leader=$4,leader_max=$5,price=$5,reservation=$6 WHERE id=$1 AND state=$3",
-        ).bind(id).bind(next).bind(old).bind(buyer).bind(amount).bind(reservation).execute(db).await?,
+        ).bind(id).bind(next).bind(old).bind(buyer).bind(amount).bind(reservation).execute(&mut *db).await?,
         ListingChange::Invalidate => sqlx::query(
             "UPDATE bazaar_listings SET state=$2,updated_at=now(),
              leader=NULL,leader_max=NULL,reservation=NULL WHERE id=$1 AND state=$3",
-        ).bind(id).bind(next).bind(old).execute(db).await?,
+        ).bind(id).bind(next).bind(old).execute(&mut *db).await?,
     };
     if updated.rows_affected() != 1 {
         return Err(Error::IllegalTransition);
+    }
+    if matches!(next, State::Cancelled | State::Expired) {
+        crate::game::listing_deposit::finish(db, id, false).await?;
     }
     Ok(())
 }
@@ -488,14 +493,16 @@ pub(crate) async fn create_listing(
     db: &mut PgConnection,
     id: Uuid,
     input: &crate::NewListing,
+    deposit: Option<i64>,
 ) -> Result<crate::Listing, Error> {
     let Ok(Outcome::Listing(next)) = transition(Current::Absent, Event::Create, Context::default())
     else {
         return Err(Error::IllegalTransition);
     };
     Ok(sqlx::query_as(
-        "INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,ends_at,state)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *",
+        "INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,ends_at,state,
+                                    listing_deposit_tc,listing_deposit_waived)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *",
     )
     .bind(id)
     .bind(input.owner)
@@ -506,6 +513,8 @@ pub(crate) async fn create_listing(
     .bind(input.accept_offers)
     .bind(input.ends_at)
     .bind(next)
+    .bind(deposit.unwrap_or(0))
+    .bind(deposit == Some(0))
     .fetch_one(db)
     .await?)
 }
@@ -534,12 +543,12 @@ pub(crate) async fn complete_coin_sale(db: &mut PgConnection, listing: Uuid) -> 
            AND NOT EXISTS (SELECT 1 FROM bazaar_authority_compensations c WHERE c.listing_id=s.listing_id)",
     )
     .bind(listing)
-    .execute(db)
+    .execute(&mut *db)
     .await?;
     if written.rows_affected() != 1 {
         return Err(Error::IllegalTransition);
     }
-    Ok(())
+    crate::game::listing_deposit::finish(db, listing, true).await
 }
 
 pub(crate) async fn write_gold_sale(
@@ -570,12 +579,12 @@ pub(crate) async fn complete_gold_sale(
     )
     .bind(sale)
     .bind(listing)
-    .execute(db)
+    .execute(&mut *db)
     .await?;
     if written.rows_affected() != 1 {
         return Err(Error::IllegalTransition);
     }
-    Ok(())
+    crate::game::listing_deposit::finish(db, listing, true).await
 }
 
 pub(crate) async fn write_compensation(

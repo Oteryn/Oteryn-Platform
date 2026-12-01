@@ -270,3 +270,26 @@ async fn login_refuses_future_version() {
         (StatusCode::BAD_REQUEST, format!("{UNSUPPORTED}\n"))
     );
 }
+
+#[tokio::test]
+async fn protocol3_relay_preserves_issuer_version_refusal() {
+    let upstream = issuer(400, UNSUPPORTED).await;
+    let app = router_with(client(&upstream.url), options(true, true));
+    let version3 = UNSUPPORTED.replace("\"protocol_version\":2", "\"protocol_version\":3");
+    assert_eq!(
+        login(app, REQUEST).await,
+        (StatusCode::BAD_REQUEST, format!("{version3}\n"))
+    );
+
+    for body in [
+        UNSUPPORTED.replace(ATTEMPT, "0192b3c4-5d6e-7f80-9a1b-2c3d4e5f6fff"),
+        UNSUPPORTED.replace("CLIENT_UPDATE_REQUIRED", "RETRY_LOGIN"),
+    ] {
+        let upstream = issuer(400, &body).await;
+        let app = router_with(client(&upstream.url), options(true, true));
+        let (status, body) = login(app, REQUEST).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["error"]["code"], "NATIVE_LOGIN_UNAVAILABLE");
+    }
+}

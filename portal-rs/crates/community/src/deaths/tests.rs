@@ -288,6 +288,10 @@ impl Database {
         let db = PgPool::connect_with(options).await?;
         for migration in [
             include_str!("../../../../migrations/20261105180000_t24_public_snapshots.sql"),
+            include_str!("../../../../migrations/20261129200000_integration_bl_community.sql")
+                .split("-- Delivered or queued submissions")
+                .next()
+                .ok_or("missing name evidence migration")?,
             include_str!(
                 "../../../../migrations/20261115120019_fix_a2-l8_projection_conflicts.sql"
             ),
@@ -460,6 +464,29 @@ fn pages_with(db: PgPool, visible: bool, killers: &'static [&'static str]) -> Ro
         },
     )
 }
+#[tokio::test]
+async fn death_filters_refuse_invalid_windows_and_render_controls_during_outage() -> TestResult {
+    let db = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://unused@localhost:1/unused")?;
+    let app = web::router_with_qualification(
+        db,
+        Arc::new(FailClosed),
+        Config {
+            enabled: true,
+            source_authority: AUTHORITY.into(),
+        },
+        false,
+    );
+    let response = get(app.clone(), "/en/deaths?start=2099-01-01&end=2099-01-01").await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = get(app, "/en/deaths").await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = text(response).await;
+    assert!(body.contains("name=\"start\""));
+    assert!(body.contains("Death records are currently unavailable."));
+    Ok(())
+}
+
 #[tokio::test]
 async fn postgres_public_pages_privacy_freshness_names_and_window() -> TestResult {
     let Some(d) = Database::open().await? else {
@@ -900,7 +927,13 @@ async fn postgres_killer_visibility_is_enforced_at_serving() -> TestResult {
         return Ok(());
     };
     seed(&d.db).await?;
-    for path in ["/en/deaths", "/pl/deaths", "/en/characters/Aldric/deaths"] {
+    let date = time::OffsetDateTime::from_unix_timestamp(now() as i64 - 10)?.date();
+    let dated_path = format!("/en/deaths?world=Example&start={date}&end={date}");
+    for path in [
+        dated_path.as_str(),
+        "/pl/deaths",
+        "/en/characters/Aldric/deaths",
+    ] {
         // Beren is currently visible, Mira is hidden: Mira's whole object is dropped.
         let r = get(pages_with(d.db.clone(), true, &[BEREN]), path).await;
         assert_eq!(r.status(), StatusCode::OK);
@@ -918,6 +951,12 @@ async fn postgres_killer_visibility_is_enforced_at_serving() -> TestResult {
         assert!(!body.contains("Beren"));
         assert!(!body.contains("Mira"));
     }
+    assert_eq!(
+        get(pages(d.db.clone(), true), "/en/deaths?world=Unknown")
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
     // A hidden victim hides its deaths, killers included.
     let r = get(pages_with(d.db.clone(), false, &[BEREN]), "/en/deaths").await;
     assert_eq!(r.status(), StatusCode::OK);
@@ -1020,4 +1059,225 @@ async fn postgres_name_only_rows_take_typed_identity_without_guessing() -> TestR
         Err(storage::Error::Conflict)
     ));
     d.close().await
+}
+
+#[tokio::test]
+async fn postgres_configured_g4_public_readers() -> TestResult {
+    const CASE: &str = "ATLAS_G4_SERVING_TEST_CASE";
+    let Ok(case) = std::env::var(CASE) else {
+        for case in ["qualified", "unqualified", "off", "production"] {
+            let mut child = std::process::Command::new(std::env::current_exe()?);
+            child
+                .args([
+                    "--exact",
+                    "deaths::tests::postgres_configured_g4_public_readers",
+                ])
+                .env(CASE, case)
+                .env("APP_ENV", "testing")
+                .env(
+                    "OTERYN_ENV",
+                    if case == "production" {
+                        "production"
+                    } else {
+                        "testing"
+                    },
+                )
+                .env("PORTAL_PUBLIC_PROJECTIONS_ENABLED", "true")
+                .env("PORTAL_PUBLIC_PROJECTIONS_AUTHORITY", AUTHORITY)
+                .env("PORTAL_PUBLIC_PROJECTIONS_SAN", "deaths-test")
+                .env("PORTAL_GUILDS_INGEST_ENABLED", "true")
+                .env("PORTAL_HOUSES_INGEST_ENABLED", "true")
+                .env("OTERYN_CHARACTER_PROFILES_ENABLED", "true")
+                .env("OTERYN_LCFA_ENABLED", "true")
+                .env("OTERYN_LCFA_SOURCE_AUTHORITY", "privacy-test")
+                .env_remove("PORTAL_STAGING_SAMPLE_DATA")
+                .env_remove("PORTAL_G4_PUBLIC_SERVING_QUALIFIED");
+            if case != "unqualified" {
+                child.env("PORTAL_G4_PUBLIC_SERVING_QUALIFIED", "true");
+            }
+            for flag in [
+                "PORTAL_DEATHS_ENABLED",
+                "PORTAL_GUILDS_ENABLED",
+                "PORTAL_HOUSES_SERVING_ENABLED",
+            ] {
+                child.env(flag, if case == "off" { "false" } else { "true" });
+            }
+            let output = child.output()?;
+            assert!(
+                output.status.success(),
+                "{case}: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
+        return Ok(());
+    };
+
+    let d = crate::audit06_test_db::Database::new().await?;
+    let routes = [
+        (
+            configured_router(d.db.clone()),
+            "/en/characters/Aldric/deaths",
+        ),
+        (
+            crate::guilds::configured_router(d.db.clone()),
+            "/en/guilds/Red%20Rose",
+        ),
+        (crate::houses::configured_router(d.db.clone()), "/en/houses"),
+    ];
+    if case == "off" || case == "production" {
+        for (app, path) in routes {
+            assert_eq!(
+                get(app, path).await.status(),
+                StatusCode::NOT_FOUND,
+                "{path}"
+            );
+        }
+        return d.close().await;
+    }
+
+    for (app, path) in &routes {
+        assert_eq!(
+            get(app.clone(), path).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{path}"
+        );
+    }
+    seed(&d.db).await?;
+    seed_g4_directory_fixtures(&d.db, &routes[1].0, &routes[2].0).await?;
+    let mut responses = Vec::new();
+    for (app, path) in &routes {
+        responses.push(get(app.clone(), path).await);
+    }
+    let expected = if case == "qualified" {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    assert_eq!(
+        responses.iter().map(Response::status).collect::<Vec<_>>(),
+        [expected; 3],
+        "deaths, guilds and houses respectively"
+    );
+    if case == "qualified" {
+        let mut bodies = Vec::new();
+        for response in responses {
+            bodies.push(text(response).await);
+        }
+        assert!(bodies[0].contains("Dragon"));
+        assert!(!bodies[0].contains("Beren") && !bodies[0].contains("Mira"));
+        assert!(bodies[1].contains("Aldric"));
+        assert!(bodies[2].contains("Example Shop"));
+        assert!(bodies[2].contains("Occupancy unavailable"));
+        assert!(!bodies[2].contains("Private Owner"));
+
+        sqlx::query("UPDATE character_profiles SET hidden=true")
+            .execute(&d.db)
+            .await?;
+        assert_eq!(
+            get(routes[0].0.clone(), routes[0].1).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        let guild = get(routes[1].0.clone(), routes[1].1).await;
+        assert_eq!(guild.status(), StatusCode::OK);
+        assert!(!text(guild).await.contains("Aldric"));
+
+        sqlx::raw_sql(
+            "UPDATE public_deaths_v2_watermark SET complete_through=1;
+             UPDATE public_houses_v2_watermark SET complete_through=1;
+             UPDATE public_snapshots SET watermark=1 WHERE family='guild' AND is_watermark;",
+        )
+        .execute(&d.db)
+        .await?;
+        for (app, path) in routes {
+            assert_eq!(
+                get(app, path).await.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{path}"
+            );
+        }
+    }
+    d.close().await
+}
+
+async fn seed_g4_directory_fixtures(db: &PgPool, guilds: &Router, houses: &Router) -> TestResult {
+    const GUILD: &str = include_str!(
+        "../../../../../docs/contracts/fixtures/public-game-families-v2/valid-guild.json"
+    );
+    const HOUSE: &str = include_str!(
+        "../../../../../docs/contracts/fixtures/public-game-families-v2/valid-house.json"
+    );
+    let observed = now().to_string();
+    let guild = GUILD.trim_end().replace("1790000000", &observed);
+    let house = HOUSE
+        .trim_end()
+        .replace("1790000000", &observed)
+        .replace("example-shop", "example_shop")
+        .replace(
+            r#""status":"VACANT""#,
+            r#""status":"OWNED","owner_kind":"CHARACTER","owner_name":"Private Owner","paid_until":"1799999999""#,
+        );
+    for (family, app, payload, watermarks) in [
+        (
+            "guild",
+            guilds,
+            guild,
+            crate::guilds::configured_watermark_router(db.clone()),
+        ),
+        (
+            "house",
+            houses,
+            house,
+            crate::houses::configured_watermark_router(db.clone()),
+        ),
+    ] {
+        assert_eq!(
+            post(app.clone(), family, payload.into_bytes(), "deaths-test")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let mark = format!(
+            r#"{{"contract_version":2,"operation":"PublishPublicProjectionWatermarkV2","source_authority":"{AUTHORITY}","family":"{family}","projection_epoch":"1","complete_through":"{observed}","observed_at":"{observed}"}}"#
+        );
+        assert_eq!(
+            post(watermarks, "watermark", mark.into_bytes(), "deaths-test")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+
+    let owner: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('g4@example.invalid','test','active','en',now()) RETURNING id",
+    )
+    .fetch_one(db)
+    .await?;
+    sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,'privacy-test','1','1',$2,$3)")
+        .bind(owner)
+        .bind(observed.parse::<i64>()?)
+        .bind(vec![0u8; 32])
+        .execute(db)
+        .await?;
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority='privacy-test',complete_through=$1,observed_at=$1 WHERE id=1")
+        .bind(observed.parse::<i64>()?)
+        .execute(db)
+        .await?;
+    sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2::uuid,$3::uuid,'Aldric','AVAILABLE')")
+        .bind(owner)
+        .bind(SUBJECT)
+        .bind(WORLD)
+        .execute(db)
+        .await?;
+    sqlx::query("INSERT INTO character_profiles(account_id,character_id,hidden,show_guild,show_deaths) VALUES($1,$2::uuid,false,true,true)")
+        .bind(owner)
+        .bind(SUBJECT)
+        .execute(db)
+        .await?;
+    sqlx::query("UPDATE public_snapshots SET payload=jsonb_set(jsonb_set(payload,'{profile,0,guild_visible}','true'),'{profile,0,guild}',$2) WHERE family='character_profile' AND subject=$1")
+        .bind(SUBJECT)
+        .bind(serde_json::json!([{ "guild_id": "01934f10-7c06-7001-805b-3b1122334401", "rank_level": 1 }]))
+        .execute(db)
+        .await?;
+    Ok(())
 }

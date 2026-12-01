@@ -2,15 +2,64 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use sqlx::{PgPool, Row, types::Json};
 use time::OffsetDateTime;
+use tough::schema::Target;
 use uuid::Uuid;
 
 use crate::{
-    AccountState, Channel, Error, FeatureFlags, PublishAccess, RollbackAuthorization,
+    AccountState, Artifact, Channel, Error, FeatureFlags, PublishAccess, RollbackAuthorization,
     UpdaterPolicy, Upload, Versions, domain::safe_path, verification,
 };
 
 type Metadata = BTreeMap<String, Vec<u8>>;
 type Artifacts = BTreeMap<String, serde_json::Value>;
+
+pub(crate) struct Release {
+    pub id: String,
+    pub version: String,
+    pub packages: Vec<Package>,
+}
+
+pub(crate) struct Package {
+    pub platform: String,
+    pub architecture: String,
+    pub length: u64,
+    pub sha256: String,
+    pub url: String,
+}
+
+impl Package {
+    pub fn platform_name(&self) -> &str {
+        match self.platform.as_str() {
+            "windows" => "Windows",
+            "macos" => "macOS",
+            "linux" => "Linux",
+            other => other,
+        }
+    }
+
+    fn from_target(channel: Channel, artifact: Artifact, target: Target) -> Result<Self, Error> {
+        let (directory, filename) = artifact
+            .target_path
+            .rsplit_once('/')
+            .ok_or(Error::Verification)?;
+        let hash: &[u8] = target.hashes.sha256.as_ref();
+        if hash.len() != 32 || target.length == 0 {
+            return Err(Error::Verification);
+        }
+        let sha256 = hex::encode(hash);
+        let url = format!(
+            "https://downloads.oteryn.com/updates/{}/targets/{directory}/{sha256}.{filename}",
+            channel.as_str(),
+        );
+        Ok(Self {
+            platform: artifact.platform,
+            architecture: artifact.architecture,
+            length: target.length,
+            sha256,
+            url,
+        })
+    }
+}
 
 /// Public roots are deployment configuration, never accepted from the upload as trust anchors.
 #[derive(Debug, Clone)]
@@ -31,6 +80,12 @@ impl Downloads {
             flags,
             trusted_roots: Arc::new(trusted_roots),
         }
+    }
+
+    pub(crate) fn publication_ready(&self, channel: &str) -> bool {
+        self.flags.downloads
+            && Channel::parse(channel)
+                .is_ok_and(|channel| self.trusted_roots.contains_key(&channel))
     }
 
     fn enabled(&self) -> Result<(), Error> {
@@ -127,7 +182,11 @@ impl Downloads {
             let old = history_row(&row)?;
             check_identity(&old, &verified, &mut known, &mut highest_sequence)?;
         }
-        if !known && verified.policy.current_release_sequence <= highest_sequence {
+        let sequence = verified.policy.current_release_sequence;
+        if (!known && sequence <= highest_sequence)
+            || (verified.policy.rollback_authorization == RollbackAuthorization::Explicit
+                && sequence >= highest_sequence)
+        {
             return Err(Error::Conflict);
         }
         if !access.authorize_in(&mut tx, actor, channel).await {
@@ -142,8 +201,19 @@ impl Downloads {
             .bind(Json(&verified.versions)).bind(Json(&verified.artifacts))
             .bind(verified.expires_at).bind(actor).bind(previous)
             .execute(&mut *tx).await?;
-        sqlx::query("UPDATE client_channels SET active_publication_id = $1, updated_at = now() WHERE id = $2")
-            .bind(id).bind(channel_id).execute(&mut *tx).await?;
+        // Transaction time is fixed before the history and authorization checks.
+        let switched = sqlx::query(
+            "UPDATE client_channels SET active_publication_id = $1, updated_at = now()
+             WHERE id = $2 AND $3 > clock_timestamp()",
+        )
+        .bind(id)
+        .bind(channel_id)
+        .bind(verified.expires_at)
+        .execute(&mut *tx)
+        .await?;
+        if switched.rows_affected() == 0 {
+            return Err(Error::Verification);
+        }
         tx.commit().await?;
         Ok(id)
     }
@@ -196,6 +266,38 @@ impl Downloads {
         };
         bytes.ok_or(Error::NotFound)
     }
+
+    pub(crate) async fn active_release(&self, channel: Channel) -> Result<Release, Error> {
+        self.enabled()?;
+        let (policy, Json(mut targets)): (Vec<u8>, Json<BTreeMap<String, Target>>) =
+            sqlx::query_as(
+                "SELECT r.policy, r.artifacts FROM client_channels c
+                 JOIN client_releases r ON r.channel_id = c.id AND r.id = c.active_publication_id
+                 WHERE c.name = $1 AND r.expires_at > now()",
+            )
+            .bind(channel.as_str())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(Error::NotFound)?;
+        let policy: UpdaterPolicy =
+            serde_json::from_slice(&policy).map_err(|_| Error::Verification)?;
+        policy.validate(channel).map_err(|_| Error::Verification)?;
+        let packages = policy
+            .artifacts
+            .into_iter()
+            .map(|artifact| {
+                let target = targets
+                    .remove(&artifact.target_path)
+                    .ok_or(Error::Verification)?;
+                Package::from_target(channel, artifact, target)
+            })
+            .collect::<Result<_, Error>>()?;
+        Ok(Release {
+            id: policy.current_release_id,
+            version: policy.current_version_display,
+            packages,
+        })
+    }
 }
 
 struct History {
@@ -227,7 +329,7 @@ fn check_head(head: Option<&History>, new: &verification::Verified) -> Result<()
             || v.delegated <= p.delegated
             || v.snapshot <= p.snapshot
             || v.timestamp <= p.timestamp
-            || rollback != (policy.rollback_authorization == RollbackAuthorization::Explicit)
+            || (rollback && policy.rollback_authorization != RollbackAuthorization::Explicit)
             || policy.minimum_supported_release_sequence
                 < old.policy.minimum_supported_release_sequence
             || !old
@@ -272,8 +374,17 @@ fn check_identity(
         *known = true;
         if policy.current_release_sequence != old.policy.current_release_sequence
             || policy.current_version_display != old.policy.current_version_display
-            || policy.artifacts != old.policy.artifacts
-            || new.artifacts != old.artifacts
+            || !old
+                .policy
+                .artifacts
+                .iter()
+                .filter(|old| !policy.revoked_artifact_targets.contains(&old.target_path))
+                .eq(&policy.artifacts)
+            || !old
+                .artifacts
+                .iter()
+                .filter(|(path, _)| !policy.revoked_artifact_targets.contains(path))
+                .eq(&new.artifacts)
         {
             return Err(Error::Conflict);
         }
