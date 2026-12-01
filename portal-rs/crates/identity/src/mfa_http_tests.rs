@@ -1251,12 +1251,24 @@ const NATIVE_MFA_CALLBACK: &str = "http://127.0.0.1:43210/callback";
 #[test]
 fn postgres_first_use_native_mfa_keeps_both_oauth_attempts()
 -> Result<(), Box<dyn std::error::Error>> {
-    for enabled in [true, false] {
+    run_first_use_native_mfa_cases(["on", "off"])
+}
+
+#[test]
+fn postgres_native_mfa_retry_with_password_only_account() -> Result<(), Box<dyn std::error::Error>>
+{
+    run_first_use_native_mfa_cases(["retry-off", "retry-on"])
+}
+
+fn run_first_use_native_mfa_cases(modes: [&str; 2]) -> Result<(), Box<dyn std::error::Error>> {
+    for mode in modes {
+        let enabled = matches!(mode, "on" | "retry-on");
         let output = std::process::Command::new(std::env::current_exe()?)
             .args(["--exact", "mfa_http::tests::first_use_native_mfa_child", "--nocapture"])
-            .env(NATIVE_MFA_TEST, if enabled { "on" } else { "off" })
+            .env(NATIVE_MFA_TEST, mode)
             .env("OTERYN_ACCOUNT_LOGIN", "true")
             .env("OTERYN_ACCOUNT_MFA", "true")
+            .env("OTERYN_ACCOUNT_SESSIONS", if mode.starts_with("retry-") { "true" } else { "false" })
             .env("OTERYN_MFA_KEY", "07".repeat(32))
             .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test")
             .env("PORTAL_OAUTH_CONFIG", serde_json::json!({
@@ -1267,7 +1279,7 @@ fn postgres_first_use_native_mfa_keeps_both_oauth_attempts()
             .output()?;
         assert!(
             output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "{}\n{}",
+            "{mode}\n{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
@@ -1283,36 +1295,47 @@ async fn first_use_native_mfa_child() -> Result<(), Box<dyn std::error::Error>> 
     let db = database::Database::open()
         .await?
         .ok_or("PostgreSQL required")?;
-    let result = first_use_native_mfa_flow(&db.pool, mode == "on").await;
+    let result = first_use_native_mfa_flow(
+        &db.pool,
+        matches!(mode.as_str(), "on" | "retry-on"),
+        mode.starts_with("retry-"),
+    )
+    .await;
     db.close().await?;
     result
 }
 
 async fn first_use_native_mfa_app(pool: &PgPool) -> Result<Router, sqlx::Error> {
-    configured(
-        oteryn_web::router(oteryn_web::AppState { db: pool.clone() }, "static"),
-        pool.clone(),
-    )
-    .await
+    let app = oteryn_web::router(oteryn_web::AppState { db: pool.clone() }, "static");
+    let app = crate::sessions_http::configured(app, pool.clone());
+    configured(app, pool.clone()).await
+}
+
+async fn send_native_mfa_request(
+    app: &Router,
+    path: &str,
+    lang: &str,
+    cookies: &str,
+    form: Option<&str>,
+) -> Result<Response, Box<dyn std::error::Error>> {
+    let request = Request::builder()
+        .method(if form.is_some() { "POST" } else { "GET" })
+        .uri(path)
+        .header(header::ACCEPT_LANGUAGE, lang)
+        .header(header::COOKIE, cookies)
+        .header(header::ORIGIN, "https://portal.example.test")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .extension(ConnectInfo(SocketAddr::from(([192, 0, 2, 44], 1234))))
+        .body(axum::body::Body::from(form.unwrap_or_default().to_owned()))?;
+    Ok(app.clone().oneshot(request).await?)
 }
 
 async fn first_use_native_mfa_flow(
     pool: &PgPool,
     enabled: bool,
+    password_retry: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let send = |app: &Router, path: &str, lang: &str, cookies: &str, form: Option<&str>| {
-        let request = Request::builder()
-            .method(if form.is_some() { "POST" } else { "GET" })
-            .uri(path)
-            .header(header::ACCEPT_LANGUAGE, lang)
-            .header(header::COOKIE, cookies)
-            .header(header::ORIGIN, "https://portal.example.test")
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .extension(ConnectInfo(SocketAddr::from(([192, 0, 2, 44], 1234))))
-            .body(axum::body::Body::from(form.unwrap_or_default().to_owned()));
-        let app = app.clone();
-        async move { Ok::<_, Box<dyn std::error::Error>>(app.oneshot(request?).await?) }
-    };
+    let send = send_native_mfa_request;
     let targets = ["english-native-state", "polish-native-state"].map(|state| {
         serde_urlencoded::to_string([
             ("response_type", "code"),
@@ -1348,6 +1371,9 @@ async fn first_use_native_mfa_flow(
             let html = native_mfa_html(page).await?;
             assert!(html.contains(&format!("action=\"{path}\"")));
             assert!(!html.contains("native_login="));
+        }
+        if password_retry {
+            return native_mfa_password_retry_flow(pool, None).await;
         }
         return Ok(());
     }
@@ -1417,6 +1443,23 @@ async fn first_use_native_mfa_flow(
         assert_ne!(&cookie, original_cookie);
         pending_cookies.push(cookie);
         challenges.push(challenge.to_owned());
+    }
+
+    if password_retry {
+        drop(app);
+        let pending = [
+            (
+                challenges[0].as_str(),
+                pending_cookies[0].as_str(),
+                targets[0].as_str(),
+            ),
+            (
+                challenges[1].as_str(),
+                pending_cookies[1].as_str(),
+                targets[1].as_str(),
+            ),
+        ];
+        return native_mfa_password_retry_flow(pool, Some(pending)).await;
     }
 
     // Rebuild the router after password submission. All challenge state comes from PostgreSQL.
@@ -1513,6 +1556,149 @@ async fn first_use_native_mfa_flow(
         .await?,
         2
     );
+    Ok(())
+}
+
+async fn native_mfa_password_retry_flow(
+    pool: &PgPool,
+    pending: Option<[(&str, &str, &str); 2]>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let account: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('password-only@example.test',$1,'active','en',now()) RETURNING id",
+    )
+    .bind(oteryn_identity::password::hash("test password")?)
+    .fetch_one(pool)
+    .await?;
+    let send = send_native_mfa_request;
+    let digest = |cookie: &str| {
+        cookie
+            .split_once('=')
+            .map(|(_, token)| oteryn_identity::mfa::digest(token))
+    };
+    let session_row = |hash: Vec<u8>| async move {
+        sqlx::query_as::<_, (uuid::Uuid, Option<uuid::Uuid>, bool)>(
+            "SELECT session_id, account_id, data ? 'native_mfa_attempt'
+             FROM web_sessions WHERE id_hash=$1",
+        )
+        .bind(hash)
+        .fetch_one(pool)
+        .await
+    };
+    // Read the pending rows using a fresh router, with no request-local state from MFA start.
+    let app = first_use_native_mfa_app(pool).await?;
+    for (index, lang) in ["en", "pl"].into_iter().enumerate() {
+        let (challenge, cookie, target) = pending.map_or(("", "", ""), |attempts| attempts[index]);
+        let login = if pending.is_some() {
+            challenge.replacen("/mfa/challenge", "/login", 1)
+        } else {
+            format!("/{lang}/login")
+        };
+        let page = send(&app, &login, lang, cookie, None).await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let ordinary_cookie;
+        let cookie = if pending.is_none() {
+            ordinary_cookie = native_mfa_cookie(&page)?;
+            &ordinary_cookie
+        } else {
+            cookie
+        };
+        let html = native_mfa_html(page).await?;
+        assert!(html.contains(&format!("action=\"{login}\"")));
+        if pending.is_none() {
+            assert!(!html.contains("native_login="));
+            assert!(!html.contains("/oauth/authorize"));
+        }
+        let csrf = native_mfa_csrf(&html)?;
+        let fields = "email=password-only%40example.test&password=test+password";
+        let forged = format!("_csrf=wrong&{fields}");
+        assert_eq!(
+            send(&app, &login, lang, cookie, Some(&forged))
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let wrong =
+            format!("_csrf={csrf}&email=password-only%40example.test&password=wrong+password");
+        let refused = send(&app, &login, lang, cookie, Some(&wrong)).await?;
+        assert_eq!(refused.status(), StatusCode::FOUND);
+        assert_eq!(refused.headers()[header::LOCATION], login.as_str());
+        assert!(!refused.headers().contains_key(header::SET_COOKIE));
+        let old_hash = digest(cookie).ok_or("missing login cookie")?;
+        let (session_id, owner, marked) = session_row(old_hash.clone()).await?;
+        assert_eq!((owner, marked), (None, pending.is_some()));
+
+        let form = format!("_csrf={csrf}&{fields}");
+        let complete = send(&app, &login, lang, cookie, Some(&form)).await?;
+        assert_eq!(complete.status(), StatusCode::FOUND);
+        let location = complete.headers()[header::LOCATION].to_str()?;
+        let main = native_mfa_cookie(&complete)?;
+        assert_eq!(
+            main.split_once('=').map(|(name, _)| name),
+            Some(session::COOKIE_NAME)
+        );
+        let main_hash = digest(&main).ok_or("missing main cookie")?;
+        assert_ne!(old_hash, main_hash);
+
+        let reader = first_use_native_mfa_app(pool).await?;
+        if pending.is_some() {
+            assert_eq!(location, target);
+            let consent = send(&reader, location, lang, &main, None).await?;
+            assert_eq!(
+                consent.status(),
+                StatusCode::OK,
+                "{lang} OAuth returned {:?}",
+                consent.headers().get(header::LOCATION)
+            );
+            let html = native_mfa_html(consent).await?;
+            assert!(html.contains(&format!("lang=\"{lang}\"")));
+            let query = target.split_once('?').ok_or("authorize query")?.1;
+            let approval = format!("{query}&_csrf={}&decision=approve", native_mfa_csrf(&html)?);
+            let approved = send(&reader, "/oauth/authorize", lang, &main, Some(&approval)).await?;
+            assert_eq!(approved.status(), StatusCode::FOUND);
+            let callback = approved.headers()[header::LOCATION].to_str()?;
+            assert!(callback.starts_with(&format!("{NATIVE_MFA_CALLBACK}?code=")));
+            assert!(callback.ends_with(if lang == "en" {
+                "&state=english-native-state"
+            } else {
+                "&state=polish-native-state"
+            }));
+            let replay = send(&reader, challenge, lang, &format!("{cookie}; {main}"), None).await?;
+            assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+        } else {
+            assert_eq!(location, format!("/{lang}/"));
+        }
+        let list = send(
+            &reader,
+            &format!("/{lang}/account/sessions"),
+            lang,
+            &main,
+            None,
+        )
+        .await?;
+        assert_eq!(list.status(), StatusCode::OK);
+        assert!(
+            native_mfa_html(list)
+                .await?
+                .contains(&format!("/{lang}/account/sessions/{session_id}"))
+        );
+        assert_eq!(
+            session_row(main_hash).await?,
+            (session_id, Some(account), false)
+        );
+        assert_eq!(
+            send(&reader, &login, lang, cookie, Some(&form))
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let codes: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM oauth_authorization_codes WHERE account_id=$1")
+            .bind(account)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(codes, if pending.is_some() { 2 } else { 0 });
     Ok(())
 }
 

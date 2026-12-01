@@ -755,8 +755,24 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
     let id = random_token()?;
     let csrf = random_token()?;
     let result = if let PrivilegeChange::AuthorizedLogin(_, generation) = change {
-        sqlx::query("UPDATE web_sessions SET id_hash=$2,csrf_token=$3,account_id=$4,sudo_until=$5,authorization_generation=$6,updated_at=clock_timestamp(),ip=$7::text::inet,user_agent_summary=$8 WHERE id_hash=$1 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()")
-            .bind(hash(&previous_id)).bind(hash(&id)).bind(&csrf).bind(account).bind(sudo).bind(generation).bind(session.ip.map(|ip| ip.to_string())).bind(&session.agent).execute(&mut *tx).await?
+        // A selected MFA retry can promote its anonymous row to a main session.
+        sqlx::query(
+            "UPDATE web_sessions SET id_hash=$2,csrf_token=$3,account_id=$4,sudo_until=$5,
+                 authorization_generation=$6,data=data-'native_mfa_attempt',
+                 updated_at=clock_timestamp(),ip=$7::text::inet,user_agent_summary=$8
+             WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
+               AND absolute_expires_at>clock_timestamp()",
+        )
+        .bind(hash(&previous_id))
+        .bind(hash(&id))
+        .bind(&csrf)
+        .bind(account)
+        .bind(sudo)
+        .bind(generation)
+        .bind(session.ip.map(|ip| ip.to_string()))
+        .bind(&session.agent)
+        .execute(&mut *tx)
+        .await?
     } else {
         sqlx::query("UPDATE web_sessions SET id_hash=$2, csrf_token=$3, account_id=$4, sudo_until=$5, updated_at=now() WHERE id_hash=$1 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()")
         .bind(hash(&previous_id)).bind(hash(&id)).bind(&csrf).bind(account).bind(sudo).execute(&mut *tx).await?
