@@ -623,11 +623,49 @@ async fn postgres_weekly_note_browser_round_trip() -> TestResult {
     let saved = std::str::from_utf8(&saved)?;
     assert!(saved.contains("private &lt;note&gt;") || saved.contains("private &#60;note&#62;"));
     assert!(!saved.contains("private <note>"));
+    let older = format!("?week={START}");
+    let english = format!("{path}{older}");
+    let polish = format!("/pl/account/journal/reports/weekly-note{older}");
+    let with_chrome = app.clone().layer(axum::middleware::from_fn_with_state(
+        oteryn_web::chrome::Shell {
+            registry: oteryn_ui::Registry::default(),
+            sessions: oteryn_web::session::SessionLayer::new(db.pool.clone()),
+        },
+        oteryn_web::chrome::middleware,
+    ));
+    for (from, to, other) in [(&english, &polish, "pl"), (&polish, &english, "en")] {
+        let response = with_chrome
+            .clone()
+            .oneshot(request("GET", from, "a").body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 100_000).await?;
+        let html = std::str::from_utf8(&body)?;
+        assert!(html.contains(&format!(r#"href="{to}" lang="{other}" hreflang="{other}""#)));
+        assert!(html.contains(&format!(r#"action="{older}""#)));
+    }
+    let anonymous = app
+        .clone()
+        .oneshot(Request::get(&english).body(Body::empty())?)
+        .await?;
+    assert_eq!(anonymous.status(), StatusCode::FORBIDDEN);
+    assert!(
+        anonymous
+            .extensions()
+            .get::<oteryn_web::chrome::AlternateUrl>()
+            .is_none()
+    );
     let invalid_week = app
         .clone()
         .oneshot(request("GET", &format!("{path}?week=1"), "a").body(Body::empty())?)
         .await?;
     assert_eq!(invalid_week.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        invalid_week
+            .extensions()
+            .get::<oteryn_web::chrome::AlternateUrl>()
+            .is_none()
+    );
     let export = format!("{path}/export");
     let response = app
         .clone()

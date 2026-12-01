@@ -165,6 +165,9 @@ async fn landing(
     if query.is_some_and(|value| !value.is_empty()) {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    if !state.enabled {
+        return landing_view(&lang, LandingContent::Unavailable);
+    }
     let Some(account) = session.account_id().await else {
         let view = if chrome.is_some_and(|Extension(chrome)| chrome.login_mounted) {
             LandingContent::SignIn
@@ -173,9 +176,6 @@ async fn landing(
         };
         return landing_view(&lang, view);
     };
-    if !state.enabled {
-        return landing_view(&lang, LandingContent::Unavailable);
-    }
     let Ok(tx) = state.pool.begin().await else {
         return landing_view(&lang, LandingContent::Unavailable);
     };

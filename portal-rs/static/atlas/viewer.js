@@ -122,10 +122,11 @@ function announce(node, value) {
 // Uses the shared viewer coordinate frame and its keyboard navigation.
 async function atlasSpawns(publication, redraw, install) {
   const lang = document.documentElement.lang;
-  let text;
+  let text, wikiCreatures;
   try {
     const response = await fetch(`/atlas/spawns-text/${lang}`, {cache:'no-store'});
     if (!response.ok) return;
+    wikiCreatures = response.headers.get('x-atlas-wiki-creatures') === 'true';
     text = await response.json();
   } catch { return; }
   const element = (tag, content) => {
@@ -249,12 +250,13 @@ async function atlasSpawns(publication, redraw, install) {
       item.append(link(cell,`${text.monsters}: ${group.length}; ${text.sites}: ${new Set(group.map(p=>p.spawn)).size} (${cell.x}, ${cell.y}, ${cell.floor})`));
       const details=element('details'), summary=element('summary',text.spawns); details.append(summary);
       for(const point of group) {
-        const row=element('p'), wiki=element('a',point.creature);
-        wiki.href=`/${lang}/wiki/creatures/${encodeURIComponent(point.creature)}`;
+        const row=element('p');
+        const creature = wikiCreatures ? element('a', point.creature) : document.createTextNode(point.creature);
+        if (wikiCreatures) creature.href = `/${lang}/wiki/creatures/${encodeURIComponent(point.creature)}`;
         const respawn = point.respawn_ms == null
           ? text['no-ordinary-respawn']
           : `${text.respawn}: ${point.respawn_ms / 1000}`;
-        row.append(wiki,document.createTextNode(`; ${respawn}; `),link(point.cell,`${point.cell.x}, ${point.cell.y}, ${point.cell.floor}`));
+        row.append(creature,document.createTextNode(`; ${respawn}; `),link(point.cell,`${point.cell.x}, ${point.cell.y}, ${point.cell.floor}`));
         details.append(row);
       }
       item.append(details); list.append(item);

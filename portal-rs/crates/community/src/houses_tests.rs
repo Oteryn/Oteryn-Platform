@@ -503,14 +503,29 @@ async fn audit06_house_replay_observation_and_bounded_detail() -> TestResult {
     );
     // Invalid unrelated bodies expose any accidental full-catalogue processing.
     sqlx::query("INSERT INTO public_houses_v2(subject,source_authority,epoch,revision,observed,payload) SELECT 'unrelated:'||i,'oteryn:game:primary',1,1,$1,jsonb_build_object('world_id','other','house_key',i::text,'house',jsonb_build_array(jsonb_build_object('status','OWNED'))) FROM generate_series(1,10000) i").bind(i64::try_from(now())?).execute(&d.db).await?;
-    assert_eq!(
-        get(
-            a.clone(),
-            &format!("/en/houses/oteryn:content.house.example_shop?world={WORLD}")
-        )
-        .await
-        .status(),
-        StatusCode::OK
+    let with_chrome = a.clone().layer(axum::middleware::from_fn_with_state(
+        oteryn_web::chrome::Shell {
+            registry: oteryn_ui::Registry::default(),
+            sessions: oteryn_web::session::SessionLayer::new(d.db.clone()),
+        },
+        oteryn_web::chrome::middleware,
+    ));
+    let detail = format!("/houses/oteryn:content.house.example_shop?world={WORLD}");
+    for (lang, other) in [("en", "pl"), ("pl", "en")] {
+        let response = get(with_chrome.clone(), &format!("/{lang}{detail}")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = to_bytes(response.into_body(), 100_000).await?;
+        assert!(std::str::from_utf8(&html)?.contains(&format!(
+            r#"href="/{other}{detail}" lang="{other}" hreflang="{other}""#
+        )));
+    }
+    let response = get(a.clone(), "/en/houses/oteryn:content.house.example_shop").await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        response
+            .extensions()
+            .get::<oteryn_web::chrome::AlternateUrl>()
+            .is_none()
     );
     assert_eq!(
         get(a, "/en/houses").await.status(),

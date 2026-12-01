@@ -24,6 +24,26 @@ async fn flags_deny_and_locales_are_complete() -> TestResult {
         assert!(text.values().all(|value| !value.is_empty()));
     }
     assert!(texts(Path("unknown".into())).await.is_err());
+    for wiki_entities in [false, true] {
+        let app = router_with_directory(
+            pool.clone(),
+            true,
+            true,
+            configured_directory(),
+            wiki_entities,
+        );
+        for lang in ["en", "pl"] {
+            let response = app
+                .clone()
+                .oneshot(Request::get(format!("/atlas/spawns-text/{lang}")).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers()["x-atlas-wiki-creatures"],
+                wiki_entities.to_string()
+            );
+        }
+    }
     assert!(valid_text("Home", 1, 80));
     for text in ["", " ", "bad\nlabel", " trailing "] {
         assert!(!valid_text(text, 1, 80));
@@ -92,7 +112,7 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
     oteryn_db::migrate(&pool).await?;
     let directory = tempfile::tempdir()?;
     let version = publish_test_map(&pool, directory.path()).await?;
-    let app = router_with_directory(pool.clone(), true, true, directory.path().into());
+    let app = router_with_directory(pool.clone(), true, true, directory.path().into(), false);
     let first = Uuid::now_v7();
     let second = Uuid::now_v7();
     let token = "a".repeat(64);
@@ -703,7 +723,7 @@ async fn postgres_held_account_lock_sheds_marker_and_report_within_mutation_budg
     oteryn_db::migrate(&pool).await?;
     let directory = tempfile::tempdir()?;
     let version = publish_test_map(&pool, directory.path()).await?;
-    let app = router_with_directory(pool.clone(), true, true, directory.path().into());
+    let app = router_with_directory(pool.clone(), true, true, directory.path().into(), false);
     let account = Uuid::now_v7();
     let token = "a".repeat(64);
     let csrf = "c".repeat(64);
