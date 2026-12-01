@@ -2,6 +2,22 @@
 use super::{Error, Preferences, Service};
 use sqlx::PgPool;
 use uuid::Uuid;
+
+fn preferences_enabled() -> bool {
+    std::env::var("OTERYN_CHARACTER_PROFILES_ENABLED").as_deref() == Ok("true")
+}
+
+/// Whether public profile entry points can be offered with this configuration.
+/// Requests must still prove current ownership, privacy and feed freshness.
+pub fn public_profiles_enabled() -> bool {
+    std::env::var("PORTAL_PUBLIC_PROFILES_ENABLED").as_deref() == Ok("true")
+        && Service::check_configuration(
+            &crate::overview::configured_projection(),
+            preferences_enabled(),
+        )
+        .is_ok()
+}
+
 #[derive(Clone, Debug)]
 pub struct Authority {
     pub service: Service,
@@ -12,7 +28,7 @@ impl Authority {
             service: Service::new(
                 pool,
                 crate::overview::configured_projection(),
-                std::env::var("OTERYN_CHARACTER_PROFILES_ENABLED").as_deref() == Ok("true"),
+                preferences_enabled(),
             ),
         }
     }

@@ -73,13 +73,14 @@ impl Service {
         Ok(tx)
     }
     async fn begin(&self) -> Result<Transaction<'_, Postgres>, Error> {
-        if !self.enabled {
+        Self::check_configuration(&self.settings, self.enabled)?;
+        Ok(self.pool.begin().await?)
+    }
+    fn check_configuration(s: &Settings, enabled: bool) -> Result<(), Error> {
+        if !enabled {
             return Err(Error::NotFound);
         }
-        let s = &self.settings;
-        // Preserve LCFA's environment and configuration restrictions. The locked
-        // read below must share the preference transaction, rather than opening
-        // a second projection transaction that can deadlock behind a publisher.
+        // Profile reads and writes use the more restrictive environment policy.
         if !s.enabled
             || !matches!(
                 s.environment,
@@ -97,7 +98,7 @@ impl Service {
         {
             return Err(Error::Unavailable);
         }
-        Ok(self.pool.begin().await?)
+        Ok(())
     }
     /// Account rows are locked before the feed: termination finalization locks
     /// the account and then the feed, so the reverse order deadlocks with it.

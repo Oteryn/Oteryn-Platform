@@ -78,18 +78,33 @@ fn postgres_overview_respects_shop_and_profile_flags() -> Result<(), Box<dyn std
     if std::env::var_os("PORTAL_TEST_DATABASE_URL").is_none() {
         return Ok(());
     }
-    for enabled in ["false", "true"] {
+    for (shop, public, preferences, lcfa) in [
+        ("false", "false", "true", "true"),
+        ("true", "true", "true", "true"),
+        ("true", "true", "false", "true"),
+        ("true", "true", "true", "false"),
+    ] {
         let run = std::process::Command::new(std::env::current_exe()?)
             .args([
                 "--exact",
                 "overview::tests::postgres_overview_success_and_denial",
             ])
-            .env("OTERYN_SHOP_ENABLED", enabled)
-            .env("PORTAL_PUBLIC_PROFILES_ENABLED", enabled)
+            .env("OTERYN_SHOP_ENABLED", shop)
+            .env("PORTAL_PUBLIC_PROFILES_ENABLED", public)
+            .env("OTERYN_CHARACTER_PROFILES_ENABLED", preferences)
+            .env("OTERYN_LCFA_ENABLED", lcfa)
+            .env("OTERYN_ENV", "testing")
+            .env(
+                "OTERYN_LCFA_SOURCE_AUTHORITY",
+                "oteryn:character-authority:primary",
+            )
             .output()?;
         assert!(
             run.status.success() && String::from_utf8_lossy(&run.stdout).contains("1 passed;"),
-            "overview test failed with shop and profile links enabled={enabled}"
+            "overview test failed with shop={shop}, public profiles={public}, \
+             preferences={preferences}, LCFA={lcfa}\n{}{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr),
         );
     }
     Ok(())
@@ -239,9 +254,35 @@ async fn postgres_overview_success_and_denial() -> Result<(), Box<dyn std::error
             .to_vec(),
     )?;
     assert!(html.contains("Aldric"));
+    let expected_profile_link = std::env::var("PORTAL_PUBLIC_PROFILES_ENABLED").as_deref()
+        == Ok("true")
+        && std::env::var("OTERYN_CHARACTER_PROFILES_ENABLED").as_deref() == Ok("true")
+        && std::env::var("OTERYN_LCFA_ENABLED").as_deref() == Ok("true")
+        && matches!(
+            std::env::var("OTERYN_ENV").as_deref(),
+            Ok("testing" | "preprod")
+        )
+        && std::env::var("OTERYN_LCFA_SOURCE_AUTHORITY").is_ok_and(|source| {
+            (1..=128).contains(&source.len())
+                && source
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
+        });
     assert_eq!(
-        html.contains("/en/characters/Aldric"),
-        std::env::var("PORTAL_PUBLIC_PROFILES_ENABLED").as_deref() == Ok("true")
+        html.contains("href=\"/en/characters/Aldric\""),
+        expected_profile_link
+    );
+    let polish = show(&pool, Some(id), "pl", true, settings.clone()).await;
+    assert_eq!(polish.status(), StatusCode::OK);
+    let polish = String::from_utf8(
+        axum::body::to_bytes(polish.into_body(), 65536)
+            .await?
+            .to_vec(),
+    )?;
+    assert!(polish.contains("Aldric"));
+    assert_eq!(
+        polish.contains("href=\"/pl/characters/Aldric\""),
+        expected_profile_link
     );
     assert!(html.contains("Current game connection"));
     assert!(html.contains("data-roster-verified"));

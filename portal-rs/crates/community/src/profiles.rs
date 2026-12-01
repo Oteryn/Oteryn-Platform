@@ -66,9 +66,7 @@ impl std::fmt::Debug for Directory {
     }
 }
 
-pub fn enabled() -> bool {
-    std::env::var("PORTAL_PUBLIC_PROFILES_ENABLED").as_deref() == Ok("true")
-}
+pub use oteryn_characters::profile::authority::public_profiles_enabled as enabled;
 
 impl Directory {
     pub fn configured(db: PgPool) -> Self {

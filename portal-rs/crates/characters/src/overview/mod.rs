@@ -327,7 +327,7 @@ async fn load(
     let mut characters = Vec::new();
     let services_mounted = crate::services::browser_enabled();
     let services = crate::services::Services::new(pool.clone(), crate::services::configured());
-    let public_profiles = enabled("PORTAL_PUBLIC_PROFILES_ENABLED");
+    let public_profiles = crate::profile::authority::public_profiles_enabled();
     let items_source = std::env::var("PORTAL_PLAYERDATA_G10_SOURCE_AUTHORITY")
         .is_ok_and(|source| !source.is_empty());
     let items = items_source && enabled("PLAYERDATA_G10_ITEMS_ENABLED");

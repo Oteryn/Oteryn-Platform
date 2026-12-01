@@ -8,13 +8,253 @@ use oteryn_characters::{
     lcfa::Settings,
     profile::{Preferences, Service, authority::Authority as ProfileAuthority},
 };
-use oteryn_community::{ingest, online, privacy::Authority};
+use oteryn_community::{ingest, navigation, online, privacy::Authority, profiles};
 use oteryn_internal_api::guard::{Binding, Identity, IdentityMap, VerifiedClient};
 use sqlx::PgPool;
 use std::sync::Arc;
 use tower::ServiceExt;
 use uuid::Uuid;
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+// Each case starts a fresh test process with its own startup configuration.
+fn profile_config_cases(test: &str, schema: Option<&str>) -> Result {
+    for (case, (public, preferences, lcfa, environment, source, enabled)) in [
+        ("false", "true", "true", "testing", "privacy-test", false),
+        ("true", "false", "true", "testing", "privacy-test", false),
+        ("true", "true", "false", "testing", "privacy-test", false),
+        ("true", "true", "true", "production", "privacy-test", false),
+        ("true", "true", "true", "testing", "", false),
+        ("true", "true", "true", "testing", "invalid source", false),
+        ("true", "true", "true", "preprod", "privacy-test", true),
+        ("true", "true", "true", "testing", "privacy-test", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", test, "--nocapture"])
+            .env("PROFILE_CONFIG_EXPECTED", enabled.to_string())
+            .env("PROFILE_CONFIG_PEER", format!("192.0.2.{}:443", case + 1))
+            .env("PROFILE_CONFIG_SCHEMA", schema.unwrap_or_default())
+            .env("PORTAL_PUBLIC_PROFILES_ENABLED", public)
+            .env("OTERYN_CHARACTER_PROFILES_ENABLED", preferences)
+            .env("OTERYN_LCFA_ENABLED", lcfa)
+            .env("OTERYN_ENV", environment)
+            .env("OTERYN_LCFA_SOURCE_AUTHORITY", source)
+            .env("PORTAL_ONLINE_ENABLED", "true")
+            .output()?;
+        if !output.status.success() {
+            return Err(format!(
+                "{test}: public={public}, preferences={preferences}, lcfa={lcfa}, \
+             environment={environment}, source={source:?}\n{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+async fn profile_page(app: &Router, path: &str) -> Result<(StatusCode, String)> {
+    let peer: std::net::SocketAddr = std::env::var("PROFILE_CONFIG_PEER")?.parse()?;
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(path)
+                .extension(axum::extract::ConnectInfo(peer))
+                .body(Body::empty())?,
+        )
+        .await?;
+    let status = response.status();
+    let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+    Ok((status, html))
+}
+
+#[tokio::test]
+async fn character_navigation_requires_privacy_configuration() -> Result {
+    let Ok(expected) = std::env::var("PROFILE_CONFIG_EXPECTED") else {
+        return profile_config_cases("character_navigation_requires_privacy_configuration", None);
+    };
+    let mut registry = oteryn_ui::Registry::default();
+    navigation::register(&mut registry);
+    for lang in ["en", "pl"] {
+        for account in [
+            oteryn_ui::Account::Anonymous,
+            oteryn_ui::Account::SignedIn {
+                csrf: String::new(),
+                passkeys_eligible: false,
+            },
+        ] {
+            let chrome = registry.chrome(lang, &format!("/{lang}/"), account);
+            let response = oteryn_ui::home(&chrome, &oteryn_ui::HomeData::default());
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+            assert_eq!(
+                html.contains(&format!("href=\"/{lang}/characters\"")),
+                expected == "true",
+                "{lang} navigation"
+            );
+            assert!(html.contains(&format!("href=\"/{lang}/online\"")));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_character_picker_requires_privacy_configuration() -> Result {
+    let Ok(expected) = std::env::var("PROFILE_CONFIG_EXPECTED") else {
+        return with_profile_config_fixture(
+            "postgres_character_picker_requires_privacy_configuration",
+        )
+        .await;
+    };
+    let db = profile_config_db().await?;
+    let app = oteryn_web::search::routes(oteryn_web::search::SearchState {
+        pool: db.clone(),
+        world: None,
+        characters: profiles::configured_search(db.clone()),
+    });
+    let enabled = expected == "true";
+    for (lang, label) in [("en", "Characters"), ("pl", "Postacie")] {
+        let (status, picker) = profile_page(&app, &format!("/{lang}/search")).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(picker.contains("<option value=\"news\""));
+        let (status, results) =
+            profile_page(&app, &format!("/{lang}/search?kind=characters&q=Aldric")).await?;
+        assert_eq!(
+            status,
+            if enabled {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            },
+        );
+        assert_eq!(
+            results.contains(&format!("href=\"/{lang}/characters/Aldric\"")),
+            enabled,
+        );
+        assert_eq!(
+            picker.contains(&format!("<option value=\"characters\">{label}</option>")),
+            enabled,
+            "{lang} character picker"
+        );
+        let (status, _) =
+            profile_page(&app, &format!("/{lang}/search?kind=news&q=Editorial")).await?;
+        assert_eq!(status, StatusCode::OK);
+        let (status, hidden) = profile_page(
+            &app,
+            &format!("/{lang}/search?kind=characters&q=HiddenSecret"),
+        )
+        .await?;
+        assert_eq!(
+            status,
+            if enabled {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            },
+        );
+        assert!(!hidden.contains(&format!("href=\"/{lang}/characters/HiddenSecret\"")));
+        let (status, _) =
+            profile_page(&app, &format!("/{lang}/search?kind=characters&q=%FF")).await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    if enabled {
+        sqlx::query("UPDATE account_character_feed SET complete_through=0 WHERE id=1")
+            .execute(&db)
+            .await?;
+        let (status, html) = profile_page(&app, "/en/search?kind=characters&q=Aldric").await?;
+        sqlx::query("UPDATE account_character_feed SET complete_through=observed_at WHERE id=1")
+            .execute(&db)
+            .await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!html.contains("href=\"/en/characters/Aldric\""));
+        let (status, html) = profile_page(&app, "/en/search?kind=characters&q=Aldric").await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("href=\"/en/characters/Aldric\""));
+    } else if std::env::var("PORTAL_PUBLIC_PROFILES_ENABLED").as_deref() == Ok("true") {
+        // Even a caller invoking the directory directly cannot see these rows.
+        assert!(
+            profiles::Directory::configured(db)
+                .identity_by_name("Aldric")
+                .await
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_character_pages_require_privacy_configuration() -> Result {
+    let Ok(expected) = std::env::var("PROFILE_CONFIG_EXPECTED") else {
+        return with_profile_config_fixture(
+            "postgres_character_pages_require_privacy_configuration",
+        )
+        .await;
+    };
+    let db = profile_config_db().await?;
+    let app = profiles::configured_router(db);
+    for lang in ["en", "pl"] {
+        let path = format!("/{lang}/characters");
+        if expected == "true" {
+            let (status, html) = profile_page(&app, &path).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert!(html.contains(&format!("action=\"{path}\"")));
+            let response = app
+                .clone()
+                .oneshot(Request::get(format!("{path}?name=Aldric")).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::FOUND);
+            assert_eq!(response.headers()["location"], format!("{path}/Aldric"));
+            let (status, html) = profile_page(&app, &format!("{path}/Aldric")).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert!(html.contains("412"));
+            assert_eq!(
+                profile_page(&app, &format!("{path}/HiddenSecret")).await?.0,
+                StatusCode::NOT_FOUND,
+            );
+            assert_eq!(
+                profile_page(&app, &format!("{path}?name=%FF")).await?.0,
+                StatusCode::BAD_REQUEST,
+            );
+        } else {
+            for suffix in ["", "?name=Aldric", "/Aldric"] {
+                assert_eq!(
+                    profile_page(&app, &format!("{path}{suffix}")).await?.0,
+                    StatusCode::NOT_FOUND,
+                    "{lang} profile route with suffix {suffix}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn profile_config_db() -> Result<PgPool> {
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let schema = std::env::var("PROFILE_CONFIG_SCHEMA")?;
+    Ok(PgPool::connect_with(
+        url.parse::<sqlx::postgres::PgConnectOptions>()?
+            .options([("search_path", schema.as_str())]),
+    )
+    .await?)
+}
+
+async fn with_profile_config_fixture(test: &str) -> Result {
+    let fixture = RankingFixture::new().await?;
+    sqlx::query(
+        "UPDATE public_snapshots
+         SET payload=jsonb_set(payload,'{profile,0}', (payload->'profile'->0) || '{\"level\":\"412\",\"vocation\":4}')
+         WHERE family='character_profile' AND NOT is_watermark",
+    )
+    .execute(&fixture.db)
+    .await?;
+    let result = profile_config_cases(test, Some(&fixture.schema));
+    fixture.finish().await?;
+    result
+}
+
 async fn push(app: Router, path: &str, body: String) -> Result {
     let response = app
         .oneshot(

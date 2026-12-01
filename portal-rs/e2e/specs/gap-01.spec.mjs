@@ -25,6 +25,7 @@ const test = base.extend({
       OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY: 'oteryn-game-e2e',
       OTERYN_ACCOUNT_OVERVIEW_ENABLED: 'true',
       PORTAL_PUBLIC_PROFILES_ENABLED: 'true',
+      OTERYN_CHARACTER_PROFILES_ENABLED: 'true',
     };
     await fs.writeFile(wrapper, [
       '#!' + process.execPath,

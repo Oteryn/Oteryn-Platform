@@ -1,7 +1,10 @@
 # Public character profiles
 
 Routes: `/{pl,en}/characters` and `/{pl,en}/characters/{name}`. The
-`PORTAL_PUBLIC_PROFILES_ENABLED=true` flag is off by default. The search form
+`PORTAL_PUBLIC_PROFILES_ENABLED=true` flag is off by default. The portal mounts
+these routes and offers character search only in testing or preprod with
+`OTERYN_CHARACTER_PROFILES_ENABLED=true`, `OTERYN_LCFA_ENABLED=true` and a valid
+`OTERYN_LCFA_SOURCE_AUTHORITY`. The search form
 redirects to an exact, case-insensitive current-name lookup. Invalid or oversized
 input is 400, unknown/ambiguous/hidden is 404, and unavailable authority is 503.
 Every rendered response is private and uncacheable. No internal subject or World
