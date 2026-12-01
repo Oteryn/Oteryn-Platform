@@ -721,6 +721,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             };
             // Game-facing internal routes, each behind its own default-off flag
             // and client identity; composition and variables in game_routes.rs.
+            let internal_routing_accepted = internal_configuration.identities_valid();
             let app =
                 game_routes::mount(app, db.clone(), config.environment, internal_configuration)
                     .await;
@@ -756,6 +757,9 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 ))
                 .layer(axum::Extension(
                     oteryn_admin::operations::InternalListenerRunning(internal_listener.is_some()),
+                ))
+                .layer(axum::Extension(
+                    oteryn_admin::operations::InternalRoutingAccepted(internal_routing_accepted),
                 ));
             let native_listener = oteryn_gameauth::devices::tls::start(app.clone()).await?;
             #[cfg(test)]

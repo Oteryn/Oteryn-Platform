@@ -388,11 +388,13 @@ fn range_and_flag_allowlist() {
 
 #[tokio::test]
 async fn analytics_ingestion_flag_requires_a_running_internal_listener() -> TestResult {
-    for (configured, listener, enabled) in [
-        (true, None, false),
-        (true, Some(false), false),
-        (false, Some(true), false),
-        (true, Some(true), true),
+    for (configured, listener, routing, enabled) in [
+        (true, None, Some(true), false),
+        (true, Some(false), Some(true), false),
+        (false, Some(true), Some(true), false),
+        (true, Some(true), Some(true), true),
+        (true, Some(true), Some(false), false),
+        (true, Some(true), None, false),
     ] {
         let mut app = Router::new()
             .route(ROUTES[3].0, get(effective_flags))
@@ -400,9 +402,21 @@ async fn analytics_ingestion_flag_requires_a_running_internal_listener() -> Test
         if let Some(running) = listener {
             app = app.layer(Extension(InternalListenerRunning(running)));
         }
-        let body = to_bytes(send(app, ROUTES[3].0, "").await?.into_body(), 256 * 1024).await?;
+        if let Some(accepted) = routing {
+            app = app.layer(Extension(InternalRoutingAccepted(accepted)));
+        }
+        let response = send(app.clone(), ROUTES[3].0, "").await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 256 * 1024).await?;
         let expected = format!("OTERYN_ADMIN_ANALYTICS_INGEST</th><td>{enabled}</td>");
-        assert!(String::from_utf8_lossy(&body).contains(&expected));
+        assert!(
+            String::from_utf8_lossy(&body).contains(&expected),
+            "configured={configured}, listener={listener:?}, routing={routing:?}, expected {expected}"
+        );
+        assert_eq!(
+            send(app, ROUTES[3].0, "unexpected=true").await?.status(),
+            StatusCode::BAD_REQUEST
+        );
     }
     Ok(())
 }

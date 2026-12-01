@@ -183,6 +183,10 @@ impl Configuration {
         let registry = bindings(&values);
         Ok(Self { values, registry })
     }
+
+    pub fn identities_valid(&self) -> bool {
+        self.registry.is_ok()
+    }
 }
 
 pub async fn mount(
