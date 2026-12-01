@@ -28,9 +28,15 @@ pub struct AccountExportReachable(pub bool);
 type ReadResult = Result<Response, StatusCode>;
 
 pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
-    operations_router(pool, IngestAvailability::configured()?, &|key| {
-        std::env::var(key).ok()
-    })
+    configured_router_from(pool, &|key| std::env::var(key).ok())
+}
+
+/// Mount the operations routes with the supplied staff panel configuration.
+pub fn configured_router_from(
+    pool: PgPool,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    operations_router(pool, IngestAvailability::configured()?, lookup)
 }
 
 fn operations_router(
@@ -331,6 +337,7 @@ async fn rate_rows(pool: &PgPool) -> Result<Rows, StatusCode> {
     let staff = [
         PUBLICATION_MINUTE_QUOTA,
         EXPORT_MINUTE_QUOTA,
+        web::EDITORIAL_MEDIA_UPLOAD_QUOTA,
         staff_quotas::INCIDENT_READ,
         staff_quotas::INCIDENT_CHANGE,
         staff_quotas::CHARACTER_CASE_WRITE,

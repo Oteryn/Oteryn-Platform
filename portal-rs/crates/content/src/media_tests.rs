@@ -282,6 +282,240 @@ fn validates_upload_metadata_and_alternative_text() {
 }
 
 #[tokio::test]
+async fn postgres_editorial_media_upload_denials_reach_inventory()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axum::{body::to_bytes, http::Request};
+    use oteryn_admin::{operations, web};
+    use tower::ServiceExt;
+
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let root = PgPool::connect(&url).await?;
+    let name = format!("media_quota_test_{}", Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&root)
+        .await?;
+    let options: sqlx::postgres::PgConnectOptions = url.parse()?;
+    let options = options.database(&name);
+    let pool = PgPool::connect_with(options.clone()).await?;
+    oteryn_db::migrate(&pool).await?;
+    let actor: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('staff@media.test','unused','active','en',now()) RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id)
+                 SELECT $1,id FROM roles WHERE key='platform_admin'",
+    )
+    .bind(actor)
+    .execute(&pool)
+    .await?;
+    let (proof, cookie) = crate::test_staff::proof_with_cookie(&pool, actor).await?;
+    let csrf: String = sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+        .bind(proof.session_hash.as_slice())
+        .fetch_one(&pool)
+        .await?;
+    // Older successful uploads still have the original audit shape.
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id,created_at)
+         VALUES($1,'editorial_media.uploaded','old-upload','null','null',uuidv7(),now()-interval '2 minutes')",
+    )
+    .bind(actor)
+    .execute(&pool)
+    .await?;
+
+    let compose = |pool: &PgPool, enabled: bool| -> Result<Router, Box<dyn std::error::Error>> {
+        let lookup = |key: &str| match key {
+            "OTERYN_ADMIN_PANEL" => Some(enabled.to_string()),
+            "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+            "OTERYN_MFA_KEY" => Some("19".repeat(32)),
+            _ => None,
+        };
+        let identity = web::PortalIdentity::configured_from(pool.clone(), &lookup);
+        Ok(web::router(
+            pool.clone(),
+            web::PanelConfig {
+                admin_panel: enabled,
+                host: "staff.test".into(),
+            },
+            identity.clone(),
+            identity,
+        )
+        .merge(configured_router_from(pool.clone(), &lookup)?)
+        .merge(operations::configured_router_from(pool.clone(), &lookup)?))
+    };
+    let get = |path: &str, lang: &str| {
+        Request::get(path)
+            .header(header::HOST, "staff.test")
+            .header(header::COOKIE, &cookie)
+            .header(header::ACCEPT_LANGUAGE, lang)
+            .body(Body::empty())
+    };
+    let mut upload_body = b"--media\r\nContent-Disposition: form-data; name=\"alt_text\"\r\n\r\nQuota image\r\n--media\r\nContent-Disposition: form-data; name=\"image\"; filename=\"quota.png\"\r\nContent-Type: image/png\r\n\r\n".to_vec();
+    upload_body.extend(fixture(ImageFormat::Png, 16, 16));
+    upload_body.extend(b"\r\n--media--\r\n");
+    let post = |token: &str, key: &str, lang: &str| {
+        Request::post(format!("/admin/media?lang={lang}"))
+            .header(header::HOST, "staff.test")
+            .header(header::ORIGIN, "https://staff.test")
+            .header(header::COOKIE, &cookie)
+            .header("x-csrf-token", token)
+            .header("idempotency-key", key)
+            .header(header::CONTENT_TYPE, "multipart/form-data; boundary=media")
+            .body(Body::from(upload_body.clone()))
+    };
+    let html_path = "/admin/operations/rate-limits";
+    let csv_path = "/admin/operations/rate-limits.csv";
+    let denied_key = Uuid::now_v7().to_string();
+    let disabled = compose(&pool, false)?;
+    for path in ["/admin", "/admin/media", html_path, csv_path] {
+        assert_eq!(
+            disabled.clone().oneshot(get(path, "en")?).await?.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(
+        disabled
+            .oneshot(post(&csrf, &denied_key, "en")?)
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let app = compose(&pool, true)?;
+    let keys: Vec<_> = (0..10).map(|_| Uuid::now_v7().to_string()).collect();
+    for (key, lang) in keys.iter().zip(["en", "pl"].into_iter().cycle()) {
+        let response = app.clone().oneshot(post(&csrf, key, lang)?).await?;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            format!("/admin/media?lang={lang}")
+        );
+    }
+    for (token, key, expected) in [
+        ("wrong", denied_key.as_str(), StatusCode::FORBIDDEN),
+        (
+            csrf.as_str(),
+            "invalid-key",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (csrf.as_str(), keys[0].as_str(), StatusCode::FOUND),
+    ] {
+        assert_eq!(
+            app.clone().oneshot(post(token, key, "en")?).await?.status(),
+            expected
+        );
+    }
+    async fn telemetry_rows(
+        pool: &PgPool,
+        actor: Uuid,
+    ) -> Result<Vec<(i64, Option<i64>, bool)>, sqlx::Error> {
+        sqlx::query_as::<_, (i64, Option<i64>, bool)>(
+            "SELECT count,limit_threshold,denied FROM web_rate_limits
+             WHERE limiter_name='editorial-media-upload' AND key_hash=sha256(uuid_send($1))
+             ORDER BY window_start",
+        )
+        .bind(actor)
+        .fetch_all(pool)
+        .await
+    }
+    assert!(telemetry_rows(&pool, actor).await?.is_empty());
+    assert_eq!(
+        app.clone()
+            .oneshot(post(&csrf, &denied_key, "pl")?)
+            .await?
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    sqlx::query(
+        "INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count)
+         VALUES('editorial-media-upload',sha256(uuid_send($1)),now()-interval '2 hours',11)",
+    )
+    .bind(actor)
+    .execute(&pool)
+    .await?;
+    drop(app);
+    pool.close().await;
+
+    // Read back from a fresh pool and router, with the same durable session.
+    let pool = PgPool::connect_with(options.clone()).await?;
+    let app = compose(&pool, true)?;
+    for (lang, title) in [("en", "Rate limits"), ("pl", "Limity żądań")] {
+        let home = app.clone().oneshot(get("/admin", lang)?).await?;
+        assert_eq!(home.status(), StatusCode::OK);
+        let home = to_bytes(home.into_body(), 256 * 1024).await?;
+        assert!(std::str::from_utf8(&home)?.contains(&format!("href=\"{html_path}\"")));
+        let html = app.clone().oneshot(get(html_path, lang)?).await?;
+        let csv = app.clone().oneshot(get(csv_path, lang)?).await?;
+        for response in [&html, &csv] {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
+        let html = to_bytes(html.into_body(), 256 * 1024).await?;
+        let html = std::str::from_utf8(&html)?;
+        assert!(html.contains(&format!("<h1>{title}</h1>")));
+        assert!(html.contains(&format!("href=\"{csv_path}\"")));
+        assert!(html.contains(
+            "<th scope=\"row\">editorial-media-upload</th><td>10</td><td>60</td><td>1</td>"
+        ));
+        let csv = to_bytes(csv.into_body(), 16 * 1024).await?;
+        assert_eq!(
+            std::str::from_utf8(&csv)?
+                .lines()
+                .filter(|line| *line == "editorial-media-upload,10,60,1")
+                .count(),
+            1
+        );
+    }
+    let cleanup = oteryn_web::ratelimit::RateLimitCleanup {
+        pool: PgPool::connect_with(options).await?,
+    };
+    assert_eq!(cleanup.clean().await?, 1);
+    cleanup.pool.close().await;
+    assert_eq!(telemetry_rows(&pool, actor).await?, [(11, Some(10), true)]);
+    assert_eq!(
+        app.clone()
+            .oneshot(post(&csrf, &denied_key, "en")?)
+            .await?
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // A retry crossing a minute boundary can create a new saturated window.
+    let rows = telemetry_rows(&pool, actor).await?;
+    assert!((1..=2).contains(&rows.len()));
+    assert!(rows.iter().all(|row| *row == (11, Some(10), true)));
+    let effects: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM media),
+                (SELECT count(*) FROM editorial_media_upload_receipts),
+                (SELECT count(*) FROM audit_log WHERE action='editorial_media.uploaded')",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(effects, (10, 10, 11));
+    for path in [html_path, csv_path] {
+        assert_eq!(
+            app.clone()
+                .oneshot(get(&format!("{path}?account=another"), "en")?)
+                .await?
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let mut anonymous = get(path, "pl")?;
+        anonymous.headers_mut().remove(header::COOKIE);
+        assert_eq!(
+            app.clone().oneshot(anonymous).await?.status(),
+            StatusCode::SEE_OTHER
+        );
+    }
+    drop(app);
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
+        .execute(&root)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn postgres_media_atomic_storage_references_and_integrity() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {

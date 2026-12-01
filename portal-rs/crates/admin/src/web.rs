@@ -263,6 +263,9 @@ pub fn configured_guard_from(
     configured_guard_with_permissions(routes, pool, &[permission], lookup)
 }
 
+/// Successful editorial uploads allowed per editor in a rolling minute.
+pub const EDITORIAL_MEDIA_UPLOAD_QUOTA: (&str, i64) = ("editorial-media-upload", 10);
+
 /// Bound the preliminary session check for a native media form. The normal
 /// staff guard still validates the full CSRF token and audits rejected writes.
 #[derive(Clone)]

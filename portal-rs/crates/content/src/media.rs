@@ -18,7 +18,7 @@ use image::{GenericImageView, ImageFormat, ImageReader};
 use oteryn_admin::{
     audit::{self, AuditContext, Entry},
     rbac::{CheckContext, MutationAuthorization, MutationCheck, Permission},
-    web::{MediaUploadPreflight, UploadBodyAccess},
+    web::{EDITORIAL_MEDIA_UPLOAD_QUOTA, MediaUploadPreflight, UploadBodyAccess},
 };
 use oteryn_web::ratelimit::{PublicGameData, RateLimit};
 use serde_json::json;
@@ -893,8 +893,31 @@ async fn upload(
         tx.commit().await.map_err(unavailable)?;
         return Ok(library_redirect(lang.as_deref(), None));
     }
-    let recent: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE actor=$1 AND action='editorial_media.uploaded' AND created_at > now()-interval '1 minute'").bind(context.account).fetch_one(&mut *tx).await.map_err(unavailable)?;
-    if recent >= 10 {
+    let (policy, limit) = EDITORIAL_MEDIA_UPLOAD_QUOTA;
+    let recent: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log
+         WHERE actor=$1 AND action='editorial_media.uploaded'
+           AND created_at > now()-interval '1 minute'",
+    )
+    .bind(context.account)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(unavailable)?;
+    if recent >= limit {
+        // Fixed minutes group denials for the inventory. Enforcement uses the
+        // rolling window of successful uploads above.
+        sqlx::query(
+            "INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count,limit_threshold,denied)
+             VALUES($1,sha256(uuid_send($2)),date_trunc('minute',statement_timestamp()),$3+1,$3,true)
+             ON CONFLICT(limiter_name,key_hash,window_start) DO NOTHING",
+        )
+        .bind(policy)
+        .bind(context.account)
+        .bind(limit)
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        tx.commit().await.map_err(unavailable)?;
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
     let id = Uuid::now_v7();
