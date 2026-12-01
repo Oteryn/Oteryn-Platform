@@ -327,6 +327,100 @@ backup on the same volume. Failed runs keep hidden partial directories for
 diagnosis. Check `/opt/oteryn-oracle/state/platform-backup/platform-backup.json`
 for the last run's result.
 
+## Platform PostgreSQL off-NAS copy (#1626)
+
+The owner selects a destination that survives loss of the backup spool and its
+host. The Platform jobs use a dedicated configured rclone remote and encrypt
+completed `base/`, `wal/` and `dump/` artifacts with age before upload. Defaults
+are a **5-minute RPO**, a **4-hour RTO**, **14 days of PITR retention**, and a
+**monthly** restore drill.
+
+### Configure the copy and recovery hosts
+
+Install Python 3, rclone, age, Docker and the pinned PostgreSQL image used by
+`game-db.compose.yml`. Install `offsite-backup.py` and `restore-test.py` under
+`/opt/oteryn-oracle/`. On each host, create `/etc/oteryn/platform-offsite/` with
+mode 0700. Use one value per file, mode 0600, owned by root.
+
+| File | Value |
+| --- | --- |
+| `destination` | Required on both hosts. An rclone remote alias and dedicated path in `remote:path` form. Provision its `oteryn-pg-v1` subdirectory if the backend requires it. |
+| `rclone-config-file` | Required on both hosts. Absolute path to the private rclone configuration for the selected transport. Scope copy access to the dedicated path and give the recovery host read-only access. |
+| `recipient-file` | Copy host. Absolute path to the file containing the public age recipient. |
+| `identity-file` | Recovery host. Absolute path to the age private identity file. |
+| `platform-volume` | Copy host. Docker spool volume override. The default is `oteryn-oracle_postgres_backup`. |
+| `database` | Recovery host. Database name inside the backup. The default is `portal`. |
+| `role` | Recovery host. Existing database role with read access to the probe tables. The default is `oteryn_portal`. The isolated drill authenticates it with a local peer map. |
+
+Use mode 0600 on the files referenced by these paths as well. Generate the key
+pair with `age-keygen` on the recovery side. Keep the private identity and a
+separate escrow copy outside the database host and separate from the database
+credentials. Place the public recipient file on the copy host. Keep destination
+credentials in the private rclone configuration. Use absolute paths for any
+credential files referenced by that configuration.
+
+Install the `oteryn-platform-offsite-backup` service and timer on the copy host.
+Verify the database is archiving WAL to the Platform spool with
+`archive_timeout` at 60 seconds or less. After the first verified base and dump
+appear, start the copy and enable its timer.
+
+```bash
+systemctl daemon-reload
+systemctl start oteryn-platform-offsite-backup.service
+systemctl enable --now oteryn-platform-offsite-backup.timer
+```
+
+The copy runs every minute, prioritizing WAL. It retains base backups and dumps
+for 14 days, the most recent base needed to reach the start of that window,
+the WAL from that base onward, and timeline history. It can seed the history
+still present locally. Use retention controls that preserve the anchor base and
+its WAL. A refused delete fails the run and is retried automatically.
+
+Monitor `/opt/oteryn-oracle/state/platform-offsite/offsite-backup.json` for
+failures, a stale `finished_at`, and a stale `latest_archived_wal_at` during
+database activity. Check the archiver and upload duration if active WAL falls
+more than five minutes behind. A quiet database can legitimately have no new
+archived segment. Large seed uploads or slow transfers can delay the next
+copy. Confirm the target with a timed restore.
+
+### Run and record the off-NAS drill
+
+Use an isolated recovery host, with space for the encrypted and decrypted
+artifacts and an unpacked scratch database. Transfer a current protected backup
+of `/opt/oteryn-oracle/state/platform-offsite/receipts.sqlite3` to the same path
+on the recovery host. Use SQLite's online backup command or copy it while the
+copy service is stopped. Keep a current copy in independent custody as part of
+backup operations. The receipts bind the plaintext and ciphertext hashes and
+are required to authenticate the selected objects. Keep the recovery copy of
+the receipt database and its parent directory root-only. Refresh it after a
+successful copy immediately before the drill.
+
+Install the `oteryn-platform-offsite-restore` service and timer on the recovery
+host. Keep the receipt refresh in the recovery host's monthly drill procedure.
+
+```bash
+systemctl daemon-reload
+systemctl start oteryn-platform-offsite-restore.service
+systemctl enable --now oteryn-platform-offsite-restore.timer
+```
+
+The drill chooses a base that completed before the time five minutes before
+the run started. It downloads, verifies and decrypts the base, archived WAL
+and latest logical dump from the configured destination. The script verifies
+producer checksums and `pg_verifybackup`, requires promotion after replaying
+archived WAL at the target, runs the existing table count and migration
+queries, and reads the logical dump with `pg_restore`. Its network-isolated
+scratch database and volume are removed at the end. For a useful test, run
+during a period with WAL archived and copied beyond the target. An idle database
+or delayed archive can leave PostgreSQL without the WAL needed to reach it.
+
+Record the dated result from
+`/opt/oteryn-oracle/state/platform-offsite/restore-test.json`, including the
+target, elapsed restore time, WAL count, table counts and latest migration.
+A passing run within four hours demonstrates the configured recovery targets
+for that drill. Include any receipt transfer or host setup time when measuring
+the full incident recovery time.
+
 ## Off-site backup and restore test
 
 1. Enable **R2 Object Storage** in the Cloudflare dashboard. Create the private
