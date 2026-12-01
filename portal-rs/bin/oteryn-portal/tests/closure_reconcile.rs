@@ -264,8 +264,8 @@ async fn historical_resolution(
     assert_eq!(service.run_worker(100).await?.blocked, 1);
 
     let close = intent(pool, termination, "CloseAccount").await?;
-    let (receipt, projection) = publications(&close, "CLOSED_DETACHED", "12")?;
-    let raw = serde_json::to_vec(&receipt)?;
+    let (mut close_receipt, projection) = publications(&close, "CLOSED_DETACHED", "12")?;
+    let raw = serde_json::to_vec(&close_receipt)?;
     game.ingest_receipt(pool, &raw, &key.sign(&raw).to_bytes())
         .await?;
     let raw = serde_json::to_vec(&projection)?;
@@ -304,6 +304,19 @@ async fn historical_resolution(
             .await,
         Err(Error::Conflict)
     ));
+    // The cancelled account also has a disputed linked CloseAccount. The CLI
+    // must audit both operations when the new cut proves the terminal outcome.
+    if !finalize {
+        close_receipt.outcome = "REJECTED".into();
+        close_receipt.result_code = "CHAR_CMD_OPERATION_CONFLICT".into();
+        close_receipt.result_data = None;
+        let other = serde_json::to_vec(&close_receipt)?;
+        assert!(matches!(
+            game.ingest_receipt(pool, &other, &key.sign(&other).to_bytes())
+                .await,
+            Err(Error::Conflict)
+        ));
+    }
     let mut contradictory = projection.clone();
     contradictory.closures.clear();
     let raw = serde_json::to_vec(&contradictory)?;
@@ -440,6 +453,12 @@ async fn historical_resolution(
     assert_eq!(releases.len(), 1);
     assert_eq!(releases[0]["recovery_generation"], 5);
     assert_eq!(releases[0]["projection_sha256"], hash);
+    if !finalize {
+        assert_eq!(
+            releases[0]["superseded_disputes"],
+            json!([close.operation_id])
+        );
+    }
     let commands: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM plat3_closure_commands WHERE termination_id=$1 AND command='ResolveAccountClosure'"
     ).bind(termination).fetch_one(pool).await?;

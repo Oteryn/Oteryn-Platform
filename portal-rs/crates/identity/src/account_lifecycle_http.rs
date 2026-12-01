@@ -674,9 +674,9 @@ async fn deletion(
         )
     });
     let request_enabled = intake_enabled
-        && closure
-            .as_ref()
-            .is_none_or(|state| state.platform == PlatformState::Cancelled);
+        && closure.as_ref().is_none_or(|state| {
+            state.platform == PlatformState::Cancelled && !state.restoration_pending
+        });
     let action = if pending
         && closure
             .as_ref()
@@ -1029,6 +1029,260 @@ mod deletion_tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn r5_owner_retry_preserves_quarantined_cancellation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = oteryn_db::test_support::global_lock_guard()
+            .await?
+            .ok_or("PostgreSQL required")?;
+        let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+        let (pool, admin, schema) = crate::privacy_web::test_support::database(&url).await?;
+        let result = owner_retry_after_quarantine(&pool).await;
+        crate::privacy_web::test_support::close(pool, admin, schema).await?;
+        result
+    }
+
+    async fn owner_retry_after_quarantine(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
+        use axum::body::to_bytes;
+        use ed25519_dalek::{Signer, SigningKey};
+        use oteryn_identity::termination::game_closure::{
+            Intent, Projection, Receipt, Watermark, runtime,
+        };
+        use serde_json::Value;
+
+        let key = SigningKey::from_bytes(&[0x42; 32]);
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let hash = |bytes: &[u8]| Sha256::digest(bytes).to_vec();
+        let game = runtime::Config::load(|key_name| match key_name {
+            "PORTAL_ACCOUNT_CLOSURE_ENABLED" => Some("true".into()),
+            "PORTAL_ACCOUNT_CLOSURE_RECOVERY_GENERATION" => Some("3".into()),
+            "PORTAL_ACCOUNT_CLOSURE_PUBLIC_KEY_HEX" => Some(hex(key.verifying_key().as_bytes())),
+            _ => None,
+        })?
+        .boundary(Arc::new(TerminationBoundary), true)?
+        .ok_or("closure disabled")?;
+        let service = termination::Terminations::new(
+            pool.clone(),
+            termination::Config {
+                enabled: true,
+                ..Default::default()
+            },
+            game.clone(),
+        )?;
+        let operator: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,locale)
+             VALUES('closure-review@example.test','!fixture','active','en') RETURNING id",
+        )
+        .fetch_one(pool)
+        .await?;
+        sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+            .bind(operator).execute(pool).await?;
+
+        let fixture: Value =
+            serde_json::from_slice(include_bytes!("termination/fixtures/closure.json"))?;
+        let vectors = fixture["vectors"]
+            .as_array()
+            .ok_or("missing fixture vectors")?;
+        let wire = |name: &str| {
+            vectors
+                .iter()
+                .find(|v| v["name"] == name)
+                .and_then(|v| v["wire"].as_str())
+                .map(str::as_bytes)
+                .ok_or("missing fixture")
+        };
+        let password = "termination test password";
+        for (index, lang, review_message) in [
+            (
+                0,
+                Language::Pl,
+                "Stan konta w grze wymaga sprawdzenia przez operatora.",
+            ),
+            (1, Language::En, "The Game status requires operator review."),
+        ] {
+            let account: Uuid = sqlx::query_scalar(
+                "INSERT INTO accounts(email,password_hash,status,locale)
+                 VALUES($1,'!fixture','active',$2) RETURNING id",
+            )
+            .bind(format!("closure-retry-{index}@example.test"))
+            .bind(lang.code())
+            .fetch_one(pool)
+            .await?;
+            let session = test_termination_actor(pool, account, password).await?;
+            let previous = service
+                .request(account, &session, password, "TERMINATE")
+                .await?;
+            sqlx::query("UPDATE account_terminations SET created_at=now()-interval '15 days',scheduled_for=now()-interval '1 day' WHERE id=$1")
+                .bind(previous.id).execute(pool).await?;
+            assert_eq!(service.run_worker(100).await?.blocked, 1);
+            let session = test_termination_actor(pool, account, password).await?;
+            service.cancel(account, &session, password).await?;
+            let raw: Vec<u8> = sqlx::query_scalar(
+                "SELECT intent FROM plat3_closure_commands
+                WHERE termination_id=$1 AND command='ResolveAccountClosure'",
+            )
+            .bind(previous.id)
+            .fetch_one(pool)
+            .await?;
+            let resolve = Intent::parse(&raw)?;
+            let mut receipt = Receipt::parse(wire("closed_receipt")?)?;
+            receipt.command.clone_from(&resolve.command);
+            receipt.operation_id.clone_from(&resolve.operation_id);
+            receipt.decided_at.clone_from(&resolve.issued_at_source);
+            let result = receipt.result_data.as_mut().ok_or("missing result")?;
+            result.account_id.clone_from(&resolve.account_id);
+            result.termination_id.clone_from(&resolve.termination_id);
+            result
+                .lifecycle_generation
+                .clone_from(&resolve.lifecycle_generation);
+            result.closure_state = "CANCELLED".into();
+            let encoded = serde_json::to_string(result)?;
+            let (before_proof, _) = encoded
+                .rsplit_once(",\"proof_sha256\":")
+                .ok_or("missing proof")?;
+            result.proof_sha256 = hex(&hash(format!("{before_proof}}}").as_bytes()));
+            let mut projection = Projection::parse(wire("closure_projection")?)?;
+            projection.account_id.clone_from(&resolve.account_id);
+            projection
+                .source_observed_at
+                .clone_from(&receipt.decided_at);
+            let record = projection.closures.first_mut().ok_or("missing record")?;
+            record.termination_id.clone_from(&resolve.termination_id);
+            record.operation_id.clone_from(&resolve.operation_id);
+            record
+                .lifecycle_generation
+                .clone_from(&resolve.lifecycle_generation);
+            record.closure_state.clone_from(&result.closure_state);
+            record.proof_sha256.clone_from(&result.proof_sha256);
+            let raw = serde_json::to_vec(&receipt)?;
+            record.receipt_digest = hex(&hash(&raw));
+            game.ingest_receipt(pool, &raw, &key.sign(&raw).to_bytes())
+                .await?;
+            let raw = serde_json::to_vec(&projection)?;
+            game.ingest_projection(pool, &raw, &key.sign(&raw).to_bytes())
+                .await?;
+            if index == 0 {
+                receipt.outcome = "REJECTED".into();
+                receipt.result_code = "CHAR_CMD_ACCOUNT_CLOSE_RESOLUTION_CONFLICT".into();
+                receipt.result_data = None;
+                let raw = serde_json::to_vec(&receipt)?;
+                assert!(matches!(
+                    game.ingest_receipt(pool, &raw, &key.sign(&raw).to_bytes())
+                        .await,
+                    Err(termination::Error::Conflict)
+                ));
+            } else {
+                let mut conflict = projection.clone();
+                conflict.closures.clear();
+                let raw = serde_json::to_vec(&conflict)?;
+                assert!(matches!(
+                    game.ingest_projection(pool, &raw, &key.sign(&raw).to_bytes())
+                        .await,
+                    Err(termination::Error::Conflict)
+                ));
+            }
+
+            let session = test_termination_actor(pool, account, password).await?;
+            let csrf: String =
+                sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+                    .bind(hash(session.0.as_bytes()))
+                    .fetch_one(pool)
+                    .await?;
+            let peer: SocketAddr = format!("127.0.0.{}:12345", index + 1).parse()?;
+            let app = |enabled| {
+                router(pool.clone(), service.clone(), enabled)
+                    .layer(Extension(lang))
+                    .layer(Extension(ConnectInfo(peer)))
+            };
+            let path = format!("/{}/account/privacy/delete", lang.code());
+            let cookie = format!("{}={}", oteryn_web::session::COOKIE_NAME, session.0);
+            let display = || {
+                Request::get(&path)
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+            };
+            let submit = |token: &str| -> Result<_, Box<dyn std::error::Error>> {
+                let form = serde_urlencoded::to_string([
+                    ("_csrf", token),
+                    ("current_password", password),
+                    ("confirmation", "TERMINATE"),
+                ])?;
+                Ok(Request::post(&path)
+                    .header("cookie", &cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(form))?)
+            };
+            let form_action = format!("action=\"{path}\"");
+            let read_form = async |enabled| {
+                let view = app(enabled).oneshot(display()?).await?;
+                assert_eq!(view.status(), StatusCode::OK);
+                let html =
+                    String::from_utf8(to_bytes(view.into_body(), 128 * 1024).await?.to_vec())?;
+                assert!(html.contains(review_message));
+                Ok::<_, Box<dyn std::error::Error>>(html.contains(&form_action))
+            };
+            assert!(!read_form(false).await?);
+            let offered = read_form(true).await?;
+            assert_eq!(
+                app(false).oneshot(submit(&csrf)?).await?.status(),
+                StatusCode::METHOD_NOT_ALLOWED
+            );
+            assert_eq!(
+                app(true).oneshot(submit("invalid")?).await?.status(),
+                StatusCode::FORBIDDEN
+            );
+            let submission = app(true).oneshot(submit(&csrf)?).await?.status();
+            let retained = || {
+                sqlx::query_as::<_, (i64, i64)>(
+                "SELECT l.generation,(SELECT count(*) FROM account_terminations WHERE account_id=l.account_id)
+                 FROM plat3_closure_lifecycle l WHERE l.account_id=$1",
+            ).bind(account).fetch_one(pool)
+            };
+            assert_eq!(
+                (submission, retained().await?, offered),
+                (StatusCode::SERVICE_UNAVAILABLE, (2, 1), false)
+            );
+            projection.projection_revision = "2".into();
+            let raw = serde_json::to_vec(&projection)?;
+            let published = game
+                .ingest_projection(pool, &raw, &key.sign(&raw).to_bytes())
+                .await;
+            assert!(matches!(
+                published,
+                Ok(()) | Err(termination::Error::UnknownState)
+            ));
+            let now: i64 =
+                sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::bigint")
+                    .fetch_one(pool)
+                    .await?;
+            let watermark = Watermark {
+                contract_version: 2,
+                operation: "PublishProjectionWatermarkV1".into(),
+                source_authority: receipt.source_authority,
+                family: "account_closure".into(),
+                projection_epoch: projection.projection_epoch,
+                complete_through: now.to_string(),
+                observed_at: now.to_string(),
+            };
+            let wm = serde_json::to_vec(&watermark)?;
+            game.ingest_watermark(pool, &wm, &key.sign(&wm).to_bytes())
+                .await?;
+            assert!(
+                game.reconcile_quarantine(pool, operator, previous.id, &hash(&raw))
+                    .await?
+            );
+            let view = app(true).oneshot(display()?).await?;
+            let html = String::from_utf8(to_bytes(view.into_body(), 128 * 1024).await?.to_vec())?;
+            assert!(html.contains(&form_action));
+            assert_eq!(
+                app(true).oneshot(submit(&csrf)?).await?.status(),
+                StatusCode::SEE_OTHER
+            );
+            assert_eq!(retained().await?, (3, 2));
+        }
+        Ok(())
     }
 
     #[tokio::test]

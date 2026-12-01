@@ -10,6 +10,16 @@ pub struct Quarantine {
     pub projection_quarantined: bool,
     pub receipt_sha256: Option<String>,
     pub projection_sha256: Option<String>,
+    pub receipt_conflict_operation_id: Option<Uuid>,
+    pub receipt_evidence: Vec<ReceiptEvidence>,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct ReceiptEvidence {
+    operation_id: Uuid,
+    command: String,
+    first_receipt_sha256: Option<String>,
+    conflicting_receipt_sha256: Vec<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -32,12 +42,29 @@ struct Work {
 }
 
 #[derive(sqlx::FromRow)]
-struct RetainedReceipt {
-    intent: Vec<u8>,
+pub(super) struct RetainedReceipt {
+    pub(super) intent: Vec<u8>,
     intent_sha256: Vec<u8>,
-    receipt: Vec<u8>,
-    signature: Vec<u8>,
-    receipt_sha256: Vec<u8>,
+    pub(super) receipt: Vec<u8>,
+    signature: Option<Vec<u8>>,
+    pub(super) receipt_sha256: Vec<u8>,
+}
+
+impl RetainedReceipt {
+    pub(super) fn check_integrity(&self) -> Result<()> {
+        // Both sources were authenticated before insertion. The first receipt
+        // also carries the original SHA-512 integrity checksum.
+        if digest(&self.intent) != self.intent_sha256
+            || digest(&self.receipt) != self.receipt_sha256
+            || self
+                .signature
+                .as_ref()
+                .is_some_and(|signature| publication_digest(&self.receipt) != *signature)
+        {
+            return Err(Error::UnknownState);
+        }
+        Ok(())
+    }
 }
 
 impl GameBoundary {
@@ -53,13 +80,18 @@ impl GameBoundary {
         wire::id(&termination.to_string())?;
         let mut tx = pool.begin().await?;
         authorize(&mut tx, actor, false).await?;
-        let work = quarantined_work(&mut tx, termination).await?;
-        Ok(work.map(|work| Quarantine {
+        let Some(work) = quarantined_work(&mut tx, termination).await? else {
+            return Ok(None);
+        };
+        let receipt_evidence = receipt_evidence(&mut tx, termination, &work).await?;
+        Ok(Some(Quarantine {
             operation_id: work.operation_id,
             receipt_quarantined: work.receipt_quarantined,
             projection_quarantined: work.projection_quarantined,
             receipt_sha256: work.receipt_sha256,
             projection_sha256: work.projection_sha256,
+            receipt_conflict_operation_id: work.receipt_conflict_operation_id,
+            receipt_evidence,
         }))
     }
 
@@ -103,16 +135,33 @@ impl GameBoundary {
             return Ok(false);
         };
 
+        let evidence = receipt_evidence(&mut tx, termination, &work).await?;
         let proof = self
             .verify_reconciliation(&mut tx, termination, &work, expected_projection_sha256)
             .await;
         let decision = match proof {
-            Ok(proof) => {
+            Ok((operation, receipt_hash, mut proof)) => {
+                proof["superseded_disputes"] = json!(
+                    evidence
+                        .iter()
+                        .filter(|e| e.operation_id != operation
+                            && (work.receipt_conflict_operation_id.is_none()
+                                || work.receipt_conflict_operation_id == Some(e.operation_id)
+                                || !e.conflicting_receipt_sha256.is_empty()))
+                        .map(|e| e.operation_id)
+                        .collect::<Vec<_>>()
+                );
                 archive_current_projection(&mut tx, account).await?;
-                sqlx::query("UPDATE plat3_closure_work SET invalid=false,receipt_conflict_operation_id=NULL WHERE termination_id=$1 AND invalid")
-                    .bind(termination).execute(&mut *tx).await?;
-                sqlx::query("UPDATE plat3_closure_snapshots SET invalid=false WHERE account_id=$1 AND invalid")
-                    .bind(account).execute(&mut *tx).await?;
+                sqlx::query(
+                    "UPDATE plat3_closure_work SET invalid=false,receipt_conflict_operation_id=NULL,
+                        close_operation_id=CASE WHEN resolution IS NULL THEN $2 ELSE close_operation_id END,
+                        reconciled_operation_id=$2,reconciled_receipt_sha256=$3 WHERE termination_id=$1",
+                )
+                .bind(termination).bind(operation).bind(receipt_hash).execute(&mut *tx).await?;
+                if work.projection_quarantined {
+                    sqlx::query("UPDATE plat3_closure_snapshots SET invalid=false WHERE account_id=$1 AND invalid")
+                        .bind(account).execute(&mut *tx).await?;
+                }
                 Ok(proof)
             }
             Err(error @ (Error::UnknownState | Error::Conflict | Error::InvalidInput)) => {
@@ -134,6 +183,8 @@ impl GameBoundary {
             .bind(json!({
                 "operation_id": work.operation_id,
                 "receipt_quarantined": work.receipt_quarantined,
+                "receipt_conflict_operation_id": work.receipt_conflict_operation_id,
+                "receipt_evidence": evidence,
                 "projection_quarantined": work.projection_quarantined,
             }))
             .bind(after)
@@ -150,13 +201,7 @@ impl GameBoundary {
         termination: Uuid,
         work: &Work,
         expected_projection_sha256: &[u8],
-    ) -> Result<Value> {
-        let operation = work.operation_id.ok_or(Error::UnknownState)?;
-        if work.receipt_quarantined && work.receipt_conflict_operation_id != Some(operation) {
-            // Historical quarantines with unknown provenance and conflicts on
-            // more than one operation cannot be cleared by one receipt.
-            return Err(Error::UnknownState);
-        }
+    ) -> Result<(Uuid, Vec<u8>, Value)> {
         let generation = match (
             work.cancelled,
             work.finalized,
@@ -170,52 +215,13 @@ impl GameBoundary {
             }
             _ => return Err(Error::UnknownState),
         };
-        if work.current_generation != generation {
-            return Err(Error::UnknownState);
-        }
-
-        let current = self.recovery(tx).await?;
-        let retained: RetainedReceipt = sqlx::query_as(
-            "SELECT c.intent,c.intent_sha256,r.receipt,r.signature,r.receipt_sha256
-             FROM plat3_closure_commands c JOIN plat3_closure_receipts r USING(operation_id)
-             WHERE c.operation_id=$1 AND c.termination_id=$2",
-        )
-        .bind(operation)
-        .bind(termination)
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or(Error::UnknownState)?;
-        let intent = Intent::parse(&retained.intent)?;
-        let receipt = Receipt::parse(&retained.receipt)?;
-        let decided_generation = wire::number(&receipt.recovery_generation, true)?;
-        // A committed receipt stays bound to its original intent generation.
-        // Release after recovery still requires independent proof below.
-        let historical = receipt.outcome == "COMMITTED" && decided_generation < current;
-        receipt.bind(
-            &intent,
-            if historical {
-                decided_generation
-            } else {
-                current
-            },
-        )?;
-        let result = receipt.result_data.as_ref().ok_or(Error::UnknownState)?;
-        if digest(&retained.intent) != retained.intent_sha256
-            || digest(&retained.receipt) != retained.receipt_sha256
-            || publication_digest(&retained.receipt) != retained.signature
-            || intent.operation_id != operation.to_string()
-            || intent.termination_id != termination.to_string()
-            || intent.account_id != work.account_id.to_string()
-            || intent.lifecycle_generation != generation.to_string()
-            || intent.scheduled_for != work.scheduled_for.unix_timestamp().to_string()
-            || intent.decision != work.resolution
-            || (work.resolution.is_some()
-                && intent.close_operation_id != work.close_operation_id.map(|id| id.to_string()))
-            || receipt.source_authority != self.authority
+        if work.current_generation != generation
+            && !(work.cancelled && work.current_generation > generation)
         {
             return Err(Error::UnknownState);
         }
 
+        let current = self.recovery(tx).await?;
         let (wm, now) = self.fresh_watermark(tx).await?;
         let (raw, integrity, supersedes_quarantine): (Vec<u8>, Vec<u8>, bool) = sqlx::query_as(
             "SELECT s.snapshot,s.signature,NOT EXISTS(
@@ -234,6 +240,63 @@ impl GameBoundary {
             return Err(Error::UnknownState);
         }
         let projection = Projection::parse(&raw)?;
+        let record = projection.closures.first().ok_or(Error::UnknownState)?;
+        let operation = wire::id(&record.operation_id)?;
+        let retained: RetainedReceipt = sqlx::query_as(
+            "SELECT c.intent,c.intent_sha256,r.receipt,r.signature,r.receipt_sha256
+             FROM plat3_closure_commands c
+             JOIN LATERAL (
+                 SELECT receipt,signature,receipt_sha256 FROM plat3_closure_receipts
+                 WHERE operation_id=c.operation_id
+                 UNION ALL
+                 SELECT receipt,NULL,receipt_sha256 FROM plat3_closure_receipt_conflicts
+                 WHERE operation_id=c.operation_id
+             ) r ON r.receipt_sha256=$4
+             WHERE c.operation_id=$1 AND c.termination_id=$2
+               AND c.command=CASE WHEN $3 THEN 'ResolveAccountClosure' ELSE 'CloseAccount' END
+               AND NOT EXISTS (
+                   SELECT 1 FROM plat3_closure_commands newer
+                   LEFT JOIN plat3_closure_receipts first USING(operation_id)
+                   WHERE newer.termination_id=c.termination_id AND newer.command=c.command
+                     AND newer.source_revision>c.source_revision
+                     AND (first.receipt IS NULL
+                          OR convert_from(first.receipt,'UTF8')::jsonb->>'outcome'<>'REJECTED'
+                          OR EXISTS (
+                              SELECT 1 FROM plat3_closure_receipt_conflicts x
+                              WHERE x.operation_id=newer.operation_id
+                                AND convert_from(x.receipt,'UTF8')::jsonb->>'outcome'='COMMITTED'
+                          ))
+               )",
+        )
+        .bind(operation)
+        .bind(termination)
+        .bind(work.resolution.is_some())
+        .bind(runtime::decode_hex(&record.receipt_digest)?)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(Error::UnknownState)?;
+        retained.check_integrity()?;
+        let intent = Intent::parse(&retained.intent)?;
+        let receipt = Receipt::parse(&retained.receipt)?;
+        let decided_generation = wire::number(&receipt.recovery_generation, true)?;
+        // The conflict archive retains only authenticated, intent-bound bytes.
+        // Its stored hash must match both the bytes and the independent projection.
+        let historical = decided_generation < current;
+        receipt.bind(&intent, decided_generation)?;
+        let result = receipt.result_data.as_ref().ok_or(Error::UnknownState)?;
+        if decided_generation > current
+            || intent.operation_id != operation.to_string()
+            || intent.termination_id != termination.to_string()
+            || intent.account_id != work.account_id.to_string()
+            || intent.lifecycle_generation != generation.to_string()
+            || intent.scheduled_for != work.scheduled_for.unix_timestamp().to_string()
+            || intent.decision != work.resolution
+            || (work.resolution.is_some()
+                && intent.close_operation_id != work.close_operation_id.map(|id| id.to_string()))
+            || receipt.source_authority != self.authority
+        {
+            return Err(Error::UnknownState);
+        }
         require_matching_projection(&projection, &wm, &receipt, result, &retained.receipt_sha256)?;
         if historical
             && wire::number(&projection.projection_epoch, true)?
@@ -245,7 +308,7 @@ impl GameBoundary {
             self.require_detached_portfolio(tx, work.account_id, &receipt, result, now, historical)
                 .await?;
         }
-        Ok(json!({
+        let proof = json!({
             "operation_id": operation,
             "receipt_sha256": wire::hex(&retained.receipt_sha256),
             "projection_sha256": wire::hex(expected_projection_sha256),
@@ -253,7 +316,8 @@ impl GameBoundary {
             "projection_revision": projection.projection_revision,
             "watermark_complete_through": wm.complete_through,
             "recovery_generation": current,
-        }))
+        });
+        Ok((operation, retained.receipt_sha256, proof))
     }
 
     pub(super) async fn fresh_watermark(
@@ -338,22 +402,43 @@ async fn quarantined_work(
     Ok(sqlx::query_as(
         "SELECT w.account_id,a.status,w.generation,l.generation AS current_generation,
                 t.scheduled_for,t.cancelled_at IS NOT NULL AS cancelled,t.finalized_at IS NOT NULL AS finalized,
-                w.resolution,w.close_operation_id,c.operation_id,w.invalid AS receipt_quarantined,
+                w.resolution,w.close_operation_id,r.operation_id,w.invalid AS receipt_quarantined,
                 w.receipt_conflict_operation_id,coalesce(s.invalid,false) AS projection_quarantined,
-                encode(r.receipt_sha256,'hex') AS receipt_sha256,encode(sha256(s.snapshot),'hex') AS projection_sha256
+                encode(r.receipt_sha256,'hex') AS receipt_sha256,
+                encode(sha256(snapshot.snapshot),'hex') AS projection_sha256
          FROM plat3_closure_work w
          JOIN accounts a ON a.id=w.account_id
          JOIN plat3_closure_lifecycle l USING(account_id)
          JOIN account_terminations t ON t.id=w.termination_id AND t.account_id=w.account_id
+         LEFT JOIN plat3_closure_snapshots snapshot ON snapshot.account_id=w.account_id
          LEFT JOIN plat3_closure_snapshots s ON s.account_id=w.account_id
             AND w.generation=(SELECT max(latest.generation) FROM plat3_closure_work latest WHERE latest.account_id=w.account_id)
-         LEFT JOIN plat3_closure_commands c ON c.operation_id=CASE WHEN w.resolution IS NULL THEN w.close_operation_id
-              ELSE (SELECT operation_id FROM plat3_closure_commands
-                    WHERE termination_id=w.termination_id AND command='ResolveAccountClosure'
-                    ORDER BY source_revision DESC LIMIT 1) END
-         LEFT JOIN plat3_closure_receipts r ON r.operation_id=c.operation_id
+         LEFT JOIN plat3_closure_current_evidence r ON r.termination_id=w.termination_id
          WHERE w.termination_id=$1 AND (w.invalid OR s.invalid)",
     ).bind(termination).fetch_optional(&mut **tx).await?)
+}
+
+// A fresh cut adjudicates the current closure outcome. Other operations are
+// retained as history and included in the audit, including legacy quarantines
+// where no per-operation conflict marker or alternate bytes survived.
+async fn receipt_evidence(
+    tx: &mut Transaction<'_, Postgres>,
+    termination: Uuid,
+    work: &Work,
+) -> Result<Vec<ReceiptEvidence>> {
+    if !work.receipt_quarantined {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_as(
+        "SELECT c.operation_id,c.command,encode(r.receipt_sha256,'hex') AS first_receipt_sha256,
+                ARRAY(SELECT encode(x.receipt_sha256,'hex') FROM plat3_closure_receipt_conflicts x
+                      WHERE x.operation_id=c.operation_id ORDER BY x.receipt_sha256) AS conflicting_receipt_sha256
+         FROM plat3_closure_commands c LEFT JOIN plat3_closure_receipts r USING(operation_id)
+         WHERE c.termination_id=$1 ORDER BY c.source_revision",
+    )
+    .bind(termination)
+    .fetch_all(&mut **tx)
+    .await?)
 }
 
 pub(super) async fn archive_current_projection(

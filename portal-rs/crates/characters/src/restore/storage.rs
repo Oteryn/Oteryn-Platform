@@ -92,12 +92,20 @@ impl Restore {
                 return Err(Error::Unavailable);
             }
             // Game can have lost either closure operation at the restored generation.
-            let closure_installed: bool =
-                sqlx::query_scalar("SELECT to_regclass('plat3_closure_receipts') IS NOT NULL")
-                    .fetch_one(&mut *tx)
-                    .await?;
-            if closure_installed && sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM plat3_closure_receipts WHERE recovery_generation::numeric >= $1::text::numeric)")
-                .bind(&notice.restored).fetch_one(&mut *tx).await? {
+            let (closure_installed, conflict_archive_installed): (bool, bool) = sqlx::query_as(
+                "SELECT to_regclass('plat3_closure_receipts') IS NOT NULL,
+                        to_regclass('plat3_closure_receipt_conflicts') IS NOT NULL",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            if (closure_installed && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM plat3_closure_receipts WHERE recovery_generation::numeric >= $1::text::numeric)",
+            ).bind(&notice.restored).fetch_one(&mut *tx).await?)
+                || (conflict_archive_installed && sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM plat3_closure_receipt_conflicts
+                        WHERE (convert_from(receipt,'UTF8')::jsonb->>'recovery_generation')::numeric >= $1::text::numeric)",
+                ).bind(&notice.restored).fetch_one(&mut *tx).await?)
+            {
                 return Err(Error::Unavailable);
             }
             let stale:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM character_restore_notices WHERE new_recovery_generation >= $1)").bind(&notice.new_generation).fetch_one(&mut *tx).await?;

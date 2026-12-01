@@ -922,6 +922,43 @@ async fn fx_closure_at_restored_generation() {
 }
 
 #[tokio::test]
+async fn r5_restore_refuses_generation_with_archived_closure_receipt() {
+    let _guard = oteryn_db::test_support::global_lock_guard()
+        .await
+        .unwrap()
+        .expect("PostgreSQL required");
+    let (pool, admin, schema) = database().await.expect("PostgreSQL required");
+    let restore = Restore::new(pool.clone(), settings());
+    sqlx::raw_sql(
+        "CREATE TABLE plat3_closure_receipts(recovery_generation text);
+         INSERT INTO plat3_closure_receipts VALUES ('2');
+         CREATE TABLE plat3_closure_receipt_conflicts(receipt bytea);
+         INSERT INTO plat3_closure_receipt_conflicts
+             VALUES (convert_to('{\"outcome\":\"COMMITTED\",\"recovery_generation\":\"3\"}','UTF8'))",
+    )
+    .execute(&pool).await.unwrap();
+    assert!(matches!(
+        restore.notice(NOTICE.as_bytes()).await,
+        Err(Error::Unavailable)
+    ));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM character_restore_notices")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        restore
+            .notice(notice(4, 5).as_bytes())
+            .await
+            .unwrap()
+            .contains("ACKNOWLEDGED")
+    );
+    cleanup(pool, admin, schema).await;
+}
+
+#[tokio::test]
 async fn db_retired_create_leaves_room_for_v2_and_still_reconciles() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Some((pool, admin, schema)) = database().await else {

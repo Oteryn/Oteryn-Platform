@@ -140,8 +140,19 @@ impl RecoveryFence for DurableRecoveryFence {
                 .fetch_optional(&mut **tx)
                 .await?
                 .ok_or(Error::UnknownState)?;
-            let blocked:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM character_restore_notices WHERE acknowledged_at IS NULL OR new_recovery_generation::numeric>$1::numeric) OR EXISTS(SELECT 1 FROM plat3_closure_receipts WHERE recovery_generation::numeric>$1::numeric) OR EXISTS(SELECT 1 FROM plat3_closure_commands WHERE convert_from(intent,'UTF8')::jsonb->>'expected_recovery_generation' IS NULL OR (convert_from(intent,'UTF8')::jsonb->>'expected_recovery_generation')::numeric>$1::numeric)")
-                .bind(self.generation.to_string()).fetch_one(&mut **tx).await?;
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM character_restore_notices
+                            WHERE acknowledged_at IS NULL OR new_recovery_generation::numeric>$1::numeric)
+                     OR EXISTS(SELECT 1 FROM plat3_closure_receipts WHERE recovery_generation::numeric>$1::numeric)
+                     OR EXISTS(SELECT 1 FROM plat3_closure_receipt_conflicts
+                            WHERE (convert_from(receipt,'UTF8')::jsonb->>'recovery_generation')::numeric>$1::numeric)
+                     OR EXISTS(SELECT 1 FROM plat3_closure_commands
+                            WHERE convert_from(intent,'UTF8')::jsonb->>'expected_recovery_generation' IS NULL
+                               OR (convert_from(intent,'UTF8')::jsonb->>'expected_recovery_generation')::numeric>$1::numeric)",
+            )
+            .bind(self.generation.to_string())
+            .fetch_one(&mut **tx)
+            .await?;
             if blocked {
                 Err(Error::UnknownState)
             } else {
