@@ -45,8 +45,9 @@ test('operator grants a role and the invited account accepts it from email', asy
     const form = `form[action="${invitationPath}"]`;
     const role = await staff.locator(`${form} select option`).filter({hasText: /^support$/}).getAttribute('value');
     const csrf = await staff.locator(`${form} input[name="_csrf"]`).inputValue();
+    const requestKey = await staff.locator(`${form} input[name="request_key"]`).inputValue();
     const invalid = await staff.request.post(invitationPath, {
-      form: {_csrf: csrf, email: invitee.email, role: 'invalid', days: '7'},
+      form: {_csrf: csrf, request_key: requestKey, email: invitee.email, role: 'invalid', days: '7'},
       headers: {origin: new URL(staff.url()).origin, 'accept-language': lang}, maxRedirects: 0,
     });
     expect(invalid.status()).toBe(400);

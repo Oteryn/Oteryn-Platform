@@ -41,6 +41,7 @@ pub(super) async fn allowed<A: AccountStateReader>(
 struct ListPage {
     lang: &'static str,
     csrf: String,
+    request_key: Uuid,
     roles: Vec<(Uuid, String)>,
     pending: Vec<PendingInvitation>,
     can_create: bool,
@@ -108,6 +109,7 @@ pub(super) async fn list<I: StaffSession, A: AccountStateReader>(
     Ok(oteryn_web::render(&ListPage {
         lang,
         csrf,
+        request_key: Uuid::now_v7(),
         roles,
         pending,
         can_create,
@@ -119,6 +121,7 @@ pub(super) async fn list<I: StaffSession, A: AccountStateReader>(
 
 #[derive(Deserialize)]
 pub(super) struct CreateForm {
+    request_key: Uuid,
     email: String,
     role: Uuid,
     days: i32,
@@ -159,6 +162,7 @@ pub(super) async fn create<I: StaffSession, A: AccountStateReader>(
         );
     };
     let input = NewInvitation {
+        request_key: form.request_key,
         email: &form.email,
         role: form.role,
         days: form.days,

@@ -181,6 +181,7 @@ async fn can_delegate(
 }
 
 pub(crate) struct NewInvitation<'a> {
+    pub request_key: Uuid,
     pub email: &'a str,
     pub role: Uuid,
     pub days: i32,
@@ -193,9 +194,12 @@ pub(crate) async fn create(
     actor: CheckContext,
     key: &InvitationKey,
     input: NewInvitation<'_>,
-) -> Result<Uuid, InviteError> {
+) -> Result<Option<Uuid>, InviteError> {
     let email = email_address(input.email)?;
-    if !(1..=7).contains(&input.days) || input.role.is_nil() || !matches!(input.locale, "pl" | "en")
+    if input.request_key.is_nil()
+        || !(1..=7).contains(&input.days)
+        || input.role.is_nil()
+        || !matches!(input.locale, "pl" | "en")
     {
         return Err(Error::InvalidInput.into());
     }
@@ -210,6 +214,31 @@ pub(crate) async fn create(
     if own_email == email || !can_delegate(&mut tx, actor.account, input.role).await? {
         return Err(Error::Denied.into());
     }
+    // Disposal clears the invitation reference while retaining the issuer's
+    // success receipt. Locale is negotiated per request and does not identify
+    // the submission.
+    if let Some((id, matches)) = sqlx::query_as::<_, (Option<Uuid>, Option<bool>)>(
+        "SELECT i.id, i.email=$3 AND i.role_id=$4
+                      AND i.expires_at-i.created_at=$5::integer * interval '24 hours'
+         FROM staff_invitation_receipts r
+         LEFT JOIN staff_invitations i ON i.id=r.invitation_id
+         WHERE r.inviter=$1 AND r.request_key=$2",
+    )
+    .bind(actor.account)
+    .bind(input.request_key)
+    .bind(&email)
+    .bind(input.role)
+    .bind(input.days)
+    .fetch_optional(&mut *tx)
+    .await?
+    {
+        if matches == Some(false) {
+            return Err(Error::InvalidInput.into());
+        }
+        tx.commit().await?;
+        return Ok(id);
+    }
+
     let (recent, pending, duplicate): (i64, i64, bool) = sqlx::query_as("SELECT
         count(*) FILTER (WHERE created_at>clock_timestamp()-interval '24 hours'),
         count(*) FILTER (WHERE expires_at>clock_timestamp() AND accepted_at IS NULL AND revoked_at IS NULL),
@@ -233,6 +262,14 @@ pub(crate) async fn create(
          RETURNING created_at,expires_at")
         .bind(id).bind(actor.account).bind(email).bind(input.role).bind(input.locale)
         .bind(token_hash(&key.token(id))).bind(input.days).fetch_one(&mut *tx).await?;
+    sqlx::query(
+        "INSERT INTO staff_invitation_receipts(inviter,request_key,invitation_id) VALUES($1,$2,$3)",
+    )
+    .bind(actor.account)
+    .bind(input.request_key)
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
     oteryn_db::outbox::enqueue(
         &mut tx,
         MAIL_JOB,
@@ -258,7 +295,7 @@ pub(crate) async fn create(
     .await?;
     crate::rbac::MutationCheck::check(auth, &mut tx, actor, Permission::CreateStaffInvite).await?;
     tx.commit().await?;
-    Ok(id)
+    Ok(Some(id))
 }
 
 pub(crate) type PendingInvitation = (Uuid, String, String, String);

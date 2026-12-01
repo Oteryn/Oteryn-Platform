@@ -169,6 +169,10 @@ pub(crate) struct Database {
 }
 impl Database {
     pub(crate) async fn open() -> Option<Self> {
+        Self::open_at(None).await
+    }
+
+    async fn open_at(version: Option<i64>) -> Option<Self> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("Skipping PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return None;
@@ -198,7 +202,11 @@ impl Database {
             .connect(&url)
             .await
             .unwrap();
-        oteryn_db::migrate(&pool).await.unwrap();
+        if let Some(version) = version {
+            oteryn_db::MIGRATOR.run_to(version, &pool).await.unwrap();
+        } else {
+            oteryn_db::migrate(&pool).await.unwrap();
+        }
         Some(Self { pool, root, schema })
     }
 
