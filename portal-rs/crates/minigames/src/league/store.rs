@@ -6,14 +6,29 @@ use prost::Message;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 
+const DEFAULT_LOCK_TIMEOUT: &str = "100ms";
+
 /// Bound pool admission and each transaction's database waits.
 pub(super) async fn begin(pool: &PgPool) -> Result<Transaction<'_, Postgres>> {
-    begin_with_lock_timeout(pool, "100ms").await
+    begin_with_lock_timeout(pool, DEFAULT_LOCK_TIMEOUT).await
 }
 
 pub(super) async fn begin_read(pool: &PgPool) -> Result<Transaction<'_, Postgres>> {
     // Serving reads can wait briefly for the publisher to commit its projection.
     begin_with_lock_timeout(pool, "300ms").await
+}
+
+pub(super) async fn begin_publication(pool: &PgPool) -> Result<Transaction<'_, Postgres>> {
+    // Keep the exclusive request queued while brief shared reads drain.
+    let mut tx = begin_with_lock_timeout(pool, "500ms").await?;
+    sqlx::query("SELECT pg_advisory_xact_lock('league_subjects'::regclass::oid::int, 94000003)")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+        .bind(DEFAULT_LOCK_TIMEOUT)
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
 }
 
 async fn begin_with_lock_timeout(
@@ -116,13 +131,8 @@ impl<A: Authority> League<A> {
         h.update(Sha256::digest(d.payload));
         h.update(Sha256::digest(d.wire));
         let fingerprint = schema::hash(&h.finalize());
-        let mut tx = begin(&self.pool).await?;
         // One lock order for all league writes, receipt identities and final controls.
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock('league_subjects'::regclass::oid::int, 94000003)",
-        )
-        .execute(&mut *tx)
-        .await?;
+        let mut tx = begin_publication(&self.pool).await?;
         let fence = self.authority.admission_fence(&mut tx, now).await?;
         if fence.epoch == 0
             || fence.recovery_generation == 0

@@ -136,9 +136,12 @@ The public page serves at most 128 retained subjects in stable authority/family/
 world/subject order. Feed-wide fence, watermark, quarantine and audit availability
 checks run independently of this serving projection. Per-subject wire and admission
 verification runs only for these 128 subjects. No deployment setting raises this bound.
-League transactions wait at most 100 ms for database locks and 2 s per statement;
-pool admission waits at most 250 ms. Public reads, initialization and private
-publication receipt each have a 3 s overall deadline.
+League transactions wait at most 100 ms per database lock by default. Public
+reads allow 300 ms per lock, and publication allows 500 ms to acquire the
+exclusive advisory fence before returning to the default lock budget. Each
+statement has a 2 s deadline, and bounded pool admission waits at most 250 ms.
+Public reads, initialization and private publication receipt each have a 3 s
+overall deadline.
 Contention returns unavailable. Each retention run removes at most 256 audits and
 256 expired inbox entries and clears at most 256 expired subject wires; subsequent
 scheduler runs continue cleanup.
