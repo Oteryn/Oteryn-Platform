@@ -1120,38 +1120,31 @@ async fn weekly_email_retries_unavailable_source_and_checks_consent_and_mail_loc
             .await?;
     assert_eq!(max_attempts, 5);
 
+    let jobs = outbox::claim(&db.pool, 1, 60).await?;
+    let [job] = jobs.as_slice() else {
+        return Err("expected one weekly email claim".into());
+    };
+    assert_eq!(job.id, job_id);
+    assert_eq!(job.attempts, 1);
     source.unavailable.store(true, Ordering::SeqCst);
-    let retry_error = Error::Unavailable.to_string();
-    for attempt in 1..=max_attempts {
-        let jobs = outbox::claim(&db.pool, 1, 60).await?;
-        let [job] = jobs.as_slice() else {
-            return Err("expected one weekly email claim".into());
-        };
-        assert_eq!(job.id, job_id);
-        assert_eq!(job.attempts, attempt);
-        assert_eq!(worker.deliver(job).await, Err(Error::Unavailable));
-        assert!(outbox::finish(&db.pool, job, Some(&retry_error), false).await?);
-        sqlx::query("UPDATE outbox SET run_after=now() WHERE id=$1")
-            .bind(job_id)
-            .execute(&db.pool)
-            .await?;
+    // The worker test covers acknowledging and reclaiming deferred deliveries.
+    for _ in 0..max_attempts {
+        assert_eq!(
+            worker.deliver(job).await,
+            Ok(weekly::Delivery::SourceUnavailable)
+        );
     }
     source.unavailable.store(false, Ordering::SeqCst);
     worker.clean().await?;
-    let jobs = outbox::claim(&db.pool, 2, 60).await?;
-    let [job] = jobs.as_slice() else {
-        return Err("expected the original weekly email job to survive the outage".into());
-    };
-    assert_eq!(job.id, job_id);
-    assert_eq!(job.attempts, max_attempts + 1);
+    assert!(outbox::claim(&db.pool, 2, 60).await?.is_empty());
     source.deny.store(true, Ordering::SeqCst);
-    worker.deliver(job).await?;
+    assert_eq!(worker.deliver(job).await?, weekly::Delivery::Complete);
     source.deny.store(false, Ordering::SeqCst);
     sqlx::query("UPDATE account_notification_prefs SET email_enabled=false WHERE account_id=$1")
         .bind(id(1))
         .execute(&db.pool)
         .await?;
-    worker.deliver(job).await?;
+    assert_eq!(worker.deliver(job).await?, weekly::Delivery::Complete);
     assert!(
         sender
             .0
@@ -1164,7 +1157,7 @@ async fn weekly_email_retries_unavailable_source_and_checks_consent_and_mail_loc
         .bind(id(1))
         .execute(&db.pool)
         .await?;
-    worker.deliver(job).await?;
+    assert_eq!(worker.deliver(job).await?, weekly::Delivery::Complete);
     assert!(outbox::finish(&db.pool, job, None, false).await?);
     let emails = sender
         .0
@@ -1186,6 +1179,14 @@ async fn weekly_email_retries_unavailable_source_and_checks_consent_and_mail_loc
             .await?;
     let earlier_week = payload["week_start"].as_i64().ok_or("missing week")? - 604800;
     payload["week_start"] = earlier_week.into();
+    sqlx::query(
+        "INSERT INTO pd_report_deliveries (account_id,week_start,created_at)
+         VALUES ($1,$2,now()-interval '2 days')",
+    )
+    .bind(id(1))
+    .bind(earlier_week)
+    .execute(&db.pool)
+    .await?;
     let aged_job: Uuid = sqlx::query_scalar(
         "INSERT INTO outbox (kind,payload,idempotency_key,created_at,attempts,max_attempts)
          VALUES ($1,$2,$3,now()-interval '2 days',4,5) RETURNING id",
@@ -1202,6 +1203,7 @@ async fn weekly_email_retries_unavailable_source_and_checks_consent_and_mail_loc
     };
     assert_eq!(job.id, aged_job);
     assert_eq!(worker.deliver(job).await, Err(Error::Unavailable));
+    let retry_error = Error::Unavailable.to_string();
     assert!(outbox::finish(&db.pool, job, Some(&retry_error), false).await?);
     let state: String = sqlx::query_scalar("SELECT state FROM outbox WHERE id=$1")
         .bind(aged_job)
