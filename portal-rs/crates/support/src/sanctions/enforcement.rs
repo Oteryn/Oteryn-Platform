@@ -32,7 +32,9 @@ use uuid::Uuid;
 
 #[path = "enforcement_restore.rs"]
 mod restore;
-pub use restore::{outstanding_count_in_tx, outstanding_in, reopen_in, reopen_in_tx};
+pub use restore::{
+    lock_expiry_publication, outstanding_count_in_tx, outstanding_in, reopen_in, reopen_in_tx,
+};
 
 pub const STREAM_PATH: &str = "/internal/v1/support/enforcement-commands/stream/read";
 pub const COMMAND_PATH: &str = "/internal/v1/support/enforcement-commands/commands/read";
@@ -2026,7 +2028,9 @@ impl Expiry {
     async fn reconcile(&self) -> Result<(), Error> {
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
-        restore::lock_restore(&mut tx, false).await?;
+        if !lock_expiry_publication(&mut tx).await? {
+            return Ok(());
+        }
         let now = database_now(&mut tx).await?;
         // Walk a bounded page of raw timers before contending for publication.
         // Pending successors cannot starve later timers: the next pass resumes

@@ -15,6 +15,32 @@ pub(super) async fn lock_restore(
     Ok(())
 }
 
+/// Hold the restore lock through expiry publication. Take it before the
+/// journal counter, in the same order as receipt ingestion. A false result
+/// means that a restore notice is still being reconciled.
+pub async fn lock_expiry_publication(tx: &mut Transaction<'_, Postgres>) -> Result<bool, Error> {
+    lock_restore(tx, false).await?;
+    // Character receipt reconciliation can set acknowledged_at while other
+    // restore participants still have open work.
+    Ok(sqlx::query_scalar(
+        "SELECT NOT EXISTS (
+             SELECT 1 FROM character_restore_notices WHERE acknowledged_at IS NULL
+         ) AND NOT EXISTS (
+             SELECT 1 FROM character_restore_notices n
+             JOIN store_reconcile_state s USING (restore_event_id)
+             WHERE s.resolved_receipt_id IS NULL
+         ) AND NOT EXISTS (
+             SELECT 1 FROM support_enforcement_reopens o WHERE NOT EXISTS (
+                 SELECT 1 FROM support_enforcement_replacement_results r
+                 WHERE r.operation_id=o.operation_id AND r.terminal
+                   AND r.result_epoch >= o.new_generation
+             )
+         )",
+    )
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
 /// Register the enforcement work for a verified notice in the notice owner's
 /// transaction. The owner must already hold the exclusive restore lock and
 /// have inserted the notice. Roll back the entire notice if this returns an
