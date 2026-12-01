@@ -877,6 +877,55 @@ async fn enforcement_routes_bind_their_two_identities_behind_their_flag() -> Tes
 }
 
 #[tokio::test]
+async fn blank_analytics_san_does_not_block_game_routes_when_ingest_is_off() -> TestResult {
+    let mut values = enabled();
+    values.insert("OTERYN_ADMIN_ANALYTICS_PEER_SAN".into(), String::new());
+    let analytics = oteryn_admin::analytics::router(
+        pool()?,
+        oteryn_admin::analytics::Config::default(),
+        Arc::new(IdentityMap::default()),
+    );
+    let app = mount(
+        analytics,
+        pool()?,
+        environment(&values),
+        Configuration::new(values.clone())?,
+    )
+    .await;
+    assert_eq!(
+        status(&app, PREMIUM, PREMIUM_PATH).await?,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        status(&app, STRANGER, PREMIUM_PATH).await?,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        status(
+            &app,
+            "game-admin-analytics",
+            "/internal/v1/admin-analytics/page"
+        )
+        .await?,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    values.insert("OTERYN_ADMIN_ANALYTICS_INGEST".into(), "true".into());
+    let app = mount(
+        Router::new(),
+        pool()?,
+        environment(&values),
+        Configuration::new(values)?,
+    )
+    .await;
+    assert_eq!(
+        status(&app, PREMIUM, PREMIUM_PATH).await?,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn global_registry_refuses_analytics_and_public_before_dispatch() -> TestResult {
     let mut values = enabled();
     values.remove("PORTAL_GAME_RESTORE_NOTICE_ENABLED");
@@ -1131,7 +1180,8 @@ async fn enforcement_restore_notice_reconciles_through_mounted_routes() -> TestR
             "\"result_code\":\"OK\"",
             "\"result_code\":\"PENDING_RUNTIME\"",
         );
-    let values = enforcement_on(false);
+    let mut values = enforcement_on(false);
+    values.insert("OTERYN_ADMIN_ANALYTICS_PEER_SAN".into(), String::new());
     let app = Routes::configured(pool.clone(), &values, environment(&values))
         .await
         .mount(Router::new());
